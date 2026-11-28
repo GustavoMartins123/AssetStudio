@@ -1,6 +1,12 @@
 name: CLI portability
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,6 +22,8 @@ jobs:
           - { runner: macos-15, rid: osx-arm64, arch: arm64 }
           - { runner: macos-15-intel, rid: osx-x64, arch: x64 }
     runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_VERSION: ${{ inputs.release_version }}
     defaults:
       run:
         shell: pwsh
@@ -49,6 +57,10 @@ jobs:
           New-Item -Type Directory unpacked | Out-Null
           tar -xzf "AssetStudio.CLI-${{ matrix.rid }}.tar.gz" -C unpacked
           $cli = if ($IsWindows) { './unpacked/AssetStudio.CLI.exe' } else { './unpacked/AssetStudio.CLI' }
+          if ($env:RELEASE_VERSION) {
+            $version = & $cli --version
+            if ($version -cne "AssetStudio.CLI v$env:RELEASE_VERSION") { throw "Unexpected CLI version: $version" }
+          }
           & $cli export --no-local-profiles --no-decompression-cache AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture --type Texture2D --image-format bmp --output decoded
           $bytes = [IO.File]::ReadAllBytes('decoded/Texture2D/tex_dxt1.bmp')
           $width = [BitConverter]::ToInt32($bytes, 18)
@@ -61,5 +73,6 @@ jobs:
           if ($bytes[$offset+2] -gt 48 -or $bytes[$offset+63*4+2] -lt 207) { throw 'Red gradient mismatch.' }
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-cli-${{ matrix.rid }}
+          name: portable-cli-${{ matrix.rid }}
           path: AssetStudio.CLI-${{ matrix.rid }}.tar.gz
+          if-no-files-found: error

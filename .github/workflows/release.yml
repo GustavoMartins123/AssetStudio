@@ -29,6 +29,8 @@ jobs:
     name: Build Windows x64
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Check out source
@@ -480,9 +482,15 @@ jobs:
             dist/SHA256SUMS-linux-x64.txt
           if-no-files-found: error
 
+  build-portable-cli:
+    needs: build-windows-x64
+    uses: ./.github/workflows/cli-portability.yml
+    with:
+      release_version: ${{ needs.build-windows-x64.outputs.version }}
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows-x64, build-linux-x64]
+    needs: [build-windows-x64, build-linux-x64, build-portable-cli]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -497,10 +505,21 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Download verified portable CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: portable-cli-*
+          path: portable-cli
+
       - name: Generate SHA256SUMS.txt
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.build-windows-x64.outputs.version }}
         run: |
           set -euo pipefail
+          for rid in osx-arm64 osx-x64 linux-arm64 win-arm64; do
+            mv -- "portable-cli/portable-cli-${rid}/AssetStudio.CLI-${rid}.tar.gz" "release-assets/AssetStudio.CLI-${rid}-${RELEASE_VERSION}.tar.gz"
+          done
           cd release-assets
           rm -f SHA256SUMS.txt SHA256SUMS-*.txt
           shopt -s nullglob
