@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -74,43 +75,172 @@ public partial class MainWindow
         };
     }
 
-    internal async Task OpenFullScene3DPreviewCommandHandlerAsync()
+    internal void ClearScene3DAndLive2DPreviewState()
     {
-        var loadedFiles = assetsManager.assetsFileList.ToList();
-        if (loadedFiles.Count == 0)
+        if (ViewModel.Scene3DPreview.IsSceneModeActive)
         {
-            const string msg = "No serialized files are currently loaded in memory. Load a scene/bundle or open the folder in Full/Eager mode first.";
+            ViewModel.Scene3DPreview.IsSceneModeActive = false;
+            GLPreviewControl?.ClearScene3DMode();
+        }
+        if (ViewModel.Live2DPreview.IsActive)
+        {
+            ViewModel.Live2DPreview.IsActive = false;
+            _live2DPreviewTimer?.Stop();
+        }
+    }
+
+    internal Task OpenFullScene3DPreviewCommandHandlerAsync()
+        => PreviewSceneHierarchyNodeIn3DAsync(selectedNode: null, entireScene: true);
+
+    internal async Task PreviewSceneHierarchyNodeIn3DAsync(GameObjectNode? selectedNode, bool entireScene)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        // Resolve target node from Scene Hierarchy (selected item -> checked scene root -> fallback to loaded files)
+        var targetNode = selectedNode
+            ?? SceneTreeView?.SelectedItem as GameObjectNode
+            ?? SceneHierarchy.SelectedNode;
+
+        if (targetNode == null || targetNode.IsPlaceholder)
+        {
+            var checkedNodes = GetSelectedParentNodes();
+            if (checkedNodes.Count > 0)
+            {
+                targetNode = checkedNodes[0];
+            }
+        }
+
+        GameObjectNode? previewTargetNode = null;
+        if (targetNode != null && !targetNode.IsPlaceholder)
+        {
+            var sceneRoot = SceneGlbExportService.FindSceneRootNode(targetNode);
+            if (sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
+            {
+                StatusStripUpdate($"Loading scene '{sceneRoot.Name}' on demand for 3D preview...");
+                sceneRoot.IsExpanded = true;
+                await ExpandLazySceneNodeAsync(sceneRoot);
+                if (IsWindowClosingOrClosed)
+                {
+                    return;
+                }
+            }
+
+            previewTargetNode = entireScene ? sceneRoot : targetNode;
+        }
+
+        var loadedFiles = assetsManager.assetsFileList.ToList();
+        if (previewTargetNode == null && loadedFiles.Count == 0)
+        {
+            const string msg = "Select a scene or GameObject in Scene Hierarchy and click 'Preview 3D', or load a scene/bundle first.";
             StatusStripUpdate(msg);
             await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", msg);
             return;
         }
 
-        StatusStripUpdate("Building full-scene 3D preview graph...");
+        string title = previewTargetNode != null && !string.IsNullOrWhiteSpace(previewTargetNode.Name)
+            ? previewTargetNode.Name
+            : (loadedFiles.Count == 1 ? loadedFiles[0].fileName : $"Scene ({loadedFiles.Count} files)");
+
+        StatusStripUpdate($"Building 3D preview for '{title}'...");
         try
         {
-            var snapshot = await Task.Run(() => Scene3DSceneBuilder.BuildFromSerializedFiles(loadedFiles));
+            var snapshot = await Task.Run(() =>
+            {
+                using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                var resolverContext = new SceneExportResolverContext();
+
+                Mesh? ResolveColliderMesh(PPtr<Mesh> meshPtr)
+                {
+                    if (meshPtr == null || meshPtr.IsNull) return null;
+                    if (meshPtr.TryGet(out var direct)) return direct;
+                    if (!assetsManager.LazyLoading) return null;
+                    if (meshPtr.TryGetAssetsFile(out var sf))
+                    {
+                        var handle = assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(sf, meshPtr.m_PathID));
+                        if (handle != null && handle.Type == ClassIDType.Mesh)
+                        {
+                            return ResolveSemanticRelationHandleForPreview(handle) as Mesh;
+                        }
+                    }
+                    return null;
+                }
+
+                if (previewTargetNode != null)
+                {
+                    var roots = CollectRootGameObjectsForPreview(previewTargetNode);
+                    if (roots.Count > 0)
+                    {
+                        // Materialize inline Mesh and physics Collider components in the scene's serialized files (Lazy Mode)
+                        var sceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+                        foreach (var r in roots)
+                        {
+                            if (r.assetsFile != null) sceneFiles.Add(r.assetsFile);
+                        }
+                        if (assetsManager.LazyLoading && sceneFiles.Count > 0)
+                        {
+                            var previewTypes = new HashSet<ClassIDType>
+                            {
+                                ClassIDType.Mesh,
+                                ClassIDType.BoxCollider,
+                                ClassIDType.SphereCollider,
+                                ClassIDType.CapsuleCollider,
+                                ClassIDType.MeshCollider
+                            };
+                            foreach (var sf in sceneFiles)
+                            {
+                                SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, sf, previewTypes, CancellationToken.None);
+                            }
+                        }
+
+                        return Scene3DSceneBuilder.BuildFromRootGameObjects(
+                            roots,
+                            title,
+                            meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
+                            colliderMeshResolver: ResolveColliderMesh);
+                    }
+                }
+
+                return Scene3DSceneBuilder.BuildFromSerializedFiles(loadedFiles, title);
+            });
+
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+
             if (snapshot.Items.Count == 0)
             {
-                const string msg = "No renderable meshes or colliders were found in the loaded files.";
+                string msg = $"No renderable meshes or colliders were found in '{title}'.";
                 StatusStripUpdate(msg);
                 await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", msg);
                 return;
             }
 
+            // Dismiss any competing preview / inspector panels so Scene3DControlsOverlay never overlaps GameObjectInspectorPanel
+            PreviewSession.ClearGameObjectInspector();
+            PreviewSession.ShaderPreview.Clear();
             ViewModel.Live2DPreview.IsActive = false;
             _live2DPreviewTimer?.Stop();
 
+            TextPreviewBox.IsVisible = false;
             PreviewLabel.IsVisible = false;
             ImagePreviewBox.IsVisible = false;
             TextureGLPreview.IsVisible = false;
             GLPreviewControl.IsVisible = true;
-            RightTabControl.SelectedIndex = 0;
+            if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+            {
+                _suppressNextRightTabSelectionPreview = true;
+                RightTabControl.SelectedIndex = 0;
+            }
 
             ViewModel.Scene3DPreview.LoadSnapshot(snapshot);
             GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
             GLPreviewControl.Focus();
 
-            StatusStripUpdate($"Full-Scene 3D Preview active: {snapshot.RendererItemCount} renderer(s), {snapshot.ColliderItemCount} collider(s), {snapshot.Layers.Count} layer(s). Use WASD/QE + drag.");
+            StatusStripUpdate($"3D Scene Preview '{title}': {snapshot.RendererItemCount} renderer(s), {snapshot.ColliderItemCount} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag.");
         }
         catch (Exception ex)
         {
@@ -118,6 +248,36 @@ public partial class MainWindow
             StatusStripUpdate($"Full-Scene 3D Preview failed: {ex.Message}");
             await ViewModel.DialogService.ShowErrorAsync("Full-Scene 3D Preview Failed", ex.Message);
         }
+    }
+
+    private static List<GameObject> CollectRootGameObjectsForPreview(GameObjectNode node)
+    {
+        var roots = SceneGlbExportService.CollectRootGameObjectsFromSceneNode(node);
+        if (roots.Count > 0)
+        {
+            return roots;
+        }
+
+        // Fallback for nested folder/group nodes whose direct children are container nodes
+        var seen = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<GameObjectNode>();
+        stack.Push(node);
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            if (cur.IsPlaceholder) continue;
+            if (cur.GameObject != null)
+            {
+                if (seen.Add(cur.GameObject)) roots.Add(cur.GameObject);
+                continue;
+            }
+            var children = cur.Children;
+            for (int i = children.Count - 1; i >= 0; i--)
+            {
+                stack.Push(children[i]);
+            }
+        }
+        return roots;
     }
 
     internal async Task OpenLive2DInteractivePreviewCommandHandlerAsync()

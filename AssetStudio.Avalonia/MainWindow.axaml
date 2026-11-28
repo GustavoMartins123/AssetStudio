@@ -423,15 +423,25 @@
                                        TextTrimming="CharacterEllipsis"
                                        VerticalAlignment="Center"
                                        Margin="4,0" />
-                            <Button x:Name="SceneHierarchyRefreshButton"
-                                    Grid.Column="2"
-                                    Classes="toolbar-btn"
-                                    Height="24"
-                                    Padding="6,1"
-                                    Content="↻"
-                                    Command="{Binding SceneHierarchy.RefreshCurrentModeCommand}"
-                                    IsVisible="{Binding SceneHierarchy.CanRefresh}"
-                                    ToolTip.Tip="Refresh Scene Hierarchy view" />
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                <Button x:Name="SceneHierarchyPreview3DButton"
+                                        Classes="toolbar-btn"
+                                        Height="24"
+                                        Padding="8,1"
+                                        FontSize="11"
+                                        Content="Preview 3D"
+                                        Command="{Binding SceneHierarchy.PreviewSelectedScene3DCommand}"
+                                        IsVisible="{Binding SceneHierarchy.IsScenesMode}"
+                                        ToolTip.Tip="Preview the selected scene in 3D Free Camera (loads on demand in Lazy Mode)" />
+                                <Button x:Name="SceneHierarchyRefreshButton"
+                                        Classes="toolbar-btn"
+                                        Height="24"
+                                        Padding="6,1"
+                                        Content="↻"
+                                        Command="{Binding SceneHierarchy.RefreshCurrentModeCommand}"
+                                        IsVisible="{Binding SceneHierarchy.CanRefresh}"
+                                        ToolTip.Tip="Refresh Scene Hierarchy view" />
+                            </StackPanel>
                         </Grid>
 
                         <TextBox x:Name="treeSearch"
@@ -443,21 +453,29 @@
                                  KeyDown="TreeSearch_KeyDown"/>
 
                         <Panel Grid.Row="2">
-                            <TreeView x:Name="SceneTreeView"
-                                      IsVisible="{Binding SceneHierarchy.IsScenesMode}"
-                                      ItemsSource="{Binding SceneHierarchy.Nodes}"
-                                      AutoScrollToSelectedItem="True"
-                                      SelectionChanged="SceneTreeView_SelectionChanged">
-                                <TreeView.ItemsPanel>
+                            <ListBox x:Name="SceneTreeView"
+                                     IsVisible="{Binding SceneHierarchy.IsScenesMode}"
+                                     ItemsSource="{Binding SceneHierarchy.VisibleNodes}"
+                                     AutoScrollToSelectedItem="False"
+                                     SelectionMode="Single"
+                                     Background="Transparent"
+                                     BorderThickness="0"
+                                     SelectionChanged="SceneTreeView_SelectionChanged">
+                                <ListBox.ItemsPanel>
                                     <ItemsPanelTemplate>
                                         <VirtualizingStackPanel />
                                     </ItemsPanelTemplate>
-                                </TreeView.ItemsPanel>
-                                <TreeView.ContextMenu>
+                                </ListBox.ItemsPanel>
+                                <ListBox.ContextMenu>
                                     <ContextMenu x:DataType="vm:MainWindowViewModel" x:CompileBindings="True">
+                                        <MenuItem Header="Preview Selected Scene in 3D (Free Camera)"
+                                                  Command="{Binding SceneHierarchy.PreviewSelectedScene3DCommand}" />
+                                        <MenuItem Header="Preview Selected Subtree in 3D"
+                                                  Command="{Binding SceneHierarchy.PreviewSelectedSubtree3DCommand}" />
                                         <MenuItem Header="Load Scene Hierarchy"
                                                   Command="{Binding SceneHierarchy.LoadSelectedSceneCommand}"
                                                   IsVisible="{Binding SceneHierarchy.CanLoadSelectedScene}" />
+                                        <Separator />
                                         <MenuItem Header="Export Selected Scene to .glb (Instanced)..."
                                                   Command="{Binding SceneHierarchy.ExportSelectedSceneGlbCommand}" />
                                         <MenuItem Header="Export Selected Subtree to .glb (Instanced)..."
@@ -474,18 +492,37 @@
                                         <MenuItem Header="Collapse Subtree"
                                                   Command="{Binding SceneHierarchy.CollapseSelectedSubtreeCommand}" />
                                     </ContextMenu>
-                                </TreeView.ContextMenu>
-                                <TreeView.Styles>
-                                    <Style Selector="TreeViewItem" x:DataType="local:GameObjectNode">
-                                        <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                                </ListBox.ContextMenu>
+                                <ListBox.Styles>
+                                    <Style Selector="ListBoxItem">
+                                        <Setter Property="Height" Value="24" />
+                                        <Setter Property="MinHeight" Value="24" />
+                                        <Setter Property="Padding" Value="2,0" />
+                                        <Setter Property="VerticalContentAlignment" Value="Center" />
                                     </Style>
-                                </TreeView.Styles>
-                                <TreeView.ItemTemplate>
-                                    <TreeDataTemplate ItemsSource="{Binding Children, Mode=OneWay}" x:DataType="local:GameObjectNode" x:CompileBindings="True">
-                                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                </ListBox.Styles>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="local:GameObjectNode" x:CompileBindings="True">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Height="24">
+                                            <Border Width="{Binding IndentWidth, Mode=OneWay}" />
+                                            <ToggleButton IsChecked="{Binding IsExpanded, Mode=TwoWay}"
+                                                          IsVisible="{Binding HasExpandableChildren, Mode=OneWay}"
+                                                          Content="{Binding ExpandGlyph, Mode=OneWay}"
+                                                          Width="18"
+                                                          Height="18"
+                                                          Padding="0"
+                                                          FontSize="11"
+                                                          Background="Transparent"
+                                                          BorderThickness="0"
+                                                          Focusable="False"
+                                                          VerticalAlignment="Center"
+                                                          HorizontalContentAlignment="Center"
+                                                          VerticalContentAlignment="Center" />
+                                            <Border Width="18" IsVisible="{Binding ShowExpanderSpacer, Mode=OneWay}" />
                                             <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}"
                                                       IsVisible="{Binding ShowCheckBox, Mode=OneWay}"
                                                       Focusable="False"
+                                                      MinHeight="18"
                                                       VerticalAlignment="Center" />
                                             <TextBlock Text="{Binding Name, Mode=OneWay}"
                                                        Opacity="{Binding NodeTextOpacity, Mode=OneWay}"
@@ -496,14 +533,14 @@
                                                        Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
                                                        VerticalAlignment="Center" />
                                         </StackPanel>
-                                    </TreeDataTemplate>
-                                </TreeView.ItemTemplate>
-                            </TreeView>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
 
                             <TreeView x:Name="ContainersTreeView"
                                       IsVisible="{Binding SceneHierarchy.IsContainersMode}"
                                       ItemsSource="{Binding SceneHierarchy.ContainerNodes}"
-                                      AutoScrollToSelectedItem="True"
+                                      AutoScrollToSelectedItem="False"
                                       SelectionChanged="ContainersTreeView_SelectionChanged">
                                 <TreeView.ItemsPanel>
                                     <ItemsPanelTemplate>
@@ -901,6 +938,14 @@
                                                 </Border>
                                             </StackPanel>
                                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                <Button Classes="toolbar-btn"
+                                                        Content="Preview 3D"
+                                                        ToolTip.Tip="Preview this Scene or GameObject subtree in 3D Free Camera (loads on demand in Lazy Mode)"
+                                                        Command="{Binding SceneHierarchy.PreviewSelectedSubtree3DCommand}" />
+                                                <Button Classes="toolbar-btn"
+                                                        Content="Preview Full Scene"
+                                                        ToolTip.Tip="Preview the entire parent Scene in 3D Free Camera"
+                                                        Command="{Binding SceneHierarchy.PreviewSelectedScene3DCommand}" />
                                                 <Button Classes="toolbar-btn"
                                                         Content="Export .glb"
                                                         ToolTip.Tip="Export this GameObject subtree to .glb with mesh instancing"

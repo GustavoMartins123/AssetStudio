@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.CLI;
@@ -736,13 +737,13 @@ public sealed class MajorExpansionsTests
             new Scene3DRenderItem
             {
                 Index = 3, Name = "SolidWall [BoxCollider]", Layer = 0, LayerName = "Default", IsActive = true,
-                IsCollider = true, ColliderKind = ColliderKind.Box, IsTrigger = false,
+                IsCollider = true, ColliderKind = AssetStudio.Avalonia.Services.ColliderKind.Box, IsTrigger = false,
                 WorldMin = new NumVec3(-2f, -1f, 15f), WorldMax = new NumVec3(2f, 2f, 17f)
             },
             new Scene3DRenderItem
             {
                 Index = 4, Name = "WaterZone [SphereCollider]", Layer = 4, LayerName = "Water", IsActive = true,
-                IsCollider = true, ColliderKind = ColliderKind.Sphere, IsTrigger = true,
+                IsCollider = true, ColliderKind = AssetStudio.Avalonia.Services.ColliderKind.Sphere, IsTrigger = true,
                 WorldMin = new NumVec3(-1f, -1f, 18f), WorldMax = new NumVec3(1f, 1f, 20f)
             }
         };
@@ -800,6 +801,101 @@ public sealed class MajorExpansionsTests
         var r4 = vm.EvaluateCurrentScene(frustum);
         Assert.Equal(4, r4.VisibleItems.Count);
         Assert.Equal(0, vm.CulledByFrustumCount);
+    }
+
+    [Fact]
+    public void SceneHierarchyViewModel_FlattensVisibleNodesForSmoothScrollingAndDispatchesPreview3DCommands()
+    {
+        var scene1 = new GameObjectNode { Name = "SceneA" };
+        var childA = new GameObjectNode { Name = "ChildA" };
+        var grandChildA = new GameObjectNode { Name = "GrandChildA" };
+        childA.AddChild(grandChildA);
+        scene1.AddChild(childA);
+
+        var scene2 = new GameObjectNode { Name = "SceneB" };
+        var childB = new GameObjectNode { Name = "ChildB" };
+        scene2.AddChild(childB);
+
+        var vm = new SceneHierarchyViewModel();
+        int rebuildStarts = 0;
+        int rebuildEnds = 0;
+        vm.VisibleNodesRebuilding += () => rebuildStarts++;
+        vm.VisibleNodesRebuilt += () => rebuildEnds++;
+
+        vm.SetEagerSceneRoots([scene1, scene2]);
+        Assert.Equal(2, vm.VisibleNodes.Count);
+        Assert.Equal(0, scene1.Depth);
+        Assert.Equal(0.0, scene1.IndentWidth);
+        Assert.True(scene1.HasExpandableChildren);
+        Assert.Equal("▸", scene1.ExpandGlyph);
+
+        // Expanding SceneA inserts ONLY ChildA (not collapsed GrandChildA) while keeping SceneB intact
+        scene1.IsExpanded = true;
+        Assert.Equal(3, vm.VisibleNodes.Count);
+        Assert.Same(scene1, vm.VisibleNodes[0]);
+        Assert.Same(childA, vm.VisibleNodes[1]);
+        Assert.Same(scene2, vm.VisibleNodes[2]);
+        Assert.Equal(1, childA.Depth);
+        Assert.Equal(16.0, childA.IndentWidth);
+        Assert.Equal("▾", scene1.ExpandGlyph);
+
+        // Expanding ChildA inserts GrandChildA at depth 2
+        childA.IsExpanded = true;
+        Assert.Equal(4, vm.VisibleNodes.Count);
+        Assert.Same(grandChildA, vm.VisibleNodes[2]);
+        Assert.Equal(2, grandChildA.Depth);
+        Assert.Equal(32.0, grandChildA.IndentWidth);
+
+        // Collapsing SceneA restores 2 visible rows cleanly
+        scene1.IsExpanded = false;
+        Assert.Equal(2, vm.VisibleNodes.Count);
+        Assert.True(rebuildStarts >= 4);
+        Assert.Equal(rebuildStarts, rebuildEnds);
+
+        // Preview 3D commands dispatch with selected node and entireScene flag
+        GameObjectNode? dispatchedNode = null;
+        bool? dispatchedEntire = null;
+        vm.PreviewSelectedScene3DHandlerAsync = (node, entire) =>
+        {
+            dispatchedNode = node;
+            dispatchedEntire = entire;
+            return Task.CompletedTask;
+        };
+        vm.SelectedNode = scene2;
+        vm.PreviewSelectedScene3DCommand.Execute(null);
+        Assert.Same(scene2, dispatchedNode);
+        Assert.True(dispatchedEntire);
+
+        vm.PreviewSelectedSubtree3DCommand.Execute(null);
+        Assert.Same(scene2, dispatchedNode);
+        Assert.False(dispatchedEntire);
+
+        // Verify Scene3DSceneBuilder.BuildFromRootGameObjects resolves meshes via custom lazy meshResolver
+        using var am = new AssetsManager();
+        am.LoadFiles(Fixture60003Bundle);
+        var sf = Assert.Single(am.assetsFileList);
+        var rootGos = sf.Objects.OfType<GameObject>()
+            .Where(g => g.m_Transform != null && g.m_Transform.m_Father.IsNull)
+            .ToList();
+        int resolverCalls = 0;
+        var built = Scene3DSceneBuilder.BuildFromRootGameObjects(
+            rootGos,
+            "LazyResolvedScene",
+            meshResolver: r =>
+            {
+                resolverCalls++;
+                if (r is SkinnedMeshRenderer smr && smr.m_Mesh.TryGet(out var sm)) return sm;
+                if (r.m_GameObject.TryGet(out var go) && go?.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var mm)) return mm;
+                return null;
+            });
+        Assert.True(resolverCalls > 0);
+        Assert.True(built.RendererItemCount >= 2);
+
+        // Verify MainWindow.axaml prevents scroll jump (AutoScrollToSelectedItem=False) and uses fixed-height virtualized ListBox
+        var axamlPath = Path.Combine(SyntheticSerializedFile.LocateRepositoryRoot(), "AssetStudio.Avalonia", "MainWindow.axaml");
+        var axaml = File.ReadAllText(axamlPath);
+        Assert.Contains("<ListBox x:Name=\"SceneTreeView\"", axaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("AutoScrollToSelectedItem=\"True\"", axaml, StringComparison.Ordinal);
     }
 
     // =========================================================================

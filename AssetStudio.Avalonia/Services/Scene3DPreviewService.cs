@@ -245,9 +245,54 @@ public static class Scene3DSceneBuilder
         return BuildFromGameObjects(gameObjects, title);
     }
 
+    public static Scene3DPreviewSnapshot BuildFromRootGameObjects(
+        IReadOnlyList<GameObject> roots,
+        string? sceneTitle = null,
+        Func<Renderer, Mesh?>? meshResolver = null,
+        Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null)
+    {
+        ArgumentNullException.ThrowIfNull(roots);
+        var collected = new List<GameObject>();
+        var visited = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<GameObject>();
+
+        for (int i = roots.Count - 1; i >= 0; i--)
+        {
+            var r = roots[i];
+            if (r != null && visited.Add(r))
+            {
+                stack.Push(r);
+            }
+        }
+
+        while (stack.Count > 0)
+        {
+            var go = stack.Pop();
+            collected.Add(go);
+
+            var transform = ResolveTransform(go);
+            if (transform?.m_Children == null) continue;
+            for (int c = transform.m_Children.Length - 1; c >= 0; c--)
+            {
+                if (transform.m_Children[c].TryGet(out var childTr)
+                    && childTr?.m_GameObject != null
+                    && childTr.m_GameObject.TryGet(out var childGo)
+                    && childGo != null
+                    && visited.Add(childGo))
+                {
+                    stack.Push(childGo);
+                }
+            }
+        }
+
+        return BuildFromGameObjects(collected, sceneTitle, meshResolver, colliderMeshResolver);
+    }
+
     public static Scene3DPreviewSnapshot BuildFromGameObjects(
         IReadOnlyList<GameObject> gameObjects,
-        string? sceneTitle = null)
+        string? sceneTitle = null,
+        Func<Renderer, Mesh?>? meshResolver = null,
+        Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null)
     {
         ArgumentNullException.ThrowIfNull(gameObjects);
         var items = new List<Scene3DRenderItem>();
@@ -273,28 +318,54 @@ public static class Scene3DSceneBuilder
             string sourceFile = go.assetsFile?.fileName ?? string.Empty;
 
             Mesh? resolvedMesh = null;
-            if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var filterMesh))
+            if (meshResolver != null)
             {
-                resolvedMesh = filterMesh;
-            }
-            else if (go.m_SkinnedMeshRenderer != null && go.m_SkinnedMeshRenderer.m_Mesh.TryGet(out var skinnedMesh))
-            {
-                resolvedMesh = skinnedMesh;
-            }
-            else
-            {
-                foreach (var compPtr in go.m_Components)
+                if (go.m_MeshRenderer != null)
                 {
-                    if (!compPtr.TryGet(out var comp)) continue;
-                    if (comp is MeshFilter mf && mf.m_Mesh.TryGet(out var mfMesh))
+                    resolvedMesh = meshResolver(go.m_MeshRenderer);
+                }
+                if (resolvedMesh == null && go.m_SkinnedMeshRenderer != null)
+                {
+                    resolvedMesh = meshResolver(go.m_SkinnedMeshRenderer);
+                }
+                if (resolvedMesh == null && go.m_Components != null)
+                {
+                    foreach (var compPtr in go.m_Components)
                     {
-                        resolvedMesh = mfMesh;
-                        break;
+                        if (compPtr.TryGet(out var comp) && comp is Renderer r)
+                        {
+                            resolvedMesh = meshResolver(r);
+                            if (resolvedMesh != null) break;
+                        }
                     }
-                    if (comp is SkinnedMeshRenderer smr && smr.m_Mesh.TryGet(out var smrMesh))
+                }
+            }
+
+            if (resolvedMesh == null)
+            {
+                if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var filterMesh))
+                {
+                    resolvedMesh = filterMesh;
+                }
+                else if (go.m_SkinnedMeshRenderer != null && go.m_SkinnedMeshRenderer.m_Mesh.TryGet(out var skinnedMesh))
+                {
+                    resolvedMesh = skinnedMesh;
+                }
+                else if (go.m_Components != null)
+                {
+                    foreach (var compPtr in go.m_Components)
                     {
-                        resolvedMesh = smrMesh;
-                        break;
+                        if (!compPtr.TryGet(out var comp)) continue;
+                        if (comp is MeshFilter mf && mf.m_Mesh.TryGet(out var mfMesh))
+                        {
+                            resolvedMesh = mfMesh;
+                            break;
+                        }
+                        if (comp is SkinnedMeshRenderer smr && smr.m_Mesh.TryGet(out var smrMesh))
+                        {
+                            resolvedMesh = smrMesh;
+                            break;
+                        }
                     }
                 }
             }
@@ -328,6 +399,7 @@ public static class Scene3DSceneBuilder
             }
 
             // Collect physics colliders attached to this GameObject
+            if (go.m_Components != null)
             foreach (var compPtr in go.m_Components)
             {
                 if (!compPtr.TryGet(out var comp)) continue;
@@ -336,7 +408,7 @@ public static class Scene3DSceneBuilder
                     continue;
                 }
 
-                var colGeom = ColliderMeshConverter.TryBuildColliderMesh(comp, go.m_Name ?? string.Empty);
+                var colGeom = ColliderMeshConverter.TryBuildColliderMesh(comp, go.m_Name ?? string.Empty, meshResolver: colliderMeshResolver);
                 if (colGeom == null || colGeom.Positions.Length == 0 || colGeom.TriangleIndices.Length < 3)
                 {
                     continue;

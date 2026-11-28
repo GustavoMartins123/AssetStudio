@@ -12,6 +12,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly Action<Action> _dispatchToUi;
         private readonly SceneTreeSearchSession _searchSession;
         private readonly object _stateLock = new();
+        private readonly HashSet<GameObjectNode> _observedVisibleNodes = new(ReferenceEqualityComparer.Instance);
+        private bool _suppressVisibleRebuild;
 
         private IReadOnlyList<GameObjectNode> _rootNodesSource = Array.Empty<GameObjectNode>();
         private GameObjectNode[]? _appliedMatches;
@@ -53,12 +55,15 @@ namespace AssetStudio.Avalonia.ViewModels
             _dispatchToUi = dispatchToUi ?? (static action => action());
             _searchSession = searchSession ?? new SceneTreeSearchSession();
             Nodes = new BulkObservableCollection<GameObjectNode>();
+            VisibleNodes = new BulkObservableCollection<GameObjectNode>();
             ContainerNodes = new BulkObservableCollection<ContainerTreeNode>();
 
             ShowScenesModeCommand = new RelayCommand(() => SetActiveMode(SceneHierarchyViewMode.Scenes));
             ShowContainersModeCommand = new RelayCommand(() => SetActiveMode(SceneHierarchyViewMode.Containers));
             RefreshCurrentModeCommand = new AsyncRelayCommand(ExecuteRefreshAsync, canExecute: () => CanRefresh);
             LoadSelectedSceneCommand = new AsyncRelayCommand(ExecuteLoadSelectedSceneAsync, canExecute: () => CanLoadSelectedScene);
+            PreviewSelectedScene3DCommand = new AsyncRelayCommand(ExecutePreviewSelectedScene3DAsync);
+            PreviewSelectedSubtree3DCommand = new AsyncRelayCommand(ExecutePreviewSelectedSubtree3DAsync);
             ExportSelectedSceneGlbCommand = new AsyncRelayCommand(ExecuteExportSelectedSceneAsync);
             ExpandSelectedSubtreeCommand = new RelayCommand(ExpandSelectedSubtree);
             CollapseSelectedSubtreeCommand = new RelayCommand(CollapseSelectedSubtree);
@@ -75,7 +80,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public BulkObservableCollection<GameObjectNode> Nodes { get; }
 
+        public BulkObservableCollection<GameObjectNode> VisibleNodes { get; }
+
         public BulkObservableCollection<ContainerTreeNode> ContainerNodes { get; }
+
+        public event Action? VisibleNodesRebuilding;
+        public event Action? VisibleNodesRebuilt;
 
         public IReadOnlyList<GameObjectNode> RootNodes => _rootNodesSource;
 
@@ -95,6 +105,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<GameObjectNode, Task>? ExpandLazySceneHandlerAsync { get; set; }
         public Func<Task>? RefreshHandlerAsync { get; set; }
         public Func<GameObjectNode?, Task>? ExportSelectedSceneHandlerAsync { get; set; }
+        public Func<GameObjectNode?, bool, Task>? PreviewSelectedScene3DHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? ShowContainerAssetInListHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? CopyContainerPathHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? ExportContainerAssetHandlerAsync { get; set; }
@@ -103,6 +114,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand ShowContainersModeCommand { get; }
         public AsyncRelayCommand RefreshCurrentModeCommand { get; }
         public AsyncRelayCommand LoadSelectedSceneCommand { get; }
+        public AsyncRelayCommand PreviewSelectedScene3DCommand { get; }
+        public AsyncRelayCommand PreviewSelectedSubtree3DCommand { get; }
         public AsyncRelayCommand ExportSelectedSceneGlbCommand { get; }
         public RelayCommand ExpandSelectedSubtreeCommand { get; }
         public RelayCommand CollapseSelectedSubtreeCommand { get; }
@@ -351,10 +364,94 @@ namespace AssetStudio.Avalonia.ViewModels
 
                     TotalRootCount = effectiveRoots.Count;
                     SelectedNode = null;
+                    RebuildVisibleNodesInternal();
                     if (updateSummary)
                     {
                         UpdateModeSummaryText();
                     }
+                }
+            });
+        }
+
+        public void RebuildVisibleNodes()
+        {
+            _dispatchToUi(() =>
+            {
+                lock (_stateLock)
+                {
+                    RebuildVisibleNodesInternal();
+                }
+            });
+        }
+
+        private void RebuildVisibleNodesInternal()
+        {
+            if (_suppressVisibleRebuild)
+            {
+                return;
+            }
+
+            foreach (var oldNode in _observedVisibleNodes)
+            {
+                oldNode.ExpansionChanged -= OnObservedNodeStructureChanged;
+                oldNode.ChildrenChanged -= OnObservedNodeStructureChanged;
+            }
+            _observedVisibleNodes.Clear();
+
+            var flat = new List<GameObjectNode>(Math.Max(Nodes.Count, 16));
+            var stack = new Stack<GameObjectNode>();
+            for (int i = Nodes.Count - 1; i >= 0; i--)
+            {
+                stack.Push(Nodes[i]);
+            }
+
+            while (stack.Count > 0)
+            {
+                var node = stack.Pop();
+                flat.Add(node);
+                if (_observedVisibleNodes.Add(node))
+                {
+                    node.ExpansionChanged += OnObservedNodeStructureChanged;
+                    node.ChildrenChanged += OnObservedNodeStructureChanged;
+                }
+
+                if (node.IsExpanded && node.ChildCount > 0)
+                {
+                    var children = node.Children;
+                    for (int c = children.Count - 1; c >= 0; c--)
+                    {
+                        stack.Push(children[c]);
+                    }
+                }
+            }
+
+            VisibleNodesRebuilding?.Invoke();
+            if (flat.Count == 0)
+            {
+                if (VisibleNodes.Count > 0)
+                {
+                    VisibleNodes.Clear();
+                }
+            }
+            else
+            {
+                VisibleNodes.ReplaceAll(flat);
+            }
+            VisibleNodesRebuilt?.Invoke();
+        }
+
+        private void OnObservedNodeStructureChanged(GameObjectNode _)
+        {
+            if (_suppressVisibleRebuild)
+            {
+                return;
+            }
+
+            _dispatchToUi(() =>
+            {
+                lock (_stateLock)
+                {
+                    RebuildVisibleNodesInternal();
                 }
             });
         }
@@ -778,7 +875,16 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
 
                     var node = matches[targetIndex];
-                    node.ExpandAncestors();
+                    _suppressVisibleRebuild = true;
+                    try
+                    {
+                        node.ExpandAncestors();
+                    }
+                    finally
+                    {
+                        _suppressVisibleRebuild = false;
+                    }
+                    RebuildVisibleNodesInternal();
                     CurrentMatchNode = node;
                     SelectedNode = node;
                     CurrentMatchIndex = targetIndex + 1;
@@ -818,7 +924,16 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (expandAncestors)
             {
-                node.ExpandAncestors();
+                _suppressVisibleRebuild = true;
+                try
+                {
+                    node.ExpandAncestors();
+                }
+                finally
+                {
+                    _suppressVisibleRebuild = false;
+                }
+                RebuildVisibleNodes();
             }
 
             SelectedNode = node;
@@ -833,7 +948,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            item.TreeNode.ExpandAncestors();
+            _suppressVisibleRebuild = true;
+            try
+            {
+                item.TreeNode.ExpandAncestors();
+            }
+            finally
+            {
+                _suppressVisibleRebuild = false;
+            }
+            RebuildVisibleNodes();
             SelectedNode = item.TreeNode;
             return true;
         }
@@ -854,31 +978,40 @@ namespace AssetStudio.Avalonia.ViewModels
 
             const int maxNodesToExpand = 2000;
             var expanded = 0;
-            var stack = new Stack<GameObjectNode>();
-            stack.Push(root);
-            while (stack.Count > 0 && expanded < maxNodesToExpand)
+            _suppressVisibleRebuild = true;
+            try
             {
-                var current = stack.Pop();
-                if (current.IsPlaceholder)
+                var stack = new Stack<GameObjectNode>();
+                stack.Push(root);
+                while (stack.Count > 0 && expanded < maxNodesToExpand)
                 {
-                    continue;
-                }
-
-                if (current.ChildCount > 0)
-                {
-                    current.IsExpanded = true;
-                    expanded++;
-                    var children = current.Children;
-                    for (var i = children.Count - 1; i >= 0; i--)
+                    var current = stack.Pop();
+                    if (current.IsPlaceholder)
                     {
-                        var child = children[i];
-                        if (!child.IsPlaceholder && (!child.IsLazySceneRoot || child.IsSceneLoaded))
+                        continue;
+                    }
+
+                    if (current.ChildCount > 0)
+                    {
+                        current.IsExpanded = true;
+                        expanded++;
+                        var children = current.Children;
+                        for (var i = children.Count - 1; i >= 0; i--)
                         {
-                            stack.Push(child);
+                            var child = children[i];
+                            if (!child.IsPlaceholder && (!child.IsLazySceneRoot || child.IsSceneLoaded))
+                            {
+                                stack.Push(child);
+                            }
                         }
                     }
                 }
             }
+            finally
+            {
+                _suppressVisibleRebuild = false;
+            }
+            RebuildVisibleNodes();
         }
 
         public void CollapseSelectedSubtree()
@@ -889,18 +1022,27 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var stack = new Stack<GameObjectNode>();
-            stack.Push(root);
-            while (stack.Count > 0)
+            _suppressVisibleRebuild = true;
+            try
             {
-                var current = stack.Pop();
-                current.IsExpanded = false;
-                var children = current.Children;
-                for (var i = 0; i < children.Count; i++)
+                var stack = new Stack<GameObjectNode>();
+                stack.Push(root);
+                while (stack.Count > 0)
                 {
-                    stack.Push(children[i]);
+                    var current = stack.Pop();
+                    current.IsExpanded = false;
+                    var children = current.Children;
+                    for (var i = 0; i < children.Count; i++)
+                    {
+                        stack.Push(children[i]);
+                    }
                 }
             }
+            finally
+            {
+                _suppressVisibleRebuild = false;
+            }
+            RebuildVisibleNodes();
         }
 
         public void InvalidateSearchCache()
@@ -963,6 +1105,17 @@ namespace AssetStudio.Avalonia.ViewModels
                         Nodes.Clear();
                     }
 
+                    foreach (var oldNode in _observedVisibleNodes)
+                    {
+                        oldNode.ExpansionChanged -= OnObservedNodeStructureChanged;
+                        oldNode.ChildrenChanged -= OnObservedNodeStructureChanged;
+                    }
+                    _observedVisibleNodes.Clear();
+                    if (VisibleNodes.Count > 0)
+                    {
+                        VisibleNodes.Clear();
+                    }
+
                     if (ContainerNodes.Count > 0)
                     {
                         ContainerNodes.Clear();
@@ -1013,6 +1166,20 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             return ExportSelectedSceneHandlerAsync != null
                 ? ExportSelectedSceneHandlerAsync(_selectedNode)
+                : Task.CompletedTask;
+        }
+
+        private Task ExecutePreviewSelectedScene3DAsync()
+        {
+            return PreviewSelectedScene3DHandlerAsync != null
+                ? PreviewSelectedScene3DHandlerAsync(_selectedNode, true)
+                : Task.CompletedTask;
+        }
+
+        private Task ExecutePreviewSelectedSubtree3DAsync()
+        {
+            return PreviewSelectedScene3DHandlerAsync != null
+                ? PreviewSelectedScene3DHandlerAsync(_selectedNode, false)
                 : Task.CompletedTask;
         }
 

@@ -1,7 +1,9 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
@@ -29,6 +31,9 @@ public partial class MainWindow
     private bool _lazySceneHierarchyPendingRefresh;
     private long _lazySceneHierarchyLoadedSessionId = -1;
     private int _lazySceneHierarchyFullScanIndexCount = -1;
+    private Vector? _savedSceneTreeScrollOffset;
+    private GameObjectNode? _savedSceneTreeSelectedNode;
+    private bool _suppressSceneTreeSelectionChanged;
 
     private void LeftTabControl_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -80,9 +85,68 @@ public partial class MainWindow
         SceneHierarchy.ExpandLazySceneHandlerAsync = ExpandLazySceneNodeAsync;
         SceneHierarchy.RefreshHandlerAsync = RefreshActiveSceneHierarchyModeAsync;
         SceneHierarchy.ExportSelectedSceneHandlerAsync = ExportSelectedSceneFromHierarchyAsync;
+        SceneHierarchy.PreviewSelectedScene3DHandlerAsync = PreviewSceneHierarchyNodeIn3DAsync;
         SceneHierarchy.ShowContainerAssetInListHandlerAsync = ShowContainerLeafInAssetListAsync;
         SceneHierarchy.CopyContainerPathHandlerAsync = CopyContainerNodePathAsync;
         SceneHierarchy.ExportContainerAssetHandlerAsync = ExportContainerLeafAssetAsync;
+        SceneHierarchy.VisibleNodesRebuilding += OnSceneHierarchyVisibleNodesRebuilding;
+        SceneHierarchy.VisibleNodesRebuilt += OnSceneHierarchyVisibleNodesRebuilt;
+    }
+
+    private void OnSceneHierarchyVisibleNodesRebuilding()
+    {
+        if (IsWindowClosingOrClosed || SceneTreeView == null)
+        {
+            return;
+        }
+
+        _savedSceneTreeSelectedNode = SceneTreeView.SelectedItem as GameObjectNode;
+        var scrollViewer = SceneTreeView.FindDescendantOfType<ScrollViewer>();
+        _savedSceneTreeScrollOffset = scrollViewer?.Offset;
+        _suppressSceneTreeSelectionChanged = true;
+    }
+
+    private void OnSceneHierarchyVisibleNodesRebuilt()
+    {
+        if (IsWindowClosingOrClosed || SceneTreeView == null)
+        {
+            _suppressSceneTreeSelectionChanged = false;
+            return;
+        }
+
+        var savedOffset = _savedSceneTreeScrollOffset;
+        var savedSelection = _savedSceneTreeSelectedNode;
+        _savedSceneTreeScrollOffset = null;
+        _savedSceneTreeSelectedNode = null;
+
+        try
+        {
+            if (savedSelection != null && SceneHierarchy.VisibleNodes.Contains(savedSelection))
+            {
+                SceneTreeView.SelectedItem = savedSelection;
+            }
+        }
+        finally
+        {
+            _suppressSceneTreeSelectionChanged = false;
+        }
+
+        if (savedOffset.HasValue)
+        {
+            var targetOffset = savedOffset.Value;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsWindowClosingOrClosed || SceneTreeView == null)
+                {
+                    return;
+                }
+                var sv = SceneTreeView.FindDescendantOfType<ScrollViewer>();
+                if (sv != null)
+                {
+                    sv.Offset = new Vector(targetOffset.X, Math.Min(targetOffset.Y, sv.ScrollBarMaximum.Y));
+                }
+            }, DispatcherPriority.Render);
+        }
     }
 
     private void CancelLazySceneHierarchyOperations()
@@ -148,7 +212,7 @@ public partial class MainWindow
         _containersIndexAssetCount = -1;
         SceneHierarchy.SetEagerSceneRoots(eagerRoots);
         SceneHierarchy.CanRefresh = eagerRoots.Count > 0 || _eagerExportableAssets.Count > 0;
-        SceneTreeView.ItemsSource = SceneHierarchy.Nodes;
+        SceneTreeView.ItemsSource = SceneHierarchy.VisibleNodes;
 
         if (SceneHierarchy.IsContainersMode)
         {
@@ -254,9 +318,9 @@ public partial class MainWindow
 
                 SceneHierarchy.SetLazySceneRoots(lazyRoots, realGeometryCount);
                 SceneHierarchy.CanRefresh = assetsManager.ProjectIndex.Count > 0 || lazyRoots.Count > 0;
-                if (!ReferenceEquals(SceneTreeView.ItemsSource, SceneHierarchy.Nodes))
+                if (!ReferenceEquals(SceneTreeView.ItemsSource, SceneHierarchy.VisibleNodes))
                 {
-                    SceneTreeView.ItemsSource = SceneHierarchy.Nodes;
+                    SceneTreeView.ItemsSource = SceneHierarchy.VisibleNodes;
                 }
 
                 if (markSessionLoaded)
@@ -523,7 +587,7 @@ public partial class MainWindow
         }
         else
         {
-            SceneTreeView.ItemsSource = SceneHierarchy.Nodes;
+            SceneTreeView.ItemsSource = SceneHierarchy.VisibleNodes;
             SceneHierarchy.UpdateModeSummaryText();
         }
     }
@@ -769,6 +833,7 @@ public partial class MainWindow
         }
 
         SceneTreeView.SelectedItem = selectedNode;
+        SceneTreeView.ScrollIntoView(selectedNode);
         StatusStripUpdate(SceneHierarchy.SearchStatusText);
     }
 
@@ -787,7 +852,7 @@ public partial class MainWindow
 
     private void SceneTreeView_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (IsWindowClosingOrClosed)
+        if (IsWindowClosingOrClosed || _suppressSceneTreeSelectionChanged)
         {
             return;
         }
@@ -1092,6 +1157,8 @@ public partial class MainWindow
                         RightTabControl.SelectedIndex = 0;
                     }
 
+                    ClearScene3DAndLive2DPreviewState();
+
                     TextPreviewBox.IsVisible = false;
                     if (ImagePreviewBox != null)
                     {
@@ -1142,6 +1209,10 @@ public partial class MainWindow
         SceneHierarchy.SetActiveMode(SceneHierarchyViewMode.Scenes);
         LeftTabControl.SelectedIndex = 0;
         SceneTreeView.SelectedItem = SceneHierarchy.SelectedNode;
+        if (SceneHierarchy.SelectedNode != null)
+        {
+            SceneTreeView.ScrollIntoView(SceneHierarchy.SelectedNode);
+        }
         SceneTreeView.Focus();
     }
 

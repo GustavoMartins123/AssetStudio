@@ -24,11 +24,33 @@ public class GameObjectNode : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public event Action<GameObjectNode>? Expanded;
+    public event Action<GameObjectNode>? ExpansionChanged;
+    public event Action<GameObjectNode>? ChildrenChanged;
 
     public string Name { get; set; } = string.Empty;
     public GameObject? GameObject { get; set; }
     public GameObjectNode? Parent { get; private set; }
     public LazySceneDescriptor? LazyScene { get; set; }
+
+    public int Depth
+    {
+        get
+        {
+            int d = 0;
+            var p = Parent;
+            while (p != null && d < 128)
+            {
+                d++;
+                p = p.Parent;
+            }
+            return d;
+        }
+    }
+
+    public double IndentWidth => Depth * 16.0;
+    public bool HasExpandableChildren => ChildCount > 0 || (IsLazySceneRoot && !IsSceneLoaded);
+    public bool ShowExpanderSpacer => !HasExpandableChildren;
+    public string ExpandGlyph => IsExpanded ? "▾" : "▸";
 
     public IReadOnlyList<GameObjectNode> Children => (IReadOnlyList<GameObjectNode>?)observableChildren ?? children ?? EmptyChildren;
     public int ChildCount => observableChildren?.Count ?? children?.Count ?? 0;
@@ -136,10 +158,12 @@ public class GameObjectNode : INotifyPropertyChanged
         {
             if (!SetFlag(FlagIsExpanded, value)) return;
             OnPropertyChanged(nameof(IsExpanded));
+            OnPropertyChanged(nameof(ExpandGlyph));
             if (value)
             {
                 Expanded?.Invoke(this);
             }
+            ExpansionChanged?.Invoke(this);
         }
     }
 
@@ -198,6 +222,9 @@ public class GameObjectNode : INotifyPropertyChanged
         {
             observableChildren.ReplaceAll(newChildren);
             OnPropertyChanged(nameof(ChildCount));
+            OnPropertyChanged(nameof(HasExpandableChildren));
+            OnPropertyChanged(nameof(ShowExpanderSpacer));
+            ChildrenChanged?.Invoke(this);
             return;
         }
 
@@ -205,6 +232,9 @@ public class GameObjectNode : INotifyPropertyChanged
         children = null;
         OnPropertyChanged(nameof(Children));
         OnPropertyChanged(nameof(ChildCount));
+        OnPropertyChanged(nameof(HasExpandableChildren));
+        OnPropertyChanged(nameof(ShowExpanderSpacer));
+        ChildrenChanged?.Invoke(this);
     }
 
     public void ExpandAncestors()

@@ -782,6 +782,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        ClearScene3DAndLive2DPreviewState();
+        PreviewSession.ClearGameObjectInspector();
+
         TextPreviewBox.IsVisible = false;
         TextPreviewBox.FontFamily = global::Avalonia.Media.FontFamily.Default;
         TextPreviewBox.FontSize = 14;
