@@ -105,6 +105,9 @@ namespace AssetStudio.CLI
             if (string.Equals(command, "edit-text", StringComparison.OrdinalIgnoreCase))
                 return CliTextEditing.Run(subArgs, stdout, stderr, cancellationToken);
 
+            if (string.Equals(command, "export-live2d", StringComparison.OrdinalIgnoreCase))
+                return CliLive2DExport.Run(subArgs, stdout, stderr, cancellationToken);
+
             if (!CliDecryption.TryExtractOptions(subArgs, stderr, out string[] remaining, out DecryptionOptions decryptionOptions))
             {
                 return ExitInvalidArguments;
@@ -1490,6 +1493,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("AssetStudio.CLI - Headless Unity asset inspection & export tool");
             writer.WriteLine("Usage:");
             writer.WriteLine($"  AssetStudio.CLI {CliTextEditing.Usage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
             writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv]");
             writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <substring>] [--format text|json|jsonl|csv]");
