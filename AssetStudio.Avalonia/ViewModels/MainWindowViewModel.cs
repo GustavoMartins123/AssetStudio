@@ -45,9 +45,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? ExportCurrentTextureHdrTiffAsync { get; set; }
         public Func<Task>? ExportSelectedSpriteAtlasMetadataAsync { get; set; }
         public Func<Task>? ExportLive2DModelsAsync { get; set; }
+        public Func<Task>? OpenFullScene3DPreviewAsync { get; set; }
+        public Func<Task>? OpenLive2DInteractivePreviewAsync { get; set; }
         public Func<Task>? EditSelectedTextAssetCopyAsync { get; set; }
         public Func<Task>? EditSelectedTexture2DCopyAsync { get; set; }
         public Func<Task>? EditSelectedMonoBehaviourCopyAsync { get; set; }
+        public Func<Task>? EditSelectedMeshCopyAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -158,9 +161,12 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportCurrentTextureHdrTiffAsync = null;
             ExportSelectedSpriteAtlasMetadataAsync = null;
             ExportLive2DModelsAsync = null;
+            OpenFullScene3DPreviewAsync = null;
+            OpenLive2DInteractivePreviewAsync = null;
             EditSelectedTextAssetCopyAsync = null;
             EditSelectedTexture2DCopyAsync = null;
             EditSelectedMonoBehaviourCopyAsync = null;
+            EditSelectedMeshCopyAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -277,6 +283,8 @@ namespace AssetStudio.Avalonia.ViewModels
             IndexingProgress = indexingProgress ?? new IndexingProgressViewModel();
             PreviewSession = previewSession ?? new PreviewSessionViewModel(effectiveDispatch);
             MeshPreview = meshPreview ?? new MeshPreviewViewModel(effectiveDispatch);
+            Scene3DPreview = new Scene3DPreviewViewModel();
+            Live2DPreview = new Live2DPreviewViewModel();
             Export = export ?? new ExportViewModel(effectiveDispatch);
             SceneHierarchy = sceneHierarchy ?? new SceneHierarchyViewModel(effectiveDispatch);
             ProjectSession = projectSession ?? new ProjectSessionViewModel(effectiveDispatch);
@@ -332,9 +340,12 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportCurrentTextureHdrTiffCommand = new AsyncRelayCommand(ExecuteExportCurrentTextureHdrTiffAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             ExportSelectedSpriteAtlasMetadataCommand = new AsyncRelayCommand(ExecuteExportSelectedSpriteAtlasMetadataAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             ExportLive2DModelsCommand = new AsyncRelayCommand(ExecuteExportLive2DModelsAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenFullScene3DPreviewCommand = new AsyncRelayCommand(ExecuteOpenFullScene3DPreviewAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenLive2DInteractivePreviewCommand = new AsyncRelayCommand(ExecuteOpenLive2DInteractivePreviewAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             EditSelectedTextAssetCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedTextAssetCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             EditSelectedTexture2DCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedTexture2DCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             EditSelectedMonoBehaviourCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedMonoBehaviourCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            EditSelectedMeshCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedMeshCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -489,6 +500,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public MeshPreviewViewModel MeshPreview { get; }
 
+        public Scene3DPreviewViewModel Scene3DPreview { get; }
+
+        public Live2DPreviewViewModel Live2DPreview { get; }
+
         public ExportViewModel Export { get; }
 
         public SceneHierarchyViewModel SceneHierarchy { get; }
@@ -533,9 +548,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand ExportCurrentTextureHdrTiffCommand { get; }
         public AsyncRelayCommand ExportSelectedSpriteAtlasMetadataCommand { get; }
         public AsyncRelayCommand ExportLive2DModelsCommand { get; }
+        public AsyncRelayCommand OpenFullScene3DPreviewCommand { get; }
+        public AsyncRelayCommand OpenLive2DInteractivePreviewCommand { get; }
         public AsyncRelayCommand EditSelectedTextAssetCopyCommand { get; }
         public AsyncRelayCommand EditSelectedTexture2DCopyCommand { get; }
         public AsyncRelayCommand EditSelectedMonoBehaviourCopyCommand { get; }
+        public AsyncRelayCommand EditSelectedMeshCopyCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1315,6 +1333,58 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 StatusText = $"Ready to create verified edited MonoBehaviour copy using: {files[0]}";
             }
+        }
+
+        private async Task ExecuteEditSelectedMeshCopyAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.EditSelectedMeshCopyAsync != null)
+            {
+                await CommandHandlers.EditSelectedMeshCopyAsync();
+                return;
+            }
+
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement GLB/glTF Mesh"));
+            if (files.Count > 0)
+            {
+                StatusText = $"Ready to reimport edited GLB/glTF mesh using: {files[0]}";
+            }
+        }
+
+        private async Task ExecuteOpenFullScene3DPreviewAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.OpenFullScene3DPreviewAsync != null)
+            {
+                await CommandHandlers.OpenFullScene3DPreviewAsync();
+                return;
+            }
+
+            StatusText = "Ready to open Full-Scene 3D Preview (Free Camera + Frustum Culling).";
+        }
+
+        private async Task ExecuteOpenLive2DInteractivePreviewAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.OpenLive2DInteractivePreviewAsync != null)
+            {
+                await CommandHandlers.OpenLive2DInteractivePreviewAsync();
+                return;
+            }
+
+            StatusText = "Ready to open Interactive Live2D Preview.";
         }
 
         private Task ExecuteExportAllAssetsAsync() =>
@@ -2132,6 +2202,8 @@ namespace AssetStudio.Avalonia.ViewModels
             PreviewSession.IsPreviewEnabled = Options.EnablePreview;
             PreviewSession.IsDisplayInfoEnabled = Options.DisplayInfo;
             MeshPreview.Reset();
+            Scene3DPreview.ClearScene();
+            Live2DPreview.IsActive = false;
             Export.Reset();
             SceneHierarchy.Reset();
             ProjectSession.ResetSession(keepSavedProjects);
@@ -2167,6 +2239,8 @@ namespace AssetStudio.Avalonia.ViewModels
             AssetList.Reset();
             IndexingProgress.Reset();
             MeshPreview.Reset();
+            Scene3DPreview.ClearScene();
+            Live2DPreview.Dispose();
             SceneHierarchy.Reset();
             ProjectSession.ResetSession();
             MediaPlayback.Reset();

@@ -235,6 +235,19 @@ namespace AssetStudio.Avalonia
                 float dy = (float)(mpos.Y - curPos.Y);
                 mpos = curPos;
 
+                if (IsFreeCameraActive)
+                {
+                    if (isLeft || isRight)
+                    {
+                        float sens = sceneFreeCamera.LookSensitivity;
+                        sceneFreeCamera.RotateLook(dx * sens, dy * sens);
+                        activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                        RequestNextFrameRendering();
+                    }
+                    e.Handled = true;
+                    return;
+                }
+
                 if (isLeft)
                 {
                     dx *= 0.01f;
@@ -263,6 +276,18 @@ namespace AssetStudio.Avalonia
         {
             base.OnPointerWheelChanged(e);
             float delta = (float)e.Delta.Y;
+            if (IsFreeCameraActive)
+            {
+                float factor = delta > 0 ? 1.15f : 0.87f;
+                sceneFreeCamera.MoveSpeed = Math.Clamp(sceneFreeCamera.MoveSpeed * factor, 0.5f, 200f);
+                if (activeSceneViewModel != null)
+                {
+                    activeSceneViewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
+                }
+                RequestNextFrameRendering();
+                e.Handled = true;
+                return;
+            }
             viewMatrixData *= Matrix4.CreateScale(1 + delta * 0.1f);
             InvalidatePreviewCamera();
             e.Handled = true;
@@ -271,6 +296,54 @@ namespace AssetStudio.Avalonia
         protected override void OnKeyDown(KeyEventArgs e)
         {
             var isCtrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
+            if (!isCtrl && IsFreeCameraActive)
+            {
+                float boost = (e.KeyModifiers & KeyModifiers.Shift) != 0 ? 3.0f : 1.0f;
+                const float dt = 0.08f;
+                bool moved = true;
+                switch (e.Key)
+                {
+                    case Key.W:
+                    case Key.Up:
+                        sceneFreeCamera.Move(1f, 0f, 0f, dt, boost);
+                        break;
+                    case Key.S:
+                    case Key.Down:
+                        sceneFreeCamera.Move(-1f, 0f, 0f, dt, boost);
+                        break;
+                    case Key.D:
+                    case Key.Right:
+                        sceneFreeCamera.Move(0f, 1f, 0f, dt, boost);
+                        break;
+                    case Key.A:
+                    case Key.Left:
+                        sceneFreeCamera.Move(0f, -1f, 0f, dt, boost);
+                        break;
+                    case Key.E:
+                    case Key.Space:
+                        sceneFreeCamera.Move(0f, 0f, 1f, dt, boost);
+                        break;
+                    case Key.Q:
+                        sceneFreeCamera.Move(0f, 0f, -1f, dt, boost);
+                        break;
+                    case Key.R:
+                        ResetSceneFreeCamera();
+                        e.Handled = true;
+                        return;
+                    default:
+                        moved = false;
+                        break;
+                }
+
+                if (moved)
+                {
+                    activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                    RequestNextFrameRendering();
+                    e.Handled = true;
+                    return;
+                }
+            }
+
             if (!isCtrl)
             {
                 if (e.Key == Key.Left || e.Key == Key.A)

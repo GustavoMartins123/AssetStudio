@@ -144,6 +144,7 @@ public partial class MainWindow
         editTextAssetCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.TextAsset;
         editTexture2DCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.Texture2D;
         editMonoBehaviourCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.MonoBehaviour;
+        editMeshCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.Mesh;
         exportAnimatorWithSelectedAnimationClipMenuItem.IsVisible = hasModelWithClips;
         exportModelGroupFbxMenuItem.IsVisible = hasModelGroupTarget;
     }

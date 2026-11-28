@@ -58,6 +58,21 @@ namespace AssetStudio.Avalonia.Services
         UnityFsCompressionMode CompressionMode,
         AddressablesCatalogUpdateResult? CatalogUpdate = null);
 
+    public sealed record MeshEditCopyResult(
+        string EditedFilePath,
+        string BackupFilePath,
+        string? SidecarResSPath,
+        string OutputDirectory,
+        bool IsUnityFsBundle,
+        string? SerializedEntryName,
+        long PathId,
+        int VertexCount,
+        int TriangleCount,
+        int SubMeshCount,
+        bool IsStreamed,
+        UnityFsCompressionMode CompressionMode,
+        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+
     /// <summary>
     /// Pure (non-Avalonia) bridge service exposing core Live2D export and verified copy-editing
     /// workflows (TextAsset, Texture2D, MonoBehaviour, LZ4/LZ4HC UnityFS repacking, Addressables catalog CRC/size updates)
@@ -377,6 +392,97 @@ namespace AssetStudio.Avalonia.Services
                 SerializedEntryName: isBundle ? serializedEntryName : null,
                 PathId: pathId,
                 PatchedFieldCount: patches.Count,
+                CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
+                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+        }
+
+        public static MeshEditCopyResult CreateVerifiedMeshEditedCopy(
+            string sourceFilePath,
+            string? serializedEntryName,
+            long pathId,
+            string replacementGltfOrGlbPath,
+            string destinationRootDirectory,
+            int meshIndex = 0,
+            bool mergeAllMeshes = false,
+            bool? writeToStreamedResS = null,
+            UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+            string? catalogPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
+            if (string.IsNullOrWhiteSpace(replacementGltfOrGlbPath))
+            {
+                throw new ArgumentException("Replacement GLB/glTF path is required.", nameof(replacementGltfOrGlbPath));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string fullSource = Path.GetFullPath(sourceFilePath);
+            string fullDestinationRoot = Path.GetFullPath(destinationRootDirectory);
+            if (!File.Exists(fullSource)) throw new FileNotFoundException($"Source file not found: '{fullSource}'.", fullSource);
+
+            Directory.CreateDirectory(fullDestinationRoot);
+            bool isBundle = ProbeIsUnityFsBundle(fullSource);
+            if (isBundle && string.IsNullOrWhiteSpace(serializedEntryName))
+            {
+                throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the Mesh.");
+            }
+
+            var spec = GltfMeshImporter.LoadFromFile(replacementGltfOrGlbPath, meshIndex, mergeAllMeshes, writeToStreamedResS);
+            string sourceFileName = Path.GetFileName(fullSource);
+            string outputDir = AllocateUniqueEditDirectory(fullDestinationRoot, "edited_mesh", sourceFileName, pathId);
+            string stagingDir = Path.Combine(fullDestinationRoot, $".assetstudio-edit-{Guid.NewGuid():N}");
+            string stagedEdited = Path.Combine(stagingDir, sourceFileName);
+            string stagedBackup = stagedEdited + ".bak";
+            Directory.CreateDirectory(stagingDir);
+
+            bool committed = false;
+            MeshEditResult editResult;
+            AddressablesCatalogUpdateResult? catalogResult = null;
+            try
+            {
+                CopyExactBackup(fullSource, stagedBackup);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                editResult = isBundle
+                    ? MeshEditor.WriteBundleEditedCopy(stagedBackup, serializedEntryName!, pathId, spec, stagedEdited, compression)
+                    : MeshEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
+
+                if (isBundle && !string.IsNullOrWhiteSpace(catalogPath) && File.Exists(catalogPath))
+                {
+                    string stagedCatalog = Path.Combine(stagingDir, Path.GetFileName(Path.GetFullPath(catalogPath)));
+                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(catalogPath, stagedEdited, stagedCatalog);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.Move(stagingDir, outputDir);
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+                }
+            }
+
+            string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string? finalSidecar = !isBundle && !string.IsNullOrEmpty(editResult.SidecarResSPath)
+                ? Path.Combine(outputDir, Path.GetFileName(editResult.SidecarResSPath))
+                : editResult.SidecarResSPath;
+
+            return new MeshEditCopyResult(
+                EditedFilePath: finalEdited,
+                BackupFilePath: finalEdited + ".bak",
+                SidecarResSPath: finalSidecar,
+                OutputDirectory: outputDir,
+                IsUnityFsBundle: isBundle,
+                SerializedEntryName: isBundle ? serializedEntryName : null,
+                PathId: pathId,
+                VertexCount: editResult.VertexCount,
+                TriangleCount: editResult.TriangleCount,
+                SubMeshCount: editResult.SubMeshCount,
+                IsStreamed: editResult.IsStreamed,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
                 CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
         }

@@ -496,6 +496,8 @@ namespace AssetStudio
         public Vector3 m_Center;
         public Vector3 m_Extent;
 
+        public AABB() { }
+
         public AABB(ObjectReader reader)
         {
             m_Center = reader.ReadVector3();
@@ -790,6 +792,11 @@ namespace AssetStudio
         public float m_BeginTime;
         public float[] m_SampleArray;
 
+        public DenseClip()
+        {
+            m_SampleArray = Array.Empty<float>();
+        }
+
         public DenseClip(ObjectReader reader)
         {
             m_FrameCount = reader.ReadInt32();
@@ -866,6 +873,9 @@ namespace AssetStudio
         public DenseClip m_DenseClip;
         public ConstantClip? m_ConstantClip;
         public ValueArrayConstant? m_Binding;
+        public TuanjieAclClipData? m_ACLClip;
+        public TuanjieAclDecodedClip? DecodedAclClip { get; private set; }
+        public string? AclDecodeDiagnostic { get; private set; }
 
         public Clip(ObjectReader reader)
         {
@@ -879,21 +889,64 @@ namespace AssetStudio
             if (reader.IsTuanjie)
             {
                 // Tuanjie ACLClip m_ACLClip
-                _ = reader.ReadUInt32(); // m_FrameCount
-                _ = reader.ReadUInt32(); // m_BoneCount
-                _ = reader.ReadSingle(); // m_SampleRate
-                _ = reader.ReadUInt32(); // m_CurveCount
-                _ = reader.ReadSingle(); // m_BeginTime
-                _ = reader.ReadUInt8Array(); // m_Tracks
+                uint aclFrameCount = reader.ReadUInt32();
+                uint aclBoneCount = reader.ReadUInt32();
+                float aclSampleRate = reader.ReadSingle();
+                uint aclCurveCount = reader.ReadUInt32();
+                float aclBeginTime = reader.ReadSingle();
+                byte[] aclTracks = reader.ReadUInt8Array();
                 reader.AlignStream();
-                _ = reader.ReadUInt32Array(); // m_ACLDecoderMap
-                _ = reader.ReadBoolean(); // m_UseACLFastSampleMode
+                uint[] aclDecoderMap = reader.ReadUInt32Array();
+                bool aclFastMode = reader.ReadBoolean();
                 reader.AlignStream();
+
+                if (aclTracks.Length > 0 || aclFrameCount > 0 || aclBoneCount > 0)
+                {
+                    m_ACLClip = new TuanjieAclClipData
+                    {
+                        FrameCount = aclFrameCount,
+                        BoneCount = aclBoneCount,
+                        SampleRate = aclSampleRate,
+                        CurveCount = aclCurveCount,
+                        BeginTime = aclBeginTime,
+                        Tracks = aclTracks,
+                        DecoderMap = aclDecoderMap,
+                        UseFastSampleMode = aclFastMode
+                    };
+                }
             }
             if (version[0] < 2018 || (version[0] == 2018 && version[1] < 3)) //2018.3 down
             {
                 m_Binding = new ValueArrayConstant(reader);
             }
+        }
+
+        public bool TryEnsureAclDecoded(SerializedFile? sourceFile = null)
+        {
+            if (DecodedAclClip != null)
+            {
+                return true;
+            }
+            if (m_ACLClip == null || !m_ACLClip.HasPayload)
+            {
+                return false;
+            }
+
+            if (TuanjieAclClipDecoder.TryDecodeToDenseClip(m_ACLClip, out var dense, out var decoded, out var diag, sourceFile)
+                && dense != null
+                && decoded != null)
+            {
+                DecodedAclClip = decoded;
+                AclDecodeDiagnostic = null;
+                if (m_DenseClip == null || m_DenseClip.m_FrameCount == 0 || m_DenseClip.m_SampleArray.Length == 0)
+                {
+                    m_DenseClip = dense;
+                }
+                return true;
+            }
+
+            AclDecodeDiagnostic = diag;
+            return false;
         }
 
         internal Clip(MuscleClipBlobReader reader)
@@ -1431,7 +1484,23 @@ namespace AssetStudio
             }
             if (reader.IsTuanjie)
             {
-                _ = new StreamingInfo(reader); // m_StreamingInfo
+                var streamingInfo = new StreamingInfo(reader); // m_StreamingInfo
+                if (m_MuscleClip?.m_Clip != null)
+                {
+                    if (m_MuscleClip.m_Clip.m_ACLClip != null)
+                    {
+                        m_MuscleClip.m_Clip.m_ACLClip.StreamingInfo = streamingInfo;
+                    }
+                    else if (!string.IsNullOrEmpty(streamingInfo.path) && streamingInfo.size > 0)
+                    {
+                        m_MuscleClip.m_Clip.m_ACLClip = new TuanjieAclClipData
+                        {
+                            SampleRate = m_SampleRate,
+                            StreamingInfo = streamingInfo
+                        };
+                    }
+                    m_MuscleClip.m_Clip.TryEnsureAclDecoded(assetsFile);
+                }
             }
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
             {

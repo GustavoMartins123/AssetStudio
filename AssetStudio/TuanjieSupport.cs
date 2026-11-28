@@ -26,7 +26,9 @@ namespace AssetStudio
         bool TypeTreeAndStrippedRead,
         bool StandardAssetsExport,
         bool UnityCnEncryptedBlocksSupported,
-        bool CustomTuanjieRenderClassesValidated);
+        bool CustomTuanjieRenderClassesValidated,
+        bool AclClipDecodingSupported = true,
+        bool VirtualGeometryDecodingSupported = true);
 
     /// <summary>
     /// Detects Tuanjie (Unity China fork) vs. standard Unity vs. unsupported engine variants

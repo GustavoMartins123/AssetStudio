@@ -160,6 +160,11 @@
                         <PathIcon Data="{StaticResource icon_cube}" Width="16" Height="16" />
                     </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="previewFullScene3DMenuItem" Header="Preview Entire Scene (3D Free Camera)..." Command="{Binding OpenFullScene3DPreviewCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_preview}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
                 <MenuItem x:Name="exportSelectedSubtreeGlbMenuItem" Header="Export Selected Subtree to .glb (Instanced)..." Command="{Binding ExportSelectedSubtreeGlbCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_cube}" Width="16" Height="16" />
@@ -266,6 +271,9 @@
                 <MenuItem x:Name="exportLive2DModelsMenuItem"
                           Header="Export Live2D Models (Cubism 3/4/5)..."
                           Command="{Binding ExportLive2DModelsCommand}" />
+                <MenuItem x:Name="previewLive2DInteractiveMenuItem"
+                          Header="Preview Live2D Model (Interactive)..."
+                          Command="{Binding OpenLive2DInteractivePreviewCommand}" />
                 <MenuItem x:Name="editTextAssetCopyMenuItem"
                           Header="Edit &amp; Repack Selected TextAsset Copy..."
                           Command="{Binding EditSelectedTextAssetCopyCommand}" />
@@ -275,6 +283,9 @@
                 <MenuItem x:Name="editMonoBehaviourCopyMenuItem"
                           Header="Edit &amp; Repack Selected MonoBehaviour Fields..."
                           Command="{Binding EditSelectedMonoBehaviourCopyCommand}" />
+                <MenuItem x:Name="editMeshCopyMenuItem"
+                          Header="Reimport .glb / .gltf into Selected Mesh Copy..."
+                          Command="{Binding EditSelectedMeshCopyCommand}" />
                 <Separator />
                 <MenuItem Header="Error log" Command="{Binding ExportErrorLogCommand}">
                     <MenuItem.Icon>
@@ -569,6 +580,7 @@
                                     <MenuItem x:Name="editTextAssetCopyContextMenuItem" Header="Edit &amp; Repack TextAsset Copy..." Command="{Binding EditSelectedTextAssetCopyCommand}" />
                                     <MenuItem x:Name="editTexture2DCopyContextMenuItem" Header="Edit &amp; Repack Texture2D Copy..." Command="{Binding EditSelectedTexture2DCopyCommand}" />
                                     <MenuItem x:Name="editMonoBehaviourCopyContextMenuItem" Header="Edit &amp; Repack MonoBehaviour Fields..." Command="{Binding EditSelectedMonoBehaviourCopyCommand}" />
+                                    <MenuItem x:Name="editMeshCopyContextMenuItem" Header="Reimport .glb / .gltf into Mesh Copy..." Command="{Binding EditSelectedMeshCopyCommand}" />
                                     <MenuItem x:Name="goToSceneHierarchyMenuItem" Header="Go to scene hierarchy" Command="{Binding GoToSceneHierarchyCommand}" />
                                     <MenuItem x:Name="showOriginalFileMenuItem" Header="Show original file" Command="{Binding ShowOriginalFileCommand}" />
                                 </ContextMenu>
@@ -1051,6 +1063,127 @@
                         <local:MeshPreviewControl x:Name="GLPreviewControl" IsVisible="False" Focusable="True"
                                                   IsMaterialShaderPreview="{Binding PreviewSession.ShaderPreview.IsActive}"
                                                   MaterialShaderFrame="{Binding PreviewSession.ShaderPreview.Frame}" />
+                        <!-- Full-Scene 3D Free Camera + Frustum Culling + Layer/Collider Overlay -->
+                        <Border x:Name="Scene3DControlsOverlay"
+                                Classes="overlay-panel"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Top"
+                                Margin="8,8,8,0"
+                                Padding="8,6"
+                                IsVisible="{Binding Scene3DPreview.IsSceneModeActive}">
+                            <StackPanel Spacing="4">
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Scene3DPreview.SceneTitle}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource AppOverlayTextBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                    <CheckBox Content="Free Cam (WASD+QE)" IsChecked="{Binding Scene3DPreview.IsFreeCameraEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
+                                    <CheckBox Content="Frustum Cull" IsChecked="{Binding Scene3DPreview.EnableFrustumCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
+                                    <CheckBox Content="Renderers" IsChecked="{Binding Scene3DPreview.ShowRenderers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
+                                    <CheckBox Content="Colliders" IsChecked="{Binding Scene3DPreview.ShowColliders, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
+                                    <CheckBox Content="Triggers" IsChecked="{Binding Scene3DPreview.ShowTriggers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
+                                    <CheckBox Content="Inactive" IsChecked="{Binding Scene3DPreview.ShowInactiveObjects, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,10,0" />
+                                    <TextBlock Text="{Binding Scene3DPreview.CameraSpeedText}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                    <Slider Width="80" Minimum="0.5" Maximum="100" Value="{Binding Scene3DPreview.CameraMoveSpeed, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                    <Button Content="Reset Cam" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ResetCameraCommand}" Margin="0,0,4,0" />
+                                    <Button Content="Close" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ExitSceneModeCommand}" />
+                                </WrapPanel>
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <ScrollViewer Grid.Column="0" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                        <ItemsControl ItemsSource="{Binding Scene3DPreview.LayerFilters}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <StackPanel Orientation="Horizontal" Spacing="6" />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:SceneLayerFilterItem" x:CompileBindings="True">
+                                                    <CheckBox Content="{Binding DisplayLabel, Mode=OneTime}" IsChecked="{Binding IsVisible, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="10" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </ScrollViewer>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Scene3DPreview.StatsSummaryText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding Scene3DPreview.CameraPositionText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                        <!-- Interactive Live2D Preview Panel -->
+                        <Border x:Name="Live2DPreviewPanel"
+                                Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                IsVisible="{Binding Live2DPreview.IsActive}">
+                            <Grid RowDefinitions="Auto,*,Auto" ColumnDefinitions="*,240">
+                                <Border Grid.Row="0" Grid.ColumnSpan="2" Classes="inspector-card" Margin="6,6,6,4" Padding="8,5">
+                                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="Live2D:" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                        <ComboBox Width="170" ItemsSource="{Binding Live2DPreview.ModelOptions}" SelectedItem="{Binding Live2DPreview.SelectedModelOption, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:Live2DChoiceOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock Text="Exp:" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ComboBox Width="120" ItemsSource="{Binding Live2DPreview.ExpressionOptions}" SelectedItem="{Binding Live2DPreview.SelectedExpressionOption, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:Live2DChoiceOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock Text="Motion:" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ComboBox Width="140" ItemsSource="{Binding Live2DPreview.MotionOptions}" SelectedItem="{Binding Live2DPreview.SelectedMotionOption, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:Live2DChoiceOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <Button Content="{Binding Live2DPreview.PlayPauseButtonText}" Height="24" Padding="8,1" Command="{Binding Live2DPreview.TogglePlayPauseCommand}" Margin="0,0,4,0" />
+                                        <CheckBox Content="Loop" IsChecked="{Binding Live2DPreview.IsLooping, Mode=TwoWay}" FontSize="11" Margin="0,0,6,0" />
+                                        <CheckBox Content="Gaze" IsChecked="{Binding Live2DPreview.EnableMouseGaze, Mode=TwoWay}" FontSize="11" Margin="0,0,6,0" />
+                                        <Button Content="Reset Pose" Height="24" Padding="7,1" FontSize="11" Command="{Binding Live2DPreview.ResetPoseCommand}" Margin="0,0,4,0" />
+                                        <Button Content="Reset View" Height="24" Padding="7,1" FontSize="11" Command="{Binding Live2DPreview.ResetViewCommand}" Margin="0,0,4,0" />
+                                        <Button Content="Close" Height="24" Padding="7,1" FontSize="11" Command="{Binding Live2DPreview.CloseLive2DPreviewCommand}" />
+                                    </WrapPanel>
+                                </Border>
+                                <Border x:Name="Live2DPreviewViewport"
+                                        Grid.Row="1"
+                                        Grid.Column="0"
+                                        Margin="6,0,4,4"
+                                        Background="#1C1F26"
+                                        CornerRadius="4"
+                                        ClipToBounds="True">
+                                    <Image x:Name="Live2DPreviewImage" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <Border Grid.Row="1" Grid.Column="1" Classes="inspector-card" Margin="0,0,6,4" Padding="6">
+                                    <Grid RowDefinitions="Auto,*">
+                                        <TextBlock Grid.Row="0" Text="Parameters" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4" />
+                                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                                            <ItemsControl ItemsSource="{Binding Live2DPreview.Parameters}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:Live2DParameterSliderItem" x:CompileBindings="True">
+                                                        <StackPanel Spacing="1" Margin="0,0,0,4">
+                                                            <Grid ColumnDefinitions="*,Auto">
+                                                                <TextBlock Grid.Column="0" Text="{Binding Id, Mode=OneTime}" FontSize="10" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Grid.Column="1" Text="{Binding ValueText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Opacity="0.8" />
+                                                            </Grid>
+                                                            <Slider Minimum="{Binding MinValue, Mode=OneTime}" Maximum="{Binding MaxValue, Mode=OneTime}" Value="{Binding Value, Mode=TwoWay}" Height="20" />
+                                                        </StackPanel>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </Grid>
+                                </Border>
+                                <Grid Grid.Row="2" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" Margin="8,2,8,6" ColumnSpacing="8">
+                                    <Slider Grid.Column="0" Minimum="0" Maximum="{Binding Live2DPreview.DurationSeconds}" Value="{Binding Live2DPreview.CurrentTimeSeconds, Mode=TwoWay}" IsEnabled="{Binding Live2DPreview.HasActiveMotionDuration}" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding Live2DPreview.TimeDisplayText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2" Text="{Binding Live2DPreview.StatusSummary}" FontSize="11" Opacity="0.8" VerticalAlignment="Center" />
+                                </Grid>
+                            </Grid>
+                        </Border>
                         <local:TextureGLPreviewControl x:Name="TextureGLPreview" IsVisible="False" Focusable="True" />
                         <Border x:Name="TextureArraySliceBar" Classes="overlay-panel" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,8,0,0" IsVisible="{Binding $parent[local:MainWindow].TextureArraySlice.IsVisible}">
                             <StackPanel Orientation="Horizontal" Spacing="6" Margin="8,4">

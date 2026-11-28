@@ -16,6 +16,9 @@ internal static class CliAssetEditing
     internal const string EditMonoBehaviourUsage =
         "edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--set ...] [--entry <serialized-entry>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
+    internal const string EditMeshUsage =
+        "edit-mesh <input> <path-id> <replacement-glb-or-gltf> <new-output-directory> [--mesh-index <n>] [--merge-meshes] [--entry <serialized-entry>] [--streamed|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+
     internal const string UpdateCatalogUsage =
         "update-catalog <catalog.json|catalog.bin> <bundle-file> <new-output-directory> [--bundle-name <name>] [--crc <uint32>]";
 
@@ -248,6 +251,129 @@ internal static class CliAssetEditing
         catch (Exception ex)
         {
             stderr.WriteLine($"MonoBehaviour edit failed: {ex.Message}");
+            return CliRunner.ExitRuntimeError;
+        }
+    }
+
+    internal static int RunEditMesh(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken token)
+    {
+        if (args.Length < 4 || !long.TryParse(args[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long pathId))
+            return CliRunner.InvalidArg(stderr, EditMeshUsage);
+
+        int meshIndex = 0;
+        bool mergeAllMeshes = false;
+        string? entry = null;
+        bool? writeToStreamed = null;
+        var compression = UnityFsCompressionMode.Lz4HC;
+        string? catalogPath = null;
+        string? bundleName = null;
+
+        for (int i = 4; i < args.Length; i++)
+        {
+            if (args[i] == "--mesh-index" && i + 1 < args.Length)
+            {
+                if (!int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out meshIndex) || meshIndex < 0)
+                    return CliRunner.InvalidArg(stderr, EditMeshUsage);
+            }
+            else if (args[i] == "--merge-meshes")
+            {
+                mergeAllMeshes = true;
+            }
+            else if (args[i] == "--entry" && i + 1 < args.Length)
+            {
+                entry = args[++i];
+            }
+            else if (args[i] == "--streamed")
+            {
+                writeToStreamed = true;
+            }
+            else if (args[i] == "--inline")
+            {
+                writeToStreamed = false;
+            }
+            else if (args[i] == "--compression" && i + 1 < args.Length)
+            {
+                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                    return CliRunner.InvalidArg(stderr, EditMeshUsage);
+            }
+            else if (args[i] == "--catalog" && i + 1 < args.Length)
+            {
+                catalogPath = args[++i];
+            }
+            else if (args[i] == "--bundle-name" && i + 1 < args.Length)
+            {
+                bundleName = args[++i];
+            }
+            else
+            {
+                return CliRunner.InvalidArg(stderr, EditMeshUsage);
+            }
+        }
+
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            string input = Path.GetFullPath(args[0]);
+            string glbPath = Path.GetFullPath(args[2]);
+            string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
+            PrepareOutputDirectoryParent(output, out string parent);
+
+            var spec = GltfMeshImporter.LoadFromFile(glbPath, meshIndex, mergeAllMeshes, writeToStreamed);
+            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
+            string fileName = Path.GetFileName(input);
+            string stagedEdited = Path.Combine(staging, fileName);
+            string stagedBackup = stagedEdited + ".bak";
+            Directory.CreateDirectory(staging);
+
+            bool committed = false;
+            MeshEditResult editResult;
+            AddressablesCatalogUpdateResult? catalogResult = null;
+            try
+            {
+                CopyExactBackup(input, stagedBackup);
+                token.ThrowIfCancellationRequested();
+
+                editResult = !string.IsNullOrWhiteSpace(entry)
+                    ? MeshEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, spec, stagedEdited, compression)
+                    : MeshEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
+
+                if (!string.IsNullOrWhiteSpace(catalogPath))
+                {
+                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
+                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
+                        catalogPath,
+                        stagedEdited,
+                        stagedCatalog,
+                        bundleNameMatch: bundleName);
+                }
+
+                token.ThrowIfCancellationRequested();
+                Directory.Move(staging, output);
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
+                }
+            }
+
+            stdout.WriteLine($"Edited Mesh PathID {pathId} ({editResult.VertexCount} verts, {editResult.TriangleCount} tris, {editResult.SubMeshCount} submesh(es), streamed={editResult.IsStreamed}) -> {Path.Combine(output, fileName)}");
+            if (catalogResult != null)
+            {
+                stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
+            }
+            return CliRunner.ExitSuccess;
+        }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Mesh edit cancelled.");
+            return CliRunner.ExitCancelled;
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine($"Mesh edit failed: {ex.Message}");
             return CliRunner.ExitRuntimeError;
         }
     }

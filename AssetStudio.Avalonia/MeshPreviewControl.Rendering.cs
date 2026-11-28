@@ -371,14 +371,21 @@ namespace AssetStudio.Avalonia
                 {
                     GL.BindVertexArray(vao);
 
-                    if (wireFrameMode == 0 || wireFrameMode == 2)
+                    if (isScene3DMode && sceneGpuBatches != null)
                     {
-                        RenderMeshSolidPass(indices);
+                        RenderFullScene3DPass();
                     }
-
-                    if (wireFrameMode == 1 || wireFrameMode == 2)
+                    else
                     {
-                        RenderWireframeOverlay(indices, useGreenWireframe: isAvatarMode && wireFrameMode == 1);
+                        if (wireFrameMode == 0 || wireFrameMode == 2)
+                        {
+                            RenderMeshSolidPass(indices);
+                        }
+
+                        if (wireFrameMode == 1 || wireFrameMode == 2)
+                        {
+                            RenderWireframeOverlay(indices, useGreenWireframe: isAvatarMode && wireFrameMode == 1);
+                        }
                     }
                 }
 

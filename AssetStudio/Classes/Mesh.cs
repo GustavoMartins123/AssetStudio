@@ -431,6 +431,8 @@ namespace AssetStudio
         public uint vertexCount;
         public AABB? localAABB;
 
+        public SubMesh() { }
+
         public SubMesh(ObjectReader reader)
         {
             var version = reader.version;
@@ -486,12 +488,14 @@ namespace AssetStudio
         public VertexData? m_VertexData;
         public CompressedMesh? m_CompressedMesh;
         public StreamingInfo? m_StreamData;
+        public TuanjieVirtualGeometryData? TuanjieVirtualGeometry { get; set; }
+        public TuanjieVirtualGeometryDecodedMesh? DecodedVirtualGeometry { get; private set; }
         private bool m_DataProcessed;
-        private readonly object m_ProcessLock = new object();
+        private object? m_ProcessLock = new object();
 
         public List<uint> m_Indices = new List<uint>();
 
-        private static void SkipTuanjieMeshExtraData(ObjectReader reader)
+        private static TuanjieVirtualGeometryData? ReadTuanjieMeshExtraData(ObjectReader reader)
         {
             // Tuanjie inserts GIFacetMesh, GISDFMesh, and SharedClusterData between m_KeepIndices and m_IndexFormat.
             // 1) GIFacetMesh: MinMaxAABB (24B) + bool m_doubleSide (aligned) + vector<GIFacetInfo> (52B each aligned)
@@ -527,28 +531,60 @@ namespace AssetStudio
             reader.AlignStream();
 
             // 3) SharedClusterData: int m_LightmapUseUV1 + rootClusterPage + hierarchyNodes (416B) + pageStreamingInfos (24B) + pageIndicesOfDependencies + streamableClusterPageSize
-            _ = reader.ReadInt32(); // m_LightmapUseUV1
+            int lightmapUseUV1 = reader.ReadInt32();
             int rootPageSize = reader.ReadInt32();
             reader.CheckArrayLength(rootPageSize);
-            reader.Position += rootPageSize;
+            byte[] rootClusterPage = rootPageSize > 0 ? reader.ReadBytes(rootPageSize) : Array.Empty<byte>();
             reader.AlignStream();
 
             int hierarchyNodeCount = reader.ReadInt32();
             reader.CheckArrayLength(hierarchyNodeCount);
-            reader.Position += (long)hierarchyNodeCount * 416;
+            var hierarchyNodes = hierarchyNodeCount > 0 ? new TuanjieVgHierarchyNode[hierarchyNodeCount] : Array.Empty<TuanjieVgHierarchyNode>();
+            for (int i = 0; i < hierarchyNodeCount; i++)
+            {
+                byte[] nodeBytes = reader.ReadBytes(TuanjieVirtualGeometryDecoder.HierarchyNodeByteSize);
+                hierarchyNodes[i] = TuanjieVirtualGeometryDecoder.ParseHierarchyNode(nodeBytes);
+            }
 
             int pageStreamingInfoCount = reader.ReadInt32();
             reader.CheckArrayLength(pageStreamingInfoCount);
-            reader.Position += (long)pageStreamingInfoCount * 24;
+            var pageInfos = pageStreamingInfoCount > 0 ? new TuanjieVgPageStreamingInfo[pageStreamingInfoCount] : Array.Empty<TuanjieVgPageStreamingInfo>();
+            for (int i = 0; i < pageStreamingInfoCount; i++)
+            {
+                byte[] infoBytes = reader.ReadBytes(TuanjieVirtualGeometryDecoder.PageStreamingInfoByteSize);
+                pageInfos[i] = TuanjieVirtualGeometryDecoder.ParsePageStreamingInfo(infoBytes);
+            }
 
             int depIndicesCount = reader.ReadInt32();
             reader.CheckArrayLength(depIndicesCount);
-            reader.Position += (long)depIndicesCount * 4;
+            uint[] depIndices = depIndicesCount > 0 ? reader.ReadUInt32Array(depIndicesCount) : Array.Empty<uint>();
 
             int streamableClusterSize = reader.ReadInt32();
             reader.CheckArrayLength(streamableClusterSize);
-            reader.Position += streamableClusterSize;
+            byte[] streamablePageData = streamableClusterSize > 0 ? reader.ReadBytes(streamableClusterSize) : Array.Empty<byte>();
             reader.AlignStream();
+
+            if (rootClusterPage.Length == 0
+                && hierarchyNodes.Length == 0
+                && pageInfos.Length == 0
+                && streamablePageData.Length == 0
+                && facetCount == 0
+                && lodCount == 0)
+            {
+                return null;
+            }
+
+            return new TuanjieVirtualGeometryData
+            {
+                LightmapUseUV1 = lightmapUseUV1 != 0,
+                RootClusterPage = rootClusterPage,
+                HierarchyNodes = hierarchyNodes,
+                PageStreamingInfos = pageInfos,
+                PageDependencyIndices = depIndices,
+                StreamableClusterPageData = streamablePageData,
+                FacetCount = facetCount,
+                SdfLodCount = lodCount
+            };
         }
 
         public bool HasDeclaredVertexData =>
@@ -556,7 +592,8 @@ namespace AssetStudio
             || (m_Vertices != null && m_Vertices.Length > 0)
             || (m_VertexData != null && m_VertexData.m_VertexCount > 0)
             || (m_StreamData != null && m_StreamData.size > 0 && !string.IsNullOrEmpty(m_StreamData.path))
-            || (m_CompressedMesh?.m_Vertices != null && m_CompressedMesh.m_Vertices.m_NumItems > 0);
+            || (m_CompressedMesh?.m_Vertices != null && m_CompressedMesh.m_Vertices.m_NumItems > 0)
+            || (TuanjieVirtualGeometry != null && TuanjieVirtualGeometry.HasClusterPages);
 
         public Mesh(ObjectReader reader) : base(reader)
         {
@@ -634,7 +671,7 @@ namespace AssetStudio
 
                 if (reader.IsTuanjie)
                 {
-                    SkipTuanjieMeshExtraData(reader);
+                    TuanjieVirtualGeometry = ReadTuanjieMeshExtraData(reader);
                 }
 
                 //Unity fixed it in 2017.3.1p1 and later versions
@@ -822,7 +859,8 @@ namespace AssetStudio
                 return;
             }
 
-            lock (m_ProcessLock)
+            var processLock = m_ProcessLock ??= new object();
+            lock (processLock)
             {
                 if (m_DataProcessed)
                 {
@@ -873,6 +911,42 @@ namespace AssetStudio
             }
 
             GetTriangles();
+
+            if (m_VertexCount == 0 && TuanjieVirtualGeometry != null && TuanjieVirtualGeometry.HasClusterPages)
+            {
+                byte[]? externalVgStream = null;
+                if (TuanjieVirtualGeometry.StreamableClusterPageData.Length == 0
+                    && !string.IsNullOrEmpty(m_StreamData?.path)
+                    && m_StreamData.size > 0)
+                {
+                    try
+                    {
+                        var rr = new ResourceReader(m_StreamData.path, assetsFile, m_StreamData.offset, m_StreamData.size);
+                        externalVgStream = rr.GetData();
+                    }
+                    catch
+                    {
+                        // Leave externalVgStream null so root cluster page can still be decoded.
+                    }
+                }
+
+                if (TuanjieVirtualGeometryDecoder.TryDecode(TuanjieVirtualGeometry, externalVgStream, out var decodedVg, out var vgDiag)
+                    && decodedVg != null
+                    && decodedVg.VertexCount > 0)
+                {
+                    DecodedVirtualGeometry = decodedVg;
+                    m_VertexCount = decodedVg.VertexCount;
+                    m_Vertices = decodedVg.Vertices;
+                    if (decodedVg.Normals.Length > 0) m_Normals = decodedVg.Normals;
+                    if (decodedVg.UV0.Length > 0) m_UV0 = decodedVg.UV0;
+                    m_Indices = new List<uint>(decodedVg.Indices);
+                    if (decodedVg.SubMeshes.Length > 0) m_SubMeshes = decodedVg.SubMeshes;
+                }
+                else
+                {
+                    TuanjieVirtualGeometry.Diagnostic = vgDiag;
+                }
+            }
         }
 
         private void ReadVertexData()

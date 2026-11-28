@@ -29,6 +29,7 @@ namespace AssetStudio.Avalonia
 
         private void SetMesh(Mesh m_Mesh, Vector2[]? uvs, List<byte[]?>? subMeshTextures, List<int>? subMeshTexWidths, List<int>? subMeshTexHeights, bool resetMaterialOverrides, int[]? subMeshTextureMap = null)
         {
+            ClearScene3DMode();
             ClearAvatarPreviewState();
             meshGroupPreviewSources = null;
             meshGroupPreviewSourceUvs = null;
@@ -170,6 +171,7 @@ namespace AssetStudio.Avalonia
 
         private void SetMeshGroup(IReadOnlyList<Mesh> meshes, IReadOnlyList<Vector2[]?>? uvs, IReadOnlyList<float[]?>? transforms, List<byte[]?>? subMeshTextures, List<int>? subMeshTexWidths, List<int>? subMeshTexHeights, bool resetMaterialOverrides, int[]? subMeshTextureMap = null)
         {
+            ClearScene3DMode();
             ClearAvatarPreviewState();
             meshPreviewSource = null;
             meshPreviewSourceUvs = null;

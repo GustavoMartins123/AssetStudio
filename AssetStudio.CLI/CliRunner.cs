@@ -111,6 +111,9 @@ namespace AssetStudio.CLI
             if (string.Equals(command, "edit-monobehaviour", StringComparison.OrdinalIgnoreCase))
                 return CliAssetEditing.RunEditMonoBehaviour(subArgs, stdout, stderr, cancellationToken);
 
+            if (string.Equals(command, "edit-mesh", StringComparison.OrdinalIgnoreCase))
+                return CliAssetEditing.RunEditMesh(subArgs, stdout, stderr, cancellationToken);
+
             if (string.Equals(command, "update-catalog", StringComparison.OrdinalIgnoreCase))
                 return CliAssetEditing.RunUpdateCatalog(subArgs, stdout, stderr, cancellationToken);
 
@@ -1540,6 +1543,7 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {CliTextEditing.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditTextureUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditMonoBehaviourUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditMeshUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.UpdateCatalogUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
