@@ -79,7 +79,8 @@ namespace AssetStudio
         public override IReadOnlyList<string> DefaultKeywords => _defaultKeywords;
         public override IReadOnlyList<ShaderPreviewSubShader> SubShaders { get; }
 
-        private sealed record Variant(SerializedSubProgram Program, SerializedProgramParameters? CommonParameters, string[] Keywords);
+        private sealed record Variant(uint BlobIndex, ShaderGpuProgramType ProgramType, int Tier, string[] Keywords,
+            SerializedProgramParameters? CommonParameters, SerializedSubProgram? LegacyProgram, uint? ParameterIndex);
         private sealed record ConstantBufferLayout(string Name, int Size, bool IsPartial, ShaderPreviewParameter[] Parameters);
         private sealed record EmbeddedBindings(IReadOnlyList<ConstantBufferLayout> Layouts, IReadOnlyList<(string Name, int Slot)> Buffers,
             IReadOnlyList<ShaderPreviewTextureBinding> Textures, IReadOnlyList<ShaderPreviewStructuredBufferBinding> StructuredBuffers)
@@ -104,7 +105,7 @@ namespace AssetStudio
             };
         }
 
-        private static ShaderPreviewPassDefinition ReadPass(SerializedPass source)
+        private ShaderPreviewPassDefinition ReadPass(SerializedPass source)
         {
             switch (source.m_Type)
             {
@@ -126,10 +127,35 @@ namespace AssetStudio
                 Variants(source.progGeometry, ShaderPreviewProgramKind.Geometry), Variants(source.progHull, ShaderPreviewProgramKind.Hull),
                 Variants(source.progDomain, ShaderPreviewProgramKind.Domain));
 
-            Variant[] Variants(SerializedProgram program, ShaderPreviewProgramKind kind) => program.m_SubPrograms
-                .Where(sub => IsDirect3D11Stage(sub.m_GpuProgramType, kind))
-                .Select(sub => new Variant(sub, program.m_CommonParameters,
-                    sub.m_KeywordIndices.Select(index => ReadNameIndex(names, index)).ToArray())).ToArray();
+            Variant[] Variants(SerializedProgram program, ShaderPreviewProgramKind kind)
+            {
+                if (_shader.version[0] != 7000)
+                    return program.m_SubPrograms.Where(sub => IsDirect3D11Stage(sub.m_GpuProgramType, kind))
+                        .Select(sub => new Variant(sub.m_BlobIndex, sub.m_GpuProgramType, sub.m_ShaderHardwareTier,
+                            sub.m_KeywordIndices.Select(index => ReadNameIndex(names, index)).ToArray(),
+                            program.m_CommonParameters, sub, null)).ToArray();
+
+                var variants = new List<Variant>();
+                var tiers = program.m_PlayerSubPrograms;
+                if (tiers.Length != program.m_ParameterBlobIndices.Length)
+                    throw new InvalidDataException("Shader player program and parameter tiers do not match.");
+                for (int tier = 0; tier < tiers.Length; tier++)
+                {
+                    var indices = program.m_ParameterBlobIndices[tier];
+                    if (tiers[tier].Length != indices.Length)
+                        throw new InvalidDataException("Shader player program and parameter counts do not match.");
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        var sub = tiers[tier][i];
+                        if (!IsDirect3D11Stage(sub.m_GpuProgramType, kind)) continue;
+                        var keywords = sub.m_KeywordIndices.Select(index => index < _form.m_KeywordNames.Length
+                            ? _form.m_KeywordNames[index] : throw new InvalidDataException($"Invalid player shader keyword index {index}.")).ToArray();
+                        variants.Add(new Variant(sub.m_BlobIndex, sub.m_GpuProgramType, tier, keywords,
+                            program.m_CommonParameters, null, indices[i]));
+                    }
+                }
+                return variants.ToArray();
+            }
         }
 
         private static Dictionary<string, string> ReadTags(SerializedTagMap tags) =>
@@ -173,7 +199,7 @@ namespace AssetStudio
             Variant SelectStage(ShaderPreviewProgramKind kind)
             {
                 var matches = MatchVariants(definition.GetVariants(kind), variant => variant.Keywords, enabledKeywords, pass, kind);
-                var eligible = matches.Where(variant => variant.Program.m_ShaderHardwareTier is 0 or PreviewHardwareTier).ToArray();
+                var eligible = matches.Where(variant => variant.Tier is 0 or PreviewHardwareTier).ToArray();
                 if (eligible.Length == 0)
                 {
                     throw new NotSupportedException($"Pass '{pass.DisplayName}' has no matching D3D11 {kind} program for hardware tier {PreviewHardwareTier}.");
@@ -236,11 +262,9 @@ namespace AssetStudio
             return bytes;
         }
 
-        private ShaderPreviewStage ReadStage(Variant variant, IReadOnlyDictionary<int, string> names)
+        private BinaryReader OpenEntry(uint index)
         {
-            var sub = variant.Program;
             var programs = _programs.Value;
-            uint index = sub.m_BlobIndex;
             if (index >= programs.EntryCount)
             {
                 throw new InvalidDataException($"Invalid serialized GPU program index {index}.");
@@ -259,7 +283,14 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid bounds for serialized GPU program {index}.");
             }
-            using var reader = new BinaryReader(new MemoryStream(bytes, entry.Offset, entry.Length, writable: false));
+            return new BinaryReader(new MemoryStream(bytes, entry.Offset, entry.Length, writable: false));
+        }
+
+        private ShaderPreviewStage ReadStage(Variant variant, IReadOnlyDictionary<int, string> names)
+        {
+            var sub = variant.LegacyProgram;
+            uint index = variant.BlobIndex;
+            using var reader = OpenEntry(index);
             var code = new ShaderSubProgram(reader);
             const int extendedHeaderBytes = 38;
             // Unity 2020.3 can store a larger Direct3D 11 header before the DXBC container.
@@ -269,33 +300,45 @@ namespace AssetStudio
                 [2, ..] => extendedHeaderBytes,
                 _ => throw new InvalidDataException($"GPU program {index} has an unsupported Direct3D 11 program header.")
             };
-            if (code.m_ProgramType != sub.m_GpuProgramType || code.m_ProgramCode.Length < prefixBytes + 32 ||
+            if (code.m_ProgramType != variant.ProgramType || code.m_ProgramCode.Length < prefixBytes + 32 ||
                 !code.m_ProgramCode.AsSpan(prefixBytes, 4).SequenceEqual("DXBC"u8))
             {
                 throw new InvalidDataException($"GPU program {index} does not contain the declared Direct3D 11 stage.");
             }
-            var specific = sub.m_Parameters;
+            var specific = sub?.m_Parameters;
             var common = variant.CommonParameters;
-            if ((specific == null) != (common == null))
+            if (variant.ParameterIndex.HasValue && common?.m_SpecializationConstantParams.Length > 0)
+                throw new NotSupportedException("The player shader requires specialization constants.");
+            if ((specific != null || variant.ParameterIndex.HasValue) != (common != null))
             {
                 throw new InvalidDataException("The stage has an incomplete common and per-variant parameter layout.");
             }
-            if (Parameters(sub.m_VectorParams, p => p.m_VectorParams).Any() ||
-                Parameters(sub.m_MatrixParams, p => p.m_MatrixParams).Any() ||
-                Parameters(sub.m_UAVParams, p => p.m_UAVParams).Any())
+            if (Parameters(sub?.m_VectorParams, p => p.m_VectorParams).Any() ||
+                Parameters(sub?.m_MatrixParams, p => p.m_MatrixParams).Any() ||
+                Parameters(sub?.m_UAVParams, p => p.m_UAVParams).Any())
             {
                 throw new NotSupportedException("The stage requires ungrouped constants or UAVs.");
             }
 
             string NameOf(int id) => ReadNameIndex(names, id);
-            var embedded = prefixBytes == extendedHeaderBytes ? ReadEmbeddedBindings(reader) : EmbeddedBindings.Empty;
-            var constants = Parameters(sub.m_ConstantBuffers, p => p.m_ConstantBuffers)
+            EmbeddedBindings embedded;
+            if (variant.ParameterIndex is uint parametersIndex)
+            {
+                ReadProgramChannels(reader);
+                if (reader.BaseStream.Position != reader.BaseStream.Length)
+                    throw new InvalidDataException("Unexpected data after the player program channels.");
+                using var parameters = OpenEntry(parametersIndex);
+                embedded = ReadPlayerBindings(parameters);
+            }
+            else
+                embedded = prefixBytes == extendedHeaderBytes ? ReadEmbeddedBindings(reader) : EmbeddedBindings.Empty;
+            var constants = Parameters(sub?.m_ConstantBuffers, p => p.m_ConstantBuffers)
                 .Select(ReadLayout).Concat(embedded.Layouts)
                 .GroupBy(layout => layout.Name, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
             var buffers = new List<ShaderPreviewBuffer>();
             var slots = new HashSet<int>();
-            var bindings = Parameters(sub.m_ConstantBufferBindings, p => p.m_ConstantBufferBindings)
+            var bindings = Parameters(sub?.m_ConstantBufferBindings, p => p.m_ConstantBufferBindings)
                 .Select(binding => (Name: NameOf(binding.m_NameIndex), Slot: binding.m_Index))
                 .Concat(embedded.Buffers).Distinct();
             foreach (var (name, slot) in bindings)
@@ -322,22 +365,22 @@ namespace AssetStudio
                 throw new InvalidDataException("The stage contains constants with no buffer binding.");
             }
 
-            var textures = Parameters(sub.m_TextureParams, p => p.m_TextureParams)
+            var textures = Parameters(sub?.m_TextureParams, p => p.m_TextureParams)
                 .Select(binding => ReadTextureBinding(NameOf(binding.m_NameIndex), binding.m_Index, binding.m_SamplerIndex, binding.m_Dim))
                 .Concat(embedded.Textures).Distinct().ToArray();
-            var samplers = Parameters(sub.m_Samplers, p => p.m_Samplers)
+            var samplers = Parameters(sub?.m_Samplers, p => p.m_Samplers)
                 .Select(binding => ReadInlineSampler(binding.sampler, binding.bindPoint)).Distinct().ToArray();
             return new ShaderPreviewStage(code.m_ProgramCode[prefixBytes..], buffers.ToArray(), textures)
             {
-                StructuredBuffers = Parameters(sub.m_BufferParams, p => p.m_BufferParams)
+                StructuredBuffers = Parameters(sub?.m_BufferParams, p => p.m_BufferParams)
                     .Select(binding => new ShaderPreviewStructuredBufferBinding(NameOf(binding.m_NameIndex), binding.m_Index))
                     .Concat(embedded.StructuredBuffers).Distinct().ToArray(),
                 InlineSamplers = samplers
             };
 
             // Unity 2020.3.2 and later share bindings across the variants of a stage.
-            IEnumerable<T> Parameters<T>(T[] legacy, Func<SerializedProgramParameters, T[]> select) =>
-                specific == null ? legacy : select(common!).Concat(select(specific));
+            IEnumerable<T> Parameters<T>(T[]? legacy, Func<SerializedProgramParameters, T[]> select) =>
+                common == null ? legacy! : specific == null ? select(common) : select(common).Concat(select(specific));
 
             ConstantBufferLayout ReadLayout(ConstantBuffer buffer)
             {
@@ -351,6 +394,79 @@ namespace AssetStudio
                     .Concat(buffer.m_VectorParams.Select(v => new ShaderPreviewParameter(NameOf(v.m_NameIndex), v.m_Type,
                         1, v.m_Dim, false, ReadArraySize(v.m_ArraySize), v.m_Index))).ToArray();
                 return new ConstantBufferLayout(name, buffer.m_Size, buffer.m_IsPartialCB, parameters);
+            }
+        }
+
+        private static EmbeddedBindings ReadPlayerBindings(BinaryReader reader)
+        {
+            int version = reader.ReadInt32();
+            if (version != 202609280)
+                throw new NotSupportedException($"Unsupported player shader parameter format {version}.");
+            RequireEmpty("ungrouped constants");
+            var layouts = new ConstantBufferLayout[ReadCount(reader, 64)];
+            for (int i = 0; i < layouts.Length; i++)
+            {
+                string name = ReadString(reader);
+                int size = ReadCount(reader, 65536);
+                var fields = new List<ShaderPreviewParameter>();
+                ReadFields(matrix: false);
+                ReadFields(matrix: true);
+                RequireEmpty("structured constants");
+                layouts[i] = new ConstantBufferLayout(name, size, true, fields.ToArray());
+
+                void ReadFields(bool matrix)
+                {
+                    int fieldCount = ReadCount(reader, 4096);
+                    for (int j = 0; j < fieldCount; j++)
+                    {
+                        string field = ReadString(reader);
+                        int dimension = reader.ReadInt32();
+                        if (dimension is < 1 or > 4)
+                            throw new NotSupportedException($"Unsupported player shader field layout {dimension} for '{field}'.");
+                        int count = ReadArraySize(ReadCount(reader, 4096));
+                        int offset = ReadCount(reader, size);
+                        int width = matrix ? dimension * 16 : dimension * sizeof(float);
+                        int stride = matrix ? width : 16;
+                        if (offset + (count - 1) * stride + width > size)
+                            throw new InvalidDataException($"Shader field '{field}' exceeds constant buffer '{name}'.");
+                        fields.Add(new ShaderPreviewParameter(field, 0, matrix ? dimension : 1, matrix ? 4 : dimension, matrix, count, offset));
+                    }
+                }
+            }
+            var textures = new ShaderPreviewTextureBinding[ReadCount(reader, 128)];
+            for (int i = 0; i < textures.Length; i++)
+            {
+                string name = ReadString(reader);
+                int slot = ReadBinding(0x30);
+                int sampler = ReadBinding(0x50);
+                int dimension = reader.ReadInt32();
+                if ((dimension & 1) != 0)
+                    throw new NotSupportedException($"Unsupported multisampled shader texture '{name}'.");
+                textures[i] = ReadTextureBinding(name, slot, sampler, dimension >> 1);
+            }
+            RequireEmpty("per-variant structured buffers");
+            var buffers = new (string Name, int Slot)[ReadCount(reader, 14)];
+            for (int i = 0; i < buffers.Length; i++)
+                buffers[i] = (ReadString(reader), ReadBinding(0));
+            RequireEmpty("per-variant UAVs");
+            RequireEmpty("per-variant samplers");
+            if (reader.BaseStream.Position != reader.BaseStream.Length)
+                throw new InvalidDataException("Unexpected data after player shader bindings.");
+            return new EmbeddedBindings(layouts, buffers, textures, []);
+
+            void RequireEmpty(string kind)
+            {
+                if (reader.ReadInt32() != 0)
+                    throw new NotSupportedException($"The shader uses unsupported {kind}.");
+            }
+
+            int ReadBinding(int kind)
+            {
+                uint encoded = reader.ReadUInt32();
+                int slot = reader.ReadInt32();
+                if ((encoded >> 24) != kind || reader.ReadUInt32() != 0)
+                    throw new NotSupportedException($"Unsupported player shader resource binding 0x{encoded:X8}.");
+                return slot;
             }
         }
 

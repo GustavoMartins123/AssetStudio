@@ -2,6 +2,7 @@
   "generator": "tools/unity-fixtures/generate.sh",
   "font": "Fira Code 5.002 (SIL Open Font License 1.1, see FONT-OFL.txt)",
   "files": [
+    { "path": "7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture", "unity": "7000.0.0a22", "target": "StandaloneWindows64", "build": "ChunkBasedCompression (LZ4)", "size": 318272, "sha256": "d1b851a6e0591d0db4ec4b87276bce2903d99fc228a48ed50add4f1da7d78934" },
     { "path": "6000.5/fixture/StandaloneWindows64/lz4/fixture", "unity": "6000.5.10f1", "target": "StandaloneWindows64", "build": "ChunkBasedCompression (LZ4)", "size": 334025, "sha256": "aa6c87c11e6293ad1c0aa7a041402828994057777ab6b5a86efbd85353235898" },
     { "path": "6000.5/fixture/StandaloneWindows64/lzma/fixture", "unity": "6000.5.10f1", "target": "StandaloneWindows64", "build": "None (LZMA)", "size": 207134, "sha256": "0c31db23ec5e59e8b6add5422ac9e9c2086fd039cfc20d8cc9234b1d4ee9c143" },
     { "path": "6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", "unity": "6000.5.10f1", "target": "StandaloneWindows64", "build": "UncompressedAssetBundle, DisableWriteTypeTree", "size": 559504, "sha256": "44d6fe55f5e13a0caad0d8664ea188efa0968c3950954c89c99f7b67a9cff6ca" },

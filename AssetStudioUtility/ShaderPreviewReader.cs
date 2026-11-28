@@ -23,7 +23,7 @@ namespace AssetStudio
         public static bool SupportsVersion(int[] version) => version is [5, 3, ..] || SupportsSerializedVersion(version);
 
         private static bool SupportsSerializedVersion(int[] version) =>
-            version is [2017, 4, ..] or [2018, 2, ..] or [2019, 3, ..] or [2020, 3, ..];
+            version is [2017, 4, ..] or [2018, 2, ..] or [2019, 3, ..] or [2020, 3, ..] or [7000, 0, 0, ..];
 
         public static ShaderPreviewReader Read(Shader shader)
         {
@@ -32,7 +32,7 @@ namespace AssetStudio
             {
                 [5, 3, ..] => LegacyShaderPreview.Read(shader),
                 _ when SupportsSerializedVersion(shader.version) => new SerializedShaderPreview(shader),
-                _ => throw new NotSupportedException("Shader preview supports Unity 5.3, 2017.4, 2018.2, 2019.3 and 2020.3 Built-in shaders compiled for Direct3D 11.")
+                _ => throw new NotSupportedException($"Unsupported Unity version {string.Join(".", shader.version)} for Direct3D 11 shader preview.")
             };
         }
 

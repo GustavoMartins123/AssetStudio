@@ -7,14 +7,56 @@ namespace AssetStudio
 {
     public sealed class Texture2DArrayConverter
     {
-        private readonly Texture2DArray _array;
+        private readonly Texture source;
+        private readonly ResourceReader data;
+        private readonly long dataSize;
+        public int Width { get; }
+        public int Height { get; }
+        public int SliceCount { get; }
+        public int MipCount { get; }
+        public TextureFormat Format { get; }
+        public bool IsFormatSupported { get; }
+        public bool IsTruncated { get; }
+        public bool IsCubemap => source is Cubemap;
 
         public Texture2DArrayConverter(Texture2DArray texture2DArray)
         {
-            _array = texture2DArray ?? throw new ArgumentNullException(nameof(texture2DArray));
+            ArgumentNullException.ThrowIfNull(texture2DArray);
+            source = texture2DArray;
+            data = texture2DArray.image_data;
+            dataSize = texture2DArray.m_DataSize;
+            Width = texture2DArray.m_Width;
+            Height = texture2DArray.m_Height;
+            SliceCount = Math.Max(0, texture2DArray.m_Depth);
+            MipCount = texture2DArray.m_MipCount;
+            Format = texture2DArray.m_TextureFormat;
+            IsFormatSupported = texture2DArray.IsFormatSupported;
+            IsTruncated = texture2DArray.IsTruncated;
         }
 
-        public int SliceCount => Math.Max(0, _array.m_Depth);
+        private Texture2DArrayConverter(Cubemap cubemap)
+        {
+            source = cubemap;
+            var image = cubemap.Image;
+            data = image.image_data;
+            Width = image.m_Width;
+            Height = image.m_Height;
+            SliceCount = 6;
+            MipCount = image.m_MipCount;
+            Format = image.m_TextureFormat;
+            IsFormatSupported = Texture2DConverter.IsSupportedFormat(Format);
+            long faceBytes = ComputeMipChainSize(Format, Width, Height, Math.Max(1, MipCount));
+            dataSize = checked(faceBytes * SliceCount);
+            IsTruncated = image.m_ImageCount != SliceCount || Width != Height || data.Size != dataSize;
+        }
+
+        public static Texture2DArrayConverter FromCubemap(Cubemap cubemap) => new(cubemap);
+
+        private static readonly string[] CubeFaces = ["PositiveX", "NegativeX", "PositiveY", "NegativeY", "PositiveZ", "NegativeZ"];
+
+        public string GetSliceName(string name, int slice) => IsCubemap
+            ? $"{name}_{CubeFaces[slice]}"
+            : FormattableString.Invariant($"{name}_slice{slice:D3}");
 
         public SKBitmap? ConvertSliceToImage(int sliceIndex, bool flip = true)
         {
@@ -23,19 +65,19 @@ namespace AssetStudio
                 return null;
             }
 
-            if (sliceIndex < 0 || sliceIndex >= _array.m_Depth)
+            if (sliceIndex < 0 || sliceIndex >= SliceCount)
             {
                 return null;
             }
 
             try
             {
-                using var session = _array.image_data.OpenReadSession();
+                using var session = data.OpenReadSession();
                 return DecodeSingleSlice(session, sliceIndex, totalBytes, sliceStride, mip0Bytes, outputSize, flip);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
             {
-                Logger.Warning($"Failed to decode Texture2DArray '{_array.m_Name}' slice {sliceIndex}: {ex.Message}");
+                Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}' slice {sliceIndex}: {ex.Message}");
                 return null;
             }
         }
@@ -50,9 +92,9 @@ namespace AssetStudio
 
             try
             {
-                using var session = _array.image_data.OpenReadSession();
-                results.EnsureCapacity(_array.m_Depth);
-                for (int slice = 0; slice < _array.m_Depth; slice++)
+                using var session = data.OpenReadSession();
+                results.EnsureCapacity(SliceCount);
+                for (int slice = 0; slice < SliceCount; slice++)
                 {
                     var bitmap = DecodeSingleSlice(session, slice, totalBytes, sliceStride, mip0Bytes, outputSize, flip);
                     if (bitmap != null)
@@ -63,7 +105,7 @@ namespace AssetStudio
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException)
             {
-                Logger.Warning($"Failed to decode Texture2DArray '{_array.m_Name}': {ex.Message}");
+                Logger.Warning($"Failed to decode Texture2DArray '{source.m_Name}': {ex.Message}");
             }
 
             return results;
@@ -76,52 +118,52 @@ namespace AssetStudio
             mip0Bytes = 0;
             outputSize = 0;
 
-            if (_array.IsTruncated || !_array.IsFormatSupported)
+            if (IsTruncated || !IsFormatSupported)
             {
                 return false;
             }
 
-            if (_array.m_Width <= 0 || _array.m_Height <= 0 || _array.m_Depth <= 0)
+            if (Width <= 0 || Height <= 0 || SliceCount <= 0)
             {
                 return false;
             }
 
-            if (!Texture2DConverter.IsSupportedFormat(_array.m_TextureFormat))
+            if (!Texture2DConverter.IsSupportedFormat(Format))
             {
                 return false;
             }
 
-            outputSize = (long)_array.m_Width * _array.m_Height * 4L;
+            outputSize = (long)Width * Height * 4L;
             if (outputSize <= 0 || outputSize > int.MaxValue)
             {
                 return false;
             }
 
-            totalBytes = _array.image_data?.Size ?? 0;
+            totalBytes = data?.Size ?? 0;
             if (totalBytes <= 0)
             {
                 return false;
             }
 
-            mip0Bytes = Texture2DConverter.GetMinimumDataSize(_array.m_TextureFormat, _array.m_Width, _array.m_Height);
+            mip0Bytes = Texture2DConverter.GetMinimumDataSize(Format, Width, Height);
             if (mip0Bytes > int.MaxValue)
             {
                 return false;
             }
 
-            long mipChainBytes = ComputeMipChainSize(_array.m_TextureFormat, _array.m_Width, _array.m_Height, Math.Max(1, _array.m_MipCount));
-            if (_array.m_DataSize > 0 && _array.m_DataSize % (uint)_array.m_Depth == 0)
+            long mipChainBytes = ComputeMipChainSize(Format, Width, Height, Math.Max(1, MipCount));
+            if (dataSize > 0 && dataSize % (uint)SliceCount == 0)
             {
-                long declaredSlice = _array.m_DataSize / (uint)_array.m_Depth;
+                long declaredSlice = dataSize / (uint)SliceCount;
                 if (declaredSlice > 0 && (mip0Bytes <= 0 || declaredSlice >= mip0Bytes))
                 {
                     sliceStride = declaredSlice;
                 }
             }
 
-            if (sliceStride <= 0 && mipChainBytes > 0 && totalBytes >= mipChainBytes && totalBytes % _array.m_Depth == 0)
+            if (sliceStride <= 0 && mipChainBytes > 0 && totalBytes >= mipChainBytes && totalBytes % SliceCount == 0)
             {
-                long candidate = totalBytes / _array.m_Depth;
+                long candidate = totalBytes / SliceCount;
                 if (mip0Bytes <= 0 || candidate >= mip0Bytes)
                 {
                     sliceStride = candidate;
@@ -133,9 +175,9 @@ namespace AssetStudio
                 sliceStride = mipChainBytes;
             }
 
-            if (sliceStride <= 0 && totalBytes >= _array.m_Depth)
+            if (sliceStride <= 0 && totalBytes >= SliceCount)
             {
-                sliceStride = totalBytes / _array.m_Depth;
+                sliceStride = totalBytes / SliceCount;
             }
 
             if (sliceStride <= 0 || (mip0Bytes > 0 && sliceStride < mip0Bytes))
@@ -183,23 +225,23 @@ namespace AssetStudio
             var sliceReader = new ResourceReader(sliceBytes);
             var converter = new Texture2DConverter(
                 sliceReader,
-                _array.m_Width,
-                _array.m_Height,
-                _array.m_TextureFormat,
-                _array.version,
-                _array.platform);
+                Width,
+                Height,
+                Format,
+                source.version,
+                source.platform);
 
             if (!converter.CanDecode())
             {
                 return null;
             }
 
-            var info = new SKImageInfo(_array.m_Width, _array.m_Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            var info = new SKImageInfo(Width, Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
             var bitmap = new SKBitmap(info);
             try
             {
                 var dstSpan = bitmap.GetWritablePixelSpan();
-                int expectedRowBytes = checked(_array.m_Width * 4);
+                int expectedRowBytes = checked(Width * 4);
                 if (bitmap.RowBytes == expectedRowBytes && dstSpan.Length >= (int)outputSize)
                 {
                     var pixelSpan = dstSpan.Slice(0, (int)outputSize);
@@ -224,10 +266,10 @@ namespace AssetStudio
                 }
                 if (flip)
                 {
-                    int rowBytes = checked(_array.m_Width * 4);
-                    ImageExtensions.FlipVerticalInPlace(pixels, rowBytes, rowBytes, _array.m_Height);
+                    int rowBytes = checked(Width * 4);
+                    ImageExtensions.FlipVerticalInPlace(pixels, rowBytes, rowBytes, Height);
                 }
-                return ImageExtensions.WrapBgraUnpremulBitmap(pixels, _array.m_Width, _array.m_Height);
+                return ImageExtensions.WrapBgraUnpremulBitmap(pixels, Width, Height);
             }
             catch
             {

@@ -1,0 +1,455 @@
+using System;
+using System.Globalization;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace AssetStudio
+{
+    public enum Fsb5ExportMode
+    {
+        PreserveEncoding,
+        Decode,
+        Wav
+    }
+
+    public static partial class AssetExportHelper
+    {
+        public static string GetTextAssetExtension(string? name, string? container, Func<byte[]?> readData, bool restoreExtension)
+        {
+            if (restoreExtension)
+            {
+                if (!string.IsNullOrEmpty(container))
+                {
+                    var containerExt = Path.GetExtension(container);
+                    if (!string.IsNullOrWhiteSpace(containerExt))
+                    {
+                        return SanitizeExtension(containerExt, ".txt");
+                    }
+                }
+
+                if (readData() is { Length: > 0 } data)
+                {
+                    var detected = TextAssetBinaryFormatDetector.Detect(
+                        data,
+                        name,
+                        container,
+                        inspectArchiveEntries: false);
+                    if (detected.IsBinaryFormat && !string.IsNullOrWhiteSpace(detected.RecommendedExtension))
+                    {
+                        return SanitizeExtension(detected.RecommendedExtension, ".txt");
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(name))
+                {
+                    var nameExt = Path.GetExtension(name);
+                    if (!string.IsNullOrWhiteSpace(nameExt))
+                    {
+                        return SanitizeExtension(nameExt, ".txt");
+                    }
+                }
+            }
+
+            return ".txt";
+        }
+
+        public static string SanitizeExtension(string? extension, string fallback)
+        {
+            if (string.IsNullOrWhiteSpace(extension))
+            {
+                return fallback;
+            }
+
+            var raw = extension.Trim().TrimStart('.');
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return fallback;
+            }
+
+            var builder = new StringBuilder(raw.Length);
+            foreach (var character in raw)
+            {
+                if (character < 32 || character is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*' or '.')
+                {
+                    continue;
+                }
+
+                builder.Append(character);
+            }
+
+            var sanitized = builder.ToString().Trim();
+            if (string.IsNullOrWhiteSpace(sanitized))
+            {
+                return fallback;
+            }
+
+            if (sanitized.Length > 32)
+            {
+                sanitized = sanitized.Substring(0, 32);
+            }
+
+            return "." + sanitized;
+        }
+
+        public static string GetTextAssetBaseName(string fileName, string extension) =>
+            extension.Length > 0 && fileName.Length > extension.Length && fileName.EndsWith(extension, StringComparison.OrdinalIgnoreCase)
+                ? fileName[..^extension.Length] : fileName;
+
+        public static string GetFontExtension(Font font) =>
+            font.m_FontData.AsSpan().StartsWith("OTTO"u8) ? ".otf" : ".ttf";
+
+        public static string GetShaderName(Shader shader) => shader.m_ParsedForm?.m_Name ?? shader.m_Name;
+
+        public static string GetAudioExportExtension(AudioClip clip, byte[] header, Fsb5ExportMode mode)
+        {
+            if (!header.AsSpan().StartsWith("FSB5"u8))
+                return new AudioClipConverter(clip).GetExtensionName();
+
+            var codec = UnityAudioDecoder.DetectFsb5Codec(header);
+            if (codec == UnityAudioCodec.None)
+                throw new InvalidDataException("The FSB5 audio header has no valid codec.");
+            return mode switch
+            {
+                Fsb5ExportMode.Wav => ".wav",
+                Fsb5ExportMode.PreserveEncoding => codec == UnityAudioCodec.Vorbis ? ".ogg" : ".fsb",
+                Fsb5ExportMode.Decode when IsManagedAudioCodec(codec) => ".wav",
+                Fsb5ExportMode.Decode when codec == UnityAudioCodec.Vorbis => ".ogg",
+                Fsb5ExportMode.Decode => throw new NotSupportedException($"No audio converter is available for FSB5 codec {codec}."),
+                _ => throw new ArgumentOutOfRangeException(nameof(mode))
+            };
+        }
+
+        public static (string Extension, byte[] Data) PrepareAudioExport(AudioClip clip, byte[] data, Fsb5ExportMode mode,
+            Func<AudioClip, byte[], byte[]?>? transcodeCompressedToWav = null)
+        {
+            string extension = GetAudioExportExtension(clip, data, mode);
+            if (!data.AsSpan().StartsWith("FSB5"u8) || extension == ".fsb")
+                return (extension, data);
+
+            var codec = UnityAudioDecoder.DetectFsb5Codec(data);
+            byte[]? converted = extension switch
+            {
+                ".ogg" => UnityAudioDecoder.ConvertToOgg(data, clip.m_SubsoundIndex),
+                ".wav" when IsManagedAudioCodec(codec) => UnityAudioDecoder.ConvertToWav(data, clip.m_SubsoundIndex),
+                ".wav" when transcodeCompressedToWav != null => transcodeCompressedToWav(clip, data),
+                _ => throw new NotSupportedException($"No {extension} converter is available for FSB5 codec {codec}.")
+            };
+            return converted is { Length: > 0 } ? (extension, converted) :
+                throw new InvalidDataException($"Could not convert FSB5 {codec} subsound {clip.m_SubsoundIndex}.");
+        }
+
+        private static bool IsManagedAudioCodec(UnityAudioCodec codec) =>
+            codec is UnityAudioCodec.Pcm8 or UnityAudioCodec.Pcm16 or UnityAudioCodec.Pcm24 or UnityAudioCodec.Pcm32
+                or UnityAudioCodec.PcmFloat or UnityAudioCodec.ImaAdpcm or UnityAudioCodec.Gcadpcm or UnityAudioCodec.Fadpcm;
+
+        public static string SanitizeExportFileName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "unnamed";
+
+            var invalidChars = Path.GetInvalidFileNameChars();
+            var builder = new StringBuilder(name.Length);
+            foreach (var character in name)
+            {
+                builder.Append(character < 32
+                    || character is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*'
+                    || Array.IndexOf(invalidChars, character) >= 0
+                    ? '_'
+                    : character);
+            }
+
+            name = builder.ToString().Trim().TrimEnd(' ', '.');
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return "unnamed";
+            }
+
+            while (name.Contains("..", StringComparison.Ordinal))
+            {
+                name = name.Replace("..", "_", StringComparison.Ordinal);
+            }
+
+            name = name.Trim().TrimEnd(' ', '.');
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return "unnamed";
+            }
+
+            if (name.Length > 120)
+            {
+                name = name.Substring(0, 120).TrimEnd(' ', '.');
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    return "unnamed";
+                }
+            }
+
+            var dotIndex = name.IndexOf('.');
+            var deviceName = (dotIndex >= 0 ? name.Substring(0, dotIndex) : name).Trim().ToUpperInvariant();
+            if (deviceName is "CON" or "PRN" or "AUX" or "NUL"
+                or "COM1" or "COM2" or "COM3" or "COM4" or "COM5" or "COM6" or "COM7" or "COM8" or "COM9"
+                or "LPT1" or "LPT2" or "LPT3" or "LPT4" or "LPT5" or "LPT6" or "LPT7" or "LPT8" or "LPT9")
+            {
+                name = "_" + name;
+                if (name.Length > 120)
+                {
+                    name = name.Substring(0, 120).TrimEnd(' ', '.');
+                }
+            }
+
+            return name;
+        }
+
+        public static void TryDeletePartialExport(string filePath)
+        {
+            try
+            {
+                if (File.Exists(filePath))
+                {
+                    File.Delete(filePath);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void WriteBytesExport(string filePath, byte[] data)
+        {
+            try
+            {
+                using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
+                file.Write(data, 0, data.Length);
+            }
+            catch
+            {
+                TryDeletePartialExport(filePath);
+                throw;
+            }
+        }
+
+        public static void WriteTextExport(string filePath, string text)
+        {
+            try
+            {
+                using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
+                using var writer = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                writer.Write(text);
+            }
+            catch
+            {
+                TryDeletePartialExport(filePath);
+                throw;
+            }
+        }
+
+        public static bool ExportMeshToObj(Mesh mesh, string objPath)
+        {
+            mesh.EnsureProcessed();
+            if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
+            {
+                return false;
+            }
+
+            var vertexComponentCount = mesh.m_Vertices.Length / mesh.m_VertexCount;
+            if (vertexComponentCount < 3)
+            {
+                return false;
+            }
+
+            vertexComponentCount = Math.Min(vertexComponentCount, 4);
+            var uvs = mesh.m_UV0;
+            var normals = mesh.m_Normals;
+            var uvComponentCount = uvs != null && uvs.Length >= mesh.m_VertexCount * 2
+                ? Math.Min(uvs.Length / mesh.m_VertexCount, 4)
+                : 0;
+            var normalComponentCount = normals != null && normals.Length >= mesh.m_VertexCount * 3
+                ? Math.Min(normals.Length / mesh.m_VertexCount, 4)
+                : 0;
+            var hasUvs = uvComponentCount >= 2;
+            var hasNormals = normalComponentCount >= 3;
+
+            try
+            {
+                using var writer = new StreamWriter(
+                    objPath,
+                    append: false,
+                    encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                    bufferSize: 64 * 1024);
+                var groupName = FixObjGroupName(mesh.m_Name);
+                writer.WriteLine("g " + groupName);
+
+                for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
+                {
+                    writer.WriteLine(
+                        "v {0} {1} {2}",
+                        CleanFloat(-mesh.m_Vertices[vertex * vertexComponentCount]),
+                        CleanFloat(mesh.m_Vertices[vertex * vertexComponentCount + 1]),
+                        CleanFloat(mesh.m_Vertices[vertex * vertexComponentCount + 2]));
+                }
+
+                if (hasUvs)
+                {
+                    for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
+                    {
+                        writer.WriteLine(
+                            "vt {0} {1}",
+                            CleanFloat(uvs![vertex * uvComponentCount]),
+                            CleanFloat(uvs[vertex * uvComponentCount + 1]));
+                    }
+                }
+
+                if (hasNormals)
+                {
+                    for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
+                    {
+                        writer.WriteLine(
+                            "vn {0} {1} {2}",
+                            CleanFloat(-normals![vertex * normalComponentCount]),
+                            CleanFloat(normals[vertex * normalComponentCount + 1]),
+                            CleanFloat(normals[vertex * normalComponentCount + 2]));
+                    }
+                }
+
+                var firstIndex = 0;
+                for (var subMeshIndex = 0; subMeshIndex < mesh.m_SubMeshes.Length && firstIndex < mesh.m_Indices.Count; subMeshIndex++)
+                {
+                    writer.WriteLine($"g {groupName}_{subMeshIndex.ToString(CultureInfo.InvariantCulture)}");
+                    var requestedIndexCount = (long)mesh.m_SubMeshes[subMeshIndex].indexCount;
+                    var availableIndexCount = mesh.m_Indices.Count - firstIndex;
+                    var indexCount = (int)Math.Min(requestedIndexCount, availableIndexCount);
+                    var faceCount = indexCount / 3;
+                    for (var face = 0; face < faceCount; face++)
+                    {
+                        var faceStart = firstIndex + face * 3;
+                        var first = mesh.m_Indices[faceStart + 2];
+                        var second = mesh.m_Indices[faceStart + 1];
+                        var third = mesh.m_Indices[faceStart];
+                        if (first >= mesh.m_VertexCount || second >= mesh.m_VertexCount || third >= mesh.m_VertexCount)
+                        {
+                            continue;
+                        }
+
+                        writer.WriteLine(
+                            "f {0} {1} {2}",
+                            FormatObjVertexReference(first, hasUvs, hasNormals),
+                            FormatObjVertexReference(second, hasUvs, hasNormals),
+                            FormatObjVertexReference(third, hasUvs, hasNormals));
+                    }
+                    firstIndex += indexCount;
+                }
+
+                return true;
+            }
+            catch
+            {
+                TryDeletePartialExport(objPath);
+                throw;
+            }
+        }
+
+        private static string FormatObjVertexReference(uint zeroBasedIndex, bool hasUvs, bool hasNormals)
+        {
+            var index = ((ulong)zeroBasedIndex + 1UL).ToString(CultureInfo.InvariantCulture);
+            if (hasUvs && hasNormals) return $"{index}/{index}/{index}";
+            if (hasUvs) return $"{index}/{index}";
+            if (hasNormals) return $"{index}//{index}";
+            return index;
+        }
+
+        private static string FixObjGroupName(string? name)
+        {
+            return SanitizeExportFileName(name)
+                .Replace(' ', '_')
+                .Replace('\t', '_');
+        }
+
+        private static string CleanFloat(float value)
+        {
+            return float.IsNaN(value) || float.IsInfinity(value)
+                ? "0"
+                : value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static HashSet<Texture2D> BuildKnownNormalMapLookup(IReadOnlyList<SerializedFile> filesSnapshot)
+        {
+            var result = new HashSet<Texture2D>(ReferenceEqualityComparer.Instance);
+            if (filesSnapshot == null || filesSnapshot.Count == 0)
+            {
+                return result;
+            }
+
+            for (int f = 0; f < filesSnapshot.Count; f++)
+            {
+                var objects = filesSnapshot[f].Objects;
+                for (int i = 0; i < objects.Count; i++)
+                {
+                    if (objects[i] is not Material mat || mat.m_SavedProperties?.m_TexEnvs == null)
+                    {
+                        continue;
+                    }
+
+                    foreach (var kv in mat.m_SavedProperties.m_TexEnvs)
+                    {
+                        if (kv.Key != null
+                            && (kv.Key.Contains("Bump", StringComparison.OrdinalIgnoreCase)
+                                || kv.Key.Contains("Normal", StringComparison.OrdinalIgnoreCase))
+                            && kv.Value?.m_Texture != null
+                            && kv.Value.m_Texture.TryGet<Texture2D>(out var tex)
+                            && tex != null)
+                        {
+                            result.Add(tex);
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        public static bool ExportTextureToFile(Texture2D texture, string path, ImageFormat format,
+            bool isKnownNormalMap, int webpQuality = 90, bool webpLossless = false)
+        {
+            using var image = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: isKnownNormalMap);
+            if (image == null) return false;
+            try
+            {
+                using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                image.WriteToStream(file, format, webpQuality, webpLossless);
+                return true;
+            }
+            catch
+            {
+                TryDeletePartialExport(path);
+                throw;
+            }
+        }
+
+        public static int ExportTextureSlices(Texture2DArrayConverter converter, string name, ImageFormat format,
+            Func<string, string?> reservePath, int webpQuality = 90, bool webpLossless = false)
+        {
+            int exported = 0;
+            for (int slice = 0; slice < converter.SliceCount; slice++)
+            {
+                using var image = converter.ConvertSliceToImage(slice, flip: true);
+                if (image == null) throw new InvalidDataException($"Could not decode '{name}' slice {slice}.");
+                string? path = reservePath(converter.GetSliceName(name, slice));
+                if (path == null) continue;
+                try
+                {
+                    using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                    image.WriteToStream(file, format, webpQuality, webpLossless);
+                }
+                catch
+                {
+                    TryDeletePartialExport(path);
+                    throw;
+                }
+                exported++;
+            }
+            return exported;
+        }
+
+        public static void ExportShaderToFile(Shader shader, string path) => WriteTextExport(path, shader.Convert());
+    }
+}

@@ -242,7 +242,7 @@ public partial class MainWindow
         var data = m_TextAsset.m_Script ?? Array.Empty<byte>();
         if (data.Length > 0)
         {
-            var detected = Services.TextAssetBinaryFormatDetector.Detect(
+            var detected = TextAssetBinaryFormatDetector.Detect(
                 data,
                 assetItem.Name,
                 assetItem.Container,

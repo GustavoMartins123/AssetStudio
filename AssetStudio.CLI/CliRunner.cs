@@ -531,9 +531,10 @@ namespace AssetStudio.CLI
                 }
 
                 var handle = matches[0];
-                var obj = assetsManager.ResolveHandle(handle);
-                bool hasTypeTree = obj?.serializedType?.m_Type != null;
-                string? typeTreeDump = hasTypeTree ? obj!.Dump() : null;
+                if (handle.SourceFile is not { } file || !file.ObjectInfoDic.TryGetValue(handle.PathID, out var info))
+                    throw new InvalidDataException($"Missing serialized metadata for PathID {handle.PathID}.");
+                string? typeTreeDump = file.DumpObject(info);
+                bool hasTypeTree = typeTreeDump != null;
 
                 if (format == OutputFormat.Json)
                 {
@@ -761,6 +762,7 @@ namespace AssetStudio.CLI
 
                 using var assetsManager = CreateHeadlessAssetsManager(useDecompressionCache, targetPath, stderr);
                 LoadPath(assetsManager, targetPath);
+                HashSet<Texture2D>? normalMaps = null;
 
                 var handles = assetsManager.ProjectIndex.GetHandles()
                     .Where(h => requestedTypes.Contains(h.Type))
@@ -841,8 +843,9 @@ namespace AssetStudio.CLI
                                 }
                                 else
                                 {
-                                    using var bmp = tex2d.ConvertToImage(flip: true);
-                                    if (bmp == null)
+                                    EnsureParentDirectory(outPath);
+                                    normalMaps ??= AssetExportHelper.BuildKnownNormalMapLookup(assetsManager.assetsFileList);
+                                    if (!AssetExportHelper.ExportTextureToFile(tex2d, outPath, imageFormat, normalMaps.Contains(tex2d)))
                                     {
                                         skippedCount++;
                                         var streamPath = tex2d.m_StreamData?.path ?? string.Empty;
@@ -866,93 +869,54 @@ namespace AssetStudio.CLI
                                         });
                                         break;
                                     }
-                                    EnsureParentDirectory(outPath);
-                                    using var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                                    bmp.WriteToStream(fs, imageFormat);
                                     WriteProgress($"Exported: {outPath}");
                                     exportedCount++;
                                 }
                                 break;
                             }
-                            case ClassIDType.Texture2DArray when obj is Texture2DArray texArr:
+                            case ClassIDType.Cubemap when obj is Cubemap:
+                            case ClassIDType.Texture2DArray when obj is Texture2DArray:
                             {
-                                int depth = Math.Max(0, texArr.m_Depth);
-                                if (depth <= 0 || texArr.IsTruncated || !texArr.IsFormatSupported)
+                                var converter = obj is Cubemap cube ? Texture2DArrayConverter.FromCubemap(cube) : new Texture2DArrayConverter((Texture2DArray)obj);
+                                if (converter.IsTruncated || !converter.IsFormatSupported || converter.SliceCount <= 0)
                                 {
                                     skippedCount++;
                                     diagnostics.Add(new ExportDiagnostic
                                     {
-                                        Severity = ExportDiagnosticSeverity.Warning,
-                                        Outcome = ExportItemOutcome.Skipped,
-                                        Code = !texArr.IsFormatSupported ? "UnsupportedFormat" : "EmptyOrTruncatedAsset",
-                                        AssetName = baseName,
-                                        AssetType = handle.Type.ToString(),
-                                        SourceFile = handle.SerializedFileName ?? string.Empty,
-                                        PathId = handle.PathID,
-                                        Message = !texArr.IsFormatSupported
-                                            ? $"Texture2DArray format '{texArr.m_Format}' is not supported."
-                                            : $"Texture2DArray '{baseName}' is empty or truncated (depth={depth})."
+                                        Severity = ExportDiagnosticSeverity.Warning, Outcome = ExportItemOutcome.Skipped,
+                                        Code = "DecodeFailed", AssetName = baseName, AssetType = handle.TypeString,
+                                        SourceFile = handle.SerializedFileName ?? string.Empty, PathId = handle.PathID,
+                                        Message = $"Cannot decode {handle.TypeString} '{baseName}' ({converter.Format})."
                                     });
                                     break;
                                 }
-
+                                string ReserveSlice(string name) => ResolveSafeOutputPath(fullOutputRoot, typeFolder, name,
+                                    imageFormat.GetFileExtension(), reservedPaths);
                                 if (dryRun)
                                 {
-                                    for (int slice = 0; slice < depth; slice++)
+                                    for (int slice = 0; slice < converter.SliceCount; slice++)
                                     {
-                                        string sliceName = $"{baseName}_slice{slice.ToString("D3", CultureInfo.InvariantCulture)}";
-                                        string outPath = ResolveSafeOutputPath(fullOutputRoot, typeFolder, sliceName, imageFormat.GetFileExtension(), reservedPaths);
-                                        WriteProgress($"[dry-run] Texture2DArray {handle.PathID}[{slice}] -> {outPath}");
+                                        string path = ReserveSlice(converter.GetSliceName(baseName, slice));
+                                        WriteProgress($"[dry-run] {handle.TypeString} {handle.PathID}[{slice}] -> {path}");
                                         exportedCount++;
                                     }
                                 }
                                 else
                                 {
-                                    var converter = new Texture2DArrayConverter(texArr);
-                                    var slices = converter.ConvertAllSlicesToImages(flip: true);
-                                    try
+                                    exportedCount += AssetExportHelper.ExportTextureSlices(converter, baseName, imageFormat, name =>
                                     {
-                                        if (slices.Count == 0)
-                                        {
-                                            skippedCount++;
-                                            diagnostics.Add(new ExportDiagnostic
-                                            {
-                                                Severity = ExportDiagnosticSeverity.Warning,
-                                                Outcome = ExportItemOutcome.Skipped,
-                                                Code = "DecodeFailed",
-                                                AssetName = baseName,
-                                                AssetType = handle.Type.ToString(),
-                                                SourceFile = handle.SerializedFileName ?? string.Empty,
-                                                PathId = handle.PathID,
-                                                Message = $"Texture2DArray '{baseName}' produced no decodable slices."
-                                            });
-                                            break;
-                                        }
-
-                                        for (int slice = 0; slice < slices.Count; slice++)
-                                        {
-                                            string sliceName = $"{baseName}_slice{slice.ToString("D3", CultureInfo.InvariantCulture)}";
-                                            string outPath = ResolveSafeOutputPath(fullOutputRoot, typeFolder, sliceName, imageFormat.GetFileExtension(), reservedPaths);
-                                            EnsureParentDirectory(outPath);
-                                            using var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                                            slices[slice].WriteToStream(fs, imageFormat);
-                                            WriteProgress($"Exported: {outPath}");
-                                            exportedCount++;
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        foreach (var bmp in slices)
-                                        {
-                                            bmp.Dispose();
-                                        }
-                                    }
+                                        string path = ReserveSlice(name);
+                                        EnsureParentDirectory(path);
+                                        return path;
+                                    });
                                 }
                                 break;
                             }
                             case ClassIDType.TextAsset when obj is TextAsset textAsset:
                             {
-                                string outPath = ResolveSafeOutputPath(fullOutputRoot, typeFolder, baseName, ".txt", reservedPaths);
+                                string extension = AssetExportHelper.GetTextAssetExtension(baseName, handle.Container, () => textAsset.m_Script, restoreExtension: true);
+                                string outPath = ResolveSafeOutputPath(fullOutputRoot, typeFolder,
+                                    AssetExportHelper.GetTextAssetBaseName(baseName, extension), extension, reservedPaths);
                                 if (dryRun)
                                 {
                                     WriteProgress($"[dry-run] TextAsset {handle.PathID} -> {outPath}");
@@ -961,7 +925,7 @@ namespace AssetStudio.CLI
                                 else
                                 {
                                     EnsureParentDirectory(outPath);
-                                    File.WriteAllBytes(outPath, textAsset.m_Script ?? Array.Empty<byte>());
+                                    AssetExportHelper.WriteBytesExport(outPath, textAsset.m_Script);
                                     WriteProgress($"Exported: {outPath}");
                                     exportedCount++;
                                 }
@@ -996,7 +960,7 @@ namespace AssetStudio.CLI
                                 else
                                 {
                                     EnsureParentDirectory(outPath);
-                                    if (WriteMeshToObj(mesh, outPath))
+                                    if (AssetExportHelper.ExportMeshToObj(mesh, outPath))
                                     {
                                         WriteProgress($"Exported: {outPath}");
                                         exportedCount++;
@@ -1356,113 +1320,12 @@ namespace AssetStudio.CLI
             }
         }
 
-        private static bool WriteMeshToObj(Mesh mesh, string objPath)
-        {
-            if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
-            {
-                return false;
-            }
-
-            int vertexComponents = mesh.m_Vertices.Length / mesh.m_VertexCount;
-            if (vertexComponents < 3)
-            {
-                return false;
-            }
-            vertexComponents = Math.Min(vertexComponents, 4);
-
-            var uvs = mesh.m_UV0;
-            var normals = mesh.m_Normals;
-            int uvComponents = uvs != null && uvs.Length >= mesh.m_VertexCount * 2
-                ? Math.Min(uvs.Length / mesh.m_VertexCount, 4)
-                : 0;
-            int normalComponents = normals != null && normals.Length >= mesh.m_VertexCount * 3
-                ? Math.Min(normals.Length / mesh.m_VertexCount, 4)
-                : 0;
-            bool hasUvs = uvComponents >= 2;
-            bool hasNormals = normalComponents >= 3;
-
-            using var writer = new StreamWriter(objPath, append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            string groupName = string.IsNullOrWhiteSpace(mesh.m_Name) ? "mesh" : SanitizeFileName(mesh.m_Name, "mesh");
-            writer.WriteLine($"g {groupName}");
-
-            for (int v = 0; v < mesh.m_VertexCount; v++)
-            {
-                writer.WriteLine(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "v {0} {1} {2}",
-                    CleanFloat(-mesh.m_Vertices[v * vertexComponents]),
-                    CleanFloat(mesh.m_Vertices[v * vertexComponents + 1]),
-                    CleanFloat(mesh.m_Vertices[v * vertexComponents + 2])));
-            }
-
-            if (hasUvs)
-            {
-                for (int v = 0; v < mesh.m_VertexCount; v++)
-                {
-                    writer.WriteLine(string.Format(
-                        CultureInfo.InvariantCulture,
-                        "vt {0} {1}",
-                        CleanFloat(uvs![v * uvComponents]),
-                        CleanFloat(uvs[v * uvComponents + 1])));
-                }
-            }
-
-            if (hasNormals)
-            {
-                for (int v = 0; v < mesh.m_VertexCount; v++)
-                {
-                    writer.WriteLine(string.Format(
-                        CultureInfo.InvariantCulture,
-                        "vn {0} {1} {2}",
-                        CleanFloat(-normals![v * normalComponents]),
-                        CleanFloat(normals[v * normalComponents + 1]),
-                        CleanFloat(normals[v * normalComponents + 2])));
-                }
-            }
-
-            int firstIndex = 0;
-            for (int sub = 0; sub < mesh.m_SubMeshes.Length && firstIndex < mesh.m_Indices.Count; sub++)
-            {
-                writer.WriteLine($"g {groupName}_{sub.ToString(CultureInfo.InvariantCulture)}");
-                long requested = mesh.m_SubMeshes[sub].indexCount;
-                int available = mesh.m_Indices.Count - firstIndex;
-                int count = (int)Math.Min(requested, available);
-                int faces = count / 3;
-                for (int f = 0; f < faces; f++)
-                {
-                    int start = firstIndex + f * 3;
-                    uint i0 = mesh.m_Indices[start + 2];
-                    uint i1 = mesh.m_Indices[start + 1];
-                    uint i2 = mesh.m_Indices[start];
-                    if (i0 >= mesh.m_VertexCount || i1 >= mesh.m_VertexCount || i2 >= mesh.m_VertexCount)
-                    {
-                        continue;
-                    }
-
-                    writer.WriteLine($"f {FormatObjRef(i0, hasUvs, hasNormals)} {FormatObjRef(i1, hasUvs, hasNormals)} {FormatObjRef(i2, hasUvs, hasNormals)}");
-                }
-                firstIndex += count;
-            }
-
-            return true;
-        }
-
-        private static float CleanFloat(float value) => float.IsFinite(value) ? value : 0f;
-
-        private static string FormatObjRef(uint zeroBasedVertex, bool hasUvs, bool hasNormals)
-        {
-            string idx = (zeroBasedVertex + 1).ToString(CultureInfo.InvariantCulture);
-            if (hasUvs && hasNormals) return $"{idx}/{idx}/{idx}";
-            if (hasUvs) return $"{idx}/{idx}";
-            if (hasNormals) return $"{idx}//{idx}";
-            return idx;
-        }
-
         private static AssetsManager CreateHeadlessAssetsManager(bool useDecompressionCache, string targetPath, TextWriter stderr)
         {
             var assetsManager = new AssetsManager
             {
                 LazyLoading = true,
+                ReportInputFailures = true,
                 AutoLoadCatalogDependencies = false,
                 AutoLoadExternalDependencies = false
             };

@@ -849,7 +849,10 @@ public partial class MainWindow : Window
                     PreviewTexture2D(assetItem, m_Texture2D);
                     break;
                 case Texture2DArray m_Texture2DArray:
-                    PreviewTexture2DArray(assetItem, m_Texture2DArray);
+                    PreviewTexture2DArray(assetItem, new Texture2DArrayConverter(m_Texture2DArray));
+                    break;
+                case Cubemap cube:
+                    PreviewTexture2DArray(assetItem, Texture2DArrayConverter.FromCubemap(cube));
                     break;
                 case Sprite m_Sprite:
                     PreviewSprite(assetItem, m_Sprite);

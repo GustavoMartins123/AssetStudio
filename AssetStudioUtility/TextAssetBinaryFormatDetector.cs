@@ -5,9 +5,8 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
-using AssetStudio;
 
-namespace AssetStudio.Avalonia.Services;
+namespace AssetStudio;
 
 public enum TextAssetEmbeddedMediaKind
 {

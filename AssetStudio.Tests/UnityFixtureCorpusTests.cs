@@ -5,12 +5,132 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
 using AssetStudio;
+using AssetStudio.Avalonia;
+using AssetStudio.Avalonia.Services;
 using Xunit;
 
 namespace AssetStudio.Tests
 {
     public class UnityFixtureCorpusTests
     {
+        [Fact]
+        public void UnitySeven_ReadsPaddedBlocksAndSharedTypeTrees()
+        {
+            using var manager = new AssetsManager { LazyLoading = true, ReportInputFailures = true };
+            manager.LoadFiles(UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture"));
+            var file = Assert.Single(manager.assetsFileList);
+            Assert.Equal(SerializedFileFormatVersion.SharedTypeTrees, file.header.m_Version);
+            Assert.Equal(42, file.m_Objects.Count);
+            var handle = Assert.Single(manager.ProjectIndex.GetHandles(), h => h.Name == "fixture_data");
+            var script = Assert.IsType<MonoBehaviour>(manager.ResolveHandle(handle));
+            Assert.Contains("int side = 11", script.Dump());
+            var fields = script.ToType()!;
+            Assert.Equal("fixture data", fields["title"]);
+            var registry = Assert.IsType<System.Collections.Specialized.OrderedDictionary>(fields["references"]);
+            Assert.Equal(3, registry["version"]);
+            var notes = Assert.Single(manager.ProjectIndex.GetHandles(), h => h.Name == "notes");
+            var text = Assert.IsType<TextAsset>(manager.ResolveHandle(notes));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt")), text.m_Script);
+        }
+
+        [Fact]
+        public void UnitySeven_PreparesBuiltInShaderPassesForTheInterface()
+        {
+            using var manager = new AssetsManager { LazyLoading = true };
+            manager.LoadFiles(UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture"));
+            var shaders = manager.ProjectIndex.GetHandles().Where(h => h.Type == ClassIDType.Shader)
+                .Select(h => Assert.IsType<Shader>(manager.ResolveHandle(h))).ToArray();
+            Assert.Equal(2, shaders.Length);
+            foreach (var shader in shaders)
+            {
+                var scene = ShaderPreviewService.Prepare(shader, null, (_, _) => throw new InvalidDataException(),
+                    manager.ResolveHandle, default);
+                var draws = scene.Operations.OfType<ShaderPreviewDraw>().ToArray();
+                Assert.NotEmpty(draws);
+                foreach (var draw in draws)
+                {
+                    Assert.True(draw.Pass.Vertex.Bytecode.AsSpan().StartsWith("DXBC"u8));
+                    Assert.True(draw.Pass.Fragment.Bytecode.AsSpan().StartsWith("DXBC"u8));
+                    Assert.NotEmpty(draw.Pass.Vertex.Buffers);
+                }
+            }
+        }
+
+        [Fact]
+        public void UnitySeven_InterfaceResolvesPreviewsAndExportsTypedAssets()
+        {
+            using var manager = new AssetsManager { LazyLoading = true };
+            manager.LoadFiles(UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture"));
+            var items = manager.ProjectIndex.GetHandles().Select(handle => new AssetItem(handle)).ToArray();
+            Assert.Equal(42, items.Length);
+            foreach (var item in items)
+            {
+                Assert.NotNull(item.Asset);
+                Assert.False(string.IsNullOrEmpty(item.Asset.Dump()), item.TypeString);
+            }
+            var clip = Assert.IsType<AnimationClip>(Assert.Single(items, i => i.Type == ClassIDType.AnimationClip).Asset);
+            Assert.Equal(60f, clip.m_SampleRate);
+            Assert.Equal(1f, clip.m_MuscleClip!.m_StopTime);
+            Assert.Equal(6u, clip.m_MuscleClip.m_Clip.m_StreamedClip.curveCount);
+            var skinned = Assert.IsType<SkinnedMeshRenderer>(Assert.Single(items, i => i.Type == ClassIDType.SkinnedMeshRenderer).Asset);
+            Assert.True(skinned.m_Mesh.TryGet(out var skin));
+            Assert.Equal(2, skin.m_BindPose!.Length);
+            var cube = Assert.IsType<Cubemap>(Assert.Single(items, i => i.Type == ClassIDType.Cubemap).Asset);
+            Assert.Equal(6, cube.Image.m_ImageCount);
+            var output = Directory.CreateTempSubdirectory("AssetStudio-Unity7-UI-");
+            try
+            {
+                var context = new ExportConversionContext(manager.assetsFileList);
+                var options = new ExportOptionsState();
+                foreach (var item in items.Where(i => i.Type is ClassIDType.Shader or ClassIDType.AnimationClip or
+                             ClassIDType.Mesh or ClassIDType.TextAsset or ClassIDType.AudioClip or ClassIDType.Font or ClassIDType.Texture2D or ClassIDType.Texture2DArray or ClassIDType.Cubemap))
+                {
+                    if (item.Name == "Font Texture")
+                    {
+                        var atlas = Assert.IsType<Texture2D>(item.Asset);
+                        Assert.Equal((0, 0), (atlas.m_Width, atlas.m_Height));
+                        Assert.False(AssetExportService.ExportStandardConvertedAsset(item, output.FullName, context, options));
+                        continue;
+                    }
+                    // The CLI exports Vorbis as Ogg. Compare with the corresponding UI option.
+                    options.ConvertAudio = item.Asset is not AudioClip { m_CompressionFormat: AudioCompressionFormat.Vorbis };
+                    Assert.True(AssetExportService.ExportStandardConvertedAsset(item, output.FullName, context, options), item.Name);
+                }
+                Assert.Equal(2, output.GetFiles("*.shader").Length);
+                Assert.True(File.Exists(Path.Combine(output.FullName, "Fixture_Unlit.shader")));
+                Assert.True(File.Exists(Path.Combine(output.FullName, "Standard.shader")));
+                Assert.Equal(2, output.GetFiles("*.obj").Length);
+                Assert.Equal(15, output.GetFiles("*.png").Length);
+                Assert.Equal(3, output.GetFiles("*.wav").Length);
+                Assert.Single(output.GetFiles("*.ogg"));
+                var anim = File.ReadAllText(Assert.Single(output.GetFiles("*.anim")).FullName);
+                Assert.Contains("m_SampleRate: 60", anim);
+                Assert.Contains("m_StopTime: 1", anim);
+                Assert.Contains("value: {x: 2.5, y: 2, z: 0}", anim);
+                Assert.Contains("value: {x: 0, y: 0, z: 90}", anim);
+                Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt")),
+                    File.ReadAllBytes(Assert.Single(output.GetFiles("notes.txt")).FullName));
+
+                var cliOutput = Path.Combine(output.FullName, "cli");
+                using var errors = new StringWriter();
+                int exit = CLI.CliRunner.Run(["export", manager.assetsFileList.Single().originalPath,
+                    "--type", "Shader,AnimationClip,Mesh,TextAsset,AudioClip,Font,Texture2D,Texture2DArray,Cubemap",
+                    "--output", cliOutput, "--no-local-profiles", "--no-decompression-cache", "--format", "json"],
+                    TextWriter.Null, errors);
+                Assert.True(exit == 0, errors.ToString());
+                foreach (var extension in new[] { "*.obj", "*.shader", "*.anim", "*.png", "*.txt", "*.bytes", "*.ttf", "*.wav", "*.ogg" })
+                {
+                    static string Hash(FileInfo file) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file.FullName)));
+                    Assert.Equal(output.GetFiles(extension).Select(Hash).Order(),
+                        new DirectoryInfo(cliOutput).GetFiles(extension, SearchOption.AllDirectories).Select(Hash).Order());
+                }
+            }
+            finally
+            {
+                output.Delete(recursive: true);
+            }
+        }
+
         [Fact]
         public void Manifest_ListsEveryCorpusFile_WithMatchingSizeAndSha256()
         {

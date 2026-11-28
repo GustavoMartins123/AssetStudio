@@ -25,13 +25,13 @@ namespace AssetStudio.CLI
     {
         public static readonly IReadOnlyList<ClassIDType> AllTypes = new[]
         {
-            ClassIDType.Texture2D, ClassIDType.Texture2DArray, ClassIDType.TextAsset, ClassIDType.Mesh,
+            ClassIDType.Texture2D, ClassIDType.Texture2DArray, ClassIDType.Cubemap, ClassIDType.TextAsset, ClassIDType.Mesh,
             ClassIDType.Sprite, ClassIDType.AudioClip, ClassIDType.Font, ClassIDType.Shader,
             ClassIDType.MonoBehaviour, ClassIDType.VideoClip, ClassIDType.AnimationClip, ClassIDType.Animator
         };
 
         public const string SupportedTypeList =
-            "Texture2D, Texture2DArray, TextAsset, Mesh, Sprite, AudioClip, Font, Shader, MonoBehaviour, VideoClip, AnimationClip, Animator, all";
+            "Texture2D, Texture2DArray, Cubemap, TextAsset, Mesh, Sprite, AudioClip, Font, Shader, MonoBehaviour, VideoClip, AnimationClip, Animator, all";
 
         private readonly AssetsManager _assetsManager;
         private readonly CliExportSettings _settings;
@@ -152,15 +152,14 @@ namespace AssetStudio.CLI
                         RecordSkip(handle, baseName, "EmptyAsset", "Font has no embedded font data.");
                         return 0;
                     }
-                    bool isOpenType = font.m_FontData.Length >= 4 && font.m_FontData.AsSpan(0, 4).SequenceEqual("OTTO"u8);
-                    var path = Reserve(isOpenType ? ".otf" : ".ttf");
+                    var path = Reserve(AssetExportHelper.GetFontExtension(font));
                     return _settings.DryRun ? Planned(handle, path) : WriteBytes(path, font.m_FontData);
                 }
 
                 case Shader shader:
                 {
                     var path = Reserve(".shader");
-                    return _settings.DryRun ? Planned(handle, path) : WriteText(path, shader.Convert());
+                    return _settings.DryRun ? Planned(handle, path) : WriteFile(path, () => AssetExportHelper.ExportShaderToFile(shader, path));
                 }
 
                 case MonoBehaviour behaviour:
@@ -184,7 +183,7 @@ namespace AssetStudio.CLI
                     }
                     var path = Reserve(SafeExtension(Path.GetExtension(video.m_OriginalPath), ".mp4"));
                     if (_settings.DryRun) return Planned(handle, path);
-                    return Write(path, _ => { }, () => video.m_VideoData.WriteData(path));
+                    return WriteFile(path, () => video.m_VideoData.WriteData(path));
                 }
 
                 case AnimationClip animationClip:
@@ -192,7 +191,8 @@ namespace AssetStudio.CLI
                     var path = Reserve(".anim");
                     if (_settings.DryRun) return Planned(handle, path);
                     EnsureAnimationMaps();
-                    AssetExportHelper.ExportAnimationClipToFile(animationClip, path, _bonePathHash!, _morphChannelNames!);
+                    if (!AssetExportHelper.ExportAnimationClipToFile(animationClip, path, _bonePathHash!, _morphChannelNames!))
+                        throw new InvalidDataException($"Could not export animation '{baseName}'.");
                     if (!_settings.SuppressStdoutProgress)
                     {
                         _stdout.WriteLine($"Exported: {path}");
@@ -252,7 +252,7 @@ namespace AssetStudio.CLI
             switch (obj)
             {
                 case Shader shader:
-                    return shader.m_ParsedForm?.m_Name;
+                    return AssetExportHelper.GetShaderName(shader);
                 case MonoBehaviour behaviour:
                     if (behaviour.m_GameObject.TryGet(out var owner) && !string.IsNullOrEmpty(owner.m_Name))
                     {
@@ -268,15 +268,19 @@ namespace AssetStudio.CLI
 
         private int ExportAudio(AssetHandle handle, AudioClip clip, string baseName, Func<string, string> reserve)
         {
-            if (_settings.DryRun)
-            {
-                return Planned(handle, reserve(".wav"));
-            }
-
             byte[]? data;
             try
             {
-                data = clip.m_AudioData.GetData();
+                if (_settings.DryRun)
+                {
+                    var header = new byte[checked((int)Math.Min(28, clip.m_AudioData.Size))];
+                    clip.m_AudioData.ReadSegment(0, header, 0, header.Length);
+                    if (header.Length > 0)
+                        return Planned(handle, reserve(AssetExportHelper.GetAudioExportExtension(clip, header, Fsb5ExportMode.Decode)));
+                    data = header;
+                }
+                else
+                    data = clip.m_AudioData.GetData();
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or EndOfStreamException)
             {
@@ -307,21 +311,8 @@ namespace AssetStudio.CLI
                 return 0;
             }
 
-            var converter = new AudioClipConverter(clip);
-            bool isFsb5 = data.Length >= 4 && data.AsSpan(0, 4).SequenceEqual("FSB5"u8);
-            var wav = converter.IsSupport || isFsb5 ? UnityAudioDecoder.ConvertToWav(data, clip.m_SubsoundIndex) : null;
-            if (wav != null && wav.Length > 0)
-            {
-                return WriteBytes(reserve(".wav"), wav);
-            }
-
-            var ogg = UnityAudioDecoder.ConvertToOgg(data, clip.m_SubsoundIndex);
-            if (ogg != null && ogg.Length > 0)
-            {
-                return WriteBytes(reserve(".ogg"), ogg);
-            }
-
-            return WriteBytes(reserve(converter.GetExtensionName()), data);
+            var audio = AssetExportHelper.PrepareAudioExport(clip, data, Fsb5ExportMode.Decode);
+            return WriteBytes(reserve(audio.Extension), audio.Data);
         }
 
         private int ExportMonoBehaviour(AssetHandle handle, MonoBehaviour behaviour, string baseName, Func<string, string> reserve)
@@ -420,24 +411,22 @@ namespace AssetStudio.CLI
             return 1;
         }
 
-        private int WriteBytes(string path, byte[] bytes) => Write(path, stream => stream.Write(bytes));
+        private int WriteBytes(string path, byte[] bytes) => WriteFile(path, () => AssetExportHelper.WriteBytesExport(path, bytes));
 
-        private int WriteText(string path, string text) => WriteBytes(path, new UTF8Encoding(false).GetBytes(text));
+        private int WriteText(string path, string text) => WriteFile(path, () => AssetExportHelper.WriteTextExport(path, text));
 
-        private int Write(string path, Action<Stream> writeStream, Action? writeFile = null)
+        private int Write(string path, Action<Stream> writeStream) => WriteFile(path, () =>
+        {
+            using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+            writeStream(stream);
+        });
+
+        private int WriteFile(string path, Action writeFile)
         {
             EnsureParentDirectory(path);
             try
             {
-                if (writeFile != null)
-                {
-                    writeFile();
-                }
-                else
-                {
-                    using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-                    writeStream(stream);
-                }
+                writeFile();
             }
             catch
             {

@@ -975,6 +975,8 @@ namespace AssetStudio.Avalonia.Services
 
         public static string GetExportFileName(AssetItem item)
         {
+            if (item.Type == ClassIDType.Shader && item.Asset is Shader shader)
+                return AssetExportHelper.GetShaderName(shader);
             var fbxContainer = GetFbxContainerPath(item.Container);
             if (fbxContainer != null && item.Asset is Mesh or Animator)
             {
@@ -1017,8 +1019,7 @@ namespace AssetStudio.Avalonia.Services
                 Texture2D => ".tex",
                 TextAsset => GetTextAssetExtension(asset, options),
                 Shader => ".shader",
-                Font m_Font when m_Font.m_FontData?.Length >= 4 && m_Font.m_FontData[0] == 79 && m_Font.m_FontData[1] == 84 && m_Font.m_FontData[2] == 84 && m_Font.m_FontData[3] == 79 => ".otf",
-                Font => ".ttf",
+                Font font => AssetExportHelper.GetFontExtension(font),
                 MovieTexture => ".ogv",
                 VideoClip m_VideoClip when !string.IsNullOrEmpty(m_VideoClip.m_OriginalPath) => SanitizeExtension(Path.GetExtension(m_VideoClip.m_OriginalPath), ".mp4"),
                 AudioClip m_AudioClip => new AudioClipConverter(m_AudioClip).GetExtensionName(),
@@ -1026,139 +1027,13 @@ namespace AssetStudio.Avalonia.Services
             };
         }
 
-        public static string GetTextAssetExtension(AssetItem asset, ExportOptionsState options)
-        {
-            if (options.RestoreExtensionName)
-            {
-                if (!string.IsNullOrEmpty(asset.Container))
-                {
-                    var containerExt = Path.GetExtension(asset.Container);
-                    if (!string.IsNullOrWhiteSpace(containerExt))
-                    {
-                        return SanitizeExtension(containerExt, ".txt");
-                    }
-                }
+        public static string GetTextAssetExtension(AssetItem asset, ExportOptionsState options) =>
+            AssetExportHelper.GetTextAssetExtension(asset.Name, asset.Container, () => (asset.Asset as TextAsset)?.m_Script, options.RestoreExtensionName);
 
-                if (asset.Asset is TextAsset textAsset && textAsset.m_Script is { Length: > 0 })
-                {
-                    var detected = TextAssetBinaryFormatDetector.Detect(
-                        textAsset.m_Script,
-                        asset.Name,
-                        asset.Container,
-                        inspectArchiveEntries: false);
-                    if (detected.IsBinaryFormat && !string.IsNullOrWhiteSpace(detected.RecommendedExtension))
-                    {
-                        return SanitizeExtension(detected.RecommendedExtension, ".txt");
-                    }
-                }
+        public static string SanitizeExtension(string? extension, string fallback) =>
+            AssetExportHelper.SanitizeExtension(extension, fallback);
 
-                if (!string.IsNullOrEmpty(asset.Name))
-                {
-                    var nameExt = Path.GetExtension(asset.Name);
-                    if (!string.IsNullOrWhiteSpace(nameExt))
-                    {
-                        return SanitizeExtension(nameExt, ".txt");
-                    }
-                }
-            }
-
-            return ".txt";
-        }
-
-        public static string SanitizeExtension(string? extension, string fallback)
-        {
-            if (string.IsNullOrWhiteSpace(extension))
-            {
-                return fallback;
-            }
-
-            var raw = extension.Trim().TrimStart('.');
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                return fallback;
-            }
-
-            var builder = new StringBuilder(raw.Length);
-            foreach (var character in raw)
-            {
-                if (character < 32 || character is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*' or '.')
-                {
-                    continue;
-                }
-
-                builder.Append(character);
-            }
-
-            var sanitized = builder.ToString().Trim();
-            if (string.IsNullOrWhiteSpace(sanitized))
-            {
-                return fallback;
-            }
-
-            if (sanitized.Length > 32)
-            {
-                sanitized = sanitized.Substring(0, 32);
-            }
-
-            return "." + sanitized;
-        }
-
-        public static string FixFileName(string? name)
-        {
-            if (string.IsNullOrWhiteSpace(name)) return "unnamed";
-
-            var invalidChars = Path.GetInvalidFileNameChars();
-            var builder = new StringBuilder(name.Length);
-            foreach (var character in name)
-            {
-                builder.Append(character < 32
-                    || character is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*'
-                    || Array.IndexOf(invalidChars, character) >= 0
-                    ? '_'
-                    : character);
-            }
-
-            name = builder.ToString().Trim().TrimEnd(' ', '.');
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                return "unnamed";
-            }
-
-            while (name.Contains("..", StringComparison.Ordinal))
-            {
-                name = name.Replace("..", "_", StringComparison.Ordinal);
-            }
-
-            name = name.Trim().TrimEnd(' ', '.');
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                return "unnamed";
-            }
-
-            if (name.Length > 120)
-            {
-                name = name.Substring(0, 120).TrimEnd(' ', '.');
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    return "unnamed";
-                }
-            }
-
-            var dotIndex = name.IndexOf('.');
-            var deviceName = (dotIndex >= 0 ? name.Substring(0, dotIndex) : name).Trim().ToUpperInvariant();
-            if (deviceName is "CON" or "PRN" or "AUX" or "NUL"
-                or "COM1" or "COM2" or "COM3" or "COM4" or "COM5" or "COM6" or "COM7" or "COM8" or "COM9"
-                or "LPT1" or "LPT2" or "LPT3" or "LPT4" or "LPT5" or "LPT6" or "LPT7" or "LPT8" or "LPT9")
-            {
-                name = "_" + name;
-                if (name.Length > 120)
-                {
-                    name = name.Substring(0, 120).TrimEnd(' ', '.');
-                }
-            }
-
-            return name;
-        }
+        public static string FixFileName(string? name) => AssetExportHelper.SanitizeExportFileName(name);
 
         public static string FormatCurrentExportContent(
             string? typeString,
@@ -1214,48 +1089,11 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
-        public static void TryDeletePartialExport(string filePath)
-        {
-            try
-            {
-                if (File.Exists(filePath))
-                {
-                    File.Delete(filePath);
-                }
-            }
-            catch
-            {
-            }
-        }
+        public static void TryDeletePartialExport(string filePath) => AssetExportHelper.TryDeletePartialExport(filePath);
 
-        public static void WriteBytesExport(string filePath, byte[] data)
-        {
-            try
-            {
-                using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                file.Write(data, 0, data.Length);
-            }
-            catch
-            {
-                TryDeletePartialExport(filePath);
-                throw;
-            }
-        }
+        public static void WriteBytesExport(string filePath, byte[] data) => AssetExportHelper.WriteBytesExport(filePath, data);
 
-        public static void WriteTextExport(string filePath, string text)
-        {
-            try
-            {
-                using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                using var writer = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                writer.Write(text);
-            }
-            catch
-            {
-                TryDeletePartialExport(filePath);
-                throw;
-            }
-        }
+        public static void WriteTextExport(string filePath, string text) => AssetExportHelper.WriteTextExport(filePath, text);
 
         public static void WriteRawAssetData(AssetStudio.Object asset, string filePath)
         {
@@ -1943,87 +1781,41 @@ namespace AssetStudio.Avalonia.Services
                         return true;
                     }
 
-                    using var image = m_Texture2D.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: isKnownNormalMap);
-                    if (image == null) return false;
-                    var extension = "." + exportOptions.ConvertTextureFormat.ToString().ToLowerInvariant();
+                    var extension = exportOptions.ConvertTextureFormat.GetFileExtension();
                     if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, extension, item, out var filePath)) return false;
-                    try
-                    {
-                        using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                        image.WriteToStream(file, exportOptions.ConvertTextureFormat, exportOptions.WebpQuality, exportOptions.WebpLossless);
-                    }
-                    catch
-                    {
-                        TryDeletePartialExport(filePath);
-                        throw;
-                    }
+                    if (!AssetExportHelper.ExportTextureToFile(m_Texture2D, filePath, exportOptions.ConvertTextureFormat,
+                            isKnownNormalMap, exportOptions.WebpQuality, exportOptions.WebpLossless)) return false;
                     AssetExportHelper.WriteTextureMetaIfMissing(filePath, m_Texture2D, isKnownNormalMap);
                     return true;
                 }
 
-                case Texture2DArray m_Texture2DArray:
+                case Cubemap:
+                case Texture2DArray:
                 {
+                    var array = assetObj as Texture2DArray;
                     if (!exportOptions.ConvertTexture)
                     {
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".tex", item, out var rawArrayPath)) return false;
-                        WriteBytesExport(rawArrayPath, m_Texture2DArray.image_data.GetData());
+                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".tex", item, out var path)) return false;
+                        var resource = array != null ? array.image_data : ((Cubemap)assetObj).Image.image_data;
+                        WriteBytesExport(path, resource.GetData());
                         return true;
                     }
-
-                    // One file per slice, decoded one at a time so only a single slice is held in memory.
-                    var arrayConverter = new Texture2DArrayConverter(m_Texture2DArray);
-                    var arrayFormat = exportOptions.ConvertTextureFormat;
-                    var arrayExtension = arrayFormat.GetFileExtension();
-                    var exportedSlices = 0;
-                    for (var slice = 0; slice < arrayConverter.SliceCount; slice++)
-                    {
-                        using var sliceImage = arrayConverter.ConvertSliceToImage(slice, flip: true);
-                        if (sliceImage == null) continue;
-                        var sliceName = $"{fileName}_slice{slice.ToString("D3", CultureInfo.InvariantCulture)}";
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, sliceName, arrayExtension, item, out var slicePath)) continue;
-                        try
-                        {
-                            using var file = new FileStream(slicePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                            sliceImage.WriteToStream(file, arrayFormat, exportOptions.WebpQuality, exportOptions.WebpLossless);
-                        }
-                        catch
-                        {
-                            TryDeletePartialExport(slicePath);
-                            throw;
-                        }
-                        exportedSlices++;
-                    }
-                    return exportedSlices > 0;
+                    var converter = array != null ? new Texture2DArrayConverter(array) : Texture2DArrayConverter.FromCubemap((Cubemap)assetObj);
+                    var format = exportOptions.ConvertTextureFormat;
+                    return AssetExportHelper.ExportTextureSlices(converter, fileName, format,
+                        name => conversionContext.TryGetAssetFilePath(exportPath, name, format.GetFileExtension(), item, out var path) ? path : null,
+                        exportOptions.WebpQuality, exportOptions.WebpLossless) > 0;
                 }
 
                 case AudioClip m_AudioClip:
                 {
                     var m_AudioData = m_AudioClip.m_AudioData.GetData();
                     if (m_AudioData == null || m_AudioData.Length == 0) return false;
-                    var converter = new AudioClipConverter(m_AudioClip);
-                    if (exportOptions.ConvertAudio)
-                    {
-                        var wavBuffer = TryConvertAudioClipToWav(m_AudioClip, m_AudioData);
-                        if (wavBuffer != null && wavBuffer.Length > 0)
-                        {
-                            if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".wav", item, out var wavPath)) return false;
-                            WriteBytesExport(wavPath, wavBuffer);
-                            return true;
-                        }
-                    }
-
-                    // For FSB5 Vorbis clips (either ConvertAudio=false or when WAV transcoding was unavailable),
-                    // export reconstructed standard Ogg Vorbis (.ogg) instead of raw unplayable .fsb.
-                    var oggBuffer = UnityAudioDecoder.ConvertToOgg(m_AudioData, m_AudioClip.m_SubsoundIndex);
-                    if (oggBuffer != null && oggBuffer.Length > 0)
-                    {
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".ogg", item, out var oggPath)) return false;
-                        WriteBytesExport(oggPath, oggBuffer);
-                        return true;
-                    }
-
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, converter.GetExtensionName(), item, out var filePath)) return false;
-                    WriteBytesExport(filePath, m_AudioData);
+                    var audio = AssetExportHelper.PrepareAudioExport(m_AudioClip, m_AudioData,
+                        exportOptions.ConvertAudio ? Fsb5ExportMode.Wav : Fsb5ExportMode.PreserveEncoding,
+                        (clip, data) => TryConvertAudioClipToWav(clip, data));
+                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, audio.Extension, item, out var filePath)) return false;
+                    WriteBytesExport(filePath, audio.Data);
                     return true;
                 }
 
@@ -2037,13 +1829,7 @@ namespace AssetStudio.Avalonia.Services
                 case TextAsset m_TextAsset:
                 {
                     var extension = GetTextAssetExtension(item, exportOptions);
-                    var exportBaseName = fileName;
-                    if (!string.IsNullOrEmpty(extension)
-                        && exportBaseName.Length > extension.Length
-                        && exportBaseName.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
-                    {
-                        exportBaseName = exportBaseName.Substring(0, exportBaseName.Length - extension.Length);
-                    }
+                    var exportBaseName = AssetExportHelper.GetTextAssetBaseName(fileName, extension);
                     if (!conversionContext.TryGetAssetFilePath(exportPath, exportBaseName, extension, item, out var filePath)) return false;
                     WriteBytesExport(filePath, m_TextAsset.m_Script);
                     return true;
@@ -2063,23 +1849,14 @@ namespace AssetStudio.Avalonia.Services
                 case Shader m_Shader:
                 {
                     if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".shader", item, out var filePath)) return false;
-                    var str = m_Shader.Convert();
-                    WriteTextExport(filePath, str);
+                    AssetExportHelper.ExportShaderToFile(m_Shader, filePath);
                     return true;
                 }
 
                 case Font m_Font:
                 {
                     if (m_Font.m_FontData == null || m_Font.m_FontData.Length == 0) return false;
-                    var ext = ".ttf";
-                    if (m_Font.m_FontData.Length >= 4
-                        && m_Font.m_FontData[0] == 79
-                        && m_Font.m_FontData[1] == 84
-                        && m_Font.m_FontData[2] == 84
-                        && m_Font.m_FontData[3] == 79)
-                    {
-                        ext = ".otf";
-                    }
+                    var ext = AssetExportHelper.GetFontExtension(m_Font);
                     if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ext, item, out var filePath)) return false;
                     WriteBytesExport(filePath, m_Font.m_FontData);
                     return true;
@@ -2229,110 +2006,7 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
-        public static bool ExportMeshToObj(Mesh mesh, string objPath)
-        {
-            mesh.EnsureProcessed();
-            if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
-            {
-                return false;
-            }
-
-            var vertexComponentCount = mesh.m_Vertices.Length / mesh.m_VertexCount;
-            if (vertexComponentCount < 3)
-            {
-                return false;
-            }
-
-            vertexComponentCount = Math.Min(vertexComponentCount, 4);
-            var uvs = mesh.m_UV0;
-            var normals = mesh.m_Normals;
-            var uvComponentCount = uvs != null && uvs.Length >= mesh.m_VertexCount * 2
-                ? Math.Min(uvs.Length / mesh.m_VertexCount, 4)
-                : 0;
-            var normalComponentCount = normals != null && normals.Length >= mesh.m_VertexCount * 3
-                ? Math.Min(normals.Length / mesh.m_VertexCount, 4)
-                : 0;
-            var hasUvs = uvComponentCount >= 2;
-            var hasNormals = normalComponentCount >= 3;
-
-            try
-            {
-                using var writer = new StreamWriter(
-                    objPath,
-                    append: false,
-                    encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-                    bufferSize: 64 * 1024);
-                var groupName = FixObjGroupName(mesh.m_Name);
-                writer.WriteLine("g " + groupName);
-
-                for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
-                {
-                    writer.WriteLine(
-                        "v {0} {1} {2}",
-                        CleanFloat(-mesh.m_Vertices[vertex * vertexComponentCount]),
-                        CleanFloat(mesh.m_Vertices[vertex * vertexComponentCount + 1]),
-                        CleanFloat(mesh.m_Vertices[vertex * vertexComponentCount + 2]));
-                }
-
-                if (hasUvs)
-                {
-                    for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
-                    {
-                        writer.WriteLine(
-                            "vt {0} {1}",
-                            CleanFloat(uvs![vertex * uvComponentCount]),
-                            CleanFloat(uvs[vertex * uvComponentCount + 1]));
-                    }
-                }
-
-                if (hasNormals)
-                {
-                    for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
-                    {
-                        writer.WriteLine(
-                            "vn {0} {1} {2}",
-                            CleanFloat(-normals![vertex * normalComponentCount]),
-                            CleanFloat(normals[vertex * normalComponentCount + 1]),
-                            CleanFloat(normals[vertex * normalComponentCount + 2]));
-                    }
-                }
-
-                var firstIndex = 0;
-                for (var subMeshIndex = 0; subMeshIndex < mesh.m_SubMeshes.Length && firstIndex < mesh.m_Indices.Count; subMeshIndex++)
-                {
-                    writer.WriteLine($"g {groupName}_{subMeshIndex.ToString(CultureInfo.InvariantCulture)}");
-                    var requestedIndexCount = (long)mesh.m_SubMeshes[subMeshIndex].indexCount;
-                    var availableIndexCount = mesh.m_Indices.Count - firstIndex;
-                    var indexCount = (int)Math.Min(requestedIndexCount, availableIndexCount);
-                    var faceCount = indexCount / 3;
-                    for (var face = 0; face < faceCount; face++)
-                    {
-                        var faceStart = firstIndex + face * 3;
-                        var first = mesh.m_Indices[faceStart + 2];
-                        var second = mesh.m_Indices[faceStart + 1];
-                        var third = mesh.m_Indices[faceStart];
-                        if (first >= mesh.m_VertexCount || second >= mesh.m_VertexCount || third >= mesh.m_VertexCount)
-                        {
-                            continue;
-                        }
-
-                        writer.WriteLine(
-                            "f {0} {1} {2}",
-                            FormatObjVertexReference(first, hasUvs, hasNormals),
-                            FormatObjVertexReference(second, hasUvs, hasNormals),
-                            FormatObjVertexReference(third, hasUvs, hasNormals));
-                    }
-                    firstIndex += indexCount;
-                }
-
-                return true;
-            }
-            catch
-            {
-                TryDeletePartialExport(objPath);
-                throw;
-            }
-        }
+        public static bool ExportMeshToObj(Mesh mesh, string objPath) => AssetExportHelper.ExportMeshToObj(mesh, objPath);
 
         public static string GetModelFileExtension(ExportOptionsState? exportOptions)
             => ModelExporter.GetModelFileExtension(exportOptions?.ModelFormat ?? ModelExportFormat.Glb);
@@ -2602,41 +2276,7 @@ namespace AssetStudio.Avalonia.Services
             return new SplitObjectsExportSummary(exported, failed, errorQueue.ToArray(), wasCancelled);
         }
 
-        public static HashSet<Texture2D> BuildKnownNormalMapLookup(IReadOnlyList<SerializedFile> filesSnapshot)
-        {
-            var result = new HashSet<Texture2D>(ReferenceEqualityComparer.Instance);
-            if (filesSnapshot == null || filesSnapshot.Count == 0)
-            {
-                return result;
-            }
-
-            for (int f = 0; f < filesSnapshot.Count; f++)
-            {
-                var objects = filesSnapshot[f].Objects;
-                for (int i = 0; i < objects.Count; i++)
-                {
-                    if (objects[i] is not Material mat || mat.m_SavedProperties?.m_TexEnvs == null)
-                    {
-                        continue;
-                    }
-
-                    foreach (var kv in mat.m_SavedProperties.m_TexEnvs)
-                    {
-                        if (kv.Key != null
-                            && (kv.Key.Contains("Bump", StringComparison.OrdinalIgnoreCase)
-                                || kv.Key.Contains("Normal", StringComparison.OrdinalIgnoreCase))
-                            && kv.Value?.m_Texture != null
-                            && kv.Value.m_Texture.TryGet<Texture2D>(out var tex)
-                            && tex != null)
-                        {
-                            result.Add(tex);
-                        }
-                    }
-                }
-            }
-
-            return result;
-        }
+        public static HashSet<Texture2D> BuildKnownNormalMapLookup(IReadOnlyList<SerializedFile> filesSnapshot) => AssetExportHelper.BuildKnownNormalMapLookup(filesSnapshot);
 
         public static byte[]? TryConvertAudioClipToWav(
             AudioClip audioClip,
@@ -3332,27 +2972,10 @@ TextureImporter:
             }
         }
 
-        private static string FormatObjVertexReference(uint zeroBasedIndex, bool hasUvs, bool hasNormals)
-        {
-            var index = ((ulong)zeroBasedIndex + 1UL).ToString(CultureInfo.InvariantCulture);
-            if (hasUvs && hasNormals) return $"{index}/{index}/{index}";
-            if (hasUvs) return $"{index}/{index}";
-            if (hasNormals) return $"{index}//{index}";
-            return index;
-        }
 
-        private static string FixObjGroupName(string? name)
-        {
-            return FixFileName(name ?? string.Empty)
-                .Replace(' ', '_')
-                .Replace('\t', '_');
-        }
 
-        private static string CleanFloat(float value)
-        {
-            return float.IsNaN(value) || float.IsInfinity(value)
-                ? "0"
-                : value.ToString(CultureInfo.InvariantCulture);
-        }
+
+
+
     }
 }

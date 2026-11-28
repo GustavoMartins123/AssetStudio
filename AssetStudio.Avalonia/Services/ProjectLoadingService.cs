@@ -34,6 +34,7 @@ namespace AssetStudio.Avalonia.Services
         {
             return type
                 is ClassIDType.Texture2D
+                or ClassIDType.Cubemap
                 or ClassIDType.Texture2DArray
                 or ClassIDType.AudioClip
                 or ClassIDType.VideoClip
@@ -337,6 +338,10 @@ namespace AssetStudio.Avalonia.Services
                     assetItem.Name = m_Texture2D.m_Name;
                     exportable = true;
                     break;
+                case Cubemap cube:
+                    assetItem.Name = cube.m_Name;
+                    exportable = true;
+                    break;
                 case Texture2DArray m_Texture2DArray:
                     if (!string.IsNullOrEmpty(m_Texture2DArray.m_StreamData?.path))
                     {
@@ -379,7 +384,7 @@ namespace AssetStudio.Avalonia.Services
                     exportable = true;
                     break;
                 case Shader m_Shader:
-                    assetItem.Name = m_Shader.m_ParsedForm?.m_Name ?? m_Shader.m_Name;
+                    assetItem.Name = AssetExportHelper.GetShaderName(m_Shader);
                     exportable = true;
                     break;
                 case Mesh _:

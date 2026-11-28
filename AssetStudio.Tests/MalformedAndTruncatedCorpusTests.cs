@@ -1281,7 +1281,7 @@ namespace AssetStudio.Tests
         // =========================================================================
 
         [Fact]
-        public void FolderResilience_MixedValidAndCorruptedFiles_AssetsManagerAndCliCompleteCleanly()
+        public void MixedFolder_IndexesReadableFilesAndReportsCliLoadFailures()
         {
             var tempDir = CreateTempDir("mixed_folder_resilience");
             try
@@ -1350,32 +1350,23 @@ namespace AssetStudio.Tests
                     Assert.Equal(7, scanDoc.RootElement.GetProperty("totalFiles").GetInt32());
                 }
 
-                // 4) CLI list --format json finishes cleanly and lists the surviving asset
+                // Listing and export must not report a complete result for a partially unreadable input.
                 var (listExit, listStdout, listStderr) = RunCli("list", inputDir, "--format", "json");
-                Assert.True(listExit == CliRunner.ExitSuccess, listStderr);
-                using (var listDoc = JsonDocument.Parse(listStdout))
-                {
-                    Assert.Equal(1, listDoc.RootElement.GetProperty("count").GetInt32());
-                    var listed = listDoc.RootElement.GetProperty("assets")[0];
-                    Assert.Equal("FolderSurvivor", listed.GetProperty("name").GetString());
-                }
+                Assert.Equal(CliRunner.ExitRuntimeError, listExit);
+                Assert.Contains("Error listing", listStderr);
+                Assert.Empty(listStdout);
 
-                // 5) CLI export --report finishes cleanly, exports the valid asset, and records Completed status
                 var outDir1 = Path.Combine(tempDir, "out_clean");
                 var reportPath1 = Path.Combine(tempDir, "report_clean.json");
                 var (exportExit1, _, exportStderr1) = RunCli("export", inputDir, "--output", outDir1, "--type", "TextAsset", "--report", reportPath1);
-                Assert.True(exportExit1 == CliRunner.ExitSuccess, exportStderr1);
-                Assert.Equal("folder survived corruption", File.ReadAllText(Path.Combine(outDir1, "TextAsset", "FolderSurvivor.txt")));
+                Assert.Equal(CliRunner.ExitRuntimeError, exportExit1);
+                Assert.Contains("Error exporting", exportStderr1);
+                Assert.False(File.Exists(Path.Combine(outDir1, "TextAsset", "FolderSurvivor.txt")));
 
-                using (var reportDoc1 = JsonDocument.Parse(File.ReadAllText(reportPath1)))
-                {
-                    var root = reportDoc1.RootElement;
-                    Assert.Equal("Completed", root.GetProperty("status").GetString());
-                    Assert.Equal(1, root.GetProperty("exportedCount").GetInt32());
-                    Assert.Equal(0, root.GetProperty("failedCount").GetInt32());
-                }
-
-                // 6) Add missing-sidecar Texture2D and AudioClip files to verify consistent MissingStreamedResource reporting
+                // A readable input with missing streaming sidecars still gets per-asset diagnostics.
+                inputDir = Path.Combine(tempDir, "missing_sidecars");
+                Directory.CreateDirectory(inputDir);
+                File.WriteAllBytes(Path.Combine(inputDir, "01_valid.bundle"), validBundle);
                 File.WriteAllBytes(
                     Path.Combine(inputDir, "08_missing_tex.assets"),
                     BuildFormat22StreamedTexture2DFile(401, "MissingTex", 4, 4, TextureFormat.RGBA32, 0, 64, "absent_tex.resS"));

@@ -11,7 +11,7 @@ using System.Threading;
 
 namespace AssetStudio
 {
-    public static class AssetExportHelper
+    public static partial class AssetExportHelper
     {
         private static readonly StringComparer PathComparer =
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -1408,6 +1408,29 @@ TextureImporter:
                     sb.AppendLine($"    path: {YamlString(pptrCurve.path)}");
                     sb.AppendLine($"    classID: {pptrCurve.classID}");
                     sb.AppendLine("    script: {fileID: 0}");
+                }
+            }
+            if (clip.assetsFile?.header.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            {
+                sb.AppendLine(clip.m_DiscreteCurves.Length == 0 ? "  m_DiscreteCurves: []" : "  m_DiscreteCurves:");
+                foreach (var discrete in clip.m_DiscreteCurves)
+                {
+                    sb.AppendLine(discrete.Keys.Length == 0 ? "  - curve: []" : "  - curve:");
+                    foreach (var key in discrete.Keys)
+                    {
+                        sb.AppendLine($"    - time: {F(key.Time)}");
+                        sb.AppendLine($"      value: {key.Value}");
+                    }
+                    sb.AppendLine($"    attribute: {YamlString(discrete.Attribute)}");
+                    sb.AppendLine($"    path: {YamlString(discrete.Path)}");
+                    sb.AppendLine($"    classID: {(int)discrete.ClassId}");
+                    if (!discrete.Script.IsNull && discrete.Script.TryGet(out var script))
+                        sb.AppendLine($"    script: {{fileID: 11500000, guid: {GenerateStableGuid(script)}, type: 3}}");
+                    else if (!discrete.Script.IsNull)
+                        throw new InvalidDataException($"Unresolved script for discrete animation curve '{discrete.Attribute}'.");
+                    else
+                        sb.AppendLine("    script: {fileID: 0}");
+                    sb.AppendLine($"    flags: {discrete.Flags}");
                 }
             }
             sb.AppendLine($"  m_SampleRate: {F(clip.m_SampleRate)}");

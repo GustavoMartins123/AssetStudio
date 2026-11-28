@@ -7,7 +7,7 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
-    private Texture2DArray? currentPreviewTextureArray;
+    private Texture2DArrayConverter? currentPreviewTextureArray;
     private int currentPreviewTextureArraySlice;
     private TextureArraySliceViewModel? _textureArraySlice;
 
@@ -23,11 +23,11 @@ public partial class MainWindow
         return viewModel;
     }
 
-    private void PreviewTexture2DArray(AssetItem assetItem, Texture2DArray textureArray)
+    private void PreviewTexture2DArray(AssetItem assetItem, Texture2DArrayConverter textureArray)
     {
         currentPreviewTextureArray = textureArray;
         currentPreviewTextureArraySlice = 0;
-        TextureArraySlice.Show(textureArray.m_Depth);
+        TextureArraySlice.Show(textureArray.SliceCount);
         PreviewSession.ActivateSurface(PreviewSurfaceKind.Texture, assetItem, isLoading: true);
         UpdateImagePreview();
     }
@@ -53,18 +53,18 @@ public partial class MainWindow
     /// <summary>
     /// Decodes only the requested slice (the converter reads just that slice's byte range).
     /// </summary>
-    private static SKBitmap? DecodeTextureArraySliceForPreview(Texture2DArray textureArray, int slice)
+    private static SKBitmap? DecodeTextureArraySliceForPreview(Texture2DArrayConverter textureArray, int slice)
     {
-        return new Texture2DArrayConverter(textureArray).ConvertSliceToImage(slice, flip: true);
+        return textureArray.ConvertSliceToImage(slice, flip: true);
     }
 
-    private static string BuildTextureArrayPreviewInfo(Texture2DArray textureArray, int slice)
+    private static string BuildTextureArrayPreviewInfo(Texture2DArrayConverter textureArray, int slice)
     {
-        return $"Width: {textureArray.m_Width}\nHeight: {textureArray.m_Height}\nFormat: {textureArray.m_TextureFormat}"
-            + $"\nSlice: {slice + 1} of {Math.Max(1, textureArray.m_Depth)}\nMip count: {textureArray.m_MipCount}";
+        return $"Width: {textureArray.Width}\nHeight: {textureArray.Height}\nFormat: {textureArray.Format}"
+            + $"\nSlice: {slice + 1} of {Math.Max(1, textureArray.SliceCount)}\nMip count: {textureArray.MipCount}";
     }
 
-    private static string DescribeTextureArrayFailure(Texture2DArray textureArray)
+    private static string DescribeTextureArrayFailure(Texture2DArrayConverter textureArray)
     {
         if (textureArray.IsTruncated)
         {
@@ -72,7 +72,7 @@ public partial class MainWindow
         }
 
         return textureArray.IsFormatSupported
-            ? $"Could not decode Texture2DArray slice ({textureArray.m_TextureFormat})"
-            : $"Unsupported Texture2DArray format: {textureArray.m_TextureFormat}";
+            ? $"Could not decode Texture2DArray slice ({textureArray.Format})"
+            : $"Unsupported Texture2DArray format: {textureArray.Format}";
     }
 }
