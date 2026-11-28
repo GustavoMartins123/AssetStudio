@@ -45,15 +45,25 @@ namespace AssetStudio
         }
     }
 
+    public readonly record struct ShaderResourceBinding(uint EncodedData, uint Slot, uint ExtraData)
+    {
+        internal static ShaderResourceBinding Read(BinaryReader reader) =>
+            reader is ObjectReader { m_Version: SerializedFileFormatVersion.SharedTypeTrees }
+                ? new(reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32())
+                : new(0, reader.ReadUInt32(), 0);
+    }
+
     public class SamplerParameter
     {
         public uint sampler;
         public int bindPoint;
+        public ShaderResourceBinding m_Binding;
 
         public SamplerParameter(BinaryReader reader)
         {
             sampler = reader.ReadUInt32();
-            bindPoint = reader.ReadInt32();
+            m_Binding = ShaderResourceBinding.Read(reader);
+            bindPoint = unchecked((int)m_Binding.Slot);
         }
     }
     public enum TextureDimension
@@ -354,6 +364,7 @@ namespace AssetStudio
         public int m_NameIndex;
         public int m_Index;
         public int m_SamplerIndex;
+        public ShaderResourceBinding m_Binding, m_SamplerBinding;
         public sbyte m_Dim;
 
         public TextureParameter(ObjectReader reader)
@@ -361,8 +372,10 @@ namespace AssetStudio
             var version = reader.version;
 
             m_NameIndex = reader.ReadInt32();
-            m_Index = reader.ReadInt32();
-            m_SamplerIndex = reader.ReadInt32();
+            m_Binding = ShaderResourceBinding.Read(reader);
+            m_SamplerBinding = ShaderResourceBinding.Read(reader);
+            m_Index = unchecked((int)m_Binding.Slot);
+            m_SamplerIndex = unchecked((int)m_SamplerBinding.Slot);
             if (version[0] > 2017 || (version[0] == 2017 && version[1] >= 3)) //2017.3 and up
             {
                 var m_MultiSampled = reader.ReadBoolean();
@@ -377,13 +390,15 @@ namespace AssetStudio
         public int m_NameIndex;
         public int m_Index;
         public int m_ArraySize;
+        public ShaderResourceBinding m_Binding;
 
         public BufferBinding(ObjectReader reader)
         {
             var version = reader.version;
 
             m_NameIndex = reader.ReadInt32();
-            m_Index = reader.ReadInt32();
+            m_Binding = ShaderResourceBinding.Read(reader);
+            m_Index = unchecked((int)m_Binding.Slot);
             if (version[0] >= 2020) //2020.1 and up
             {
                 m_ArraySize = reader.ReadInt32();
@@ -450,12 +465,15 @@ namespace AssetStudio
         public int m_NameIndex;
         public int m_Index;
         public int m_OriginalIndex;
+        public ShaderResourceBinding m_Binding, m_OriginalBinding;
 
         public UAVParameter(BinaryReader reader)
         {
             m_NameIndex = reader.ReadInt32();
-            m_Index = reader.ReadInt32();
-            m_OriginalIndex = reader.ReadInt32();
+            m_Binding = ShaderResourceBinding.Read(reader);
+            m_OriginalBinding = ShaderResourceBinding.Read(reader);
+            m_Index = unchecked((int)m_Binding.Slot);
+            m_OriginalIndex = unchecked((int)m_OriginalBinding.Slot);
         }
     }
 
@@ -498,6 +516,7 @@ namespace AssetStudio
 
     public class SerializedProgramParameters
     {
+        public (int NameIndex, ShaderResourceBinding Binding)[] m_SpecializationConstantParams = [];
         public VectorParameter[] m_VectorParams;
         public MatrixParameter[] m_MatrixParams;
         public TextureParameter[] m_TextureParams;
@@ -509,20 +528,28 @@ namespace AssetStudio
 
         public SerializedProgramParameters(ObjectReader reader)
         {
-            int numVectorParams = reader.ReadInt32();
-            reader.CheckArrayLength(numVectorParams);
-            m_VectorParams = new VectorParameter[numVectorParams];
-            for (int i = 0; i < numVectorParams; i++)
+            if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
             {
-                m_VectorParams[i] = new VectorParameter(reader);
+                int count = reader.ReadInt32();
+                reader.CheckArrayLength(count);
+                m_SpecializationConstantParams = new (int, ShaderResourceBinding)[count];
+                for (int i = 0; i < count; i++)
+                    m_SpecializationConstantParams[i] = (reader.ReadInt32(), ShaderResourceBinding.Read(reader));
+                m_VectorParams = [];
+                m_MatrixParams = [];
             }
-
-            int numMatrixParams = reader.ReadInt32();
-            reader.CheckArrayLength(numMatrixParams);
-            m_MatrixParams = new MatrixParameter[numMatrixParams];
-            for (int i = 0; i < numMatrixParams; i++)
+            else
             {
-                m_MatrixParams[i] = new MatrixParameter(reader);
+                int numVectorParams = reader.ReadInt32();
+                reader.CheckArrayLength(numVectorParams);
+                m_VectorParams = new VectorParameter[numVectorParams];
+                for (int i = 0; i < numVectorParams; i++)
+                    m_VectorParams[i] = new VectorParameter(reader);
+                int numMatrixParams = reader.ReadInt32();
+                reader.CheckArrayLength(numMatrixParams);
+                m_MatrixParams = new MatrixParameter[numMatrixParams];
+                for (int i = 0; i < numMatrixParams; i++)
+                    m_MatrixParams[i] = new MatrixParameter(reader);
             }
 
             int numTextureParams = reader.ReadInt32();
@@ -797,6 +824,7 @@ namespace AssetStudio
 
     public class SerializedPass
     {
+        public ushort[] m_SerializedDynamicBranchKeywordMask = [];
         public Hash128[] m_EditorDataHash = Array.Empty<Hash128>();
         public byte[] m_Platforms = Array.Empty<byte>();
         public ushort[] m_LocalKeywordMask = Array.Empty<ushort>();
@@ -874,6 +902,11 @@ namespace AssetStudio
             m_Name = reader.ReadAlignedString();
             m_TextureName = reader.ReadAlignedString();
             m_Tags = new SerializedTagMap(reader);
+            if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            {
+                m_SerializedDynamicBranchKeywordMask = reader.ReadUInt16Array();
+                reader.AlignStream();
+            }
             if (version[0] == 2021 && version[1] >= 2) //2021.2 ~2021.x
             {
                 m_SerializedKeywordStateMask = reader.ReadUInt16Array();
@@ -900,6 +933,7 @@ namespace AssetStudio
 
     public class SerializedSubShader
     {
+        public uint version;
         public SerializedPass[] m_Passes;
         public SerializedTagMap m_Tags;
         public int m_LOD;
@@ -916,6 +950,8 @@ namespace AssetStudio
 
             m_Tags = new SerializedTagMap(reader);
             m_LOD = reader.ReadInt32();
+            if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                version = reader.ReadUInt32();
         }
     }
 

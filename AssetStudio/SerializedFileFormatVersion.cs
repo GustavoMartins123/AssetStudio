@@ -87,6 +87,8 @@ namespace AssetStudio
         /// 6000.5 and up: each type also stores the content hash of its TypeTree, and the TypeTree is a
         /// self-describing "tthm" block that the build can move out of the file (ContentBuildFlags.ExtractTypeTree).
         /// </summary>
-        ExtractableTypeTree = 23
+        ExtractableTypeTree = 23,
+        /// <summary>Unity 7000.0.0a22 stores shared subtrees in a file-local table.</summary>
+        SharedTypeTrees = 28
     }
 }

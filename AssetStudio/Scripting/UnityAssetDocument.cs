@@ -79,15 +79,7 @@ internal sealed class UnityAssetDocument : IAssetDocument
     public AssetInspection Inspect(AssetId id)
     {
         var (file, info) = Find(id);
-        string? dump = null;
-        if (info.serializedType?.m_Type is { } tree)
-        {
-            using var reader = file.reader.Clone();
-            var obj = new ObjectReader(reader, file, info);
-            dump = TypeTreeHelper.ReadTypeString(tree, obj);
-            if (obj.Position != info.byteStart + info.byteSize)
-                throw new InvalidDataException($"TypeTree did not consume the declared object size for {id}.");
-        }
+        var dump = file.DumpObject(info, requireComplete: true);
         return new AssetInspection(Describe(file, info), dump);
     }
 

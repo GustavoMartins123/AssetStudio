@@ -10,7 +10,7 @@ using System.Text;
 
 namespace AssetStudio
 {
-    public static class TypeTreeHelper
+    public static partial class TypeTreeHelper
     {
         private const int MaxRecursionDepth = 64;
 
@@ -165,6 +165,8 @@ namespace AssetStudio
             var readed = reader.Position - reader.byteStart;
             if (readed != reader.byteSize)
             {
+                if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                    throw new InvalidDataException($"TypeTree consumed {readed} of {reader.byteSize} bytes for PathID {reader.m_PathID}.");
                 Logger.Info($"Error while read type, read {readed} bytes but expected {reader.byteSize} bytes");
             }
             return sb.ToString();
@@ -175,6 +177,8 @@ namespace AssetStudio
             ValidateDepth(depth);
             var m_Node = m_Nodes[i];
             var level = m_Node.m_Level + levelOffset;
+            if (HasRegistryFrame(reader, m_Node))
+                ReadRegistryFrame(reader, depth, sb, level);
             var varTypeStr = m_Node.m_Type;
             var varNameStr = m_Node.m_Name;
             string? formattedValue = null;
@@ -432,6 +436,8 @@ namespace AssetStudio
             {
                 var m_Node = m_Nodes[i];
                 var varNameStr = m_Node.m_Name;
+                if (HasRegistryFrame(reader, m_Node))
+                    obj["references"] = ReadRegistryFrame(reader, 0);
                 obj[varNameStr] = ReadValue(m_Nodes, nextSibling, reader, ref i, depth: 0);
             }
             var readed = reader.Position - reader.byteStart;
@@ -692,6 +698,8 @@ namespace AssetStudio
                             {
                                 var classmember = m_Nodes[j];
                                 var name = classmember.m_Name;
+                                if (HasRegistryFrame(reader, classmember))
+                                    obj["references"] = ReadRegistryFrame(reader, depth + 1);
                                 obj[name] = ReadValue(m_Nodes, nextSibling, reader, ref j, depth + 1);
                             }
                             value = obj;
@@ -829,6 +837,8 @@ namespace AssetStudio
         {
             ValidateDepth(depth);
             var node = nodes[index];
+            if (HasRegistryFrame(reader, node))
+                reader.Position = ReadRegistryFrameEnd(reader);
             var typeName = node.m_Type;
             bool align = (node.m_MetaFlag & 0x4000) != 0;
 

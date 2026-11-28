@@ -66,7 +66,15 @@ namespace AssetStudio
             public uint compressedSize;
             public uint uncompressedSize;
             public StorageBlockFlags flags;
+            internal long? compressedOffset;
         }
+
+        internal static int StorageBlockEntrySize(uint version) => version switch
+        {
+            <= 8 => 10,
+            9 => 18,
+            _ => throw new NotSupportedException($"Unsupported UnityFS version {version}.")
+        };
 
         public class Node
         {
@@ -871,6 +879,7 @@ namespace AssetStudio
 
         private void ReadBlocksInfoAndDirectory(EndianBinaryReader reader)
         {
+            int entrySize = StorageBlockEntrySize(m_Header.version);
             byte[] blocksInfoBytes;
             if (m_Header.version >= 7)
             {
@@ -953,7 +962,7 @@ namespace AssetStudio
             {
                 UncompressedDataHash = blocksInfoReader.ReadBytes(16);
                 var blocksInfoCount = blocksInfoReader.ReadInt32();
-                if (blocksInfoCount < 0 || (long)blocksInfoCount * 10 > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
+                if (blocksInfoCount < 0 || (long)blocksInfoCount * entrySize > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
                 {
                     throw new InvalidDataException($"Invalid bundle blocks info count {blocksInfoCount}.");
                 }
@@ -964,7 +973,8 @@ namespace AssetStudio
                     {
                         uncompressedSize = blocksInfoReader.ReadUInt32(),
                         compressedSize = blocksInfoReader.ReadUInt32(),
-                        flags = (StorageBlockFlags)blocksInfoReader.ReadUInt16()
+                        flags = (StorageBlockFlags)blocksInfoReader.ReadUInt16(),
+                        compressedOffset = m_Header.version == 9 ? blocksInfoReader.ReadInt64() : null
                     };
                 }
 
@@ -984,12 +994,24 @@ namespace AssetStudio
                         path = blocksInfoReader.ReadStringToNull(),
                     };
                 }
-                if (editSizeLimit.HasValue && blocksInfoReader.Position != blocksInfoUncompresseddStream.Length)
+                if ((m_Header.version == 9 || editSizeLimit.HasValue) && blocksInfoReader.Position != blocksInfoUncompresseddStream.Length)
                     throw new NotSupportedException("Unknown trailing UnityFS directory metadata.");
             }
             if ((m_Header.flags & ArchiveFlags.BlockInfoNeedPaddingAtStart) != 0)
             {
                 reader.AlignStream(16);
+            }
+            if (m_Header.version == 9)
+            {
+                long dataEnd = m_Header.size;
+                if (dataEnd < reader.Position || dataEnd > reader.BaseStream.Length)
+                    throw new InvalidDataException("Invalid UnityFS v9 bundle size.");
+                if ((m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
+                    dataEnd -= m_Header.compressedBlocksInfoSize;
+                long available = dataEnd - reader.Position;
+                foreach (var block in m_BlocksInfo)
+                    if (block.compressedOffset < 0 || block.compressedOffset > available - block.compressedSize)
+                        throw new InvalidDataException("UnityFS v9 storage block outside the bundle payload.");
             }
         }
 
@@ -1341,9 +1363,9 @@ namespace AssetStudio
                     return false;
                 }
 
-                compOffsets[i] = runningCompressed;
+                compOffsets[i] = block.compressedOffset ?? runningCompressed;
                 uncompOffsets[i] = runningUncompressed;
-                runningCompressed = checked(runningCompressed + block.compressedSize);
+                runningCompressed = Math.Max(runningCompressed, checked(compOffsets[i] + block.compressedSize));
                 runningUncompressed = checked(runningUncompressed + block.uncompressedSize);
             }
 
@@ -1825,6 +1847,7 @@ namespace AssetStudio
 
         private void ReadBlocksSequential(EndianBinaryReader reader, Stream blocksStream)
         {
+            long dataStart = reader.Position;
             byte[]? compressedBuffer = null;
             byte[]? uncompressedBuffer = null;
             ZstdSharp.Decompressor? zstdDecompressor = null;
@@ -1832,6 +1855,8 @@ namespace AssetStudio
             {
                 foreach (var blockInfo in m_BlocksInfo)
                 {
+                    if (blockInfo.compressedOffset is long offset)
+                        reader.Position = checked(dataStart + offset);
                     var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
                     switch (compressionType)
                     {

@@ -1,0 +1,88 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace AssetStudio
+{
+    public partial class SerializedFile
+    {
+        private const int SharedSubtreeFlag = 0x20;
+        private Dictionary<TypeTree, Guid[]>? sharedTreeReferences;
+
+        private void ReadSharedTreeBlock(uint size, TypeTree tree)
+        {
+            // The extended SerializedFile header occupies 48 bytes.
+            if (size > 48L + header.m_MetadataSize - reader.Position)
+                throw new InvalidDataException($"Shared TypeTree block exceeds the metadata in {fileName}.");
+            var hashes = ReadTypeTreeData(reader, size, tree, fileName, shared: true);
+            (sharedTreeReferences ??= new()).Add(tree, hashes);
+        }
+
+        private void ReadSharedTypeTrees()
+        {
+            int count = reader.ReadInt32();
+            if (count < 0 || (long)count * 20 > 48L + header.m_MetadataSize - reader.Position)
+                throw new InvalidDataException($"Invalid shared TypeTree count {count} in {fileName}.");
+            var definitions = new Dictionary<Guid, TypeTree>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var hash = new Guid(reader.ReadBytes(16));
+                var tree = new TypeTree();
+                ReadSharedTreeBlock(reader.ReadUInt32(), tree);
+                if (tree.m_Nodes.Count == 0 || tree.m_Nodes[0].m_Level != 0 ||
+                    (tree.m_Nodes[0].m_TypeFlags & SharedSubtreeFlag) != 0 || !definitions.TryAdd(hash, tree))
+                    throw new InvalidDataException($"Invalid shared TypeTree definition {hash} in {fileName}.");
+            }
+
+            // A small graph can otherwise expand exponentially by reusing the same children.
+            int remainingNodes = 4_000_000;
+            foreach (var types in new[] { m_Types, m_RefTypes })
+            {
+                if (types == null) continue;
+                foreach (var type in types)
+                {
+                    if (type.m_Type is not { } tree) continue;
+                    var nodes = new List<TypeTreeNode>();
+                    using var strings = new MemoryStream();
+                    var stringOffsets = new Dictionary<TypeTree, uint>();
+                    AppendNodes(tree, 0, 0, 0);
+                    tree.m_Nodes = nodes;
+                    tree.m_StringBuffer = strings.ToArray();
+
+                    void AppendNodes(TypeTree source, int start, int levelOffset, int indexOffset)
+                    {
+                        if (!stringOffsets.TryGetValue(source, out uint bufferOffset))
+                        {
+                            bufferOffset = checked((uint)strings.Length);
+                            strings.Write(source.m_StringBuffer);
+                            stringOffsets.Add(source, bufferOffset);
+                        }
+                        for (int j = start; j < source.m_Nodes.Count; j++)
+                        {
+                            var original = source.m_Nodes[j];
+                            if (--remainingNodes < 0 || (j > 0 && original.m_Level == 0))
+                                throw new InvalidDataException($"Invalid expanded TypeTree in {fileName}.");
+                            var node = original.Copy();
+                            node.m_Level += levelOffset;
+                            if (node.m_Level > MaxTypeTreeDepth)
+                                throw new InvalidDataException($"Shared TypeTree exceeds the maximum depth in {fileName}.");
+                            node.m_Index = checked(node.m_Index + indexOffset);
+                            if ((node.m_TypeStrOffset & 0x80000000) == 0) node.m_TypeStrOffset += bufferOffset;
+                            if ((node.m_NameStrOffset & 0x80000000) == 0) node.m_NameStrOffset += bufferOffset;
+                            nodes.Add(node);
+                            if ((node.m_TypeFlags & SharedSubtreeFlag) == 0) continue;
+                            var hashes = sharedTreeReferences![source];
+                            if (node.m_RefTypeHash >= (ulong)hashes.Length ||
+                                !definitions.TryGetValue(hashes[(int)node.m_RefTypeHash], out var children))
+                                throw new InvalidDataException($"Unresolved shared TypeTree for {node.m_Name} in {fileName}.");
+                            node.m_TypeFlags &= ~SharedSubtreeFlag;
+                            node.m_RefTypeHash = children.m_Nodes[0].m_RefTypeHash;
+                            AppendNodes(children, 1, node.m_Level, node.m_Index);
+                        }
+                    }
+                }
+            }
+            sharedTreeReferences = null;
+        }
+    }
+}

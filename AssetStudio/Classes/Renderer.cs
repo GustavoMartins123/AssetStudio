@@ -35,6 +35,7 @@ namespace AssetStudio
         public byte m_SmallMeshCulling;
         public short m_ForceMeshLod;
         public float m_MeshLodSelectionBias;
+        public ushort m_GlobalIlluminationMeshLod;
         public uint m_RenderingLayerMask;
         public int m_RendererPriority;
         public short m_SortingLayer;
@@ -157,6 +158,11 @@ namespace AssetStudio
             {
                 var m_ProbeAnchor = new PPtr<Transform>(reader);
                 var m_LightProbeVolumeOverride = new PPtr<GameObject>(reader);
+                if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                {
+                    m_GlobalIlluminationMeshLod = reader.ReadUInt16();
+                    reader.AlignStream();
+                }
             }
             else if (version[0] > 3 || (version[0] == 3 && version[1] >= 5)) //3.5 - 5.3
             {

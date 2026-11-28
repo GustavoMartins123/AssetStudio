@@ -21,6 +21,8 @@ namespace AssetStudio
 
         public TypeTreeNode() { }
 
+        internal TypeTreeNode Copy() => (TypeTreeNode)MemberwiseClone();
+
         public TypeTreeNode(string type, string name, int level, bool align)
         {
             m_Type = type;

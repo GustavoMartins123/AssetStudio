@@ -84,6 +84,7 @@ namespace AssetStudio
         public bool AutoLoadCatalogDependencies { get; set; } = true;
         public int MaxAutoLoadCatalogDependencies { get; set; } = AddressablesCatalogDependencyResolver.DefaultMaxDependencyBundles;
         public bool AutoLoadExternalDependencies { get; set; } = true;
+        public bool ReportInputFailures { get; set; }
         public int MaxAutoLoadExternalDependencies { get; set; } = 0;
         public int ExternalCascadePromptThreshold { get; set; } = 16;
         public Func<int, int, bool>? ConfirmExternalCascadeCallback { get; set; }
@@ -125,6 +126,17 @@ namespace AssetStudio
             public readonly bool SerializedFilesOnly;
             public readonly bool SkipDecompressionCache;
             public bool StrictInput { get; init; }
+            public bool ReportFailures { get; init; }
+            public string? ExplicitInput { get; init; }
+            public Exception? FirstLoadError;
+
+            public void ReportLoadError(string message, Exception error)
+            {
+                Logger.Error(message, error);
+                if (ReportFailures)
+                    System.Threading.Interlocked.CompareExchange(ref FirstLoadError,
+                        new InvalidDataException($"{message}: {error.Message}", error), null);
+            }
             public readonly object CascadePromptLock = new object();
             public int TotalCount;
             public int EnqueuedExternalCount;
@@ -421,7 +433,8 @@ namespace AssetStudio
                 toReadFile,
                 highPriority,
                 allowAutoDependencies: AutoLoadCatalogDependencies && !LazyLoading,
-                allowExternalCascadeGuard: !LazyLoading);
+                allowExternalCascadeGuard: !LazyLoading,
+                explicitInput: toReadFile.Length == 1 ? toReadFile[0] : null);
         }
 
         public void LoadFolder(string path)
@@ -468,7 +481,8 @@ namespace AssetStudio
             bool allowAutoDependencies = false,
             bool allowExternalCascadeGuard = false,
             bool serializedFilesOnly = false,
-            bool skipDecompressionCache = false)
+            bool skipDecompressionCache = false,
+            string? explicitInput = null)
         {
             LastSkippedExternalDependencyCount = 0;
             var context = new LoadContext(
@@ -476,7 +490,11 @@ namespace AssetStudio
                 isolateStreams: false,
                 allowExternalCascadeGuard: allowExternalCascadeGuard,
                 serializedFilesOnly: serializedFilesOnly,
-                skipDecompressionCache: skipDecompressionCache);
+                skipDecompressionCache: skipDecompressionCache)
+            {
+                ReportFailures = ReportInputFailures,
+                ExplicitInput = explicitInput == null ? null : Path.GetFullPath(explicitInput)
+            };
 
             foreach (var file in files)
             {
@@ -499,6 +517,7 @@ namespace AssetStudio
                 await ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, configuredThreadCount, () => System.Threading.Interlocked.Increment(ref completedCount));
             }
 
+            if (context.FirstLoadError is { } error) throw error;
             LastSkippedExternalDependencyCount = context.SkippedExternalFiles.Count;
             if (LastSkippedExternalDependencyCount > 0)
             {
@@ -578,7 +597,7 @@ namespace AssetStudio
                                 }
                                 catch (Exception ex)
                                 {
-                                    Logger.Error($"Error loading file {file}: {ex.Message}", ex);
+                                    context.ReportLoadError($"Error loading file {file}", ex);
                                 }
                                 var completed = incrementCompletedCount();
                                 Progress.Report(completed, System.Threading.Volatile.Read(ref context.TotalCount));
@@ -765,6 +784,8 @@ namespace AssetStudio
                     break;
                 default:
                     reader.Dispose();
+                    if (context.ReportFailures && reader.FullPath == context.ExplicitInput)
+                        throw new NotSupportedException($"Unrecognized Unity input '{reader.FullPath}'.");
                     break;
             }
         }
@@ -858,7 +879,7 @@ namespace AssetStudio
                 {
                     assetsFileListHash.TryRemove(reader.FileName, out _);
                     eventHandle.Set();
-                    Logger.Error($"Error while reading assets file {reader.FullPath}", e);
+                    context.ReportLoadError($"Error while reading assets file {reader.FullPath}", e);
                     reader.Dispose();
                     if (context.StrictInput) throw;
                 }
@@ -964,7 +985,7 @@ namespace AssetStudio
                 {
                     assetsFileListHash.TryRemove(reader.FileName, out _);
                     eventHandle.Set();
-                    Logger.Error($"Error while reading assets file {reader.FullPath} from {Path.GetFileName(originalPath)}", e);
+                    context.ReportLoadError($"Error while reading assets file {reader.FullPath} from {Path.GetFileName(originalPath)}", e);
                     reader.Dispose();
                     if (context.StrictInput) throw;
                 }
@@ -1040,7 +1061,7 @@ namespace AssetStudio
                     {
                         LoadAssetsFromMemory(subReader, context, originalPath ?? reader.FullPath, bundleFile.m_Header.unityRevision);
                     }
-                    else if (context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) != 0)
+                    else if ((context.StrictInput || context.ReportFailures) && (bundleFile.DirectoryNodes[i].flags & 4) != 0)
                     {
                         subReader.Dispose();
                         throw new InvalidDataException($"Unrecognized serialized bundle entry '{file.path}'.");
@@ -1071,7 +1092,7 @@ namespace AssetStudio
                 {
                     str += $" from {Path.GetFileName(originalPath)}";
                 }
-                Logger.Error(str, e);
+                context.ReportLoadError(str, e);
                 if (context.StrictInput) throw;
             }
             finally
@@ -1155,7 +1176,7 @@ namespace AssetStudio
                         webFile.fileList[i]?.stream?.Dispose();
                     }
                 }
-                Logger.Error($"Error while reading web file {reader.FullPath}", e);
+                context.ReportLoadError($"Error while reading web file {reader.FullPath}", e);
             }
             finally
             {
@@ -1283,7 +1304,7 @@ namespace AssetStudio
                         catch (Exception e)
                         {
                             splitStream?.Dispose();
-                            Logger.Error($"Error while reading zip split file {basePath}", e);
+                            context.ReportLoadError($"Error while reading zip split file {basePath}", e);
                         }
                     }
 
@@ -1337,14 +1358,14 @@ namespace AssetStudio
                         catch (Exception e)
                         {
                             streamReader?.Dispose();
-                            Logger.Error($"Error while reading zip entry {entry.FullName}", e);
+                            context.ReportLoadError($"Error while reading zip entry {entry.FullName}", e);
                         }
                     }
                 }
             }
             catch (Exception e)
             {
-                Logger.Error($"Error while reading zip file {reader.FileName}", e);
+                context.ReportLoadError($"Error while reading zip file {reader.FileName}", e);
             }
             finally
             {
@@ -2984,7 +3005,8 @@ namespace AssetStudio
                     return new Texture2D(objectReader);
                 case ClassIDType.Texture2DArray:
                     return new Texture2DArray(objectReader);
-                case ClassIDType.Cubemap when objectReader.version is [5, 3, ..] or [2019, 3, ..]:
+                case ClassIDType.Cubemap when objectReader.m_Version == SerializedFileFormatVersion.SharedTypeTrees ||
+                    objectReader.version is [5, 3, ..] or [2019, 3, ..]:
                     return new Cubemap(objectReader);
                 case ClassIDType.Transform:
                     return new Transform(objectReader);

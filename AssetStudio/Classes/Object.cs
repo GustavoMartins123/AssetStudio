@@ -35,20 +35,13 @@ namespace AssetStudio
             }
         }
 
-        public virtual string? Dump()
-        {
-            if (serializedType?.m_Type != null)
-            {
-                return ReadWithFreshReader(localReader => TypeTreeHelper.ReadTypeString(serializedType.m_Type, localReader));
-            }
-            return null;
-        }
+        public virtual string? Dump() => Dump(serializedType?.m_Type);
 
         public string? Dump(TypeTree? m_Type)
         {
             if (m_Type != null)
             {
-                return ReadWithFreshReader(localReader => TypeTreeHelper.ReadTypeString(m_Type, localReader));
+                return assetsFile.DumpObject(GetObjectInfo(), m_Type);
             }
             return null;
         }
@@ -80,7 +73,7 @@ namespace AssetStudio
             });
         }
 
-        private T ReadWithFreshReader<T>(System.Func<ObjectReader, T> read)
+        private ObjectInfo GetObjectInfo()
         {
             assetsFile.ObjectInfoDic.TryGetValue(m_PathID, out var objectInfo);
             if (objectInfo == null)
@@ -95,6 +88,12 @@ namespace AssetStudio
                 };
             }
 
+            return objectInfo;
+        }
+
+        private T ReadWithFreshReader<T>(System.Func<ObjectReader, T> read)
+        {
+            var objectInfo = GetObjectInfo();
             using (var fileReader = assetsFile.reader.Clone())
             {
                 var objectReader = new ObjectReader(fileReader, assetsFile, objectInfo);

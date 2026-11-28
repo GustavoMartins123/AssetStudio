@@ -56,6 +56,9 @@ namespace AssetStudio
             header.m_MetadataSize = reader.ReadUInt32();
             header.m_FileSize = reader.ReadUInt32();
             header.m_Version = (SerializedFileFormatVersion)reader.ReadUInt32();
+            if (header.m_Version > SerializedFileFormatVersion.ExtractableTypeTree &&
+                header.m_Version != SerializedFileFormatVersion.SharedTypeTrees)
+                throw new NotSupportedException($"Unsupported serialized file format {(uint)header.m_Version}.");
             if (requireKnownFormat && (header.m_Version < SerializedFileFormatVersion.Unknown_8
                 || header.m_Version > SerializedFileFormatVersion.ExtractableTypeTree))
                 throw new NotSupportedException($"Unsupported serialized file format {(uint)header.m_Version}.");
@@ -85,6 +88,9 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"SerializedFile dataOffset {header.m_DataOffset} is outside the stream bounds ({reader.BaseStream.Length} bytes).");
             }
+            if (header.m_Version == SerializedFileFormatVersion.SharedTypeTrees &&
+                48L + header.m_MetadataSize > header.m_DataOffset)
+                throw new InvalidDataException($"Unity format 28 metadata overlaps the object data in {fileName}.");
 
             // ReadMetadata
             if (m_FileEndianess == 0)
@@ -250,6 +256,9 @@ namespace AssetStudio
                 }
             }
 
+            if (header.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                ReadSharedTypeTrees();
+
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_5)
             {
                 userInformation = reader.ReadStringToNull();
@@ -412,7 +421,10 @@ namespace AssetStudio
             {
                 return false;
             }
-            ReadTypeTreeData(reader, blockSize, m_Type, fileName);
+            if (header.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                ReadSharedTreeBlock(blockSize, m_Type);
+            else
+                ReadTypeTreeData(reader, blockSize, m_Type, fileName);
             return true;
         }
 
@@ -421,6 +433,9 @@ namespace AssetStudio
         /// Used for TypeTrees inside format 23 files and for the entries of an extracted TypeTree data archive.
         /// </summary>
         internal static void ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName)
+            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false);
+
+        private static Guid[] ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, bool shared)
         {
             long blockStart = reader.Position;
             long remaining = reader.BaseStream.Length - blockStart;
@@ -434,22 +449,34 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid TypeTree data block in {sourceName}: expected 'tthm' header, found 0x{magic:X8}.");
             }
             uint dataVersion = reader.ReadUInt32();
-            if (dataVersion != (uint)SerializedFileFormatVersion.ExtractableTypeTree)
+            uint expectedVersion = shared ? 35u : (uint)SerializedFileFormatVersion.ExtractableTypeTree;
+            if (dataVersion != expectedVersion)
             {
-                throw new InvalidDataException($"Unsupported TypeTree data version {dataVersion} in {sourceName} (supported: {(uint)SerializedFileFormatVersion.ExtractableTypeTree}).");
+                throw new InvalidDataException($"Unsupported TypeTree data version {dataVersion} in {sourceName} (expected {expectedVersion}).");
             }
             int numberOfNodes = reader.ReadInt32();
             int stringBufferSize = reader.ReadInt32();
-            if (numberOfNodes < 0 || stringBufferSize < 0
-                || TypeTreeDataHeaderSize + (long)numberOfNodes * TypeTreeDataNodeSize + stringBufferSize != blockSize)
+            long tailSize = blockSize - TypeTreeDataHeaderSize - (long)numberOfNodes * TypeTreeDataNodeSize - stringBufferSize;
+            if (numberOfNodes < 0 || stringBufferSize < 0 || (shared ? tailSize < 4 || (tailSize - 4) % 16 != 0 : tailSize != 0))
             {
                 throw new InvalidDataException($"Invalid TypeTree data block in {sourceName}: {numberOfNodes} nodes and {stringBufferSize} string bytes do not fill {blockSize} bytes.");
             }
             ReadTypeTreeBlobNodes(reader, m_Type, numberOfNodes, stringBufferSize, hasRefTypeHash: true, sourceName);
+            Guid[] hashes = Array.Empty<Guid>();
+            if (shared)
+            {
+                int count = reader.ReadInt32();
+                if (count != (tailSize - 4) / 16)
+                    throw new InvalidDataException($"Invalid shared TypeTree hash count in {sourceName}.");
+                hashes = new Guid[count];
+                for (int i = 0; i < count; i++)
+                    hashes[i] = new Guid(reader.ReadBytes(16));
+            }
             if (reader.Position != blockStart + blockSize)
             {
                 throw new InvalidDataException($"TypeTree data block in {sourceName} ended at {reader.Position}, expected {blockStart + blockSize}.");
             }
+            return hashes;
         }
 
         private void TypeTreeBlobRead(TypeTree m_Type)
@@ -547,6 +574,19 @@ namespace AssetStudio
             }
             ExternalTypeTreeCount = missing;
             return missing;
+        }
+
+        public string? DumpObject(ObjectInfo info, bool requireComplete = false) =>
+            info.serializedType?.m_Type is { } tree ? DumpObject(info, tree, requireComplete) : null;
+
+        internal string DumpObject(ObjectInfo info, TypeTree tree, bool requireComplete = false)
+        {
+            using var source = reader.Clone();
+            var obj = new ObjectReader(source, this, info);
+            var dump = TypeTreeHelper.ReadTypeString(tree, obj);
+            if (requireComplete && obj.Position != info.byteStart + info.byteSize)
+                throw new InvalidDataException($"TypeTree did not consume the declared size of PathID {info.m_PathID}.");
+            return dump;
         }
 
         public void AddObject(Object obj)

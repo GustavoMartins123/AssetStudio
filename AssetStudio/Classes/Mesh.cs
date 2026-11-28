@@ -682,11 +682,18 @@ namespace AssetStudio
                 int m_CollisionVertexCount = reader.ReadInt32();
             }
 
-            int m_MeshUsageFlags = reader.ReadInt32();
+            if (reader.m_Version != SerializedFileFormatVersion.SharedTypeTrees)
+                reader.ReadInt32(); // m_MeshUsageFlags
 
             if (version[0] > 2022 || (version[0] == 2022 && version[1] >= 1)) //2022.1 and up
             {
                 int m_CookingOptions = reader.ReadInt32();
+                if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                {
+                    reader.ReadBoolean(); // m_PreBakeConvexCollisionMesh
+                    reader.ReadBoolean(); // m_PreBakeTriangleCollisionMesh
+                    reader.AlignStream();
+                }
             }
 
             if (version[0] >= 5) //5.0 and up

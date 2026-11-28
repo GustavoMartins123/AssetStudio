@@ -435,6 +435,29 @@ namespace AssetStudio
         }
     }
 
+    public sealed class DiscreteCurve
+    {
+        public (float Time, int Value)[] Keys { get; }
+        public string Attribute { get; }
+        public string Path { get; }
+        public ClassIDType ClassId { get; }
+        public PPtr<MonoScript> Script { get; }
+        public int Flags { get; }
+
+        internal DiscreteCurve(ObjectReader reader)
+        {
+            int count = reader.ReadInt32();
+            reader.CheckArrayLength(count, 8);
+            Keys = new (float, int)[count];
+            for (int i = 0; i < count; i++) Keys[i] = (reader.ReadSingle(), reader.ReadInt32());
+            Attribute = reader.ReadAlignedString();
+            Path = reader.ReadAlignedString();
+            ClassId = (ClassIDType)reader.ReadInt32();
+            Script = new PPtr<MonoScript>(reader);
+            Flags = reader.ReadInt32();
+        }
+    }
+
     public class PPtrCurve
     {
         public PPtrKeyframe[] curve = Array.Empty<PPtrKeyframe>();
@@ -493,6 +516,13 @@ namespace AssetStudio
             q = reader.ReadQuaternion();
             s = version[0] > 5 || (version[0] == 5 && version[1] >= 4) ? reader.ReadVector3() : (Vector3)reader.ReadVector4();//5.4 and up
         }
+
+        internal XForm(MuscleClipBlobReader reader)
+        {
+            t = (Vector3)reader.ReadVector4();
+            q = reader.ReadQuaternion();
+            s = (Vector3)reader.ReadVector4();
+        }
     }
 
     public class HandPose
@@ -508,6 +538,16 @@ namespace AssetStudio
         {
             m_GrabX = new XForm(reader);
             m_DoFArray = reader.ReadSingleArray();
+            m_Override = reader.ReadSingle();
+            m_CloseOpen = reader.ReadSingle();
+            m_InOut = reader.ReadSingle();
+            m_Grab = reader.ReadSingle();
+        }
+
+        internal HandPose(MuscleClipBlobReader reader)
+        {
+            m_GrabX = new XForm(reader);
+            m_DoFArray = reader.ReadSingleArray(20);
             m_Override = reader.ReadSingle();
             m_CloseOpen = reader.ReadSingle();
             m_InOut = reader.ReadSingle();
@@ -534,6 +574,17 @@ namespace AssetStudio
                 m_HintT = version[0] > 5 || (version[0] == 5 && version[1] >= 4) ? reader.ReadVector3() : (Vector3)reader.ReadVector4();//5.4 and up
                 m_HintWeightT = reader.ReadSingle();
             }
+        }
+
+        internal HumanGoal(MuscleClipBlobReader reader)
+        {
+            m_X = new XForm(reader);
+            m_WeightT = reader.ReadSingle();
+            m_WeightR = reader.ReadSingle();
+            reader.AlignStream(16);
+            m_HintT = (Vector3)reader.ReadVector4();
+            m_HintWeightT = reader.ReadSingle();
+            reader.AlignStream(16);
         }
     }
 
@@ -579,12 +630,36 @@ namespace AssetStudio
                 }
             }
         }
+
+        internal HumanPose(MuscleClipBlobReader reader)
+        {
+            m_RootX = new XForm(reader);
+            m_LookAtPosition = (Vector3)reader.ReadVector4();
+            m_LookAtWeight = reader.ReadVector4();
+            m_GoalArray = new HumanGoal[4];
+            for (int i = 0; i < m_GoalArray.Length; i++) m_GoalArray[i] = new HumanGoal(reader);
+            m_LeftHandPose = new HandPose(reader);
+            m_RightHandPose = new HandPose(reader);
+            m_DoFArray = reader.ReadSingleArray(55);
+            reader.AlignStream(16);
+            m_TDoFArray = new Vector3[21];
+            for (int i = 0; i < m_TDoFArray.Length; i++) m_TDoFArray[i] = (Vector3)reader.ReadVector4();
+        }
     }
 
     public class StreamedClip
     {
         public uint[] data;
         public uint curveCount;
+        public ushort discreteCurveCount;
+
+        internal StreamedClip(MuscleClipBlobReader reader)
+        {
+            data = reader.ReadRelativeArray(4, reader.ReadUInt32Array);
+            curveCount = reader.ReadUInt16();
+            discreteCurveCount = reader.ReadUInt16();
+            reader.AlignStream(8);
+        }
 
         public StreamedClip(ObjectReader reader)
         {
@@ -715,6 +790,15 @@ namespace AssetStudio
             m_BeginTime = reader.ReadSingle();
             m_SampleArray = reader.ReadSingleArray();
         }
+
+        internal DenseClip(MuscleClipBlobReader reader)
+        {
+            m_FrameCount = reader.ReadInt32();
+            m_CurveCount = reader.ReadUInt32();
+            m_SampleRate = reader.ReadSingle();
+            m_BeginTime = reader.ReadSingle();
+            m_SampleArray = reader.ReadRelativeArray(4, reader.ReadSingleArray);
+        }
     }
 
     public class ConstantClip
@@ -724,6 +808,11 @@ namespace AssetStudio
         public ConstantClip(ObjectReader reader)
         {
             data = reader.ReadSingleArray();
+        }
+
+        internal ConstantClip(MuscleClipBlobReader reader)
+        {
+            data = reader.ReadRelativeArray(4, reader.ReadSingleArray);
         }
     }
 
@@ -785,6 +874,13 @@ namespace AssetStudio
             }
         }
 
+        internal Clip(MuscleClipBlobReader reader)
+        {
+            m_StreamedClip = new StreamedClip(reader);
+            m_DenseClip = new DenseClip(reader);
+            m_ConstantClip = new ConstantClip(reader);
+        }
+
         public AnimationClipBindingConstant ConvertValueArrayToGenericBinding()
         {
             var bindings = new AnimationClipBindingConstant();
@@ -839,6 +935,12 @@ namespace AssetStudio
         public float m_Stop;
 
         public ValueDelta(ObjectReader reader)
+        {
+            m_Start = reader.ReadSingle();
+            m_Stop = reader.ReadSingle();
+        }
+
+        internal ValueDelta(MuscleClipBlobReader reader)
         {
             m_Start = reader.ReadSingle();
             m_Stop = reader.ReadSingle();
@@ -937,6 +1039,42 @@ namespace AssetStudio
             m_KeepOriginalPositionXZ = reader.ReadBoolean();
             m_HeightFromFeet = reader.ReadBoolean();
             reader.AlignStream();
+        }
+
+        internal ClipMuscleConstant(MuscleClipBlobReader reader)
+        {
+            m_DeltaPose = new HumanPose(reader);
+            m_StartX = new XForm(reader);
+            m_StopX = new XForm(reader);
+            m_LeftFootStartX = new XForm(reader);
+            m_RightFootStartX = new XForm(reader);
+            m_AverageSpeed = (Vector3)reader.ReadVector4();
+            m_Clip = reader.ReadRelative(() => new Clip(reader), 72);
+            m_StartTime = reader.ReadSingle();
+            m_StopTime = reader.ReadSingle();
+            m_OrientationOffsetY = reader.ReadSingle();
+            m_Level = reader.ReadSingle();
+            m_CycleOffset = reader.ReadSingle();
+            m_AverageAngularSpeed = reader.ReadSingle();
+            m_IndexArray = reader.ReadInt32Array(200);
+            m_ValueArrayDelta = reader.ReadRelativeArray(8, count =>
+            {
+                var values = new ValueDelta[count];
+                for (int i = 0; i < count; i++) values[i] = new ValueDelta(reader);
+                return values;
+            });
+            m_ValueArrayReferencePose = reader.ReadRelativeArray(4, reader.ReadSingleArray);
+            m_Mirror = reader.ReadBoolean();
+            m_LoopTime = reader.ReadBoolean();
+            m_LoopBlend = reader.ReadBoolean();
+            m_LoopBlendOrientation = reader.ReadBoolean();
+            m_LoopBlendPositionY = reader.ReadBoolean();
+            m_LoopBlendPositionXZ = reader.ReadBoolean();
+            m_StartAtOrigin = reader.ReadBoolean();
+            m_KeepOriginalOrientation = reader.ReadBoolean();
+            m_KeepOriginalPositionY = reader.ReadBoolean();
+            m_KeepOriginalPositionXZ = reader.ReadBoolean();
+            m_HeightFromFeet = reader.ReadBoolean();
         }
     }
 
@@ -1095,6 +1233,7 @@ namespace AssetStudio
         public Vector3Curve[] m_ScaleCurves;
         public FloatCurve[] m_FloatCurves;
         public PPtrCurve[] m_PPtrCurves = Array.Empty<PPtrCurve>();
+        public DiscreteCurve[] m_DiscreteCurves = [];
         public float m_SampleRate;
         public int m_WrapMode;
         public AABB? m_Bounds;
@@ -1190,6 +1329,13 @@ namespace AssetStudio
                 }
             }
 
+            if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            {
+                int count = reader.ReadInt32();
+                reader.CheckArrayLength(count);
+                m_DiscreteCurves = new DiscreteCurve[count];
+                for (int i = 0; i < count; i++) m_DiscreteCurves[i] = new DiscreteCurve(reader);
+            }
             m_SampleRate = reader.ReadSingle();
             m_WrapMode = reader.ReadInt32();
             if (version[0] > 3 || (version[0] == 3 && version[1] >= 4)) //3.4 and up
@@ -1199,7 +1345,9 @@ namespace AssetStudio
             if (version[0] >= 4)//4.0 and up
             {
                 m_MuscleClipSize = reader.ReadUInt32();
-                m_MuscleClip = new ClipMuscleConstant(reader);
+                m_MuscleClip = reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees
+                    ? MuscleClipBlobReader.Read(reader, m_MuscleClipSize)
+                    : new ClipMuscleConstant(reader);
             }
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
             {

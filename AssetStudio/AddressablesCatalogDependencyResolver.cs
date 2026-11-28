@@ -893,12 +893,13 @@ namespace AssetStudio
 
                 infoReader.Position = 16; // skip 16-byte uncompressedDataHash
                 var blocksCount = infoReader.ReadInt32();
-                if (blocksCount < 0 || (long)blocksCount * 10 > infoStream.Length - infoStream.Position)
+                long blockTableSize = (long)blocksCount * BundleFile.StorageBlockEntrySize(version);
+                if (blocksCount < 0 || blockTableSize > infoStream.Length - infoStream.Position)
                 {
                     return false;
                 }
 
-                infoReader.Position += (long)blocksCount * 10;
+                infoReader.Position += blockTableSize;
                 if (infoStream.Length - infoStream.Position < 4)
                 {
                     return false;
