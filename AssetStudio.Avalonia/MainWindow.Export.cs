@@ -565,7 +565,7 @@ public partial class MainWindow
             return AssetExportService.GetUniqueFilePath(Path.Combine(exportDirectoryOrFilePath, safeName + modelExt));
         }
 
-        var selectedTopGameObjects = GetTopLevelSelectedGameObjects(resolution.SelectedGameObjects.ToList());
+        var selectedTopGameObjects = SceneGlbExporter.GetTopLevelGameObjects(resolution.SelectedGameObjects);
 
         switch (resolution.Kind)
         {
@@ -1367,27 +1367,6 @@ public partial class MainWindow
         }
 
         return null;
-    }
-
-    private static List<GameObject> GetTopLevelSelectedGameObjects(List<GameObject> gameObjects)
-    {
-        return gameObjects
-            .Where(gameObject => !gameObjects.Any(other => other != gameObject && IsDescendantOf(gameObject, other)))
-            .ToList();
-    }
-
-    private static bool IsDescendantOf(GameObject child, GameObject possibleParent)
-    {
-        var transform = child.m_Transform;
-        while (transform != null && transform.m_Father.TryGet(out var father))
-        {
-            if (father.m_GameObject.TryGet(out var fatherGameObject) && fatherGameObject == possibleParent)
-            {
-                return true;
-            }
-            transform = father;
-        }
-        return false;
     }
 
     private void ShowOriginalFile(AssetItem item)

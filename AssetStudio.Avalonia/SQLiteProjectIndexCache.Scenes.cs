@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using AssetStudio;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Avalonia
@@ -1155,17 +1156,8 @@ namespace AssetStudio.Avalonia
             return null;
         }
 
-        internal static string NormalizeExternalLeafName(string? rawName)
-        {
-            if (string.IsNullOrWhiteSpace(rawName))
-            {
-                return string.Empty;
-            }
-
-            var trimmed = rawName.Trim().Replace('\\', '/').TrimEnd('/');
-            var slash = trimmed.LastIndexOf('/');
-            return slash >= 0 ? trimmed.Substring(slash + 1) : trimmed;
-        }
+        internal static string NormalizeExternalLeafName(string? rawName) =>
+            SceneGlbExporter.NormalizeExternalLeafName(rawName);
 
         private static bool IsStreamingSidecarName(string fileName)
         {

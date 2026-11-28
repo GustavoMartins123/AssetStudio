@@ -10,12 +10,13 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Avalonia
 {
-    public partial class SQLiteProjectIndexCache : IDisposable
+    public partial class SQLiteProjectIndexCache : IDisposable, ISceneDependencyIndex
     {
         private const int WriteBusyTimeoutSeconds = 60;
         private const int ReadBusyTimeoutSeconds = 5;

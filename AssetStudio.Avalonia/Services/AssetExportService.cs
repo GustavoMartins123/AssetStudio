@@ -840,64 +840,8 @@ namespace AssetStudio.Avalonia.Services
             string rootDirectory,
             string? relativeEntryPath,
             out string fullPath,
-            out string? blockReason)
-        {
-            fullPath = string.Empty;
-            blockReason = null;
-
-            if (string.IsNullOrWhiteSpace(rootDirectory))
-            {
-                blockReason = "Empty root directory.";
-                return false;
-            }
-
-            var rawPath = relativeEntryPath ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(rawPath))
-            {
-                blockReason = "Empty entry path.";
-                return false;
-            }
-
-            if (Path.IsPathRooted(rawPath))
-            {
-                blockReason = $"Blocked rooted path in bundle entry: '{rawPath}'";
-                return false;
-            }
-
-            var rawSegments = rawPath.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
-            if (rawSegments.Length == 0 || rawSegments.Any(part => part.Trim() is "." or ".."))
-            {
-                blockReason = $"Blocked path traversal attempt in bundle entry: '{rawPath}'";
-                return false;
-            }
-
-            var safeSegments = rawSegments
-                .Select(FixFileName)
-                .Where(part => !string.IsNullOrWhiteSpace(part))
-                .ToArray();
-            if (safeSegments.Length == 0)
-            {
-                blockReason = "Entry path contains no valid filename segments.";
-                return false;
-            }
-
-            var rootFullPath = Path.GetFullPath(rootDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar;
-            var comparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-
-            var candidatePath = Path.GetFullPath(Path.Combine(rootFullPath, Path.Combine(safeSegments)));
-            if (!candidatePath.StartsWith(rootFullPath, comparison))
-            {
-                blockReason = $"Blocked path traversal attempt in bundle entry: '{rawPath}'";
-                return false;
-            }
-
-            fullPath = candidatePath;
-            return true;
-        }
+            out string? blockReason) =>
+            BundleExtractor.TryBuildSafeChildPath(rootDirectory, relativeEntryPath, out fullPath, out blockReason);
 
         public static string GetExportDirectory(string savePath, AssetItem asset, AssetGroupOption grouping)
         {
@@ -1118,31 +1062,7 @@ namespace AssetStudio.Avalonia.Services
                     1024 * 1024,
                     FileOptions.SequentialScan);
                 outputCreated = true;
-                using var fileReader = asset.assetsFile.reader.Clone();
-                using var objectReader = new ObjectReader(fileReader, asset.assetsFile, objectInfo);
-                objectReader.Reset();
-
-                var buffer = ArrayPool<byte>.Shared.Rent(1024 * 1024);
-                try
-                {
-                    long remaining = asset.byteSize;
-                    while (remaining > 0)
-                    {
-                        var requested = (int)Math.Min(buffer.Length, remaining);
-                        var read = objectReader.BaseStream.Read(buffer, 0, requested);
-                        if (read <= 0)
-                        {
-                            throw new EndOfStreamException($"Unexpected end of asset data with {remaining:N0} bytes remaining.");
-                        }
-
-                        output.Write(buffer, 0, read);
-                        remaining -= read;
-                    }
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(buffer);
-                }
+                asset.assetsFile.WriteRawObject(objectInfo, output);
             }
             catch
             {
@@ -1576,29 +1496,8 @@ namespace AssetStudio.Avalonia.Services
                                         case ExportMode.Dump:
                                             if (conversionContext.TryGetAssetFilePath(exportPath, fileName, ".txt", asset, out var dumpFilePath))
                                             {
-                                                string? dump = null;
-                                                var assetObj = asset.Asset;
-                                                if (assetObj is MonoBehaviour m_MonoBehaviour)
-                                                {
-                                                    dump = m_MonoBehaviour.Dump();
-                                                    if (dump == null && options.AssemblyLoader != null && options.AssemblyLoader.Loaded)
-                                                    {
-                                                        TypeTree? typeTree;
-                                                        lock (options.AssemblyLoader)
-                                                        {
-                                                            typeTree = m_MonoBehaviour.ConvertToTypeTree(options.AssemblyLoader);
-                                                        }
-                                                        if (typeTree != null)
-                                                        {
-                                                            dump = m_MonoBehaviour.Dump(typeTree);
-                                                        }
-                                                    }
-                                                }
-                                                else if (assetObj != null)
-                                                {
-                                                    dump = assetObj.Dump();
-                                                }
-                                                WriteTextExport(dumpFilePath, dump ?? "");
+                                                var assetObj = asset.Asset ?? throw new InvalidDataException($"Missing asset {asset.Name}.");
+                                                WriteTextExport(dumpFilePath, AssetExportHelper.DumpAsset(assetObj, options.AssemblyLoader));
                                                 itemExported = true;
                                             }
                                             break;
@@ -2710,139 +2609,14 @@ TextureImporter:
             string fileName,
             string savePath,
             Action<string>? statusUpdate = null,
-            ConcurrentDictionary<string, byte>? reservedOutputPaths = null)
-        {
-            using var reader = new FileReader(fileName);
-            return reader.FileType switch
-            {
-                FileType.BundleFile => ExtractBundleFile(reader, savePath, statusUpdate, reservedOutputPaths),
-                FileType.WebFile => ExtractWebDataFile(reader, savePath, statusUpdate, reservedOutputPaths),
-                _ => 0,
-            };
-        }
+            ConcurrentDictionary<string, byte>? reservedOutputPaths = null) =>
+            BundleExtractor.ExtractSingleFile(fileName, savePath, statusUpdate, reservedOutputPaths);
 
         public static int ExtractStreamFiles(
             string extractPath,
             StreamFile[] fileList,
-            ConcurrentDictionary<string, byte>? reservedOutputPaths = null)
-        {
-            ArgumentNullException.ThrowIfNull(fileList);
-
-            var extractedCount = 0;
-            foreach (var file in fileList)
-            {
-                try
-                {
-                    var rawPath = file.path ?? string.Empty;
-                    if (string.IsNullOrWhiteSpace(rawPath) || file.stream == null)
-                    {
-                        continue;
-                    }
-
-                    if (!TryBuildSafeChildPath(extractPath, rawPath, out var filePath, out var blockReason))
-                    {
-                        if (!string.IsNullOrEmpty(blockReason))
-                        {
-                            Logger.Warning(blockReason);
-                        }
-                        continue;
-                    }
-
-                    if (reservedOutputPaths != null && !reservedOutputPaths.TryAdd(filePath, 0))
-                    {
-                        continue;
-                    }
-
-                    var fileDirectory = Path.GetDirectoryName(filePath);
-                    if (!string.IsNullOrEmpty(fileDirectory))
-                    {
-                        Directory.CreateDirectory(fileDirectory);
-                    }
-
-                    if (!File.Exists(filePath))
-                    {
-                        var createdFile = false;
-                        try
-                        {
-                            using var fileStream = new FileStream(
-                                filePath,
-                                FileMode.CreateNew,
-                                FileAccess.Write,
-                                FileShare.None,
-                                64 * 1024,
-                                FileOptions.SequentialScan);
-                            createdFile = true;
-                            file.stream.CopyTo(fileStream);
-                            extractedCount++;
-                        }
-                        catch (IOException) when (!createdFile && File.Exists(filePath))
-                        {
-                            // Another worker created the destination file concurrently; preserve existing file.
-                        }
-                        catch
-                        {
-                            if (createdFile)
-                            {
-                                TryDeletePartialExport(filePath);
-                            }
-                            throw;
-                        }
-                    }
-                }
-                finally
-                {
-                    file.stream?.Dispose();
-                }
-            }
-
-            return extractedCount;
-        }
-
-        private static int ExtractBundleFile(
-            FileReader reader,
-            string savePath,
-            Action<string>? statusUpdate,
-            ConcurrentDictionary<string, byte>? reservedOutputPaths)
-        {
-            statusUpdate?.Invoke($"Decompressing {reader.FileName} ...");
-            var fileName = FixFileName(reader.FileName);
-            using var bundleFile = new BundleFile(reader);
-            var extractPath = Path.Combine(savePath, fileName + "_unpacked");
-            var extractedCount = bundleFile.fileList.Length == 0
-                ? 0
-                : ExtractStreamFiles(extractPath, bundleFile.fileList, reservedOutputPaths);
-
-            // Further bundles stored back to back in the same file go to the same output folder.
-            foreach (var segment in BundleFile.FindFollowingSegments(reader.BaseStream, bundleFile))
-            {
-                statusUpdate?.Invoke($"Decompressing {reader.FileName} (bundle {segment.Index + 1}) ...");
-                using var segmentReader = BundleFile.OpenSegmentReader(reader, segment);
-                if (segmentReader.FileType != FileType.BundleFile)
-                {
-                    break;
-                }
-
-                using var segmentBundle = new BundleFile(segmentReader);
-                extractedCount += ExtractStreamFiles(extractPath, segmentBundle.fileList, reservedOutputPaths);
-            }
-
-            return extractedCount;
-        }
-
-        private static int ExtractWebDataFile(
-            FileReader reader,
-            string savePath,
-            Action<string>? statusUpdate,
-            ConcurrentDictionary<string, byte>? reservedOutputPaths)
-        {
-            statusUpdate?.Invoke($"Decompressing {reader.FileName} ...");
-            var fileName = FixFileName(reader.FileName);
-            var webFile = new WebFile(reader);
-            if (webFile.fileList.Length == 0) return 0;
-
-            var extractPath = Path.Combine(savePath, fileName + "_unpacked");
-            return ExtractStreamFiles(extractPath, webFile.fileList, reservedOutputPaths);
-        }
+            ConcurrentDictionary<string, byte>? reservedOutputPaths = null) =>
+            BundleExtractor.ExtractStreamFiles(extractPath, fileList, reservedOutputPaths);
 
         private static void ReportThrottledExtractionProgress(
             int completed,
