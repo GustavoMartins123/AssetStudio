@@ -105,6 +105,15 @@ namespace AssetStudio.CLI
             if (string.Equals(command, "edit-text", StringComparison.OrdinalIgnoreCase))
                 return CliTextEditing.Run(subArgs, stdout, stderr, cancellationToken);
 
+            if (string.Equals(command, "edit-texture", StringComparison.OrdinalIgnoreCase))
+                return CliAssetEditing.RunEditTexture(subArgs, stdout, stderr, cancellationToken);
+
+            if (string.Equals(command, "edit-monobehaviour", StringComparison.OrdinalIgnoreCase))
+                return CliAssetEditing.RunEditMonoBehaviour(subArgs, stdout, stderr, cancellationToken);
+
+            if (string.Equals(command, "update-catalog", StringComparison.OrdinalIgnoreCase))
+                return CliAssetEditing.RunUpdateCatalog(subArgs, stdout, stderr, cancellationToken);
+
             if (string.Equals(command, "export-live2d", StringComparison.OrdinalIgnoreCase))
                 return CliLive2DExport.Run(subArgs, stdout, stderr, cancellationToken);
 
@@ -1492,6 +1501,9 @@ namespace AssetStudio.CLI
             writer.WriteLine("AssetStudio.CLI - Headless Unity asset inspection & export tool");
             writer.WriteLine("Usage:");
             writer.WriteLine($"  AssetStudio.CLI {CliTextEditing.Usage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditTextureUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditMonoBehaviourUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.UpdateCatalogUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
             writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv]");

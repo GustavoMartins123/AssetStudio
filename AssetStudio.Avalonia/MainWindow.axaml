@@ -269,6 +269,12 @@
                 <MenuItem x:Name="editTextAssetCopyMenuItem"
                           Header="Edit &amp; Repack Selected TextAsset Copy..."
                           Command="{Binding EditSelectedTextAssetCopyCommand}" />
+                <MenuItem x:Name="editTexture2DCopyMenuItem"
+                          Header="Edit &amp; Repack Selected Texture2D Copy..."
+                          Command="{Binding EditSelectedTexture2DCopyCommand}" />
+                <MenuItem x:Name="editMonoBehaviourCopyMenuItem"
+                          Header="Edit &amp; Repack Selected MonoBehaviour Fields..."
+                          Command="{Binding EditSelectedMonoBehaviourCopyCommand}" />
                 <Separator />
                 <MenuItem Header="Error log" Command="{Binding ExportErrorLogCommand}">
                     <MenuItem.Icon>
@@ -561,6 +567,8 @@
                                     <MenuItem x:Name="exportAnimationClipMetaContextMenuItem" Header="Export AnimationClip Metadata (.json)..." Command="{Binding ExportSelectedAnimationClipMetadataCommand}" />
                                     <MenuItem x:Name="exportSpriteAtlasContextMenuItem" Header="Export SpriteAtlas Batch &amp; JSON..." Command="{Binding ExportSelectedSpriteAtlasMetadataCommand}" />
                                     <MenuItem x:Name="editTextAssetCopyContextMenuItem" Header="Edit &amp; Repack TextAsset Copy..." Command="{Binding EditSelectedTextAssetCopyCommand}" />
+                                    <MenuItem x:Name="editTexture2DCopyContextMenuItem" Header="Edit &amp; Repack Texture2D Copy..." Command="{Binding EditSelectedTexture2DCopyCommand}" />
+                                    <MenuItem x:Name="editMonoBehaviourCopyContextMenuItem" Header="Edit &amp; Repack MonoBehaviour Fields..." Command="{Binding EditSelectedMonoBehaviourCopyCommand}" />
                                     <MenuItem x:Name="goToSceneHierarchyMenuItem" Header="Go to scene hierarchy" Command="{Binding GoToSceneHierarchyCommand}" />
                                     <MenuItem x:Name="showOriginalFileMenuItem" Header="Show original file" Command="{Binding ShowOriginalFileCommand}" />
                                 </ContextMenu>

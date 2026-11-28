@@ -46,6 +46,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? ExportSelectedSpriteAtlasMetadataAsync { get; set; }
         public Func<Task>? ExportLive2DModelsAsync { get; set; }
         public Func<Task>? EditSelectedTextAssetCopyAsync { get; set; }
+        public Func<Task>? EditSelectedTexture2DCopyAsync { get; set; }
+        public Func<Task>? EditSelectedMonoBehaviourCopyAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -157,6 +159,8 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportSelectedSpriteAtlasMetadataAsync = null;
             ExportLive2DModelsAsync = null;
             EditSelectedTextAssetCopyAsync = null;
+            EditSelectedTexture2DCopyAsync = null;
+            EditSelectedMonoBehaviourCopyAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -329,6 +333,8 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportSelectedSpriteAtlasMetadataCommand = new AsyncRelayCommand(ExecuteExportSelectedSpriteAtlasMetadataAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             ExportLive2DModelsCommand = new AsyncRelayCommand(ExecuteExportLive2DModelsAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             EditSelectedTextAssetCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedTextAssetCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            EditSelectedTexture2DCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedTexture2DCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            EditSelectedMonoBehaviourCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedMonoBehaviourCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -528,6 +534,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand ExportSelectedSpriteAtlasMetadataCommand { get; }
         public AsyncRelayCommand ExportLive2DModelsCommand { get; }
         public AsyncRelayCommand EditSelectedTextAssetCopyCommand { get; }
+        public AsyncRelayCommand EditSelectedTexture2DCopyCommand { get; }
+        public AsyncRelayCommand EditSelectedMonoBehaviourCopyCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1266,6 +1274,46 @@ namespace AssetStudio.Avalonia.ViewModels
             if (files.Count > 0)
             {
                 StatusText = $"Ready to create verified edited TextAsset copy using: {files[0]}";
+            }
+        }
+
+        private async Task ExecuteEditSelectedTexture2DCopyAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.EditSelectedTexture2DCopyAsync != null)
+            {
+                await CommandHandlers.EditSelectedTexture2DCopyAsync();
+                return;
+            }
+
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement Texture2D Image"));
+            if (files.Count > 0)
+            {
+                StatusText = $"Ready to create verified edited Texture2D copy using: {files[0]}";
+            }
+        }
+
+        private async Task ExecuteEditSelectedMonoBehaviourCopyAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.EditSelectedMonoBehaviourCopyAsync != null)
+            {
+                await CommandHandlers.EditSelectedMonoBehaviourCopyAsync();
+                return;
+            }
+
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select MonoBehaviour Field Patch File"));
+            if (files.Count > 0)
+            {
+                StatusText = $"Ready to create verified edited MonoBehaviour copy using: {files[0]}";
             }
         }
 

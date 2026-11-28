@@ -281,8 +281,8 @@ namespace AssetStudio
                         {
                             long size = m_BlocksInfo.Sum(b => (long)b.uncompressedSize);
                             if (size > editSizeLimit.Value || m_BlocksInfo.Any(b => b.compressedSize > editSizeLimit.Value ||
-                                !IsEditableCompression((uint)b.flags) || (b.flags & ~StorageBlockFlags.CompressionTypeMask) != 0 ||
-                                (b.flags == 0 && b.compressedSize != b.uncompressedSize)))
+                                !IsEditableCompression((uint)b.flags) || (b.flags & ~(StorageBlockFlags.CompressionTypeMask | StorageBlockFlags.Streamed)) != 0 ||
+                                ((b.flags & StorageBlockFlags.CompressionTypeMask) == 0 && b.compressedSize != b.uncompressedSize)))
                                 throw new NotSupportedException("Unsupported storage block flags or decompressed bundle size.");
                             long expectedEnd = reader.Position + m_BlocksInfo.Sum(b => (long)b.compressedSize);
                             if ((m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
@@ -409,7 +409,7 @@ namespace AssetStudio
         }
 
         private static bool IsEditableCompression(uint flags) =>
-            (CompressionType)(flags & (uint)ArchiveFlags.CompressionTypeMask) is CompressionType.None or CompressionType.Lz4 or CompressionType.Lz4HC;
+            (CompressionType)(flags & (uint)ArchiveFlags.CompressionTypeMask) is CompressionType.None or CompressionType.Lzma or CompressionType.Lz4 or CompressionType.Lz4HC;
 
         private bool HasCompressedBlocks()
         {

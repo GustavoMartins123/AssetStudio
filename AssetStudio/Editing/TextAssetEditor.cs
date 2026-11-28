@@ -95,9 +95,10 @@ public static class TextAssetEditor
 
     private static Layout ReadLayout(byte[] bytes, long pathId)
     {
+        uint format = bytes.Length >= 12 ? BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(8)) : 0;
         if (!UnityHeaderProbe.IsSerializedFileHeader(bytes, bytes.Length) ||
-            BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(8)) != 22 || bytes[16] != 0)
-            throw new NotSupportedException("Editing requires a little-endian standalone serialized file of format 22.");
+            format is not (22 or 23) || bytes[16] != 0)
+            throw new NotSupportedException("Editing requires a little-endian standalone serialized file of format 22 or 23.");
         var manager = new AssetsManager();
         using var stream = new MemoryStream(bytes, writable: false);
         using var reader = FileReader.OpenPlain("input.assets", stream);
@@ -106,7 +107,7 @@ public static class TextAssetEditor
             var fields = new Dictionary<long, long>();
             var file = new SerializedFile(reader, manager, requireKnownFormat: true, fields);
             if (!file.HasStandardReleaseVersion || file.version[0] is < 2020 or > 2023 && file.version[0] != 6000 ||
-                file.version[0] == 6000 && file.version[1] > 4 ||
+                file.version[0] == 6000 && file.version[1] > 9 ||
                 file.m_TargetPlatform is BuildTarget.NoTarget or BuildTarget.UnknownPlatform)
                 throw new NotSupportedException("Unsupported engine version or target platform for editing.");
             if (reader.Position > file.header.m_DataOffset || file.header.m_DataOffset % 8 != 0 ||

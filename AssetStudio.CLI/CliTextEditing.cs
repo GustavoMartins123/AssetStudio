@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Globalization;
 using System.IO;
@@ -8,14 +9,43 @@ namespace AssetStudio.CLI;
 
 internal static class CliTextEditing
 {
-    internal const string Usage = "edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]";
+    internal const string Usage = "edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal static int Run(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken token)
     {
-        if (args.Length is not (4 or 6) ||
-            !long.TryParse(args[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long pathId) ||
-            (args.Length == 6 && (args[4] != "--entry" || string.IsNullOrWhiteSpace(args[5]))))
+        if (args.Length < 4 || !long.TryParse(args[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long pathId))
             return CliRunner.InvalidArg(stderr, Usage);
+
+        string? entry = null;
+        var compression = UnityFsCompressionMode.None;
+        string? catalogPath = null;
+        string? bundleName = null;
+
+        for (int i = 4; i < args.Length; i++)
+        {
+            if (args[i] == "--entry" && i + 1 < args.Length)
+            {
+                entry = args[++i];
+                if (string.IsNullOrWhiteSpace(entry)) return CliRunner.InvalidArg(stderr, Usage);
+            }
+            else if (args[i] == "--compression" && i + 1 < args.Length)
+            {
+                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                    return CliRunner.InvalidArg(stderr, Usage);
+            }
+            else if (args[i] == "--catalog" && i + 1 < args.Length)
+            {
+                catalogPath = args[++i];
+            }
+            else if (args[i] == "--bundle-name" && i + 1 < args.Length)
+            {
+                bundleName = args[++i];
+            }
+            else
+            {
+                return CliRunner.InvalidArg(stderr, Usage);
+            }
+        }
 
         try
         {
@@ -37,6 +67,7 @@ internal static class CliTextEditing
             var backup = edited + ".bak";
             Directory.CreateDirectory(staging);
             bool committed = false;
+            AddressablesCatalogUpdateResult? catalogResult = null;
             try
             {
                 using (var copy = new FileStream(backup, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -45,10 +76,25 @@ internal static class CliTextEditing
                     copy.Flush(flushToDisk: true);
                 }
                 token.ThrowIfCancellationRequested();
-                if (args.Length == 6)
-                    BundleTextAssetEditor.WriteUncompressedCopy(backup, args[5], pathId, content, edited);
+                if (entry != null)
+                {
+                    BundleTextAssetEditor.WriteRepackedCopy(backup, entry, pathId, content, edited, compression);
+                }
                 else
+                {
                     TextAssetEditor.WriteEditedCopy(backup, pathId, content, edited);
+                }
+
+                if (!string.IsNullOrWhiteSpace(catalogPath))
+                {
+                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
+                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
+                        catalogPath,
+                        edited,
+                        stagedCatalog,
+                        bundleNameMatch: bundleName);
+                }
+
                 token.ThrowIfCancellationRequested();
                 Directory.Move(staging, output);
                 committed = true;
@@ -57,12 +103,15 @@ internal static class CliTextEditing
             {
                 if (!committed)
                 {
-                    File.Delete(edited);
-                    File.Delete(backup);
-                    Directory.Delete(staging);
+                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
                 }
             }
+
             stdout.WriteLine($"Created {Path.Combine(output, Path.GetFileName(input))} and its .bak backup.");
+            if (catalogResult != null)
+            {
+                stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
+            }
             return CliRunner.ExitSuccess;
         }
         catch (OperationCanceledException)
