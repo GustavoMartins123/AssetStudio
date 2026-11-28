@@ -134,6 +134,8 @@ public partial class MainWindow
         });
     }
 
+    private const int MaxPbrSecondaryTextureDimension = 512;
+
     private void RenderMaterialFallbackPreview(
         AssetItem assetItem,
         Material m_Material,
@@ -145,14 +147,17 @@ public partial class MainWindow
         TexturePreviewImageResult? previewImage = null;
         try
         {
-            if (previewData.PreviewTexture == null)
+            var pbrSurface = previewData.PbrSurface
+                ?? MaterialPbrApproximationResolver.Resolve(m_Material, previewData.ResolvedShaderName);
+
+            bool canRenderVisual = pbrSurface.CanRenderVisualPreview || previewData.PreviewTexture != null;
+            if (!canRenderVisual)
             {
-                var basicDiag = ShaderConversionClassifier.ClassifyPreview(
-                    previewData.ResolvedShaderName,
+                var basicDiag = ShaderConversionClassifier.ClassifyPreviewFromSurface(
+                    pbrSurface,
                     m_Material.version,
                     OperatingSystem.IsWindows(),
                     d3d11Rendered: false,
-                    hasPreviewTexture: false,
                     isMaterialPreview: true,
                     d3d11FailureReason: d3d11FailureReason);
 
@@ -171,30 +176,80 @@ public partial class MainWindow
                     ClearPreviewInfoOverlay();
                     if (GLPreviewControl != null) GLPreviewControl.IsVisible = false;
                     ClearPreviewCacheBadge();
-                    StatusStripUpdate($"Material loaded ({basicDiag.BadgeLabel} — no texture).");
+                    StatusStripUpdate($"Material loaded ({basicDiag.BadgeLabel} — no previewable surface).");
                 });
                 return;
             }
 
-            SetActivePreviewDependencyFiles(m_Material, previewData.PreviewTexture);
+            SetActivePreviewDependencyFiles(
+                m_Material,
+                previewData.PreviewTexture,
+                previewData.NormalTexture,
+                previewData.MaskOrMetallicRoughnessTexture,
+                previewData.OcclusionTexture,
+                previewData.EmissionTexture,
+                previewData.SpecularTexture);
 
-            var cachedTexId = previewData.PreviewTexture.assetsFile != null
-                ? AssetHandle.BuildUniqueID(previewData.PreviewTexture.assetsFile, previewData.PreviewTexture.m_PathID)
-                : cachedEntry?.MainTextureAssetId ?? string.Empty;
-            previewImage = !string.IsNullOrWhiteSpace(cachedTexId)
-                ? TryLoadCachedTexturePreviewThumbnailByAssetId(cachedTexId, MaxCachedPreviewTextureDimension)
-                : null;
-            previewImage ??= LoadTexturePreviewThumbnail(previewData.PreviewTexture, MaxCachedPreviewTextureDimension);
-            var loadedPreviewImage = previewImage;
-            var image = loadedPreviewImage?.Image;
-            if (image == null)
+            MaterialPbrTexturePayload? baseColorPayload = null;
+            bool materialPreviewWasDownscaled = false;
+            bool materialPreviewFromCache = false;
+            int materialPreviewWidth = 0;
+            int materialPreviewHeight = 0;
+            bool baseDecodeUnavailable = false;
+
+            if (previewData.PreviewTexture != null)
             {
-                var basicDiag = ShaderConversionClassifier.ClassifyPreview(
-                    previewData.ResolvedShaderName,
+                var cachedTexId = previewData.PreviewTexture.assetsFile != null
+                    ? AssetHandle.BuildUniqueID(previewData.PreviewTexture.assetsFile, previewData.PreviewTexture.m_PathID)
+                    : cachedEntry?.MainTextureAssetId ?? string.Empty;
+                previewImage = !string.IsNullOrWhiteSpace(cachedTexId)
+                    ? TryLoadCachedTexturePreviewThumbnailByAssetId(cachedTexId, MaxCachedPreviewTextureDimension)
+                    : null;
+                previewImage ??= LoadTexturePreviewThumbnail(previewData.PreviewTexture, MaxCachedPreviewTextureDimension);
+                var image = previewImage?.Image;
+                if (image != null)
+                {
+                    materialPreviewWasDownscaled = previewImage!.Downscaled;
+                    materialPreviewFromCache = previewImage.FromCache;
+                    materialPreviewWidth = image.Width;
+                    materialPreviewHeight = image.Height;
+
+                    int validChannel = 0;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        if (textureChannels[i])
+                        {
+                            validChannel++;
+                        }
+                    }
+
+                    if (validChannel != 4)
+                    {
+                        ApplyPreviewChannelMask(image, textureChannels, validChannel);
+                    }
+                    else if (pbrSurface.AlphaMode == MaterialPbrAlphaMode.Opaque)
+                    {
+                        MakeAlphaOnlyTextureVisible(image);
+                    }
+
+                    baseColorPayload = MaterialPbrTexturePayload.FromSkBitmap(image);
+                }
+                else
+                {
+                    baseDecodeUnavailable = true;
+                }
+
+                previewImage?.Dispose();
+                previewImage = null;
+            }
+
+            if (baseColorPayload == null && !pbrSurface.CanRenderVisualPreview)
+            {
+                var basicDiag = ShaderConversionClassifier.ClassifyPreviewFromSurface(
+                    pbrSurface,
                     m_Material.version,
                     OperatingSystem.IsWindows(),
                     d3d11Rendered: false,
-                    hasPreviewTexture: false,
                     isMaterialPreview: true,
                     d3d11FailureReason: d3d11FailureReason);
 
@@ -218,42 +273,30 @@ public partial class MainWindow
                 return;
             }
 
-            var activePreviewImage = loadedPreviewImage!;
-            var materialPreviewWasDownscaled = activePreviewImage.Downscaled;
-            var materialPreviewFromCache = activePreviewImage.FromCache;
-            var materialPreviewWidth = image.Width;
-            var materialPreviewHeight = image.Height;
+            // Decode auxiliary PBR maps (Normal, Mask/MetallicRoughness/Specular, Occlusion, Emission).
+            var normalPayload = TryLoadSecondaryPbrTexturePayload(previewData.NormalTexture);
+            var maskSourceTex = previewData.MaskOrMetallicRoughnessTexture ?? previewData.SpecularTexture;
+            var maskPayload = TryLoadSecondaryPbrTexturePayload(maskSourceTex);
+            var occlusionPayload = TryLoadSecondaryPbrTexturePayload(previewData.OcclusionTexture);
+            var emissionPayload = TryLoadSecondaryPbrTexturePayload(previewData.EmissionTexture);
 
-            int validChannel = 0;
-            for (int i = 0; i < 4; i++)
-            {
-                if (textureChannels[i])
-                {
-                    validChannel++;
-                }
-            }
+            var pbrPayload = new MaterialPbrPreviewPayload(
+                pbrSurface,
+                baseColor: baseColorPayload,
+                normal: normalPayload,
+                maskOrMetallicRoughness: maskPayload,
+                occlusion: occlusionPayload,
+                emission: emissionPayload);
 
-            if (validChannel != 4)
-            {
-                ApplyPreviewChannelMask(image, textureChannels, validChannel);
-            }
-            else
-            {
-                MakeAlphaOnlyTextureVisible(image);
-            }
-
-            var pbrDiag = ShaderConversionClassifier.ClassifyPreview(
-                previewData.ResolvedShaderName,
+            var pbrDiag = ShaderConversionClassifier.ClassifyPreviewFromSurface(
+                pbrSurface,
                 m_Material.version,
                 OperatingSystem.IsWindows(),
                 d3d11Rendered: false,
-                hasPreviewTexture: true,
                 isMaterialPreview: true,
                 d3d11FailureReason: d3d11FailureReason);
 
-            var postedPreviewImage = activePreviewImage;
-            var postedPreviewTexture = previewData.PreviewTexture!;
-            previewImage = null;
+            var postedPreviewTexture = previewData.PreviewTexture;
             Dispatcher.UIThread.Post(() =>
             {
                 try
@@ -268,7 +311,7 @@ public partial class MainWindow
                     currentPreviewTexture = postedPreviewTexture;
                     if (GLPreviewControl != null)
                     {
-                        GLPreviewControl.SetMaterialTexture(postedPreviewImage.Image);
+                        GLPreviewControl.SetMaterialPbrPreview(pbrPayload);
                         GLPreviewControl.IsVisible = true;
                         HidePreviewGeometryControls();
                         GLPreviewControl.Focus();
@@ -279,6 +322,10 @@ public partial class MainWindow
                     PreviewLabel.IsVisible = false;
 
                     var previewInfoText = pbrDiag.BuildOverlayHeader() + "\n\n" + previewData.InfoText;
+                    if (baseDecodeUnavailable)
+                    {
+                        previewInfoText += "\nBase color texture decode unavailable; rendering scalar PBR approximation.";
+                    }
                     if (materialPreviewWasDownscaled)
                     {
                         previewInfoText += $"\nPreview texture downscaled to {materialPreviewWidth}x{materialPreviewHeight}";
@@ -290,8 +337,16 @@ public partial class MainWindow
 
                     SetPreviewInfoOverlay(previewInfoText);
 
-                    UpdatePreviewCacheBadge(fromCache: materialPreviewFromCache, sourceKind: "material");
-                    StatusStripUpdate($"Material preview loaded ({pbrDiag.BadgeLabel}): {postedPreviewTexture.m_Name}");
+                    if (postedPreviewTexture != null && !baseDecodeUnavailable)
+                    {
+                        UpdatePreviewCacheBadge(fromCache: materialPreviewFromCache, sourceKind: "material");
+                        StatusStripUpdate($"Material preview loaded ({pbrDiag.BadgeLabel} - {pbrSurface.SubFamilyLabel}): {postedPreviewTexture.m_Name}");
+                    }
+                    else
+                    {
+                        ClearPreviewCacheBadge();
+                        StatusStripUpdate($"Material preview loaded ({pbrDiag.BadgeLabel} - {pbrSurface.SubFamilyLabel}): {m_Material.m_Name}");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -306,10 +361,6 @@ public partial class MainWindow
                         ClearPreviewCacheBadge();
                         StatusStripUpdate("Material preview UI error.");
                     }
-                }
-                finally
-                {
-                    postedPreviewImage.Dispose();
                 }
             });
         }
@@ -333,6 +384,24 @@ public partial class MainWindow
         finally
         {
             previewImage?.Dispose();
+        }
+    }
+
+    private MaterialPbrTexturePayload? TryLoadSecondaryPbrTexturePayload(Texture2D? texture)
+    {
+        if (texture == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var result = LoadTexturePreviewThumbnail(texture, MaxPbrSecondaryTextureDimension);
+            return MaterialPbrTexturePayload.FromSkBitmap(result?.Image);
+        }
+        catch
+        {
+            return null;
         }
     }
 

@@ -111,22 +111,46 @@ namespace AssetStudio
         public string BadgeLabel { get; init; } = "ShaderLab Text";
         public string ShaderName { get; init; } = string.Empty;
         public string ShaderFamily { get; init; } = string.Empty;
+        public string ShaderSubFamily { get; init; } = string.Empty;
         public string Reason { get; init; } = string.Empty;
         public string ExportAlignmentNote { get; init; } = string.Empty;
+        public IReadOnlyList<string> PreservedChannels { get; init; } = Array.Empty<string>();
+        public IReadOnlyList<string> Approximations { get; init; } = Array.Empty<string>();
+        public IReadOnlyList<string> UnsupportedFeatures { get; init; } = Array.Empty<string>();
 
         public string BuildOverlayHeader()
         {
-            var lines = new List<string>(4)
+            var lines = new List<string>(7)
             {
                 $"Preview Mode: {BadgeLabel}"
             };
             if (!string.IsNullOrWhiteSpace(ShaderFamily))
             {
-                lines.Add($"Shader Family: {ShaderFamily}");
+                if (!string.IsNullOrWhiteSpace(ShaderSubFamily)
+                    && !string.Equals(ShaderSubFamily, ShaderFamily, StringComparison.OrdinalIgnoreCase))
+                {
+                    lines.Add($"Shader Family: {ShaderFamily} ({ShaderSubFamily})");
+                }
+                else
+                {
+                    lines.Add($"Shader Family: {ShaderFamily}");
+                }
             }
             if (!string.IsNullOrWhiteSpace(Reason))
             {
                 lines.Add($"Reason: {Reason}");
+            }
+            if (PreservedChannels.Count > 0)
+            {
+                lines.Add($"Preserved Channels: {string.Join(", ", PreservedChannels)}");
+            }
+            if (Approximations.Count > 0)
+            {
+                lines.Add($"Approximations: {string.Join(" | ", Approximations)}");
+            }
+            if (UnsupportedFeatures.Count > 0)
+            {
+                lines.Add($"Not Simulated: {string.Join("; ", UnsupportedFeatures)}");
             }
             if (!string.IsNullOrWhiteSpace(ExportAlignmentNote))
             {
@@ -207,6 +231,20 @@ namespace AssetStudio
                     || shaderName.Contains("ShaderGraph", StringComparison.OrdinalIgnoreCase));
         }
 
+        public static bool IsUrpUnlitShader(string? shaderName)
+        {
+            return IsUrpShader(shaderName)
+                && (shaderName!.EndsWith("/Unlit", StringComparison.OrdinalIgnoreCase)
+                    || shaderName.Contains("/Unlit/", StringComparison.OrdinalIgnoreCase)
+                    || shaderName.Contains("/Particles/Unlit", StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static bool IsHdrpUnlitShader(string? shaderName)
+        {
+            return IsHdrpShader(shaderName)
+                && shaderName!.Contains("/Unlit", StringComparison.OrdinalIgnoreCase);
+        }
+
         public static string DescribeShaderFamily(string? shaderName)
         {
             if (string.IsNullOrWhiteSpace(shaderName))
@@ -269,12 +307,17 @@ namespace AssetStudio
                 return "glTF export approximates specular-glossiness as metallic-roughness (metallic=0, roughness=1-gloss).";
             }
 
-            if (IsBuiltInUnlitShader(shaderName))
+            if (IsBuiltInUnlitShader(shaderName) || IsUrpUnlitShader(shaderName) || IsHdrpUnlitShader(shaderName))
             {
                 return "Exports with KHR_materials_unlit in glTF 2.0.";
             }
 
-            if (IsUrpShader(shaderName) || IsHdrpShader(shaderName) || IsShaderGraphShader(shaderName))
+            if (IsHdrpShader(shaderName))
+            {
+                return "HDRP shader programs are not converted; glTF export unpacks _MaskMap (R=Metallic, G=AO, A=Smoothness) into metallic-roughness PBR and records dropped HDRP features in export diagnostics.";
+            }
+
+            if (IsUrpShader(shaderName) || IsShaderGraphShader(shaderName))
             {
                 return "Custom/SRP shader programs are not converted; glTF export writes a metallic-roughness PBR approximation and Unity export falls back to Standard.";
             }
@@ -285,6 +328,108 @@ namespace AssetStudio
             }
 
             return "Custom shader math is not converted; glTF export approximates available PBR channels and records dropped slots in export diagnostics.";
+        }
+
+        public static ShaderPreviewDiagnosticInfo ClassifyPreviewFromSurface(
+            MaterialPbrSurface surface,
+            int[]? unityVersion,
+            bool isWindows,
+            bool d3d11Rendered,
+            bool isMaterialPreview,
+            string? d3d11FailureReason = null)
+        {
+            if (surface == null) throw new ArgumentNullException(nameof(surface));
+
+            var resolvedName = string.IsNullOrWhiteSpace(surface.ShaderName) ? "<unresolved>" : surface.ShaderName.Trim();
+            var family = !string.IsNullOrWhiteSpace(surface.SubFamilyLabel)
+                ? surface.SubFamilyLabel
+                : DescribeShaderFamily(surface.ShaderName);
+            var exportNote = BuildExportAlignmentNote(surface.ShaderName);
+
+            if (d3d11Rendered)
+            {
+                return new ShaderPreviewDiagnosticInfo
+                {
+                    RenderMode = ShaderPreviewRenderMode.InterpretedD3D11Shader,
+                    BadgeLabel = "D3D11 Shader",
+                    ShaderName = resolvedName,
+                    ShaderFamily = family,
+                    ShaderSubFamily = surface.SubFamilyLabel,
+                    Reason = "Rendered with Direct3D 11 compiled Built-in shader passes.",
+                    ExportAlignmentNote = exportNote,
+                    PreservedChannels = surface.PreservedVisualChannels
+                };
+            }
+
+            var fallbackCause = BuildFallbackCause(unityVersion, isWindows, d3d11FailureReason);
+
+            if (surface.CanRenderVisualPreview)
+            {
+                string modeDescription = surface.IsFromShaderDefaults
+                    ? $"Showing OpenGL Cook-Torrance PBR approximation from {surface.SubFamilyLabel} default properties."
+                    : (surface.HasAnyResolvedTextureSlot
+                        ? $"Showing OpenGL Cook-Torrance PBR approximation ({surface.SubFamilyLabel}, {surface.Workflow})."
+                        : $"Showing OpenGL Cook-Torrance PBR surface approximation without textures ({surface.SubFamilyLabel}, {surface.Workflow}).");
+
+                return new ShaderPreviewDiagnosticInfo
+                {
+                    RenderMode = ShaderPreviewRenderMode.MaterialPbrApproximation,
+                    BadgeLabel = "PBR Approximation",
+                    ShaderName = resolvedName,
+                    ShaderFamily = family,
+                    ShaderSubFamily = surface.SubFamilyLabel,
+                    Reason = $"{modeDescription} {fallbackCause}",
+                    ExportAlignmentNote = exportNote,
+                    PreservedChannels = surface.PreservedVisualChannels,
+                    Approximations = surface.ApproximatedFeatures,
+                    UnsupportedFeatures = surface.UnsupportedFeatures
+                };
+            }
+
+            var unavailable = !string.IsNullOrWhiteSpace(surface.VisualPreviewUnavailableReason)
+                ? surface.VisualPreviewUnavailableReason
+                : (isMaterialPreview
+                    ? "No previewable texture or PBR surface properties resolved; displaying material property summary."
+                    : "Shader cannot be approximated as a 3D PBR surface; displaying ShaderLab disassembly.");
+
+            if (isMaterialPreview)
+            {
+                return new ShaderPreviewDiagnosticInfo
+                {
+                    RenderMode = ShaderPreviewRenderMode.BasicFallback,
+                    BadgeLabel = "Basic Fallback",
+                    ShaderName = resolvedName,
+                    ShaderFamily = family,
+                    ShaderSubFamily = surface.SubFamilyLabel,
+                    Reason = $"{unavailable} {fallbackCause}",
+                    ExportAlignmentNote = exportNote,
+                    Approximations = surface.ApproximatedFeatures,
+                    UnsupportedFeatures = surface.UnsupportedFeatures
+                };
+            }
+
+            return new ShaderPreviewDiagnosticInfo
+            {
+                RenderMode = ShaderPreviewRenderMode.ShaderLabText,
+                BadgeLabel = "ShaderLab Text",
+                ShaderName = resolvedName,
+                ShaderFamily = family,
+                ShaderSubFamily = surface.SubFamilyLabel,
+                Reason = $"{unavailable} {fallbackCause}",
+                ExportAlignmentNote = exportNote,
+                UnsupportedFeatures = surface.UnsupportedFeatures
+            };
+        }
+
+        private static string BuildFallbackCause(int[]? unityVersion, bool isWindows, string? d3d11FailureReason)
+        {
+            return !string.IsNullOrWhiteSpace(d3d11FailureReason)
+                ? d3d11FailureReason.Trim()
+                : (!isWindows
+                    ? "Direct3D 11 shader preview is only available on Windows."
+                    : (unityVersion == null || !ShaderPreviewReader.SupportsVersion(unityVersion)
+                        ? $"Direct3D 11 shader interpreter supports Unity 5.3, 2017.4, 2018.2, 2019.3, and 2020.3 Built-in shaders (asset version: {FormatVersion(unityVersion)})."
+                        : "No supported Direct3D 11 Built-in preview pass was available."));
         }
 
         public static ShaderPreviewDiagnosticInfo ClassifyPreview(

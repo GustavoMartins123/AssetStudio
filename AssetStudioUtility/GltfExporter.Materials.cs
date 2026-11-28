@@ -81,15 +81,33 @@ namespace AssetStudio
             ImportedMaterialTexture? emissiveTex = null;
             ImportedMaterialTexture? occlusionTex = null;
             ImportedMaterialTexture? roughnessTex = null;
+            ImportedMaterialTexture? hdrpMaskTex = null;
+
+            var meta = mat.UnityShaderMetadata;
+            var shaderName = meta?.ShaderName ?? string.Empty;
+            bool isHdrp = ShaderConversionClassifier.IsHdrpShader(shaderName);
+            bool isUrp = ShaderConversionClassifier.IsUrpShader(shaderName);
+            bool isUrpSpecularWorkflow = isUrp && TryGetMetadataFloat(meta, "_WorkflowMode", out var urpWorkflowMode) && urpWorkflowMode < 0.5f;
+            bool isHdrpOrUrpUnlit = ShaderConversionClassifier.IsUrpUnlitShader(shaderName) || ShaderConversionClassifier.IsHdrpUnlitShader(shaderName);
 
             var consumedTextureNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var preservedChannels = new List<string>(10) { "baseColorFactor" };
+            var preservedChannels = new List<string>(12) { "baseColorFactor" };
             var matExtensions = new HashSet<string>(StringComparer.Ordinal);
             var approximations = new List<string>();
             var ignoredTextureSlots = new List<string>();
             var missingTextures = new List<string>();
             bool maskDowngradedToOpaque = false;
             bool specGlossConverted = false;
+            bool hdrpMaskUnpacked = false;
+
+            string? hdrpMaskTextureName = null;
+            if (meta?.TextureProperties != null)
+            {
+                if (TryGetMetadataTexture(meta, out var maskName, "_MaskMap", "_MaskMap0"))
+                {
+                    hdrpMaskTextureName = maskName;
+                }
+            }
 
             if (mat.Textures != null)
             {
@@ -98,6 +116,14 @@ namespace AssetStudio
                     var t = mat.Textures[i];
                     if (t == null || string.IsNullOrEmpty(t.Name))
                     {
+                        continue;
+                    }
+
+                    if ((isHdrp || !string.IsNullOrEmpty(hdrpMaskTextureName))
+                        && !string.IsNullOrEmpty(hdrpMaskTextureName)
+                        && string.Equals(t.Name, hdrpMaskTextureName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hdrpMaskTex ??= t;
                         continue;
                     }
 
@@ -131,6 +157,34 @@ namespace AssetStudio
                 }
             }
 
+            // Fill HDRP/URP texture slots declared in UnityShaderMetadata when source textures are present.
+            if (diffuseTex == null && TryResolveMetadataTexture(meta, out var metaDiffuseTex, "_BaseColorMap", "_UnlitColorMap", "_BaseMap", "_BaseColorMap0"))
+            {
+                diffuseTex = metaDiffuseTex;
+            }
+            if (normalTex == null && TryResolveMetadataTexture(meta, out var metaNormalTex, "_NormalMap", "_BumpMap", "_NormalMap0"))
+            {
+                normalTex = metaNormalTex;
+            }
+            if (emissiveTex == null && TryResolveMetadataTexture(meta, out var metaEmissiveTex, "_EmissiveColorMap", "_EmissionMap"))
+            {
+                emissiveTex = metaEmissiveTex;
+            }
+            if (hdrpMaskTex == null && !string.IsNullOrEmpty(hdrpMaskTextureName) && FindSourceTexture(hdrpMaskTextureName) != null)
+            {
+                hdrpMaskTex = new ImportedMaterialTexture
+                {
+                    Name = hdrpMaskTextureName,
+                    Dest = 3,
+                    Scale = new Vector2(1f, 1f),
+                    Offset = Vector2.Zero
+                };
+            }
+            if (isUrpSpecularWorkflow && specularTex == null && TryResolveMetadataTexture(meta, out var metaSpecTex, "_SpecGlossMap"))
+            {
+                specularTex = metaSpecTex;
+            }
+
             float transparency = Clamp01(mat.Transparency);
             float baseAlpha = Clamp01(SanitizeFloat(mat.Diffuse.A, 1f) * (1f - transparency));
             var baseColorFactor = new[]
@@ -141,12 +195,20 @@ namespace AssetStudio
                 baseAlpha
             };
 
-            float scalarMetallic = mat.Metallic.HasValue ? Clamp01(mat.Metallic.Value) : 0f;
+            float scalarMetallic = mat.Metallic.HasValue
+                ? Clamp01(mat.Metallic.Value)
+                : (TryGetMetadataFloat(meta, "_Metallic", out var metaMetallic) ? Clamp01(metaMetallic) : 0f);
             float scalarRoughness = mat.Roughness.HasValue
                 ? Clamp01(mat.Roughness.Value)
                 : mat.Smoothness.HasValue
                     ? Clamp01(1f - mat.Smoothness.Value)
-                    : ShininessToRoughness(mat.Shininess);
+                    : (TryGetMetadataFloat(meta, "_Smoothness", out var metaSmoothness)
+                        ? Clamp01(1f - Clamp01(metaSmoothness))
+                        : ShininessToRoughness(mat.Shininess));
+
+            bool doubleSided = mat.DoubleSided
+                || (TryGetMetadataFloat(meta, "_DoubleSidedEnable", out var dsEnable) && dsEnable >= 0.5f)
+                || (TryGetMetadataFloat(meta, "_Cull", out var cullVal) && cullVal <= 0.5f);
 
             var gltfMat = new GltfMaterial
             {
@@ -154,7 +216,7 @@ namespace AssetStudio
                 BaseColorFactor = baseColorFactor,
                 MetallicFactor = scalarMetallic,
                 RoughnessFactor = scalarRoughness,
-                DoubleSided = mat.DoubleSided
+                DoubleSided = doubleSided
             };
 
             if (diffuseTex != null)
@@ -172,10 +234,50 @@ namespace AssetStudio
                 }
             }
 
+            // HDRP _MaskMap (R=Metallic, G=AO, B=Detail, A=Smoothness) with optional remap ranges.
+            if (hdrpMaskTex != null)
+            {
+                var srcMask = FindSourceTexture(hdrpMaskTex.Name);
+                float mMin = TryGetMetadataFloat(meta, "_MetallicRemapMin", out var vMMin) ? Clamp01(vMMin) : 0f;
+                float mMax = TryGetMetadataFloat(meta, "_MetallicRemapMax", out var vMMax) ? Clamp01(vMMax) : 1f;
+                float aoMin = TryGetMetadataFloat(meta, "_AORemapMin", out var vAoMin) ? Clamp01(vAoMin) : 0f;
+                float aoMax = TryGetMetadataFloat(meta, "_AORemapMax", out var vAoMax) ? Clamp01(vAoMax) : 1f;
+                float sMin = TryGetMetadataFloat(meta, "_SmoothnessRemapMin", out var vSMin) ? Clamp01(vSMin) : 0f;
+                float sMax = TryGetMetadataFloat(meta, "_SmoothnessRemapMax", out var vSMax) ? Clamp01(vSMax) : 1f;
+
+                if (srcMask != null && TryPackHdrpMaskMapTextures(
+                        matName,
+                        srcMask,
+                        mMin, mMax,
+                        aoMin, aoMax,
+                        sMin, sMax,
+                        out int hdrpMrTexIdx,
+                        out int hdrpAoTexIdx))
+                {
+                    gltfMat.MetallicRoughnessTexture = CreateTextureInfo(hdrpMrTexIdx, hdrpMaskTex);
+                    gltfMat.MetallicFactor = 1f;
+                    gltfMat.RoughnessFactor = 1f;
+                    consumedTextureNames.Add(hdrpMaskTex.Name);
+                    preservedChannels.Add("metallicRoughnessTexture");
+                    preservedChannels.Add("hdrpMaskMap");
+                    if (gltfMat.MetallicRoughnessTexture.Offset != null) matExtensions.Add("KHR_texture_transform");
+                    if (hdrpAoTexIdx >= 0 && occlusionTex == null)
+                    {
+                        gltfMat.OcclusionTexture = CreateTextureInfo(hdrpAoTexIdx, hdrpMaskTex);
+                        preservedChannels.Add("occlusionTexture");
+                    }
+                    hdrpMaskUnpacked = true;
+                }
+                else
+                {
+                    missingTextures.Add($"MaskMap:{hdrpMaskTex.Name}");
+                }
+            }
+
             // Pack Metallic-Roughness texture into glTF G=Roughness, B=Metallic when source textures exist.
             // Unpopulated channels are written as 255 (1.0) so scalar MetallicFactor / RoughnessFactor
             // apply cleanly without double-multiplication or 8-bit quantization.
-            if (metallicTex != null || roughnessTex != null)
+            if (!hdrpMaskUnpacked && (metallicTex != null || roughnessTex != null))
             {
                 var srcMetal = metallicTex != null ? FindSourceTexture(metallicTex.Name) : null;
                 var srcRough = roughnessTex != null ? FindSourceTexture(roughnessTex.Name) : null;
@@ -203,7 +305,7 @@ namespace AssetStudio
                     if (roughnessTex != null) missingTextures.Add($"Roughness:{roughnessTex.Name}");
                 }
             }
-            else if (specularTex != null)
+            else if (!hdrpMaskUnpacked && specularTex != null)
             {
                 var srcSpec = FindSourceTexture(specularTex.Name);
                 if (srcSpec != null && TryPackSpecularGlossToRoughnessTexture(matName, srcSpec, out int specMrTexIdx))
@@ -234,9 +336,18 @@ namespace AssetStudio
                     consumedTextureNames.Add(normalTex.Name);
                     preservedChannels.Add("normalTexture");
                     if (gltfMat.NormalTexture.Offset != null) matExtensions.Add("KHR_texture_transform");
-                    if (mat.BumpScale.HasValue && float.IsFinite(mat.BumpScale.Value) && MathF.Abs(mat.BumpScale.Value - 1f) > 1e-4f)
+                    float? effectiveBumpScale = mat.BumpScale;
+                    if (!effectiveBumpScale.HasValue && TryGetMetadataFloat(meta, "_NormalScale", out var metaNormalScale))
                     {
-                        gltfMat.NormalScale = Math.Max(0f, mat.BumpScale.Value);
+                        effectiveBumpScale = metaNormalScale;
+                    }
+                    else if (!effectiveBumpScale.HasValue && TryGetMetadataFloat(meta, "_BumpScale", out var metaBumpScale))
+                    {
+                        effectiveBumpScale = metaBumpScale;
+                    }
+                    if (effectiveBumpScale.HasValue && float.IsFinite(effectiveBumpScale.Value) && MathF.Abs(effectiveBumpScale.Value - 1f) > 1e-4f)
+                    {
+                        gltfMat.NormalScale = Math.Max(0f, effectiveBumpScale.Value);
                     }
                 }
                 else
@@ -275,6 +386,19 @@ namespace AssetStudio
                 Clamp01(SanitizeFloat(mat.Emissive.B, 0f))
             };
             bool hasEmissiveColor = emissive[0] > 1e-4f || emissive[1] > 1e-4f || emissive[2] > 1e-4f;
+            if (!hasEmissiveColor && TryGetMetadataColor(meta, out var metaEmissive, "_EmissiveColor", "_EmissiveColorLDR", "_EmissionColor"))
+            {
+                float emScale = TryGetMetadataFloat(meta, "_EmissiveIntensity", out var hdrpEmInt) && hdrpEmInt > 0f
+                    ? Math.Clamp(hdrpEmInt, 0f, 10f)
+                    : 1f;
+                emissive = new[]
+                {
+                    Clamp01(metaEmissive[0] * emScale),
+                    Clamp01(metaEmissive[1] * emScale),
+                    Clamp01(metaEmissive[2] * emScale)
+                };
+                hasEmissiveColor = emissive[0] > 1e-4f || emissive[1] > 1e-4f || emissive[2] > 1e-4f;
+            }
             if (emissiveTex != null)
             {
                 if (TryRegisterTexture(emissiveTex.Name, out int emTexIdx))
@@ -301,16 +425,43 @@ namespace AssetStudio
                 preservedChannels.Add("emissiveFactor");
             }
 
-            // Alpha mode
-            if (mat.SurfaceMode.HasValue)
+            // Alpha mode (supports Built-in _Mode, URP _Surface/_AlphaClip, and HDRP _SurfaceType/_AlphaCutoffEnable)
+            float? effectiveSurfaceMode = mat.SurfaceMode;
+            float? effectiveAlphaCutoff = mat.AlphaCutoff;
+            if (!effectiveSurfaceMode.HasValue)
             {
-                int modeInt = (int)MathF.Round(mat.SurfaceMode.Value);
+                if ((TryGetMetadataFloat(meta, "_SurfaceType", out var hdrpSurf) && hdrpSurf >= 0.5f)
+                    || (TryGetMetadataFloat(meta, "_Surface", out var urpSurf) && urpSurf >= 0.5f))
+                {
+                    effectiveSurfaceMode = 3f;
+                }
+                else if ((TryGetMetadataFloat(meta, "_AlphaCutoffEnable", out var hdrpClip) && hdrpClip >= 0.5f)
+                    || (TryGetMetadataFloat(meta, "_AlphaClip", out var urpClip) && urpClip >= 0.5f))
+                {
+                    effectiveSurfaceMode = 1f;
+                }
+            }
+            if (!effectiveAlphaCutoff.HasValue)
+            {
+                if (TryGetMetadataFloat(meta, "_AlphaCutoff", out var hdrpCut))
+                {
+                    effectiveAlphaCutoff = hdrpCut;
+                }
+                else if (TryGetMetadataFloat(meta, "_Cutoff", out var urpCut))
+                {
+                    effectiveAlphaCutoff = urpCut;
+                }
+            }
+
+            if (effectiveSurfaceMode.HasValue)
+            {
+                int modeInt = (int)MathF.Round(effectiveSurfaceMode.Value);
                 if (modeInt == 1)
                 {
                     if (gltfMat.BaseColorTexture != null)
                     {
                         gltfMat.AlphaMode = "MASK";
-                        gltfMat.AlphaCutoff = mat.AlphaCutoff.HasValue ? Clamp01(mat.AlphaCutoff.Value) : 0.5f;
+                        gltfMat.AlphaCutoff = effectiveAlphaCutoff.HasValue ? Clamp01(effectiveAlphaCutoff.Value) : 0.5f;
                     }
                     else
                     {
@@ -330,7 +481,7 @@ namespace AssetStudio
                 gltfMat.AlphaMode = "BLEND";
             }
 
-            if (mat.IsUnlit)
+            if (mat.IsUnlit || isHdrpOrUrpUnlit)
             {
                 gltfMat.IsUnlit = true;
                 _extensionsUsed.Add("KHR_materials_unlit");
@@ -361,6 +512,16 @@ namespace AssetStudio
                 }
             }
 
+            if (TryGetMetadataFloat(meta, "_ClearCoatMask", out var ccMask) && ccMask > 0.01f
+                || TryGetMetadataFloat(meta, "_CoatMask", out var coatMask) && coatMask > 0.01f)
+            {
+                approximations.Add("ClearCoat mask (_ClearCoatMask/_CoatMask) approximated in preview and omitted from base glTF metallic-roughness PBR.");
+            }
+            if (isUrpSpecularWorkflow && !specGlossConverted)
+            {
+                approximations.Add("URP Specular workflow (_WorkflowMode=0) approximated with glTF metallic-roughness PBR.");
+            }
+
             gltfMat.UnityShaderMetadata = mat.UnityShaderMetadata;
 
             var effectiveAlphaMode = gltfMat.AlphaMode ?? "OPAQUE";
@@ -380,7 +541,8 @@ namespace AssetStudio
                 ignoredTextureSlots,
                 missingTextures,
                 specGlossConverted,
-                maskDowngradedToOpaque));
+                maskDowngradedToOpaque,
+                hdrpMaskUnpacked));
 
             int matIdx = _materials.Count;
             _materials.Add(gltfMat);
@@ -399,10 +561,12 @@ namespace AssetStudio
             List<string> ignoredTextureSlots,
             List<string> missingTextures,
             bool specGlossConverted,
-            bool maskDowngradedToOpaque)
+            bool maskDowngradedToOpaque,
+            bool hdrpMaskUnpacked)
         {
             var shaderName = mat.UnityShaderMetadata?.ShaderName ?? string.Empty;
             var classification = mat.UnityShaderMetadata?.Classification ?? string.Empty;
+            var (_, subFamilyLabel) = MaterialPbrApproximationResolver.ClassifySubFamily(shaderName);
 
             if (mat.UnityShaderMetadata?.TextureProperties != null)
             {
@@ -426,6 +590,10 @@ namespace AssetStudio
             {
                 approximations.Add("AlphaMode MASK downgraded to OPAQUE because no baseColorTexture was resolved.");
             }
+            if (hdrpMaskUnpacked)
+            {
+                approximations.Add("HDRP _MaskMap unpacked into glTF metallic-roughness (R->B metallic, 1-A->G roughness) and occlusion (G->AO).");
+            }
 
             bool isInvisible = string.Equals(classification, "Invisible", StringComparison.OrdinalIgnoreCase);
             if (isInvisible)
@@ -444,11 +612,11 @@ namespace AssetStudio
             }
             else if (ShaderConversionClassifier.IsUrpShader(shaderName))
             {
-                approximations.Add($"URP shader '{shaderName}' approximated with glTF 2.0 metallic-roughness PBR.");
+                approximations.Add($"{subFamilyLabel} shader '{shaderName}' approximated with glTF 2.0 metallic-roughness PBR.");
             }
             else if (ShaderConversionClassifier.IsHdrpShader(shaderName))
             {
-                approximations.Add($"HDRP shader '{shaderName}' approximated with glTF 2.0 metallic-roughness PBR.");
+                approximations.Add($"{subFamilyLabel} shader '{shaderName}' approximated with glTF 2.0 metallic-roughness PBR.");
             }
             else if (ShaderConversionClassifier.IsShaderGraphShader(shaderName))
             {
@@ -512,6 +680,210 @@ namespace AssetStudio
                 IgnoredTextureSlots = ignoredTextureSlots,
                 MissingTextures = missingTextures
             };
+        }
+
+        private bool TryResolveMetadataTexture(
+            ImportedUnityShaderMetadata? meta,
+            out ImportedMaterialTexture? resolved,
+            params string[] slotNames)
+        {
+            resolved = null;
+            if (TryGetMetadataTexture(meta, out var texName, slotNames)
+                && !string.IsNullOrEmpty(texName)
+                && FindSourceTexture(texName) != null)
+            {
+                resolved = new ImportedMaterialTexture
+                {
+                    Name = texName,
+                    Scale = new Vector2(1f, 1f),
+                    Offset = Vector2.Zero
+                };
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryGetMetadataTexture(
+            ImportedUnityShaderMetadata? meta,
+            out string? textureName,
+            params string[] slotNames)
+        {
+            textureName = null;
+            if (meta?.TextureProperties == null || meta.TextureProperties.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var slot in slotNames)
+            {
+                if (meta.TextureProperties.TryGetValue(slot, out var exact) && !string.IsNullOrWhiteSpace(exact))
+                {
+                    textureName = exact;
+                    return true;
+                }
+                foreach (var kv in meta.TextureProperties)
+                {
+                    if (string.Equals(kv.Key, slot, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        textureName = kv.Value;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetMetadataFloat(ImportedUnityShaderMetadata? meta, string name, out float value)
+        {
+            value = 0f;
+            if (meta?.FloatProperties == null || meta.FloatProperties.Count == 0)
+            {
+                return false;
+            }
+            if (meta.FloatProperties.TryGetValue(name, out value) && float.IsFinite(value))
+            {
+                return true;
+            }
+            foreach (var kv in meta.FloatProperties)
+            {
+                if (string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase) && float.IsFinite(kv.Value))
+                {
+                    value = kv.Value;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetMetadataColor(
+            ImportedUnityShaderMetadata? meta,
+            out float[] color,
+            params string[] names)
+        {
+            color = Array.Empty<float>();
+            if (meta?.ColorProperties == null || meta.ColorProperties.Count == 0)
+            {
+                return false;
+            }
+            foreach (var name in names)
+            {
+                if (meta.ColorProperties.TryGetValue(name, out var exact) && exact != null && exact.Length >= 3)
+                {
+                    color = exact;
+                    return true;
+                }
+                foreach (var kv in meta.ColorProperties)
+                {
+                    if (string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase) && kv.Value != null && kv.Value.Length >= 3)
+                    {
+                        color = kv.Value;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private bool TryPackHdrpMaskMapTextures(
+            string matName,
+            ImportedTexture maskSource,
+            float metallicRemapMin,
+            float metallicRemapMax,
+            float aoRemapMin,
+            float aoRemapMax,
+            float smoothnessRemapMin,
+            float smoothnessRemapMax,
+            out int metallicRoughnessTexIdx,
+            out int occlusionTexIdx)
+        {
+            metallicRoughnessTexIdx = -1;
+            occlusionTexIdx = -1;
+            if (maskSource.Data == null || maskSource.Data.Length == 0)
+            {
+                return false;
+            }
+
+            string mrKey = string.Create(
+                CultureInfo.InvariantCulture,
+                $"hdrpmr:{maskSource.Name}:{metallicRemapMin:0.###},{metallicRemapMax:0.###},{smoothnessRemapMin:0.###},{smoothnessRemapMax:0.###}");
+            string aoKey = string.Create(
+                CultureInfo.InvariantCulture,
+                $"hdrpao:{maskSource.Name}:{aoRemapMin:0.###},{aoRemapMax:0.###}");
+
+            if (_textureIndexByKey.TryGetValue(mrKey, out metallicRoughnessTexIdx))
+            {
+                if (!_textureIndexByKey.TryGetValue(aoKey, out occlusionTexIdx))
+                {
+                    occlusionTexIdx = -1;
+                }
+                return true;
+            }
+
+            using var bmp = DecodeAnyToBgra(maskSource.Data);
+            if (bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
+            {
+                return false;
+            }
+
+            int width = bmp.Width;
+            int height = bmp.Height;
+            int pixelCount = checked(width * height);
+            var srcBgra = new byte[checked(pixelCount * 4)];
+            bmp.CopyBgraPixelsTo(srcBgra);
+
+            var mrBgra = new byte[checked(pixelCount * 4)];
+            var aoBgra = new byte[checked(pixelCount * 4)];
+            bool hasNonTrivialAo = false;
+
+            for (int p = 0; p < pixelCount; p++)
+            {
+                int off = p * 4;
+                // BGRA layout: [0]=B (Detail), [1]=G (AO), [2]=R (Metallic), [3]=A (Smoothness)
+                float mNorm = srcBgra[off + 2] / 255f;
+                float aoNorm = srcBgra[off + 1] / 255f;
+                float smNorm = srcBgra[off + 3] / 255f;
+
+                float metallic = Clamp01(metallicRemapMin + (metallicRemapMax - metallicRemapMin) * mNorm);
+                float ao = Clamp01(aoRemapMin + (aoRemapMax - aoRemapMin) * aoNorm);
+                float smoothness = Clamp01(smoothnessRemapMin + (smoothnessRemapMax - smoothnessRemapMin) * smNorm);
+                float roughness = Clamp01(1f - smoothness);
+
+                byte mByte = (byte)Math.Clamp((int)MathF.Round(metallic * 255f), 0, 255);
+                byte rByte = (byte)Math.Clamp((int)MathF.Round(roughness * 255f), 0, 255);
+                byte aoByte = (byte)Math.Clamp((int)MathF.Round(ao * 255f), 0, 255);
+                if (aoByte < 250)
+                {
+                    hasNonTrivialAo = true;
+                }
+
+                // glTF metallicRoughnessTexture: G=Roughness, B=Metallic
+                mrBgra[off + 0] = mByte;
+                mrBgra[off + 1] = rByte;
+                mrBgra[off + 2] = 255;
+                mrBgra[off + 3] = 255;
+
+                aoBgra[off + 0] = aoByte;
+                aoBgra[off + 1] = aoByte;
+                aoBgra[off + 2] = aoByte;
+                aoBgra[off + 3] = 255;
+            }
+
+            using var mrBitmap = ImageExtensions.CreateBgraUnpremulBitmap(mrBgra, width, height, flipVertical: false);
+            using var mrStream = mrBitmap.ConvertToStream(ImageFormat.Png);
+            metallicRoughnessTexIdx = RegisterEncodedTexture(mrKey, $"{matName}_hdrpMetallicRoughness", mrStream.ToArray(), "image/png", ".png");
+
+            if (hasNonTrivialAo)
+            {
+                using var aoBitmap = ImageExtensions.CreateBgraUnpremulBitmap(aoBgra, width, height, flipVertical: false);
+                using var aoStream = aoBitmap.ConvertToStream(ImageFormat.Png);
+                occlusionTexIdx = RegisterEncodedTexture(aoKey, $"{matName}_hdrpOcclusion", aoStream.ToArray(), "image/png", ".png");
+            }
+            else
+            {
+                _textureIndexByKey[aoKey] = -1;
+            }
+
+            return true;
         }
 
         private GltfTextureInfo CreateTextureInfo(int textureIndex, ImportedMaterialTexture matTex)

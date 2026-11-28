@@ -9,16 +9,37 @@ namespace AssetStudio.Avalonia;
 
 internal sealed class MaterialPreviewData
 {
-    public MaterialPreviewData(string infoText, Texture2D? previewTexture, string? resolvedShaderName = null)
+    public MaterialPreviewData(
+        string infoText,
+        Texture2D? previewTexture,
+        string? resolvedShaderName = null,
+        MaterialPbrSurface? pbrSurface = null,
+        Texture2D? normalTexture = null,
+        Texture2D? maskOrMetallicRoughnessTexture = null,
+        Texture2D? occlusionTexture = null,
+        Texture2D? emissionTexture = null,
+        Texture2D? specularTexture = null)
     {
         InfoText = infoText;
         PreviewTexture = previewTexture;
         ResolvedShaderName = resolvedShaderName ?? string.Empty;
+        PbrSurface = pbrSurface;
+        NormalTexture = normalTexture;
+        MaskOrMetallicRoughnessTexture = maskOrMetallicRoughnessTexture;
+        OcclusionTexture = occlusionTexture;
+        EmissionTexture = emissionTexture;
+        SpecularTexture = specularTexture;
     }
 
     public string InfoText { get; }
     public Texture2D? PreviewTexture { get; }
     public string ResolvedShaderName { get; }
+    public MaterialPbrSurface? PbrSurface { get; }
+    public Texture2D? NormalTexture { get; }
+    public Texture2D? MaskOrMetallicRoughnessTexture { get; }
+    public Texture2D? OcclusionTexture { get; }
+    public Texture2D? EmissionTexture { get; }
+    public Texture2D? SpecularTexture { get; }
 }
 
 internal sealed class MaterialPreviewBuilder
@@ -172,7 +193,41 @@ internal sealed class MaterialPreviewBuilder
             previewTexture = findTextureForMaterial(displayMaterial);
         }
 
-        return new MaterialPreviewData(sb.ToString(), previewTexture, resolvedShaderName);
+        var pbrSurface = MaterialPbrApproximationResolver.Resolve(displayMaterial, resolvedShaderName, resolvedSlots);
+        var normalTex = ResolveSlotTexture(resolvedSlots, pbrSurface.NormalSlot);
+        var maskTex = ResolveSlotTexture(resolvedSlots, pbrSurface.MetallicRoughnessOrMaskSlot);
+        var occlusionTex = ResolveSlotTexture(resolvedSlots, pbrSurface.OcclusionSlot);
+        var emissionTex = ResolveSlotTexture(resolvedSlots, pbrSurface.EmissionSlot);
+        var specularTex = ResolveSlotTexture(resolvedSlots, pbrSurface.SpecularSlot);
+
+        if (pbrSurface.CanRenderVisualPreview)
+        {
+            sb.AppendLine();
+            sb.AppendLine(pbrSurface.BuildSummaryBlock());
+        }
+
+        return new MaterialPreviewData(
+            sb.ToString(),
+            previewTexture,
+            resolvedShaderName,
+            pbrSurface,
+            normalTex,
+            maskTex,
+            occlusionTex,
+            emissionTex,
+            specularTex);
+    }
+
+    private static Texture2D? ResolveSlotTexture(
+        IReadOnlyDictionary<string, Texture2D?> resolvedSlots,
+        MaterialPbrTextureSlot? slot)
+    {
+        if (slot == null || string.IsNullOrWhiteSpace(slot.PropertyName))
+        {
+            return null;
+        }
+
+        return TryGetSlotTexture(resolvedSlots, slot.PropertyName, out var tex) ? tex : null;
     }
 
     public static bool IsPreferredTextureSlot(string? propertyName)

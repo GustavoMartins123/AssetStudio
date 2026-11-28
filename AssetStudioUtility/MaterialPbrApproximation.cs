@@ -1,0 +1,1949 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text;
+using SysVec2 = System.Numerics.Vector2;
+using SysVec3 = System.Numerics.Vector3;
+using SysVec4 = System.Numerics.Vector4;
+
+namespace AssetStudio
+{
+    public enum ShaderPreviewSubFamily
+    {
+        Unknown = 0,
+        BuiltInStandard,
+        BuiltInStandardRoughness,
+        BuiltInStandardSpecular,
+        BuiltInAutodeskInteractive,
+        BuiltInUnlit,
+        BuiltInSpriteOrUi,
+        BuiltInLegacyOrMobile,
+        BuiltInParticles,
+        UrpLit,
+        UrpSimpleLit,
+        UrpComplexLit,
+        UrpUnlit,
+        UrpBakedLit,
+        UrpParticlesLit,
+        UrpParticlesUnlit,
+        UrpTerrainLit,
+        UrpAutodeskInteractive,
+        UrpOther,
+        HdrpLit,
+        HdrpLitTessellation,
+        HdrpUnlit,
+        HdrpLayeredLit,
+        HdrpDecal,
+        HdrpHair,
+        HdrpFabric,
+        HdrpEye,
+        HdrpStackLit,
+        HdrpOther,
+        ShaderGraph,
+        CustomPbr,
+        CustomToon,
+        CustomWaterOrGlass,
+        CustomFoliage,
+        CustomUnlit,
+        UtilityHiddenOrPostProcess
+    }
+
+    public enum MaterialPbrWorkflow
+    {
+        MetallicRoughness = 0,
+        HdrpMaskMap = 1,
+        SpecularGlossiness = 2,
+        Unlit = 3,
+        ToonApproximation = 4,
+        UnsupportedUtility = 5
+    }
+
+    public enum MaterialPbrAlphaMode
+    {
+        Opaque = 0,
+        Mask = 1,
+        Blend = 2
+    }
+
+    public enum MaskMapPackingKind
+    {
+        None = 0,
+        UnityMetallicAlphaSmoothness = 1,
+        HdrpMaskMapRgba = 2,
+        SpecularAlphaSmoothness = 3,
+        SeparateRoughness = 4,
+        SeparateMetallic = 5
+    }
+
+    public sealed class MaterialPbrTextureSlot
+    {
+        public string PropertyName { get; init; } = string.Empty;
+        public SysVec2 Scale { get; init; } = SysVec2.One;
+        public SysVec2 Offset { get; init; } = SysVec2.Zero;
+        public MaskMapPackingKind Packing { get; init; } = MaskMapPackingKind.None;
+        public bool IsInvertedSmoothness { get; init; }
+        public bool HasAssignedTexture { get; init; }
+        public string? TextureName { get; init; }
+    }
+
+    public sealed class MaterialPbrSurface
+    {
+        public string MaterialName { get; init; } = string.Empty;
+        public string ShaderName { get; init; } = string.Empty;
+        public string ShaderFamily { get; init; } = string.Empty;
+        public ShaderPreviewSubFamily SubFamily { get; init; } = ShaderPreviewSubFamily.Unknown;
+        public string SubFamilyLabel { get; init; } = string.Empty;
+        public MaterialPbrWorkflow Workflow { get; init; } = MaterialPbrWorkflow.MetallicRoughness;
+        public MaterialPbrAlphaMode AlphaMode { get; init; } = MaterialPbrAlphaMode.Opaque;
+        public bool IsUnlit { get; init; }
+        public bool IsDoubleSided { get; init; }
+        public bool IsFromShaderDefaults { get; init; }
+        public bool CanRenderVisualPreview { get; init; }
+        public string? VisualPreviewUnavailableReason { get; init; }
+
+        public SysVec4 BaseColor { get; init; } = new(0.8f, 0.8f, 0.8f, 1f);
+        public SysVec2 BaseColorScale { get; init; } = SysVec2.One;
+        public SysVec2 BaseColorOffset { get; init; } = SysVec2.Zero;
+        public float Metallic { get; init; }
+        public float Roughness { get; init; } = 0.5f;
+        public float Smoothness { get; init; } = 0.5f;
+        public float MetallicRemapMin { get; init; }
+        public float MetallicRemapMax { get; init; } = 1f;
+        public float SmoothnessRemapMin { get; init; }
+        public float SmoothnessRemapMax { get; init; } = 1f;
+        public float AoRemapMin { get; init; }
+        public float AoRemapMax { get; init; } = 1f;
+        public float NormalScale { get; init; } = 1f;
+        public float OcclusionStrength { get; init; } = 1f;
+        public SysVec3 EmissionColor { get; init; } = SysVec3.Zero;
+        public float AlphaCutoff { get; init; } = 0.5f;
+        public float ClearCoat { get; init; }
+        public float ClearCoatRoughness { get; init; } = 0.15f;
+        public SysVec3 SpecularColor { get; init; } = new(0.2f, 0.2f, 0.2f);
+        public float Transmission { get; init; }
+        public float Ior { get; init; } = 1.5f;
+        public MaskMapPackingKind MaskPacking { get; init; } = MaskMapPackingKind.None;
+
+        public MaterialPbrTextureSlot? BaseColorSlot { get; init; }
+        public MaterialPbrTextureSlot? NormalSlot { get; init; }
+        public MaterialPbrTextureSlot? MetallicRoughnessOrMaskSlot { get; init; }
+        public MaterialPbrTextureSlot? OcclusionSlot { get; init; }
+        public MaterialPbrTextureSlot? EmissionSlot { get; init; }
+        public MaterialPbrTextureSlot? SpecularSlot { get; init; }
+
+        public bool HasAnyResolvedTextureSlot =>
+            BaseColorSlot?.HasAssignedTexture == true
+            || NormalSlot?.HasAssignedTexture == true
+            || MetallicRoughnessOrMaskSlot?.HasAssignedTexture == true
+            || OcclusionSlot?.HasAssignedTexture == true
+            || EmissionSlot?.HasAssignedTexture == true
+            || SpecularSlot?.HasAssignedTexture == true;
+
+        public IReadOnlyList<string> PreservedVisualChannels { get; init; } = Array.Empty<string>();
+        public IReadOnlyList<string> ApproximatedFeatures { get; init; } = Array.Empty<string>();
+        public IReadOnlyList<string> UnsupportedFeatures { get; init; } = Array.Empty<string>();
+        public IReadOnlyList<string> UnmappedTextureSlots { get; init; } = Array.Empty<string>();
+
+        public string BuildSummaryBlock()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"PBR Surface: {SubFamilyLabel} ({Workflow}, Alpha={AlphaMode})");
+            sb.AppendLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"  BaseColor: ({BaseColor.X:0.###}, {BaseColor.Y:0.###}, {BaseColor.Z:0.###}, {BaseColor.W:0.###}) | Metallic: {Metallic:0.###} | Smoothness: {Smoothness:0.###} (Roughness: {Roughness:0.###})"));
+            if (ClearCoat > 0.001f)
+            {
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  ClearCoat: {ClearCoat:0.###} (Roughness: {ClearCoatRoughness:0.###})"));
+            }
+            if (EmissionColor.LengthSquared() > 1e-6f)
+            {
+                sb.AppendLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  Emission: ({EmissionColor.X:0.###}, {EmissionColor.Y:0.###}, {EmissionColor.Z:0.###})"));
+            }
+            if (PreservedVisualChannels.Count > 0)
+            {
+                sb.AppendLine($"  Preserved channels: {string.Join(", ", PreservedVisualChannels)}");
+            }
+            if (ApproximatedFeatures.Count > 0)
+            {
+                sb.AppendLine($"  Approximations: {string.Join(" | ", ApproximatedFeatures)}");
+            }
+            if (UnsupportedFeatures.Count > 0)
+            {
+                sb.AppendLine($"  Not simulated: {string.Join("; ", UnsupportedFeatures)}");
+            }
+            if (UnmappedTextureSlots.Count > 0)
+            {
+                sb.AppendLine($"  Unmapped texture slots: {string.Join(", ", UnmappedTextureSlots)}");
+            }
+            return sb.ToString().TrimEnd();
+        }
+    }
+
+    public static class MaterialPbrApproximationResolver
+    {
+        private static readonly string[] BaseColorPropertyOrderDefault =
+        {
+            "_BaseColor",
+            "_Color",
+            "_BaseColor0",
+            "_UnlitColor",
+            "_TintColor",
+            "_MainColor",
+            "_AlbedoColor",
+            "_Albedo",
+            "_DiffuseColor",
+            "_Tint",
+            "_SurfaceColor",
+            "_WaterColor",
+            "_ShallowColor",
+            "_DeepColor"
+        };
+
+        private static readonly string[] BaseColorPropertyOrderHdrpUnlit =
+        {
+            "_UnlitColor",
+            "_BaseColor",
+            "_Color",
+            "_TintColor",
+            "_MainColor"
+        };
+
+        private static readonly string[] BaseColorTexSlotsDefault =
+        {
+            "_BaseMap",
+            "_BaseColorMap",
+            "_MainTex",
+            "_UnlitColorMap",
+            "_BaseColorMap0",
+            "_AlbedoMap",
+            "_Albedo",
+            "_BaseColorTexture",
+            "_Diffuse",
+            "_DiffuseMap",
+            "_DiffuseTex",
+            "_MainTexture",
+            "_BaseColorTex",
+            "_AlbedoTex",
+            "_Texture",
+            "texture",
+            "Texture",
+            "_FaceTex",
+            "_BaseEyeIrisMap",
+            "_EyeIrisMap",
+            "_IrisMap",
+            "_Layer0Albedo",
+            "_Splat0"
+        };
+
+        private static readonly string[] BaseColorTexSlotsHdrp =
+        {
+            "_BaseColorMap",
+            "_BaseColorMap0",
+            "_UnlitColorMap",
+            "_BaseMap",
+            "_MainTex",
+            "_AlbedoMap",
+            "_Albedo",
+            "_Diffuse",
+            "_DiffuseMap"
+        };
+
+        private static readonly string[] BaseColorTexSlotsHdrpUnlit =
+        {
+            "_UnlitColorMap",
+            "_BaseColorMap",
+            "_BaseMap",
+            "_MainTex"
+        };
+
+        private static readonly string[] NormalTexSlots =
+        {
+            "_BumpMap",
+            "_NormalMap",
+            "_NormalMap0",
+            "_Normal",
+            "_NormalTex",
+            "_Bump",
+            "Normal",
+            "normal",
+            "_Normal0"
+        };
+
+        private static readonly string[] HdrpMaskTexSlots =
+        {
+            "_MaskMap",
+            "_MaskMap0",
+            "_Mask0"
+        };
+
+        private static readonly string[] MetallicGlossTexSlots =
+        {
+            "_MetallicGlossMap",
+            "_MetallicMap",
+            "_MetalnessMap",
+            "_ORMMap",
+            "_ARMMap",
+            "_RMAOMap"
+        };
+
+        private static readonly string[] SpecularGlossTexSlots =
+        {
+            "_SpecGlossMap",
+            "_SpecularColorMap",
+            "_SpecularMap",
+            "_SpecMap"
+        };
+
+        private static readonly string[] RoughnessTexSlots =
+        {
+            "_RoughnessMap",
+            "_SmoothnessMap",
+            "_GlossMap",
+            "_RoughnessTex"
+        };
+
+        private static readonly string[] OcclusionTexSlots =
+        {
+            "_OcclusionMap",
+            "_AOMap",
+            "_AmbientOcclusionMap",
+            "_Occlusion",
+            "_AO"
+        };
+
+        private static readonly string[] EmissionTexSlots =
+        {
+            "_EmissionMap",
+            "_EmissiveColorMap",
+            "_EmissiveMap",
+            "_EmissionTex",
+            "_GlowMap"
+        };
+
+        private static readonly HashSet<string> NonDiffuseAuxiliarySlots = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "_BumpMap", "_NormalMap", "_NormalMap0", "_Normal", "_NormalTex", "_Bump", "Normal", "normal",
+            "_DetailNormalMap", "_DetailAlbedoMap", "_DetailMask", "_DetailMap", "_DetailMap0",
+            "_MetallicGlossMap", "_MetallicMap", "_MetalnessMap", "_SpecGlossMap", "_SpecularColorMap",
+            "_SpecularMap", "_SpecMap", "_RoughnessMap", "_SmoothnessMap", "_GlossMap", "_RoughnessTex",
+            "_OcclusionMap", "_AOMap", "_AmbientOcclusionMap", "_Occlusion", "_AO",
+            "_EmissionMap", "_EmissiveColorMap", "_EmissiveMap", "_EmissionTex", "_GlowMap",
+            "_MaskMap", "_MaskMap0", "_MaskTexture", "_Mask", "_LayerMaskMap", "_ParallaxMap", "_HeightMap",
+            "_HeightMap0", "_CoatMaskMap", "_SubsurfaceMaskMap", "_ThicknessMap", "_TransmissionMaskMap",
+            "_IridescenceMaskMap", "_IridescenceThicknessMap", "_AnisotropyMap", "_TangentMap",
+            "_BentNormalMap", "_ShadowMap", "_Cubemap", "_ReflectionTex", "_RampTex", "_ToonRamp", "_RampMap",
+            "_MatcapMap", "_Matcap", "_MatcapTex", "_OutlineTex", "_OutlineMap", "_WeatheringMask",
+            "_EmissionMask", "_BaseEyeHighlightMap", "_BaseEyeHighlightMapBackup", "_BaseEyePupilMap",
+            "_BaseEyePupilMapBackup", "_UVScrollTexture1", "_UVScrollTexture2", "_LUT", "_LutTex"
+        };
+
+        private static readonly HashSet<string> SurfaceIndicatorPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "_BaseColor", "_Color", "_UnlitColor", "_TintColor", "_MainColor", "_AlbedoColor", "_Albedo",
+            "_DiffuseColor", "_BaseColor0", "_BaseMap", "_MainTex", "_BaseColorMap", "_UnlitColorMap",
+            "_BaseColorMap0", "_AlbedoMap", "_Diffuse", "_DiffuseMap", "_BumpMap", "_NormalMap", "_Normal",
+            "_MaskMap", "_MetallicGlossMap", "_MetallicMap", "_SpecGlossMap", "_RoughnessMap",
+            "_Metallic", "_Smoothness", "_Glossiness", "_Roughness", "_EmissionColor", "_EmissiveColor",
+            "_EmissiveColorLDR", "_EmissionMap", "_EmissiveColorMap", "_OcclusionMap", "_CoatMask",
+            "_ClearCoatMask", "_SpecColor", "_SpecularColor", "_ShadeColor", "_1st_ShadeColor"
+        };
+
+        public static bool IsUtilityOrHiddenShader(string? shaderName)
+        {
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                return false;
+            }
+
+            var name = shaderName.Trim();
+            if (name.StartsWith("Hidden/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("GUI/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("Internal", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return name.Contains("/Blit", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith("Blit", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("PostProcess", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("CopyDepth", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("CopyColor", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("ScreenSpaceShadows", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("MotionVectors", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("ShadowCaster", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("DepthOnly", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("DepthNormals", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("InternalErrorShader", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Sprites/Mask", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static (ShaderPreviewSubFamily SubFamily, string Label) ClassifySubFamily(string? shaderName)
+        {
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                return (ShaderPreviewSubFamily.Unknown, "Unknown / Unresolved");
+            }
+
+            var name = shaderName.Trim();
+            if (IsUtilityOrHiddenShader(name))
+            {
+                return (ShaderPreviewSubFamily.UtilityHiddenOrPostProcess, "Hidden / Utility Shader");
+            }
+
+            if (string.Equals(name, "Standard", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInStandard, "Built-in Standard");
+            }
+            if (string.Equals(name, "Standard (Roughness setup)", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInStandardRoughness, "Built-in Standard (Roughness)");
+            }
+            if (string.Equals(name, "Standard (Specular setup)", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInStandardSpecular, "Built-in Standard (Specular)");
+            }
+            if (string.Equals(name, "Autodesk Interactive", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInAutodeskInteractive, "Built-in Autodesk Interactive");
+            }
+
+            if (ShaderConversionClassifier.IsUrpShader(name))
+            {
+                if (name.EndsWith("/Complex Lit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpComplexLit, "URP Complex Lit");
+                if (name.Contains("/Particles/Unlit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpParticlesUnlit, "URP Particles Unlit");
+                if (name.Contains("/Particles/", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpParticlesLit, "URP Particles Lit");
+                if (name.EndsWith("/Simple Lit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpSimpleLit, "URP Simple Lit");
+                if (name.EndsWith("/Baked Lit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpBakedLit, "URP Baked Lit");
+                if (name.EndsWith("/Unlit", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("/Unlit/", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpUnlit, "URP Unlit");
+                if (name.Contains("/Terrain/", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpTerrainLit, "URP Terrain Lit");
+                if (name.Contains("Autodesk Interactive", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpAutodeskInteractive, "URP Autodesk Interactive");
+                if (name.EndsWith("/Lit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.UrpLit, "URP Lit");
+                return (ShaderPreviewSubFamily.UrpOther, "URP");
+            }
+
+            if (ShaderConversionClassifier.IsHdrpShader(name))
+            {
+                if (name.Contains("LitTessellation", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpLitTessellation, "HDRP Lit Tessellation");
+                if (name.Contains("LayeredLit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpLayeredLit, "HDRP LayeredLit");
+                if (name.Contains("StackLit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpStackLit, "HDRP StackLit");
+                if (name.Contains("/Unlit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpUnlit, "HDRP Unlit");
+                if (name.Contains("/Decal", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpDecal, "HDRP Decal");
+                if (name.Contains("/Hair", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpHair, "HDRP Hair");
+                if (name.Contains("/Fabric", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpFabric, "HDRP Fabric");
+                if (name.Contains("/Eye", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpEye, "HDRP Eye");
+                if (name.EndsWith("/Lit", StringComparison.OrdinalIgnoreCase))
+                    return (ShaderPreviewSubFamily.HdrpLit, "HDRP Lit");
+                return (ShaderPreviewSubFamily.HdrpOther, "HDRP");
+            }
+
+            if (ShaderConversionClassifier.IsShaderGraphShader(name))
+            {
+                return (ShaderPreviewSubFamily.ShaderGraph, "Shader Graph");
+            }
+
+            if (name.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInUnlit, "Built-in Unlit");
+            }
+            if (name.StartsWith("Sprites/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("UI/", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInSpriteOrUi, "Built-in Sprite / UI");
+            }
+            if (name.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInParticles, "Built-in Particles");
+            }
+            if (name.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("Mobile/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("Nature/", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ShaderPreviewSubFamily.BuiltInLegacyOrMobile, "Built-in Legacy / Mobile");
+            }
+
+            if (ContainsAnyToken(name, "toon", "cel", "npr", "mtoon", "liltoon", "anime"))
+            {
+                return (ShaderPreviewSubFamily.CustomToon, "Custom Toon / NPR");
+            }
+            if (ContainsAnyToken(name, "water", "ocean", "river", "glass", "refract"))
+            {
+                return (ShaderPreviewSubFamily.CustomWaterOrGlass, "Custom Water / Glass");
+            }
+            if (ContainsAnyToken(name, "foliage", "leaf", "leaves", "grass", "vegetation", "tree", "bark"))
+            {
+                return (ShaderPreviewSubFamily.CustomFoliage, "Custom Foliage");
+            }
+            if (ContainsAnyToken(name, "unlit", "skybox", "sprite", "ui"))
+            {
+                return (ShaderPreviewSubFamily.CustomUnlit, "Custom Unlit");
+            }
+
+            return (ShaderPreviewSubFamily.CustomPbr, "Custom Shader");
+        }
+
+        public static bool IsUrpSubFamily(ShaderPreviewSubFamily subFamily) => subFamily is
+            ShaderPreviewSubFamily.UrpLit or
+            ShaderPreviewSubFamily.UrpSimpleLit or
+            ShaderPreviewSubFamily.UrpComplexLit or
+            ShaderPreviewSubFamily.UrpUnlit or
+            ShaderPreviewSubFamily.UrpBakedLit or
+            ShaderPreviewSubFamily.UrpParticlesLit or
+            ShaderPreviewSubFamily.UrpParticlesUnlit or
+            ShaderPreviewSubFamily.UrpTerrainLit or
+            ShaderPreviewSubFamily.UrpAutodeskInteractive or
+            ShaderPreviewSubFamily.UrpOther;
+
+        public static bool IsHdrpSubFamily(ShaderPreviewSubFamily subFamily) => subFamily is
+            ShaderPreviewSubFamily.HdrpLit or
+            ShaderPreviewSubFamily.HdrpLitTessellation or
+            ShaderPreviewSubFamily.HdrpUnlit or
+            ShaderPreviewSubFamily.HdrpLayeredLit or
+            ShaderPreviewSubFamily.HdrpDecal or
+            ShaderPreviewSubFamily.HdrpHair or
+            ShaderPreviewSubFamily.HdrpFabric or
+            ShaderPreviewSubFamily.HdrpEye or
+            ShaderPreviewSubFamily.HdrpStackLit or
+            ShaderPreviewSubFamily.HdrpOther;
+
+        public static MaterialPbrSurface Resolve(
+            Material? material,
+            string? shaderName = null,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures = null)
+        {
+            if (material == null)
+            {
+                return new MaterialPbrSurface
+                {
+                    ShaderName = shaderName ?? string.Empty,
+                    ShaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName),
+                    SubFamily = ShaderPreviewSubFamily.Unknown,
+                    SubFamilyLabel = "Unknown / Unresolved",
+                    Workflow = MaterialPbrWorkflow.UnsupportedUtility,
+                    CanRenderVisualPreview = false,
+                    VisualPreviewUnavailableReason = "No material instance was provided."
+                };
+            }
+
+            var resolvedShaderName = !string.IsNullOrWhiteSpace(shaderName)
+                ? shaderName.Trim()
+                : ResolveShaderNameFromMaterial(material);
+
+            var colors = CollectEffectiveColors(material);
+            var floats = CollectEffectiveFloatsAndInts(material);
+            var texEnvs = CollectEffectiveTexEnvs(material);
+            var keywords = CollectEffectiveKeywords(material);
+            var tags = CollectEffectiveTags(material);
+            var renderQueue = ResolveEffectiveRenderQueue(material);
+
+            return ResolveCore(
+                materialName: material.m_Name ?? string.Empty,
+                shaderName: resolvedShaderName,
+                colors: colors,
+                floats: floats,
+                texEnvs: texEnvs,
+                resolvedTextures: resolvedTextures,
+                keywords: keywords,
+                tags: tags,
+                renderQueue: renderQueue,
+                isFromShaderDefaults: false,
+                declaredTexturePropertyCount: 0,
+                hasAnySurfaceDefaultProp: false);
+        }
+
+        public static MaterialPbrSurface ResolveFromShaderDefaults(Shader? shader, string? shaderName = null)
+        {
+            var resolvedShaderName = !string.IsNullOrWhiteSpace(shaderName)
+                ? shaderName.Trim()
+                : (!string.IsNullOrWhiteSpace(shader?.m_ParsedForm?.m_Name)
+                    ? shader!.m_ParsedForm!.m_Name.Trim()
+                    : (shader?.m_Name ?? string.Empty).Trim());
+
+            var (subFamily, subLabel) = ClassifySubFamily(resolvedShaderName);
+            var family = ShaderConversionClassifier.DescribeShaderFamily(resolvedShaderName);
+
+            if (subFamily == ShaderPreviewSubFamily.UtilityHiddenOrPostProcess)
+            {
+                return new MaterialPbrSurface
+                {
+                    MaterialName = resolvedShaderName,
+                    ShaderName = resolvedShaderName,
+                    ShaderFamily = family,
+                    SubFamily = subFamily,
+                    SubFamilyLabel = subLabel,
+                    Workflow = MaterialPbrWorkflow.UnsupportedUtility,
+                    CanRenderVisualPreview = false,
+                    IsFromShaderDefaults = true,
+                    VisualPreviewUnavailableReason = "Hidden, post-process, or utility shader has no 3D surface preview; displaying ShaderLab disassembly."
+                };
+            }
+
+            var props = shader?.m_ParsedForm?.m_PropInfo?.m_Props;
+            if (props == null || props.Length == 0)
+            {
+                return new MaterialPbrSurface
+                {
+                    MaterialName = resolvedShaderName,
+                    ShaderName = resolvedShaderName,
+                    ShaderFamily = family,
+                    SubFamily = subFamily,
+                    SubFamilyLabel = subLabel,
+                    Workflow = MaterialPbrWorkflow.UnsupportedUtility,
+                    CanRenderVisualPreview = false,
+                    IsFromShaderDefaults = true,
+                    VisualPreviewUnavailableReason = "Shader declares no serialized material properties; displaying ShaderLab disassembly."
+                };
+            }
+
+            var colors = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+            var floats = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int declaredTexCount = 0;
+            bool hasSurfaceProp = false;
+
+            foreach (var prop in props)
+            {
+                if (prop == null || string.IsNullOrWhiteSpace(prop.m_Name))
+                {
+                    continue;
+                }
+
+                bool hasMainColorOrTexFlag = (prop.m_Flags & (0x200u | 0x400u)) != 0;
+                if (SurfaceIndicatorPropertyNames.Contains(prop.m_Name) || hasMainColorOrTexFlag)
+                {
+                    hasSurfaceProp = true;
+                }
+
+                var def = prop.m_DefValue;
+                switch (prop.m_Type)
+                {
+                    case SerializedPropertyType.Color:
+                    case SerializedPropertyType.Vector:
+                        if (def != null && def.Length >= 4)
+                        {
+                            colors[prop.m_Name] = new Color(
+                                Sanitize(def[0], 1f),
+                                Sanitize(def[1], 1f),
+                                Sanitize(def[2], 1f),
+                                Sanitize(def[3], 1f));
+                            if (prop.m_Type == SerializedPropertyType.Color)
+                            {
+                                hasSurfaceProp = true;
+                            }
+                        }
+                        break;
+
+                    case SerializedPropertyType.Float:
+                    case SerializedPropertyType.Range:
+                    case SerializedPropertyType.Int:
+                        if (def != null && def.Length >= 1)
+                        {
+                            floats[prop.m_Name] = Sanitize(def[0], 0f);
+                        }
+                        break;
+
+                    case SerializedPropertyType.Texture:
+                        declaredTexCount++;
+                        break;
+                }
+            }
+
+            var subShaders = shader?.m_ParsedForm?.m_SubShaders;
+            if (subShaders != null && subShaders.Length > 0 && subShaders[0]?.m_Tags?.tags != null)
+            {
+                foreach (var kv in subShaders[0].m_Tags.tags)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        tags[kv.Key] = kv.Value;
+                    }
+                }
+            }
+
+            if (!hasSurfaceProp)
+            {
+                return new MaterialPbrSurface
+                {
+                    MaterialName = resolvedShaderName,
+                    ShaderName = resolvedShaderName,
+                    ShaderFamily = family,
+                    SubFamily = subFamily,
+                    SubFamilyLabel = subLabel,
+                    Workflow = MaterialPbrWorkflow.UnsupportedUtility,
+                    CanRenderVisualPreview = false,
+                    IsFromShaderDefaults = true,
+                    VisualPreviewUnavailableReason = "Shader properties do not define a previewable PBR/surface material; displaying ShaderLab disassembly."
+                };
+            }
+
+            return ResolveCore(
+                materialName: resolvedShaderName,
+                shaderName: resolvedShaderName,
+                colors: colors,
+                floats: floats,
+                texEnvs: new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase),
+                resolvedTextures: null,
+                keywords: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                tags: tags,
+                renderQueue: 0,
+                isFromShaderDefaults: true,
+                declaredTexturePropertyCount: declaredTexCount,
+                hasAnySurfaceDefaultProp: hasSurfaceProp);
+        }
+
+        private static MaterialPbrSurface ResolveCore(
+            string materialName,
+            string shaderName,
+            Dictionary<string, Color> colors,
+            Dictionary<string, float> floats,
+            Dictionary<string, UnityTexEnv> texEnvs,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
+            HashSet<string> keywords,
+            Dictionary<string, string> tags,
+            int renderQueue,
+            bool isFromShaderDefaults,
+            int declaredTexturePropertyCount,
+            bool hasAnySurfaceDefaultProp)
+        {
+            var (subFamily, subLabel) = ClassifySubFamily(shaderName);
+            var shaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName);
+
+            if (subFamily == ShaderPreviewSubFamily.UtilityHiddenOrPostProcess)
+            {
+                return new MaterialPbrSurface
+                {
+                    MaterialName = materialName,
+                    ShaderName = shaderName,
+                    ShaderFamily = shaderFamily,
+                    SubFamily = subFamily,
+                    SubFamilyLabel = subLabel,
+                    Workflow = MaterialPbrWorkflow.UnsupportedUtility,
+                    IsFromShaderDefaults = isFromShaderDefaults,
+                    CanRenderVisualPreview = false,
+                    VisualPreviewUnavailableReason = "Hidden, post-process, or utility shader has no standalone material surface preview."
+                };
+            }
+
+            var preserved = new List<string>(12);
+            var approximated = new List<string>(6);
+            var unsupported = new List<string>(6);
+            var unmappedSlots = new List<string>(4);
+            var consumedSlotNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            bool isHdrp = IsHdrpSubFamily(subFamily);
+            bool isUrp = IsUrpSubFamily(subFamily);
+            bool isUnlit = subFamily is ShaderPreviewSubFamily.UrpUnlit
+                or ShaderPreviewSubFamily.UrpParticlesUnlit
+                or ShaderPreviewSubFamily.HdrpUnlit
+                or ShaderPreviewSubFamily.BuiltInUnlit
+                or ShaderPreviewSubFamily.BuiltInSpriteOrUi
+                or ShaderPreviewSubFamily.CustomUnlit;
+
+            // Resolve Base Color
+            var baseColorOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
+                ? BaseColorPropertyOrderHdrpUnlit
+                : BaseColorPropertyOrderDefault;
+
+            bool hasExplicitBaseColor = TryGetFirstColor(colors, baseColorOrder, out var rawBaseColor, out var baseColorPropName);
+            SysVec4 baseColor = hasExplicitBaseColor
+                ? new SysVec4(
+                    Clamp01(rawBaseColor.R),
+                    Clamp01(rawBaseColor.G),
+                    Clamp01(rawBaseColor.B),
+                    Clamp01(rawBaseColor.A))
+                : new SysVec4(0.8f, 0.8f, 0.8f, 1f);
+
+            if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass && !hasExplicitBaseColor)
+            {
+                baseColor = new SysVec4(0.18f, 0.48f, 0.62f, 0.72f);
+            }
+
+            preserved.Add(hasExplicitBaseColor ? $"baseColorFactor({baseColorPropName})" : "baseColorFactor");
+
+            // Resolve Base Color Texture Slot
+            var baseTexOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
+                ? BaseColorTexSlotsHdrpUnlit
+                : (isHdrp ? BaseColorTexSlotsHdrp : BaseColorTexSlotsDefault);
+
+            var baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, baseTexOrder, MaskMapPackingKind.None, consumedSlotNames);
+            if (baseColorSlot == null)
+            {
+                // Custom/ShaderGraph fallback: first assigned non-auxiliary texture slot
+                baseColorSlot = FindFirstFallbackDiffuseSlot(texEnvs, resolvedTextures, consumedSlotNames);
+            }
+
+            SysVec2 uvScale = SysVec2.One;
+            SysVec2 uvOffset = SysVec2.Zero;
+            if (baseColorSlot != null)
+            {
+                uvScale = baseColorSlot.Scale;
+                uvOffset = baseColorSlot.Offset;
+                preserved.Add($"baseColorMap({baseColorSlot.PropertyName})");
+                if (MathF.Abs(uvScale.X - 1f) > 1e-4f || MathF.Abs(uvScale.Y - 1f) > 1e-4f
+                    || MathF.Abs(uvOffset.X) > 1e-4f || MathF.Abs(uvOffset.Y) > 1e-4f)
+                {
+                    preserved.Add("uvTransform");
+                }
+            }
+
+            // Determine workflow
+            bool hasUrpSpecularWorkflow = isUrp
+                && ((floats.TryGetValue("_WorkflowMode", out var wfMode) && wfMode < 0.5f)
+                    || keywords.Contains("_SPECULAR_SETUP")
+                    || subFamily == ShaderPreviewSubFamily.UrpSimpleLit);
+            bool hasHdrpMaskMapAssigned = HasAssignedSlot(texEnvs, resolvedTextures, HdrpMaskTexSlots);
+            bool hasMetallicGlossAssigned = HasAssignedSlot(texEnvs, resolvedTextures, MetallicGlossTexSlots);
+            bool hasSpecGlossAssigned = HasAssignedSlot(texEnvs, resolvedTextures, SpecularGlossTexSlots);
+            bool hasToonIndicators = subFamily == ShaderPreviewSubFamily.CustomToon
+                || colors.ContainsKey("_ShadeColor")
+                || colors.ContainsKey("_1st_ShadeColor")
+                || texEnvs.ContainsKey("_RampTex")
+                || texEnvs.ContainsKey("_ToonRamp")
+                || texEnvs.ContainsKey("_RampMap");
+
+            MaterialPbrWorkflow workflow;
+            if (isUnlit)
+            {
+                workflow = MaterialPbrWorkflow.Unlit;
+                preserved.Add("unlit");
+            }
+            else if (hasToonIndicators)
+            {
+                workflow = MaterialPbrWorkflow.ToonApproximation;
+            }
+            else if (isHdrp || hasHdrpMaskMapAssigned)
+            {
+                workflow = MaterialPbrWorkflow.HdrpMaskMap;
+            }
+            else if (subFamily == ShaderPreviewSubFamily.BuiltInStandardSpecular
+                || hasUrpSpecularWorkflow
+                || (hasSpecGlossAssigned && !hasMetallicGlossAssigned && subFamily != ShaderPreviewSubFamily.BuiltInStandardRoughness))
+            {
+                workflow = MaterialPbrWorkflow.SpecularGlossiness;
+            }
+            else
+            {
+                workflow = MaterialPbrWorkflow.MetallicRoughness;
+            }
+
+            // Resolve Normal Map + Scale
+            MaterialPbrTextureSlot? normalSlot = null;
+            float normalScale = 1f;
+            if (!isUnlit)
+            {
+                normalSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, NormalTexSlots, MaskMapPackingKind.None, consumedSlotNames);
+                if (TryGetFirstFloat(floats, out var parsedNormalScale, "_BumpScale", "_NormalScale", "_NormalStrength", "_NormalIntensity"))
+                {
+                    normalScale = Math.Clamp(Sanitize(parsedNormalScale, 1f), 0f, 4f);
+                }
+                if (normalSlot != null)
+                {
+                    preserved.Add($"normalMap({normalSlot.PropertyName})");
+                }
+            }
+
+            // Resolve Metallic, Smoothness, Roughness, Mask/Specular maps
+            bool hasExplicitPbrScalar = false;
+            float metallic = 0f;
+            if (TryGetFirstFloat(floats, out var parsedMetallic, "_Metallic", "_Metalness", "_Metallic0"))
+            {
+                metallic = Clamp01(parsedMetallic);
+                hasExplicitPbrScalar = true;
+            }
+
+            float metallicRemapMin = TryGetFirstFloat(floats, out var mMin, "_MetallicRemapMin") ? Clamp01(mMin) : 0f;
+            float metallicRemapMax = TryGetFirstFloat(floats, out var mMax, "_MetallicRemapMax") ? Clamp01(mMax) : 1f;
+            float smoothnessRemapMin = TryGetFirstFloat(floats, out var sMin, "_SmoothnessRemapMin") ? Clamp01(sMin) : 0f;
+            float smoothnessRemapMax = TryGetFirstFloat(floats, out var sMax, "_SmoothnessRemapMax") ? Clamp01(sMax) : 1f;
+            float aoRemapMin = TryGetFirstFloat(floats, out var aoMin, "_AORemapMin") ? Clamp01(aoMin) : 0f;
+            float aoRemapMax = TryGetFirstFloat(floats, out var aoMax, "_AORemapMax") ? Clamp01(aoMax) : 1f;
+
+            float smoothness = 0.5f;
+            float roughness = 0.5f;
+            if (TryGetFirstFloat(floats, out var parsedRoughness, "_Roughness", "_GlossRoughness"))
+            {
+                roughness = Clamp01(parsedRoughness);
+                smoothness = Clamp01(1f - roughness);
+                hasExplicitPbrScalar = true;
+            }
+            else if (TryGetFirstFloat(floats, out var parsedSmoothness, "_Smoothness", "_Glossiness", "_GlossMapScale", "_Smoothness0"))
+            {
+                smoothness = Clamp01(parsedSmoothness);
+                roughness = Clamp01(1f - smoothness);
+                hasExplicitPbrScalar = true;
+            }
+            else if (TryGetFirstFloat(floats, out var parsedShininess, "_Shininess"))
+            {
+                float s = Math.Clamp(Sanitize(parsedShininess, 20f), 0f, 128f);
+                roughness = Clamp01(1f - MathF.Sqrt(s / 128f));
+                smoothness = Clamp01(1f - roughness);
+                hasExplicitPbrScalar = true;
+            }
+            else if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass)
+            {
+                roughness = 0.08f;
+                smoothness = 0.92f;
+            }
+            else if (subFamily == ShaderPreviewSubFamily.HdrpFabric)
+            {
+                roughness = 0.85f;
+                smoothness = 0.15f;
+            }
+            else if (subFamily == ShaderPreviewSubFamily.HdrpHair)
+            {
+                roughness = 0.38f;
+                smoothness = 0.62f;
+            }
+
+            SysVec3 specularColor = new(0.2f, 0.2f, 0.2f);
+            bool hasExplicitSpecColor = TryGetFirstColor(colors, new[] { "_SpecColor", "_SpecularColor" }, out var rawSpecColor, out _);
+            if (hasExplicitSpecColor)
+            {
+                specularColor = new SysVec3(Clamp01(rawSpecColor.R), Clamp01(rawSpecColor.G), Clamp01(rawSpecColor.B));
+                hasExplicitPbrScalar = true;
+            }
+
+            MaterialPbrTextureSlot? maskSlot = null;
+            MaterialPbrTextureSlot? specularSlot = null;
+            MaskMapPackingKind maskPacking = MaskMapPackingKind.None;
+
+            if (!isUnlit)
+            {
+                if (workflow == MaterialPbrWorkflow.HdrpMaskMap)
+                {
+                    maskSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, HdrpMaskTexSlots, MaskMapPackingKind.HdrpMaskMapRgba, consumedSlotNames);
+                    if (maskSlot != null)
+                    {
+                        maskPacking = MaskMapPackingKind.HdrpMaskMapRgba;
+                        preserved.Add($"hdrpMaskMap({maskSlot.PropertyName}:R=Metallic,G=AO,A=Smoothness)");
+                    }
+                    else
+                    {
+                        // Also accept standard metallic/roughness aliases on HDRP custom variants
+                        maskSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, MetallicGlossTexSlots, MaskMapPackingKind.UnityMetallicAlphaSmoothness, consumedSlotNames);
+                        if (maskSlot != null)
+                        {
+                            maskPacking = MaskMapPackingKind.UnityMetallicAlphaSmoothness;
+                            preserved.Add($"metallicSmoothnessMap({maskSlot.PropertyName})");
+                        }
+                    }
+                }
+                else if (workflow == MaterialPbrWorkflow.SpecularGlossiness)
+                {
+                    metallic = 0f;
+                    specularSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, SpecularGlossTexSlots, MaskMapPackingKind.SpecularAlphaSmoothness, consumedSlotNames);
+                    if (specularSlot != null)
+                    {
+                        maskSlot = specularSlot;
+                        maskPacking = MaskMapPackingKind.SpecularAlphaSmoothness;
+                        if (!hasExplicitSpecColor)
+                        {
+                            specularColor = SysVec3.One;
+                        }
+                        preserved.Add($"specularGlossMap({specularSlot.PropertyName})");
+                    }
+                    else
+                    {
+                        preserved.Add("specularColor");
+                    }
+                }
+                else
+                {
+                    // Metallic-Roughness / Toon / ShaderGraph / Custom PBR
+                    if (subFamily == ShaderPreviewSubFamily.BuiltInStandardRoughness)
+                    {
+                        // Unity Standard (Roughness setup) binds Roughness in _SpecGlossMap and Metallic in _MetallicGlossMap
+                        var roughSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, new[] { "_SpecGlossMap", "_RoughnessMap" }, MaskMapPackingKind.SeparateRoughness, consumedSlotNames);
+                        var metalSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, MetallicGlossTexSlots, MaskMapPackingKind.SeparateMetallic, consumedSlotNames);
+                        if (roughSlot != null)
+                        {
+                            maskSlot = roughSlot;
+                            maskPacking = MaskMapPackingKind.SeparateRoughness;
+                            preserved.Add($"roughnessMap({roughSlot.PropertyName})");
+                        }
+                        else if (metalSlot != null)
+                        {
+                            maskSlot = metalSlot;
+                            maskPacking = MaskMapPackingKind.SeparateMetallic;
+                            preserved.Add($"metallicMap({metalSlot.PropertyName})");
+                        }
+                    }
+                    else
+                    {
+                        maskSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, MetallicGlossTexSlots, MaskMapPackingKind.UnityMetallicAlphaSmoothness, consumedSlotNames);
+                        if (maskSlot != null)
+                        {
+                            if (string.Equals(maskSlot.PropertyName, "_MetallicMap", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(maskSlot.PropertyName, "_MetalnessMap", StringComparison.OrdinalIgnoreCase))
+                            {
+                                maskPacking = MaskMapPackingKind.SeparateMetallic;
+                                maskSlot = new MaterialPbrTextureSlot
+                                {
+                                    PropertyName = maskSlot.PropertyName,
+                                    Scale = maskSlot.Scale,
+                                    Offset = maskSlot.Offset,
+                                    Packing = maskPacking,
+                                    HasAssignedTexture = maskSlot.HasAssignedTexture,
+                                    TextureName = maskSlot.TextureName
+                                };
+                                preserved.Add($"metallicMap({maskSlot.PropertyName})");
+                            }
+                            else
+                            {
+                                maskPacking = MaskMapPackingKind.UnityMetallicAlphaSmoothness;
+                                preserved.Add($"metallicSmoothnessMap({maskSlot.PropertyName})");
+                            }
+                        }
+                        else
+                        {
+                            var roughSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, RoughnessTexSlots, MaskMapPackingKind.SeparateRoughness, consumedSlotNames);
+                            if (roughSlot != null)
+                            {
+                                bool isSmoothnessMap = roughSlot.PropertyName.Contains("smooth", StringComparison.OrdinalIgnoreCase)
+                                    || roughSlot.PropertyName.Contains("gloss", StringComparison.OrdinalIgnoreCase);
+                                maskPacking = MaskMapPackingKind.SeparateRoughness;
+                                maskSlot = new MaterialPbrTextureSlot
+                                {
+                                    PropertyName = roughSlot.PropertyName,
+                                    Scale = roughSlot.Scale,
+                                    Offset = roughSlot.Offset,
+                                    Packing = maskPacking,
+                                    IsInvertedSmoothness = isSmoothnessMap,
+                                    HasAssignedTexture = roughSlot.HasAssignedTexture,
+                                    TextureName = roughSlot.TextureName
+                                };
+                                preserved.Add(isSmoothnessMap ? $"smoothnessMap({roughSlot.PropertyName})" : $"roughnessMap({roughSlot.PropertyName})");
+                            }
+                        }
+                    }
+                }
+
+                if (maskSlot == null)
+                {
+                    if (workflow != MaterialPbrWorkflow.SpecularGlossiness)
+                    {
+                        preserved.Add("metallicScalar");
+                    }
+                    preserved.Add("smoothnessScalar");
+                }
+            }
+
+            // Resolve Occlusion
+            MaterialPbrTextureSlot? occlusionSlot = null;
+            float occlusionStrength = 1f;
+            if (!isUnlit)
+            {
+                occlusionSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, OcclusionTexSlots, MaskMapPackingKind.None, consumedSlotNames);
+                if (TryGetFirstFloat(floats, out var parsedOcc, "_OcclusionStrength", "_AOStrength", "_AmbientOcclusion"))
+                {
+                    occlusionStrength = Clamp01(parsedOcc);
+                }
+                if (occlusionSlot != null)
+                {
+                    preserved.Add($"occlusionMap({occlusionSlot.PropertyName})");
+                }
+            }
+
+            // Resolve Emission (supports HDR > 1)
+            MaterialPbrTextureSlot? emissionSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, EmissionTexSlots, MaskMapPackingKind.None, consumedSlotNames);
+            SysVec3 emissionColor = SysVec3.Zero;
+            bool hasEmissionKeyword = keywords.Contains("_EMISSION") || keywords.Contains("_EMISSIVE_COLOR_MAP");
+            if (TryGetFirstColor(colors, new[] { "_EmissiveColor", "_EmissionColor", "_EmissiveColorLDR", "_GlowColor" }, out var rawEmission, out var emPropName))
+            {
+                var candidate = new SysVec3(
+                    Math.Max(0f, Sanitize(rawEmission.R, 0f)),
+                    Math.Max(0f, Sanitize(rawEmission.G, 0f)),
+                    Math.Max(0f, Sanitize(rawEmission.B, 0f)));
+
+                if (isHdrp
+                    && string.Equals(emPropName, "_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase)
+                    && TryGetFirstFloat(floats, out var hdrpIntensity, "_EmissiveIntensity")
+                    && hdrpIntensity > 0f)
+                {
+                    float scaled = Math.Clamp(Sanitize(hdrpIntensity, 1f), 0f, 10f);
+                    candidate *= scaled;
+                }
+                else if (TryGetFirstFloat(floats, out var emIntensity, "_EmissionIntensity", "_EmissionStrength") && emIntensity > 0f)
+                {
+                    candidate *= Math.Clamp(Sanitize(emIntensity, 1f), 0f, 10f);
+                }
+
+                if (candidate.LengthSquared() > 1e-6f)
+                {
+                    emissionColor = candidate;
+                    hasExplicitPbrScalar = true;
+                }
+            }
+
+            if (emissionSlot != null && emissionColor.LengthSquared() <= 1e-6f && (hasEmissionKeyword || isHdrp))
+            {
+                emissionColor = SysVec3.One;
+            }
+
+            if (emissionSlot != null && emissionColor.LengthSquared() > 1e-6f)
+            {
+                preserved.Add($"emissionMap({emissionSlot.PropertyName})");
+            }
+            else if (emissionColor.LengthSquared() > 1e-6f)
+            {
+                preserved.Add("emissionColor");
+            }
+
+            // Resolve ClearCoat (URP Complex Lit & HDRP Lit / StackLit)
+            float clearCoat = 0f;
+            float clearCoatRoughness = 0.15f;
+            if (!isUnlit)
+            {
+                bool clearCoatDisabledExplicitly = floats.TryGetValue("_ClearCoat", out var ccToggle) && ccToggle < 0.5f;
+                if (!clearCoatDisabledExplicitly)
+                {
+                    if (TryGetFirstFloat(floats, out var parsedCoat, "_ClearCoatMask", "_CoatMask"))
+                    {
+                        clearCoat = Clamp01(parsedCoat);
+                        if (clearCoat > 0.001f)
+                        {
+                            hasExplicitPbrScalar = true;
+                        }
+                    }
+                    else if (floats.TryGetValue("_ClearCoat", out var ccVal) && ccVal >= 0.5f)
+                    {
+                        clearCoat = 1f;
+                        hasExplicitPbrScalar = true;
+                    }
+                }
+
+                if (TryGetFirstFloat(floats, out var ccSmooth, "_ClearCoatSmoothness", "_CoatSmoothness"))
+                {
+                    clearCoatRoughness = Clamp01(1f - Clamp01(ccSmooth));
+                }
+
+                if (clearCoat > 0.001f)
+                {
+                    preserved.Add("clearCoat");
+                }
+            }
+
+            // Transmission & IOR (Glass / Water / HDRP Refraction)
+            float transmission = 0f;
+            float ior = 1.5f;
+            if (TryGetFirstFloat(floats, out var parsedIor, "_IOR", "_Ior", "_IndexOfRefraction", "_RefractionIndex"))
+            {
+                ior = Math.Clamp(Sanitize(parsedIor, 1.5f), 1.0f, 3.0f);
+            }
+            if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass)
+            {
+                transmission = 0.75f;
+                if (!floats.ContainsKey("_IOR") && !floats.ContainsKey("_Ior"))
+                {
+                    ior = shaderName.Contains("water", StringComparison.OrdinalIgnoreCase) ? 1.333f : 1.5f;
+                }
+            }
+            else if (TryGetFirstFloat(floats, out var parsedTrans, "_Transmission", "_TransmissionFactor"))
+            {
+                transmission = Clamp01(parsedTrans);
+            }
+
+            // Resolve AlphaMode & AlphaCutoff
+            float alphaCutoff = 0.5f;
+            if (TryGetFirstFloat(floats, out var parsedCutoff, "_Cutoff", "_AlphaCutoff", "_ClipThreshold"))
+            {
+                alphaCutoff = Clamp01(parsedCutoff);
+            }
+
+            MaterialPbrAlphaMode alphaMode = ResolveAlphaMode(floats, keywords, tags, renderQueue, baseColor.W, subFamily);
+            if (alphaMode == MaterialPbrAlphaMode.Mask)
+            {
+                preserved.Add("alphaClip");
+            }
+            else if (alphaMode == MaterialPbrAlphaMode.Blend)
+            {
+                preserved.Add("alphaBlend");
+            }
+
+            // Resolve DoubleSided
+            bool isDoubleSided = (floats.TryGetValue("_Cull", out var cullVal) && cullVal <= 0.5f)
+                || (floats.TryGetValue("_CullMode", out var cullMode) && cullMode <= 0.5f)
+                || (floats.TryGetValue("_CullModeForward", out var cullModeFwd) && cullModeFwd <= 0.5f)
+                || (floats.TryGetValue("_DoubleSidedEnable", out var dsVal) && dsVal >= 0.5f)
+                || keywords.Contains("_DOUBLESIDED_ON")
+                || subFamily == ShaderPreviewSubFamily.CustomFoliage;
+
+            if (isDoubleSided)
+            {
+                preserved.Add("doubleSided");
+            }
+
+            // Record unmapped assigned texture slots
+            foreach (var kv in texEnvs)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || consumedSlotNames.Contains(kv.Key))
+                {
+                    continue;
+                }
+
+                bool hasTex = IsTextureSlotAssigned(kv.Key, kv.Value, resolvedTextures);
+                if (hasTex && !unmappedSlots.Contains(kv.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    unmappedSlots.Add(kv.Key);
+                }
+            }
+
+            // Record explicit approximations & unsupported features per sub-family
+            PopulateDiagnostics(
+                subFamily,
+                subLabel,
+                workflow,
+                isFromShaderDefaults,
+                declaredTexturePropertyCount,
+                floats,
+                texEnvs,
+                keywords,
+                approximated,
+                unsupported);
+
+            bool hasAnyResolvedTex = baseColorSlot != null
+                || normalSlot != null
+                || maskSlot != null
+                || occlusionSlot != null
+                || emissionSlot != null
+                || specularSlot != null;
+
+            bool isKnownSurfaceShader = subFamily != ShaderPreviewSubFamily.Unknown
+                && subFamily != ShaderPreviewSubFamily.UtilityHiddenOrPostProcess;
+
+            bool canRenderVisual = isFromShaderDefaults
+                ? hasAnySurfaceDefaultProp
+                : (hasAnyResolvedTex || hasExplicitBaseColor || hasExplicitPbrScalar || isKnownSurfaceShader);
+
+            string? unavailableReason = canRenderVisual
+                ? null
+                : "No previewable texture, known surface shader, or PBR surface properties were resolved.";
+
+            return new MaterialPbrSurface
+            {
+                MaterialName = materialName,
+                ShaderName = shaderName,
+                ShaderFamily = shaderFamily,
+                SubFamily = subFamily,
+                SubFamilyLabel = subLabel,
+                Workflow = workflow,
+                AlphaMode = alphaMode,
+                IsUnlit = isUnlit,
+                IsDoubleSided = isDoubleSided,
+                IsFromShaderDefaults = isFromShaderDefaults,
+                CanRenderVisualPreview = canRenderVisual,
+                VisualPreviewUnavailableReason = unavailableReason,
+                BaseColor = baseColor,
+                BaseColorScale = uvScale,
+                BaseColorOffset = uvOffset,
+                Metallic = metallic,
+                Roughness = roughness,
+                Smoothness = smoothness,
+                MetallicRemapMin = metallicRemapMin,
+                MetallicRemapMax = metallicRemapMax,
+                SmoothnessRemapMin = smoothnessRemapMin,
+                SmoothnessRemapMax = smoothnessRemapMax,
+                AoRemapMin = aoRemapMin,
+                AoRemapMax = aoRemapMax,
+                NormalScale = normalScale,
+                OcclusionStrength = occlusionStrength,
+                EmissionColor = emissionColor,
+                AlphaCutoff = alphaCutoff,
+                ClearCoat = clearCoat,
+                ClearCoatRoughness = clearCoatRoughness,
+                SpecularColor = specularColor,
+                Transmission = transmission,
+                Ior = ior,
+                MaskPacking = maskPacking,
+                BaseColorSlot = baseColorSlot,
+                NormalSlot = normalSlot,
+                MetallicRoughnessOrMaskSlot = maskSlot,
+                OcclusionSlot = occlusionSlot,
+                EmissionSlot = emissionSlot,
+                SpecularSlot = specularSlot,
+                PreservedVisualChannels = preserved,
+                ApproximatedFeatures = approximated,
+                UnsupportedFeatures = unsupported,
+                UnmappedTextureSlots = unmappedSlots
+            };
+        }
+
+        private static void PopulateDiagnostics(
+            ShaderPreviewSubFamily subFamily,
+            string subLabel,
+            MaterialPbrWorkflow workflow,
+            bool isFromShaderDefaults,
+            int declaredTexturePropertyCount,
+            Dictionary<string, float> floats,
+            Dictionary<string, UnityTexEnv> texEnvs,
+            HashSet<string> keywords,
+            List<string> approximated,
+            List<string> unsupported)
+        {
+            if (isFromShaderDefaults)
+            {
+                approximated.Add(declaredTexturePropertyCount > 0
+                    ? $"Rendered from shader default properties ({declaredTexturePropertyCount} texture slots unbound without a Material)."
+                    : "Rendered from shader default properties (no Material instance).");
+            }
+
+            switch (subFamily)
+            {
+                case ShaderPreviewSubFamily.UrpLit:
+                    approximated.Add(workflow == MaterialPbrWorkflow.SpecularGlossiness
+                        ? "URP Lit (Specular workflow) approximated with Cook-Torrance specular-roughness PBR."
+                        : "URP Lit approximated with cross-platform Cook-Torrance GGX PBR.");
+                    break;
+                case ShaderPreviewSubFamily.UrpSimpleLit:
+                    approximated.Add("URP Simple Lit Blinn-Phong shading approximated with specular-roughness PBR.");
+                    break;
+                case ShaderPreviewSubFamily.UrpComplexLit:
+                    approximated.Add("URP Complex Lit approximated with Cook-Torrance GGX PBR and clearcoat lobe.");
+                    break;
+                case ShaderPreviewSubFamily.UrpUnlit:
+                case ShaderPreviewSubFamily.UrpParticlesUnlit:
+                    approximated.Add($"{subLabel} rendered in unlit mode (lighting bypassed).");
+                    break;
+                case ShaderPreviewSubFamily.UrpBakedLit:
+                    approximated.Add("URP Baked Lit approximated with diffuse studio lighting (lightmap probes unavailable).");
+                    break;
+                case ShaderPreviewSubFamily.UrpParticlesLit:
+                    approximated.Add("URP Particles Lit approximated with Cook-Torrance PBR; particle soft-fade and flipbook animation not simulated.");
+                    unsupported.Add("Particle flipbook / soft-particle depth fade");
+                    break;
+                case ShaderPreviewSubFamily.UrpTerrainLit:
+                    approximated.Add("URP Terrain Lit approximated using primary splat layer only.");
+                    unsupported.Add("Multi-splat terrain blending");
+                    break;
+                case ShaderPreviewSubFamily.UrpAutodeskInteractive:
+                case ShaderPreviewSubFamily.UrpOther:
+                    approximated.Add($"{subLabel} approximated with Cook-Torrance GGX PBR.");
+                    break;
+
+                case ShaderPreviewSubFamily.HdrpLit:
+                    approximated.Add("HDRP Lit approximated with Cook-Torrance GGX PBR and RGBA _MaskMap unpacking (R=Metallic, G=AO, A=Smoothness).");
+                    break;
+                case ShaderPreviewSubFamily.HdrpLitTessellation:
+                    approximated.Add("HDRP LitTessellation surface channels approximated with Cook-Torrance GGX PBR.");
+                    unsupported.Add("Hardware tessellation & vertex displacement");
+                    break;
+                case ShaderPreviewSubFamily.HdrpUnlit:
+                    approximated.Add("HDRP Unlit rendered in unlit mode (lighting bypassed).");
+                    break;
+                case ShaderPreviewSubFamily.HdrpLayeredLit:
+                    approximated.Add("HDRP LayeredLit approximated using primary Layer 0 channels with Cook-Torrance GGX PBR.");
+                    unsupported.Add("Multi-layer HDRP blending (_LayerMaskMap / Layers 1-3)");
+                    break;
+                case ShaderPreviewSubFamily.HdrpDecal:
+                    approximated.Add("HDRP Decal primary albedo/normal/mask channels rendered on preview sphere.");
+                    unsupported.Add("Deferred screen-space decal projection");
+                    break;
+                case ShaderPreviewSubFamily.HdrpHair:
+                    approximated.Add("HDRP Hair primary albedo and roughness approximated with Cook-Torrance PBR.");
+                    unsupported.Add("Marschner / Kajiya-Kay anisotropic hair strand shading");
+                    break;
+                case ShaderPreviewSubFamily.HdrpFabric:
+                    approximated.Add("HDRP Fabric primary albedo and roughness approximated with matte Cook-Torrance PBR.");
+                    unsupported.Add("Fabric cotton-wool / silk sheen BRDF");
+                    break;
+                case ShaderPreviewSubFamily.HdrpEye:
+                    approximated.Add("HDRP Eye primary surface channels approximated with glossy PBR.");
+                    unsupported.Add("Cornea refraction & iris caustic parallax");
+                    break;
+                case ShaderPreviewSubFamily.HdrpStackLit:
+                    approximated.Add("HDRP StackLit primary PBR and coat mask approximated with single-lobe GGX + clearcoat.");
+                    unsupported.Add("Dual-lobe specular, anisotropy, and iridescence stack");
+                    break;
+                case ShaderPreviewSubFamily.HdrpOther:
+                    approximated.Add("HDRP shader approximated with Cook-Torrance GGX PBR.");
+                    break;
+
+                case ShaderPreviewSubFamily.ShaderGraph:
+                    approximated.Add("Shader Graph node graph approximated from serialized PBR material properties.");
+                    unsupported.Add("Custom Shader Graph HLSL node math & vertex animation");
+                    break;
+
+                case ShaderPreviewSubFamily.CustomToon:
+                    approximated.Add("Toon / NPR shader approximated with stepped diffuse lighting and PBR highlights.");
+                    unsupported.Add("Custom toon ramp LUTs, matcap reflections, and inverted-hull outlines");
+                    break;
+
+                case ShaderPreviewSubFamily.CustomWaterOrGlass:
+                    approximated.Add("Water / glass shader approximated as smooth translucent PBR with Fresnel reflection.");
+                    unsupported.Add("Screen-space refraction, depth absorption, and animated wave displacement");
+                    break;
+
+                case ShaderPreviewSubFamily.CustomFoliage:
+                    approximated.Add("Foliage shader approximated with double-sided PBR and alpha cutout/blending.");
+                    unsupported.Add("Wind vertex displacement and leaf translucency transmission");
+                    break;
+
+                case ShaderPreviewSubFamily.CustomPbr:
+                    approximated.Add("Custom shader programs are not executed directly; resolved PBR properties approximated with Cook-Torrance GGX.");
+                    unsupported.Add("Custom HLSL/CG shader logic");
+                    break;
+
+                case ShaderPreviewSubFamily.BuiltInStandardSpecular:
+                    approximated.Add("Built-in Standard (Specular setup) rendered with specular-roughness approximation.");
+                    break;
+            }
+
+            if (floats.TryGetValue("_SmoothnessTextureChannel", out var smCh) && smCh >= 0.5f)
+            {
+                approximated.Add("Smoothness source set to Albedo Alpha (_SmoothnessTextureChannel=1); preview uses scalar/mask smoothness.");
+            }
+
+            if (floats.ContainsKey("_DiffusionProfileHash")
+                || texEnvs.ContainsKey("_SubsurfaceMaskMap")
+                || keywords.Contains("_MATERIAL_FEATURE_SUBSURFACE_SCATTERING"))
+            {
+                unsupported.Add("Subsurface scattering diffusion profile");
+            }
+
+            if (texEnvs.ContainsKey("_HeightMap") || texEnvs.ContainsKey("_ParallaxMap") || keywords.Contains("_HEIGHTMAP"))
+            {
+                unsupported.Add("Parallax / height-map displacement");
+            }
+
+            if (texEnvs.ContainsKey("_DetailAlbedoMap") || texEnvs.ContainsKey("_DetailNormalMap") || texEnvs.ContainsKey("_DetailMap"))
+            {
+                unsupported.Add("Secondary detail map blending");
+            }
+        }
+
+        private static MaterialPbrAlphaMode ResolveAlphaMode(
+            Dictionary<string, float> floats,
+            HashSet<string> keywords,
+            Dictionary<string, string> tags,
+            int renderQueue,
+            float baseColorAlpha,
+            ShaderPreviewSubFamily subFamily)
+        {
+            if (floats.TryGetValue("_Mode", out var stdMode))
+            {
+                int modeInt = (int)MathF.Round(stdMode);
+                if (modeInt == 1) return MaterialPbrAlphaMode.Mask;
+                if (modeInt >= 2) return MaterialPbrAlphaMode.Blend;
+            }
+
+            bool hdrpTransparent = floats.TryGetValue("_SurfaceType", out var hdrpSurface) && hdrpSurface >= 0.5f;
+            bool urpTransparent = floats.TryGetValue("_Surface", out var urpSurface) && urpSurface >= 0.5f;
+            bool alphaClip = (floats.TryGetValue("_AlphaClip", out var urpClip) && urpClip >= 0.5f)
+                || (floats.TryGetValue("_AlphaCutoffEnable", out var hdrpClip) && hdrpClip >= 0.5f)
+                || keywords.Contains("_ALPHATEST_ON");
+
+            if (hdrpTransparent || urpTransparent
+                || keywords.Contains("_SURFACE_TYPE_TRANSPARENT")
+                || keywords.Contains("_ALPHABLEND_ON")
+                || keywords.Contains("_ALPHAPREMULTIPLY_ON"))
+            {
+                return MaterialPbrAlphaMode.Blend;
+            }
+
+            if (alphaClip)
+            {
+                return MaterialPbrAlphaMode.Mask;
+            }
+
+            if (tags.TryGetValue("RenderType", out var renderType))
+            {
+                if (string.Equals(renderType, "TransparentCutout", StringComparison.OrdinalIgnoreCase))
+                {
+                    return MaterialPbrAlphaMode.Mask;
+                }
+                if (string.Equals(renderType, "Transparent", StringComparison.OrdinalIgnoreCase))
+                {
+                    return MaterialPbrAlphaMode.Blend;
+                }
+            }
+
+            if (renderQueue >= 2900)
+            {
+                return MaterialPbrAlphaMode.Blend;
+            }
+            if (renderQueue >= 2450 && renderQueue < 2900)
+            {
+                return MaterialPbrAlphaMode.Mask;
+            }
+
+            if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass && baseColorAlpha < 0.99f)
+            {
+                return MaterialPbrAlphaMode.Blend;
+            }
+
+            return MaterialPbrAlphaMode.Opaque;
+        }
+
+        private static MaterialPbrTextureSlot? FindFirstAssignedTextureSlot(
+            Dictionary<string, UnityTexEnv> texEnvs,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
+            string[] candidates,
+            MaskMapPackingKind packing,
+            HashSet<string> consumedSlotNames)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (!texEnvs.TryGetValue(candidate, out var env) || env == null)
+                {
+                    continue;
+                }
+
+                if (!IsTextureSlotAssigned(candidate, env, resolvedTextures, out var texName))
+                {
+                    continue;
+                }
+
+                consumedSlotNames.Add(candidate);
+                return CreateSlot(candidate, env, packing, texName);
+            }
+
+            return null;
+        }
+
+        private static MaterialPbrTextureSlot? FindFirstFallbackDiffuseSlot(
+            Dictionary<string, UnityTexEnv> texEnvs,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
+            HashSet<string> consumedSlotNames)
+        {
+            foreach (var kv in texEnvs)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key)
+                    || consumedSlotNames.Contains(kv.Key)
+                    || NonDiffuseAuxiliarySlots.Contains(kv.Key))
+                {
+                    continue;
+                }
+
+                if (!IsTextureSlotAssigned(kv.Key, kv.Value, resolvedTextures, out var texName))
+                {
+                    continue;
+                }
+
+                consumedSlotNames.Add(kv.Key);
+                return CreateSlot(kv.Key, kv.Value, MaskMapPackingKind.None, texName);
+            }
+
+            return null;
+        }
+
+        private static bool HasAssignedSlot(
+            Dictionary<string, UnityTexEnv> texEnvs,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
+            string[] candidates)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (texEnvs.TryGetValue(candidate, out var env)
+                    && env != null
+                    && IsTextureSlotAssigned(candidate, env, resolvedTextures))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsTextureSlotAssigned(
+            string slotName,
+            UnityTexEnv? env,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures)
+            => IsTextureSlotAssigned(slotName, env, resolvedTextures, out _);
+
+        private static bool IsTextureSlotAssigned(
+            string slotName,
+            UnityTexEnv? env,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
+            out string? textureName)
+        {
+            textureName = null;
+            if (resolvedTextures != null)
+            {
+                if (TryLookupResolvedTexture(resolvedTextures, slotName, out var tex) && tex != null)
+                {
+                    textureName = tex.m_Name;
+                    return true;
+                }
+                return false;
+            }
+
+            if (env?.m_Texture != null && !env.m_Texture.IsNull)
+            {
+                if (TryGetPPtrSafe<Texture, Texture2D>(env.m_Texture, out var directTex) && directTex != null)
+                {
+                    textureName = directTex.m_Name;
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryGetPPtrSafe<T>(PPtr<T>? ptr, out T? result) where T : Object
+        {
+            result = null;
+            if (ptr == null || ptr.IsNull)
+            {
+                return false;
+            }
+
+            if (!ptr.TryGetAssetsFile(out var sourceFile) || sourceFile == null)
+            {
+                return false;
+            }
+
+            if (ptr.TryGet(out var resolved) && resolved != null)
+            {
+                result = resolved;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryGetPPtrSafe<T, T2>(PPtr<T>? ptr, out T2? result)
+            where T : Object
+            where T2 : Object
+        {
+            result = null;
+            if (ptr == null || ptr.IsNull)
+            {
+                return false;
+            }
+
+            if (!ptr.TryGetAssetsFile(out var sourceFile) || sourceFile == null)
+            {
+                return false;
+            }
+
+            if (ptr.TryGet<T2>(out var resolved) && resolved != null)
+            {
+                result = resolved;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryLookupResolvedTexture(
+            IReadOnlyDictionary<string, Texture2D?> resolvedTextures,
+            string slotName,
+            out Texture2D? texture)
+        {
+            if (resolvedTextures.TryGetValue(slotName, out texture))
+            {
+                return true;
+            }
+
+            foreach (var kv in resolvedTextures)
+            {
+                if (string.Equals(kv.Key, slotName, StringComparison.OrdinalIgnoreCase))
+                {
+                    texture = kv.Value;
+                    return true;
+                }
+            }
+
+            texture = null;
+            return false;
+        }
+
+        private static MaterialPbrTextureSlot CreateSlot(
+            string propertyName,
+            UnityTexEnv env,
+            MaskMapPackingKind packing,
+            string? textureName)
+        {
+            float sx = Sanitize(env.m_Scale.X, 1f);
+            float sy = Sanitize(env.m_Scale.Y, 1f);
+            if (MathF.Abs(sx) < 1e-6f && MathF.Abs(sy) < 1e-6f)
+            {
+                sx = 1f;
+                sy = 1f;
+            }
+
+            float ox = Sanitize(env.m_Offset.X, 0f);
+            float oy = Sanitize(env.m_Offset.Y, 0f);
+
+            return new MaterialPbrTextureSlot
+            {
+                PropertyName = propertyName,
+                Scale = new SysVec2(sx, sy),
+                Offset = new SysVec2(ox, oy),
+                Packing = packing,
+                HasAssignedTexture = true,
+                TextureName = textureName
+            };
+        }
+
+        private static string ResolveShaderNameFromMaterial(Material mat)
+        {
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                if (TryGetPPtrSafe(current.m_Shader, out var shader) && shader != null)
+                {
+                    return !string.IsNullOrWhiteSpace(shader.m_ParsedForm?.m_Name)
+                        ? shader.m_ParsedForm!.m_Name.Trim()
+                        : (shader.m_Name ?? string.Empty).Trim();
+                }
+
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return string.Empty;
+        }
+
+        private static Dictionary<string, Color> CollectEffectiveColors(Material mat)
+        {
+            var result = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                var arr = current.m_SavedProperties?.m_Colors;
+                if (arr != null)
+                {
+                    foreach (var kv in arr)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && !result.ContainsKey(kv.Key))
+                        {
+                            result[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return result;
+        }
+
+        private static Dictionary<string, float> CollectEffectiveFloatsAndInts(Material mat)
+        {
+            var result = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                var floats = current.m_SavedProperties?.m_Floats;
+                if (floats != null)
+                {
+                    foreach (var kv in floats)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && !result.ContainsKey(kv.Key))
+                        {
+                            result[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                var ints = current.m_SavedProperties?.m_Ints;
+                if (ints != null)
+                {
+                    foreach (var kv in ints)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && !result.ContainsKey(kv.Key))
+                        {
+                            result[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return result;
+        }
+
+        private static Dictionary<string, UnityTexEnv> CollectEffectiveTexEnvs(Material mat)
+        {
+            var result = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                var texEnvs = current.m_SavedProperties?.m_TexEnvs;
+                if (texEnvs != null)
+                {
+                    foreach (var kv in texEnvs)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                        {
+                            if (!result.TryGetValue(kv.Key, out var existing)
+                                || (existing.m_Texture == null || existing.m_Texture.IsNull))
+                            {
+                                result[kv.Key] = kv.Value;
+                            }
+                        }
+                    }
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return result;
+        }
+
+        private static HashSet<string> CollectEffectiveKeywords(Material mat)
+        {
+            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                if (current.m_ValidKeywords != null)
+                {
+                    foreach (var kw in current.m_ValidKeywords)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kw))
+                        {
+                            result.Add(kw.Trim());
+                        }
+                    }
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return result;
+        }
+
+        private static Dictionary<string, string> CollectEffectiveTags(Material mat)
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                if (current.stringTagMap != null)
+                {
+                    foreach (var kv in current.stringTagMap)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value) && !result.ContainsKey(kv.Key))
+                        {
+                            result[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return result;
+        }
+
+        private static int ResolveEffectiveRenderQueue(Material mat)
+        {
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                if (current.m_CustomRenderQueue > 0)
+                {
+                    return current.m_CustomRenderQueue;
+                }
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else break;
+            }
+            return 0;
+        }
+
+        private static bool TryGetFirstColor(
+            Dictionary<string, Color> colors,
+            string[] keys,
+            out Color color,
+            out string matchedKey)
+        {
+            foreach (var key in keys)
+            {
+                if (colors.TryGetValue(key, out color))
+                {
+                    matchedKey = key;
+                    return true;
+                }
+            }
+
+            color = default;
+            matchedKey = string.Empty;
+            return false;
+        }
+
+        private static bool TryGetFirstFloat(Dictionary<string, float> floats, out float value, params string[] keys)
+        {
+            foreach (var key in keys)
+            {
+                if (floats.TryGetValue(key, out value) && float.IsFinite(value))
+                {
+                    return true;
+                }
+            }
+
+            value = 0f;
+            return false;
+        }
+
+        private static bool ContainsAnyToken(string text, params string[] tokens)
+        {
+            foreach (var token in tokens)
+            {
+                if (text.Contains(token, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static float Sanitize(float value, float fallback) => float.IsFinite(value) ? value : fallback;
+
+        private static float Clamp01(float value) => float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
+    }
+}

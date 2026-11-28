@@ -13,6 +13,63 @@ namespace AssetStudio.Avalonia
     using Vector3 = OpenTK.Mathematics.Vector3;
     using Vector4 = OpenTK.Mathematics.Vector4;
 
+    public sealed class MaterialPbrTexturePayload
+    {
+        public MaterialPbrTexturePayload(int width, int height, byte[] rgbaBytes)
+        {
+            Width = width;
+            Height = height;
+            RgbaBytes = rgbaBytes;
+        }
+
+        public int Width { get; }
+        public int Height { get; }
+        public byte[] RgbaBytes { get; }
+
+        public static MaterialPbrTexturePayload? FromSkBitmap(SKBitmap? bitmap)
+        {
+            if (bitmap == null || bitmap.Width <= 0 || bitmap.Height <= 0)
+            {
+                return null;
+            }
+
+            var rgba = new byte[checked(bitmap.Width * bitmap.Height * 4)];
+            bitmap.CopyBgraPixelsTo(rgba);
+            for (int i = 0; i < rgba.Length; i += 4)
+            {
+                (rgba[i], rgba[i + 2]) = (rgba[i + 2], rgba[i]);
+            }
+
+            return new MaterialPbrTexturePayload(bitmap.Width, bitmap.Height, rgba);
+        }
+    }
+
+    public sealed class MaterialPbrPreviewPayload
+    {
+        public MaterialPbrPreviewPayload(
+            MaterialPbrSurface surface,
+            MaterialPbrTexturePayload? baseColor = null,
+            MaterialPbrTexturePayload? normal = null,
+            MaterialPbrTexturePayload? maskOrMetallicRoughness = null,
+            MaterialPbrTexturePayload? occlusion = null,
+            MaterialPbrTexturePayload? emission = null)
+        {
+            Surface = surface ?? throw new ArgumentNullException(nameof(surface));
+            BaseColor = baseColor;
+            Normal = normal;
+            MaskOrMetallicRoughness = maskOrMetallicRoughness;
+            Occlusion = occlusion;
+            Emission = emission;
+        }
+
+        public MaterialPbrSurface Surface { get; }
+        public MaterialPbrTexturePayload? BaseColor { get; }
+        public MaterialPbrTexturePayload? Normal { get; }
+        public MaterialPbrTexturePayload? MaskOrMetallicRoughness { get; }
+        public MaterialPbrTexturePayload? Occlusion { get; }
+        public MaterialPbrTexturePayload? Emission { get; }
+    }
+
     public partial class MeshPreviewControl
     {
         public static readonly StyledProperty<bool> IsMaterialShaderPreviewProperty =
@@ -24,6 +81,17 @@ namespace AssetStudio.Avalonia
         private ShaderPreviewFrame? uploadedMaterialShaderFrame;
         private int materialShaderTexture, materialShaderFramebuffer;
         private bool[]? previewTextureHasAlpha;
+
+        // Multi-channel OpenGL PBR material sphere state
+        private bool materialPbrMode;
+        private MaterialPbrSurface? activePbrSurface;
+        private MaterialPbrPreviewPayload? pendingPbrPayload;
+        private bool hasPendingPbrPayload;
+        private int pbrBaseColorTextureId;
+        private int pbrNormalTextureId;
+        private int pbrMaskTextureId;
+        private int pbrOcclusionTextureId;
+        private int pbrEmissionTextureId;
 
         internal static bool HasTransparentPixels(byte[]? rgbaBytes)
         {
@@ -228,6 +296,30 @@ namespace AssetStudio.Avalonia
             RequestNextFrameRendering();
         }
 
+        public void SetMaterialPbrPreview(MaterialPbrPreviewPayload payload)
+        {
+            if (payload == null) throw new ArgumentNullException(nameof(payload));
+
+            ++meshLoadCounter;
+            ClearAvatarPreviewState();
+            ClearMeshPreviewSource();
+            materialTintOverrides = null;
+
+            lock (textureLock)
+            {
+                pendingPbrPayload = payload;
+                hasPendingPbrPayload = true;
+            }
+
+            activePbrSurface = payload.Surface;
+            materialPbrMode = true;
+            previewMaterialMode = true;
+            GenerateSphere(48, 48);
+
+            vao = 0;
+            RequestNextFrameRendering();
+        }
+
         protected override void OnOpenGlRender(GlInterface gl, int fb)
         {
             try
@@ -362,6 +454,8 @@ namespace AssetStudio.Avalonia
         private bool TryUploadPendingTextures()
         {
             bool updateTex = false;
+            bool updatePbr = false;
+            MaterialPbrPreviewPayload? pbrPayload = null;
             List<byte[]?>? subTexBytes = null;
             List<int>? subTexW = null;
             List<int>? subTexH = null;
@@ -369,7 +463,14 @@ namespace AssetStudio.Avalonia
 
             lock (textureLock)
             {
-                if (hasPendingSubMeshTextures)
+                if (hasPendingPbrPayload)
+                {
+                    updatePbr = true;
+                    pbrPayload = pendingPbrPayload;
+                    hasPendingPbrPayload = false;
+                    pendingPbrPayload = null;
+                }
+                else if (hasPendingSubMeshTextures)
                 {
                     updateTex = true;
                     subTexBytes = pendingSubMeshTextures;
@@ -394,12 +495,28 @@ namespace AssetStudio.Avalonia
                 }
             }
 
+            if (updatePbr && pbrPayload != null)
+            {
+                DeletePreviewTextures();
+                pbrBaseColorTextureId = UploadPbrTexture(pbrPayload.BaseColor);
+                pbrNormalTextureId = UploadPbrTexture(pbrPayload.Normal);
+                pbrMaskTextureId = UploadPbrTexture(pbrPayload.MaskOrMetallicRoughness);
+                pbrOcclusionTextureId = UploadPbrTexture(pbrPayload.Occlusion);
+                pbrEmissionTextureId = UploadPbrTexture(pbrPayload.Emission);
+                activePbrSurface = pbrPayload.Surface;
+                materialPbrMode = true;
+                vao = 0;
+                return true;
+            }
+
             if (!updateTex || subTexBytes == null)
             {
                 return false;
             }
 
             DeletePreviewTextures();
+            materialPbrMode = false;
+            activePbrSurface = null;
 
             previewTextureIds = new int[subTexBytes.Count];
             previewTextureHasAlpha = new bool[subTexBytes.Count];
@@ -526,6 +643,12 @@ namespace AssetStudio.Avalonia
             if (!isGles)
             {
                 GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Fill);
+            }
+
+            if (materialPbrMode && activePbrSurface != null && pgmPbrID != 0 && uvData != null)
+            {
+                RenderMaterialPbrSpherePass(indices, activePbrSurface);
+                return;
             }
 
             var localTextureIds = previewTextureIds;
@@ -724,6 +847,117 @@ namespace AssetStudio.Avalonia
             return textureIds[directIndex];
         }
 
+        private static int UploadPbrTexture(MaterialPbrTexturePayload? texture)
+        {
+            if (texture == null || texture.RgbaBytes == null || texture.Width <= 0 || texture.Height <= 0)
+            {
+                return 0;
+            }
+
+            int id = GL.GenTexture();
+            GL.BindTexture(TextureTarget.Texture2D, id);
+            GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, texture.Width, texture.Height, 0, PixelFormat.Rgba, PixelType.UnsignedByte, texture.RgbaBytes);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            return id;
+        }
+
+        private void RenderMaterialPbrSpherePass(int[] indices, MaterialPbrSurface surface)
+        {
+            GL.UseProgram(pgmPbrID);
+            GL.UniformMatrix4(uniformModelMatrixPbr, false, ref modelMatrixData);
+            GL.UniformMatrix4(uniformViewMatrixPbr, false, ref viewMatrixData);
+            GL.UniformMatrix4(uniformProjMatrixPbr, false, ref projMatrixData);
+
+            bool enableMaps = useTextures;
+            BindPbrTextureUnit(TextureUnit.Texture0, enableMaps ? pbrBaseColorTextureId : 0, uniformPbrBaseColorMap, uniformPbrHasBaseColorMap, 0);
+            BindPbrTextureUnit(TextureUnit.Texture1, enableMaps ? pbrNormalTextureId : 0, uniformPbrNormalMap, uniformPbrHasNormalMap, 1);
+            BindPbrTextureUnit(TextureUnit.Texture2, enableMaps ? pbrMaskTextureId : 0, uniformPbrMaskMap, uniformPbrHasMaskMap, 2);
+            BindPbrTextureUnit(TextureUnit.Texture3, enableMaps ? pbrOcclusionTextureId : 0, uniformPbrOcclusionMap, uniformPbrHasOcclusionMap, 3);
+            BindPbrTextureUnit(TextureUnit.Texture4, enableMaps ? pbrEmissionTextureId : 0, uniformPbrEmissionMap, uniformPbrHasEmissionMap, 4);
+
+            GL.Uniform4(uniformPbrBaseColorFactor, surface.BaseColor.X, surface.BaseColor.Y, surface.BaseColor.Z, surface.BaseColor.W);
+            GL.Uniform4(uniformPbrUvScaleOffset, surface.BaseColorScale.X, surface.BaseColorScale.Y, surface.BaseColorOffset.X, surface.BaseColorOffset.Y);
+            GL.Uniform3(uniformPbrEmissionColor, surface.EmissionColor.X, surface.EmissionColor.Y, surface.EmissionColor.Z);
+            GL.Uniform3(uniformPbrSpecularColor, surface.SpecularColor.X, surface.SpecularColor.Y, surface.SpecularColor.Z);
+            GL.Uniform2(uniformPbrMetallicRemap, surface.MetallicRemapMin, surface.MetallicRemapMax);
+            GL.Uniform2(uniformPbrSmoothnessRemap, surface.SmoothnessRemapMin, surface.SmoothnessRemapMax);
+            GL.Uniform2(uniformPbrAoRemap, surface.AoRemapMin, surface.AoRemapMax);
+
+            GL.Uniform1(uniformPbrMetallic, surface.Metallic);
+            GL.Uniform1(uniformPbrRoughness, surface.Roughness);
+            GL.Uniform1(uniformPbrSmoothness, surface.Smoothness);
+            GL.Uniform1(uniformPbrNormalScale, surface.NormalScale);
+            GL.Uniform1(uniformPbrOcclusionStrength, surface.OcclusionStrength);
+            GL.Uniform1(uniformPbrAlphaCutoff, surface.AlphaCutoff);
+            GL.Uniform1(uniformPbrClearCoat, surface.ClearCoat);
+            GL.Uniform1(uniformPbrClearCoatRoughness, surface.ClearCoatRoughness);
+            GL.Uniform1(uniformPbrTransmission, surface.Transmission);
+
+            GL.Uniform1(uniformPbrAlphaMode, (int)surface.AlphaMode);
+            GL.Uniform1(uniformPbrWorkflowMode, (int)surface.Workflow);
+            GL.Uniform1(uniformPbrMaskPackingKind, (int)surface.MaskPacking);
+            GL.Uniform1(uniformPbrInvertRoughnessMap, surface.MetallicRoughnessOrMaskSlot?.IsInvertedSmoothness == true ? 1 : 0);
+            GL.Uniform1(uniformPbrIsUnlit, surface.IsUnlit ? 1 : 0);
+
+            if (surface.AlphaMode == MaterialPbrAlphaMode.Blend)
+            {
+                GL.DepthMask(false);
+                if (surface.IsDoubleSided)
+                {
+                    GL.Enable(EnableCap.CullFace);
+                    GL.CullFace(CullFaceMode.Front);
+                    GL.DrawElements(PrimitiveType.Triangles, indices.Length, DrawElementsType.UnsignedInt, 0);
+                    GL.CullFace(CullFaceMode.Back);
+                    GL.DrawElements(PrimitiveType.Triangles, indices.Length, DrawElementsType.UnsignedInt, 0);
+                    GL.Disable(EnableCap.CullFace);
+                }
+                else
+                {
+                    GL.Enable(EnableCap.CullFace);
+                    GL.CullFace(CullFaceMode.Back);
+                    GL.DrawElements(PrimitiveType.Triangles, indices.Length, DrawElementsType.UnsignedInt, 0);
+                    GL.Disable(EnableCap.CullFace);
+                }
+                GL.DepthMask(true);
+            }
+            else
+            {
+                GL.DepthMask(true);
+                if (!surface.IsDoubleSided)
+                {
+                    GL.Enable(EnableCap.CullFace);
+                    GL.CullFace(CullFaceMode.Back);
+                }
+                else
+                {
+                    GL.Disable(EnableCap.CullFace);
+                }
+
+                GL.DrawElements(PrimitiveType.Triangles, indices.Length, DrawElementsType.UnsignedInt, 0);
+                GL.Disable(EnableCap.CullFace);
+            }
+
+            GL.ActiveTexture(TextureUnit.Texture0);
+        }
+
+        private static void BindPbrTextureUnit(TextureUnit unit, int textureId, int samplerLoc, int hasFlagLoc, int unitIndex)
+        {
+            if (textureId != 0)
+            {
+                GL.ActiveTexture(unit);
+                GL.BindTexture(TextureTarget.Texture2D, textureId);
+                if (samplerLoc >= 0) GL.Uniform1(samplerLoc, unitIndex);
+                if (hasFlagLoc >= 0) GL.Uniform1(hasFlagLoc, 1);
+            }
+            else
+            {
+                if (hasFlagLoc >= 0) GL.Uniform1(hasFlagLoc, 0);
+            }
+        }
+
         private void ClearPendingTextureUploads()
         {
             lock (textureLock)
@@ -737,12 +971,19 @@ namespace AssetStudio.Avalonia
                 pendingSubMeshTexHeights = null;
                 pendingSubMeshTextureMap = null;
                 hasPendingSubMeshTextures = false;
+                pendingPbrPayload = null;
+                hasPendingPbrPayload = false;
             }
+            materialPbrMode = false;
+            activePbrSurface = null;
         }
 
         private bool HasPreviewTexture()
         {
-            return previewTextureId != 0 || previewTextureIds?.Any(id => id != 0) == true;
+            return previewTextureId != 0
+                || previewTextureIds?.Any(id => id != 0) == true
+                || pbrBaseColorTextureId != 0
+                || materialPbrMode;
         }
 
         private void DeletePreviewTextures()
@@ -765,8 +1006,23 @@ namespace AssetStudio.Avalonia
                 previewTextureIds = null;
             }
 
+            DeleteTextureIfCreated(ref pbrBaseColorTextureId);
+            DeleteTextureIfCreated(ref pbrNormalTextureId);
+            DeleteTextureIfCreated(ref pbrMaskTextureId);
+            DeleteTextureIfCreated(ref pbrOcclusionTextureId);
+            DeleteTextureIfCreated(ref pbrEmissionTextureId);
+
             previewSubMeshTextureMap = null;
             previewTextureHasAlpha = null;
+        }
+
+        private static void DeleteTextureIfCreated(ref int textureId)
+        {
+            if (textureId != 0)
+            {
+                GL.DeleteTexture(textureId);
+                textureId = 0;
+            }
         }
 
         private Vector4 GetMaterialTint(int materialIndex)

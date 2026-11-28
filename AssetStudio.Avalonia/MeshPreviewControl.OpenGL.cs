@@ -130,6 +130,312 @@ void main()
 	outputColor = vec4(texColor.rgb * materialTint.rgb * sqrt(lightColor), texColor.a * materialTint.a);
 }";
 
+        private const string vsPbrSource = @"
+layout(location = 0) in vec3 vertexPosition;
+layout(location = 1) in vec3 normalDirection;
+layout(location = 3) in vec2 vertexTexCoord;
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+out vec3 vViewPos;
+out vec3 vViewNormal;
+out vec2 vTexCoord;
+void main()
+{
+	vec4 mvPos = viewMatrix * modelMatrix * vec4(vertexPosition, 1.0);
+	gl_Position = projMatrix * mvPos;
+	vViewPos = mvPos.xyz;
+	vec3 vn = mat3(viewMatrix) * mat3(modelMatrix) * normalDirection;
+	vViewNormal = length(vn) > 1e-5 ? normalize(vn) : vec3(0.0, 0.0, -1.0);
+	vTexCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y);
+}";
+
+        private const string fsPbrSource = @"
+in vec3 vViewPos;
+in vec3 vViewNormal;
+in vec2 vTexCoord;
+layout(location = 0) out vec4 outputColor;
+
+uniform sampler2D uBaseColorMap;
+uniform sampler2D uNormalMap;
+uniform sampler2D uMaskMap;
+uniform sampler2D uOcclusionMap;
+uniform sampler2D uEmissionMap;
+
+uniform vec4 uBaseColorFactor;
+uniform vec4 uUvScaleOffset;
+uniform vec3 uEmissionColor;
+uniform vec3 uSpecularColor;
+uniform vec2 uMetallicRemap;
+uniform vec2 uSmoothnessRemap;
+uniform vec2 uAoRemap;
+
+uniform float uMetallic;
+uniform float uRoughness;
+uniform float uSmoothness;
+uniform float uNormalScale;
+uniform float uOcclusionStrength;
+uniform float uAlphaCutoff;
+uniform float uClearCoat;
+uniform float uClearCoatRoughness;
+uniform float uTransmission;
+
+uniform int uAlphaMode;
+uniform int uWorkflowMode;
+uniform int uMaskPackingKind;
+uniform int uInvertRoughnessMap;
+uniform int uIsUnlit;
+uniform int uHasBaseColorMap;
+uniform int uHasNormalMap;
+uniform int uHasMaskMap;
+uniform int uHasOcclusionMap;
+uniform int uHasEmissionMap;
+
+const float PI = 3.14159265359;
+
+vec3 srgbToLinear(vec3 c)
+{
+	return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 linearToSrgb(vec3 c)
+{
+	return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+vec3 acesToneMap(vec3 x)
+{
+	return clamp((x * (2.51 * x + 0.03)) / max(x * (2.43 * x + 0.59) + 0.14, vec3(1e-5)), 0.0, 1.0);
+}
+
+float distributionGgx(float ndoth, float roughness)
+{
+	float a = roughness * roughness;
+	float a2 = a * a;
+	float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+	return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float geometrySchlickGgx(float ndotx, float k)
+{
+	return ndotx / max(ndotx * (1.0 - k) + k, 1e-5);
+}
+
+float geometrySmith(float ndotv, float ndotl, float roughness)
+{
+	float r = roughness + 1.0;
+	float k = (r * r) * 0.125;
+	return geometrySchlickGgx(ndotv, k) * geometrySchlickGgx(ndotl, k);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 f0)
+{
+	return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 perturbNormal(vec3 N, vec3 viewPos, vec2 uv, vec3 mapN)
+{
+	vec3 dp1 = dFdx(viewPos);
+	vec3 dp2 = dFdy(viewPos);
+	vec2 duv1 = dFdx(uv);
+	vec2 duv2 = dFdy(uv);
+	vec3 dp2perp = cross(dp2, N);
+	vec3 dp1perp = cross(N, dp1);
+	vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+	vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+	float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
+	mat3 TBN = mat3(T * invmax, B * invmax, N);
+	vec3 perturbed = TBN * mapN;
+	return length(perturbed) > 1e-5 ? normalize(perturbed) : N;
+}
+
+vec3 evalDirectLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 kdBase, vec3 f0, float roughness, float clearCoat, float clearCoatRoughness, bool isToon)
+{
+	float ndotl = max(dot(N, L), 0.0);
+	if (ndotl <= 1e-5)
+	{
+		return vec3(0.0);
+	}
+	float ndotv = max(dot(N, V), 0.001);
+	vec3 H = normalize(V + L);
+	float ndoth = max(dot(N, H), 0.0);
+	float vdoth = max(dot(V, H), 0.0);
+
+	float D = distributionGgx(ndoth, roughness);
+	float G = geometrySmith(ndotv, ndotl, roughness);
+	vec3 F = fresnelSchlick(vdoth, f0);
+
+	vec3 spec = (D * G * F) / max(4.0 * ndotv * ndotl, 0.0001);
+	float diffTerm = isToon
+		? mix(0.18, 1.0, smoothstep(0.12, 0.22, ndotl) * 0.65 + smoothstep(0.52, 0.62, ndotl) * 0.35)
+		: ndotl;
+	vec3 diff = (vec3(1.0) - F) * kdBase / PI;
+	vec3 contrib = diff * radiance * diffTerm + spec * radiance * ndotl;
+
+	if (clearCoat > 0.001)
+	{
+		float dCc = distributionGgx(ndoth, clearCoatRoughness);
+		float gCc = geometrySmith(ndotv, ndotl, clearCoatRoughness);
+		float fCc = 0.04 + 0.96 * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
+		float specCc = clearCoat * (dCc * gCc * fCc) / max(4.0 * ndotv * ndotl, 0.0001);
+		contrib = contrib * (1.0 - clearCoat * fCc) + radiance * (specCc * ndotl);
+	}
+
+	return contrib;
+}
+
+void main()
+{
+	vec2 uv = vec2(
+		vTexCoord.x * uUvScaleOffset.x + uUvScaleOffset.z,
+		1.0 - ((1.0 - vTexCoord.y) * uUvScaleOffset.y + uUvScaleOffset.w));
+
+	vec3 albedo = srgbToLinear(uBaseColorFactor.rgb);
+	float alpha = uBaseColorFactor.a;
+	if (uHasBaseColorMap == 1)
+	{
+		vec4 baseSample = texture(uBaseColorMap, uv);
+		albedo *= srgbToLinear(baseSample.rgb);
+		alpha *= baseSample.a;
+	}
+
+	float outAlpha = 1.0;
+	if (uAlphaMode == 1)
+	{
+		if (alpha < uAlphaCutoff)
+		{
+			discard;
+		}
+		outAlpha = 1.0;
+	}
+	else if (uAlphaMode == 2)
+	{
+		outAlpha = clamp(alpha, 0.0, 1.0);
+	}
+
+	vec3 emission = max(uEmissionColor, vec3(0.0));
+	if (uHasEmissionMap == 1)
+	{
+		emission *= srgbToLinear(texture(uEmissionMap, uv).rgb);
+	}
+
+	if (uIsUnlit == 1 || uWorkflowMode == 3)
+	{
+		vec3 unlitLinear = albedo + emission;
+		vec3 unlitMapped = (unlitLinear.r > 1.0 || unlitLinear.g > 1.0 || unlitLinear.b > 1.0)
+			? acesToneMap(unlitLinear)
+			: clamp(unlitLinear, 0.0, 1.0);
+		outputColor = vec4(linearToSrgb(unlitMapped), outAlpha);
+		return;
+	}
+
+	vec3 N = normalize(vViewNormal);
+	if (!gl_FrontFacing)
+	{
+		N = -N;
+	}
+
+	if (uHasNormalMap == 1)
+	{
+		vec4 ns = texture(uNormalMap, uv);
+		vec2 nxy = (ns.rg * 2.0 - 1.0) * uNormalScale;
+		float nz = sqrt(max(0.001, 1.0 - min(0.999, dot(nxy, nxy))));
+		N = perturbNormal(N, vViewPos, uv, normalize(vec3(nxy, nz)));
+	}
+
+	float metallic = uMetallic;
+	float roughness = clamp(uRoughness, 0.04, 1.0);
+	float ao = 1.0;
+	vec3 specTint = srgbToLinear(uSpecularColor);
+
+	if (uHasMaskMap == 1 && uMaskPackingKind != 0)
+	{
+		vec4 m = texture(uMaskMap, uv);
+		if (uMaskPackingKind == 1)
+		{
+			metallic = clamp(m.r, 0.0, 1.0);
+			roughness = clamp(1.0 - clamp(m.a * uSmoothness, 0.0, 1.0), 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 2)
+		{
+			metallic = clamp(mix(uMetallicRemap.x, uMetallicRemap.y, m.r), 0.0, 1.0);
+			ao = clamp(mix(uAoRemap.x, uAoRemap.y, m.g), 0.0, 1.0);
+			float smHdrp = clamp(mix(uSmoothnessRemap.x, uSmoothnessRemap.y, m.a), 0.0, 1.0);
+			roughness = clamp(1.0 - smHdrp, 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 3)
+		{
+			specTint = srgbToLinear(m.rgb) * specTint;
+			metallic = 0.0;
+			roughness = clamp(1.0 - clamp(m.a * uSmoothness, 0.0, 1.0), 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 4)
+		{
+			float rVal = uInvertRoughnessMap == 1 ? (1.0 - m.r) : m.r;
+			roughness = clamp(rVal, 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 5)
+		{
+			metallic = clamp(m.r, 0.0, 1.0);
+		}
+	}
+
+	if (uHasOcclusionMap == 1)
+	{
+		ao *= texture(uOcclusionMap, uv).r;
+	}
+	ao = mix(1.0, clamp(ao, 0.0, 1.0), clamp(uOcclusionStrength, 0.0, 1.0));
+
+	vec3 f0;
+	vec3 kdBase;
+	if (uWorkflowMode == 2)
+	{
+		f0 = clamp(specTint, vec3(0.02), vec3(1.0));
+		float maxSpec = max(f0.r, max(f0.g, f0.b));
+		kdBase = albedo * (1.0 - maxSpec);
+	}
+	else
+	{
+		f0 = mix(vec3(0.04), albedo, metallic);
+		kdBase = albedo * (1.0 - metallic);
+	}
+
+	vec3 V = vec3(0.0, 0.0, -1.0);
+	bool isToon = (uWorkflowMode == 4);
+	float clearCoat = clamp(uClearCoat, 0.0, 1.0);
+	float clearCoatRoughness = clamp(uClearCoatRoughness, 0.04, 1.0);
+
+	vec3 direct = evalDirectLight(N, V, normalize(vec3(0.55, 0.65, -0.72)), vec3(2.8, 2.72, 2.55), kdBase, f0, roughness, clearCoat, clearCoatRoughness, isToon)
+		+ evalDirectLight(N, V, normalize(vec3(-0.65, -0.25, -0.55)), vec3(0.35, 0.42, 0.52), kdBase, f0, roughness, clearCoat, clearCoatRoughness, isToon)
+		+ evalDirectLight(N, V, normalize(vec3(-0.35, 0.55, 0.75)), vec3(0.70, 0.76, 0.90), kdBase, f0, roughness, clearCoat, clearCoatRoughness, isToon);
+
+	float ndotv = max(dot(N, V), 0.001);
+	float hemi = N.y * 0.5 + 0.5;
+	vec3 envDiff = mix(vec3(0.18, 0.16, 0.14), vec3(0.34, 0.42, 0.58), hemi);
+	vec3 R = reflect(-V, N);
+	float reflHemi = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+	vec3 envSpec = mix(vec3(0.14, 0.15, 0.18), vec3(0.75, 0.84, 0.98), reflHemi) * mix(1.0, 0.35, roughness);
+	float fresnelPow = pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
+	vec3 fIbl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * fresnelPow;
+	vec3 ambient = ((vec3(1.0) - fIbl) * kdBase * envDiff + fIbl * envSpec) * ao;
+
+	if (clearCoat > 0.001)
+	{
+		float fCc = 0.04 + 0.96 * fresnelPow;
+		vec3 ccEnv = mix(vec3(0.15), vec3(0.85, 0.92, 1.0), reflHemi) * mix(1.0, 0.3, clearCoatRoughness);
+		ambient += ccEnv * (clearCoat * fCc * ao);
+	}
+
+	if (uTransmission > 0.01)
+	{
+		vec3 transTint = mix(albedo, vec3(0.30, 0.45, 0.58), 0.35);
+		ambient = mix(ambient, transTint * envSpec + ambient * 0.5, uTransmission * 0.45);
+	}
+
+	vec3 hdr = ambient + direct + emission;
+	outputColor = vec4(linearToSrgb(acesToneMap(hdr)), outAlpha);
+}";
+
         private const int LocationPosition = 0;
         private const int LocationNormal = 1;
         private const int LocationColor = 2;
@@ -140,9 +446,46 @@ void main()
         private int pgmColorID;
         private int pgmBlackID;
         private int pgmTexID;
+        private int pgmPbrID;
         private int pgmGreenID;
         private int pgmYellowID;
         private int pgmRedID;
+
+        // PBR uniform locations
+        private int uniformModelMatrixPbr;
+        private int uniformViewMatrixPbr;
+        private int uniformProjMatrixPbr;
+        private int uniformPbrBaseColorMap;
+        private int uniformPbrNormalMap;
+        private int uniformPbrMaskMap;
+        private int uniformPbrOcclusionMap;
+        private int uniformPbrEmissionMap;
+        private int uniformPbrBaseColorFactor;
+        private int uniformPbrUvScaleOffset;
+        private int uniformPbrEmissionColor;
+        private int uniformPbrSpecularColor;
+        private int uniformPbrMetallicRemap;
+        private int uniformPbrSmoothnessRemap;
+        private int uniformPbrAoRemap;
+        private int uniformPbrMetallic;
+        private int uniformPbrRoughness;
+        private int uniformPbrSmoothness;
+        private int uniformPbrNormalScale;
+        private int uniformPbrOcclusionStrength;
+        private int uniformPbrAlphaCutoff;
+        private int uniformPbrClearCoat;
+        private int uniformPbrClearCoatRoughness;
+        private int uniformPbrTransmission;
+        private int uniformPbrAlphaMode;
+        private int uniformPbrWorkflowMode;
+        private int uniformPbrMaskPackingKind;
+        private int uniformPbrInvertRoughnessMap;
+        private int uniformPbrIsUnlit;
+        private int uniformPbrHasBaseColorMap;
+        private int uniformPbrHasNormalMap;
+        private int uniformPbrHasMaskMap;
+        private int uniformPbrHasOcclusionMap;
+        private int uniformPbrHasEmissionMap;
 
         // Uniform locations
         private int uniformModelMatrix;
@@ -215,6 +558,49 @@ void main()
                 uniformProjMatrixTex = GL.GetUniformLocation(pgmTexID, "projMatrix");
                 uniformMaterialTintTex = GL.GetUniformLocation(pgmTexID, "materialTint");
 
+                try
+                {
+                    pgmPbrID = CreateShaderProgram(glslVersion, precision, vsPbrSource, fsPbrSource, nameof(pgmPbrID));
+                    uniformModelMatrixPbr = GL.GetUniformLocation(pgmPbrID, "modelMatrix");
+                    uniformViewMatrixPbr = GL.GetUniformLocation(pgmPbrID, "viewMatrix");
+                    uniformProjMatrixPbr = GL.GetUniformLocation(pgmPbrID, "projMatrix");
+                    uniformPbrBaseColorMap = GL.GetUniformLocation(pgmPbrID, "uBaseColorMap");
+                    uniformPbrNormalMap = GL.GetUniformLocation(pgmPbrID, "uNormalMap");
+                    uniformPbrMaskMap = GL.GetUniformLocation(pgmPbrID, "uMaskMap");
+                    uniformPbrOcclusionMap = GL.GetUniformLocation(pgmPbrID, "uOcclusionMap");
+                    uniformPbrEmissionMap = GL.GetUniformLocation(pgmPbrID, "uEmissionMap");
+                    uniformPbrBaseColorFactor = GL.GetUniformLocation(pgmPbrID, "uBaseColorFactor");
+                    uniformPbrUvScaleOffset = GL.GetUniformLocation(pgmPbrID, "uUvScaleOffset");
+                    uniformPbrEmissionColor = GL.GetUniformLocation(pgmPbrID, "uEmissionColor");
+                    uniformPbrSpecularColor = GL.GetUniformLocation(pgmPbrID, "uSpecularColor");
+                    uniformPbrMetallicRemap = GL.GetUniformLocation(pgmPbrID, "uMetallicRemap");
+                    uniformPbrSmoothnessRemap = GL.GetUniformLocation(pgmPbrID, "uSmoothnessRemap");
+                    uniformPbrAoRemap = GL.GetUniformLocation(pgmPbrID, "uAoRemap");
+                    uniformPbrMetallic = GL.GetUniformLocation(pgmPbrID, "uMetallic");
+                    uniformPbrRoughness = GL.GetUniformLocation(pgmPbrID, "uRoughness");
+                    uniformPbrSmoothness = GL.GetUniformLocation(pgmPbrID, "uSmoothness");
+                    uniformPbrNormalScale = GL.GetUniformLocation(pgmPbrID, "uNormalScale");
+                    uniformPbrOcclusionStrength = GL.GetUniformLocation(pgmPbrID, "uOcclusionStrength");
+                    uniformPbrAlphaCutoff = GL.GetUniformLocation(pgmPbrID, "uAlphaCutoff");
+                    uniformPbrClearCoat = GL.GetUniformLocation(pgmPbrID, "uClearCoat");
+                    uniformPbrClearCoatRoughness = GL.GetUniformLocation(pgmPbrID, "uClearCoatRoughness");
+                    uniformPbrTransmission = GL.GetUniformLocation(pgmPbrID, "uTransmission");
+                    uniformPbrAlphaMode = GL.GetUniformLocation(pgmPbrID, "uAlphaMode");
+                    uniformPbrWorkflowMode = GL.GetUniformLocation(pgmPbrID, "uWorkflowMode");
+                    uniformPbrMaskPackingKind = GL.GetUniformLocation(pgmPbrID, "uMaskPackingKind");
+                    uniformPbrInvertRoughnessMap = GL.GetUniformLocation(pgmPbrID, "uInvertRoughnessMap");
+                    uniformPbrIsUnlit = GL.GetUniformLocation(pgmPbrID, "uIsUnlit");
+                    uniformPbrHasBaseColorMap = GL.GetUniformLocation(pgmPbrID, "uHasBaseColorMap");
+                    uniformPbrHasNormalMap = GL.GetUniformLocation(pgmPbrID, "uHasNormalMap");
+                    uniformPbrHasMaskMap = GL.GetUniformLocation(pgmPbrID, "uHasMaskMap");
+                    uniformPbrHasOcclusionMap = GL.GetUniformLocation(pgmPbrID, "uHasOcclusionMap");
+                    uniformPbrHasEmissionMap = GL.GetUniformLocation(pgmPbrID, "uHasEmissionMap");
+                }
+                catch
+                {
+                    pgmPbrID = 0;
+                }
+
                 pgmGreenID = CreateShaderProgram(glslVersion, precision, vsSkeletonSource, fsGreenSource, nameof(pgmGreenID));
                 uniformModelMatrixGreen = GL.GetUniformLocation(pgmGreenID, "modelMatrix");
                 uniformViewMatrixGreen = GL.GetUniformLocation(pgmGreenID, "viewMatrix");
@@ -279,6 +665,7 @@ void main()
                 DeleteProgramIfCreated(ref pgmColorID);
                 DeleteProgramIfCreated(ref pgmBlackID);
                 DeleteProgramIfCreated(ref pgmTexID);
+                DeleteProgramIfCreated(ref pgmPbrID);
                 DeleteProgramIfCreated(ref pgmGreenID);
                 DeleteProgramIfCreated(ref pgmYellowID);
                 DeleteProgramIfCreated(ref pgmRedID);

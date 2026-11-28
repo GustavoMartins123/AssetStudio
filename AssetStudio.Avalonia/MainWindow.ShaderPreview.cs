@@ -44,16 +44,44 @@ public partial class MainWindow
         var previewId = ++texturePreviewIdCounter;
         PreviewSession.SyncPreviewVersion(previewId);
 
-        var diagnostic = ShaderConversionClassifier.ClassifyPreview(
-            shaderName,
+        var pbrSurface = MaterialPbrApproximationResolver.ResolveFromShaderDefaults(shader, shaderName);
+        var diagnostic = ShaderConversionClassifier.ClassifyPreviewFromSurface(
+            pbrSurface,
             shader.version,
             OperatingSystem.IsWindows(),
             d3d11Rendered: false,
-            hasPreviewTexture: false,
             isMaterialPreview: false,
             d3d11FailureReason: d3d11FailureReason);
 
         PreviewSession.UpdateShaderPreviewDiagnostic(diagnostic);
+        HideAnimationPlayback();
+        HidePreviewGeometryControls();
+
+        if (pbrSurface.CanRenderVisualPreview && GLPreviewControl != null)
+        {
+            GLPreviewControl.StopAnimation();
+            GLPreviewControl.SetMaterialPbrPreview(new MaterialPbrPreviewPayload(pbrSurface));
+            GLPreviewControl.IsVisible = true;
+            GLPreviewControl.Focus();
+            TextPreviewBox.IsVisible = false;
+            ImagePreviewBox.IsVisible = false;
+            PreviewLabel.IsVisible = false;
+            PreviewSession.IsLoading = false;
+
+            var overlayInfo = diagnostic.BuildOverlayHeader()
+                + Environment.NewLine
+                + Environment.NewLine
+                + $"Shader: {shaderName}"
+                + Environment.NewLine
+                + pbrSurface.BuildSummaryBlock()
+                + Environment.NewLine
+                + Environment.NewLine
+                + "Open the Dump tab to inspect full ShaderLab disassembly.";
+            SetPreviewInfoOverlay(overlayInfo);
+            StatusStripUpdate($"Shader preview loaded ({diagnostic.BadgeLabel} - {pbrSurface.SubFamilyLabel}): {shaderName}");
+            return;
+        }
+
         GLPreviewControl?.StopAnimation();
         if (GLPreviewControl != null)
         {
@@ -61,8 +89,6 @@ public partial class MainWindow
         }
         ImagePreviewBox.IsVisible = false;
         PreviewLabel.IsVisible = false;
-        HideAnimationPlayback();
-        HidePreviewGeometryControls();
         ClearPreviewInfoOverlay();
 
         Task.Run(() =>
