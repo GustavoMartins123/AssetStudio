@@ -35,8 +35,8 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `list <path> [--type <ClassID>] [--filter <text>] [--format text\|json\|jsonl\|csv]` | Lists the assets inside the files. `--type` takes a class name or number (`Texture2D`, `28`). `--filter` matches part of the asset name, container path or serialized file name, ignoring case. |
 | `inspect <path> --path-id <id> [--file <serialized file name>] [--format text\|json]` | Shows one asset: source file, container path, byte range, Unity version and its TypeTree dump. |
 | `export <path> --output <dir> [options]` | Converts and writes assets (see below). |
-| `export-live2d <path> --output <dir> [--report <json>]` | Discovers and exports complete Live2D Cubism 3/4/5 models (`.moc3`, `.model3.json`, textures, motions, expressions, physics) with diagnostics. Available on `main` (after `v0.20.1`). |
-| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates an edited standalone file or uncompressed UnityFS bundle and an exact `.bak` of its source. Available on `main` (after `v0.20.1`). |
+| `export-live2d <path> --output <dir> [--report <json>]` | Discovers and exports complete Live2D Cubism 3/4/5 models (`.moc3`, `.model3.json`, textures, motions, expressions, physics) with diagnostics (from `v0.21.0`). |
+| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates an edited standalone file or uncompressed UnityFS bundle and an exact `.bak` of its source (from `v0.21.0`). |
 | `--version` | Prints the CLI version and build revision (`release` or `dev+<commit>`). |
 | `--help` | Prints the usage. |
 
@@ -104,9 +104,9 @@ Without `--type`, the CLI exports `Texture2D`, `Texture2DArray`, `TextAsset` and
 
 | Type | Output | Notes |
 | --- | --- | --- |
-| `Texture2D` | image (`--image-format`, default `png`) | Same decoder as the GUI (including Nintendo Switch block-linear deswizzling on `main`). Raw `.tex` output is GUI only. |
+| `Texture2D` | image (`--image-format`, default `png`) | Same decoder as the GUI (including Nintendo Switch block-linear deswizzling). Raw `.tex` output is GUI only. |
 | `Texture2DArray` | one image per slice, `<name>_slice000.png`, ... | |
-| `Cubemap` | one image per face, `<name>_face0.png`, ... | Available on `main` (after `v0.20.1`). |
+| `Cubemap` | one image per face, `<name>_face0.png`, ... | Included from `v0.21.0`. |
 | `Sprite` | image cropped from its texture or atlas | |
 | `TextAsset` | `.txt` with the original bytes | The GUI can pick other extensions from the content. |
 | `Mesh` | `.obj` | Geometry only. For rigs and materials use `Animator`. |
