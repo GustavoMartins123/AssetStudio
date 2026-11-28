@@ -235,13 +235,32 @@ namespace AssetStudio.Avalonia
                 float dy = (float)(mpos.Y - curPos.Y);
                 mpos = curPos;
 
-                if (IsFreeCameraActive)
+                if (isScene3DMode)
                 {
-                    if (isLeft || isRight)
+                    if (IsFreeCameraActive)
                     {
-                        float sens = sceneFreeCamera.LookSensitivity;
-                        sceneFreeCamera.RotateLook(dx * sens, dy * sens);
-                        activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                        if (isLeft || isRight)
+                        {
+                            float sens = sceneFreeCamera.LookSensitivity;
+                            sceneFreeCamera.RotateLook(dx * sens, dy * sens);
+                            activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                            RequestNextFrameRendering();
+                        }
+                    }
+                    else
+                    {
+                        if (isLeft)
+                        {
+                            sceneOrbitYaw += dx * 0.008f;
+                            sceneOrbitPitch = Math.Clamp(sceneOrbitPitch + dy * 0.008f, -1.5f, 1.5f);
+                        }
+                        else if (isRight)
+                        {
+                            float panScale = Math.Max(0.05f, sceneOrbitDistance * 0.002f);
+                            var fwd = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(MathF.Sin(sceneOrbitYaw), 0f, MathF.Cos(sceneOrbitYaw)));
+                            var right = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(System.Numerics.Vector3.UnitY, fwd));
+                            sceneOrbitTarget += right * (dx * panScale) + System.Numerics.Vector3.UnitY * (-dy * panScale);
+                        }
                         RequestNextFrameRendering();
                     }
                     e.Handled = true;
@@ -276,13 +295,21 @@ namespace AssetStudio.Avalonia
         {
             base.OnPointerWheelChanged(e);
             float delta = (float)e.Delta.Y;
-            if (IsFreeCameraActive)
+            if (isScene3DMode)
             {
-                float factor = delta > 0 ? 1.15f : 0.87f;
-                sceneFreeCamera.MoveSpeed = Math.Clamp(sceneFreeCamera.MoveSpeed * factor, 0.5f, 200f);
-                if (activeSceneViewModel != null)
+                if (IsFreeCameraActive)
                 {
-                    activeSceneViewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
+                    float factor = delta > 0 ? 1.15f : 0.87f;
+                    sceneFreeCamera.MoveSpeed = Math.Clamp(sceneFreeCamera.MoveSpeed * factor, 0.5f, 200f);
+                    if (activeSceneViewModel != null)
+                    {
+                        activeSceneViewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
+                    }
+                }
+                else
+                {
+                    float factor = delta > 0 ? 0.86f : 1.16f;
+                    sceneOrbitDistance = Math.Clamp(sceneOrbitDistance * factor, 0.5f, 5000f);
                 }
                 RequestNextFrameRendering();
                 e.Handled = true;
@@ -293,54 +320,117 @@ namespace AssetStudio.Avalonia
             e.Handled = true;
         }
 
+        private readonly System.Collections.Generic.HashSet<Key> pressedFlyKeys = new();
+        private bool flyShiftHeld;
+        private bool flyAltHeld;
+        private global::Avalonia.Threading.DispatcherTimer? sceneFlyTimer;
+        private DateTime sceneFlyLastTickUtc;
+
+        private void EnsureSceneFlyTimerRunning()
+        {
+            if (sceneFlyTimer == null)
+            {
+                sceneFlyTimer = new global::Avalonia.Threading.DispatcherTimer
+                {
+                    Interval = TimeSpan.FromMilliseconds(16) // smooth ~60 FPS fly-through
+                };
+                sceneFlyTimer.Tick += OnSceneFlyTimerTick;
+            }
+
+            if (!sceneFlyTimer.IsEnabled)
+            {
+                sceneFlyLastTickUtc = DateTime.UtcNow;
+                sceneFlyTimer.Start();
+            }
+        }
+
+        private void StopSceneFlyTimer()
+        {
+            pressedFlyKeys.Clear();
+            flyShiftHeld = false;
+            flyAltHeld = false;
+            if (sceneFlyTimer != null && sceneFlyTimer.IsEnabled)
+            {
+                sceneFlyTimer.Stop();
+            }
+        }
+
+        private void OnSceneFlyTimerTick(object? sender, EventArgs e)
+        {
+            if (!IsFreeCameraActive || pressedFlyKeys.Count == 0)
+            {
+                StopSceneFlyTimer();
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            float dt = (float)Math.Clamp((now - sceneFlyLastTickUtc).TotalSeconds, 0.004, 0.08);
+            sceneFlyLastTickUtc = now;
+
+            float fwd = 0f, right = 0f, up = 0f;
+            if (pressedFlyKeys.Contains(Key.W) || pressedFlyKeys.Contains(Key.Up)) fwd += 1f;
+            if (pressedFlyKeys.Contains(Key.S) || pressedFlyKeys.Contains(Key.Down)) fwd -= 1f;
+            if (pressedFlyKeys.Contains(Key.D) || pressedFlyKeys.Contains(Key.Right)) right += 1f;
+            if (pressedFlyKeys.Contains(Key.A) || pressedFlyKeys.Contains(Key.Left)) right -= 1f;
+            if (pressedFlyKeys.Contains(Key.E) || pressedFlyKeys.Contains(Key.Space)) up += 1f;
+            if (pressedFlyKeys.Contains(Key.Q) || pressedFlyKeys.Contains(Key.C)) up -= 1f;
+
+            if (fwd == 0f && right == 0f && up == 0f)
+            {
+                return;
+            }
+
+            float mult = flyShiftHeld ? 3.5f : (flyAltHeld ? 0.25f : 1.0f);
+            sceneFreeCamera.Move(fwd, right, up, dt, mult);
+            activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+            RequestNextFrameRendering();
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            base.OnKeyUp(e);
+            if (e.Key is Key.LeftShift or Key.RightShift) flyShiftHeld = false;
+            if (e.Key is Key.LeftAlt or Key.RightAlt) flyAltHeld = false;
+            if (pressedFlyKeys.Remove(e.Key) && pressedFlyKeys.Count == 0)
+            {
+                StopSceneFlyTimer();
+            }
+        }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
             var isCtrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
-            if (!isCtrl && IsFreeCameraActive)
+            if (!isCtrl && isScene3DMode)
             {
-                float boost = (e.KeyModifiers & KeyModifiers.Shift) != 0 ? 3.0f : 1.0f;
-                const float dt = 0.08f;
-                bool moved = true;
-                switch (e.Key)
+                if (e.Key is Key.R or Key.F)
                 {
-                    case Key.W:
-                    case Key.Up:
-                        sceneFreeCamera.Move(1f, 0f, 0f, dt, boost);
-                        break;
-                    case Key.S:
-                    case Key.Down:
-                        sceneFreeCamera.Move(-1f, 0f, 0f, dt, boost);
-                        break;
-                    case Key.D:
-                    case Key.Right:
-                        sceneFreeCamera.Move(0f, 1f, 0f, dt, boost);
-                        break;
-                    case Key.A:
-                    case Key.Left:
-                        sceneFreeCamera.Move(0f, -1f, 0f, dt, boost);
-                        break;
-                    case Key.E:
-                    case Key.Space:
-                        sceneFreeCamera.Move(0f, 0f, 1f, dt, boost);
-                        break;
-                    case Key.Q:
-                        sceneFreeCamera.Move(0f, 0f, -1f, dt, boost);
-                        break;
-                    case Key.R:
-                        ResetSceneFreeCamera();
-                        e.Handled = true;
-                        return;
-                    default:
-                        moved = false;
-                        break;
-                }
-
-                if (moved)
-                {
-                    activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
-                    RequestNextFrameRendering();
+                    ResetSceneFreeCamera();
                     e.Handled = true;
                     return;
+                }
+
+                if (IsFreeCameraActive)
+                {
+                    flyShiftHeld = (e.KeyModifiers & KeyModifiers.Shift) != 0;
+                    flyAltHeld = (e.KeyModifiers & KeyModifiers.Alt) != 0;
+                    if (e.Key is Key.W or Key.A or Key.S or Key.D or Key.Q or Key.E or Key.C or Key.Space
+                        or Key.Up or Key.Down or Key.Left or Key.Right)
+                    {
+                        if (pressedFlyKeys.Add(e.Key))
+                        {
+                            // Immediate nudge on first press + smooth continuous 60fps flight while held
+                            float mult = flyShiftHeld ? 3.5f : (flyAltHeld ? 0.25f : 1.0f);
+                            float fwd = (e.Key is Key.W or Key.Up) ? 1f : ((e.Key is Key.S or Key.Down) ? -1f : 0f);
+                            float right = (e.Key is Key.D or Key.Right) ? 1f : ((e.Key is Key.A or Key.Left) ? -1f : 0f);
+                            float up = (e.Key is Key.E or Key.Space) ? 1f : ((e.Key is Key.Q or Key.C) ? -1f : 0f);
+                            sceneFreeCamera.Move(fwd, right, up, 0.025f, mult);
+                            activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                            RequestNextFrameRendering();
+                        }
+                        EnsureSceneFlyTimerRunning();
+                        e.Handled = true;
+                        return;
+                    }
                 }
             }
 

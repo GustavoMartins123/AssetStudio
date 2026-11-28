@@ -330,9 +330,10 @@ namespace AssetStudio.Avalonia
                     return;
                 }
                 var indices = indiceData;
+                bool hasScene3DGeometry = isScene3DMode && (sceneUniqueGpuMeshes != null || hasPendingScene3DUpload);
                 bool hasMeshGeometry = vertexData != null && vertexData.Length > 0 && indices != null && indices.Length > 0;
                 bool hasSkeletonGeometry = isAvatarMode && (boneLinesVertexCount > 0 || jointPointsVertexCount > 0 || pendingSkeletonVertices != null);
-                if (!hasMeshGeometry && !hasSkeletonGeometry)
+                if (!hasScene3DGeometry && !hasMeshGeometry && !hasSkeletonGeometry)
                 {
                     GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
                     return;
@@ -353,6 +354,15 @@ namespace AssetStudio.Avalonia
                 GL.Enable(EnableCap.Blend);
                 GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
 
+                if (hasScene3DGeometry)
+                {
+                    TryUploadPendingScene3DMeshes();
+                    RenderFullScene3DInstancedPass();
+                    GL.BindVertexArray(0);
+                    GL.Flush();
+                    return;
+                }
+
                 if (vao == 0)
                 {
                     if (!updatedTextures && !keepExistingTextures)
@@ -371,21 +381,14 @@ namespace AssetStudio.Avalonia
                 {
                     GL.BindVertexArray(vao);
 
-                    if (isScene3DMode && sceneGpuBatches != null)
+                    if (wireFrameMode == 0 || wireFrameMode == 2)
                     {
-                        RenderFullScene3DPass();
+                        RenderMeshSolidPass(indices);
                     }
-                    else
-                    {
-                        if (wireFrameMode == 0 || wireFrameMode == 2)
-                        {
-                            RenderMeshSolidPass(indices);
-                        }
 
-                        if (wireFrameMode == 1 || wireFrameMode == 2)
-                        {
-                            RenderWireframeOverlay(indices, useGreenWireframe: isAvatarMode && wireFrameMode == 1);
-                        }
+                    if (wireFrameMode == 1 || wireFrameMode == 2)
+                    {
+                        RenderWireframeOverlay(indices, useGreenWireframe: isAvatarMode && wireFrameMode == 1);
                     }
                 }
 

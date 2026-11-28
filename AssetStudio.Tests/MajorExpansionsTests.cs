@@ -704,6 +704,15 @@ public sealed class MajorExpansionsTests
         cam.FocusBounds(new NumVec3(-5f, -5f, -5f), new NumVec3(5f, 5f, 5f));
         var focusedFrustum = ViewFrustum.FromViewProjection(cam.ComputeViewProjectionMatrix(16f / 9f));
         Assert.True(focusedFrustum.IntersectsAabb(new NumVec3(-5f, -5f, -5f), new NumVec3(5f, 5f, 5f)));
+
+        // Verify OpenGL [-1, +1] NDC depth projection math at near and far planes
+        cam.NearPlane = 0.5f;
+        cam.FarPlane = 200f;
+        var proj = cam.ComputeProjectionMatrix(16f / 9f);
+        var nearClip = System.Numerics.Vector4.Transform(new System.Numerics.Vector4(0f, 0f, -0.5f, 1f), proj);
+        var farClip = System.Numerics.Vector4.Transform(new System.Numerics.Vector4(0f, 0f, -200f, 1f), proj);
+        Assert.Equal(-1f, nearClip.Z / nearClip.W, 4);
+        Assert.Equal(1f, farClip.Z / farClip.W, 4);
     }
 
     [Fact]
@@ -890,12 +899,15 @@ public sealed class MajorExpansionsTests
             });
         Assert.True(resolverCalls > 0);
         Assert.True(built.RendererItemCount >= 2);
+        Assert.True(built.UniqueMeshCount > 0 && built.UniqueMeshCount <= built.RendererItemCount);
 
-        // Verify MainWindow.axaml prevents scroll jump (AutoScrollToSelectedItem=False) and uses fixed-height virtualized ListBox
+        // Verify MainWindow.axaml prevents scroll jump (AutoScrollToSelectedItem=False), uses fixed-height virtualized ListBox,
+        // and hides Model Controls panel while Scene3D overlay is active
         var axamlPath = Path.Combine(SyntheticSerializedFile.LocateRepositoryRoot(), "AssetStudio.Avalonia", "MainWindow.axaml");
         var axaml = File.ReadAllText(axamlPath);
         Assert.Contains("<ListBox x:Name=\"SceneTreeView\"", axaml, StringComparison.Ordinal);
         Assert.DoesNotContain("AutoScrollToSelectedItem=\"True\"", axaml, StringComparison.Ordinal);
+        Assert.Contains("!Scene3DPreview.IsSceneModeActive", axaml, StringComparison.Ordinal);
     }
 
     // =========================================================================

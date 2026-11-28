@@ -152,6 +152,7 @@ namespace AssetStudio.Avalonia
         {
             ClipToBounds = true;
             Focusable = true;
+            LostFocus += (_, _) => StopSceneFlyTimer();
         }
 
         public float BoneScale

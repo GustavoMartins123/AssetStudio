@@ -173,25 +173,52 @@ public partial class MainWindow
                     var roots = CollectRootGameObjectsForPreview(previewTargetNode);
                     if (roots.Count > 0)
                     {
-                        // Materialize inline Mesh and physics Collider components in the scene's serialized files (Lazy Mode)
+                        // Reuse SceneGlbExporter's exact transitive dependency & object materialization pipeline!
                         var sceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
                         foreach (var r in roots)
                         {
                             if (r.assetsFile != null) sceneFiles.Add(r.assetsFile);
                         }
-                        if (assetsManager.LazyLoading && sceneFiles.Count > 0)
+
+                        if (sceneFiles.Count > 0)
                         {
-                            var previewTypes = new HashSet<ClassIDType>
+                            var cacheFolder = GetCurrentCacheFolderPath();
+                            string? cacheSignature = null;
+                            if (currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
                             {
-                                ClassIDType.Mesh,
-                                ClassIDType.BoxCollider,
-                                ClassIDType.SphereCollider,
-                                ClassIDType.CapsuleCollider,
-                                ClassIDType.MeshCollider
-                            };
-                            foreach (var sf in sceneFiles)
+                                cacheSignature = _sqliteCache.GetFolderSignature(currentScanResult);
+                            }
+                            var projectRoot = !string.IsNullOrWhiteSpace(cacheFolder) ? cacheFolder : assetsManager.ProjectRoot;
+
+                            var closure = SceneGlbExportService.ResolveAndLoadSceneDependencies(
+                                assetsManager: assetsManager,
+                                seedFiles: sceneFiles.ToList(),
+                                sqliteCache: _sqliteCache,
+                                cacheFolderPath: cacheFolder,
+                                cacheSignature: cacheSignature,
+                                projectRoot: projectRoot,
+                                resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                                beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                                maxDepth: 3,
+                                maxAdditionalFiles: 128,
+                                cancellationToken: CancellationToken.None);
+
+                            if (assetsManager.LazyLoading)
                             {
-                                SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, sf, previewTypes, CancellationToken.None);
+                                var previewTypes = new HashSet<ClassIDType>
+                                {
+                                    ClassIDType.Mesh,
+                                    ClassIDType.Material,
+                                    ClassIDType.LODGroup,
+                                    ClassIDType.BoxCollider,
+                                    ClassIDType.SphereCollider,
+                                    ClassIDType.CapsuleCollider,
+                                    ClassIDType.MeshCollider
+                                };
+                                foreach (var sf in closure.AllLoadedFiles)
+                                {
+                                    SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, sf, previewTypes, CancellationToken.None);
+                                }
                             }
                         }
 
@@ -199,6 +226,7 @@ public partial class MainWindow
                             roots,
                             title,
                             meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
+                            materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext),
                             colliderMeshResolver: ResolveColliderMesh);
                     }
                 }
@@ -240,7 +268,7 @@ public partial class MainWindow
             GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
             GLPreviewControl.Focus();
 
-            StatusStripUpdate($"3D Scene Preview '{title}': {snapshot.RendererItemCount} renderer(s), {snapshot.ColliderItemCount} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag.");
+            StatusStripUpdate($"3D Scene Preview '{title}': {snapshot.RendererItemCount} instance(s) ({snapshot.UniqueMeshCount} unique GPU mesh(es)), {snapshot.ColliderItemCount} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
         }
         catch (Exception ex)
         {

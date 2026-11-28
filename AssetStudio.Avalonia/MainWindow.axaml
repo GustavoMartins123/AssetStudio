@@ -1411,7 +1411,7 @@
                                 </Border>
                             </StackPanel>
 
-                            <!-- Model Controls Panel -->
+                            <!-- Model Controls Panel (hidden when Full-Scene 3D overlay is active so controls never overlap) -->
                             <Border Grid.Column="1"
                                     x:Name="MeshViewerControlsPanel"
                                     Background="#B0111111"
@@ -1423,8 +1423,13 @@
                                     Padding="8"
                                     MinWidth="190"
                                     MaxWidth="260"
-                                    ClipToBounds="False"
-                                    IsVisible="{Binding #GLPreviewControl.IsVisible}">
+                                    ClipToBounds="False">
+                                <Border.IsVisible>
+                                    <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                        <Binding Path="#GLPreviewControl.IsVisible" />
+                                        <Binding Path="!Scene3DPreview.IsSceneModeActive" />
+                                    </MultiBinding>
+                                </Border.IsVisible>
                                 <StackPanel Spacing="8" MinWidth="174" MaxWidth="244" ClipToBounds="False">
                                     <Grid ColumnDefinitions="*,Auto" Margin="4,0,4,0">
                                         <TextBlock Text="Model Controls" VerticalAlignment="Center" Foreground="#AAA" FontWeight="Bold" FontSize="11" />

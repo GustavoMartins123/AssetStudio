@@ -8,9 +8,26 @@ namespace AssetStudio.Avalonia.Services;
 
 using Matrix4x4 = System.Numerics.Matrix4x4;
 
+/// <summary>
+/// Deduplicated GPU-ready mesh geometry shared by 1..N <see cref="Scene3DRenderItem"/> instances
+/// (matching SceneGlbExporter's unique-mesh instancing model so 2,000+ renderers upload only ~100-300 meshes).
+/// </summary>
+public sealed class Scene3DUniqueMesh
+{
+    public int MeshIndex { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public Mesh? SourceMesh { get; init; }
+    public ColliderMeshGeometry? ColliderGeometry { get; init; }
+    public int FirstSubMesh { get; init; }
+    public int SubMeshCount { get; init; } // <= 0 means all submeshes
+    public System.Numerics.Vector3 LocalMin { get; init; }
+    public System.Numerics.Vector3 LocalMax { get; init; }
+}
+
 public sealed class Scene3DRenderItem
 {
     public int Index { get; init; }
+    public int MeshIndex { get; init; } = -1;
     public string Name { get; init; } = string.Empty;
     public string HierarchyPath { get; init; } = string.Empty;
     public int Layer { get; init; }
@@ -24,7 +41,7 @@ public sealed class Scene3DRenderItem
     public Matrix4x4 WorldMatrix { get; init; } = Matrix4x4.Identity;
     public System.Numerics.Vector3 WorldMin { get; init; }
     public System.Numerics.Vector3 WorldMax { get; init; }
-    public System.Numerics.Vector4 Tint { get; init; } = System.Numerics.Vector4.One;
+    public System.Numerics.Vector4 Tint { get; init; } = new(0.80f, 0.82f, 0.86f, 1.0f);
     public long GameObjectPathId { get; init; }
     public string SourceFileName { get; init; } = string.Empty;
 }
@@ -34,16 +51,26 @@ public sealed record SceneLayerSummary(int Layer, string Name, int ItemCount);
 public sealed class Scene3DPreviewSnapshot
 {
     public string SceneTitle { get; init; } = string.Empty;
+    public IReadOnlyList<Scene3DUniqueMesh> UniqueMeshes { get; init; } = Array.Empty<Scene3DUniqueMesh>();
     public IReadOnlyList<Scene3DRenderItem> Items { get; init; } = Array.Empty<Scene3DRenderItem>();
     public IReadOnlyList<SceneLayerSummary> Layers { get; init; } = Array.Empty<SceneLayerSummary>();
     public System.Numerics.Vector3 BoundsMin { get; init; }
     public System.Numerics.Vector3 BoundsMax { get; init; }
+    /// <summary>
+    /// Outlier-resistant framing bounds (IQR/percentile filtered) so a single far skybox or helper
+    /// never pushes the camera kilometers away from the dense scene geometry.
+    /// </summary>
+    public System.Numerics.Vector3 FocusBoundsMin { get; init; }
+    public System.Numerics.Vector3 FocusBoundsMax { get; init; }
     public int RendererItemCount { get; init; }
     public int ColliderItemCount { get; init; }
+    public int UniqueMeshCount => UniqueMeshes.Count;
+    public int SkippedLodRendererCount { get; init; }
+    public int SkippedAuxiliaryRendererCount { get; init; }
 }
 
 /// <summary>
-/// 6-plane view frustum extracted from a row-vector ViewProjection matrix (Gribb-Hartmann method),
+/// 6-plane view frustum extracted from a row-vector OpenGL ViewProjection matrix (Gribb-Hartmann method),
 /// supporting exact AABB intersection testing for whole-scene 3D preview culling.
 /// </summary>
 public readonly struct ViewFrustum
@@ -106,7 +133,6 @@ public readonly struct ViewFrustum
 
     private static bool PlaneAcceptsAabb(System.Numerics.Vector4 plane, System.Numerics.Vector3 min, System.Numerics.Vector3 max)
     {
-        // Positive vertex (p-vertex) along plane normal
         float px = plane.X >= 0f ? max.X : min.X;
         float py = plane.Y >= 0f ? max.Y : min.Y;
         float pz = plane.Z >= 0f ? max.Z : min.Z;
@@ -116,7 +142,7 @@ public readonly struct ViewFrustum
 
 /// <summary>
 /// 6-DoF first-person free-fly camera state (WASD/QE movement + mouse-look yaw/pitch)
-/// for exploring entire 3D scenes cleanly in pure managed code.
+/// using native OpenGL [-1, +1] clip depth projection for accurate rendering and frustum culling.
 /// </summary>
 public sealed class FreeFlyCameraState
 {
@@ -126,9 +152,9 @@ public sealed class FreeFlyCameraState
     public float YawRadians { get; set; } = MathF.PI; // looking towards -Z
     public float PitchRadians { get; set; } = -0.25f;
     public float FovDegrees { get; set; } = 60f;
-    public float NearPlane { get; set; } = 0.05f;
+    public float NearPlane { get; set; } = 0.1f;
     public float FarPlane { get; set; } = 5000f;
-    public float MoveSpeed { get; set; } = 8f;
+    public float MoveSpeed { get; set; } = 10f;
     public float LookSensitivity { get; set; } = 0.005f;
 
     public System.Numerics.Vector3 Forward
@@ -172,30 +198,56 @@ public sealed class FreeFlyCameraState
     }
 
     public void FocusBounds(System.Numerics.Vector3 min, System.Numerics.Vector3 max)
+        => FocusBounds(min, max, min, max);
+
+    public void FocusBounds(
+        System.Numerics.Vector3 focusMin,
+        System.Numerics.Vector3 focusMax,
+        System.Numerics.Vector3 fullSceneMin,
+        System.Numerics.Vector3 fullSceneMax)
     {
-        var center = (min + max) * 0.5f;
-        var size = max - min;
-        float radius = MathF.Max(1f, size.Length() * 0.5f);
-        var offset = new System.Numerics.Vector3(radius * 0.9f, radius * 0.65f, radius * 1.4f);
+        var center = (focusMin + focusMax) * 0.5f;
+        var size = focusMax - focusMin;
+        float focusRadius = MathF.Max(1f, size.Length() * 0.5f);
+        float fullRadius = MathF.Max(focusRadius, (fullSceneMax - fullSceneMin).Length() * 0.5f);
+
+        // Place camera at a comfortable 3/4 elevated angle framing the dense scene core
+        float dist = Math.Clamp(focusRadius * 1.35f, 2.5f, 350f);
+        var offset = new System.Numerics.Vector3(dist * 0.55f, Math.Clamp(focusRadius * 0.45f, 1.5f, 120f), dist * 0.85f);
         Position = center + offset;
 
         var dir = System.Numerics.Vector3.Normalize(center - Position);
         YawRadians = MathF.Atan2(dir.X, dir.Z);
         PitchRadians = Math.Clamp(MathF.Asin(Math.Clamp(dir.Y, -0.99f, 0.99f)), -MaxPitchRadians, MaxPitchRadians);
 
-        NearPlane = Math.Clamp(radius * 0.002f, 0.02f, 2f);
-        FarPlane = Math.Max(200f, radius * 25f);
-        MoveSpeed = Math.Clamp(radius * 0.6f, 1f, 100f);
+        NearPlane = Math.Clamp(focusRadius * 0.002f, 0.05f, 1.0f);
+        FarPlane = Math.Max(2000f, Math.Max(focusRadius * 30f, fullRadius * 4f));
+        MoveSpeed = Math.Clamp(focusRadius * 0.35f, 2f, 80f);
     }
 
     public Matrix4x4 ComputeViewMatrix()
         => Matrix4x4.CreateLookAt(Position, Position + Forward, System.Numerics.Vector3.UnitY);
 
+    /// <summary>
+    /// Computes an OpenGL-compatible perspective projection matrix (NDC z in [-1, +1]) in row-vector convention
+    /// so uploading directly to OpenGL (<c>transpose = false</c>) and <see cref="ViewFrustum"/> match 100%.
+    /// </summary>
     public Matrix4x4 ComputeProjectionMatrix(float aspectRatio)
     {
         float safeAspect = float.IsFinite(aspectRatio) && aspectRatio > 0.01f ? aspectRatio : 16f / 9f;
         float fovRad = Math.Clamp(FovDegrees, 20f, 120f) * (MathF.PI / 180f);
-        return Matrix4x4.CreatePerspectiveFieldOfView(fovRad, safeAspect, Math.Max(0.01f, NearPlane), Math.Max(NearPlane + 1f, FarPlane));
+        float near = Math.Max(0.02f, NearPlane);
+        float far = Math.Max(near + 10f, FarPlane);
+
+        float yScale = 1.0f / MathF.Tan(fovRad * 0.5f);
+        float xScale = yScale / safeAspect;
+        float invRange = 1.0f / (near - far);
+
+        return new Matrix4x4(
+            xScale, 0f, 0f, 0f,
+            0f, yScale, 0f, 0f,
+            0f, 0f, (far + near) * invRange, -1f,
+            0f, 0f, (2f * far * near) * invRange, 0f);
     }
 
     public Matrix4x4 ComputeViewProjectionMatrix(float aspectRatio)
@@ -216,11 +268,26 @@ public sealed record Scene3DVisibilityResult(
     int CulledByFilterCount);
 
 /// <summary>
-/// Builds a full-scene 3D preview graph (mesh renderers, skinned mesh renderers, and Box/Sphere/Capsule/Mesh colliders)
-/// with accurate world transforms, Unity layer metadata, and pure frustum/filter culling evaluation.
+/// Builds a GPU-instanced full-scene 3D preview graph reusing SceneGlbExporter/ModelConverter's exact
+/// component linking, LOD0 filtering, auxiliary/shadow-only filtering, static-batch submesh slicing,
+/// material albedo color extraction, and unique-mesh deduplication.
 /// </summary>
 public static class Scene3DSceneBuilder
 {
+    private static readonly string[] AuxiliaryNameMarkers =
+    [
+        "occlude", "ocllude", "occlusion", "navmesh", "minimap", "shadowonly", "shadow_proxy",
+        "shadowproxy", "trigger", "volume", "collision", "collider", "hit_", "_hit", "blockout",
+        "portal", "invisiblewall", "inviswall", "lightprobe", "reflectionprobe"
+    ];
+
+    private static readonly string[] MaterialColorPropertyNames =
+    [
+        "_BaseColor", "_Color", "_MainColor", "_AlbedoColor", "_DiffuseColor", "_TintColor", "_Tint"
+    ];
+
+    private sealed record UniqueMeshKey(Mesh Mesh, int FirstSubMesh, int SubMeshCount);
+
     public static string GetUnityLayerName(int layer) => layer switch
     {
         0 => "Default",
@@ -249,9 +316,12 @@ public static class Scene3DSceneBuilder
         IReadOnlyList<GameObject> roots,
         string? sceneTitle = null,
         Func<Renderer, Mesh?>? meshResolver = null,
+        Func<Renderer, Mesh, int, Material?>? materialResolver = null,
         Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null)
     {
         ArgumentNullException.ThrowIfNull(roots);
+
+        // Reuse SceneGlbExporter's exact component hydration & LOD0 exclusion pass!
         var collected = new List<GameObject>();
         var visited = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
         var stack = new Stack<GameObject>();
@@ -268,6 +338,7 @@ public static class Scene3DSceneBuilder
         while (stack.Count > 0)
         {
             var go = stack.Pop();
+            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
             collected.Add(go);
 
             var transform = ResolveTransform(go);
@@ -285,7 +356,8 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        return BuildFromGameObjects(collected, sceneTitle, meshResolver, colliderMeshResolver);
+        var lodExclusions = ModelConverter.ComputeLodGroupExclusions(roots, targetLodLevel: 0, includeInactive: true);
+        return BuildFromGameObjectsCore(collected, sceneTitle, meshResolver, materialResolver, colliderMeshResolver, lodExclusions);
     }
 
     public static Scene3DPreviewSnapshot BuildFromGameObjects(
@@ -293,103 +365,175 @@ public static class Scene3DSceneBuilder
         string? sceneTitle = null,
         Func<Renderer, Mesh?>? meshResolver = null,
         Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null)
+        => BuildFromGameObjectsCore(gameObjects, sceneTitle, meshResolver, materialResolver: null, colliderMeshResolver, lodExclusions: null);
+
+    private static Scene3DPreviewSnapshot BuildFromGameObjectsCore(
+        IReadOnlyList<GameObject> gameObjects,
+        string? sceneTitle,
+        Func<Renderer, Mesh?>? meshResolver,
+        Func<Renderer, Mesh, int, Material?>? materialResolver,
+        Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver,
+        LodGroupExclusionResult? lodExclusions)
     {
         ArgumentNullException.ThrowIfNull(gameObjects);
+        var uniqueMeshes = new List<Scene3DUniqueMesh>();
+        var meshKeyToIndex = new Dictionary<UniqueMeshKey, int>();
         var items = new List<Scene3DRenderItem>();
         var worldMatrixCache = new Dictionary<Transform, Matrix4x4>(ReferenceEqualityComparer.Instance);
         var hierarchyPathCache = new Dictionary<Transform, string>(ReferenceEqualityComparer.Instance);
+        var activeHierarchyCache = new Dictionary<Transform, bool>(ReferenceEqualityComparer.Instance);
+        var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(ReferenceEqualityComparer.Instance);
 
         System.Numerics.Vector3 sceneMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
         System.Numerics.Vector3 sceneMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
         bool hasBounds = false;
         int rendererCount = 0;
         int colliderCount = 0;
+        int skippedLodCount = 0;
+        int skippedAuxCount = 0;
 
         foreach (var go in gameObjects)
         {
             if (go == null) continue;
+            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
 
             Transform? transform = ResolveTransform(go);
             Matrix4x4 world = transform != null ? ResolveWorldMatrix(transform, worldMatrixCache) : Matrix4x4.Identity;
             string path = transform != null ? ResolveHierarchyPath(transform, hierarchyPathCache) : (go.m_Name ?? "GameObject");
+            bool effectiveActive = transform != null ? ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string layerName = GetUnityLayerName(layer);
-            bool active = go.m_IsActive;
             string sourceFile = go.assetsFile?.fileName ?? string.Empty;
 
-            Mesh? resolvedMesh = null;
-            if (meshResolver != null)
+            // Resolve active Renderer (MeshRenderer / SkinnedMeshRenderer) just like ModelConverter.CreateForScene
+            Renderer? renderer = go.m_MeshRenderer as Renderer ?? go.m_SkinnedMeshRenderer;
+            if (renderer == null && go.m_Components != null)
             {
-                if (go.m_MeshRenderer != null)
+                foreach (var compPtr in go.m_Components)
                 {
-                    resolvedMesh = meshResolver(go.m_MeshRenderer);
-                }
-                if (resolvedMesh == null && go.m_SkinnedMeshRenderer != null)
-                {
-                    resolvedMesh = meshResolver(go.m_SkinnedMeshRenderer);
-                }
-                if (resolvedMesh == null && go.m_Components != null)
-                {
-                    foreach (var compPtr in go.m_Components)
+                    if (compPtr.TryGet(out var comp) && comp is Renderer r)
                     {
-                        if (compPtr.TryGet(out var comp) && comp is Renderer r)
-                        {
-                            resolvedMesh = meshResolver(r);
-                            if (resolvedMesh != null) break;
-                        }
+                        renderer = r;
+                        break;
                     }
                 }
             }
 
-            if (resolvedMesh == null)
+            if (renderer != null)
             {
-                if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var filterMesh))
+                // Skip non-LOD0 renderers (same LODGroup filter as SceneGlbExporter)
+                if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
                 {
-                    resolvedMesh = filterMesh;
+                    skippedLodCount++;
+                    goto CollectColliders;
                 }
-                else if (go.m_SkinnedMeshRenderer != null && go.m_SkinnedMeshRenderer.m_Mesh.TryGet(out var skinnedMesh))
+
+                // Skip shadow-only renderers (ShadowCastingMode.ShadowsOnly == 3)
+                if (renderer.m_CastShadows == 3)
                 {
-                    resolvedMesh = skinnedMesh;
+                    skippedAuxCount++;
+                    goto CollectColliders;
                 }
-                else if (go.m_Components != null)
+
+                Mesh? resolvedMesh = meshResolver?.Invoke(renderer);
+                if (resolvedMesh == null)
                 {
-                    foreach (var compPtr in go.m_Components)
+                    if (renderer is SkinnedMeshRenderer smr && smr.m_Mesh.TryGet(out var sm))
                     {
-                        if (!compPtr.TryGet(out var comp)) continue;
-                        if (comp is MeshFilter mf && mf.m_Mesh.TryGet(out var mfMesh))
+                        resolvedMesh = sm;
+                    }
+                    else if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var mfMesh))
+                    {
+                        resolvedMesh = mfMesh;
+                    }
+                    else if (go.m_Components != null)
+                    {
+                        foreach (var compPtr in go.m_Components)
                         {
-                            resolvedMesh = mfMesh;
-                            break;
-                        }
-                        if (comp is SkinnedMeshRenderer smr && smr.m_Mesh.TryGet(out var smrMesh))
-                        {
-                            resolvedMesh = smrMesh;
-                            break;
+                            if (compPtr.TryGet(out var comp) && comp is MeshFilter mf && mf.m_Mesh.TryGet(out var fm))
+                            {
+                                resolvedMesh = fm;
+                                break;
+                            }
                         }
                     }
                 }
-            }
 
-            if (resolvedMesh != null)
-            {
-                resolvedMesh.EnsureProcessed();
-                if (resolvedMesh.m_VertexCount > 0 && resolvedMesh.m_Vertices is { Length: >= 3 })
+                if (resolvedMesh != null)
                 {
-                    ComputeWorldBoundsFromMesh(resolvedMesh.m_Vertices, resolvedMesh.m_VertexCount, world, out var wMin, out var wMax);
+                    int firstSub = 0;
+                    int subCount = 0;
+                    bool isStaticBatched = false;
+                    if (renderer.m_StaticBatchInfo is { subMeshCount: > 0 } sbi)
+                    {
+                        firstSub = sbi.firstSubMesh;
+                        subCount = sbi.subMeshCount;
+                        isStaticBatched = true;
+                    }
+                    else if (renderer.m_SubsetIndices is { Length: > 0 } subsets)
+                    {
+                        firstSub = (int)subsets.Min();
+                        subCount = subsets.Length;
+                        isStaticBatched = true;
+                    }
+
+                    // Deduplicate unique (Mesh, submesh range) ONCE — avoids reprocessing the same mesh 200 times!
+                    var key = new UniqueMeshKey(resolvedMesh, firstSub, subCount);
+                    if (!meshKeyToIndex.TryGetValue(key, out int uniqueIdx))
+                    {
+                        resolvedMesh.EnsureProcessed();
+                        if (resolvedMesh.m_VertexCount <= 0 || resolvedMesh.m_Vertices is not { Length: >= 3 })
+                        {
+                            goto CollectColliders;
+                        }
+
+                        ComputeLocalBoundsForSubMeshes(resolvedMesh, firstSub, subCount, out var localMin, out var localMax);
+                        uniqueIdx = uniqueMeshes.Count;
+                        uniqueMeshes.Add(new Scene3DUniqueMesh
+                        {
+                            MeshIndex = uniqueIdx,
+                            Name = string.IsNullOrWhiteSpace(resolvedMesh.m_Name) ? $"Mesh_{uniqueIdx}" : resolvedMesh.m_Name,
+                            SourceMesh = resolvedMesh,
+                            FirstSubMesh = firstSub,
+                            SubMeshCount = subCount,
+                            LocalMin = localMin,
+                            LocalMax = localMax
+                        });
+                        meshKeyToIndex[key] = uniqueIdx;
+                    }
+
+                    var uMesh = uniqueMeshes[uniqueIdx];
+                    // Static-batched Unity meshes already store vertices in world/batch-root space!
+                    Matrix4x4 effectiveWorld = isStaticBatched ? Matrix4x4.Identity : world;
+                    TransformAabb(uMesh.LocalMin, uMesh.LocalMax, effectiveWorld, out var wMin, out var wMax);
+
+                    // Extract real Material albedo tint (matching SceneGlbExporter's material resolution!)
+                    Material? primaryMat = materialResolver?.Invoke(renderer, resolvedMesh, firstSub)
+                        ?? TryResolveDirectMaterial(renderer, firstSub);
+                    bool isAuxiliary = !renderer.m_Enabled || IsLikelyAuxiliaryHelper(go.m_Name, path, primaryMat);
+                    if (isAuxiliary)
+                    {
+                        skippedAuxCount++;
+                    }
+                    bool itemActive = effectiveActive && !isAuxiliary;
+
+                    var tint = ResolveMaterialTint(primaryMat, itemActive, materialColorCache);
+
                     items.Add(new Scene3DRenderItem
                     {
                         Index = items.Count,
+                        MeshIndex = uniqueIdx,
                         Name = string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name,
                         HierarchyPath = path,
                         Layer = layer,
                         LayerName = layerName,
-                        IsActive = active,
+                        IsActive = itemActive,
                         IsCollider = false,
                         SourceMesh = resolvedMesh,
-                        WorldMatrix = world,
+                        WorldMatrix = effectiveWorld,
                         WorldMin = wMin,
                         WorldMax = wMax,
-                        Tint = active ? System.Numerics.Vector4.One : new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 0.55f),
+                        Tint = tint,
                         GameObjectPathId = go.m_PathID,
                         SourceFileName = sourceFile
                     });
@@ -397,49 +541,112 @@ public static class Scene3DSceneBuilder
                     rendererCount++;
                 }
             }
-
-            // Collect physics colliders attached to this GameObject
-            if (go.m_Components != null)
-            foreach (var compPtr in go.m_Components)
+            else if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var orphanMesh))
             {
-                if (!compPtr.TryGet(out var comp)) continue;
-                if (comp.type is not (ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider))
+                // MeshFilter without explicit Renderer (e.g. minimal test fixture)
+                var key = new UniqueMeshKey(orphanMesh, 0, 0);
+                if (!meshKeyToIndex.TryGetValue(key, out int uniqueIdx))
                 {
-                    continue;
+                    orphanMesh.EnsureProcessed();
+                    if (orphanMesh.m_VertexCount <= 0 || orphanMesh.m_Vertices is not { Length: >= 3 })
+                    {
+                        goto CollectColliders;
+                    }
+                    ComputeLocalBoundsForSubMeshes(orphanMesh, 0, 0, out var localMin, out var localMax);
+                    uniqueIdx = uniqueMeshes.Count;
+                    uniqueMeshes.Add(new Scene3DUniqueMesh
+                    {
+                        MeshIndex = uniqueIdx,
+                        Name = orphanMesh.m_Name ?? $"Mesh_{uniqueIdx}",
+                        SourceMesh = orphanMesh,
+                        LocalMin = localMin,
+                        LocalMax = localMax
+                    });
+                    meshKeyToIndex[key] = uniqueIdx;
                 }
 
-                var colGeom = ColliderMeshConverter.TryBuildColliderMesh(comp, go.m_Name ?? string.Empty, meshResolver: colliderMeshResolver);
-                if (colGeom == null || colGeom.Positions.Length == 0 || colGeom.TriangleIndices.Length < 3)
-                {
-                    continue;
-                }
-
-                ComputeWorldBoundsFromPoints(colGeom.Positions, world, out var cMin, out var cMax);
-                var colTint = colGeom.IsTrigger
-                    ? new System.Numerics.Vector4(1.0f, 0.68f, 0.15f, 0.42f) // amber trigger
-                    : new System.Numerics.Vector4(0.18f, 0.92f, 0.35f, 0.42f); // green solid collider
-
+                var uMesh = uniqueMeshes[uniqueIdx];
+                TransformAabb(uMesh.LocalMin, uMesh.LocalMax, world, out var wMin, out var wMax);
                 items.Add(new Scene3DRenderItem
                 {
                     Index = items.Count,
-                    Name = $"{(string.IsNullOrWhiteSpace(go.m_Name) ? "Collider" : go.m_Name)} [{colGeom.ColliderKind}]",
+                    MeshIndex = uniqueIdx,
+                    Name = string.IsNullOrWhiteSpace(go.m_Name) ? (orphanMesh.m_Name ?? string.Empty) : go.m_Name,
                     HierarchyPath = path,
                     Layer = layer,
                     LayerName = layerName,
-                    IsActive = active,
-                    IsCollider = true,
-                    ColliderKind = colGeom.ColliderKind,
-                    IsTrigger = colGeom.IsTrigger,
-                    ColliderGeometry = colGeom,
+                    IsActive = effectiveActive,
+                    IsCollider = false,
+                    SourceMesh = orphanMesh,
                     WorldMatrix = world,
-                    WorldMin = cMin,
-                    WorldMax = cMax,
-                    Tint = colTint,
+                    WorldMin = wMin,
+                    WorldMax = wMax,
+                    Tint = effectiveActive
+                        ? new System.Numerics.Vector4(0.80f, 0.82f, 0.86f, 1.0f)
+                        : new System.Numerics.Vector4(0.55f, 0.60f, 0.72f, 0.45f),
                     GameObjectPathId = go.m_PathID,
                     SourceFileName = sourceFile
                 });
-                ExpandSceneBounds(cMin, cMax, ref sceneMin, ref sceneMax, ref hasBounds);
-                colliderCount++;
+                ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                rendererCount++;
+            }
+
+        CollectColliders:
+            if (go.m_Components != null)
+            {
+                foreach (var compPtr in go.m_Components)
+                {
+                    if (!compPtr.TryGet(out var comp)) continue;
+                    if (comp.type is not (ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider))
+                    {
+                        continue;
+                    }
+
+                    var colGeom = ColliderMeshConverter.TryBuildColliderMesh(comp, go.m_Name ?? string.Empty, meshResolver: colliderMeshResolver);
+                    if (colGeom == null || colGeom.Positions.Length == 0 || colGeom.TriangleIndices.Length < 3)
+                    {
+                        continue;
+                    }
+
+                    ComputeLocalBoundsFromPoints(colGeom.Positions, out var clMin, out var clMax);
+                    int colMeshIdx = uniqueMeshes.Count;
+                    uniqueMeshes.Add(new Scene3DUniqueMesh
+                    {
+                        MeshIndex = colMeshIdx,
+                        Name = $"{go.m_Name}_{colGeom.ColliderKind}",
+                        ColliderGeometry = colGeom,
+                        LocalMin = clMin,
+                        LocalMax = clMax
+                    });
+
+                    TransformAabb(clMin, clMax, world, out var cMin, out var cMax);
+                    var colTint = colGeom.IsTrigger
+                        ? new System.Numerics.Vector4(1.0f, 0.68f, 0.15f, 0.42f)
+                        : new System.Numerics.Vector4(0.18f, 0.92f, 0.35f, 0.42f);
+
+                    items.Add(new Scene3DRenderItem
+                    {
+                        Index = items.Count,
+                        MeshIndex = colMeshIdx,
+                        Name = $"{(string.IsNullOrWhiteSpace(go.m_Name) ? "Collider" : go.m_Name)} [{colGeom.ColliderKind}]",
+                        HierarchyPath = path,
+                        Layer = layer,
+                        LayerName = layerName,
+                        IsActive = effectiveActive,
+                        IsCollider = true,
+                        ColliderKind = colGeom.ColliderKind,
+                        IsTrigger = colGeom.IsTrigger,
+                        ColliderGeometry = colGeom,
+                        WorldMatrix = world,
+                        WorldMin = cMin,
+                        WorldMax = cMax,
+                        Tint = colTint,
+                        GameObjectPathId = go.m_PathID,
+                        SourceFileName = sourceFile
+                    });
+                    ExpandSceneBounds(cMin, cMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                    colliderCount++;
+                }
             }
         }
 
@@ -448,6 +655,8 @@ public static class Scene3DSceneBuilder
             sceneMin = new System.Numerics.Vector3(-1f, -1f, -1f);
             sceneMax = new System.Numerics.Vector3(1f, 1f, 1f);
         }
+
+        ComputeRobustFocusBounds(items, sceneMin, sceneMax, out var focusMin, out var focusMax);
 
         var layers = items
             .GroupBy(static i => i.Layer)
@@ -458,12 +667,17 @@ public static class Scene3DSceneBuilder
         return new Scene3DPreviewSnapshot
         {
             SceneTitle = string.IsNullOrWhiteSpace(sceneTitle) ? "Scene 3D Preview" : sceneTitle!,
+            UniqueMeshes = uniqueMeshes,
             Items = items,
             Layers = layers,
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
+            FocusBoundsMin = focusMin,
+            FocusBoundsMax = focusMax,
             RendererItemCount = rendererCount,
-            ColliderItemCount = colliderCount
+            ColliderItemCount = colliderCount,
+            SkippedLodRendererCount = skippedLodCount,
+            SkippedAuxiliaryRendererCount = skippedAuxCount
         };
     }
 
@@ -518,9 +732,178 @@ public static class Scene3DSceneBuilder
         return true;
     }
 
+    private static void ComputeRobustFocusBounds(
+        List<Scene3DRenderItem> items,
+        System.Numerics.Vector3 fallbackMin,
+        System.Numerics.Vector3 fallbackMax,
+        out System.Numerics.Vector3 focusMin,
+        out System.Numerics.Vector3 focusMax)
+    {
+        var candidates = items.Where(static i => !i.IsCollider && i.IsActive).ToList();
+        if (candidates.Count == 0)
+        {
+            candidates = items.Where(static i => !i.IsCollider).ToList();
+        }
+        if (candidates.Count == 0)
+        {
+            candidates = items;
+        }
+        if (candidates.Count < 4)
+        {
+            focusMin = fallbackMin;
+            focusMax = fallbackMax;
+            return;
+        }
+
+        // Compute median & IQR of item centers so a single distant skybox/minimap/helper never breaks camera framing
+        int n = candidates.Count;
+        var xs = new float[n];
+        var ys = new float[n];
+        var zs = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            var c = (candidates[i].WorldMin + candidates[i].WorldMax) * 0.5f;
+            xs[i] = c.X;
+            ys[i] = c.Y;
+            zs[i] = c.Z;
+        }
+        Array.Sort(xs);
+        Array.Sort(ys);
+        Array.Sort(zs);
+
+        int p10 = Math.Clamp((int)(n * 0.10f), 0, n - 1);
+        int p90 = Math.Clamp((int)(n * 0.90f), 0, n - 1);
+        float padX = Math.Max(10f, (xs[p90] - xs[p10]) * 1.25f);
+        float padY = Math.Max(10f, (ys[p90] - ys[p10]) * 1.25f);
+        float padZ = Math.Max(10f, (zs[p90] - zs[p10]) * 1.25f);
+        float minX = xs[p10] - padX, maxX = xs[p90] + padX;
+        float minY = ys[p10] - padY, maxY = ys[p90] + padY;
+        float minZ = zs[p10] - padZ, maxZ = zs[p90] + padZ;
+
+        focusMin = new System.Numerics.Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+        focusMax = new System.Numerics.Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+        bool anyInlier = false;
+
+        for (int i = 0; i < n; i++)
+        {
+            var item = candidates[i];
+            var c = (item.WorldMin + item.WorldMax) * 0.5f;
+            var ext = item.WorldMax - item.WorldMin;
+            if (ext.Length() > 2500f) continue; // skip giant skybox domes from framing
+            if (c.X < minX || c.X > maxX || c.Y < minY || c.Y > maxY || c.Z < minZ || c.Z > maxZ) continue;
+            ExpandSceneBounds(item.WorldMin, item.WorldMax, ref focusMin, ref focusMax, ref anyInlier);
+        }
+
+        if (!anyInlier)
+        {
+            focusMin = new System.Numerics.Vector3(xs[p10], ys[p10], zs[p10]);
+            focusMax = new System.Numerics.Vector3(xs[p90], ys[p90], zs[p90]);
+            if ((focusMax - focusMin).LengthSquared() < 1e-4f)
+            {
+                focusMin = fallbackMin;
+                focusMax = fallbackMax;
+            }
+        }
+    }
+
+    private static Material? TryResolveDirectMaterial(Renderer renderer, int slotIndex)
+    {
+        if (renderer.m_Materials == null || renderer.m_Materials.Length == 0) return null;
+        int idx = Math.Clamp(slotIndex, 0, renderer.m_Materials.Length - 1);
+        return renderer.m_Materials[idx].TryGet(out var mat) ? mat : null;
+    }
+
+    private static System.Numerics.Vector4 ResolveMaterialTint(
+        Material? mat,
+        bool isActive,
+        Dictionary<Material, System.Numerics.Vector4> cache)
+    {
+        if (!isActive)
+        {
+            return new System.Numerics.Vector4(0.55f, 0.62f, 0.78f, 0.40f);
+        }
+
+        if (mat == null)
+        {
+            return new System.Numerics.Vector4(0.80f, 0.82f, 0.86f, 1.0f);
+        }
+
+        if (cache.TryGetValue(mat, out var cached))
+        {
+            return cached;
+        }
+
+        var tint = new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f);
+        if (mat.m_SavedProperties?.m_Colors != null)
+        {
+            foreach (var propName in MaterialColorPropertyNames)
+            {
+                for (int i = 0; i < mat.m_SavedProperties.m_Colors.Length; i++)
+                {
+                    var kv = mat.m_SavedProperties.m_Colors[i];
+                    if (string.Equals(kv.Key, propName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var c = kv.Value;
+                        if (float.IsFinite(c.R) && float.IsFinite(c.G) && float.IsFinite(c.B))
+                        {
+                            float r = Math.Clamp(c.R, 0.08f, 1.0f);
+                            float g = Math.Clamp(c.G, 0.08f, 1.0f);
+                            float b = Math.Clamp(c.B, 0.08f, 1.0f);
+                            float a = float.IsFinite(c.A) ? Math.Clamp(c.A, 0.25f, 1.0f) : 1.0f;
+                            tint = new System.Numerics.Vector4(r, g, b, a);
+                            cache[mat] = tint;
+                            return tint;
+                        }
+                    }
+                }
+            }
+        }
+
+        cache[mat] = tint;
+        return tint;
+    }
+
+    private static bool IsLikelyAuxiliaryHelper(string? goName, string hierarchyPath, Material? mat)
+    {
+        string combined = $"{goName} {hierarchyPath}";
+        foreach (var marker in AuxiliaryNameMarkers)
+        {
+            if (combined.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        if (mat != null && !string.IsNullOrEmpty(mat.m_Name))
+        {
+            if (mat.m_Name.Contains("occlude", StringComparison.OrdinalIgnoreCase)
+                || mat.m_Name.Contains("collider", StringComparison.OrdinalIgnoreCase)
+                || mat.m_Name.Contains("invisible", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ResolveEffectiveActive(GameObject go, Transform tr, Dictionary<Transform, bool> cache)
+    {
+        if (cache.TryGetValue(tr, out bool cached)) return cached;
+        bool active = go.m_IsActive;
+        if (active && tr.m_Father != null && tr.m_Father.TryGet(out var parentTr) && parentTr != null)
+        {
+            if (parentTr.m_GameObject != null && parentTr.m_GameObject.TryGet(out var parentGo) && parentGo != null)
+            {
+                active = ResolveEffectiveActive(parentGo, parentTr, cache);
+            }
+        }
+        cache[tr] = active;
+        return active;
+    }
+
     private static Transform? ResolveTransform(GameObject go)
     {
         if (go.m_Transform != null) return go.m_Transform;
+        if (go.m_Components == null) return null;
         foreach (var compPtr in go.m_Components)
         {
             if (compPtr.TryGet(out var comp) && comp is Transform tr)
@@ -572,31 +955,70 @@ public static class Scene3DSceneBuilder
 
         string selfName = tr.m_GameObject != null && tr.m_GameObject.TryGet(out var go) && !string.IsNullOrWhiteSpace(go?.m_Name)
             ? go!.m_Name
-            : $"Transform_{tr.m_PathID}";
-        string full = selfName;
+            : "GameObject";
+        string path = selfName;
         if (tr.m_Father != null && tr.m_Father.TryGet(out var parent) && parent != null)
         {
             string parentPath = ResolveHierarchyPathCore(parent, cache, visiting);
-            if (!string.IsNullOrEmpty(parentPath)) full = $"{parentPath}/{selfName}";
+            if (!string.IsNullOrEmpty(parentPath)) path = parentPath + "/" + selfName;
         }
 
         visiting.Remove(tr);
-        cache[tr] = full;
-        return full;
+        cache[tr] = path;
+        return path;
     }
 
-    private static void ComputeWorldBoundsFromMesh(float[] vertices, int vertexCount, Matrix4x4 world, out System.Numerics.Vector3 min, out System.Numerics.Vector3 max)
+    private static void ComputeLocalBoundsForSubMeshes(
+        Mesh mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        out System.Numerics.Vector3 min,
+        out System.Numerics.Vector3 max)
     {
+        if (subMeshCount > 0 && mesh.m_SubMeshes != null && firstSubMesh < mesh.m_SubMeshes.Length)
+        {
+            min = new System.Numerics.Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            max = new System.Numerics.Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            bool any = false;
+            int end = Math.Min(mesh.m_SubMeshes.Length, firstSubMesh + subMeshCount);
+            for (int s = firstSubMesh; s < end; s++)
+            {
+                var sm = mesh.m_SubMeshes[s];
+                if (sm.localAABB != null)
+                {
+                    var c = new System.Numerics.Vector3(sm.localAABB.m_Center.X, sm.localAABB.m_Center.Y, sm.localAABB.m_Center.Z);
+                    var e = new System.Numerics.Vector3(MathF.Abs(sm.localAABB.m_Extent.X), MathF.Abs(sm.localAABB.m_Extent.Y), MathF.Abs(sm.localAABB.m_Extent.Z));
+                    if (e.LengthSquared() > 1e-8f)
+                    {
+                        ExpandSceneBounds(c - e, c + e, ref min, ref max, ref any);
+                    }
+                }
+            }
+            if (any) return;
+        }
+
         min = new System.Numerics.Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
         max = new System.Numerics.Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-        int count = Math.Min(vertexCount, vertices.Length / 3);
+        var verts = mesh.m_Vertices;
+        if (verts == null || verts.Length < 3)
+        {
+            min = System.Numerics.Vector3.Zero;
+            max = System.Numerics.Vector3.Zero;
+            return;
+        }
+        int count = Math.Min(mesh.m_VertexCount, verts.Length / 3);
         for (int i = 0; i < count; i++)
         {
-            var local = new System.Numerics.Vector3(vertices[i * 3 + 0], vertices[i * 3 + 1], vertices[i * 3 + 2]);
-            var wp = System.Numerics.Vector3.Transform(local, world);
-            if (!float.IsFinite(wp.X) || !float.IsFinite(wp.Y) || !float.IsFinite(wp.Z)) continue;
-            min = System.Numerics.Vector3.Min(min, wp);
-            max = System.Numerics.Vector3.Max(max, wp);
+            float x = verts[i * 3 + 0];
+            float y = verts[i * 3 + 1];
+            float z = verts[i * 3 + 2];
+            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z)) continue;
+            if (x < min.X) min.X = x;
+            if (y < min.Y) min.Y = y;
+            if (z < min.Z) min.Z = z;
+            if (x > max.X) max.X = x;
+            if (y > max.Y) max.Y = y;
+            if (z > max.Z) max.Z = z;
         }
         if (float.IsInfinity(min.X))
         {
@@ -605,16 +1027,15 @@ public static class Scene3DSceneBuilder
         }
     }
 
-    private static void ComputeWorldBoundsFromPoints(AssetStudio.Vector3[] points, Matrix4x4 world, out System.Numerics.Vector3 min, out System.Numerics.Vector3 max)
+    private static void ComputeLocalBoundsFromPoints(Vector3[] points, out System.Numerics.Vector3 min, out System.Numerics.Vector3 max)
     {
         min = new System.Numerics.Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
         max = new System.Numerics.Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
         for (int i = 0; i < points.Length; i++)
         {
-            var wp = System.Numerics.Vector3.Transform(new System.Numerics.Vector3(points[i].X, points[i].Y, points[i].Z), world);
-            if (!float.IsFinite(wp.X) || !float.IsFinite(wp.Y) || !float.IsFinite(wp.Z)) continue;
-            min = System.Numerics.Vector3.Min(min, wp);
-            max = System.Numerics.Vector3.Max(max, wp);
+            var p = new System.Numerics.Vector3(points[i].X, points[i].Y, points[i].Z);
+            min = System.Numerics.Vector3.Min(min, p);
+            max = System.Numerics.Vector3.Max(max, p);
         }
         if (float.IsInfinity(min.X))
         {
@@ -623,23 +1044,40 @@ public static class Scene3DSceneBuilder
         }
     }
 
+    private static void TransformAabb(
+        System.Numerics.Vector3 localMin,
+        System.Numerics.Vector3 localMax,
+        Matrix4x4 world,
+        out System.Numerics.Vector3 worldMin,
+        out System.Numerics.Vector3 worldMax)
+    {
+        var center = (localMin + localMax) * 0.5f;
+        var extent = (localMax - localMin) * 0.5f;
+        var wc = System.Numerics.Vector3.Transform(center, world);
+        float ex = MathF.Abs(world.M11) * extent.X + MathF.Abs(world.M21) * extent.Y + MathF.Abs(world.M31) * extent.Z;
+        float ey = MathF.Abs(world.M12) * extent.X + MathF.Abs(world.M22) * extent.Y + MathF.Abs(world.M32) * extent.Z;
+        float ez = MathF.Abs(world.M13) * extent.X + MathF.Abs(world.M23) * extent.Y + MathF.Abs(world.M33) * extent.Z;
+        var we = new System.Numerics.Vector3(ex, ey, ez);
+        worldMin = wc - we;
+        worldMax = wc + we;
+    }
+
     private static void ExpandSceneBounds(
-        System.Numerics.Vector3 itemMin,
-        System.Numerics.Vector3 itemMax,
+        System.Numerics.Vector3 min,
+        System.Numerics.Vector3 max,
         ref System.Numerics.Vector3 sceneMin,
         ref System.Numerics.Vector3 sceneMax,
         ref bool hasBounds)
     {
+        if (!float.IsFinite(min.X) || !float.IsFinite(max.X)) return;
         if (!hasBounds)
         {
-            sceneMin = itemMin;
-            sceneMax = itemMax;
+            sceneMin = min;
+            sceneMax = max;
             hasBounds = true;
+            return;
         }
-        else
-        {
-            sceneMin = System.Numerics.Vector3.Min(sceneMin, itemMin);
-            sceneMax = System.Numerics.Vector3.Max(sceneMax, itemMax);
-        }
+        sceneMin = System.Numerics.Vector3.Min(sceneMin, min);
+        sceneMax = System.Numerics.Vector3.Max(sceneMax, max);
     }
 }

@@ -30,6 +30,44 @@ void main()
 	color = vertexColor; 
 }";
 
+        private const string vsSceneInstancedSource = @"
+layout(location = 0) in vec3 vertexPosition;
+layout(location = 1) in vec3 normalDirection;
+layout(location = 4) in vec4 iModelCol0;
+layout(location = 5) in vec4 iModelCol1;
+layout(location = 6) in vec4 iModelCol2;
+layout(location = 7) in vec4 iModelCol3;
+layout(location = 8) in vec4 iTint;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+out vec3 vWorldNormal;
+out vec4 vTint;
+void main()
+{
+	mat4 modelMat = mat4(iModelCol0, iModelCol1, iModelCol2, iModelCol3);
+	gl_Position = projMatrix * viewMatrix * modelMat * vec4(vertexPosition, 1.0);
+	vec3 wn = mat3(modelMat) * normalDirection;
+	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+	vTint = iTint;
+}";
+
+        private const string fsSceneInstancedSource = @"
+in vec3 vWorldNormal;
+in vec4 vTint;
+layout(location = 0) out vec4 outputColor;
+void main()
+{
+	vec3 unitNormal = normalize(vWorldNormal);
+	if (!gl_FrontFacing)
+		unitNormal = -unitNormal;
+	float keyLight = max(dot(unitNormal, normalize(vec3(0.55, 0.72, 0.42))), 0.0);
+	float fillLight = max(dot(unitNormal, normalize(vec3(-0.60, 0.35, -0.50))), 0.0);
+	float hemi = 0.5 + 0.5 * unitNormal.y;
+	vec3 ambient = mix(vec3(0.24, 0.25, 0.29), vec3(0.46, 0.50, 0.58), hemi);
+	vec3 light = ambient + keyLight * vec3(0.68, 0.66, 0.62) + fillLight * vec3(0.22, 0.26, 0.34);
+	outputColor = vec4(clamp(vTint.rgb * light, 0.0, 1.0), vTint.a);
+}";
+
         private const string fsSource = @"
 in vec3 normal;
 layout(location = 0) out vec4 outputColor;
@@ -520,6 +558,10 @@ void main()
         private int uniformViewMatrixRed;
         private int uniformProjMatrixRed;
 
+        private int pgmSceneInstancedID;
+        private int uniformViewMatrixSceneInstanced;
+        private int uniformProjMatrixSceneInstanced;
+
         protected override void OnOpenGlInit(GlInterface gl)
         {
             try
@@ -616,6 +658,10 @@ void main()
                 uniformViewMatrixRed = GL.GetUniformLocation(pgmRedID, "viewMatrix");
                 uniformProjMatrixRed = GL.GetUniformLocation(pgmRedID, "projMatrix");
 
+                pgmSceneInstancedID = CreateShaderProgram(glslVersion, precision, vsSceneInstancedSource, fsSceneInstancedSource, nameof(pgmSceneInstancedID));
+                uniformViewMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "viewMatrix");
+                uniformProjMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "projMatrix");
+
                 // Force clean viewport & GPU buffer/texture re-upload if the GL context was re-initialized while geometry is loaded.
                 lastWidth = 0;
                 lastHeight = 0;
@@ -644,8 +690,12 @@ void main()
                     }
                 }
 
-                if (vertexData != null)
+                if (vertexData != null || hasPendingScene3DUpload || isScene3DMode)
                 {
+                    if (isScene3DMode && sceneUniqueGpuMeshes == null && !hasPendingScene3DUpload && activeSceneSnapshot != null && activeSceneViewModel != null)
+                    {
+                        LoadFullScene3D(activeSceneSnapshot, activeSceneViewModel);
+                    }
                     RequestNextFrameRendering();
                 }
             }
@@ -668,6 +718,8 @@ void main()
                 DeleteProgramIfCreated(ref pgmPbrID);
                 DeleteProgramIfCreated(ref pgmGreenID);
                 DeleteProgramIfCreated(ref pgmYellowID);
+                CleanupScene3DGpuResources();
+                DeleteProgramIfCreated(ref pgmSceneInstancedID);
                 DeleteProgramIfCreated(ref pgmRedID);
                 DeletePreviewTextures();
                 lastWidth = 0;
