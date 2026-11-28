@@ -124,6 +124,7 @@ namespace AssetStudio
             public readonly bool AllowExternalCascadeGuard;
             public readonly bool SerializedFilesOnly;
             public readonly bool SkipDecompressionCache;
+            public bool StrictInput { get; init; }
             public readonly object CascadePromptLock = new object();
             public int TotalCount;
             public int EnqueuedExternalCount;
@@ -726,6 +727,20 @@ namespace AssetStudio
             LoadFile(reader, context);
         }
 
+        internal void LoadScriptingInput(FileReader reader)
+        {
+            var context = new LoadContext(1, skipDecompressionCache: true) { StrictInput = true };
+            if (reader.FileType != FileType.AssetsFile && reader.FileType != FileType.BundleFile)
+            {
+                reader.Dispose();
+                throw new NotSupportedException("Expected a serialized Unity file or bundle.");
+            }
+            LoadFile(reader, context);
+            ResolveExternalTypeTrees(context.LoadedAssetsFiles);
+            if (assetsFileList.Count == 0)
+                throw new InvalidDataException("The input contains no serialized asset files.");
+        }
+
         private void LoadFile(FileReader reader, LoadContext context)
         {
             switch (reader.FileType)
@@ -764,8 +779,9 @@ namespace AssetStudio
                 Logger.Info($"Loading {reader.FullPath}");
                 try
                 {
-                    var assetsFile = new SerializedFile(reader, this);
-                    CheckStrippedVersion(assetsFile);
+                    var assetsFile = new SerializedFile(reader, this, context.StrictInput);
+                    if (!context.StrictInput)
+                        CheckStrippedVersion(assetsFile);
                     
                     lock (loadLock)
                     {
@@ -844,6 +860,7 @@ namespace AssetStudio
                     eventHandle.Set();
                     Logger.Error($"Error while reading assets file {reader.FullPath}", e);
                     reader.Dispose();
+                    if (context.StrictInput) throw;
                 }
             }
             else
@@ -921,7 +938,7 @@ namespace AssetStudio
             {
                 try
                 {
-                    var assetsFile = new SerializedFile(reader, this);
+                    var assetsFile = new SerializedFile(reader, this, context.StrictInput);
                     if (!string.IsNullOrEmpty(originalPath))
                     {
                         assetsFile.originalPath = originalPath;
@@ -931,7 +948,8 @@ namespace AssetStudio
                     {
                         assetsFile.SetVersion(unityVersion);
                     }
-                    CheckStrippedVersion(assetsFile);
+                    if (!context.StrictInput)
+                        CheckStrippedVersion(assetsFile);
                     
                     lock (loadLock)
                     {
@@ -948,12 +966,15 @@ namespace AssetStudio
                     eventHandle.Set();
                     Logger.Error($"Error while reading assets file {reader.FullPath} from {Path.GetFileName(originalPath)}", e);
                     reader.Dispose();
+                    if (context.StrictInput) throw;
                 }
             }
             else
             {
                 Logger.Info($"Skipping {originalPath} ({reader.FileName})");
                 reader.Dispose();
+                if (context.StrictInput)
+                    throw new InvalidDataException($"Duplicate serialized file name '{reader.FileName}' in the input.");
             }
         }
 
@@ -1006,7 +1027,7 @@ namespace AssetStudio
                     FileReader subReader;
                     try
                     {
-                        subReader = new FileReader(dummyPath, file.stream);
+                        subReader = context.StrictInput ? FileReader.OpenPlain(dummyPath, file.stream) : new FileReader(dummyPath, file.stream);
                     }
                     catch
                     {
@@ -1018,6 +1039,11 @@ namespace AssetStudio
                     if (subReader.FileType == FileType.AssetsFile)
                     {
                         LoadAssetsFromMemory(subReader, context, originalPath ?? reader.FullPath, bundleFile.m_Header.unityRevision);
+                    }
+                    else if (context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) != 0)
+                    {
+                        subReader.Dispose();
+                        throw new InvalidDataException($"Unrecognized serialized bundle entry '{file.path}'.");
                     }
                     else if (serializedFilesOnly)
                     {
@@ -1046,6 +1072,7 @@ namespace AssetStudio
                     str += $" from {Path.GetFileName(originalPath)}";
                 }
                 Logger.Error(str, e);
+                if (context.StrictInput) throw;
             }
             finally
             {
@@ -2328,8 +2355,16 @@ namespace AssetStudio
 
         public void Clear()
         {
-            DisableMemoryPressureCheck = false;
-            ShouldStopLoading = false;
+            Clear(resetSharedState: true);
+        }
+
+        internal void Clear(bool resetSharedState)
+        {
+            if (resetSharedState)
+            {
+                DisableMemoryPressureCheck = false;
+                ShouldStopLoading = false;
+            }
             LazyLoading = false;
             ProjectRoot = null;
             LruCache.Clear();
@@ -2358,8 +2393,11 @@ namespace AssetStudio
             assetsFileIndexCache.Clear();
             inferredUnityVersion = "";
             LastSkippedExternalDependencyCount = 0;
-            DecryptionHelper.ClearSessionCaches();
-            AssetHandle.ClearSourceHashCache();
+            if (resetSharedState)
+            {
+                DecryptionHelper.ClearSessionCaches();
+                AssetHandle.ClearSourceHashCache();
+            }
         }
 
         public void Dispose()

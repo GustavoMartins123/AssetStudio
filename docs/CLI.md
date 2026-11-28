@@ -27,7 +27,7 @@ On Windows, use `-p:RuntimeIdentifier=win-x64` and copy `Texture2DDecoderNative/
 
 ## Commands
 
-Every command takes a file or a folder. Put paths with spaces or accents in quotes, for example `"path/to/My Project/App_Data"`.
+The read commands accept a file or folder. The editing command takes a single file. Quote paths that contain spaces.
 
 | Command | What it does |
 | --- | --- |
@@ -35,10 +35,31 @@ Every command takes a file or a folder. Put paths with spaces or accents in quot
 | `list <path> [--type <ClassID>] [--filter <text>] [--format text\|json\|jsonl\|csv]` | Lists the assets inside the files. `--type` takes a class name or number (`Texture2D`, `28`). `--filter` matches part of the asset name, container path or serialized file name, ignoring case. |
 | `inspect <path> --path-id <id> [--file <serialized file name>] [--format text\|json]` | Shows one asset: source file, container path, byte range, Unity version and its TypeTree dump. |
 | `export <path> --output <dir> [options]` | Converts and writes assets (see below). |
+| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates an edited standalone file or uncompressed UnityFS bundle and an exact `.bak` of its source. Available in the source tree after v0.20.1. |
 | `--version` | Prints the CLI version and build revision (`release` or `dev+<commit>`). |
 | `--help` | Prints the usage. |
 
 ### Examples
+
+To change a TextAsset in a standalone player file, supply its numeric PathID,
+the file containing the replacement bytes, and a new output directory. For a
+UnityFS bundle, also supply the exact directory entry containing the serialized
+file.
+
+```text
+AssetStudio.CLI edit-text data.assets 42 replacement.txt edited
+AssetStudio.CLI edit-text input.bundle 42 replacement.txt edited-bundle --entry CAB-example
+```
+
+The command stages a byte-for-byte backup and an edited copy, reopens the
+edited data, verifies the replacement and neighboring objects, then moves the
+completed directory into place. The destination must be new. Standalone edits
+require little-endian player format 22 and standard TextAsset layout. The
+128 MiB limit applies to input, output and decompressed data. Bundle input can
+use uncompressed or LZ4/LZ4HC blocks in UnityFS versions 6 through 8. Output
+uses uncompressed blocks. Use these files independently of Addressables.
+Catalog hashes, CRCs, texture payloads and script fields are outside the scope
+of this command.
 
 ```text
 $ AssetStudio.CLI scan fixture

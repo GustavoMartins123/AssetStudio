@@ -2,6 +2,40 @@
 
 This document describes the module boundaries, shared GUI/CLI pipelines, lifecycle and disposal contracts, and core pipeline partitions across the AssetStudio solution.
 
+## Scripting from .NET
+
+Reference the `AssetStudio` project from a .NET 10 application and import
+`AssetStudio.Scripting.V1`. The built-in adapter opens one serialized file or
+UnityFS bundle per document. Object identity includes the serialized file name
+and PathID. Enumeration reads metadata. Inspection also decodes the embedded
+TypeTree when available.
+
+```csharp
+using AssetStudio.Scripting.V1;
+
+using var document = AssetSource.Open(inputPath);
+foreach (var asset in document.List())
+{
+    Console.WriteLine($"{asset.Id.SerializedFile} {asset.Id.PathId} {asset.ClassId} {asset.ByteSize}");
+}
+```
+
+`document.Export(id, AssetExportFormat.SerializedBytes, destination)` streams
+the serialized object. Use `TextAssetContent` to extract the original text asset
+payload, including binary data. Both operations return the number of bytes
+written. The caller owns the destination stream and must discard partial output
+if writing fails or is cancelled. Dispose the document after enumeration and
+exports have finished.
+
+For a custom format, implement `IAssetFormatAdapter` and pass the desired
+adapters to `AssetSource.Open(path, adapters)`. Each probe receives at most
+256 header bytes and the full file length. Exactly one adapter must match.
+Include `AssetSource.Unity` explicitly to allow standard Unity input in that
+set. Adapters execute in the calling process and own the source stream after
+successfully opening a document. Unknown formats and ambiguous matches raise
+exceptions. The built-in reader requires a recognized engine version and
+serialized file format. Tuanjie and Unity 7000.x have no built-in adapter.
+
 ## Solution Layer Boundaries
 
 Dependencies flow strictly downward from hosts to shared conversion utilities and core Unity readers:

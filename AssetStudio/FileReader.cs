@@ -29,6 +29,9 @@ namespace AssetStudio
         {
         }
 
+        internal static FileReader OpenPlain(string path, Stream stream) =>
+            new FileReader(path, (stream, stream, null, null), EndianType.BigEndian, isInitialOpen: true);
+
         private FileReader(string path, (Stream Stream, Stream Source, string? ProviderId, StreamEncryptionBarrier? Barrier) prepared, EndianType endian, bool isInitialOpen)
             : base(prepared.Stream, endian)
         {

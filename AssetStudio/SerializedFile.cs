@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 
 namespace AssetStudio
 {
-    public class SerializedFile
+    public partial class SerializedFile
     {
         public AssetsManager assetsManager;
         public FileReader reader;
@@ -38,6 +38,12 @@ namespace AssetStudio
         public int ExternalTypeTreeCount;
 
         public SerializedFile(FileReader reader, AssetsManager assetsManager)
+            : this(reader, assetsManager, requireKnownFormat: false)
+        {
+        }
+
+        internal SerializedFile(FileReader reader, AssetsManager assetsManager, bool requireKnownFormat,
+            Dictionary<long, long>? objectOffsetFields = null)
         {
             this.assetsManager = assetsManager;
             this.reader = reader;
@@ -50,6 +56,9 @@ namespace AssetStudio
             header.m_MetadataSize = reader.ReadUInt32();
             header.m_FileSize = reader.ReadUInt32();
             header.m_Version = (SerializedFileFormatVersion)reader.ReadUInt32();
+            if (requireKnownFormat && (header.m_Version < SerializedFileFormatVersion.Unknown_8
+                || header.m_Version > SerializedFileFormatVersion.ExtractableTypeTree))
+                throw new NotSupportedException($"Unsupported serialized file format {(uint)header.m_Version}.");
             header.m_DataOffset = reader.ReadUInt32();
 
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_9)
@@ -146,6 +155,7 @@ namespace AssetStudio
                     objectInfo.m_PathID = reader.ReadInt64();
                 }
 
+                objectOffsetFields?.Add(objectInfo.m_PathID, reader.Position);
                 if (header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport)
                     objectInfo.byteStart = reader.ReadInt64();
                 else
@@ -571,6 +581,11 @@ namespace AssetStudio
         }
 
         public bool IsVersionStripped => unityVersion == strippedVersion;
+
+        [GeneratedRegex(@"\A[0-9]+\.[0-9]+\.[0-9]+(?:[abfp][0-9]+)?\z", RegexOptions.CultureInvariant)]
+        private static partial Regex StandardReleaseVersion();
+
+        internal bool HasStandardReleaseVersion => StandardReleaseVersion().IsMatch(unityVersion);
 
         private const string strippedVersion = "0.0.0";
     }

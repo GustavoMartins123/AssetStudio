@@ -66,5 +66,5 @@ For per-version evidence see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). F
 
 ## Under Study & Planned (Not Available Yet)
 
-1. **Safe Asset Editing & Repacking**: Replacing textures, text files, or script fields with automatic `.bak` backups, repacking bundle files, and updating Addressables catalog checksums.
+1. **Editing and repacking**: texture replacement, script-field editing, and Addressables catalog updates are planned. The development CLI includes a limited [TextAsset copy editor](docs/CLI.md) with backups and standalone UnityFS repacking.
 2. Evaluating: Live2D export, Nintendo Switch texture layouts, Tuanjie engine files, Unity 7000.x.

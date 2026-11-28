@@ -12,6 +12,49 @@ namespace AssetStudio.Tests
     {
         private readonly record struct SyntheticBundleNode(string Path, byte[] Payload, uint Flags = 4);
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void EditTextCreatesRepackedCopyAndExactBackup(bool metadataAtEnd)
+        {
+            var serialized = SyntheticSerializedFile.BuildTextAssets([(23, "sample", "short")], out _);
+            var resource = CreateDeterministicPayload(80, 41);
+            var original = BuildUnityFsV6Bundle([new("data", serialized), new("data.resS", resource, 0)],
+                CompressionType.Lz4, CompressionType.Lz4, metadataAtEnd, 100);
+            var directory = Directory.CreateTempSubdirectory();
+            try
+            {
+                var input = Path.Combine(directory.FullName, "input.bundle");
+                var replacement = Path.Combine(directory.FullName, "text.bin");
+                var output = Path.Combine(directory.FullName, "result");
+                var content = CreateDeterministicPayload(165, 9);
+                File.WriteAllBytes(input, original);
+                File.WriteAllBytes(replacement, content);
+                using var error = new StringWriter();
+                string[] args = ["edit-text", input, "23", replacement, output, "--entry", "data"];
+                Assert.True(CLI.CliRunner.Run(args, TextWriter.Null, error) == 0, error.ToString());
+                Assert.Equal(original, File.ReadAllBytes(input));
+                Assert.Equal(original, File.ReadAllBytes(Path.Combine(output, "input.bundle.bak")));
+                var result = Path.Combine(output, "input.bundle");
+                using (var reader = new FileReader(result))
+                using (var bundle = new BundleFile(reader))
+                    AssertStreamFile(bundle.fileList[1], "data.resS", "data.resS", resource);
+                using (var document = Scripting.V1.AssetSource.Open(result))
+                using (var payload = new MemoryStream())
+                {
+                    document.Export(new("data", 23), Scripting.V1.AssetExportFormat.TextAssetContent, payload);
+                    Assert.Equal(content, payload.ToArray());
+                }
+                Assert.Equal(CLI.CliRunner.ExitRuntimeError, CLI.CliRunner.Run(args, TextWriter.Null, error));
+                args[4] = Path.Combine(directory.FullName, "invalid");
+                args[6] = "missing";
+                Assert.Equal(CLI.CliRunner.ExitRuntimeError, CLI.CliRunner.Run(args, TextWriter.Null, error));
+                Assert.False(Directory.Exists(args[4]));
+                Assert.Single(directory.GetDirectories());
+            }
+            finally { directory.Delete(recursive: true); }
+        }
+
         [Fact]
         public void BundleFile_UnityFSv6_Uncompressed_RoundTripsMultipleNodesAccurately()
         {

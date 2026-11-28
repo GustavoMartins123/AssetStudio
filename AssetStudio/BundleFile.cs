@@ -3,6 +3,7 @@ using K4os.Compression.LZ4;
 using Microsoft.Win32.SafeHandles;
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.ExceptionServices;
@@ -78,6 +79,9 @@ namespace AssetStudio
         public Header m_Header = new Header();
         private StorageBlock[] m_BlocksInfo = Array.Empty<StorageBlock>();
         private Node[] m_DirectoryInfo = Array.Empty<Node>();
+        internal IReadOnlyList<Node> DirectoryNodes => m_DirectoryInfo;
+        internal byte[] UncompressedDataHash { get; private set; } = Array.Empty<byte>();
+        private readonly int? editSizeLimit;
         private readonly bool allowParallelDecompression;
         private readonly long? lowMemoryThresholdOverride;
 
@@ -105,7 +109,19 @@ namespace AssetStudio
             bool allowParallelDecompression,
             long? lowMemoryThresholdOverride = null,
             bool serializedFilesOnly = false)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, null)
         {
+        }
+
+        internal BundleFile(FileReader reader, int editSizeLimit)
+            : this(reader, null, false, long.MaxValue, false, editSizeLimit)
+        {
+        }
+
+        private BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache,
+            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, int? editSizeLimit)
+        {
+            this.editSizeLimit = editSizeLimit;
             this.allowParallelDecompression = allowParallelDecompression;
             this.lowMemoryThresholdOverride = lowMemoryThresholdOverride;
             m_Header = new Header();
@@ -113,6 +129,8 @@ namespace AssetStudio
             m_Header.version = reader.ReadUInt32();
             m_Header.unityVersion = reader.ReadStringToNull();
             m_Header.unityRevision = reader.ReadStringToNull();
+            if (editSizeLimit.HasValue && (m_Header.signature != "UnityFS" || m_Header.version is < 6 or > 8))
+                throw new NotSupportedException("Editing requires a UnityFS version 6, 7 or 8 container.");
             switch (m_Header.signature)
             {
                 case "UnityArchive":
@@ -238,7 +256,38 @@ namespace AssetStudio
                 case "UnityFS":
                     {
                         ReadHeader(reader);
+                        if (editSizeLimit.HasValue && (m_Header.size != reader.BaseStream.Length ||
+                            m_Header.uncompressedBlocksInfoSize > editSizeLimit.Value ||
+                            !IsEditableCompression((uint)m_Header.flags) ||
+                            ((m_Header.flags & ArchiveFlags.CompressionTypeMask) == 0 && m_Header.compressedBlocksInfoSize != m_Header.uncompressedBlocksInfoSize) ||
+                            (m_Header.flags & ArchiveFlags.BlocksAndDirectoryInfoCombined) == 0 ||
+                            (m_Header.flags & ~(ArchiveFlags.CompressionTypeMask | ArchiveFlags.BlocksAndDirectoryInfoCombined |
+                                ArchiveFlags.BlocksInfoAtTheEnd | ArchiveFlags.BlockInfoNeedPaddingAtStart)) != 0))
+                            throw new NotSupportedException("Unsupported UnityFS flags, metadata size or multi-bundle input.");
                         ReadBlocksInfoAndDirectory(reader);
+                        if (editSizeLimit.HasValue)
+                        {
+                            long size = m_BlocksInfo.Sum(b => (long)b.uncompressedSize);
+                            if (size > editSizeLimit.Value || m_BlocksInfo.Any(b => b.compressedSize > editSizeLimit.Value ||
+                                !IsEditableCompression((uint)b.flags) || (b.flags & ~StorageBlockFlags.CompressionTypeMask) != 0 ||
+                                (b.flags == 0 && b.compressedSize != b.uncompressedSize)))
+                                throw new NotSupportedException("Unsupported storage block flags or decompressed bundle size.");
+                            long expectedEnd = reader.Position + m_BlocksInfo.Sum(b => (long)b.compressedSize);
+                            if ((m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
+                                expectedEnd += m_Header.compressedBlocksInfoSize;
+                            if (expectedEnd != m_Header.size)
+                                throw new InvalidDataException("Unexpected data outside UnityFS storage blocks.");
+                            var data = new MemoryStream((int)size);
+                            try
+                            {
+                                ReadBlocks(reader, data);
+                                if (data.Length != size) throw new InvalidDataException("UnityFS payload length mismatch.");
+                                ReadFiles(data, reader.FullPath);
+                                BlocksStream = data;
+                            }
+                            catch { data.Dispose(); throw; }
+                            break;
+                        }
                         if (serializedFilesOnly && TryReadSerializedNodesPartial(reader))
                         {
                             break;
@@ -346,6 +395,9 @@ namespace AssetStudio
                     throw new NotSupportedException($"Unsupported bundle signature '{m_Header.signature}'.");
             }
         }
+
+        private static bool IsEditableCompression(uint flags) =>
+            (CompressionType)(flags & (uint)ArchiveFlags.CompressionTypeMask) is CompressionType.None or CompressionType.Lz4 or CompressionType.Lz4HC;
 
         private bool HasCompressedBlocks()
         {
@@ -899,7 +951,7 @@ namespace AssetStudio
             }
             using (var blocksInfoReader = new EndianBinaryReader(blocksInfoUncompresseddStream))
             {
-                var uncompressedDataHash = blocksInfoReader.ReadBytes(16);
+                UncompressedDataHash = blocksInfoReader.ReadBytes(16);
                 var blocksInfoCount = blocksInfoReader.ReadInt32();
                 if (blocksInfoCount < 0 || (long)blocksInfoCount * 10 > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
                 {
@@ -932,6 +984,8 @@ namespace AssetStudio
                         path = blocksInfoReader.ReadStringToNull(),
                     };
                 }
+                if (editSizeLimit.HasValue && blocksInfoReader.Position != blocksInfoUncompresseddStream.Length)
+                    throw new NotSupportedException("Unknown trailing UnityFS directory metadata.");
             }
             if ((m_Header.flags & ArchiveFlags.BlockInfoNeedPaddingAtStart) != 0)
             {
