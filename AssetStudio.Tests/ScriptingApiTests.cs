@@ -91,6 +91,38 @@ public sealed class ScriptingApiTests
     }
 
     [Fact]
+    public void UnitySevenListsInspectsAndExportsEditorBuiltAssets()
+    {
+        var path = UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture");
+        using var document = AssetSource.Open(path);
+        var assets = document.List().ToArray();
+        Assert.Equal(42, assets.Length);
+        Assert.All(assets, asset => Assert.Equal("7000.0.0a22", asset.UnityVersion));
+        var dumps = assets.Select(asset => document.Inspect(asset.Id)).ToArray();
+        Assert.Contains(dumps, item => item.Asset.ClassId == (int)ClassIDType.MonoBehaviour &&
+            item.TypeTreeDump!.Contains("int side = 11", StringComparison.Ordinal));
+
+        var texts = assets.Where(asset => asset.ClassId == (int)ClassIDType.TextAsset).ToArray();
+        Assert.Equal(2, texts.Length);
+        var contents = texts.Select(asset =>
+        {
+            using var raw = new MemoryStream();
+            Assert.Equal(asset.ByteSize, document.Export(asset.Id, AssetExportFormat.SerializedBytes, raw));
+            raw.Position = 0;
+            using var reader = new BinaryReader(raw);
+            string name = reader.ReadAlignedString();
+            byte[] expected = reader.ReadBytes(reader.ReadInt32());
+            using var text = new MemoryStream();
+            Assert.Equal(expected.LongLength, document.Export(asset.Id, AssetExportFormat.TextAssetContent, text));
+            Assert.Equal(expected, text.ToArray());
+            return (name, expected);
+        }).ToDictionary(item => item.name, item => item.expected);
+        foreach (var filename in new[] { "notes.txt", "blob.bytes" })
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File($"6000.5/fixture/Truth/{filename}")),
+                contents[Path.GetFileNameWithoutExtension(filename)]);
+    }
+
+    [Fact]
     public void ReadsEditorBuiltUnityFsTextAndTypeTree()
     {
         var path = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");

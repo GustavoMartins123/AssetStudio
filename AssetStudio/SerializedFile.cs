@@ -58,11 +58,9 @@ namespace AssetStudio
             header.m_MetadataSize = reader.ReadUInt32();
             header.m_FileSize = reader.ReadUInt32();
             header.m_Version = (SerializedFileFormatVersion)reader.ReadUInt32();
-            if (header.m_Version > SerializedFileFormatVersion.ExtractableTypeTree &&
-                header.m_Version != SerializedFileFormatVersion.SharedTypeTrees)
-                throw new NotSupportedException($"Unsupported serialized file format {(uint)header.m_Version}.");
-            if (requireKnownFormat && (header.m_Version < SerializedFileFormatVersion.Unknown_8
-                || header.m_Version > SerializedFileFormatVersion.ExtractableTypeTree))
+            if ((requireKnownFormat && header.m_Version < SerializedFileFormatVersion.Unknown_8) ||
+                (header.m_Version > SerializedFileFormatVersion.ExtractableTypeTree &&
+                 header.m_Version != SerializedFileFormatVersion.SharedTypeTrees))
                 throw new NotSupportedException($"Unsupported serialized file format {(uint)header.m_Version}.");
             header.m_DataOffset = reader.ReadUInt32();
 

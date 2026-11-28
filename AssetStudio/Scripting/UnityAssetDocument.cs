@@ -45,8 +45,10 @@ internal sealed class UnityAssetDocument : IAssetDocument
             cancellationToken.ThrowIfCancellationRequested();
             var major = file.version[0];
             var minor = file.version[1];
-            if (!(major == 3 && minor >= 4 || major is 4 or 5 || major is >= 2017 and <= 2023
-                || major == 6000 && minor <= 5) || !file.HasStandardReleaseVersion)
+            bool supported = file.header.m_Version == SerializedFileFormatVersion.SharedTypeTrees
+                ? major == 7000 && minor == 0
+                : major == 3 && minor >= 4 || major is 4 or 5 || major is >= 2017 and <= 2023 || major == 6000 && minor <= 5;
+            if (!supported || !file.HasStandardReleaseVersion)
                 throw new NotSupportedException($"Unsupported Unity engine version '{file.unityVersion}'.");
 
             if (file.ObjectInfoDic.Count != file.m_Objects.Count)
