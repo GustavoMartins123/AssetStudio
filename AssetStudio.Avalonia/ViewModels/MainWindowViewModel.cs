@@ -44,6 +44,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? ExportCurrentTextureHdrExrAsync { get; set; }
         public Func<Task>? ExportCurrentTextureHdrTiffAsync { get; set; }
         public Func<Task>? ExportSelectedSpriteAtlasMetadataAsync { get; set; }
+        public Func<Task>? ExportLive2DModelsAsync { get; set; }
+        public Func<Task>? EditSelectedTextAssetCopyAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -153,6 +155,8 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportCurrentTextureHdrExrAsync = null;
             ExportCurrentTextureHdrTiffAsync = null;
             ExportSelectedSpriteAtlasMetadataAsync = null;
+            ExportLive2DModelsAsync = null;
+            EditSelectedTextAssetCopyAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -323,6 +327,8 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportCurrentTextureHdrExrCommand = new AsyncRelayCommand(ExecuteExportCurrentTextureHdrExrAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             ExportCurrentTextureHdrTiffCommand = new AsyncRelayCommand(ExecuteExportCurrentTextureHdrTiffAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             ExportSelectedSpriteAtlasMetadataCommand = new AsyncRelayCommand(ExecuteExportSelectedSpriteAtlasMetadataAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            ExportLive2DModelsCommand = new AsyncRelayCommand(ExecuteExportLive2DModelsAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            EditSelectedTextAssetCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedTextAssetCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -520,6 +526,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand ExportCurrentTextureHdrExrCommand { get; }
         public AsyncRelayCommand ExportCurrentTextureHdrTiffCommand { get; }
         public AsyncRelayCommand ExportSelectedSpriteAtlasMetadataCommand { get; }
+        public AsyncRelayCommand ExportLive2DModelsCommand { get; }
+        public AsyncRelayCommand EditSelectedTextAssetCopyCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1219,6 +1227,46 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             StatusText = "Ready to export SpriteAtlas batch and JSON manifest.";
+        }
+
+        private async Task ExecuteExportLive2DModelsAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.ExportLive2DModelsAsync != null)
+            {
+                await CommandHandlers.ExportLive2DModelsAsync();
+                return;
+            }
+
+            var folder = await _dialogService.PickOpenFolderAsync(new FolderPickerRequest("Select Live2D Export Folder"));
+            if (!string.IsNullOrWhiteSpace(folder))
+            {
+                StatusText = $"Ready to export Live2D models to: {folder}";
+            }
+        }
+
+        private async Task ExecuteEditSelectedTextAssetCopyAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.EditSelectedTextAssetCopyAsync != null)
+            {
+                await CommandHandlers.EditSelectedTextAssetCopyAsync();
+                return;
+            }
+
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement TextAsset File"));
+            if (files.Count > 0)
+            {
+                StatusText = $"Ready to create verified edited TextAsset copy using: {files[0]}";
+            }
         }
 
         private Task ExecuteExportAllAssetsAsync() =>

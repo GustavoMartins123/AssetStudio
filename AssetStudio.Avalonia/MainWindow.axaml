@@ -263,6 +263,12 @@
                 <MenuItem x:Name="exportAnimationClipMetadataMenuItem"
                           Header="Export Selected AnimationClip Metadata (.json)..."
                           Command="{Binding ExportSelectedAnimationClipMetadataCommand}" />
+                <MenuItem x:Name="exportLive2DModelsMenuItem"
+                          Header="Export Live2D Models (Cubism 3/4/5)..."
+                          Command="{Binding ExportLive2DModelsCommand}" />
+                <MenuItem x:Name="editTextAssetCopyMenuItem"
+                          Header="Edit &amp; Repack Selected TextAsset Copy..."
+                          Command="{Binding EditSelectedTextAssetCopyCommand}" />
                 <Separator />
                 <MenuItem Header="Error log" Command="{Binding ExportErrorLogCommand}">
                     <MenuItem.Icon>
@@ -554,6 +560,7 @@
                                     <MenuItem x:Name="openAnimatorGraphContextMenuItem" Header="Open Interactive Animator Graph..." Command="{Binding OpenAnimatorGraphDialogCommand}" />
                                     <MenuItem x:Name="exportAnimationClipMetaContextMenuItem" Header="Export AnimationClip Metadata (.json)..." Command="{Binding ExportSelectedAnimationClipMetadataCommand}" />
                                     <MenuItem x:Name="exportSpriteAtlasContextMenuItem" Header="Export SpriteAtlas Batch &amp; JSON..." Command="{Binding ExportSelectedSpriteAtlasMetadataCommand}" />
+                                    <MenuItem x:Name="editTextAssetCopyContextMenuItem" Header="Edit &amp; Repack TextAsset Copy..." Command="{Binding EditSelectedTextAssetCopyCommand}" />
                                     <MenuItem x:Name="goToSceneHierarchyMenuItem" Header="Go to scene hierarchy" Command="{Binding GoToSceneHierarchyCommand}" />
                                     <MenuItem x:Name="showOriginalFileMenuItem" Header="Show original file" Command="{Binding ShowOriginalFileCommand}" />
                                 </ContextMenu>

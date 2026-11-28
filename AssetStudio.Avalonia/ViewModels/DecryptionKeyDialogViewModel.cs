@@ -141,6 +141,21 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand SelectCommand { get; }
     }
 
+    public sealed class VariantAdapterOptionViewModel
+    {
+        public VariantAdapterOptionViewModel(string? adapterId, string displayLabel, string detailText)
+        {
+            AdapterId = adapterId;
+            DisplayLabel = displayLabel;
+            DetailText = detailText;
+        }
+
+        public string? AdapterId { get; }
+        public string DisplayLabel { get; }
+        public string DetailText { get; }
+        public override string ToString() => DisplayLabel;
+    }
+
     public sealed class DecryptionProfileListItemViewModel : ViewModelBase
     {
         public DecryptionProfileListItemViewModel(DecryptionProfile profile)
@@ -206,6 +221,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _validationError = string.Empty;
         private string _statusMessage = string.Empty;
         private string _pluginsSummaryText = string.Empty;
+        private VariantAdapterOptionViewModel? _selectedVariantAdapter;
+        private string _variantAdaptersSummaryText = string.Empty;
+        private bool _isRefreshingVariantAdapters;
         private string? _captureSourceFile;
         private GameCaptureTarget? _captureTarget;
         private bool _isCapturing;
@@ -243,6 +261,7 @@ namespace AssetStudio.Avalonia.ViewModels
             Profiles = new ObservableCollection<DecryptionProfileListItemViewModel>();
             BarrierSamples = new ObservableCollection<DecryptionBarrierSampleItem>();
             DetectedAlgorithms = new ObservableCollection<DetectedAlgorithmCandidateItem>();
+            VariantAdapterOptions = new ObservableCollection<VariantAdapterOptionViewModel>();
 
             var defaultPattern = DeriveFilePatternFromPaths(
                 _context.DetectedBarriers?
@@ -313,6 +332,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public ObservableCollection<DecryptionProfileListItemViewModel> Profiles { get; }
         public ObservableCollection<DecryptionBarrierSampleItem> BarrierSamples { get; }
         public ObservableCollection<DetectedAlgorithmCandidateItem> DetectedAlgorithms { get; }
+        public ObservableCollection<VariantAdapterOptionViewModel> VariantAdapterOptions { get; }
 
         public bool IsInitialLoadPrompt => _context.IsInitialLoadPrompt;
         public bool HasEncryptedFiles => _context.EncryptedFileCount > 0;
@@ -320,6 +340,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool HasDetectedAlgorithms => DetectedAlgorithms.Count > 0;
         public bool HasMultipleDetectedAlgorithms => DetectedAlgorithms.Count > 1;
         public bool HasProfiles => Profiles.Count > 0;
+        public bool HasRegisteredVariantAdapters => VariantAdapterOptions.Count > 1;
 
         public bool IsSelectedAlgorithmAutoDetected =>
             DetectedAlgorithms.Any(c => c.AlgorithmIndex == _selectedAlgorithmIndex);
@@ -381,6 +402,37 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             get => _pluginsSummaryText;
             private set => SetProperty(ref _pluginsSummaryText, value ?? string.Empty);
+        }
+
+        public VariantAdapterOptionViewModel? SelectedVariantAdapter
+        {
+            get => _selectedVariantAdapter;
+            set
+            {
+                if (SetProperty(ref _selectedVariantAdapter, value))
+                {
+                    if (!_isRefreshingVariantAdapters)
+                    {
+                        var nextId = value?.AdapterId;
+                        if (!string.Equals(DecryptionHelper.SelectedVariantAdapterId, nextId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            DecryptionHelper.SelectedVariantAdapterId = nextId;
+                            _profilesModified = true;
+                        }
+                    }
+                    OnPropertyChanged(nameof(SelectedVariantAdapterDetailText));
+                }
+            }
+        }
+
+        public string SelectedVariantAdapterDetailText =>
+            SelectedVariantAdapter?.DetailText
+            ?? "Auto mode: standard plaintext Unity files always bypass modular adapters.";
+
+        public string VariantAdaptersSummaryText
+        {
+            get => _variantAdaptersSummaryText;
+            private set => SetProperty(ref _variantAdaptersSummaryText, value ?? string.Empty);
         }
 
         public DecryptionProfileListItemViewModel? SelectedProfile
@@ -1118,9 +1170,44 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(HasProfiles));
 
             var customProviders = DecryptionHelper.GetCustomProviders();
+            var variantAdapters = DecryptionHelper.GetRegisteredVariantAdapters();
             PluginsSummaryText = customProviders.Count == 0
-                ? "External plugins: none loaded (drop IStreamTransformProvider DLLs in Plugins/Decryption)"
+                ? "External plugins: none loaded (drop IStreamTransformProvider or IGameVariantAdapter DLLs in Plugins/Decryption)"
                 : $"External plugins loaded ({customProviders.Count}): {string.Join(", ", customProviders.Select(static p => p.Id))}";
+
+            _isRefreshingVariantAdapters = true;
+            try
+            {
+                VariantAdapterOptions.Clear();
+                var autoOption = new VariantAdapterOptionViewModel(
+                    adapterId: null,
+                    displayLabel: "Auto (match non-standard containers only)",
+                    detailText: "Standard plaintext Unity bundles and serialized files bypass modular adapters completely.");
+                VariantAdapterOptions.Add(autoOption);
+
+                foreach (var adapter in variantAdapters)
+                {
+                    string minVer = string.IsNullOrWhiteSpace(adapter.SupportedVersions.MinUnityVersion) ? "*" : adapter.SupportedVersions.MinUnityVersion!;
+                    string maxVer = string.IsNullOrWhiteSpace(adapter.SupportedVersions.MaxUnityVersion) ? "*" : adapter.SupportedVersions.MaxUnityVersion!;
+                    string label = $"{adapter.DisplayName} ({adapter.Id} v{adapter.AdapterVersion})";
+                    string detail = $"Adapter '{adapter.Id}' v{adapter.AdapterVersion} | Unity {minVer}..{maxVer} | Priority {adapter.Priority}";
+                    VariantAdapterOptions.Add(new VariantAdapterOptionViewModel(adapter.Id, label, detail));
+                }
+
+                string? activeId = DecryptionHelper.SelectedVariantAdapterId;
+                SelectedVariantAdapter = string.IsNullOrWhiteSpace(activeId)
+                    ? autoOption
+                    : VariantAdapterOptions.FirstOrDefault(o => string.Equals(o.AdapterId, activeId, StringComparison.OrdinalIgnoreCase)) ?? autoOption;
+
+                VariantAdaptersSummaryText = variantAdapters.Count == 0
+                    ? "No modular game variant adapters registered. Standard Unity files never invoke variant adapters; drop IGameVariantAdapter DLLs in Plugins/Decryption to extend."
+                    : $"{variantAdapters.Count} modular game variant adapter(s) registered.";
+                OnPropertyChanged(nameof(HasRegisteredVariantAdapters));
+            }
+            finally
+            {
+                _isRefreshingVariantAdapters = false;
+            }
         }
 
         private void ResetEditorForm()

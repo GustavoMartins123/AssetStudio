@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using AssetStudio.Adapters;
 
 namespace AssetStudio
 {
@@ -47,6 +48,9 @@ namespace AssetStudio
         private static readonly object providerLock = new object();
         private static readonly List<DecryptionProfile> registeredProfiles = new List<DecryptionProfile>();
         private static readonly List<IStreamTransformProvider> customProviders = new List<IStreamTransformProvider>();
+        private static readonly GameVariantAdapterRegistry variantAdapterRegistry = new GameVariantAdapterRegistry();
+        private static readonly HashSet<string> pluginLoadedVariantAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static string? selectedVariantAdapterId;
         private static readonly HashSet<string> loadedPluginAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static IStreamTransformProvider[] activePipeline = BuildDefaultPipeline();
 
@@ -73,7 +77,7 @@ namespace AssetStudio
 
         private static IStreamTransformProvider[] BuildDefaultPipeline()
         {
-            var list = new List<IStreamTransformProvider>(6 + customProviders.Count)
+            var list = new List<IStreamTransformProvider>(7 + customProviders.Count)
             {
                 new Block512CatalogTransformProvider(),
                 new DeclarativeProfileTransformProvider(GetProfilesSnapshot),
@@ -82,9 +86,73 @@ namespace AssetStudio
                 new CompositeStringKeyTransformProvider(),
                 new KnownPlaintextXorTransformProvider()
             };
+            if (variantAdapterRegistry.GetAll().Count > 0)
+            {
+                list.Add(variantAdapterRegistry.CreateStreamTransformProvider(
+                    providerId: "ModularVariantAdapterRegistry",
+                    priority: 150,
+                    explicitAdapterIdProvider: () => SelectedVariantAdapterId));
+            }
             list.AddRange(customProviders);
             list.Sort(static (a, b) => a.Priority.CompareTo(b.Priority));
             return list.ToArray();
+        }
+
+        public static GameVariantAdapterRegistry VariantAdapters => variantAdapterRegistry;
+
+        public static string? SelectedVariantAdapterId
+        {
+            get
+            {
+                lock (providerLock)
+                {
+                    return selectedVariantAdapterId;
+                }
+            }
+            set
+            {
+                lock (providerLock)
+                {
+                    selectedVariantAdapterId = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                }
+            }
+        }
+
+        public static IReadOnlyList<IGameVariantAdapter> GetRegisteredVariantAdapters()
+            => variantAdapterRegistry.GetAll();
+
+        public static void RegisterVariantAdapter(IGameVariantAdapter adapter)
+        {
+            ArgumentNullException.ThrowIfNull(adapter);
+            lock (providerLock)
+            {
+                variantAdapterRegistry.Unregister(adapter.Id);
+                variantAdapterRegistry.Register(adapter);
+                activePipeline = BuildDefaultPipeline();
+            }
+        }
+
+        public static bool UnregisterVariantAdapter(string adapterId)
+        {
+            if (string.IsNullOrWhiteSpace(adapterId))
+            {
+                return false;
+            }
+
+            lock (providerLock)
+            {
+                bool removed = variantAdapterRegistry.Unregister(adapterId);
+                pluginLoadedVariantAdapterIds.Remove(adapterId);
+                if (removed)
+                {
+                    if (string.Equals(selectedVariantAdapterId, adapterId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedVariantAdapterId = null;
+                    }
+                    activePipeline = BuildDefaultPipeline();
+                }
+                return removed;
+            }
         }
 
         public static IReadOnlyList<IStreamTransformProvider> GetRegisteredProviders()
@@ -403,7 +471,14 @@ namespace AssetStudio
 
                     foreach (var type in exportedTypes)
                     {
-                        if (type.IsAbstract || type.IsInterface || !typeof(IStreamTransformProvider).IsAssignableFrom(type))
+                        if (type.IsAbstract || type.IsInterface)
+                        {
+                            continue;
+                        }
+
+                        bool isProvider = typeof(IStreamTransformProvider).IsAssignableFrom(type);
+                        bool isVariantAdapter = typeof(IGameVariantAdapter).IsAssignableFrom(type);
+                        if (!isProvider && !isVariantAdapter)
                         {
                             continue;
                         }
@@ -414,9 +489,19 @@ namespace AssetStudio
                             continue;
                         }
 
-                        if (Activator.CreateInstance(type) is IStreamTransformProvider provider)
+                        var instance = Activator.CreateInstance(type);
+                        if (isProvider && instance is IStreamTransformProvider provider)
                         {
                             RegisterProvider(provider);
+                            loadedProviders++;
+                        }
+                        else if (isVariantAdapter && instance is IGameVariantAdapter variantAdapter)
+                        {
+                            RegisterVariantAdapter(variantAdapter);
+                            lock (providerLock)
+                            {
+                                pluginLoadedVariantAdapterIds.Add(variantAdapter.Id);
+                            }
                             loadedProviders++;
                         }
                     }
@@ -462,6 +547,11 @@ namespace AssetStudio
             {
                 registeredProfiles.Clear();
                 customProviders.Clear();
+                foreach (var adapterId in pluginLoadedVariantAdapterIds)
+                {
+                    variantAdapterRegistry.Unregister(adapterId);
+                }
+                pluginLoadedVariantAdapterIds.Clear();
                 loadedPluginAssemblies.Clear();
                 activePipeline = BuildDefaultPipeline();
             }

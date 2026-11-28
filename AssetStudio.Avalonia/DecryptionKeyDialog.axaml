@@ -425,6 +425,40 @@
                         </Grid>
                     </StackPanel>
                 </Border>
+
+                <!-- Modular Game Variant Adapters Section -->
+                <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="12,10">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="Modular Game Variant Adapters"
+                                   FontSize="12"
+                                   FontWeight="SemiBold" />
+                        <Grid ColumnDefinitions="130,*" ColumnSpacing="8">
+                            <TextBlock Grid.Column="0" Text="Active Adapter" VerticalAlignment="Center" FontSize="12" />
+                            <ComboBox Grid.Column="1"
+                                      ItemsSource="{Binding VariantAdapterOptions}"
+                                      SelectedItem="{Binding SelectedVariantAdapter, Mode=TwoWay}"
+                                      HorizontalAlignment="Stretch">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:VariantAdapterOptionViewModel" x:CompileBindings="True">
+                                        <TextBlock Text="{Binding DisplayLabel}" TextTrimming="CharacterEllipsis" />
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                        </Grid>
+                        <TextBlock Text="{Binding SelectedVariantAdapterDetailText}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding VariantAdaptersSummaryText}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </ScrollViewer>
 

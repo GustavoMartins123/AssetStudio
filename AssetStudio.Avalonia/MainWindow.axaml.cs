@@ -422,6 +422,8 @@ public partial class MainWindow : Window
         handlers.ExportCurrentTextureHdrExrAsync = ExportCurrentTextureHdrExrCommandHandlerAsync;
         handlers.ExportCurrentTextureHdrTiffAsync = ExportCurrentTextureHdrTiffCommandHandlerAsync;
         handlers.ExportSelectedSpriteAtlasMetadataAsync = ExportSelectedSpriteAtlasMetadataCommandHandlerAsync;
+        handlers.ExportLive2DModelsAsync = ExportLive2DModelsCommandHandlerAsync;
+        handlers.EditSelectedTextAssetCopyAsync = EditSelectedTextAssetCopyCommandHandlerAsync;
         WireSceneHierarchyViewModelHandlers();
 
         handlers.ExportAllAssetsAsync = () => ExportAllAssetsAsync(ExportMode.Convert);

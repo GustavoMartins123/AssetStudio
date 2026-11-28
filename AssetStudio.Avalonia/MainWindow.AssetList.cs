@@ -141,6 +141,7 @@ public partial class MainWindow
 
         goToSceneHierarchyMenuItem.IsVisible = singleSelected && selectedAssets[0].TreeNode != null;
         showOriginalFileMenuItem.IsVisible = singleSelected;
+        editTextAssetCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.TextAsset;
         exportAnimatorWithSelectedAnimationClipMenuItem.IsVisible = hasModelWithClips;
         exportModelGroupFbxMenuItem.IsVisible = hasModelGroupTarget;
     }
