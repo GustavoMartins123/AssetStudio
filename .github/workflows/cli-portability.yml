@@ -1,0 +1,65 @@
+name: CLI portability
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  verify-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-11-arm, rid: win-arm64, arch: arm64 }
+          - { runner: ubuntu-24.04-arm, rid: linux-arm64, arch: arm64 }
+          - { runner: macos-15, rid: osx-arm64, arch: arm64 }
+          - { runner: macos-15-intel, rid: osx-x64, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build a framework-dependent CLI and its native decoder
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
+          if ($arch -ne $env:PACKAGE_ARCH) { throw "Expected a native $env:PACKAGE_ARCH runner, found $arch." }
+          dotnet restore AssetStudio.CLI/AssetStudio.CLI.csproj --locked-mode
+          dotnet publish AssetStudio.CLI/AssetStudio.CLI.csproj -c Release --no-restore --self-contained false -o package
+          if ($IsWindows) {
+            cmake -S Texture2DDecoderNative -B native-build -A ARM64
+          } else {
+            cmake -S Texture2DDecoderNative -B native-build -DCMAKE_BUILD_TYPE=Release
+          }
+          cmake --build native-build --config Release --parallel
+          cmake --install native-build --config Release --prefix "package/$arch"
+          tar -czf "AssetStudio.CLI-${{ matrix.rid }}.tar.gz" -C package .
+      - name: Extract the archive and verify a compressed texture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -Type Directory unpacked | Out-Null
+          tar -xzf "AssetStudio.CLI-${{ matrix.rid }}.tar.gz" -C unpacked
+          $cli = if ($IsWindows) { './unpacked/AssetStudio.CLI.exe' } else { './unpacked/AssetStudio.CLI' }
+          & $cli export --no-local-profiles --no-decompression-cache AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture --type Texture2D --image-format bmp --output decoded
+          $bytes = [IO.File]::ReadAllBytes('decoded/Texture2D/tex_dxt1.bmp')
+          $width = [BitConverter]::ToInt32($bytes, 18)
+          $height = [BitConverter]::ToInt32($bytes, 22)
+          $offset = [BitConverter]::ToInt32($bytes, 10)
+          if ($width -ne 64 -or $height -ne 64 -or $bytes.Length -ne $offset + 64 * 64 * 4) { throw 'Invalid BMP dimensions or length.' }
+          # The corpus has a solid white 6x6 square at the top left and a red gradient across the bottom.
+          $white = $offset + 63 * 64 * 4
+          if ($bytes[$white] -ne 255 -or $bytes[$white+1] -ne 255 -or $bytes[$white+2] -ne 255) { throw 'White reference pixel mismatch.' }
+          if ($bytes[$offset+2] -gt 48 -or $bytes[$offset+63*4+2] -lt 207) { throw 'Red gradient mismatch.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-cli-${{ matrix.rid }}
+          path: AssetStudio.CLI-${{ matrix.rid }}.tar.gz

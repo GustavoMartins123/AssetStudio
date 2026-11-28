@@ -76,6 +76,12 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 
 ## Where AssetStudio runs
 
+The development tree includes a manually triggered CLI portability workflow
+for macOS x64/ARM64 and Windows/Linux ARM64. It builds a framework-dependent
+.NET 10 package on each target, extracts it and checks pixels decoded from a
+BC1 texture. These are experimental CI artifacts. The table below describes
+the official release.
+
 | | Windows x64 | Linux x64 | Windows x86 | macOS, ARM64 |
 | --- | --- | --- | --- | --- |
 | GUI (`AssetStudio.Avalonia`) | released | released (`.AppImage`, `.deb`, `.tar.gz`) | can be built (`publish-windows.ps1 -Platform x86`), not released, not verified | not released, not verified |

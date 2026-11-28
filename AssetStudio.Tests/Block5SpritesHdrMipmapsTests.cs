@@ -1099,15 +1099,14 @@ namespace AssetStudio.Tests
         private static bool IsNativeDecoderAvailable()
         {
             string baseDir = AppContext.BaseDirectory;
-            string archDir = Environment.Is64BitProcess ? "x64" : "x86";
+            string archDir = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
             string fileName = OperatingSystem.IsWindows()
                 ? "Texture2DDecoderNative.dll"
                 : OperatingSystem.IsLinux()
                     ? "libTexture2DDecoderNative.so"
                     : "libTexture2DDecoderNative.dylib";
 
-            return File.Exists(Path.Combine(baseDir, archDir, fileName))
-                || File.Exists(Path.Combine(baseDir, fileName));
+            return File.Exists(Path.Combine(baseDir, archDir, fileName));
         }
 
         private static string FindRepoRoot()

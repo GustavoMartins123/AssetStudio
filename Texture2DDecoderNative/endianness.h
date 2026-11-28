@@ -61,7 +61,7 @@
   (defined(__sun) && defined(__SVR4) && defined(_LITTLE_ENDIAN)) || /* solaris */                                   \
   defined(__ARMEL__) || defined(__THUMBEL__) || defined(__AARCH64EL__) || defined(_MIPSEL) || defined(__MIPSEL) ||  \
   defined(__MIPSEL__) || defined(_M_IX86) || defined(_M_X64) || defined(_M_IA64) || /* msvc for intel processors */ \
-  defined(_M_ARM) /* msvc code on arm executes in little endian mode */
+  defined(_M_ARM) || defined(_M_ARM64) /* MSVC ARM targets are little endian */
 #define __LITTLE_ENDIAN__
 #endif
 #endif

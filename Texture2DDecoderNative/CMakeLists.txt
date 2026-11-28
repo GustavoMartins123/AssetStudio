@@ -23,6 +23,8 @@ set(SOURCES
 # Create a shared library (.so on Linux, .dll on Windows)
 add_library(Texture2DDecoderNative SHARED ${SOURCES})
 
+install(TARGETS Texture2DDecoderNative RUNTIME DESTINATION . LIBRARY DESTINATION .)
+
 # Include directories
 target_include_directories(Texture2DDecoderNative PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
