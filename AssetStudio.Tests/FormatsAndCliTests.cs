@@ -654,7 +654,7 @@ namespace AssetStudio.Tests
             }
         }
 
-        private static byte[] BuildTexture2DBinary(string name, int width, int height, TextureFormat format, byte[] imageData)
+        internal static byte[] BuildTexture2DBinary(string name, int width, int height, TextureFormat format, byte[] imageData)
         {
             using var ms = new MemoryStream();
             using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
