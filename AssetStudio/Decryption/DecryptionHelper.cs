@@ -129,6 +129,24 @@ namespace AssetStudio
             }
         }
 
+        public static bool UnregisterProvider(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return false;
+            }
+
+            lock (providerLock)
+            {
+                bool removed = customProviders.RemoveAll(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase)) > 0;
+                if (removed)
+                {
+                    activePipeline = BuildDefaultPipeline();
+                }
+                return removed;
+            }
+        }
+
         public static void RegisterProfile(DecryptionProfile profile)
         {
             ArgumentNullException.ThrowIfNull(profile);
