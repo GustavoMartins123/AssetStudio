@@ -87,6 +87,7 @@ namespace AssetStudio
         public GLTextureSettings m_TextureSettings;
         public ResourceReader image_data;
         public StreamingInfo? m_StreamData;
+        public byte[]? m_PlatformBlob;
 
         public Texture2D(ObjectReader reader) : base(reader)
         {
@@ -160,7 +161,7 @@ namespace AssetStudio
             }
             if (version[0] > 2020 || (version[0] == 2020 && version[1] >= 2)) //2020.2 and up
             {
-                var m_PlatformBlob = reader.ReadUInt8Array();
+                m_PlatformBlob = reader.ReadUInt8Array();
                 reader.AlignStream();
             }
             
@@ -269,6 +270,7 @@ namespace AssetStudio
                 int imageDataSize = 0;
                 long imageDataUnderscoreOffset = 0;
                 int imageDataUnderscoreSize = 0;
+                byte[]? platformBlob = null;
 
                 for (int i = 1; i < nodes.Count; i++)
                 {
@@ -339,6 +341,16 @@ namespace AssetStudio
                         case "m_StreamData":
                             streamData = ReadStreamingInfoStreaming(nodes, nextSibling, reader, ref i);
                             break;
+                        case "m_PlatformBlob":
+                            if (TypeTreeHelper.TrySkipBlob(nodes, nextSibling, reader, ref i, out long blobOffset, out int blobSize)
+                                && blobSize > 0 && blobSize <= 4096)
+                            {
+                                long savedPos = reader.Position;
+                                reader.Position = blobOffset;
+                                platformBlob = reader.ReadBytes(blobSize);
+                                reader.Position = savedPos;
+                            }
+                            break;
                         case "image data":
                             TypeTreeHelper.TrySkipBlob(nodes, nextSibling, reader, ref i, out imageDataOffset, out imageDataSize);
                             break;
@@ -395,6 +407,7 @@ namespace AssetStudio
                 m_ColorSpace = colorSpace;
                 m_TextureSettings = textureSettings ?? new GLTextureSettings();
                 m_StreamData = streamData;
+                m_PlatformBlob = platformBlob;
                 image_data = resourceReader;
                 return true;
             }

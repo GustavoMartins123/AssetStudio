@@ -52,42 +52,81 @@ namespace AssetStudio
         private ResourceReader reader;
         private int m_Width;
         private int m_Height;
+        private int m_BaseWidth;
+        private int m_BaseHeight;
         private TextureFormat m_TextureFormat;
         private int[] version;
         private BuildTarget platform;
+        private byte[]? m_PlatformBlob;
+        private int m_SwitchMipLevel;
         private int outPutSize;
+
+        public SwitchDeswizzleResult? LastSwitchDiagnostic { get; private set; }
 
         public Texture2DConverter(Texture2D m_Texture2D)
         {
             reader = m_Texture2D.image_data;
             m_Width = m_Texture2D.m_Width;
             m_Height = m_Texture2D.m_Height;
+            m_BaseWidth = m_Texture2D.m_Width;
+            m_BaseHeight = m_Texture2D.m_Height;
             m_TextureFormat = m_Texture2D.m_TextureFormat;
             version = m_Texture2D.version;
             platform = m_Texture2D.platform;
+            m_PlatformBlob = m_Texture2D.m_PlatformBlob;
+            m_SwitchMipLevel = 0;
             long expectedOutput = (m_Width > 0 && m_Height > 0) ? (long)m_Width * m_Height * 4 : 0;
             outPutSize = expectedOutput <= int.MaxValue ? (int)expectedOutput : 0;
         }
 
-        internal Texture2DConverter(ResourceReader reader, int width, int height, TextureFormat textureFormat, int[] version, BuildTarget platform)
+        internal Texture2DConverter(
+            ResourceReader reader,
+            int width,
+            int height,
+            TextureFormat textureFormat,
+            int[] version,
+            BuildTarget platform,
+            byte[]? platformBlob = null,
+            int switchMipLevel = 0,
+            int baseWidth = 0,
+            int baseHeight = 0)
         {
             this.reader = reader ?? throw new ArgumentNullException(nameof(reader));
             m_Width = width;
             m_Height = height;
+            m_BaseWidth = baseWidth > 0 ? baseWidth : width;
+            m_BaseHeight = baseHeight > 0 ? baseHeight : height;
             m_TextureFormat = textureFormat;
             this.version = version ?? Array.Empty<int>();
             this.platform = platform;
+            m_PlatformBlob = platformBlob;
+            m_SwitchMipLevel = switchMipLevel;
             long expectedOutput = (m_Width > 0 && m_Height > 0) ? (long)m_Width * m_Height * 4 : 0;
             outPutSize = expectedOutput <= int.MaxValue ? (int)expectedOutput : 0;
         }
 
         public bool SupportsDirectSpanDecode => true;
 
-        internal bool CanDecode()
+        public bool CanDecode()
         {
             if (reader.Size <= 0 || m_Width <= 0 || m_Height <= 0 || !IsSupportedFormat(m_TextureFormat))
             {
                 return false;
+            }
+
+            if (platform == BuildTarget.Switch)
+            {
+                var switchCheck = SwitchTextureDeswizzler.ValidateLayout(
+                    platform,
+                    m_TextureFormat,
+                    m_BaseWidth,
+                    m_BaseHeight,
+                    version,
+                    m_PlatformBlob,
+                    reader.Size,
+                    m_SwitchMipLevel);
+                LastSwitchDiagnostic = switchCheck;
+                return switchCheck.Status == SwitchDeswizzleStatus.Success;
             }
 
             long expectedOutputSize = (long)m_Width * m_Height * 4;
@@ -122,7 +161,8 @@ namespace AssetStudio
 
         private bool ShouldUseStreamingDecode(long expectedOutputSize, long minDataSize)
         {
-            return expectedOutputSize >= 16 * 1024 * 1024
+            return platform != BuildTarget.Switch
+                && expectedOutputSize >= 16 * 1024 * 1024
                 && minDataSize > 0
                 && reader.Size >= minDataSize
                 && GetFormatParams(m_TextureFormat, out _);
@@ -130,6 +170,7 @@ namespace AssetStudio
 
         private bool DecodeTexture2DCore(Span<byte> bytes, byte[]? backingArray)
         {
+            LastSwitchDiagnostic = null;
             if (reader.Size <= 0 || m_Width <= 0 || m_Height <= 0)
             {
                 return false;
@@ -140,6 +181,11 @@ namespace AssetStudio
             if (minDataSize > int.MaxValue || expectedOutputSize <= 0 || expectedOutputSize > bytes.Length)
             {
                 return false;
+            }
+
+            if (platform == BuildTarget.Switch)
+            {
+                return DecodeSwitchTexture2DCore(bytes.Slice(0, (int)expectedOutputSize));
             }
 
             if (ShouldUseStreamingDecode(expectedOutputSize, minDataSize))
@@ -221,6 +267,79 @@ namespace AssetStudio
                 BigArrayPool<byte>.Shared.Return(buff);
             }
             return flag;
+        }
+
+        private bool DecodeSwitchTexture2DCore(Span<byte> outputSpan)
+        {
+            var precheck = SwitchTextureDeswizzler.ValidateLayout(
+                platform,
+                m_TextureFormat,
+                m_BaseWidth,
+                m_BaseHeight,
+                version,
+                m_PlatformBlob,
+                reader.Size,
+                m_SwitchMipLevel);
+            if (precheck.Status != SwitchDeswizzleStatus.Success)
+            {
+                LastSwitchDiagnostic = precheck;
+                if (!string.IsNullOrWhiteSpace(precheck.Diagnostic))
+                {
+                    Logger.Warning(precheck.Diagnostic);
+                }
+                return false;
+            }
+
+            byte[] swizzledBuff;
+            try
+            {
+                swizzledBuff = BigArrayPool<byte>.Shared.Rent(reader.Size);
+            }
+            catch (OutOfMemoryException)
+            {
+                Logger.Warning($"Out of memory allocating {reader.Size} bytes for Nintendo Switch texture decode.");
+                return false;
+            }
+
+            try
+            {
+                try
+                {
+                    reader.GetData(swizzledBuff);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to read Nintendo Switch texture data: {ex.Message}");
+                    return false;
+                }
+
+                var deswizzled = SwitchTextureDeswizzler.TryDeswizzleMipLevel(
+                    swizzledBuff.AsSpan(0, reader.Size),
+                    m_TextureFormat,
+                    m_BaseWidth,
+                    m_BaseHeight,
+                    version,
+                    m_PlatformBlob,
+                    m_SwitchMipLevel);
+                LastSwitchDiagnostic = deswizzled;
+                if (deswizzled.Status != SwitchDeswizzleStatus.Success || deswizzled.DeswizzledData == null)
+                {
+                    if (!string.IsNullOrWhiteSpace(deswizzled.Diagnostic))
+                    {
+                        Logger.Warning(deswizzled.Diagnostic);
+                    }
+                    return false;
+                }
+
+                ReadOnlySpan<byte> inputSpan = deswizzled.DeswizzledData;
+                return IsNativeDecodedFormat(m_TextureFormat)
+                    ? DecodeNativeFormat(m_TextureFormat, inputSpan, outputSpan)
+                    : DecodeManagedFormat(m_TextureFormat, inputSpan, outputSpan);
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(swizzledBuff);
+            }
         }
 
         internal static bool IsSupportedFormat(TextureFormat format)

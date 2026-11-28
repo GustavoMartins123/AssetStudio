@@ -59,6 +59,11 @@ namespace AssetStudio
                 availableBytes = 0;
             }
 
+            if (texture.platform == BuildTarget.Switch)
+            {
+                return SwitchTextureDeswizzler.ComputeSwitchMipChain(texture, out _);
+            }
+
             if (IsCrunchedFormat(texture.m_TextureFormat))
             {
                 return new[]
@@ -213,7 +218,11 @@ namespace AssetStudio
                 mipInfo.Height,
                 texture.m_TextureFormat,
                 texture.version ?? Array.Empty<int>(),
-                texture.platform);
+                texture.platform,
+                platformBlob: texture.m_PlatformBlob,
+                switchMipLevel: mipLevel,
+                baseWidth: texture.m_Width,
+                baseHeight: texture.m_Height);
 
             if (!converter.CanDecode())
             {
