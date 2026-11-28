@@ -292,16 +292,8 @@ namespace AssetStudio
             uint index = variant.BlobIndex;
             using var reader = OpenEntry(index);
             var code = new ShaderSubProgram(reader);
-            const int extendedHeaderBytes = 38;
-            // Unity 2020.3 can store a larger Direct3D 11 header before the DXBC container.
-            int prefixBytes = code.m_ProgramCode switch
-            {
-                [1, ..] => 6,
-                [2, ..] => extendedHeaderBytes,
-                _ => throw new InvalidDataException($"GPU program {index} has an unsupported Direct3D 11 program header.")
-            };
-            if (code.m_ProgramType != variant.ProgramType || code.m_ProgramCode.Length < prefixBytes + 32 ||
-                !code.m_ProgramCode.AsSpan(prefixBytes, 4).SequenceEqual("DXBC"u8))
+            var bytecode = DxbcDisassembler.GetBytecode(code.m_ProgramCode);
+            if (code.m_ProgramType != variant.ProgramType)
             {
                 throw new InvalidDataException($"GPU program {index} does not contain the declared Direct3D 11 stage.");
             }
@@ -331,7 +323,7 @@ namespace AssetStudio
                 embedded = ReadPlayerBindings(parameters);
             }
             else
-                embedded = prefixBytes == extendedHeaderBytes ? ReadEmbeddedBindings(reader) : EmbeddedBindings.Empty;
+                embedded = code.m_ProgramCode[0] == 2 ? ReadEmbeddedBindings(reader) : EmbeddedBindings.Empty;
             var constants = Parameters(sub?.m_ConstantBuffers, p => p.m_ConstantBuffers)
                 .Select(ReadLayout).Concat(embedded.Layouts)
                 .GroupBy(layout => layout.Name, StringComparer.Ordinal)
@@ -370,7 +362,7 @@ namespace AssetStudio
                 .Concat(embedded.Textures).Distinct().ToArray();
             var samplers = Parameters(sub?.m_Samplers, p => p.m_Samplers)
                 .Select(binding => ReadInlineSampler(binding.sampler, binding.bindPoint)).Distinct().ToArray();
-            return new ShaderPreviewStage(code.m_ProgramCode[prefixBytes..], buffers.ToArray(), textures)
+            return new ShaderPreviewStage(bytecode.ToArray(), buffers.ToArray(), textures)
             {
                 StructuredBuffers = Parameters(sub?.m_BufferParams, p => p.m_BufferParams)
                     .Select(binding => new ShaderPreviewStructuredBufferBinding(NameOf(binding.m_NameIndex), binding.m_Index))

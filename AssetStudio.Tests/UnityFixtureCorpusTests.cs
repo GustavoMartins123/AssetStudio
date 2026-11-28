@@ -85,6 +85,12 @@ namespace AssetStudio.Tests
                 foreach (var item in items.Where(i => i.Type is ClassIDType.Shader or ClassIDType.AnimationClip or
                              ClassIDType.Mesh or ClassIDType.TextAsset or ClassIDType.AudioClip or ClassIDType.Font or ClassIDType.Texture2D or ClassIDType.Texture2DArray or ClassIDType.Cubemap))
                 {
+                    if (item.Type == ClassIDType.Shader && !OperatingSystem.IsWindows())
+                    {
+                        Assert.Throws<PlatformNotSupportedException>(() =>
+                            AssetExportService.ExportStandardConvertedAsset(item, output.FullName, context, options));
+                        continue;
+                    }
                     if (item.Name == "Font Texture")
                     {
                         var atlas = Assert.IsType<Texture2D>(item.Asset);
@@ -96,9 +102,17 @@ namespace AssetStudio.Tests
                     options.ConvertAudio = item.Asset is not AudioClip { m_CompressionFormat: AudioCompressionFormat.Vorbis };
                     Assert.True(AssetExportService.ExportStandardConvertedAsset(item, output.FullName, context, options), item.Name);
                 }
-                Assert.Equal(2, output.GetFiles("*.shader").Length);
-                Assert.True(File.Exists(Path.Combine(output.FullName, "Fixture_Unlit.shader")));
-                Assert.True(File.Exists(Path.Combine(output.FullName, "Standard.shader")));
+                if (OperatingSystem.IsWindows())
+                {
+                    foreach (var shaderName in new[] { "Fixture_Unlit.shader", "Standard.shader" })
+                    {
+                        var assembly = File.ReadAllText(Path.Combine(output.FullName, shaderName));
+                        Assert.Contains("vs_4_0", assembly);
+                        Assert.Contains("ps_4_0", assembly);
+                        Assert.Contains("sample", assembly);
+                        Assert.DoesNotContain("disassembly not supported", assembly);
+                    }
+                }
                 Assert.Equal(2, output.GetFiles("*.obj").Length);
                 Assert.Equal(15, output.GetFiles("*.png").Length);
                 Assert.Equal(3, output.GetFiles("*.wav").Length);
@@ -113,8 +127,10 @@ namespace AssetStudio.Tests
 
                 var cliOutput = Path.Combine(output.FullName, "cli");
                 using var errors = new StringWriter();
+                var types = "AnimationClip,Mesh,TextAsset,AudioClip,Font,Texture2D,Texture2DArray,Cubemap";
+                if (OperatingSystem.IsWindows()) types += ",Shader";
                 int exit = CLI.CliRunner.Run(["export", manager.assetsFileList.Single().originalPath,
-                    "--type", "Shader,AnimationClip,Mesh,TextAsset,AudioClip,Font,Texture2D,Texture2DArray,Cubemap",
+                    "--type", types,
                     "--output", cliOutput, "--no-local-profiles", "--no-decompression-cache", "--format", "json"],
                     TextWriter.Null, errors);
                 Assert.True(exit == 0, errors.ToString());

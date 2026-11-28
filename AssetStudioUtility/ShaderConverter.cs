@@ -1629,6 +1629,13 @@ namespace AssetStudio
                     case ShaderGpuProgramType.DX11HullSM50:
                     case ShaderGpuProgramType.DX11DomainSM50:
                         {
+                            // Unity 7000.0.0a22 player program serialization.
+                            if (m_Version == 202609280)
+                            {
+                                var assembly = DxbcDisassembler.Disassemble(DxbcDisassembler.GetBytecode(m_ProgramCode));
+                                sb.Append(assembly.Replace("\\", "\\\\").Replace("\"", "\\\""));
+                                break;
+                            }
                             /*int start = 6;
                             if (m_Version == 201509030) // 5.3
                             {
