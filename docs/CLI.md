@@ -102,6 +102,17 @@ AssetStudio.CLI export <path> --output <dir>
     [--dry-run]
 ```
 
+The GUI-parity object exporters accept an exact serialized file and PathID.
+
+```text
+AssetStudio.CLI export-object <path> <mipmaps|exr|tiff|atlas|raw|dump|scene-glb|merge-glb|split-glb|prefab|unitypackage>
+    --file <serialized file> --path-id <id> --output <directory>
+    [--assemblies <Managed folder>] [--root <file> <id>] [--clip <file> <id>]
+AssetStudio.CLI extract-bundle <bundle> --output <directory>
+```
+
+The mipmap, HDR, atlas, raw, dump, scene, prefab and bundle modes call the same core exporters used by the GUI. Scene, prefab and Unity package modes require a selected `GameObject`. Repeated `--root` and `--clip` pairs add hierarchy roots and animation clips.
+
 Bulk export defaults to `Texture2D`, `Texture2DArray`, `TextAsset` and `Mesh`. Use `--type all` for every type below. Type names are case-insensitive.
 
 Use `--filter` to match the same names, containers and serialized file names as `list`. To export one object, pass its full serialized file name and signed PathID from `list`, for example `AssetStudio.CLI export fixture --output out --file CAB-5976fa93cd5840156543c9067460ab4e --path-id -7825535138539257437`. Both selectors search all supported types unless narrowed with `--type`. An empty selection or an ambiguous file/PathID pair returns an error.
