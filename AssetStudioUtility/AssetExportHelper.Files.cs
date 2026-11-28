@@ -15,6 +15,20 @@ namespace AssetStudio
 
     public static partial class AssetExportHelper
     {
+        public static string DumpAsset(Object asset, AssemblyLoader? assemblies = null)
+        {
+            if (asset is MonoBehaviour behaviour && behaviour.serializedType?.m_Type == null && assemblies != null)
+            {
+                TypeTree? tree;
+                lock (assemblies)
+                    tree = behaviour.ConvertToTypeTree(assemblies);
+                if (tree == null)
+                    throw new InvalidDataException($"No assembly type for MonoBehaviour {asset.m_PathID}.");
+                return behaviour.Dump(tree) ?? throw new InvalidDataException($"Cannot dump MonoBehaviour {asset.m_PathID}.");
+            }
+            return asset.Dump() ?? throw new InvalidDataException($"No TypeTree dump available for {asset.type} {asset.m_PathID}.");
+        }
+
         public static string GetTextAssetExtension(string? name, string? container, Func<byte[]?> readData, bool restoreExtension)
         {
             if (restoreExtension)

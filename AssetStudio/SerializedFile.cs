@@ -577,6 +577,26 @@ namespace AssetStudio
             return missing;
         }
 
+        public void WriteRawObject(ObjectInfo info, Stream destination, System.Threading.CancellationToken cancellationToken = default)
+        {
+            using var source = reader.Clone();
+            source.Position = info.byteStart;
+            var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
+            try
+            {
+                long remaining = info.byteSize;
+                while (remaining > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int count = (int)Math.Min(buffer.Length, remaining);
+                    source.BaseStream.ReadExactly(buffer, 0, count);
+                    destination.Write(buffer, 0, count);
+                    remaining -= count;
+                }
+            }
+            finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+        }
+
         public string? DumpObject(ObjectInfo info, bool requireComplete = false) =>
             info.serializedType?.m_Type is { } tree ? DumpObject(info, tree, requireComplete) : null;
 
