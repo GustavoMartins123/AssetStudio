@@ -1300,6 +1300,91 @@ namespace AssetStudio
             return true;
         }
 
+        private const uint MaxSingleZstdBlockBytes = 256u * 1024u * 1024u;
+
+        private static void ValidateLz4BlockBounds(uint compressedSize, uint uncompressedSize)
+        {
+            if (compressedSize > int.MaxValue || uncompressedSize > int.MaxValue)
+            {
+                throw new InvalidDataException($"LZ4 block size exceeds buffer limit (compressed {compressedSize}, uncompressed {uncompressedSize}).");
+            }
+            if (uncompressedSize > 0 && compressedSize == 0)
+            {
+                throw new InvalidDataException($"LZ4 block declares {uncompressedSize} uncompressed bytes with 0 compressed bytes.");
+            }
+            // Mathematically an LZ4 block cannot expand beyond 255x its compressed length plus minimal overhead.
+            long maxPossibleUncompressed = (long)compressedSize * 256L + 64L;
+            if (uncompressedSize > maxPossibleUncompressed)
+            {
+                throw new InvalidDataException($"LZ4 block uncompressed size {uncompressedSize} exceeds maximum possible expansion for {compressedSize} compressed bytes.");
+            }
+        }
+
+        private static void ValidateZstdBlockBounds(byte[] compressedBuffer, int compressedSize, uint uncompressedSize)
+        {
+            if (uncompressedSize > MaxSingleZstdBlockBytes
+                || (uncompressedSize > 16u * 1024u * 1024u && (long)uncompressedSize > (long)compressedSize * 1024L))
+            {
+                throw new InvalidDataException($"Zstd block uncompressed size {uncompressedSize} exceeds safety limit for {compressedSize} compressed bytes.");
+            }
+
+            if (TryReadZstdFrameContentSize(compressedBuffer.AsSpan(0, compressedSize), out ulong frameContentSize)
+                && frameContentSize != uncompressedSize)
+            {
+                throw new IOException($"Zstd frame content size {frameContentSize} does not match declared block uncompressed size {uncompressedSize}.");
+            }
+        }
+
+        private static bool TryReadZstdFrameContentSize(ReadOnlySpan<byte> frame, out ulong contentSize)
+        {
+            contentSize = 0;
+            if (frame.Length < 5)
+            {
+                return false;
+            }
+
+            byte fhd = frame[4];
+            int fcsFieldSizeFlag = (fhd >> 6) & 0x3;
+            bool singleSegment = (fhd & 0x20) != 0;
+            int dictIdFlag = fhd & 0x3;
+
+            int offset = 5;
+            if (!singleSegment)
+            {
+                offset += 1; // Window_Descriptor
+            }
+            offset += dictIdFlag switch
+            {
+                1 => 1,
+                2 => 2,
+                3 => 4,
+                _ => 0
+            };
+
+            int fcsBytes = fcsFieldSizeFlag switch
+            {
+                0 => singleSegment ? 1 : 0,
+                1 => 2,
+                2 => 4,
+                3 => 8,
+                _ => 0
+            };
+            if (fcsBytes == 0 || offset + fcsBytes > frame.Length)
+            {
+                return false;
+            }
+
+            contentSize = fcsBytes switch
+            {
+                1 => frame[offset],
+                2 => (ulong)System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(frame.Slice(offset, 2)) + 256UL,
+                4 => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(frame.Slice(offset, 4)),
+                8 => System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(frame.Slice(offset, 8)),
+                _ => 0UL
+            };
+            return true;
+        }
+
         private bool TryReadBlocksParallel(EndianBinaryReader reader, Stream blocksStream)
         {
             int blockCount = m_BlocksInfo.Length;
@@ -1336,6 +1421,24 @@ namespace AssetStudio
             }
 
             long sourceLength = sourceStream.Length;
+            if (baseCompressedOffset > sourceLength - totalCompressedSize)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < blockCount; i++)
+            {
+                var blockInfo = m_BlocksInfo[i];
+                var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);
+                if (compressionType == CompressionType.Lz4 || compressionType == CompressionType.Lz4HC)
+                {
+                    ValidateLz4BlockBounds(blockInfo.compressedSize, blockInfo.uncompressedSize);
+                }
+                else if (compressionType == CompressionType.None && blockInfo.compressedSize != blockInfo.uncompressedSize)
+                {
+                    return false;
+                }
+            }
 
             SafeFileHandle? srcHandle = null;
             long srcFileBaseOffset = 0;
@@ -1691,9 +1794,11 @@ namespace AssetStudio
                         case CompressionType.Lz4:
                         case CompressionType.Lz4HC:
                             {
-                                if (blockInfo.compressedSize > int.MaxValue || blockInfo.uncompressedSize > int.MaxValue)
+                                ValidateLz4BlockBounds(blockInfo.compressedSize, blockInfo.uncompressedSize);
+                                if (reader.BaseStream.CanSeek && blockInfo.compressedSize > reader.BaseStream.Length - reader.Position)
                                 {
-                                    throw new InvalidDataException($"LZ4 block size exceeds buffer limit (compressed {blockInfo.compressedSize}, uncompressed {blockInfo.uncompressedSize}).");
+                                    long available = Math.Max(0L, reader.BaseStream.Length - reader.Position);
+                                    throw new EndOfStreamException($"Unexpected end of bundle stream: expected {blockInfo.compressedSize} bytes, only {available} bytes remain.");
                                 }
                                 var compressedSize = (int)blockInfo.compressedSize;
                                 if (compressedBuffer == null || compressedBuffer.Length < compressedSize)
@@ -1737,6 +1842,11 @@ namespace AssetStudio
                                 {
                                     throw new IOException($"Unsupported compression type {compressionType}");
                                 }
+                                if (reader.BaseStream.CanSeek && blockInfo.compressedSize > reader.BaseStream.Length - reader.Position)
+                                {
+                                    long available = Math.Max(0L, reader.BaseStream.Length - reader.Position);
+                                    throw new EndOfStreamException($"Unexpected end of bundle stream: expected {blockInfo.compressedSize} bytes, only {available} bytes remain.");
+                                }
 
                                 var compressedSize = (int)blockInfo.compressedSize;
                                 if (compressedBuffer == null || compressedBuffer.Length < compressedSize)
@@ -1754,6 +1864,8 @@ namespace AssetStudio
                                 {
                                     throw new IOException($"Unsupported compression type {compressionType}");
                                 }
+
+                                ValidateZstdBlockBounds(compressedBuffer, compressedSize, blockInfo.uncompressedSize);
 
                                 var uncompressedSize = (int)blockInfo.uncompressedSize;
                                 if (uncompressedBuffer == null || uncompressedBuffer.Length < uncompressedSize)

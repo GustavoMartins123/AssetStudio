@@ -64,14 +64,83 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid LZMA block sizes (compressed {compressedSize}, uncompressed {decompressedSize}).");
             }
             var basePosition = compressedStream.Position;
+            if (compressedStream.CanSeek)
+            {
+                long available = Math.Max(0L, compressedStream.Length - basePosition);
+                if (compressedSize > available)
+                {
+                    throw new EndOfStreamException($"Unexpected end of LZMA block stream: expected {compressedSize} bytes, only {available} bytes remain.");
+                }
+            }
             var decoder = new Decoder();
             var properties = new byte[5];
             if (compressedStream.Read(properties, 0, 5) != 5)
-                throw new Exception("input .lzma is too short");
+                throw new EndOfStreamException("input .lzma is too short");
             ValidateDecoderProperties(properties);
             decoder.SetDecoderProperties(properties);
-            decoder.Code(compressedStream, decompressedStream, compressedSize - 5, decompressedSize, null);
+            long outStart = decompressedStream.CanSeek ? decompressedStream.Position : 0;
+            using (var boundedInput = new BoundedReadStream(compressedStream, compressedSize - 5))
+            {
+                decoder.Code(boundedInput, decompressedStream, compressedSize - 5, decompressedSize, null);
+            }
+            if (decompressedStream.CanSeek && decompressedStream.Position - outStart != decompressedSize)
+            {
+                throw new InvalidDataException($"LZMA decompression wrote {decompressedStream.Position - outStart} bytes, expected {decompressedSize} bytes.");
+            }
             compressedStream.Position = basePosition + compressedSize;
+        }
+
+        private sealed class BoundedReadStream : Stream
+        {
+            private readonly Stream inner;
+            private long remaining;
+
+            public BoundedReadStream(Stream inner, long maxBytes)
+            {
+                this.inner = inner;
+                remaining = Math.Max(0L, maxBytes);
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override int ReadByte()
+            {
+                if (remaining <= 0)
+                {
+                    return -1;
+                }
+                int b = inner.ReadByte();
+                if (b >= 0)
+                {
+                    remaining--;
+                }
+                return b;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (remaining <= 0 || count <= 0)
+                {
+                    return 0;
+                }
+                int toRead = (int)Math.Min(count, remaining);
+                int read = inner.Read(buffer, offset, toRead);
+                remaining -= read;
+                return read;
+            }
+
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
     }
 }

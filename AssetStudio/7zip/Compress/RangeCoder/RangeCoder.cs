@@ -10,6 +10,16 @@ namespace SevenZip.Compression.RangeCoder
 		// public Buffer.InBuffer Stream = new Buffer.InBuffer(1 << 16);
 		public System.IO.Stream? Stream;
 
+		private byte ReadByteChecked()
+		{
+			int next = Stream!.ReadByte();
+			if (next < 0)
+			{
+				throw new System.IO.EndOfStreamException("Unexpected end of LZMA range-coded stream.");
+			}
+			return (byte)next;
+		}
+
 		public void Init(System.IO.Stream stream)
 		{
 			// Stream.Init(stream);
@@ -18,7 +28,7 @@ namespace SevenZip.Compression.RangeCoder
 			Code = 0;
 			Range = 0xFFFFFFFF;
 			for (int i = 0; i < 5; i++)
-				Code = (Code << 8) | (byte)Stream.ReadByte();
+				Code = (Code << 8) | ReadByteChecked();
 		}
 
 		public void ReleaseStream()
@@ -36,7 +46,7 @@ namespace SevenZip.Compression.RangeCoder
 		{
 			while (Range < kTopValue)
 			{
-				Code = (Code << 8) | (byte)Stream!.ReadByte();
+				Code = (Code << 8) | ReadByteChecked();
 				Range <<= 8;
 			}
 		}
@@ -45,7 +55,7 @@ namespace SevenZip.Compression.RangeCoder
 		{
 			if (Range < kTopValue)
 			{
-				Code = (Code << 8) | (byte)Stream!.ReadByte();
+				Code = (Code << 8) | ReadByteChecked();
 				Range <<= 8;
 			}
 		}
@@ -84,7 +94,7 @@ namespace SevenZip.Compression.RangeCoder
 
 				if (range < kTopValue)
 				{
-					code = (code << 8) | (byte)Stream!.ReadByte();
+					code = (code << 8) | ReadByteChecked();
 					range <<= 8;
 				}
 			}

@@ -363,6 +363,7 @@ TASKS.local.md
 # Custom modifications and scrap directories
 scratch/
 annotations/
+local-docs/
 
 # Distribution packages and packaging builds
 dist/

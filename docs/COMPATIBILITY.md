@@ -1,12 +1,12 @@
 # Compatibility
 
-This page says what is known to work and how we know it. "Reads" means every object of the file is parsed. "Exports correctly" means the exported file was compared with the original source data. These are different claims. A version can be read without any export ever having been checked.
+This page says what is known to work and how we know it. "Reads" means every object of the file is parsed. "Exports correctly" means the exported file was compared with the original source data or checked by a structural validator. These are different claims. A version can be read without any export ever having been checked.
 
 Evidence levels used below:
 
-- **CI (synthetic)**: a test builds the file in memory and runs on every push, on Windows and Linux.
-- **Real files (local)**: real Unity output, checked on the maintainer's machine. The matching tests are skipped in CI with a reason, because the files are not in the repository (see [TESTING](#how-to-reproduce)).
-- **Real games (local)**: checked by hand on installed games. It can't be reproduced by others.
+- **Real Editor fixtures (CI)**: real Unity Editor output committed under `AssetStudio.Tests/Fixtures/Unity/`, SHA-256 verified against `manifest.json`, and run on every CI push without skips (see [How to reproduce](#how-to-reproduce)).
+- **CI (synthetic)**: a deterministic test builds the binary file in memory or temp storage following exact Unity layouts and runs on every push, on Windows and Linux. Synthetic coverage never replaces real Unity Editor verification.
+- **Real games (local)**: checked by hand on installed builds locally. It can't be reproduced by others.
 - **Not verified**: the code may handle it, but nobody has checked.
 
 The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` read Unity up to 6000.4; Unity 6000.5 support and packaged CLI builds were introduced in `v0.20.1`.
@@ -15,10 +15,14 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 
 | Unity | Detect | Read | Preview | Export | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| 6000.5 (SerializedFile format 23) | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: textures (uncompressed pixel-exact), PCM audio & text/fonts byte-exact, meshes, MonoBehaviour incl. `[SerializeReference]`, shaders, animation, GLB | CI (synthetic) for format 23 layout; real files (local) from `6000.5.10f1` editor: Windows & Android, LZ4, LZMA, uncompressed, stripped TypeTrees, extracted TypeTrees, Mono & IL2CPP players |
-| 6000.3 | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: same bundle checks + automated Unity Editor `6000.3.18f1` scene/prefab `.unitypackage` roundtrip (`UnityEditorRoundtripTests`) | real files (local) from `6000.3.18f1` + real Editor import verification |
-| 6000.4 | validated | expected (same layout as 6000.3 for known classes) | partial (real games local) | partial (scene `.unitypackage` imported in `6000.3.18f1`) | real games (local); 6000.5 class changes apply only from `6000.5` onward |
-| 5.3 – 6000.2 | validated | validated on checked games | partial | partial | real games (local) across 14+ installed games (`RealGame…` tests skip when absent) |
+| 6000.5 (SerializedFile format 23) | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: textures (RGBA32/NPOT pixel-exact, native DXT1/DXT5/BC7/ETC2/ASTC decode), PCM audio & text/fonts byte-exact, sprites/SpriteAtlas, meshes, MonoBehaviour incl. `[SerializeReference]`, shaders, animation, GLB | Real Editor fixtures (CI) from `6000.5.10f1` (Windows & Android, LZ4, LZMA, uncompressed, stripped TypeTrees, extracted `tthm` TypeTrees, Mono player `.resS`/`.resource`) + CI (synthetic) for format 23 layout |
+| 6000.3 (SerializedFile format 22) | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: same Windows bundle checks + automated Unity Editor `6000.3.18f1` scene/prefab `.unitypackage` roundtrip (`UnityEditorRoundtripTests`) | Real Editor fixtures (CI) from `6000.3.18f1` (Windows LZ4 + Editor import verification baseline) |
+| 6000.4 | validated | expected (same layout as 6000.3 for known classes) | partial (real games local) | partial (scene `.unitypackage` imported in `6000.3.18f1`) | CI (synthetic) for `AnimatorController`/`Shader`/`MeshRenderer` layouts + real games (local); 6000.5 class changes apply only from `6000.5` onward |
+| 6000.0 (SerializedFile format 22) | validated | validated (byte-exact objects) | partial (real games local) | validated (synthetic): TextAsset, RGBA32/DXT5/ETC2 PNG, MonoBehaviour JSON, external `.resS`/`.resource` WAV/PNG, Mesh OBJ & GLB | CI (synthetic) (`MultiGenerationUnityCorpusTests`, `UnityReaderFidelityTests`) + real games (local); no real `6000.0` Editor fixture committed yet |
+| 2022.3 (SerializedFile format 22) | validated | validated (byte-exact objects) | partial (real games local) | validated (synthetic): TextAsset, RGBA32/DXT1/DXT5/ETC2/ASTC PNG, MonoBehaviour JSON, UnityFS LZMA, stored APK/OBB/ZIP | CI (synthetic) (`MultiGenerationUnityCorpusTests`, `UnityReaderFidelityTests`) + real games (local); no real `2022.3` Editor fixture committed yet |
+| 2021.3 (SerializedFile format 22) | validated | validated (byte-exact objects) | partial (real games local) | validated (synthetic): TextAsset, RGBA32/PVRTC/ASTC PNG, MonoBehaviour JSON, UnityFS LZ4, concatenated multi-bundle | CI (synthetic) (`MultiGenerationUnityCorpusTests`, `ModernUnityCompatibilityTests`) + real games (local); no real `2021.3` Editor fixture committed yet |
+| 2019.4 (SerializedFile format 21) | validated | validated (byte-exact objects) | partial (real games local) | validated (synthetic): inline & stripped TypeTrees, TextAsset, RGBA32 PNG, MonoBehaviour JSON, external `.resS`/`.resource` WAV/PNG, Mesh OBJ & GLB | CI (synthetic) (`MultiGenerationUnityCorpusTests`) + real games (local); no real `2019.4` Editor fixture committed yet |
+| 5.3 – 2020.3 (other versions) | validated | validated on checked games | partial | partial | CI (synthetic) for select class layouts + real games (local) |
 | 3.4 – 5.2 | validated | inherited from Perfare/AssetStudio | not verified | not verified | not verified in this fork |
 | < 3.4, 7000.x, Tuanjie | not supported | not supported | not supported | not supported | not supported |
 
@@ -26,35 +30,35 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 
 | Asset family | Detect | Read | Preview | Export | Evidence & limits |
 | --- | --- | --- | --- | --- | --- |
-| `Texture2D`, `Texture2DArray`, `Sprite`, `SpriteAtlas` | validated | validated | validated (channels, mipmaps, 9-slice/pivot) | validated (`png`/`tga`/`jpg`/`bmp`/`webp`, EXR/TIFF for HDR, atlas JSON) | CI (synthetic) + real files (local). Compressed formats need the native decoder in `x64/`. Switch swizzles not supported. |
-| `Mesh`, `SkinnedMeshRenderer`, `Avatar`, `Animator` | validated | validated | validated (OpenGL 3D, skeleton, wireframe) | validated (`glb`/`gltf`, binary `fbx`, `obj`, Unity `.unitypackage`) | CI (synthetic) + Blender roundtrip (local) + Unity `6000.3.18f1` FBX/rig import (local). |
-| `AnimationClip`, `AnimatorController` | validated | validated | validated (3D playback scrubber + Animator Graph) | validated (`.anim`, `.controller`, clip JSON metadata, Graphviz `.dot`) | CI (synthetic) + real files (local). Humanoid muscle/retargeting edge cases remain partial. |
-| `AudioClip`, `VideoClip`, `MovieTexture` | validated | validated | validated (FFmpeg playback) | validated (`wav`/`ogg`/native audio, embedded video bytes) | CI (synthetic) + real files (local). External FMOD `.bank`, Wwise, CRIWARE not supported. |
-| `Material`, `Shader` | validated | validated | explicit mode indicator: `D3D11 Shader` (Windows Built-in 5.3/2017.4/2018.2/2019.3/2020.3), `PBR Approximation` (OpenGL textured), `Basic Fallback` (untextured/property summary), or `ShaderLab Text` | partial (ShaderLab disassembly; PBR approximation with explicit per-material diagnostics in glTF; Standard fallback in Unity `.mat`) | CI (synthetic) + real files (local). Compiled shader bytecode is not decompiled to original HLSL; URP, HDRP, Shader Graph, and custom shaders explicitly display their fallback preview mode and export approximation notes. |
-| `MonoBehaviour`, `ScriptableObject`, `MonoScript` | validated | validated (with TypeTrees or Managed/dummy DLLs) | validated (tree/JSON viewer + Script viewer) | validated (JSON, full streaming Unity YAML, C# `.sln`/`.csproj`, Ghidra scripts) | CI (synthetic) + Unity `6000.3.18f1` roundtrip (local). IL2CPP outputs stubs (no native body decompilation). |
-| `Terrain`, `TerrainData`, `TerrainLayer` | validated | validated (incl. stripped 5.3–6000.4) | partial (heightmap/mesh via export) | partial (converted mesh `.fbx`/`.glb` + baked splatmap) | CI (synthetic) + real games (local) + Unity `6000.3.18f1` roundtrip (local). Not exported as native `.asset` terrain. |
-| `GameObject`, `Transform`, `LODGroup`, Colliders, Scenes & Prefabs | validated | validated | validated (Scene Hierarchy + component inspector) | validated (`.glb` instanced scene, `.unity`, `.prefab`, `.unitypackage`, collider `.obj`) | CI (synthetic) + Unity `6000.3.18f1` roundtrip (`UnityEditorRoundtripTests`). |
-| `Font`, `TMP_FontAsset`, `TextAsset` | validated | validated | validated (text, embedded media, font/TMP atlas) | validated (`.ttf`/`.otf`, raw bytes/detected media) | CI (synthetic) + real files (local). |
+| `Texture2D`, `Texture2DArray`, `Sprite`, `SpriteAtlas` | validated | validated | validated (channels, mipmaps, 9-slice/pivot) | validated (`png`/`tga`/`jpg`/`bmp`/`webp`, EXR/TIFF for HDR, atlas JSON) | Real Editor fixtures (CI) + CI (synthetic). Compressed formats (DXT1/DXT5/BC7/ETC2/ASTC/PVRTC) need the native decoder in `x64/`. Switch swizzles not supported. |
+| `Mesh`, `SkinnedMeshRenderer`, `Avatar`, `Animator` | validated | validated | validated (OpenGL 3D, skeleton, wireframe) | validated (`glb`/`gltf`, binary `fbx`, `obj`, Unity `.unitypackage`) | Real Editor fixtures (CI) + CI (synthetic) + Blender roundtrip (CI) + Unity `6000.3.18f1` FBX/rig import baseline. |
+| `AnimationClip`, `AnimatorController` | validated | validated | validated (3D playback scrubber + Animator Graph) | validated (`.anim`, `.controller`, clip JSON metadata, Graphviz `.dot`) | Real Editor fixtures (CI) + CI (synthetic). Humanoid muscle/retargeting edge cases remain partial. |
+| `AudioClip`, `VideoClip`, `MovieTexture` | validated | validated | validated (FFmpeg playback) | validated (`wav`/`ogg`/native audio, embedded video bytes) | Real Editor fixtures (CI) + CI (synthetic). External FMOD `.bank`, Wwise, CRIWARE not supported. |
+| `Material`, `Shader` | validated | validated | explicit mode indicator: `D3D11 Shader` (Windows Built-in 5.3/2017.4/2018.2/2019.3/2020.3), `PBR Approximation` (cross-platform OpenGL Cook-Torrance GGX for URP, HDRP, Built-in, Shader Graph & custom materials/shader defaults), `Basic Fallback` (empty/unresolved utility materials), or `ShaderLab Text` | partial (ShaderLab disassembly; PBR approximation with explicit per-material diagnostics in glTF; Standard fallback in Unity `.mat`) | Real Editor fixtures (CI) + CI (synthetic headless visual PBR comparison in `ShaderPreviewPbrCoverageTests`). Compiled shader bytecode is not decompiled to original HLSL. |
+| `MonoBehaviour`, `ScriptableObject`, `MonoScript` | validated | validated (with TypeTrees or Managed/dummy DLLs) | validated (tree/JSON viewer + Script viewer) | validated (JSON, full streaming Unity YAML, C# `.sln`/`.csproj`, Ghidra scripts) | Real Editor fixtures (CI) + CI (synthetic) + Unity `6000.3.18f1` roundtrip baseline. IL2CPP outputs stubs (no native body decompilation). |
+| `Terrain`, `TerrainData`, `TerrainLayer` | validated | validated (incl. stripped 5.3–6000.4) | partial (heightmap/mesh via export) | partial (converted mesh `.fbx`/`.glb` + baked splatmap) | CI (synthetic) + real games (local) + Unity `6000.3.18f1` roundtrip baseline. Not exported as native `.asset` terrain. |
+| `GameObject`, `Transform`, `LODGroup`, Colliders, Scenes & Prefabs | validated | validated | validated (Scene Hierarchy + component inspector) | validated (`.glb` instanced scene, `.unity`, `.prefab`, `.unitypackage`, collider `.obj`) | Real Editor fixtures (CI) + CI (synthetic) + Unity `6000.3.18f1` roundtrip (`UnityEditorRoundtripTests`). |
+| `Font`, `TMP_FontAsset`, `TextAsset` | validated | validated | validated (text, embedded media, font/TMP atlas) | validated (`.ttf`/`.otf`, raw bytes/detected media) | Real Editor fixtures (CI) + CI (synthetic). |
 
 ## How the build was made
 
 | Variant | Status | Evidence |
 | --- | --- | --- |
-| With TypeTrees | read and exported | CI (synthetic), real files (local) |
-| Without TypeTrees (player builds, stripped bundles) | read; MonoBehaviour fields need the game's `Managed` assemblies (or IL2CPP dummy DLLs) | real files (local): 6000.3/6000.5 Mono players |
-| Extracted TypeTrees (`ContentBuildFlags.ExtractTypeTree`, Unity 6000.5) | read when the TypeTree archive (`typetrees.bin`) is opened with the bundles, in any order | CI (synthetic), real files (local) |
-| IL2CPP metadata | read for metadata v24–v31, v39 (6000.3) and v107 (6000.5) | real files (local) for v107 with `GameAssembly.dll` |
+| With TypeTrees | read and exported | Real Editor fixtures (CI): `6000.3` & `6000.5` + CI (synthetic): `2019.4`–`6000.0` |
+| Without TypeTrees (player builds, stripped bundles) | read and exported; `MonoBehaviour` custom fields need Managed assemblies (or IL2CPP dummy DLLs) | Real Editor fixtures (CI): `6000.5` `raw-notypetree` & Mono player + CI (synthetic): `2019.4`–`6000.0` |
+| Extracted TypeTrees (`ContentBuildFlags.ExtractTypeTree`, Unity 6000.5) | read and exported when the TypeTree archive (`typetrees.bin`) is opened with the bundles, in any order | Real Editor fixtures (CI) + CI (synthetic) |
+| IL2CPP metadata | read for metadata v24–v31, v39 (6000.3) and v107 (6000.5) | CI (synthetic) + real games (local) |
 
 ## Containers and compression
 
 | Container | Status | Evidence |
 | --- | --- | --- |
-| UnityFS with LZ4/LZ4HC, LZMA or no compression | read | CI (synthetic), real files (local) |
-| UnityFS with Zstd blocks (custom engines) | read | CI (synthetic) |
-| Several bundles concatenated in one file | read, each segment | CI (synthetic) |
-| `UnityArchive` | read | CI (synthetic) |
-| Plain serialized files (`level0`, `sharedassets0.assets`) with `.resS` / `.resource` | read | real files (local) |
-| APK / OBB / ZIP (stored entries read in place) | read | CI (synthetic) |
+| UnityFS with LZ4/LZ4HC, LZMA or no compression | read and exported | Real Editor fixtures (CI): `6000.3` & `6000.5` + CI (synthetic): `2019.4`–`6000.0` |
+| UnityFS with Zstd blocks (custom engines) | read and exported | CI (synthetic) |
+| Several bundles concatenated in one file | read and exported, each segment | CI (synthetic) |
+| `UnityArchive` | rejected cleanly (`NotSupportedException`) | CI (synthetic) (`UnityArchiveTests`, `MalformedAndTruncatedCorpusTests`) |
+| Plain serialized files (`level0`, `sharedassets0.assets`) with `.resS` / `.resource` | read and exported | Real Editor fixtures (CI): `6000.5` Mono player + CI (synthetic): `2019.4` & `6000.0` |
+| APK / OBB / ZIP (stored entries read in place) | read and exported | CI (synthetic) |
 | Addressables `catalog.json` / `catalog.bin` | dependencies resolved | CI (synthetic) |
 | Encrypted files | detected; opened only with a user profile or key | CI (synthetic) for the supported cipher modes |
 | FMOD `.bank`, Wwise `.bnk`/`.wem`, CRIWARE `.acb`/`.awb`/`.usm` | not extracted | not supported |
@@ -63,9 +67,11 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 
 | Platform | Status |
 | --- | --- |
-| Windows (StandaloneWindows64) | real files (local) |
-| Android (ETC2/ASTC textures, split alpha sprites) | real files (local) for 6000.5 |
-| iOS, WebGL, macOS, Linux players | not verified |
+| Windows (`StandaloneWindows64`) | Real Editor fixtures (CI) for `6000.3` & `6000.5` + CI (synthetic) for `2019.4`–`6000.0` (`RGBA32`, `DXT1`, `DXT5`, `BC7`) |
+| Android (ETC2/ASTC textures, split alpha sprites) | Real Editor fixtures (CI) for `6000.5` (`ETC2_RGB`, `ETC2_RGBA8`, `ASTC_RGB_6x6`, split-alpha `ETC_RGB4` sprites) + CI (synthetic) for `2022.3` (`ETC2_RGB`, `ETC2_RGBA8`, `ASTC_RGBA_4x4`) |
+| iOS (`PVRTC_RGBA4`, `ASTC_RGBA_4x4`, `RGBA32`) | CI (synthetic) for `2021.3`; real iOS Unity Editor builds not verified |
+| WebGL (`DXT5`, `ETC2_RGBA8`, `RGBA32`) | CI (synthetic) for `6000.0`; real WebGL player builds not verified |
+| macOS, Linux players | not verified |
 | Nintendo Switch (swizzled textures), other consoles | not supported: swizzled textures are not unswizzled |
 
 ## Where AssetStudio runs
@@ -75,7 +81,7 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 | GUI (`AssetStudio.Avalonia`) | released | released (`.AppImage`, `.deb`, `.tar.gz`) | can be built (`publish-windows.ps1 -Platform x86`), not released, not verified | not released, not verified |
 | CLI (`AssetStudio.CLI`) | released (`.zip`) | released (`.tar.gz`) | not verified | not verified |
 | 3D model preview (OpenGL) | yes | yes | not verified | – |
-| Shader and material visual preview | Direct3D 11, many Built-in shaders | falls back to basic shading or text | not verified | – |
+| Shader and material visual preview | Direct3D 11 (Built-in) + OpenGL PBR Approximation (URP, HDRP, Shader Graph, Custom) | OpenGL PBR Approximation (URP, HDRP, Built-in, Shader Graph, Custom) + ShaderLab Text for utility shaders | not verified | – |
 | Audio and video preview | yes | yes (FFmpeg libraries bundled in the package) | not verified | – |
 | Texture conversion & image export (`png`/`tga`/`jpg`/`bmp`/`webp`/EXR/TIFF) | yes (needs `x64/Texture2DDecoderNative.dll` for compressed formats) | yes (needs `x64/libTexture2DDecoderNative.so` for compressed formats) | `x86/` decoder, not verified | – |
 | 3D model & animation export (`glb`/`gltf`/`fbx`/`obj`/`.anim`) | yes (GUI + CLI) | yes (GUI + CLI) | not verified | – |

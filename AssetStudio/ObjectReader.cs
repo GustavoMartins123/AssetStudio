@@ -44,7 +44,20 @@ namespace AssetStudio
             {
                 throw new EndOfStreamException($"Trying to allocate {count} bytes, but only {remaining} bytes remain in the object.");
             }
-            return base.ReadBytes(count);
+            if (BaseStream.CanSeek)
+            {
+                long streamRemaining = BaseStream.Length - Position;
+                if (count > streamRemaining)
+                {
+                    throw new EndOfStreamException($"Trying to read {count} bytes, but only {Math.Max(0L, streamRemaining)} bytes remain in the stream.");
+                }
+            }
+            var data = base.ReadBytes(count);
+            if (data.Length != count)
+            {
+                throw new EndOfStreamException($"Unexpected end of stream: expected {count} bytes, read {data.Length} bytes.");
+            }
+            return data;
         }
     }
 }

@@ -72,6 +72,11 @@ namespace AssetStudio
                 reader.ReadInt64(); // unknown
             }
 
+            if (header.m_DataOffset < 0 || (reader.BaseStream.CanSeek && header.m_DataOffset > reader.BaseStream.Length))
+            {
+                throw new InvalidDataException($"SerializedFile dataOffset {header.m_DataOffset} is outside the stream bounds ({reader.BaseStream.Length} bytes).");
+            }
+
             // ReadMetadata
             if (m_FileEndianess == 0)
             {

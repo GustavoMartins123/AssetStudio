@@ -273,7 +273,25 @@ namespace AssetStudio.CLI
                 return Planned(handle, reserve(".wav"));
             }
 
-            var data = clip.m_AudioData.GetData();
+            byte[]? data;
+            try
+            {
+                data = clip.m_AudioData.GetData();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or EndOfStreamException)
+            {
+                var resSrc = clip.m_Source ?? string.Empty;
+                RecordSkip(
+                    handle,
+                    baseName,
+                    string.IsNullOrEmpty(resSrc) ? "EmptyAsset" : "MissingStreamedResource",
+                    string.IsNullOrEmpty(resSrc)
+                        ? $"AudioClip payload could not be read: {ex.Message}"
+                        : $"AudioClip external resource could not be loaded ({resSrc}): {ex.Message}",
+                    fieldOrResource: resSrc,
+                    missingDependency: string.IsNullOrEmpty(resSrc) ? null : resSrc);
+                return 0;
+            }
             if (data == null || data.Length == 0)
             {
                 var resSrc = clip.m_Source ?? string.Empty;

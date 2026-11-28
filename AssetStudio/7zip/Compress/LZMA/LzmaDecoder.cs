@@ -103,7 +103,7 @@ namespace SevenZip.Compression.LZMA
 
 			public void Create(int numPosBits, int numPrevBits)
 			{
-				if (m_Coders != null && m_NumPrevBits == numPrevBits &&
+				if (m_Coders != null && m_Coders.Length > 0 && m_NumPrevBits == numPrevBits &&
 					m_NumPosBits == numPosBits)
 					return;
 				m_NumPosBits = numPosBits;
