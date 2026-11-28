@@ -77,6 +77,15 @@ namespace AssetStudio
                     {
                         var m_RayTraceProcedural = reader.ReadByte();
                     }
+                    if (reader.IsTuanjie)
+                    {
+                        _ = reader.ReadByte(); // m_virtualGeometry
+                        reader.AlignStream();
+                        _ = reader.ReadByte(); // m_ShadingRate
+                        _ = reader.ReadByte(); // m_ForceDisableGRD
+                        _ = reader.ReadByte(); // m_ForceDisableSmallMeshCull
+                        reader.AlignStream();
+                    }
                     if (version[0] > 2023 || (version[0] == 2023 && version[1] >= 2)) //2023.2 and up
                     {
                         m_RayTracingAccelStructBuildFlagsOverride = reader.ReadByte();

@@ -1481,9 +1481,19 @@ namespace AssetStudio
                         flagBytes += 3; // m_MotionVectors, m_LightProbeUsage, m_ReflectionProbeUsage
                         if (version[0] > 2019 || (version[0] == 2019 && version[1] >= 3)) flagBytes += 1; // m_RayTracingMode
                         if (version[0] >= 2020) flagBytes += 1; // m_RayTraceProcedural
+                        if (reader.IsTuanjie)
+                        {
+                            // m_virtualGeometry [ALIGN], then m_ShadingRate + m_ForceDisableGRD + m_ForceDisableSmallMeshCull [ALIGN]
+                            if (!Advance(ref pos, flagBytes + 1, limit) || !Align4(ref pos, limit)
+                                || !Advance(ref pos, 3, limit) || !Align4(ref pos, limit))
+                            {
+                                return RendererBinaryProbeResult.Fallback("Truncated Tuanjie Renderer flags header.");
+                            }
+                            flagBytes = 0;
+                        }
                         if (version[0] > 2023 || (version[0] == 2023 && version[1] >= 2)) flagBytes += 2; // RayTracingAccelStructBuildFlags
                         if (version[0] >= 6000) flagBytes += 1; // m_SmallMeshCulling
-                        if (!Advance(ref pos, flagBytes, limit) || !Align4(ref pos, limit))
+                        if (flagBytes > 0 && (!Advance(ref pos, flagBytes, limit) || !Align4(ref pos, limit)))
                         {
                             return RendererBinaryProbeResult.Fallback("Truncated Renderer flags header.");
                         }
@@ -1634,6 +1644,10 @@ namespace AssetStudio
                     {
                         return RendererBinaryProbeResult.Fallback("Truncated MeshRenderer.m_EnlightenVertexStream.");
                     }
+                    if (reader.IsTuanjie && !Advance(ref pos, 4, limit)) // m_MaskInteraction
+                    {
+                        return RendererBinaryProbeResult.Fallback("Truncated Tuanjie MeshRenderer.m_MaskInteraction.");
+                    }
                     unalignedFinalEnd = pos;
                 }
                 else
@@ -1668,6 +1682,13 @@ namespace AssetStudio
                         if (!Advance(ref pos, 25, limit)) // AABB (24) + m_DirtyAABB (1)
                         {
                             return RendererBinaryProbeResult.Fallback("Truncated SkinnedMeshRenderer.m_AABB/m_DirtyAABB.");
+                        }
+                        if (reader.IsTuanjie)
+                        {
+                            if (!Advance(ref pos, 1, limit) || !Align4(ref pos, limit) || !Advance(ref pos, 4, limit)) // m_ReleaseMeshData [ALIGN] + m_MaskInteraction
+                            {
+                                return RendererBinaryProbeResult.Fallback("Truncated Tuanjie SkinnedMeshRenderer tail fields.");
+                            }
                         }
                         unalignedFinalEnd = pos;
                         if (!Align4(ref pos, streamLength))

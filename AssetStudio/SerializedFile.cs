@@ -25,6 +25,8 @@ namespace AssetStudio
         public SerializedFileHeader header;
         private byte m_FileEndianess;
         public string unityVersion = "2.5.0f5";
+        public EngineVariant EngineVariant { get; private set; } = EngineVariant.Unknown;
+        public bool IsTuanjie => EngineVariant == EngineVariant.Tuanjie;
         public BuildTarget m_TargetPlatform = BuildTarget.UnknownPlatform;
         private bool m_EnableTypeTree = true;
         public List<SerializedType> m_Types;
@@ -283,6 +285,7 @@ namespace AssetStudio
                     int.TryParse(versionSplit[i], NumberStyles.None, CultureInfo.InvariantCulture, out parsedVersion[i]);
                 }
                 version = parsedVersion;
+                EngineVariant = TuanjieDetector.DetectVariant(stringVersion);
             }
         }
 
@@ -626,6 +629,7 @@ namespace AssetStudio
         private static partial Regex StandardReleaseVersion();
 
         internal bool HasStandardReleaseVersion => StandardReleaseVersion().IsMatch(unityVersion);
+        internal bool HasTuanjieReleaseVersion => TuanjieDetector.TryParseTuanjieVersion(unityVersion, out _);
 
         private const string strippedVersion = "0.0.0";
     }

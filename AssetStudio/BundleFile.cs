@@ -100,6 +100,8 @@ namespace AssetStudio
         public bool UsedParallelDecompression { get; private set; }
         public bool UsedPartialDecompression { get; private set; }
         public int DecompressedBlockCount { get; private set; }
+        public EngineVariant EngineVariant { get; private set; } = EngineVariant.Unknown;
+        public bool IsTuanjie => EngineVariant == EngineVariant.Tuanjie;
 
         public BundleFile(FileReader reader)
             : this(reader, null, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false)
@@ -137,6 +139,7 @@ namespace AssetStudio
             m_Header.version = reader.ReadUInt32();
             m_Header.unityVersion = reader.ReadStringToNull();
             m_Header.unityRevision = reader.ReadStringToNull();
+            EngineVariant = TuanjieDetector.DetectVariant(m_Header.unityRevision);
             if (editSizeLimit.HasValue && (m_Header.signature != "UnityFS" || m_Header.version is < 6 or > 8))
                 throw new NotSupportedException("Editing requires a UnityFS version 6, 7 or 8 container.");
             switch (m_Header.signature)
@@ -144,6 +147,7 @@ namespace AssetStudio
                 case "UnityArchive":
                     throw new NotSupportedException("UnityArchive format is not supported.");
                 case "UnityWeb":
+                case "TuanjieWeb":
                 case "UnityRaw":
                     {
                         if (m_Header.version == 6)
@@ -879,6 +883,10 @@ namespace AssetStudio
 
         private void ReadBlocksInfoAndDirectory(EndianBinaryReader reader)
         {
+            if (TuanjieDetector.HasUnityCnEncryptionFlags(m_Header.flags))
+            {
+                throw new NotSupportedException($"UnityFS bundle uses Tuanjie/UnityCN encryption flags (0x{(uint)m_Header.flags:X}) and requires a matching decryption key or adapter.");
+            }
             int entrySize = StorageBlockEntrySize(m_Header.version);
             byte[] blocksInfoBytes;
             if (m_Header.version >= 7)
@@ -1855,6 +1863,10 @@ namespace AssetStudio
             {
                 foreach (var blockInfo in m_BlocksInfo)
                 {
+                    if (TuanjieDetector.HasUnityCnBlockEncryptionFlag(blockInfo.flags))
+                    {
+                        throw new NotSupportedException($"UnityFS storage block uses Tuanjie/UnityCN block encryption flag (0x{(uint)blockInfo.flags:X}) and requires a matching decryption key or adapter.");
+                    }
                     if (blockInfo.compressedOffset is long offset)
                         reader.Position = checked(dataStart + offset);
                     var compressionType = (CompressionType)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask);

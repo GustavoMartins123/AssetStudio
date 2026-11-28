@@ -19,6 +19,7 @@ namespace AssetStudio
 
         public int[] version => assetsFile.version;
         public BuildType? buildType => assetsFile.buildType;
+        public bool IsTuanjie => assetsFile.IsTuanjie;
 
         public ObjectReader(EndianBinaryReader reader, SerializedFile assetsFile, ObjectInfo objectInfo) : base(reader.BaseStream, reader.Endian)
         {

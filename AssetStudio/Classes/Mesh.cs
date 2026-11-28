@@ -491,6 +491,66 @@ namespace AssetStudio
 
         public List<uint> m_Indices = new List<uint>();
 
+        private static void SkipTuanjieMeshExtraData(ObjectReader reader)
+        {
+            // Tuanjie inserts GIFacetMesh, GISDFMesh, and SharedClusterData between m_KeepIndices and m_IndexFormat.
+            // 1) GIFacetMesh: MinMaxAABB (24B) + bool m_doubleSide (aligned) + vector<GIFacetInfo> (52B each aligned)
+            reader.Position += 24;
+            _ = reader.ReadBoolean();
+            reader.AlignStream();
+            int facetCount = reader.ReadInt32();
+            reader.CheckArrayLength(facetCount);
+            for (int i = 0; i < facetCount; i++)
+            {
+                reader.Position += 48; // Matrix3x4f
+                _ = reader.ReadByte(); // orientation
+                reader.AlignStream();
+            }
+
+            // 2) GISDFMesh: AABB (24B) + float sdfGenBias (4B) + bool is2Sided (aligned) + vector<GISDFMeshLOD>
+            reader.Position += 28;
+            _ = reader.ReadBoolean();
+            reader.AlignStream();
+            int lodCount = reader.ReadInt32();
+            reader.CheckArrayLength(lodCount);
+            for (int i = 0; i < lodCount; i++)
+            {
+                reader.Position += 44; // 3x uint brickMappingSize + 6x float scale/bias + 2x float SDFDecodeScale/Bias
+                int brickIdsCount = reader.ReadInt32();
+                reader.CheckArrayLength(brickIdsCount);
+                reader.Position += (long)brickIdsCount * 4;
+                int brickDataCount = reader.ReadInt32();
+                reader.CheckArrayLength(brickDataCount);
+                reader.Position += brickDataCount;
+                reader.AlignStream();
+            }
+            reader.AlignStream();
+
+            // 3) SharedClusterData: int m_LightmapUseUV1 + rootClusterPage + hierarchyNodes (416B) + pageStreamingInfos (24B) + pageIndicesOfDependencies + streamableClusterPageSize
+            _ = reader.ReadInt32(); // m_LightmapUseUV1
+            int rootPageSize = reader.ReadInt32();
+            reader.CheckArrayLength(rootPageSize);
+            reader.Position += rootPageSize;
+            reader.AlignStream();
+
+            int hierarchyNodeCount = reader.ReadInt32();
+            reader.CheckArrayLength(hierarchyNodeCount);
+            reader.Position += (long)hierarchyNodeCount * 416;
+
+            int pageStreamingInfoCount = reader.ReadInt32();
+            reader.CheckArrayLength(pageStreamingInfoCount);
+            reader.Position += (long)pageStreamingInfoCount * 24;
+
+            int depIndicesCount = reader.ReadInt32();
+            reader.CheckArrayLength(depIndicesCount);
+            reader.Position += (long)depIndicesCount * 4;
+
+            int streamableClusterSize = reader.ReadInt32();
+            reader.CheckArrayLength(streamableClusterSize);
+            reader.Position += streamableClusterSize;
+            reader.AlignStream();
+        }
+
         public bool HasDeclaredVertexData =>
             m_VertexCount > 0
             || (m_Vertices != null && m_Vertices.Length > 0)
@@ -571,6 +631,11 @@ namespace AssetStudio
                     var m_KeepIndices = reader.ReadBoolean();
                 }
                 reader.AlignStream();
+
+                if (reader.IsTuanjie)
+                {
+                    SkipTuanjieMeshExtraData(reader);
+                }
 
                 //Unity fixed it in 2017.3.1p1 and later versions
                 if ((version[0] > 2017 || (version[0] == 2017 && version[1] >= 4)) || //2017.4

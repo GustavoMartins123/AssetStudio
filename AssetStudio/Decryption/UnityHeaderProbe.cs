@@ -1340,7 +1340,9 @@ namespace AssetStudio
             if (string.Equals(fileName, "globalgamemanagers", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(fileName, "mainData", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(fileName, "unity default resources", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(fileName, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(fileName, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(fileName, "tuanjie default resources", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(fileName, "tuanjie_builtin_extra", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

@@ -64,7 +64,16 @@ namespace AssetStudio
                     {
                         m_AABB = new AABB(reader);
                         m_DirtyAABB = reader.ReadBoolean();
-                        reader.AlignStream();
+                        if (reader.IsTuanjie)
+                        {
+                            _ = reader.ReadBoolean(); // m_ReleaseMeshData
+                            reader.AlignStream();
+                            m_MaskInteraction = reader.ReadInt32();
+                        }
+                        else
+                        {
+                            reader.AlignStream();
+                        }
                     }
                     return;
                 }

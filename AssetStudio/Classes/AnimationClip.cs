@@ -664,7 +664,15 @@ namespace AssetStudio
         public StreamedClip(ObjectReader reader)
         {
             data = reader.ReadUInt32Array();
-            curveCount = reader.ReadUInt32();
+            if (reader.IsTuanjie)
+            {
+                curveCount = reader.ReadUInt16();
+                _ = reader.ReadUInt16(); // discreteCurveCount
+            }
+            else
+            {
+                curveCount = reader.ReadUInt32();
+            }
         }
 
         public class StreamedCurveKey
@@ -868,6 +876,20 @@ namespace AssetStudio
             {
                 m_ConstantClip = new ConstantClip(reader);
             }
+            if (reader.IsTuanjie)
+            {
+                // Tuanjie ACLClip m_ACLClip
+                _ = reader.ReadUInt32(); // m_FrameCount
+                _ = reader.ReadUInt32(); // m_BoneCount
+                _ = reader.ReadSingle(); // m_SampleRate
+                _ = reader.ReadUInt32(); // m_CurveCount
+                _ = reader.ReadSingle(); // m_BeginTime
+                _ = reader.ReadUInt8Array(); // m_Tracks
+                reader.AlignStream();
+                _ = reader.ReadUInt32Array(); // m_ACLDecoderMap
+                _ = reader.ReadBoolean(); // m_UseACLFastSampleMode
+                reader.AlignStream();
+            }
             if (version[0] < 2018 || (version[0] == 2018 && version[1] < 3)) //2018.3 down
             {
                 m_Binding = new ValueArrayConstant(reader);
@@ -1022,6 +1044,10 @@ namespace AssetStudio
             }
 
             m_Mirror = reader.ReadBoolean();
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadBoolean(); // m_LockToRoot
+            }
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
             {
                 m_LoopTime = reader.ReadBoolean();
@@ -1038,6 +1064,11 @@ namespace AssetStudio
             m_KeepOriginalPositionY = reader.ReadBoolean();
             m_KeepOriginalPositionXZ = reader.ReadBoolean();
             m_HeightFromFeet = reader.ReadBoolean();
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadInt32(); // m_AdditiveType
+                _ = reader.ReadInt32(); // m_BasePoseType
+            }
             reader.AlignStream();
         }
 
@@ -1283,64 +1314,113 @@ namespace AssetStudio
                 m_CompressedRotationCurves[i] = new CompressedAnimationCurve(reader);
             }
 
-            if (version[0] > 5 || (version[0] == 5 && version[1] >= 3))//5.3 and up
+            if (reader.IsTuanjie)
             {
-                int numEulerCurves = reader.ReadInt32();
-                reader.CheckArrayLength(numEulerCurves);
-                m_EulerCurves = new Vector3Curve[numEulerCurves];
-                for (int i = 0; i < numEulerCurves; i++)
+                int numFCurvesT = reader.ReadInt32();
+                reader.CheckArrayLength(numFCurvesT);
+                m_FloatCurves = new FloatCurve[numFCurvesT];
+                for (int i = 0; i < numFCurvesT; i++)
                 {
-                    m_EulerCurves[i] = new Vector3Curve(reader);
+                    m_FloatCurves[i] = new FloatCurve(reader);
                 }
-            }
 
-            int numPCurves = reader.ReadInt32();
-            reader.CheckArrayLength(numPCurves);
-            m_PositionCurves = new Vector3Curve[numPCurves];
-            for (int i = 0; i < numPCurves; i++)
-            {
-                m_PositionCurves[i] = new Vector3Curve(reader);
-            }
-
-            int numSCurves = reader.ReadInt32();
-            reader.CheckArrayLength(numSCurves);
-            m_ScaleCurves = new Vector3Curve[numSCurves];
-            for (int i = 0; i < numSCurves; i++)
-            {
-                m_ScaleCurves[i] = new Vector3Curve(reader);
-            }
-
-            int numFCurves = reader.ReadInt32();
-            reader.CheckArrayLength(numFCurves);
-            m_FloatCurves = new FloatCurve[numFCurves];
-            for (int i = 0; i < numFCurves; i++)
-            {
-                m_FloatCurves[i] = new FloatCurve(reader);
-            }
-
-            if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
-            {
-                int numPtrCurves = reader.ReadInt32();
-                reader.CheckArrayLength(numPtrCurves);
-                m_PPtrCurves = new PPtrCurve[numPtrCurves];
-                for (int i = 0; i < numPtrCurves; i++)
+                int numPtrCurvesT = reader.ReadInt32();
+                reader.CheckArrayLength(numPtrCurvesT);
+                m_PPtrCurves = new PPtrCurve[numPtrCurvesT];
+                for (int i = 0; i < numPtrCurvesT; i++)
                 {
                     m_PPtrCurves[i] = new PPtrCurve(reader);
                 }
-            }
 
-            if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
-            {
-                int count = reader.ReadInt32();
-                reader.CheckArrayLength(count);
-                m_DiscreteCurves = new DiscreteCurve[count];
-                for (int i = 0; i < count; i++) m_DiscreteCurves[i] = new DiscreteCurve(reader);
-            }
-            m_SampleRate = reader.ReadSingle();
-            m_WrapMode = reader.ReadInt32();
-            if (version[0] > 3 || (version[0] == 3 && version[1] >= 4)) //3.4 and up
-            {
+                m_SampleRate = reader.ReadSingle();
+                m_WrapMode = reader.ReadInt32();
                 m_Bounds = new AABB(reader);
+
+                int numEulerCurvesT = reader.ReadInt32();
+                reader.CheckArrayLength(numEulerCurvesT);
+                m_EulerCurves = new Vector3Curve[numEulerCurvesT];
+                for (int i = 0; i < numEulerCurvesT; i++)
+                {
+                    m_EulerCurves[i] = new Vector3Curve(reader);
+                }
+
+                int numPCurvesT = reader.ReadInt32();
+                reader.CheckArrayLength(numPCurvesT);
+                m_PositionCurves = new Vector3Curve[numPCurvesT];
+                for (int i = 0; i < numPCurvesT; i++)
+                {
+                    m_PositionCurves[i] = new Vector3Curve(reader);
+                }
+
+                int numSCurvesT = reader.ReadInt32();
+                reader.CheckArrayLength(numSCurvesT);
+                m_ScaleCurves = new Vector3Curve[numSCurvesT];
+                for (int i = 0; i < numSCurvesT; i++)
+                {
+                    m_ScaleCurves[i] = new Vector3Curve(reader);
+                }
+            }
+            else
+            {
+                if (version[0] > 5 || (version[0] == 5 && version[1] >= 3))//5.3 and up
+                {
+                    int numEulerCurves = reader.ReadInt32();
+                    reader.CheckArrayLength(numEulerCurves);
+                    m_EulerCurves = new Vector3Curve[numEulerCurves];
+                    for (int i = 0; i < numEulerCurves; i++)
+                    {
+                        m_EulerCurves[i] = new Vector3Curve(reader);
+                    }
+                }
+
+                int numPCurves = reader.ReadInt32();
+                reader.CheckArrayLength(numPCurves);
+                m_PositionCurves = new Vector3Curve[numPCurves];
+                for (int i = 0; i < numPCurves; i++)
+                {
+                    m_PositionCurves[i] = new Vector3Curve(reader);
+                }
+
+                int numSCurves = reader.ReadInt32();
+                reader.CheckArrayLength(numSCurves);
+                m_ScaleCurves = new Vector3Curve[numSCurves];
+                for (int i = 0; i < numSCurves; i++)
+                {
+                    m_ScaleCurves[i] = new Vector3Curve(reader);
+                }
+
+                int numFCurves = reader.ReadInt32();
+                reader.CheckArrayLength(numFCurves);
+                m_FloatCurves = new FloatCurve[numFCurves];
+                for (int i = 0; i < numFCurves; i++)
+                {
+                    m_FloatCurves[i] = new FloatCurve(reader);
+                }
+
+                if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
+                {
+                    int numPtrCurves = reader.ReadInt32();
+                    reader.CheckArrayLength(numPtrCurves);
+                    m_PPtrCurves = new PPtrCurve[numPtrCurves];
+                    for (int i = 0; i < numPtrCurves; i++)
+                    {
+                        m_PPtrCurves[i] = new PPtrCurve(reader);
+                    }
+                }
+
+                if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                {
+                    int count = reader.ReadInt32();
+                    reader.CheckArrayLength(count);
+                    m_DiscreteCurves = new DiscreteCurve[count];
+                    for (int i = 0; i < count; i++) m_DiscreteCurves[i] = new DiscreteCurve(reader);
+                }
+                m_SampleRate = reader.ReadSingle();
+                m_WrapMode = reader.ReadInt32();
+                if (version[0] > 3 || (version[0] == 3 && version[1] >= 4)) //3.4 and up
+                {
+                    m_Bounds = new AABB(reader);
+                }
             }
             if (version[0] >= 4)//4.0 and up
             {
@@ -1348,6 +1428,10 @@ namespace AssetStudio
                 m_MuscleClip = reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees
                     ? MuscleClipBlobReader.Read(reader, m_MuscleClipSize)
                     : new ClipMuscleConstant(reader);
+            }
+            if (reader.IsTuanjie)
+            {
+                _ = new StreamingInfo(reader); // m_StreamingInfo
             }
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
             {

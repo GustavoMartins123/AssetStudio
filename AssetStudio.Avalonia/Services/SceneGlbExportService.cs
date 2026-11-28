@@ -251,7 +251,9 @@ public sealed class SceneGlbExportService
     private static readonly HashSet<string> UnityBuiltInVirtualResources = new(StringComparer.OrdinalIgnoreCase)
     {
         "unity default resources",
-        "unity_builtin_extra"
+        "unity_builtin_extra",
+        "tuanjie default resources",
+        "tuanjie_builtin_extra"
     };
 
     public static HashSet<ClassIDType> GetRequiredSceneObjectTypes(

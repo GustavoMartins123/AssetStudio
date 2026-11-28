@@ -26,6 +26,10 @@ namespace AssetStudio
             var m_Index = reader.ReadInt32();
             var m_ArraySize = reader.ReadInt32();
             var m_StructSize = reader.ReadInt32();
+            if (reader is ObjectReader { IsTuanjie: true })
+            {
+                _ = reader.ReadInt32(); // m_IndexInCB
+            }
 
             int numVectorParams = reader.ReadInt32();
             reader.CheckArrayLength(numVectorParams);
@@ -334,6 +338,10 @@ namespace AssetStudio
             m_NameIndex = reader.ReadInt32();
             m_Index = reader.ReadInt32();
             m_ArraySize = reader.ReadInt32();
+            if (reader is ObjectReader { IsTuanjie: true })
+            {
+                _ = reader.ReadInt32(); // m_IndexInCB
+            }
             m_Type = reader.ReadSByte();
             m_Dim = reader.ReadSByte();
             reader.AlignStream();
@@ -353,6 +361,10 @@ namespace AssetStudio
             m_NameIndex = reader.ReadInt32();
             m_Index = reader.ReadInt32();
             m_ArraySize = reader.ReadInt32();
+            if (reader is ObjectReader { IsTuanjie: true })
+            {
+                _ = reader.ReadInt32(); // m_IndexInCB
+            }
             m_Type = reader.ReadSByte();
             m_RowCount = reader.ReadSByte();
             reader.AlignStream();
@@ -447,6 +459,10 @@ namespace AssetStudio
                 }
             }
             m_Size = reader.ReadInt32();
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadInt32(); // m_totalParameterCount
+            }
 
             if ((version[0] == 2020 && version[1] > 3) ||
                (version[0] == 2020 && version[1] == 3 && version[2] >= 2) || //2020.3.2f1 and up

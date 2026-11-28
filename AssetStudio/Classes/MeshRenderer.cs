@@ -31,6 +31,10 @@ namespace AssetStudio
                     {
                         m_EnlightenVertexStream = new PPtr<Mesh>(reader);
                     }
+                    if (reader.IsTuanjie)
+                    {
+                        m_MaskInteraction = reader.ReadInt32();
+                    }
                     return;
                 }
                 catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)

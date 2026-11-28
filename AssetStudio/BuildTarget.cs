@@ -53,6 +53,15 @@ namespace AssetStudio
         PS5,
         EmbeddedLinux,
         QNX,
+        MiniGame = 47,
+        WeixinMiniGame = 47,
+        OpenHarmony = 48,
+        HMIAndroid = 49,
+        ArmLinux = 50,
+        ArmLinuxServer = 51,
+        VisionOS = 52,
+        PlayableAds = 53,
+        Switch2 = 54,
         UnknownPlatform = 9999
     }
 }

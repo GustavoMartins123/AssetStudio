@@ -132,6 +132,11 @@ namespace AssetStudio
                 m_ConditionConstantArray[i] = new ConditionConstant(reader);
             }
 
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadInt32(); // m_PriorityOrder
+            }
+
             m_DestinationState = reader.ReadUInt32();
             if (version[0] >= 5) //5.0 and up
             {
@@ -162,6 +167,19 @@ namespace AssetStudio
             }
 
             reader.AlignStream();
+
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadInt32(); // m_TransitionBlendMode
+                _ = reader.ReadInt32(); // m_PoseBlendCurveMode
+                _ = reader.ReadInt32(); // m_RootMotionBlendCurveMode
+                int poseKeys = reader.ReadInt32();
+                reader.CheckArrayLength(poseKeys);
+                reader.Position += (long)poseKeys * 28; // BlendCurveKeyframe (28B)
+                int rootKeys = reader.ReadInt32();
+                reader.CheckArrayLength(rootKeys);
+                reader.Position += (long)rootKeys * 28; // BlendCurveKeyframe (28B)
+            }
         }
     }
 
@@ -406,6 +424,10 @@ namespace AssetStudio
             {
                 m_CycleOffset = reader.ReadSingle();
             }
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadSingle(); // m_OverrideDuration
+            }
             m_IKOnFeet = reader.ReadBoolean();
             if (version[0] >= 5) //5.0 and up
             {
@@ -416,6 +438,10 @@ namespace AssetStudio
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 1)) //4.1 and up
             {
                 m_Mirror = reader.ReadBoolean();
+            }
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadBoolean(); // m_UseOverrideDuration
             }
 
             reader.AlignStream();

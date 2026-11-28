@@ -35,6 +35,11 @@ namespace AssetStudio
             }
 
             m_Layer = reader.ReadInt32();
+            if (reader.IsTuanjie)
+            {
+                _ = reader.ReadBoolean(); // m_HasEditorInfo
+                reader.AlignStream();
+            }
             m_Name = reader.ReadAlignedString();
             m_Tag = reader.ReadUInt16();
             m_IsActive = reader.ReadBoolean();

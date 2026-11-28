@@ -105,6 +105,14 @@ namespace AssetStudio
             {
                 var m_MipsStripped = reader.ReadInt32();
             }
+            if (reader.IsTuanjie)
+            {
+                // Tuanjie StreamingResourceEntry m_StreamingEntry: GUID (16B) + Hash128 (16B) + vector<int> formats
+                reader.Position += 32;
+                int formatCount = reader.ReadInt32();
+                reader.CheckArrayLength(formatCount);
+                reader.Position += (long)formatCount * 4;
+            }
             m_TextureFormat = (TextureFormat)reader.ReadInt32();
             if (version[0] < 5 || (version[0] == 5 && version[1] < 2)) //5.2 down
             {

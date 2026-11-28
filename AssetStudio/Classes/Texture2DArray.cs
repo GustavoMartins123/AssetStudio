@@ -53,7 +53,7 @@ namespace AssetStudio
                 m_Height = reader.ReadInt32();
                 m_Depth = reader.ReadInt32();
                 m_MipCount = reader.ReadInt32();
-                bool mipmapLimitLayout = version[0] > 2022 || (version[0] == 2022 && version[1] >= 2); //2022.2 and up
+                bool mipmapLimitLayout = !reader.IsTuanjie && (version[0] > 2022 || (version[0] == 2022 && version[1] >= 2)); //2022.2 and up (Tuanjie 2022.3 omits mipmap limit fields on Texture2DArray)
                 if (mipmapLimitLayout)
                 {
                     var m_MipsStripped = reader.ReadInt32();
