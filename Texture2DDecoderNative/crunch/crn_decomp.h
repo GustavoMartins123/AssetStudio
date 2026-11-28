@@ -316,8 +316,11 @@ namespace crnd
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #ifdef _WIN32
 #include <memory.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
 #else
 #include <malloc.h>
 #endif
@@ -375,15 +378,7 @@ namespace crnd
 
    const uint32 cIntBits = 32U;
 
-#ifdef _WIN64
-   typedef uint64 ptr_bits;
-#else
-   #ifdef __x86_64__
-      typedef uint64 ptr_bits;
-   #else
-      typedef uint32 ptr_bits;
-   #endif
-#endif
+   typedef uintptr_t ptr_bits;
 
    template<typename T> struct int_traits { enum { cMin = crnd::cINT32_MIN, cMax = crnd::cINT32_MAX, cSigned = true }; };
 
@@ -2427,6 +2422,8 @@ namespace crnd
          {
 #ifdef _WIN32
             *pActual_size = p_new ? ::_msize(p_new) : 0;
+#elif defined(__APPLE__)
+            *pActual_size = p_new ? malloc_size(p_new) : 0;
 #else
             *pActual_size = p_new ? malloc_usable_size(p_new) : 0;
 #endif
@@ -2463,6 +2460,8 @@ namespace crnd
          {
 #ifdef _WIN32
             *pActual_size = ::_msize(p_final_block);
+#elif defined(__APPLE__)
+            *pActual_size = ::malloc_size(p_final_block);
 #else
             *pActual_size = ::malloc_usable_size(p_final_block);
 #endif
@@ -2477,6 +2476,8 @@ namespace crnd
       pUser_data;
 #ifdef _WIN32
       return p ? _msize(p) : 0;
+#elif defined(__APPLE__)
+      return p ? malloc_size(p) : 0;
 #else
       return p ? malloc_usable_size(p) : 0;
 #endif
