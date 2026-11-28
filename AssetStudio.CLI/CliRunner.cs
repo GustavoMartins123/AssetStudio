@@ -846,7 +846,6 @@ namespace AssetStudio.CLI
                                 }
                                 else
                                 {
-                                    EnsureParentDirectory(outPath);
                                     normalMaps ??= AssetExportHelper.BuildKnownNormalMapLookup(assetsManager.assetsFileList);
                                     if (!AssetExportHelper.ExportTextureToFile(tex2d, outPath, imageFormat, normalMaps.Contains(tex2d)))
                                     {

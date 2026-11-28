@@ -412,6 +412,7 @@ namespace AssetStudio
         {
             using var image = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: isKnownNormalMap);
             if (image == null) return false;
+            EnsureParentDirectory(path);
             try
             {
                 using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
