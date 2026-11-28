@@ -14,12 +14,12 @@ For per-version evidence see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). F
 ## Currently Supported
 
 ### Opening Projects & Managing Large Folders
-- **Unity versions** (v0.20.1: 3.4 – 6000.5): Reads standard asset files and AssetBundles, from both Mono and IL2CPP builds. Unity 6000.5 builds made with extracted TypeTrees (`ContentBuildFlags.ExtractTypeTree`) are read together with their TypeTree data archive when it is opened with the bundles.
+- **Unity versions** (v0.20.1: 3.4 – 6000.5; **main**: 7000.0.0a22 & Tuanjie 1.0–1.11.2+): Reads standard asset files and AssetBundles, from both Mono and IL2CPP builds. Unity 6000.5 builds made with extracted TypeTrees (`ContentBuildFlags.ExtractTypeTree`) are read together with their TypeTree data archive when it is opened with the bundles. On `main`, Unity 7 (`7000.0.0a22`) shared type trees, v9 bundle block offsets, typed assets, DXBC shader disassembly (Windows), and dynamic font material previews are supported alongside Tuanjie (`2022.3.*t*` / 1.0–1.11.2+) detection and binary layout parsing.
 - **Project Manager** (v0.20.0, improved in v0.20.1): Save folders as named projects with remembered settings, icons, fast incremental reopen caches, cache observability, and automatic cache recovery, without modifying or copying the original files.
 - **Safe / Lazy Mode** (v0.20.0): Opens very large folders in lightweight batches, so memory use stays low and files are loaded only when previewed or exported.
 - **Automatic dependency lookup** (v0.20.0): Resolves linked textures, materials, and models across folders using the configured **Project Root** and Unity Addressables catalogs (`catalog.json` / `catalog.bin`).
 - **More containers** (v0.20.1): Zstd-compressed bundles, several bundles concatenated in one file, and Unity files read directly from inside `.apk` / `.obb` / `.zip` packages.
-- **Decryption profiles** (v0.20.0, extended in v0.20.1): Supports user-supplied keys and generic stream decryption profiles, automatic algorithm detection, AES-CTR / Rijndael-CBC / header-mask profiles, and key capture from a running game on Windows and Linux (in both GUI and CLI).
+- **Decryption profiles & modular variant adapters** (v0.20.0, extended in v0.20.1 and **main**): Supports user-supplied keys and generic stream decryption profiles, automatic algorithm detection, AES-CTR / Rijndael-CBC / header-mask profiles, key capture from a running game on Windows and Linux (in both GUI and CLI), and on `main` an isolated modular `IGameVariantAdapter` registry & GUI selector (standard plaintext Unity files bypass adapters automatically, and user secrets are scrubbed from diagnostics).
 
 ### Browsing, Inspection & Navigation
 - **Asset List & Asset Classes** (v0.20.0): Fast search, sorting, type filters, and class overview.
@@ -45,26 +45,31 @@ For per-version evidence see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). F
 - **Full Scene Export to `.glb`** (v0.20.1): Export an entire Unity scene (`levelN` or scene bundle) or a selected GameObject subtree as one `.glb` / `.gltf` file. The full Transform hierarchy is kept, repeated meshes are reused through glTF instancing, and per-material conversion diagnostics are recorded.
 - **Unity Project, Prefab & `.unitypackage` Export** (v0.20.1): Rebuild scenes and prefabs as Unity YAML files with deterministic `.meta` GUIDs, exporting all scene/prefab/terrain meshes as binary `.fbx` via the shared `ModelConverter` pipeline (preserving multi-submeshes, UVs, blend shapes, and 1:1 `SkinnedMeshRenderer` bone/bindpose alignment), colliders (with optional auxiliary `.obj` meshes), LOD groups, script-spawn attachments, and full streaming `MonoBehaviour` YAML without silent truncation. Validated by automated roundtrip import tests in Unity Editor `6000.3.18f1` (`UnityEditorRoundtripTests`).
 - **C# Project Export** (v0.20.1): Export scripts as a `.sln` / `.csproj` project with assembly selection. Mono builds give decompiled code; IL2CPP builds give stubs with fields, offsets and method addresses.
-- **Images & Sprites** (v0.20.0; `webp`, HDR, mipmaps, `Texture2DArray` slices & atlas metadata in v0.20.1): Export to `png`, `tga`, `jpeg`, `bmp`, and `webp`, plus HDR textures to OpenEXR / TIFF, all mipmap levels, and sprite atlas metadata.
+- **Images & Sprites** (v0.20.0; `webp`, HDR, mipmaps, `Texture2DArray` slices & atlas metadata in v0.20.1; **main**: Nintendo Switch block-linear deswizzling): Export to `png`, `tga`, `jpeg`, `bmp`, and `webp`, plus HDR textures to OpenEXR / TIFF, all mipmap levels, sprite atlas metadata, and Nintendo Switch (`BuildTarget.Switch`) block-linear texture deswizzling with explicit diagnostics for unknown layouts.
+- **Live2D Cubism Models** (**main**, GUI & CLI): Export complete Live2D Cubism 3/4/5 models (`.moc3`, `.model3.json`, PNG textures, `.motion3.json`, `.exp3.json`, `.physics3.json`, and optional pose/display-info/userdata files) with structured missing-component and version diagnostics (`Export → Export Live2D Models...` or `AssetStudio.CLI export-live2d`).
+- **Verified TextAsset Copy Editor & UnityFS Repacking** (**main**, GUI & CLI): Create a verified edited copy (plus exact `.bak` backup) of a standalone format-22 serialized file or UnityFS v6–8 bundle with a replaced `TextAsset` payload without modifying the original file (`Export → Edit & Repack Selected TextAsset Copy...` or `AssetStudio.CLI edit-text`).
+- **Scripting V1 API** (**main**): Versioned headless library contract (`AssetStudio.Scripting`) for programmatic inspection, format adapters, and pipeline automation without GUI state.
 - **Audio & Video** (v0.20.0): Export audio to `wav`, `ogg`, or the original format (`mp3`, `m4a`, `fsb`, ...), including FSB5 Vorbis decoding, and export video clips directly.
 - **Other Assets** (v0.20.0): Export fonts (`ttf`/`otf`), shaders, text files, MonoBehaviour JSON, raw binary data, text dumps, and XML.
 - **Bundle Extraction** (v0.20.0): Decompress and extract files from AssetBundles to disk.
-- **Command-line tool** (v0.20.1): `AssetStudio.CLI` scans, lists, inspects, captures keys (`capture-keys`), identifies its build revision (`--version`), and exports without the GUI: textures, texture arrays, sprites, text, meshes, Animator models (GLB/glTF/FBX), animation clips, audio, fonts, shaders, MonoBehaviour JSON and video, with structured JSON export reports (`--report <path>`). See [`docs/CLI.md`](docs/CLI.md).
+- **Command-line tool** (v0.20.1, extended on **main**): `AssetStudio.CLI` scans, lists, inspects, captures keys (`capture-keys`), identifies its build revision (`--version`), exports assets (including `Cubemap` and Live2D via `export-live2d` on `main`), and performs verified `TextAsset` copy edits (`edit-text` on `main`), with structured JSON export reports (`--report <path>`). See [`docs/CLI.md`](docs/CLI.md).
 
 ---
 
 ## Partial Support or Known Limits (Still Being Improved)
 
-- **Shader & Material Visual Preview**: Many classic Built-in shaders render visually on Windows. Newer scriptable render pipeline shaders (URP/HDRP), heavily customized shaders, and Linux systems fall back to basic shading or text view.
+- **Shader & Material Visual Preview**: Classic Built-in shaders render visually via Direct3D 11 on Windows, while URP, HDRP, Shader Graph, and custom materials use a cross-platform OpenGL Cook-Torrance GGX PBR approximation with explicit mode indicators; heavily customized shaders fall back to basic shading or ShaderLab text view.
+- **Unity 7000.x & Tuanjie**: Unity `7000.0.0a22` and Tuanjie `1.0–1.11.2` (`2022.3.62t19`) are validated against committed real Editor fixtures on `main`. Encrypted Tuanjie/UnityCN bundles still require a user-supplied key/adapter, and specialized features such as Tuanjie virtual geometry or future Unity 7 alpha changes remain partial/experimental.
+- **Nintendo Switch Textures**: Standard Tegra X1 block-linear formats (RGBA32, BGRA32, RGBA64/Half/Float, BC1–BC7, ASTC 4x4–12x12) and mip chains are deswizzled and validated; unknown/custom platform blobs fail cleanly with diagnostics instead of outputting corrupted images.
 - **Missing External Files**: When a model, texture, or scene depends on optional or missing bundles that are not in the folder, only the files actually on disk can be previewed or exported.
-- **Protected or Third-Party Formats**: Files using undocumented encryption without a user profile are not opened. Audio/video stored in external middleware banks (FMOD `.bank`, Wwise, CRIWARE) is not extracted.
+- **Protected or Third-Party Formats**: Files using undocumented encryption without a user profile or variant adapter are not opened. Audio/video stored in external middleware banks (FMOD `.bank`, Wwise, CRIWARE) is not extracted.
 - **Stripped Script Metadata**: Viewing fields inside custom `MonoBehaviour` assets works automatically when TypeTrees are present. When they are stripped, the game's assemblies (or dummy assemblies for IL2CPP projects) are still required.
 - **Unity Project Export** (v0.20.1): Custom/URP/HDRP shaders fall back to Built-in `Standard` with albedo/normal texture aliasing (custom HLSL/ShaderGraph logic is not translated), and `Terrain` is converted to a mesh `.fbx` + baked splatmap rather than a native `.asset` heightmap. If optional safety limits are configured on `MonoBehaviour` YAML serialization, `ExportManifest.json` marks `status: "Partial"` and lists every truncated field in `truncationDiagnostics`.
-- **Platforms**: Windows x64 and Linux x64 are released. Windows x86, macOS and ARM64 are not released or verified (see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md#where-assetstudio-runs)).
+- **Platforms**: Windows x64 and Linux x64 are released. Experimental CLI portability packages for macOS x64/ARM64 and Windows/Linux ARM64 are verified in CI (`cli-portability.yml`), while GUI builds for macOS/ARM64 and Windows x86 remain unverified (see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md#where-assetstudio-runs)).
 
 ---
 
 ## Under Study & Planned (Not Available Yet)
 
-1. **Editing and repacking**: texture replacement, script-field editing, and Addressables catalog updates are planned. The development CLI includes a limited [TextAsset copy editor](docs/CLI.md) with backups and standalone UnityFS repacking.
-2. Evaluating: Live2D export, Nintendo Switch texture layouts, Tuanjie engine files, Unity 7000.x.
+1. **Broader editing and repacking**: texture replacement, script-field editing, and Addressables catalog/CRC updates beyond the current verified `TextAsset` copy editor.
+2. **Additional formats & platforms**: Live2D interactive preview, Tuanjie virtual geometry/ACL animation decoding, and native macOS/ARM64 GUI packaging.

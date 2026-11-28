@@ -27,17 +27,18 @@ This fork is an independent community maintenance effort. It is not an official 
 ## Features
 
 * Supported Unity versions:
-  * 3.4 – 6000.5 (Mono and IL2CPP) in release `v0.20.1`. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for what is verified per version.
+  * 3.4 – 6000.5 (Mono and IL2CPP) in release `v0.20.1`; Unity `7000.0.0a22` (shared type trees, UnityFS v9, DXBC disassembly on Windows, dynamic font material previews) and Tuanjie 1.0–1.11.2+ (`2022.3.*t*`) on `main`. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for what is verified per version.
 * Supported asset types:
-  * **Texture2D**: convert to `png`, `tga`, `jpeg`, `bmp`, with preview and color channel toggles.
-  * **Sprite**: crop `Texture2D` / `SpriteAtlas` to `png`, `tga`, `jpeg`, `bmp`.
+  * **Texture2D & Texture2DArray / Cubemap**: convert to `png`, `tga`, `jpeg`, `bmp`, `webp`, and HDR EXR/TIFF, with preview, mipmap selector, color channel toggles, and Nintendo Switch block-linear deswizzling (`main`).
+  * **Sprite & SpriteAtlas**: crop `Texture2D` / `SpriteAtlas` to `png`, `tga`, `jpeg`, `bmp`, `webp`, with atlas JSON metadata export.
+  * **Live2D Cubism 3/4/5 (`main`)**: export complete models (`.moc3`, `.model3.json`, PNG textures, `.motion3.json`, `.exp3.json`, `.physics3.json`) from both GUI and CLI (`export-live2d`).
   * **AudioClip**: export to `wav`, `ogg`, `mp3`, `m4a`, `fsb` (including FSB5 Vorbis decoding), with audio playback preview.
-  * **Font**: export `ttf`, `otf`; preview embedded fonts, bitmap font atlases, and TextMeshPro font atlases.
+  * **Font**: export `ttf`, `otf`; preview embedded fonts, dynamic font materials, bitmap font atlases, and TextMeshPro font atlases.
   * **Mesh, Avatar, Animator & AnimationClip**: export to `glb`, `gltf`, `fbx`, `obj`, and Unity `.anim` / `.meta`; 3D OpenGL preview with textures, skeleton overlay, multi-part model groups, synchronized animation playback with frame scrubber, batch animation export, and direct export from the preview panel.
-  * **TextAsset**: text viewer plus detection, preview, and export for common embedded video, audio, image, font, and binary formats.
-  * **Shader & Material**: ShaderLab export, plus Direct3D 11 shader and material preview on Windows.
+  * **TextAsset**: text viewer plus detection, preview, export for common embedded video/audio/image/font/binary formats, and verified copy editing with UnityFS repacking (`main`, GUI & CLI).
+  * **Shader & Material**: ShaderLab export (with DXBC disassembly on Windows), plus Direct3D 11 Built-in shader preview and cross-platform OpenGL PBR approximation for URP/HDRP/Shader Graph/custom materials.
   * **MovieTexture & VideoClip**: video playback preview and export.
-  * **MonoBehaviour & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, and export to `json`.
+  * **MonoBehaviour & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, and export to `json` or Unity YAML/prefabs/packages.
 * Cross-Platform Support (Windows & Linux):
   * **AssetStudio.Avalonia**
   * Avalonia UI frontend on .NET 10 with Light/Dark theme, Project Manager, Scene Hierarchy search & GameObject inspector, Asset List sorting & filters, Asset Classes explorer, Preview / Dump / References tabs with Back/Forward navigation, Log Viewer, and saved settings.

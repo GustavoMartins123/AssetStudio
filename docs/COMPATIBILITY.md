@@ -15,6 +15,8 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 
 | Unity | Detect | Read | Preview | Export | Evidence |
 | --- | --- | --- | --- | --- | --- |
+| 7000.0 (`7000.0.0a22`, SharedTypeTrees / format 28, UnityFS v9) — **main** | validated | validated (shared type trees, registry frames, typed assets) | validated (dynamic font material previews + shared PBR/ShaderLab previews) | validated: textures, audio, text, fonts, meshes, shaders (incl. DXBC disassembly on Windows), animations, MonoBehaviour, GLB | Real Editor fixtures (CI) from `7000.0.0a22` (`StandaloneWindows64`, LZ4) under `AssetStudio.Tests/Fixtures/Unity/7000.0.0a22/` |
+| Tuanjie 1.0–1.11.2+ (`2022.3.*t*`) — **main** | validated (incl. UnityCN encryption flag detection) | validated (with TypeTrees & stripped binary layouts) | partial (standard textures/meshes/audio/text) | validated: TextAsset, Texture2D, AudioClip, Mesh, Renderer/SkinnedMeshRenderer, Shader, AnimationClip, Animator/AnimatorController | Real Tuanjie 1.11.2 (`2022.3.62t19`) Editor fixtures (CI: `lz4`, `raw-notypetree`, `protected`) under `AssetStudio.Tests/Fixtures/Tuanjie/2022.3.62t19/` + CI (synthetic). Encrypted UnityCN payloads require a user key/adapter; virtual geometry & ACL clips are skipped/partial. |
 | 6000.5 (SerializedFile format 23) | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: textures (RGBA32/NPOT pixel-exact, native DXT1/DXT5/BC7/ETC2/ASTC decode), PCM audio & text/fonts byte-exact, sprites/SpriteAtlas, meshes, MonoBehaviour incl. `[SerializeReference]`, shaders, animation, GLB | Real Editor fixtures (CI) from `6000.5.10f1` (Windows & Android, LZ4, LZMA, uncompressed, stripped TypeTrees, extracted `tthm` TypeTrees, Mono player `.resS`/`.resource`) + CI (synthetic) for format 23 layout |
 | 6000.3 (SerializedFile format 22) | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: same Windows bundle checks + automated Unity Editor `6000.3.18f1` scene/prefab `.unitypackage` roundtrip (`UnityEditorRoundtripTests`) | Real Editor fixtures (CI) from `6000.3.18f1` (Windows LZ4 + Editor import verification baseline) |
 | 6000.4 | validated | expected (same layout as 6000.3 for known classes) | partial (real games local) | partial (scene `.unitypackage` imported in `6000.3.18f1`) | CI (synthetic) for `AnimatorController`/`Shader`/`MeshRenderer` layouts + real games (local); 6000.5 class changes apply only from `6000.5` onward |
@@ -24,13 +26,14 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 | 2019.4 (SerializedFile format 21) | validated | validated (byte-exact objects) | partial (real games local) | validated (synthetic): inline & stripped TypeTrees, TextAsset, RGBA32 PNG, MonoBehaviour JSON, external `.resS`/`.resource` WAV/PNG, Mesh OBJ & GLB | CI (synthetic) (`MultiGenerationUnityCorpusTests`) + real games (local); no real `2019.4` Editor fixture committed yet |
 | 5.3 – 2020.3 (other versions) | validated | validated on checked games | partial | partial | CI (synthetic) for select class layouts + real games (local) |
 | 3.4 – 5.2 | validated | inherited from Perfare/AssetStudio | not verified | not verified | not verified in this fork |
-| < 3.4, 7000.x, Tuanjie | not supported | not supported | not supported | not supported | not supported |
+| < 3.4 | not supported | not supported | not supported | not supported | not supported |
 
 ## Asset families
 
 | Asset family | Detect | Read | Preview | Export | Evidence & limits |
 | --- | --- | --- | --- | --- | --- |
-| `Texture2D`, `Texture2DArray`, `Sprite`, `SpriteAtlas` | validated | validated | validated (channels, mipmaps, 9-slice/pivot) | validated (`png`/`tga`/`jpg`/`bmp`/`webp`, EXR/TIFF for HDR, atlas JSON) | Real Editor fixtures (CI) + CI (synthetic). Compressed formats (DXT1/DXT5/BC7/ETC2/ASTC/PVRTC) need the native decoder in `x64/`. Switch swizzles not supported. |
+| `Texture2D`, `Texture2DArray`, `Cubemap`, `Sprite`, `SpriteAtlas` | validated | validated | validated (channels, mipmaps, 9-slice/pivot) | validated (`png`/`tga`/`jpg`/`bmp`/`webp`, EXR/TIFF for HDR, atlas JSON, Switch block-linear deswizzling on **main**) | Real Editor fixtures (CI) + CI (synthetic). Compressed formats (DXT1/DXT5/BC7/ETC2/ASTC/PVRTC) need the native decoder in `x64/` (or `arm64/`). Nintendo Switch block-linear textures (`BuildTarget.Switch`) are deswizzled for RGBA32/BGRA32/RGBA64/Half/Float/BC1–BC7/ASTC with explicit diagnostics on unknown layouts. |
+| Live2D Cubism 3/4/5 (`.moc3`, motions, expressions, physics) — **main** | validated | validated | not supported (export only) | validated (`.moc3`, `.model3.json`, PNG textures, `.motion3.json`, `.exp3.json`, `.physics3.json`, optional pose/cdi/userdata) | CI (synthetic) across Cubism 3.0–5.x (`Live2DExporterTests`) in both GUI and CLI (`export-live2d`). Missing components and unverified versions are explicitly reported. |
 | `Mesh`, `SkinnedMeshRenderer`, `Avatar`, `Animator` | validated | validated | validated (OpenGL 3D, skeleton, wireframe) | validated (`glb`/`gltf`, binary `fbx`, `obj`, Unity `.unitypackage`) | Real Editor fixtures (CI) + CI (synthetic) + Blender roundtrip (CI) + Unity `6000.3.18f1` FBX/rig import baseline. |
 | `AnimationClip`, `AnimatorController` | validated | validated | validated (3D playback scrubber + Animator Graph) | validated (`.anim`, `.controller`, clip JSON metadata, Graphviz `.dot`) | Real Editor fixtures (CI) + CI (synthetic). Humanoid muscle/retargeting edge cases remain partial. |
 | `AudioClip`, `VideoClip`, `MovieTexture` | validated | validated | validated (FFmpeg playback) | validated (`wav`/`ogg`/native audio, embedded video bytes) | Real Editor fixtures (CI) + CI (synthetic). External FMOD `.bank`, Wwise, CRIWARE not supported. |
@@ -72,7 +75,7 @@ The table describes release `v0.20.1` (and `main`). Earlier release `v0.20.0` re
 | iOS (`PVRTC_RGBA4`, `ASTC_RGBA_4x4`, `RGBA32`) | CI (synthetic) for `2021.3`; real iOS Unity Editor builds not verified |
 | WebGL (`DXT5`, `ETC2_RGBA8`, `RGBA32`) | CI (synthetic) for `6000.0`; real WebGL player builds not verified |
 | macOS, Linux players | not verified |
-| Nintendo Switch (swizzled textures), other consoles | not supported: swizzled textures are not unswizzled |
+| Nintendo Switch (`BuildTarget.Switch`) — **main** | CI (synthetic) (`SwitchTextureDeswizzleTests`): Tegra X1 block-linear deswizzling validated for RGBA32, BGRA32, RGBA64, RGBAHalf, RGBAFloat, BC1–BC7, ASTC 4x4–12x12, alpha, and mipmap chains; unknown/custom platform blobs fail cleanly with diagnostics. Other consoles not verified. |
 
 ## Where AssetStudio runs
 
