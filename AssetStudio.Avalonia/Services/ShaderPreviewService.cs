@@ -89,6 +89,7 @@ internal sealed record ShaderPreviewScene(
     internal uint DepthBlitSamples { get; init; }
     internal ShaderPreviewStereoLayout? StereoLayout { get; init; }
     internal TerrainPreviewMesh? TerrainMesh { get; init; }
+    internal string? SampleFontName { get; init; }
 }
 
 internal sealed record ShaderPreviewTexture(
@@ -263,6 +264,7 @@ internal static class ShaderPreviewService
             geometry = ShaderPreviewGeometry.UiElements;
         }
         var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
+        string? sampleFontName = null;
         TerrainPreviewMesh? terrainMesh = null;
         IReadOnlyDictionary<string, NumericsVector4[]>? terrainArrays = null;
         if (terrainPass is { } terrain)
@@ -654,7 +656,7 @@ internal static class ShaderPreviewService
         {
             NoiseSettings = noiseSettings, SerializedShader = serialized, DepthBlitSamples = depthBlitSamples,
             StereoLayout = cameraTextures.Contains(ImageEffectPreview.MainTexture) ? cameraPreview?.StereoLayout : null,
-            TerrainMesh = terrainMesh
+            TerrainMesh = terrainMesh, SampleFontName = sampleFontName
         };
 
         T Resolve<T>(SerializedFile source, PPtr<T> reference) where T : AssetStudio.Object =>
@@ -732,7 +734,17 @@ internal static class ShaderPreviewService
             ShaderPreviewTexture texture;
             if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
             {
-                texture = ReadTexture(Resolve(material.assetsFile, slot.m_Texture), dimension);
+                var asset = Resolve(material.assetsFile, slot.m_Texture);
+                if (shader.version is [7000, 0, ..] && reader.Name == "GUI/Text Shader" && image && name == "_MainTex" &&
+                    asset is Texture2D { m_Width: 0, m_Height: 0, m_TextureFormat: TextureFormat.Alpha8, image_data.Size: 0 } atlas)
+                {
+                    var font = DynamicFontMaterialPreview.FindOwner(material, atlas, resolveAsset, cancellationToken);
+                    texture = DynamicFontMaterialPreview.CreateSample(font);
+                    sampleFontName = font.m_Name;
+                    geometry = ShaderPreviewGeometry.Plane;
+                }
+                else
+                    texture = ReadTexture(asset, dimension);
             }
             else if (cameraPreview?.CreateSceneTexture(name, dimension) is { } sceneTexture)
             {

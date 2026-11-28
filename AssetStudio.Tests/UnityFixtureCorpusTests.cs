@@ -57,6 +57,25 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void UnitySeven_FontMaterialUsesGlyphsFromItsEmbeddedFont()
+        {
+            using var manager = new AssetsManager { LazyLoading = true };
+            manager.LoadFiles(UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture"));
+            var handles = manager.ProjectIndex.GetHandles().ToArray();
+            var atlas = Assert.IsType<Texture2D>(manager.ResolveHandle(Assert.Single(handles, h => h.Name == "Font Texture")));
+            var material = Assert.IsType<Material>(manager.ResolveHandle(Assert.Single(handles, h => h.Name == "Font Material")));
+            var other = Assert.IsType<Material>(manager.ResolveHandle(Assert.Single(handles, h => h.Name == "fixture_mat")));
+            Assert.Throws<InvalidDataException>(() => DynamicFontMaterialPreview.FindOwner(other, atlas, manager.ResolveHandle, default));
+            var owner = DynamicFontMaterialPreview.FindOwner(material, atlas, manager.ResolveHandle, default);
+            Assert.Equal("fixture_font", owner.m_Name);
+            var sample = DynamicFontMaterialPreview.CreateSample(owner);
+            Assert.Equal(sample.Width * sample.Height, sample.Pixels.Length);
+            Assert.Contains((byte)0, sample.Pixels);
+            Assert.Contains((byte)255, sample.Pixels);
+            Assert.Equal((0, 0, 0), (atlas.m_Width, atlas.m_Height, atlas.image_data.Size));
+        }
+
+        [Fact]
         public void UnitySeven_InterfaceResolvesPreviewsAndExportsTypedAssets()
         {
             using var manager = new AssetsManager { LazyLoading = true };

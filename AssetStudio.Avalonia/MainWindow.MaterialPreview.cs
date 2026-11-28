@@ -103,7 +103,8 @@ public partial class MainWindow
                             shaderName: previewData.ResolvedShaderName,
                             unityVersion: m_Material.version,
                             isMaterial: true,
-                            fallbackOnD3D11Error: d3d11Error =>
+                            fallbackOnD3D11Error: m_Material.version is [7000, 0, ..] && previewData.ResolvedShaderName == "GUI/Text Shader"
+                                ? null : d3d11Error =>
                             {
                                 var fallbackId = ++texturePreviewIdCounter;
                                 PreviewSession.SyncPreviewVersion(fallbackId);

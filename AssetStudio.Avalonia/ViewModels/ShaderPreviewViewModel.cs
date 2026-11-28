@@ -162,6 +162,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                     {
                         _passDetails += Environment.NewLine + $"Keywords unused by this shader: {string.Join(", ", scene.UnusedMaterialKeywords)}";
                     }
+                    if (scene.SampleFontName is { } fontName)
+                        _passDetails += Environment.NewLine + $"Glyph sample generated from embedded font '{fontName}'.";
                 }
                 Frame = frame;
                 if (first)
