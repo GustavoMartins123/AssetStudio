@@ -10,7 +10,7 @@ using System.Threading;
 
 namespace AssetStudio.CLI
 {
-    public static class CliRunner
+    public static partial class CliRunner
     {
         public const int ExitSuccess = 0;
         public const int ExitRuntimeError = 1;
@@ -134,6 +134,8 @@ namespace AssetStudio.CLI
                 "list" => RunList(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                 "inspect" => RunInspect(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                 "export" => RunExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
+                "export-object" => RunObjectExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
+                "extract-bundle" => RunExtractBundle(subArgs, stdout, stderr, cancellationToken),
                 _ => InvalidArg(stderr, $"Unknown command '{command}'.")
             };
         }
@@ -1547,6 +1549,8 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.UpdateCatalogUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
+            writer.WriteLine($"  AssetStudio.CLI {ObjectExportUsage}");
+            writer.WriteLine("  AssetStudio.CLI extract-bundle <input file> --output <directory>");
             writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv]");
             writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <substring>] [--format text|json|jsonl|csv]");
             writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name>] [--format text|json]");
