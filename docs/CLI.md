@@ -92,6 +92,8 @@ HasTypeTree:  True
 ```text
 AssetStudio.CLI export <path> --output <dir>
     [--type <type>[,<type>...] | all]
+    [--filter <substring>]
+    [--file <serialized file name> --path-id <id>]
     [--image-format png|webp|tga|jpeg|bmp]
     [--model-format glb|gltf|fbx]
     [--assemblies <Managed folder>]
@@ -100,7 +102,9 @@ AssetStudio.CLI export <path> --output <dir>
     [--dry-run]
 ```
 
-Without `--type`, the CLI exports `Texture2D`, `Texture2DArray`, `TextAsset` and `Mesh`. Use `--type all` for every type below. Type names are not case sensitive.
+Bulk export defaults to `Texture2D`, `Texture2DArray`, `TextAsset` and `Mesh`. Use `--type all` for every type below. Type names are case-insensitive.
+
+Use `--filter` to match the same names, containers and serialized file names as `list`. To export one object, pass its full serialized file name and signed PathID from `list`, for example `AssetStudio.CLI export fixture --output out --file CAB-5976fa93cd5840156543c9067460ab4e --path-id -7825535138539257437`. Both selectors search all supported types unless narrowed with `--type`. An empty selection or an ambiguous file/PathID pair returns an error.
 
 | Type | Output | Notes |
 | --- | --- | --- |
@@ -110,6 +114,10 @@ Without `--type`, the CLI exports `Texture2D`, `Texture2DArray`, `TextAsset` and
 | `Sprite` | image cropped from its texture or atlas | |
 | `TextAsset` | `.txt` with the original bytes | The GUI can pick other extensions from the content. |
 | `Mesh` | `.obj` | Geometry only. For rigs and materials use `Animator`. |
+| `Material` | Unity `.mat` | Writes material properties and asset references. |
+| `Avatar` | Unity `.asset` | Writes avatar and skeleton data. |
+| `AnimatorController` | Unity `.controller` | Writes a controller stub with referenced clip names. |
+| `AnimatorOverrideController` | Unity `.overrideController` | Records available controller and clip names as comments. |
 | `Animator` | model (`--model-format`, default `glb`) | Skin and blend shapes included, animations not. Named after its GameObject. |
 | `AnimationClip` | Unity `.anim` | Bone paths are resolved from the Transforms, Avatars and Meshes found in `<path>`. Point `<path>` at a folder that also holds the model. |
 | `AudioClip` | `.wav` when the clip can be decoded to PCM; otherwise the Vorbis stream as `.ogg`; otherwise the original data | The GUI can also transcode with FFmpeg. The CLI never re-encodes, so FSB5 Vorbis clips come out as `.ogg`. |

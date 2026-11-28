@@ -27,11 +27,11 @@ namespace AssetStudio.CLI
         {
             ClassIDType.Texture2D, ClassIDType.Texture2DArray, ClassIDType.Cubemap, ClassIDType.TextAsset, ClassIDType.Mesh,
             ClassIDType.Sprite, ClassIDType.AudioClip, ClassIDType.Font, ClassIDType.Shader,
-            ClassIDType.MonoBehaviour, ClassIDType.VideoClip, ClassIDType.AnimationClip, ClassIDType.Animator
+            ClassIDType.MonoBehaviour, ClassIDType.VideoClip, ClassIDType.AnimationClip, ClassIDType.Animator,
+            ClassIDType.Material, ClassIDType.Avatar, ClassIDType.AnimatorController, ClassIDType.AnimatorOverrideController
         };
 
-        public const string SupportedTypeList =
-            "Texture2D, Texture2DArray, Cubemap, TextAsset, Mesh, Sprite, AudioClip, Font, Shader, MonoBehaviour, VideoClip, AnimationClip, Animator, all";
+        public static string SupportedTypeList { get; } = string.Join(", ", AllTypes) + ", all";
 
         private readonly AssetsManager _assetsManager;
         private readonly CliExportSettings _settings;
@@ -127,8 +127,39 @@ namespace AssetStudio.CLI
 
             string Reserve(string extension) => CliRunner.ResolveSafeOutputPath(outputRoot, typeFolder, baseName, extension, reservedPaths);
 
+            int ExportUnityAsset(string extension, Func<string, bool> convert)
+            {
+                var path = Reserve(extension);
+                if (_settings.DryRun) return Planned(handle, path);
+                EnsureParentDirectory(path);
+                var temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    if (!convert(temporaryPath))
+                        throw new InvalidDataException($"Could not export {handle.Type} '{baseName}'.");
+                    File.Move(temporaryPath, path, overwrite: true);
+                }
+                finally
+                {
+                    TryDelete(temporaryPath);
+                }
+                if (!_settings.SuppressStdoutProgress)
+                    _stdout.WriteLine($"Exported: {path}");
+                return 1;
+            }
+
             switch (obj)
             {
+                case Material material:
+                    return ExportUnityAsset(".mat", path => AssetExportHelper.ExportMaterialToFile(
+                        material, baseName, Path.GetDirectoryName(path)!, path, _settings.ImageFormat));
+                case Avatar avatar:
+                    return ExportUnityAsset(".asset", path => AssetExportHelper.ExportAvatar(avatar, path));
+                case AnimatorController controller:
+                    return ExportUnityAsset(".controller", path => AssetExportHelper.ExportAnimatorController(controller, path));
+                case AnimatorOverrideController overrideController:
+                    return ExportUnityAsset(".overrideController", path => AssetExportHelper.ExportAnimatorOverrideController(overrideController, path));
+
                 case Sprite sprite:
                 {
                     var path = Reserve(_settings.ImageFormat.GetFileExtension());

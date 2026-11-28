@@ -389,10 +389,7 @@ namespace AssetStudio.CLI
 
                 var rows = assetsManager.ProjectIndex.GetHandles()
                     .Where(h => !typeFilter.HasValue || h.Type == typeFilter.Value)
-                    .Where(h => string.IsNullOrEmpty(nameFilter)
-                        || h.Name.Contains(nameFilter, StringComparison.OrdinalIgnoreCase)
-                        || h.Container.Contains(nameFilter, StringComparison.OrdinalIgnoreCase)
-                        || h.SerializedFileName.Contains(nameFilter, StringComparison.OrdinalIgnoreCase))
+                    .Where(h => MatchesListFilter(h, nameFilter))
                     .OrderBy(h => h.SerializedFileName, StringComparer.Ordinal)
                     .ThenBy(h => h.PathID)
                     .ThenBy(h => h.TypeString, StringComparer.Ordinal)
@@ -606,6 +603,9 @@ namespace AssetStudio.CLI
         {
             string? targetPath = null;
             string? outputDir = null;
+            string? nameFilter = null;
+            string? serializedFileName = null;
+            long? pathId = null;
             var requestedTypes = new HashSet<ClassIDType>();
             ImageFormat imageFormat = ImageFormat.Png;
             bool dryRun = false;
@@ -650,6 +650,23 @@ namespace AssetStudio.CLI
                     {
                         return InvalidArg(stderr, "Empty --type filter.");
                     }
+                }
+                else if (arg == "--filter" || arg == "--file")
+                {
+                    if (!TryReadOptionValue(args, ref i, arg, stderr, out string? value)
+                        || string.IsNullOrWhiteSpace(value) || value.StartsWith("--", StringComparison.Ordinal))
+                        return InvalidArg(stderr, $"Expected a value for {arg}.");
+                    if (arg == "--filter")
+                        nameFilter = value;
+                    else
+                        serializedFileName = value;
+                }
+                else if (arg == "--path-id")
+                {
+                    if (!TryReadOptionValue(args, ref i, arg, stderr, out string? value)
+                        || !long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
+                        return InvalidArg(stderr, "Invalid --path-id value.");
+                    pathId = parsed;
                 }
                 else if (string.Equals(arg, "--image-format", StringComparison.Ordinal))
                 {
@@ -721,7 +738,13 @@ namespace AssetStudio.CLI
                 return InvalidArg(stderr, "Missing required --output <dir> option for 'export'.");
             }
 
-            if (requestedTypes.Count == 0)
+            if (pathId.HasValue != (serializedFileName != null))
+                return InvalidArg(stderr, "Use --file and --path-id together to identify an asset.");
+
+            bool hasSelection = pathId.HasValue || nameFilter != null;
+            if (requestedTypes.Count == 0 && hasSelection)
+                requestedTypes.UnionWith(CliAssetExporter.AllTypes);
+            else if (requestedTypes.Count == 0)
             {
                 requestedTypes.Add(ClassIDType.Texture2D);
                 requestedTypes.Add(ClassIDType.Texture2DArray);
@@ -778,9 +801,17 @@ namespace AssetStudio.CLI
 
                 var handles = assetsManager.ProjectIndex.GetHandles()
                     .Where(h => requestedTypes.Contains(h.Type))
+                    .Where(h => !pathId.HasValue || (h.PathID == pathId.Value
+                        && string.Equals(h.SerializedFileName, serializedFileName, StringComparison.OrdinalIgnoreCase)))
+                    .Where(h => MatchesListFilter(h, nameFilter))
                     .OrderBy(h => h.SerializedFileName, StringComparer.Ordinal)
                     .ThenBy(h => h.PathID)
                     .ToList();
+
+                if (hasSelection && handles.Count == 0)
+                    throw new InvalidDataException("No exportable asset matches the requested selection.");
+                if (pathId.HasValue && handles.Count > 1)
+                    throw new InvalidDataException($"Multiple assets match '{serializedFileName}' and PathID {pathId}. Specify the input bundle or serialized file.");
 
                 var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                 var reservedPaths = new HashSet<string>(pathComparer);
@@ -1355,6 +1386,12 @@ namespace AssetStudio.CLI
             }
         }
 
+        private static bool MatchesListFilter(AssetHandle handle, string? filter) =>
+            string.IsNullOrEmpty(filter)
+            || handle.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || handle.Container.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || handle.SerializedFileName.Contains(filter, StringComparison.OrdinalIgnoreCase);
+
         private static bool MatchesFileFilter(AssetHandle handle, string fileFilter)
         {
             if (string.Equals(handle.SerializedFileName, fileFilter, StringComparison.OrdinalIgnoreCase))
@@ -1509,8 +1546,9 @@ namespace AssetStudio.CLI
             writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv]");
             writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <substring>] [--format text|json|jsonl|csv]");
             writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name>] [--format text|json]");
-            writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--assemblies <Managed folder>] [--format text|json] [--report <json file>] [--dry-run]");
-            writer.WriteLine($"      export types: {CliAssetExporter.SupportedTypeList} (default: Texture2D, Texture2DArray, TextAsset, Mesh)");
+            writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--filter <substring>] [--file <serialized file name> --path-id <id>] [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--assemblies <Managed folder>] [--format text|json] [--report <json file>] [--dry-run]");
+            writer.WriteLine($"      export types: {CliAssetExporter.SupportedTypeList}");
+            writer.WriteLine("      without --type: all supported types for a selection, or Texture2D, Texture2DArray, TextAsset and Mesh for bulk export");
             writer.WriteLine("      exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 3=partial failure, 130=cancelled");
             writer.WriteLine("  AssetStudio.CLI capture-keys <path> [--exe <game executable>] [--timeout <seconds>] [--format text|json]");
             writer.WriteLine();
