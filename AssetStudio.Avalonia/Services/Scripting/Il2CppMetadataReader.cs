@@ -22,6 +22,93 @@ public sealed class Il2CppMetadataLoadOutcome
     public string DiagnosticMessage { get; init; } = string.Empty;
 }
 
+public enum Il2CppTypeAvailability
+{
+    Unknown = 0,
+    MetadataUnreadable = 1,
+    AssemblyNotInBuild = 2,
+    TypeStrippedFromAssembly = 3
+}
+
+/// <summary>
+/// Explains why a requested type has no entry in the IL2CPP metadata of a player build.
+/// IL2CPP players are always managed-stripped: assemblies the player never references and
+/// editor-only code are removed before <c>global-metadata.dat</c> is generated, while the
+/// <c>globalgamemanagers</c> MonoScript table keeps referencing them.
+/// </summary>
+public sealed class Il2CppTypeLookupDiagnosis
+{
+    public required Il2CppTypeAvailability Availability { get; init; }
+    public int MetadataVersion { get; init; }
+    public int ImageCount { get; init; }
+    public int TypeCount { get; init; }
+    public string? AssemblyImageName { get; init; }
+    public int AssemblyTypeCount { get; init; }
+    public bool IsEditorOnlySymbol { get; init; }
+    /// <summary>
+    /// A significant share of the type names in the matched assembly are scrambled, so a missing
+    /// type may simply have been renamed rather than removed by managed code stripping.
+    /// </summary>
+    public bool NamesLookObfuscated { get; init; }
+    public IReadOnlyList<string> SimilarTypes { get; init; } = Array.Empty<string>();
+    public string? MetadataDiagnostic { get; init; }
+
+    public string FormatMessage(string fullTypeName, string? assemblyName)
+    {
+        static string Count(int value) => value.ToString("N0", CultureInfo.InvariantCulture);
+
+        var typeLabel = string.IsNullOrWhiteSpace(fullTypeName) ? "This type" : $"Type '{fullTypeName}'";
+        var metadataLabel = $"global-metadata.dat (v{MetadataVersion}, {Count(ImageCount)} assemblies, {Count(TypeCount)} types)";
+        var sb = new StringBuilder(360);
+        switch (Availability)
+        {
+            case Il2CppTypeAvailability.AssemblyNotInBuild:
+                sb.Append(typeLabel);
+                sb.Append(" has no code in this build: ");
+                sb.Append(string.IsNullOrWhiteSpace(assemblyName)
+                    ? "it is not among the types compiled into "
+                    : $"assembly '{assemblyName}' is not in ");
+                sb.Append(metadataLabel);
+                sb.Append(". Unity's managed code stripping drops assemblies the player never uses (editor/tool-only or unreferenced), so this MonoScript is only a leftover reference and has nothing to decompile.");
+                break;
+
+            case Il2CppTypeAvailability.TypeStrippedFromAssembly:
+                sb.Append(typeLabel);
+                sb.Append(" has no code in this build: ");
+                sb.Append(string.IsNullOrWhiteSpace(AssemblyImageName)
+                    ? $"it is not among the types compiled into {metadataLabel}. "
+                    : $"assembly '{AssemblyImageName}' is in {metadataLabel} with {Count(AssemblyTypeCount)} types, but this type is not one of them. ");
+                sb.Append("Managed code stripping removed it from the player build");
+                sb.Append(IsEditorOnlySymbol
+                    ? " (editor-only code is never shipped)."
+                    : NamesLookObfuscated
+                        ? ", or it was renamed: a significant share of the type names in this assembly look obfuscated, so it may exist under a different name."
+                        : " (unused types, or types only referenced from editor code, are removed).");
+                break;
+
+            default:
+                sb.Append(typeLabel);
+                sb.Append(" could not be looked up because global-metadata.dat could not be read");
+                if (!string.IsNullOrWhiteSpace(MetadataDiagnostic))
+                {
+                    sb.Append(": ");
+                    sb.Append(MetadataDiagnostic);
+                }
+                sb.Append('.');
+                break;
+        }
+
+        if (SimilarTypes.Count > 0)
+        {
+            sb.Append(" Similar types kept in the build: ");
+            sb.Append(string.Join(", ", SimilarTypes));
+            sb.Append('.');
+        }
+
+        return sb.ToString();
+    }
+}
+
 /// <summary>
 /// Pure-C# reader for Unity IL2CPP <c>global-metadata.dat</c>: the classic layout (versions 24 through 31)
 /// and the compact layout of Unity 6000.3 (v39) and Unity 6000.5 (v107).
@@ -392,6 +479,258 @@ public sealed class Il2CppMetadataReader
         CancellationToken cancellationToken = default)
     {
         return TryExtractType(metadataPath, request, request.GameAssemblyPath, out _, cancellationToken);
+    }
+
+    /// <summary>
+    /// Explains why <see cref="TryExtractType"/> found nothing for <paramref name="request"/>:
+    /// whether the whole assembly is missing from the player build or only the type was stripped,
+    /// plus the closest type names that are still present.
+    /// </summary>
+    public Il2CppTypeLookupDiagnosis? DiagnoseMissingType(
+        string metadataPath,
+        ScriptLookupRequest request,
+        byte[]? xorKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(metadataPath) || !File.Exists(metadataPath) || string.IsNullOrWhiteSpace(request.ClassName))
+        {
+            return null;
+        }
+
+        var (index, outcome) = GetOrBuildIndex(metadataPath, xorKey, cancellationToken);
+        if (index == null)
+        {
+            return new Il2CppTypeLookupDiagnosis
+            {
+                Availability = Il2CppTypeAvailability.MetadataUnreadable,
+                MetadataVersion = outcome.MetadataVersion,
+                MetadataDiagnostic = outcome.DiagnosticMessage
+            };
+        }
+
+        var cleanAsm = NormalizeAssemblyName(request.AssemblyName);
+        var imageIdx = -1;
+        if (!string.IsNullOrEmpty(cleanAsm))
+        {
+            for (var i = 0; i < index.Images.Length; i++)
+            {
+                if (string.Equals(NormalizeAssemblyName(index.Images[i].Name), cleanAsm, StringComparison.OrdinalIgnoreCase))
+                {
+                    imageIdx = i;
+                    break;
+                }
+            }
+        }
+
+        var candidateStart = 0;
+        var candidateEnd = index.Types.Length;
+        if (imageIdx >= 0)
+        {
+            candidateStart = Math.Max(0, index.Images[imageIdx].TypeStart);
+            candidateEnd = Math.Min(index.Types.Length, candidateStart + Math.Max(0, index.Images[imageIdx].TypeCount));
+        }
+
+        var hasAssemblyName = !string.IsNullOrEmpty(cleanAsm);
+        return new Il2CppTypeLookupDiagnosis
+        {
+            Availability = hasAssemblyName && imageIdx < 0
+                ? Il2CppTypeAvailability.AssemblyNotInBuild
+                : Il2CppTypeAvailability.TypeStrippedFromAssembly,
+            MetadataVersion = index.Version,
+            ImageCount = index.Images.Length,
+            TypeCount = index.Types.Length,
+            AssemblyImageName = imageIdx >= 0 ? index.Images[imageIdx].Name : null,
+            AssemblyTypeCount = imageIdx >= 0 ? index.Images[imageIdx].TypeCount : 0,
+            IsEditorOnlySymbol = LooksEditorOnly(cleanAsm, request.Namespace),
+            NamesLookObfuscated = SharesObfuscatedTypeNames(index, candidateStart, candidateEnd),
+            SimilarTypes = FindSimilarTypes(index, request, candidateStart, candidateEnd, includeImageName: !hasAssemblyName || imageIdx < 0)
+        };
+    }
+
+    private const double ObfuscatedTypeNamesShareThreshold = 0.15;
+
+    private static bool SharesObfuscatedTypeNames(MetadataIndex index, int start, int end)
+    {
+        var count = Math.Min(index.Types.Length, end) - Math.Max(0, start);
+        if (count <= 0)
+        {
+            return false;
+        }
+
+        var obfuscated = 0;
+        for (var i = Math.Max(0, start); i < Math.Min(index.Types.Length, end); i++)
+        {
+            if (IsLikelyObfuscatedIdentifier(StripGenericArity(index.Types[i].Name)))
+            {
+                obfuscated++;
+            }
+        }
+
+        return obfuscated / (double)count >= ObfuscatedTypeNamesShareThreshold;
+    }
+
+    private const int MaxSimilarTypes = 4;
+
+    private static List<string> FindSimilarTypes(
+        MetadataIndex index,
+        ScriptLookupRequest request,
+        int start,
+        int end,
+        bool includeImageName)
+    {
+        var similar = new List<string>();
+        var cleanClass = request.ClassName.Trim().Replace('/', '.').Replace('+', '.');
+        var leaf = cleanClass.Contains('.') ? cleanClass[(cleanClass.LastIndexOf('.') + 1)..] : cleanClass;
+        var leafBase = StripGenericArity(leaf);
+        if (leafBase.Length < 4)
+        {
+            return similar;
+        }
+
+        var requestNs = request.Namespace?.Trim() ?? string.Empty;
+        var leafBigrams = BuildBigrams(leafBase);
+        var scored = new List<(int Score, string Display)>();
+        for (var i = Math.Max(0, start); i < Math.Min(index.Types.Length, end); i++)
+        {
+            var summary = index.Types[i];
+            var name = StripGenericArity(summary.Name);
+            if (name.Length < 4)
+            {
+                continue;
+            }
+
+            var score = 0;
+            var commonPrefix = CommonPrefixLength(name, leafBase);
+            var shorter = Math.Min(name.Length, leafBase.Length);
+            var longer = Math.Max(name.Length, leafBase.Length);
+            var comparableLength = shorter * 10 >= longer * 6;
+            if (commonPrefix >= 10 && comparableLength)
+            {
+                score = 60 + commonPrefix;
+            }
+            else if (shorter >= 8
+                && comparableLength
+                && (name.Contains(leafBase, StringComparison.OrdinalIgnoreCase)
+                    || leafBase.Contains(name, StringComparison.OrdinalIgnoreCase)))
+            {
+                score = 40 + shorter;
+            }
+            else if (comparableLength)
+            {
+                var dice = DiceCoefficient(leafBigrams, BuildBigrams(name));
+                if (dice >= 0.85)
+                {
+                    score = (int)(dice * 30);
+                }
+            }
+
+            if (score <= 0)
+            {
+                continue;
+            }
+
+            var display = BuildNestedTypePath(index, i);
+            if (!string.IsNullOrWhiteSpace(summary.Namespace))
+            {
+                display = $"{summary.Namespace}.{display}";
+            }
+
+            if (includeImageName && summary.ImageIndex >= 0 && summary.ImageIndex < index.Images.Length)
+            {
+                display += $" [{NormalizeAssemblyName(index.Images[summary.ImageIndex].Name)}]";
+            }
+
+            scored.Add((score, display));
+        }
+
+        return scored
+            .OrderByDescending(static s => s.Score)
+            .ThenBy(static s => s.Display, StringComparer.OrdinalIgnoreCase)
+            .Take(MaxSimilarTypes)
+            .Select(static s => s.Display)
+            .ToList();
+    }
+
+    private static bool LooksEditorOnly(string assemblyName, string? ns)
+    {
+        if (!string.IsNullOrWhiteSpace(ns))
+        {
+            foreach (var segment in ns.Split('.'))
+            {
+                if (string.Equals(segment, "Editor", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(segment, "EditorTests", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return !string.IsNullOrWhiteSpace(assemblyName)
+            && (assemblyName.Contains("Editor", StringComparison.OrdinalIgnoreCase)
+                || assemblyName.Contains("TestRunner", StringComparison.OrdinalIgnoreCase)
+                || assemblyName.EndsWith("Test", StringComparison.OrdinalIgnoreCase)
+                || assemblyName.EndsWith("Tests", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static int CommonPrefixLength(string a, string b)
+    {
+        var limit = Math.Min(a.Length, b.Length);
+        var i = 0;
+        while (i < limit && char.ToUpperInvariant(a[i]) == char.ToUpperInvariant(b[i]))
+        {
+            i++;
+        }
+
+        return i;
+    }
+
+    private static Dictionary<string, int> BuildBigrams(string value)
+    {
+        var bigrams = new Dictionary<string, int>(value.Length, StringComparer.Ordinal);
+        if (value.Length < 2)
+        {
+            return bigrams;
+        }
+
+        var upper = value.ToUpperInvariant();
+        for (var i = 0; i + 1 < upper.Length; i++)
+        {
+            var key = upper.Substring(i, 2);
+            bigrams[key] = bigrams.TryGetValue(key, out var count) ? count + 1 : 1;
+        }
+
+        return bigrams;
+    }
+
+    private static double DiceCoefficient(Dictionary<string, int> a, Dictionary<string, int> b)
+    {
+        if (a.Count == 0 || b.Count == 0)
+        {
+            return 0;
+        }
+
+        var totalA = 0;
+        foreach (var count in a.Values)
+        {
+            totalA += count;
+        }
+
+        var totalB = 0;
+        foreach (var count in b.Values)
+        {
+            totalB += count;
+        }
+
+        var intersection = 0;
+        foreach (var pair in a)
+        {
+            if (b.TryGetValue(pair.Key, out var other))
+            {
+                intersection += Math.Min(pair.Value, other);
+            }
+        }
+
+        return (2.0 * intersection) / (totalA + totalB);
     }
 
     private static string? ResolveEffectiveBinaryPath(
@@ -2431,6 +2770,44 @@ public sealed class Il2CppMetadataReader
         }
     }
 
+    private const int MaxNestedTypeExpansionDepth = 3;
+    private const int MaxExpandedNestedTypes = 64;
+
+    private sealed class TypeRenderInfo
+    {
+        public required TypeSummary Summary { get; init; }
+        public required string AssemblyName { get; init; }
+        public required uint Flags { get; init; }
+        public required uint Token { get; init; }
+        public required int FieldCount { get; init; }
+        public required int PropertyCount { get; init; }
+        public required int MethodCount { get; init; }
+        public required bool IsInterface { get; init; }
+        public required bool IsValueType { get; init; }
+        public required bool IsEnum { get; init; }
+        public required string? ParentTypeName { get; init; }
+        public required string? UnderlyingEnumTypeName { get; init; }
+        public required string DisplayName { get; init; }
+        public required List<ParsedMethod> Methods { get; init; }
+        public required List<ParsedProperty> Properties { get; init; }
+        public required List<ParsedEvent> Events { get; init; }
+        public required List<ParsedField> Fields { get; init; }
+        public required List<string> InterfaceNames { get; init; }
+        public required List<int> NestedTypeIndices { get; init; }
+        public required List<string> DisplayAttributes { get; init; }
+    }
+
+    private sealed class TypeRenderContext
+    {
+        public required FileStream Stream { get; init; }
+        public required MetadataIndex Index { get; init; }
+        public Il2CppBinaryIndex? BinaryIndex { get; init; }
+        public required TypeResolutionContext TypeResolver { get; init; }
+        public required List<ScriptMethodSymbol> MethodSymbols { get; init; }
+        public required string OwnerNamespace { get; init; }
+        public int ExpandedNestedTypes;
+    }
+
     private static ScriptDecompilationResult ReconstructTypeResult(
         MetadataIndex index,
         Il2CppBinaryIndex? binaryIndex,
@@ -2440,6 +2817,115 @@ public sealed class Il2CppMetadataReader
     {
         using var stream = new FileStream(index.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 16 * 1024);
 
+        var summary = index.Types[typeDefIndex];
+        var hasBinary = binaryIndex != null && (binaryIndex.HasTypes || binaryIndex.HasFieldOffsets || binaryIndex.HasMethodPointers);
+        var ctx = new TypeRenderContext
+        {
+            Stream = stream,
+            Index = index,
+            BinaryIndex = binaryIndex,
+            TypeResolver = new TypeResolutionContext(stream, index, binaryIndex),
+            MethodSymbols = new List<ScriptMethodSymbol>(),
+            OwnerNamespace = summary.Namespace
+        };
+
+        var info = ReadTypeRenderInfo(ctx, typeDefIndex, summary.Namespace, fieldTypeOverrides, cancellationToken);
+        var assemblyName = info.AssemblyName;
+        var fullTitle = !string.IsNullOrWhiteSpace(summary.Namespace)
+            ? $"{summary.Namespace}.{summary.Name}"
+            : summary.Name;
+
+        var sb = new StringBuilder(2048);
+        if (!string.IsNullOrWhiteSpace(assemblyName))
+        {
+            sb.AppendLine($"// Assembly: {assemblyName}");
+        }
+        sb.AppendLine($"// Type: {fullTitle}");
+        sb.AppendLine(hasBinary
+            ? $"// Source: IL2CPP Metadata v{index.Version} + Native Binary"
+            : $"// Source: IL2CPP Metadata v{index.Version}");
+        sb.AppendLine($"// TypeDefIndex: {typeDefIndex} | Token: 0x{info.Token:X8}");
+        sb.AppendLine("// Note: IL2CPP builds contain no C# method bodies. The members below are reconstructed from metadata;");
+        sb.AppendLine(hasBinary
+            ? $"//       each RVA is the address of that method's native code in {binaryIndex!.FileName} (use 'Export Ghidra...' to inspect it)."
+            : "//       their native code cannot be located because the IL2CPP binary was not found next to global-metadata.dat.");
+        sb.AppendLine();
+
+        var hasNamespace = !string.IsNullOrWhiteSpace(summary.Namespace);
+        if (hasNamespace)
+        {
+            sb.AppendLine($"namespace {summary.Namespace}");
+            sb.AppendLine("{");
+        }
+
+        WriteTypeDeclaration(
+            sb,
+            ctx,
+            info,
+            hasNamespace ? "    " : string.Empty,
+            fullTitle,
+            0,
+            new HashSet<int> { typeDefIndex },
+            cancellationToken);
+
+        if (hasNamespace)
+        {
+            sb.AppendLine("}");
+        }
+
+        var methodSymbols = ctx.MethodSymbols;
+        var badge = hasBinary
+            ? $"IL2CPP (metadata v{index.Version} + binary)"
+            : $"IL2CPP (metadata v{index.Version})";
+        var summaryParts = new List<string>
+        {
+            hasBinary
+                ? $"global-metadata.dat (v{index.Version}) + {binaryIndex!.FileName}"
+                : $"global-metadata.dat (v{index.Version})"
+        };
+        if (!string.IsNullOrWhiteSpace(assemblyName))
+        {
+            summaryParts.Add(assemblyName);
+        }
+        summaryParts.Add($"{info.FieldCount}F / {info.PropertyCount}P / {info.MethodCount}M");
+        if (methodSymbols.Count > 0)
+        {
+            summaryParts.Add($"{methodSymbols.Count} RVA{(methodSymbols.Count == 1 ? string.Empty : "s")}");
+        }
+        if (ctx.ExpandedNestedTypes > 0)
+        {
+            summaryParts.Add($"{ctx.ExpandedNestedTypes} nested type{(ctx.ExpandedNestedTypes == 1 ? string.Empty : "s")}");
+        }
+
+        return new ScriptDecompilationResult
+        {
+            Success = true,
+            SourceKind = ScriptSourceKind.Il2CppGlobalMetadata,
+            BackendBadge = badge,
+            Title = fullTitle,
+            AssemblyName = assemblyName,
+            Namespace = summary.Namespace,
+            ClassName = summary.Name,
+            SourceFilePath = index.FilePath,
+            SourceCode = sb.ToString().TrimEnd(),
+            SummaryText = string.Join(" • ", summaryParts),
+            DiagnosticMessage = string.Empty,
+            TypeDefIndex = typeDefIndex,
+            MethodSymbols = methodSymbols
+        };
+    }
+
+    private static TypeRenderInfo ReadTypeRenderInfo(
+        TypeRenderContext ctx,
+        int typeDefIndex,
+        string ownerNamespace,
+        IReadOnlyDictionary<string, string>? fieldTypeOverrides,
+        CancellationToken cancellationToken)
+    {
+        var index = ctx.Index;
+        var stream = ctx.Stream;
+        var binaryIndex = ctx.BinaryIndex;
+        var typeResolver = ctx.TypeResolver;
         var tdLayout = index.TypeDefLayout;
         var tdBytes = ReadBytesAt(stream, index.TypeDefinitions.Offset + index.BodyOffsetDelta + (long)typeDefIndex * tdLayout.StructSize, tdLayout.StructSize, index.BodyXorKey);
 
@@ -2474,9 +2960,6 @@ public sealed class Il2CppMetadataReader
         var isInterface = (flags & 0x00000020) != 0;
         var isValueType = (bitfield & 0x1) != 0;
         var isEnum = (bitfield & 0x2) != 0;
-        var hasBinary = binaryIndex != null && (binaryIndex.HasTypes || binaryIndex.HasFieldOffsets || binaryIndex.HasMethodPointers);
-
-        var typeResolver = new TypeResolutionContext(stream, index, binaryIndex);
 
         // Read methods first (needed for property/event type & modifier inference and RVA alias grouping)
         var parsedMethods = ReadMethods(
@@ -2504,12 +2987,12 @@ public sealed class Il2CppMetadataReader
             fieldStart,
             fieldCount,
             isEnum,
-            summary.Namespace,
+            ownerNamespace,
             parsedProperties,
             fieldTypeOverrides);
         var typeGenericParams = ReadGenericParameterNames(stream, index, genericContainerIdx);
         var interfaceNames = ReadInterfaceNames(stream, index, typeResolver, interfacesStart, interfacesCount);
-        var nestedNames = ReadNestedTypeNames(stream, index, nestedStart, nestedCount);
+        var nestedTypeIndices = ReadNestedTypeIndices(stream, index, nestedStart, nestedCount);
         var typeRawAttrs = ReadCustomAttributesForToken(stream, index, typeResolver, imageEntry, typeToken);
         var typeDisplayAttrs = FormatDisplayAttributes(typeRawAttrs, isNotSerializedFlag: false, isSerializableFlag: (flags & 0x00002000) != 0);
 
@@ -2523,78 +3006,96 @@ public sealed class Il2CppMetadataReader
         }
         if (!string.IsNullOrWhiteSpace(underlyingEnumTypeName))
         {
-            underlyingEnumTypeName = FormatFriendlyTypeName(underlyingEnumTypeName, summary.Namespace);
+            underlyingEnumTypeName = FormatFriendlyTypeName(underlyingEnumTypeName, ownerNamespace);
         }
 
-        var cleanDisplayName = FormatTypeNameWithGenerics(summary.Name, typeGenericParams);
-        var fullTitle = !string.IsNullOrWhiteSpace(summary.Namespace)
-            ? $"{summary.Namespace}.{summary.Name}"
-            : summary.Name;
-
-        var sb = new StringBuilder(2048);
-        if (!string.IsNullOrWhiteSpace(assemblyName))
+        return new TypeRenderInfo
         {
-            sb.AppendLine($"// Assembly: {assemblyName}");
-        }
-        sb.AppendLine($"// Type: {fullTitle}");
-        sb.AppendLine(hasBinary
-            ? $"// Source: IL2CPP Metadata v{index.Version} + Native Binary"
-            : $"// Source: IL2CPP Metadata v{index.Version}");
-        sb.AppendLine($"// TypeDefIndex: {typeDefIndex} | Token: 0x{typeToken:X8}");
-        sb.AppendLine();
+            Summary = summary,
+            AssemblyName = assemblyName,
+            Flags = flags,
+            Token = typeToken,
+            FieldCount = fieldCount,
+            PropertyCount = propertyCount,
+            MethodCount = methodCount,
+            IsInterface = isInterface,
+            IsValueType = isValueType,
+            IsEnum = isEnum,
+            ParentTypeName = parentTypeName,
+            UnderlyingEnumTypeName = underlyingEnumTypeName,
+            DisplayName = FormatTypeNameWithGenerics(summary.Name, typeGenericParams),
+            Methods = parsedMethods,
+            Properties = parsedProperties,
+            Events = parsedEvents,
+            Fields = parsedFields,
+            InterfaceNames = interfaceNames,
+            NestedTypeIndices = nestedTypeIndices,
+            DisplayAttributes = typeDisplayAttrs
+        };
+    }
 
-        var indent = string.Empty;
-        var hasNamespace = !string.IsNullOrWhiteSpace(summary.Namespace);
-        if (hasNamespace)
-        {
-            sb.AppendLine($"namespace {summary.Namespace}");
-            sb.AppendLine("{");
-            indent = "    ";
-        }
+    /// <summary>
+    /// Writes one type declaration (attributes, base list, members) at <paramref name="typeIndent"/> and,
+    /// within the depth/size limits, inlines its nested types so they can be read without leaving the view.
+    /// </summary>
+    private static void WriteTypeDeclaration(
+        StringBuilder sb,
+        TypeRenderContext ctx,
+        TypeRenderInfo info,
+        string typeIndent,
+        string fullTitle,
+        int depth,
+        HashSet<int> visited,
+        CancellationToken cancellationToken)
+    {
+        var index = ctx.Index;
+        var summary = info.Summary;
+        var ownerNamespace = ctx.OwnerNamespace;
+        var isEnum = info.IsEnum;
+        var memberIndent = typeIndent + "    ";
+        var methodSymbols = ctx.MethodSymbols;
 
-        foreach (var attr in typeDisplayAttrs)
+        foreach (var attr in info.DisplayAttributes)
         {
-            sb.AppendLine($"{indent}[{attr}]");
+            sb.AppendLine($"{typeIndent}[{attr}]");
         }
 
         // Type declaration line
-        var typeModifiers = FormatTypeModifiers(flags, isInterface, isValueType, isEnum);
-        var typeKeyword = isInterface ? "interface" : (isEnum ? "enum" : (isValueType ? "struct" : "class"));
+        var typeModifiers = FormatTypeModifiers(info.Flags, info.IsInterface, info.IsValueType, isEnum);
+        var typeKeyword = info.IsInterface ? "interface" : (isEnum ? "enum" : (info.IsValueType ? "struct" : "class"));
 
         var baseList = new List<string>();
         if (isEnum)
         {
-            if (!string.IsNullOrWhiteSpace(underlyingEnumTypeName)
-                && !string.Equals(underlyingEnumTypeName, "int", StringComparison.Ordinal))
+            if (!string.IsNullOrWhiteSpace(info.UnderlyingEnumTypeName)
+                && !string.Equals(info.UnderlyingEnumTypeName, "int", StringComparison.Ordinal))
             {
-                baseList.Add(underlyingEnumTypeName);
+                baseList.Add(info.UnderlyingEnumTypeName);
             }
         }
         else
         {
-            if (!string.IsNullOrWhiteSpace(parentTypeName)
-                && !IsImplicitBaseType(parentTypeName, isValueType, isEnum))
+            if (!string.IsNullOrWhiteSpace(info.ParentTypeName)
+                && !IsImplicitBaseType(info.ParentTypeName, info.IsValueType, isEnum))
             {
-                baseList.Add(FormatFriendlyTypeName(parentTypeName, summary.Namespace));
+                baseList.Add(FormatFriendlyTypeName(info.ParentTypeName, ownerNamespace));
             }
 
-            foreach (var iface in interfaceNames)
+            foreach (var iface in info.InterfaceNames)
             {
-                baseList.Add(FormatFriendlyTypeName(iface, summary.Namespace));
+                baseList.Add(FormatFriendlyTypeName(iface, ownerNamespace));
             }
         }
 
         var inheritanceSuffix = baseList.Count > 0 ? " : " + string.Join(", ", baseList) : string.Empty;
-        sb.AppendLine($"{indent}{typeModifiers} {typeKeyword} {cleanDisplayName}{inheritanceSuffix}");
-        sb.AppendLine($"{indent}{{");
+        sb.AppendLine($"{typeIndent}{typeModifiers} {typeKeyword} {info.DisplayName}{inheritanceSuffix}");
+        sb.AppendLine($"{typeIndent}{{");
 
-        var memberIndent = indent + "    ";
         var wroteSection = false;
-        var methodSymbols = new List<ScriptMethodSymbol>();
 
         if (isEnum)
         {
-            var enumItems = parsedFields.Where(static f => !string.Equals(f.Name, "value__", StringComparison.Ordinal)).ToList();
+            var enumItems = info.Fields.Where(static f => !string.Equals(f.Name, "value__", StringComparison.Ordinal)).ToList();
             for (var i = 0; i < enumItems.Count; i++)
             {
                 var ef = enumItems[i];
@@ -2606,10 +3107,10 @@ public sealed class Il2CppMetadataReader
         }
         else
         {
-            if (parsedFields.Count > 0)
+            if (info.Fields.Count > 0)
             {
-                sb.AppendLine($"{memberIndent}// Fields ({parsedFields.Count})");
-                foreach (var f in parsedFields)
+                sb.AppendLine($"{memberIndent}// Fields ({info.Fields.Count})");
+                foreach (var f in info.Fields)
                 {
                     foreach (var attr in f.DisplayAttributes)
                     {
@@ -2620,7 +3121,7 @@ public sealed class Il2CppMetadataReader
                         ? f.Modifiers + " "
                         : (f.IsConst ? "const " : string.Empty);
                     var typePart = !string.IsNullOrEmpty(f.ResolvedTypeName)
-                        ? FormatFriendlyTypeName(f.ResolvedTypeName, summary.Namespace)
+                        ? FormatFriendlyTypeName(f.ResolvedTypeName, ownerNamespace)
                         : "/* field */";
                     var valuePart = !string.IsNullOrEmpty(f.DefaultValueLiteral) ? $" = {f.DefaultValueLiteral}" : string.Empty;
 
@@ -2644,14 +3145,14 @@ public sealed class Il2CppMetadataReader
                 wroteSection = true;
             }
 
-            if (parsedProperties.Count > 0)
+            if (info.Properties.Count > 0)
             {
                 if (wroteSection) sb.AppendLine();
-                sb.AppendLine($"{memberIndent}// Properties ({parsedProperties.Count})");
-                foreach (var prop in parsedProperties)
+                sb.AppendLine($"{memberIndent}// Properties ({info.Properties.Count})");
+                foreach (var prop in info.Properties)
                 {
                     var propType = !string.IsNullOrEmpty(prop.TypeName)
-                        ? FormatFriendlyTypeName(prop.TypeName, summary.Namespace)
+                        ? FormatFriendlyTypeName(prop.TypeName, ownerNamespace)
                         : "/* prop */";
                     var accessors = (prop.HasGetter, prop.HasSetter) switch
                     {
@@ -2672,14 +3173,14 @@ public sealed class Il2CppMetadataReader
                 wroteSection = true;
             }
 
-            if (parsedEvents.Count > 0)
+            if (info.Events.Count > 0)
             {
                 if (wroteSection) sb.AppendLine();
-                sb.AppendLine($"{memberIndent}// Events ({parsedEvents.Count})");
-                foreach (var ev in parsedEvents)
+                sb.AppendLine($"{memberIndent}// Events ({info.Events.Count})");
+                foreach (var ev in info.Events)
                 {
                     var evType = !string.IsNullOrEmpty(ev.TypeName)
-                        ? FormatFriendlyTypeName(ev.TypeName, summary.Namespace)
+                        ? FormatFriendlyTypeName(ev.TypeName, ownerNamespace)
                         : "/* delegate */";
                     var mods = string.IsNullOrWhiteSpace(ev.Modifiers) ? string.Empty : ev.Modifiers + " ";
                     sb.AppendLine($"{memberIndent}{mods}event {evType} {ev.Name}; // Token: 0x{ev.Token:X8}");
@@ -2687,19 +3188,19 @@ public sealed class Il2CppMetadataReader
                 wroteSection = true;
             }
 
-            if (parsedMethods.Count > 0)
+            if (info.Methods.Count > 0)
             {
                 if (wroteSection) sb.AppendLine();
-                sb.AppendLine($"{memberIndent}// Methods ({parsedMethods.Count})");
+                sb.AppendLine($"{memberIndent}// Methods ({info.Methods.Count})");
                 var ctorName = StripGenericArity(summary.Name);
                 var emittedSymbolRvas = new HashSet<ulong>();
 
-                foreach (var m in parsedMethods)
+                foreach (var m in info.Methods)
                 {
                     var paramText = string.Join(", ", m.Parameters.Select(p =>
                     {
                         var pType = !string.IsNullOrEmpty(p.TypeName)
-                            ? FormatFriendlyTypeName(p.TypeName, summary.Namespace)
+                            ? FormatFriendlyTypeName(p.TypeName, ownerNamespace)
                             : "/* param */";
                         var refPrefix = FormatByRefParameterPrefix(p);
                         var pName = string.IsNullOrWhiteSpace(p.Name) ? $"arg{p.Index}" : p.Name;
@@ -2719,7 +3220,7 @@ public sealed class Il2CppMetadataReader
                     else
                     {
                         var retType = !string.IsNullOrEmpty(m.ReturnTypeName)
-                            ? FormatFriendlyTypeName(m.ReturnTypeName, summary.Namespace)
+                            ? FormatFriendlyTypeName(m.ReturnTypeName, ownerNamespace)
                             : "/* return */";
                         if (m.ReturnIsByRef)
                         {
@@ -2770,55 +3271,89 @@ public sealed class Il2CppMetadataReader
                 }
                 wroteSection = true;
             }
+        }
 
-            if (nestedNames.Count > 0)
+        WriteNestedTypes(sb, ctx, info, memberIndent, fullTitle, depth, wroteSection, visited, cancellationToken);
+
+        sb.AppendLine($"{typeIndent}}}");
+    }
+
+    private static void WriteNestedTypes(
+        StringBuilder sb,
+        TypeRenderContext ctx,
+        TypeRenderInfo info,
+        string memberIndent,
+        string fullTitle,
+        int depth,
+        bool wroteSection,
+        HashSet<int> visited,
+        CancellationToken cancellationToken)
+    {
+        if (info.NestedTypeIndices.Count == 0)
+        {
+            return;
+        }
+
+        var index = ctx.Index;
+        if (wroteSection)
+        {
+            sb.AppendLine();
+        }
+
+        sb.AppendLine($"{memberIndent}// Nested Types ({info.NestedTypeIndices.Count})");
+
+        var notExpanded = new List<string>();
+        var wroteNested = false;
+        foreach (var nestedIdx in info.NestedTypeIndices)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var nestedName = index.Types[nestedIdx].Name;
+            if (depth >= MaxNestedTypeExpansionDepth
+                || ctx.ExpandedNestedTypes >= MaxExpandedNestedTypes
+                || AssemblyExplorerService.IsCompilerGeneratedTopLevelTypeName(nestedName)
+                || !visited.Add(nestedIdx))
             {
-                if (wroteSection) sb.AppendLine();
-                sb.AppendLine($"{memberIndent}// Nested Types ({nestedNames.Count}): {string.Join(", ", nestedNames)}");
+                notExpanded.Add(nestedName);
+                continue;
             }
+
+            TypeRenderInfo nestedInfo;
+            try
+            {
+                nestedInfo = ReadTypeRenderInfo(ctx, nestedIdx, ctx.OwnerNamespace, null, cancellationToken);
+            }
+            catch (Exception ex) when (ex is IOException
+                or InvalidDataException
+                or ArgumentOutOfRangeException
+                or IndexOutOfRangeException
+                or OverflowException)
+            {
+                notExpanded.Add(nestedName);
+                continue;
+            }
+
+            ctx.ExpandedNestedTypes++;
+            if (wroteNested)
+            {
+                sb.AppendLine();
+            }
+
+            WriteTypeDeclaration(
+                sb,
+                ctx,
+                nestedInfo,
+                memberIndent,
+                $"{fullTitle}.{nestedName}",
+                depth + 1,
+                visited,
+                cancellationToken);
+            wroteNested = true;
         }
 
-        sb.AppendLine($"{indent}}}");
-        if (hasNamespace)
+        if (notExpanded.Count > 0)
         {
-            sb.AppendLine("}");
+            sb.AppendLine($"{memberIndent}// Not expanded ({notExpanded.Count}): {string.Join(", ", notExpanded)}");
         }
-
-        var badge = hasBinary
-            ? $"IL2CPP (metadata v{index.Version} + binary)"
-            : $"IL2CPP (metadata v{index.Version})";
-        var summaryParts = new List<string>
-        {
-            hasBinary
-                ? $"global-metadata.dat (v{index.Version}) + {binaryIndex!.FileName}"
-                : $"global-metadata.dat (v{index.Version})"
-        };
-        if (!string.IsNullOrWhiteSpace(assemblyName))
-        {
-            summaryParts.Add(assemblyName);
-        }
-        summaryParts.Add($"{fieldCount}F / {propertyCount}P / {methodCount}M");
-        if (methodSymbols.Count > 0)
-        {
-            summaryParts.Add($"{methodSymbols.Count} RVA{(methodSymbols.Count == 1 ? string.Empty : "s")}");
-        }
-
-        return new ScriptDecompilationResult
-        {
-            Success = true,
-            SourceKind = ScriptSourceKind.Il2CppGlobalMetadata,
-            BackendBadge = badge,
-            Title = fullTitle,
-            AssemblyName = assemblyName,
-            Namespace = summary.Namespace,
-            ClassName = summary.Name,
-            SourceFilePath = index.FilePath,
-            SourceCode = sb.ToString().TrimEnd(),
-            SummaryText = string.Join(" • ", summaryParts),
-            DiagnosticMessage = string.Empty,
-            TypeDefIndex = typeDefIndex,
-            MethodSymbols = methodSymbols
-        };
     }
 
     private sealed record ParsedParam(
@@ -4157,36 +4692,33 @@ public sealed class Il2CppMetadataReader
         return results;
     }
 
-    private static List<string> ReadNestedTypeNames(
+    private static List<int> ReadNestedTypeIndices(
         FileStream stream,
         MetadataIndex index,
         int nestedStart,
         int nestedCount)
     {
-        var results = new List<string>();
-        if (nestedCount <= 0 || nestedStart < 0 || index.NestedTypes.Size < 4)
+        var results = new List<int>(Math.Max(0, nestedCount));
+        var width = index.Widths.NestedType;
+        if (nestedCount <= 0 || nestedStart < 0 || width <= 0)
         {
             return results;
         }
 
-        var totalEntries = index.NestedTypes.Size / 4;
+        var totalEntries = index.NestedTypes.Size / width;
         if (nestedStart >= totalEntries)
         {
             return results;
         }
 
         var safeCount = Math.Min(nestedCount, totalEntries - nestedStart);
-        var buf = ReadBytesAt(stream, index.NestedTypes.Offset + index.BodyOffsetDelta + (long)nestedStart * 4, safeCount * 4, index.BodyXorKey);
+        var buf = ReadBytesAt(stream, index.NestedTypes.Offset + index.BodyOffsetDelta + (long)nestedStart * width, safeCount * width, index.BodyXorKey);
         for (var i = 0; i < safeCount; i++)
         {
-            var nestedTdIdx = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(i * 4, 4));
+            var nestedTdIdx = ReadIndex(buf, i * width, width);
             if (nestedTdIdx >= 0 && nestedTdIdx < index.Types.Length)
             {
-                var name = index.Types[nestedTdIdx].Name;
-                if (!string.IsNullOrWhiteSpace(name))
-                {
-                    results.Add(name);
-                }
+                results.Add(nestedTdIdx);
             }
         }
 

@@ -160,6 +160,12 @@ public sealed class ScriptViewerService : IDisposable
             }
         }
 
+        Il2CppTypeLookupDiagnosis? il2cppDiagnosis = null;
+        if (!string.IsNullOrWhiteSpace(globalMetadataPath) && request.ScriptingBackend != UnityScriptingBackend.Mono)
+        {
+            il2cppDiagnosis = _metadataReader.DiagnoseMissingType(globalMetadataPath, request, cancellationToken: cancellationToken);
+        }
+
         var hint = BuildUnavailableHint(
             request,
             managedDirs.Count > 0,
@@ -167,8 +173,9 @@ public sealed class ScriptViewerService : IDisposable
             !string.IsNullOrWhiteSpace(dumpCsPath),
             !string.IsNullOrWhiteSpace(globalMetadataPath),
             !string.IsNullOrWhiteSpace(scriptJsonPath),
-            metadataDiagnostic);
-        return ScriptDecompilationResult.Unavailable(request, hint);
+            metadataDiagnostic,
+            il2cppDiagnosis);
+        return ScriptDecompilationResult.Unavailable(request, hint.Message, presentation: hint.Presentation);
     }
 
     public GhidraExportResult ExportForGhidra(
@@ -261,18 +268,33 @@ public sealed class ScriptViewerService : IDisposable
         return null;
     }
 
-    private static string BuildUnavailableHint(
+    private static (string Message, ScriptUnavailablePresentation? Presentation) BuildUnavailableHint(
         ScriptLookupRequest request,
         bool hadManagedDirs,
         bool hadDummyDirs,
         bool hadDumpCs,
         bool hadGlobalMetadata,
         bool hadScriptJson,
-        string? metadataDiagnostic)
+        string? metadataDiagnostic,
+        Il2CppTypeLookupDiagnosis? il2cppDiagnosis)
     {
+        if (il2cppDiagnosis is
+            {
+                Availability: Il2CppTypeAvailability.AssemblyNotInBuild
+                    or Il2CppTypeAvailability.TypeStrippedFromAssembly
+            } diagnosis)
+        {
+            return (
+                diagnosis.FormatMessage(request.FullTypeName, request.AssemblyName),
+                new ScriptUnavailablePresentation(
+                    BackendBadge: "Not in build",
+                    SummaryStatus: "Stripped from build",
+                    BodyComment: "// No code for this type exists in the game build (see Status above)."));
+        }
+
         if (!string.IsNullOrWhiteSpace(metadataDiagnostic) && !hadManagedDirs && !hadDummyDirs && !hadDumpCs && !hadScriptJson)
         {
-            return $"{metadataDiagnostic} Use 'Scripts Folder...' to choose a folder with script files (dump.cs, script.json, or DummyDll).";
+            return ($"{metadataDiagnostic} Use 'Scripts Folder...' to choose a folder with script files (dump.cs, script.json, or DummyDll).", null);
         }
 
         if (hadManagedDirs || hadDummyDirs || hadDumpCs || hadGlobalMetadata || hadScriptJson)
@@ -285,17 +307,18 @@ public sealed class ScriptViewerService : IDisposable
             if (hadScriptJson) searched.Add("script.json");
 
             var extra = !string.IsNullOrWhiteSpace(metadataDiagnostic) ? $" ({metadataDiagnostic})" : string.Empty;
-            return $"Type '{request.FullTypeName}' was not found in available sources ({string.Join(", ", searched)}){extra}. Use 'Scripts Folder...' to choose another folder.";
+            return ($"Type '{request.FullTypeName}' was not found in available sources ({string.Join(", ", searched)}){extra}. Use 'Scripts Folder...' to choose another folder.", null);
         }
 
-        return request.ScriptingBackend switch
+        var backendHint = request.ScriptingBackend switch
         {
             UnityScriptingBackend.Il2Cpp =>
                 "IL2CPP project detected, but no readable metadata, dump.cs, script.json, DummyDll, or embedded TypeTree was found. Use 'Scripts Folder...' to choose a folder with script files.",
             UnityScriptingBackend.Mono =>
                 "Mono project detected, but the target assembly was not found. Use 'Scripts Folder...' to select the project's Managed/ folder.",
             _ =>
-                "No script assemblies, metadata, or embedded TypeTree were detected. Use 'Scripts Folder...' to select a folder with script files."
+                "No script assemblies, metadata, or embedded TypeTree were detected. Use 'Scripts Folder...' to choose a folder with script files."
         };
+        return (backendHint, null);
     }
 }

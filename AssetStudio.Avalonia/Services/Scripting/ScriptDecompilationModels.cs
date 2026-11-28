@@ -80,7 +80,8 @@ public sealed class ScriptDecompilationResult
     public static ScriptDecompilationResult Unavailable(
         ScriptLookupRequest request,
         string diagnosticMessage,
-        string? fallbackCode = null)
+        string? fallbackCode = null,
+        ScriptUnavailablePresentation? presentation = null)
     {
         var title = string.IsNullOrWhiteSpace(request.FullTypeName)
             ? "Unknown Script"
@@ -89,18 +90,21 @@ public sealed class ScriptDecompilationResult
         {
             Success = false,
             SourceKind = ScriptSourceKind.Unavailable,
-            BackendBadge = "Unavailable",
+            BackendBadge = presentation?.BackendBadge ?? "Unavailable",
             Title = title,
             AssemblyName = request.AssemblyName,
             Namespace = request.Namespace,
             ClassName = request.ClassName,
-            SourceCode = fallbackCode ?? BuildMetadataStub(request, diagnosticMessage),
-            SummaryText = BuildUnavailableSummary(request),
+            SourceCode = fallbackCode ?? BuildMetadataStub(request, diagnosticMessage, presentation?.BodyComment),
+            SummaryText = BuildUnavailableSummary(request, presentation?.SummaryStatus),
             DiagnosticMessage = diagnosticMessage
         };
     }
 
-    public static string BuildMetadataStub(ScriptLookupRequest request, string reason)
+    public static string BuildMetadataStub(
+        ScriptLookupRequest request,
+        string reason,
+        string? bodyComment = null)
     {
         var sb = new StringBuilder();
         if (!string.IsNullOrWhiteSpace(request.AssemblyName))
@@ -119,13 +123,14 @@ public sealed class ScriptDecompilationResult
         sb.AppendLine();
 
         var safeClassName = string.IsNullOrWhiteSpace(request.ClassName) ? "UnknownScript" : request.ClassName;
+        var innerComment = bodyComment ?? "// Script source is not available in the loaded project.";
         if (!string.IsNullOrWhiteSpace(request.Namespace))
         {
             sb.AppendLine($"namespace {request.Namespace}");
             sb.AppendLine("{");
             sb.AppendLine($"    public partial class {safeClassName}");
             sb.AppendLine("    {");
-            sb.AppendLine("        // Script source is not available in the loaded project.");
+            sb.AppendLine($"        {innerComment}");
             sb.AppendLine("    }");
             sb.AppendLine("}");
         }
@@ -133,14 +138,14 @@ public sealed class ScriptDecompilationResult
         {
             sb.AppendLine($"public partial class {safeClassName}");
             sb.AppendLine("{");
-            sb.AppendLine("    // Script source is not available in the loaded project.");
+            sb.AppendLine($"    {innerComment}");
             sb.AppendLine("}");
         }
 
         return sb.ToString();
     }
 
-    private static string BuildUnavailableSummary(ScriptLookupRequest request)
+    private static string BuildUnavailableSummary(ScriptLookupRequest request, string? statusLabel = null)
     {
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(request.AssemblyName))
@@ -148,10 +153,15 @@ public sealed class ScriptDecompilationResult
             parts.Add(request.AssemblyName);
         }
 
-        parts.Add("No script source found");
+        parts.Add(string.IsNullOrWhiteSpace(statusLabel) ? "No script source found" : statusLabel);
         return string.Join(" • ", parts);
     }
 }
+
+public sealed record ScriptUnavailablePresentation(
+    string BackendBadge,
+    string SummaryStatus,
+    string BodyComment);
 
 public sealed class DiscoveredScriptSources
 {
