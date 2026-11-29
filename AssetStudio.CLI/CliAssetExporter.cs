@@ -413,7 +413,8 @@ namespace AssetStudio.CLI
         }
 
         // Clip curves store bone paths and blend shape names as hashes; resolve them from the loaded Transforms,
-        // Avatars and Meshes the same way the GUI export does.
+        // Avatars and Meshes the same way the GUI export does, hashing each resolved object immediately so
+        // LRU cache eviction on large bundles never drops hashes or mutates an active enumeration.
         private void EnsureAnimationMaps()
         {
             if (_bonePathHash != null)
@@ -421,16 +422,26 @@ namespace AssetStudio.CLI
                 return;
             }
 
+            var bonePathHash = new Dictionary<uint, string>();
+            var morphChannelNames = new Dictionary<uint, string>();
+
             var handles = _assetsManager.ProjectIndex.GetHandles()
-                .Where(h => h.Type is ClassIDType.GameObject or ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh)
+                .Where(h => h.Type is ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh)
                 .ToList();
             foreach (var handle in handles)
             {
-                _assetsManager.ResolveHandle(handle);
+                var obj = _assetsManager.ResolveHandle(handle);
+                if (obj == null)
+                {
+                    continue;
+                }
+
+                AssetExportHelper.CollectBonePathHash(obj, bonePathHash);
+                AssetExportHelper.CollectMorphChannelNames(obj, morphChannelNames);
             }
 
-            _bonePathHash = AssetExportHelper.BuildBonePathHash(_assetsManager.assetsFileList);
-            _morphChannelNames = AssetExportHelper.BuildMorphChannelNames(_assetsManager.assetsFileList);
+            _bonePathHash = bonePathHash;
+            _morphChannelNames = morphChannelNames;
         }
 
         private int Planned(AssetHandle handle, string path)

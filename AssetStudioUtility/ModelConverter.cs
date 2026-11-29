@@ -181,6 +181,7 @@ namespace AssetStudio
         {
             this.imageFormat = imageFormat;
             this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
+            HydrateGameObjectHierarchy(m_GameObject);
             if (m_GameObject.m_Animator != null)
             {
                 InitWithAnimator(m_GameObject.m_Animator);
@@ -215,6 +216,7 @@ namespace AssetStudio
             SetRootFrame(CreateFrame(rootName, Vector3.Zero, new Quaternion(0, 0, 0, 1), Vector3.One));
             foreach (var m_GameObject in m_GameObjects)
             {
+                HydrateGameObjectHierarchy(m_GameObject);
                 if (m_GameObject.m_Animator != null && animationList == null)
                 {
                     CollectAnimationClip(m_GameObject.m_Animator);
@@ -458,6 +460,11 @@ namespace AssetStudio
                 if (!includeInactive && !m_GameObject.m_IsActive)
                 {
                     return;
+                }
+
+                if (m_GameObject.m_Transform == null)
+                {
+                    HydrateGameObjectComponents(m_GameObject);
                 }
 
                 if (m_GameObject.m_MeshRenderer != null
@@ -1736,9 +1743,9 @@ namespace AssetStudio
             {
                 if (m_Animator.m_Avatar != null && !m_Animator.m_Avatar.IsNull)
                 {
-                    foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                    foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                     {
-                        if (sf.ObjectsDic.TryGetValue(m_Animator.m_Avatar.m_PathID, out var obj) && obj is Avatar foundAvatar)
+                        if (sf.TryGetObject(m_Animator.m_Avatar.m_PathID, out var obj) && obj is Avatar foundAvatar)
                         {
                             m_Avatar = foundAvatar;
                             Logger.Info($"Found Avatar '{foundAvatar.m_Name}' by PathID fallback in file '{sf.fileName}'.");
@@ -1754,9 +1761,9 @@ namespace AssetStudio
             {
                 if (m_Animator.m_GameObject != null && !m_Animator.m_GameObject.IsNull)
                 {
-                    foreach (var sf in m_Animator.assetsFile.assetsManager.assetsFileList)
+                    foreach (var sf in SnapshotAssetsFiles(m_Animator.assetsFile?.assetsManager))
                     {
-                        if (sf.ObjectsDic.TryGetValue(m_Animator.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
+                        if (sf.TryGetObject(m_Animator.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
                         {
                             m_GameObject = foundGo;
                             Logger.Info($"Found GameObject '{foundGo.m_Name}' by PathID fallback in file '{sf.fileName}'.");
@@ -1777,6 +1784,7 @@ namespace AssetStudio
 
         private void InitWithGameObject(GameObject m_GameObject, bool hasTransformHierarchy = true)
         {
+            HydrateGameObjectHierarchy(m_GameObject);
             var m_Transform = m_GameObject.m_Transform;
             if (!hasTransformHierarchy)
             {
@@ -1800,9 +1808,9 @@ namespace AssetStudio
                     Transform? m_Father = null;
                     if (!fatherPtr.TryGet(out m_Father))
                     {
-                        foreach (var sf in tempTransform.assetsFile.assetsManager.assetsFileList)
+                        foreach (var sf in SnapshotAssetsFiles(tempTransform.assetsFile?.assetsManager))
                         {
-                            if (sf.ObjectsDic.TryGetValue(fatherPtr.m_PathID, out var obj) && obj is Transform foundFather)
+                            if (sf.TryGetObject(fatherPtr.m_PathID, out var obj) && obj is Transform foundFather)
                             {
                                 m_Father = foundFather;
                                 break;
@@ -1852,9 +1860,9 @@ namespace AssetStudio
 
             if (!m_Transform.m_GameObject.TryGet(out var m_GameObject))
             {
-                foreach (var sf in m_Transform.assetsFile.assetsManager.assetsFileList)
+                foreach (var sf in SnapshotAssetsFiles(m_Transform.assetsFile?.assetsManager))
                 {
-                    if (sf.ObjectsDic.TryGetValue(m_Transform.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
+                    if (sf.TryGetObject(m_Transform.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
                     {
                         m_GameObject = foundGo;
                         break;
@@ -1864,6 +1872,11 @@ namespace AssetStudio
 
             if (m_GameObject != null)
             {
+                if (m_GameObject.m_Transform == null)
+                {
+                    HydrateGameObjectComponents(m_GameObject);
+                }
+
                 if (m_GameObject.m_MeshRenderer != null)
                 {
                     ConvertMeshRenderer(m_GameObject.m_MeshRenderer);
@@ -1881,9 +1894,9 @@ namespace AssetStudio
                         var animationPtr = animation;
                         if (!animationPtr.TryGet(out var animationClip))
                         {
-                            foreach (var sf in m_Transform.assetsFile.assetsManager.assetsFileList)
+                            foreach (var sf in SnapshotAssetsFiles(m_Transform.assetsFile?.assetsManager))
                             {
-                                if (sf.ObjectsDic.TryGetValue(animationPtr.m_PathID, out var obj) && obj is AnimationClip foundClip)
+                                if (sf.TryGetObject(animationPtr.m_PathID, out var obj) && obj is AnimationClip foundClip)
                                 {
                                     animationClip = foundClip;
                                     break;
@@ -1908,9 +1921,9 @@ namespace AssetStudio
                 var childPtr = pptr;
                 if (!childPtr.TryGet(out var child))
                 {
-                    foreach (var sf in m_Transform.assetsFile.assetsManager.assetsFileList)
+                    foreach (var sf in SnapshotAssetsFiles(m_Transform.assetsFile?.assetsManager))
                     {
-                        if (sf.ObjectsDic.TryGetValue(childPtr.m_PathID, out var obj) && obj is Transform foundChild)
+                        if (sf.TryGetObject(childPtr.m_PathID, out var obj) && obj is Transform foundChild)
                         {
                             child = foundChild;
                             break;
@@ -2063,9 +2076,9 @@ namespace AssetStudio
             transformDictionary[trans] = frame;
             if (!trans.m_GameObject.TryGet(out var m_GameObject))
             {
-                foreach (var sf in trans.assetsFile.assetsManager.assetsFileList)
+                foreach (var sf in SnapshotAssetsFiles(trans.assetsFile?.assetsManager))
                 {
-                    if (sf.ObjectsDic.TryGetValue(trans.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
+                    if (sf.TryGetObject(trans.m_GameObject.m_PathID, out var obj) && obj is GameObject foundGo)
                     {
                         m_GameObject = foundGo;
                         break;
@@ -2185,9 +2198,9 @@ namespace AssetStudio
                 var childPtr = pptr;
                 if (!childPtr.TryGet(out var child))
                 {
-                    foreach (var sf in trans.assetsFile.assetsManager.assetsFileList)
+                    foreach (var sf in SnapshotAssetsFiles(trans.assetsFile?.assetsManager))
                     {
-                        if (sf.ObjectsDic.TryGetValue(childPtr.m_PathID, out var obj) && obj is Transform foundChild)
+                        if (sf.TryGetObject(childPtr.m_PathID, out var obj) && obj is Transform foundChild)
                         {
                             child = foundChild;
                             break;
@@ -2934,6 +2947,10 @@ namespace AssetStudio
                         }
                     }
                 }
+                if (m_GameObject != null && m_GameObject.m_MeshFilter == null)
+                {
+                    HydrateGameObjectComponents(m_GameObject);
+                }
                 if (m_GameObject?.m_MeshFilter != null)
                 {
                     if (!m_GameObject.m_MeshFilter.m_Mesh.TryGet(out var m_Mesh))
@@ -3450,6 +3467,64 @@ namespace AssetStudio
             CreateBonePathHash(top);
         }
 
+        private static void HydrateGameObjectComponents(GameObject go)
+        {
+            if (go?.m_Components == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < go.m_Components.Length; i++)
+            {
+                var compPtr = go.m_Components[i];
+                if (compPtr == null || compPtr.IsNull)
+                {
+                    continue;
+                }
+
+                Component? comp = null;
+                if (!compPtr.TryGet(out comp) && go.assetsFile?.assetsManager != null)
+                {
+                    var files = SnapshotAssetsFiles(go.assetsFile.assetsManager);
+                    for (int f = 0; f < files.Length; f++)
+                    {
+                        if (files[f].TryGetObject(compPtr.m_PathID, out var obj) && obj is Component foundComp)
+                        {
+                            comp = foundComp;
+                            break;
+                        }
+                    }
+                }
+
+                if (comp == null)
+                {
+                    continue;
+                }
+
+                switch (comp)
+                {
+                    case Transform tr when go.m_Transform == null:
+                        go.m_Transform = tr;
+                        break;
+                    case MeshRenderer mr when go.m_MeshRenderer == null:
+                        go.m_MeshRenderer = mr;
+                        break;
+                    case MeshFilter mf when go.m_MeshFilter == null:
+                        go.m_MeshFilter = mf;
+                        break;
+                    case SkinnedMeshRenderer smr when go.m_SkinnedMeshRenderer == null:
+                        go.m_SkinnedMeshRenderer = smr;
+                        break;
+                    case Animator anim when go.m_Animator == null:
+                        go.m_Animator = anim;
+                        break;
+                    case Animation legacyAnim when go.m_Animation == null:
+                        go.m_Animation = legacyAnim;
+                        break;
+                }
+            }
+        }
+
         private static void HydrateGameObjectHierarchy(GameObject rootGameObject)
         {
             if (rootGameObject == null)
@@ -3469,58 +3544,7 @@ namespace AssetStudio
                     continue;
                 }
 
-                if (go.m_Components != null)
-                {
-                    for (int i = 0; i < go.m_Components.Length; i++)
-                    {
-                        var compPtr = go.m_Components[i];
-                        if (compPtr == null || compPtr.IsNull)
-                        {
-                            continue;
-                        }
-
-                        Component? comp = null;
-                        if (!compPtr.TryGet(out comp) && go.assetsFile?.assetsManager != null)
-                        {
-                            var files = SnapshotAssetsFiles(go.assetsFile.assetsManager);
-                            for (int f = 0; f < files.Length; f++)
-                            {
-                                if (files[f].TryGetObject(compPtr.m_PathID, out var obj) && obj is Component foundComp)
-                                {
-                                    comp = foundComp;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (comp == null)
-                        {
-                            continue;
-                        }
-
-                        switch (comp)
-                        {
-                            case Transform tr when go.m_Transform == null:
-                                go.m_Transform = tr;
-                                break;
-                            case MeshRenderer mr when go.m_MeshRenderer == null:
-                                go.m_MeshRenderer = mr;
-                                break;
-                            case MeshFilter mf when go.m_MeshFilter == null:
-                                go.m_MeshFilter = mf;
-                                break;
-                            case SkinnedMeshRenderer smr when go.m_SkinnedMeshRenderer == null:
-                                go.m_SkinnedMeshRenderer = smr;
-                                break;
-                            case Animator anim when go.m_Animator == null:
-                                go.m_Animator = anim;
-                                break;
-                            case Animation legacyAnim when go.m_Animation == null:
-                                go.m_Animation = legacyAnim;
-                                break;
-                        }
-                    }
-                }
+                HydrateGameObjectComponents(go);
 
                 if (go.m_Transform?.m_Children != null)
                 {

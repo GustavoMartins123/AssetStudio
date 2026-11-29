@@ -395,8 +395,8 @@ namespace AssetStudio
 
             for (int f = 0; f < filesSnapshot.Count; f++)
             {
-                var objects = filesSnapshot[f].Objects;
-                for (int i = 0; i < objects.Count; i++)
+                var objects = filesSnapshot[f].SnapshotObjects();
+                for (int i = 0; i < objects.Length; i++)
                 {
                     if (objects[i] is not Material mat || mat.m_SavedProperties?.m_TexEnvs == null)
                     {

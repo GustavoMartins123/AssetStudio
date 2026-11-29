@@ -67,7 +67,7 @@ namespace AssetStudio.Live2D
             Directory.CreateDirectory(outputRoot);
 
             var containers = BuildContainerMap(assetsFiles);
-            var allObjects = assetsFiles.SelectMany(f => f.Objects).ToList();
+            var allObjects = assetsFiles.SelectMany(f => f.SnapshotObjects()).ToList();
             var mocCandidates = DiscoverMoc3Models(allObjects, containers);
 
             var summaries = new List<Live2DModelExportSummary>();
@@ -534,7 +534,7 @@ namespace AssetStudio.Live2D
             var map = new Dictionary<Object, string>();
             foreach (var sf in files)
             {
-                foreach (var ab in sf.Objects.OfType<AssetBundle>())
+                foreach (var ab in sf.SnapshotObjects().OfType<AssetBundle>())
                 {
                     foreach (var kv in ab.m_Container)
                     {

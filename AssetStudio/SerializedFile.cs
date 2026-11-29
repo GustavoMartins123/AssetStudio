@@ -641,6 +641,24 @@ namespace AssetStudio
             }
         }
 
+        public Object[] SnapshotObjects()
+        {
+            if (Objects == null)
+            {
+                return Array.Empty<Object>();
+            }
+
+            if (objectCollectionLock == null)
+            {
+                return Objects.ToArray();
+            }
+
+            lock (objectCollectionLock)
+            {
+                return Objects.ToArray();
+            }
+        }
+
         public bool IsVersionStripped => unityVersion == strippedVersion;
 
         [GeneratedRegex(@"\A[0-9]+\.[0-9]+\.[0-9]+(?:[abfp][0-9]+)?\z", RegexOptions.CultureInvariant)]

@@ -1077,9 +1077,9 @@ namespace AssetStudio
                 int bestOverlap = 0;
                 Avatar? bestByName = null;
 
-                foreach (var sf in go.assetsFile.assetsManager.assetsFileList)
+                foreach (var sf in SnapshotAssetsFiles(go.assetsFile.assetsManager))
                 {
-                    foreach (var obj in sf.Objects)
+                    foreach (var obj in sf.SnapshotObjects())
                     {
                         if (obj is not Avatar candidate)
                         {

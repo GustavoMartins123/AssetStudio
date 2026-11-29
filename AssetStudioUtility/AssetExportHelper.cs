@@ -699,31 +699,47 @@ TextureImporter:
         public static Dictionary<uint, string> BuildBonePathHash(List<SerializedFile> assetsFileList)
         {
             var bonePathHash = new Dictionary<uint, string>();
-            foreach (var assetsFile in assetsFileList)
+            if (assetsFileList == null || assetsFileList.Count == 0)
             {
-                foreach (var obj in assetsFile.Objects)
+                return bonePathHash;
+            }
+
+            foreach (var assetsFile in SnapshotSerializedFiles(assetsFileList))
+            {
+                var objectsSnapshot = assetsFile.SnapshotObjects();
+                for (int i = 0; i < objectsSnapshot.Length; i++)
                 {
-                    if (obj is Transform transform)
-                    {
-                        var path = GetTransformPath(transform);
-                        if (!string.IsNullOrEmpty(path))
-                        {
-                            AddPathToHash(bonePathHash, path);
-                        }
-                    }
-                    else if (obj is Avatar avatar && avatar.m_TOS != null)
-                    {
-                        foreach (var pair in avatar.m_TOS)
-                        {
-                            if (!string.IsNullOrEmpty(pair.Value))
-                            {
-                                bonePathHash[pair.Key] = pair.Value;
-                            }
-                        }
-                    }
+                    CollectBonePathHash(objectsSnapshot[i], bonePathHash);
                 }
             }
             return bonePathHash;
+        }
+
+        public static void CollectBonePathHash(Object? obj, Dictionary<uint, string> bonePathHash)
+        {
+            if (obj == null || bonePathHash == null)
+            {
+                return;
+            }
+
+            if (obj is Transform transform)
+            {
+                var path = GetTransformPath(transform);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    AddPathToHash(bonePathHash, path);
+                }
+            }
+            else if (obj is Avatar avatar && avatar.m_TOS != null)
+            {
+                foreach (var pair in avatar.m_TOS)
+                {
+                    if (!string.IsNullOrEmpty(pair.Value))
+                    {
+                        bonePathHash[pair.Key] = pair.Value;
+                    }
+                }
+            }
         }
 
         private static string GetTransformPath(Transform transform)
@@ -771,31 +787,61 @@ TextureImporter:
         public static Dictionary<uint, string> BuildMorphChannelNames(List<SerializedFile> assetsFileList)
         {
             var morphChannelNames = new Dictionary<uint, string>();
-            foreach (var assetsFile in assetsFileList)
+            if (assetsFileList == null || assetsFileList.Count == 0)
             {
-                foreach (var obj in assetsFile.Objects)
+                return morphChannelNames;
+            }
+
+            foreach (var assetsFile in SnapshotSerializedFiles(assetsFileList))
+            {
+                var objectsSnapshot = assetsFile.SnapshotObjects();
+                for (int i = 0; i < objectsSnapshot.Length; i++)
                 {
-                    if (obj is Mesh mesh && mesh.m_Shapes?.channels != null)
-                    {
-                        foreach (var channel in mesh.m_Shapes.channels)
-                        {
-                            if (!string.IsNullOrEmpty(channel.name))
-                            {
-                                var blendShapeName = channel.name.StartsWith("blendShape.", StringComparison.OrdinalIgnoreCase)
-                                    ? channel.name
-                                    : "blendShape." + channel.name;
-                                if (channel.nameHash != 0)
-                                {
-                                    morphChannelNames[channel.nameHash] = blendShapeName;
-                                }
-                                morphChannelNames[ComputeUnityCrc32(channel.name)] = blendShapeName;
-                                morphChannelNames[ComputeUnityCrc32(blendShapeName)] = blendShapeName;
-                            }
-                        }
-                    }
+                    CollectMorphChannelNames(objectsSnapshot[i], morphChannelNames);
                 }
             }
             return morphChannelNames;
+        }
+
+        public static void CollectMorphChannelNames(Object? obj, Dictionary<uint, string> morphChannelNames)
+        {
+            if (obj is Mesh mesh && mesh.m_Shapes?.channels != null && morphChannelNames != null)
+            {
+                foreach (var channel in mesh.m_Shapes.channels)
+                {
+                    if (!string.IsNullOrEmpty(channel.name))
+                    {
+                        var blendShapeName = channel.name.StartsWith("blendShape.", StringComparison.OrdinalIgnoreCase)
+                            ? channel.name
+                            : "blendShape." + channel.name;
+                        if (channel.nameHash != 0)
+                        {
+                            morphChannelNames[channel.nameHash] = blendShapeName;
+                        }
+                        morphChannelNames[ComputeUnityCrc32(channel.name)] = blendShapeName;
+                        morphChannelNames[ComputeUnityCrc32(blendShapeName)] = blendShapeName;
+                    }
+                }
+            }
+        }
+
+        private static SerializedFile[] SnapshotSerializedFiles(List<SerializedFile> assetsFileList)
+        {
+            if (assetsFileList.Count == 0)
+            {
+                return Array.Empty<SerializedFile>();
+            }
+
+            var manager = assetsFileList[0]?.assetsManager;
+            if (manager != null)
+            {
+                lock (manager.loadLock)
+                {
+                    return assetsFileList.ToArray();
+                }
+            }
+
+            return assetsFileList.ToArray();
         }
 
         private static uint ComputeUnityCrc32(string text)

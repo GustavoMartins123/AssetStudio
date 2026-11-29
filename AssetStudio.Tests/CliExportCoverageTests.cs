@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using AssetStudio.CLI;
 using Xunit;
 
@@ -166,9 +168,148 @@ namespace AssetStudio.Tests
             Assert.True(File.Exists(Path.Combine(temp.Path, "Shader", "Fixture_Unlit.shader")));
             Assert.Contains("Material:", File.ReadAllText(Path.Combine(temp.Path, "Material", "fixture_mat.mat")), StringComparison.Ordinal);
             Assert.Contains("AnimatorController:", File.ReadAllText(Path.Combine(temp.Path, "AnimatorController", "fixture_ctrl.controller")), StringComparison.Ordinal);
-            Assert.Equal("glTF"u8.ToArray(), File.ReadAllBytes(Path.Combine(temp.Path, "Animator", "FixtureRoot.glb")).Take(4).ToArray());
+            var fixtureGlbBytes = File.ReadAllBytes(Path.Combine(temp.Path, "Animator", "FixtureRoot.glb"));
+            Assert.Equal("glTF"u8.ToArray(), fixtureGlbBytes.Take(4).ToArray());
+            var fixtureGlbJson = ReadGlbJsonChunk(fixtureGlbBytes);
+            Assert.Contains("\"meshes\"", fixtureGlbJson, StringComparison.Ordinal);
+            Assert.Contains("\"child\"", fixtureGlbJson, StringComparison.Ordinal);
             Assert.Contains("path: child", File.ReadAllText(Path.Combine(temp.Path, "AnimationClip", "fixture_move.anim")), StringComparison.Ordinal);
             Assert.Contains("\"title\": \"fixture data\"", File.ReadAllText(Path.Combine(temp.Path, "MonoBehaviour", "fixture_data.json")), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void ModelConverter_InLazyMode_HydratesAnimatorAndGameObjectHierarchies()
+        {
+            var bundle = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");
+
+            // 1. Animator-only lazy resolution (matches CLI `export --type Animator` and GUI lazy export)
+            var animatorManager = new AssetsManager { LazyLoading = true };
+            animatorManager.LoadFiles(bundle);
+            var animatorHandle = Assert.Single(animatorManager.ProjectIndex.GetHandles(), h => h.Type == ClassIDType.Animator);
+            var animator = Assert.IsType<Animator>(animatorManager.ResolveHandle(animatorHandle));
+
+            var animatorConverter = new ModelConverter(animator, ImageFormat.Png);
+            Assert.NotEmpty(animatorConverter.MeshList);
+            Assert.True(animatorConverter.RootFrame.Count > 0, "Expected hydrated child frames under lazy Animator root.");
+
+            using var temp = new TempDir();
+            var glbPath = Path.Combine(temp.Path, "lazy_animator.glb");
+            ModelExporter.ExportGltfWithStats(glbPath, animatorConverter, binary: true, skins: true, animation: false, blendShape: true, scaleFactor: 1f);
+            var glbJson = ReadGlbJsonChunk(File.ReadAllBytes(glbPath));
+            Assert.Contains("\"meshes\"", glbJson, StringComparison.Ordinal);
+            Assert.Contains("\"FixtureRoot\"", glbJson, StringComparison.Ordinal);
+
+            // 2. Single GameObject and merged GameObject-list lazy constructors
+            var goManager = new AssetsManager { LazyLoading = true };
+            goManager.LoadFiles(bundle);
+            var rootGoHandle = Assert.Single(goManager.ProjectIndex.GetHandles(), h => h.Type == ClassIDType.GameObject && h.Name == "FixtureRoot");
+            var rootGo = Assert.IsType<GameObject>(goManager.ResolveHandle(rootGoHandle));
+            Assert.Null(rootGo.m_Transform); // confirm not pre-hydrated before ModelConverter runs
+
+            var singleGoConverter = new ModelConverter(rootGo, ImageFormat.Png);
+            Assert.NotEmpty(singleGoConverter.MeshList);
+
+            var listManager = new AssetsManager { LazyLoading = true };
+            listManager.LoadFiles(bundle);
+            var listRootHandle = Assert.Single(listManager.ProjectIndex.GetHandles(), h => h.Type == ClassIDType.GameObject && h.Name == "FixtureRoot");
+            var listRootGo = Assert.IsType<GameObject>(listManager.ResolveHandle(listRootHandle));
+
+            var mergedConverter = new ModelConverter("Merged", new List<GameObject> { listRootGo }, ImageFormat.Png);
+            Assert.NotEmpty(mergedConverter.MeshList);
+        }
+
+        [Fact]
+        public void BuildBonePathHash_AndCliAnimationClipExport_SucceedUnderLruEviction()
+        {
+            using var temp = new TempDir();
+            var inputDir = Directory.CreateDirectory(Path.Combine(temp.Path, "input")).FullName;
+            var manyBonesPath = Path.Combine(inputDir, "many_bones.assets");
+
+            // 600 GameObject + 600 Transform pairs (1,200 objects) exceeds the 500-entry AssetLruCache capacity,
+            // forcing AddObject/RemoveObject mutations on SerializedFile.Objects during PPtr.TryGet resolution.
+            const int nodeCount = 600;
+            const int parentIndex = nodeCount - 2;
+            const int childIndex = nodeCount - 1;
+            var objects = new List<(long PathId, int ClassId, byte[] Data, bool IsStripped)>(nodeCount * 2);
+            for (int i = 0; i < nodeCount; i++)
+            {
+                long goId = 1000 + i;
+                long trId = 10000 + i;
+                long fatherTrId = i == childIndex ? 10000 + parentIndex : 0;
+                long[] childTrIds = i == parentIndex ? new[] { 10000L + childIndex } : Array.Empty<long>();
+
+                objects.Add((goId, (int)ClassIDType.GameObject, BuildSyntheticGameObject($"Node_{i}", trId), false));
+                objects.Add((trId, (int)ClassIDType.Transform, BuildSyntheticTransform(goId, fatherTrId, childTrIds), false));
+            }
+            File.WriteAllBytes(manyBonesPath, FormatsAndCliTests.BuildSerializedFileWithObjects("2018.4.36f1", objects.ToArray()));
+
+            // 1. Direct BuildBonePathHash under active LazyLoading + LRU eviction (previously threw Collection was modified)
+            var lazyManager = new AssetsManager { LazyLoading = true };
+            lazyManager.LoadFiles(manyBonesPath);
+            foreach (var trHandle in lazyManager.ProjectIndex.GetHandles().Where(h => h.Type == ClassIDType.Transform))
+            {
+                lazyManager.ResolveHandle(trHandle);
+            }
+
+            var boneHash = AssetExportHelper.BuildBonePathHash(lazyManager.assetsFileList);
+            Assert.NotEmpty(boneHash);
+            Assert.Contains($"Node_{parentIndex}/Node_{childIndex}", boneHash.Values);
+
+            // 2. CLI AnimationClip export combining the 1,200-object file with the real Unity 6000.5 fixture bundle
+            File.Copy(UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture"), Path.Combine(inputDir, "fixture.bundle"));
+            var outputDir = Path.Combine(temp.Path, "out");
+            var (exit, stdout, stderr) = Run("export", inputDir, "--output", outputDir, "--type", "AnimationClip");
+
+            Assert.True(exit == CliRunner.ExitSuccess, stderr);
+            Assert.DoesNotContain("Collection was modified", stderr, StringComparison.Ordinal);
+            Assert.Contains("Export complete: 1 exported, 0 skipped.", stdout, StringComparison.Ordinal);
+            Assert.Contains("path: child", File.ReadAllText(Path.Combine(outputDir, "AnimationClip", "fixture_move.anim")), StringComparison.Ordinal);
+        }
+
+        private static string ReadGlbJsonChunk(byte[] glbBytes)
+        {
+            Assert.True(glbBytes.Length >= 20, $"GLB too small ({glbBytes.Length} bytes).");
+            int jsonChunkLength = BitConverter.ToInt32(glbBytes, 12);
+            Assert.True(jsonChunkLength > 0 && 20 + jsonChunkLength <= glbBytes.Length);
+            return Encoding.UTF8.GetString(glbBytes, 20, jsonChunkLength);
+        }
+
+        private static byte[] BuildSyntheticGameObject(string name, long transformPathId)
+        {
+            using var ms = new MemoryStream();
+            using var writer = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+            writer.Write(1); // m_Component.size
+            writer.Write(0); // m_FileID
+            writer.Write(transformPathId);
+            writer.Write(0); // m_Layer
+            var nameBytes = Encoding.UTF8.GetBytes(name);
+            writer.Write(nameBytes.Length);
+            writer.Write(nameBytes);
+            int pad = (4 - (nameBytes.Length % 4)) % 4;
+            for (int i = 0; i < pad; i++) writer.Write((byte)0);
+            writer.Write((ushort)0); // m_Tag
+            writer.Write((byte)1);   // m_IsActive
+            return ms.ToArray();
+        }
+
+        private static byte[] BuildSyntheticTransform(long gameObjectPathId, long fatherTransformPathId, long[] childTransformPathIds)
+        {
+            using var ms = new MemoryStream();
+            using var writer = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+            writer.Write(0); // m_GameObject.m_FileID
+            writer.Write(gameObjectPathId);
+            writer.Write(0f); writer.Write(0f); writer.Write(0f); writer.Write(1f); // m_LocalRotation
+            writer.Write(0f); writer.Write(0f); writer.Write(0f);                   // m_LocalPosition
+            writer.Write(1f); writer.Write(1f); writer.Write(1f);                   // m_LocalScale
+            writer.Write(childTransformPathIds.Length);
+            foreach (var childId in childTransformPathIds)
+            {
+                writer.Write(0);
+                writer.Write(childId);
+            }
+            writer.Write(0); // m_Father.m_FileID
+            writer.Write(fatherTransformPathId);
+            return ms.ToArray();
         }
 
         private static (int Exit, string Stdout, string Stderr) Run(params string[] args)
