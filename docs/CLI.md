@@ -2,7 +2,7 @@
 
 `AssetStudio.CLI` reads the same Unity files as the GUI, without a window. Use it to inventory a game folder, look at one asset, or export many assets from a script.
 
-> **Availability:** `AssetStudio.CLI` is packaged in GitHub Releases starting with `v0.20.1` as `AssetStudio.CLI-win-x64-<version>.zip` and `AssetStudio.CLI-linux-x64-<version>.tar.gz`. You can also build it from source (see below).
+> **Availability:** `AssetStudio.CLI` is packaged in GitHub Releases as self-contained archives for Windows x64 (`AssetStudio.CLI-win-x64-<version>.zip`) and Linux x64 (`AssetStudio.CLI-linux-x64-<version>.tar.gz`), plus framework-dependent .NET 10 archives for macOS (`osx-arm64`, `osx-x64`), Linux ARM64 (`linux-arm64`), and Windows ARM64 (`win-arm64`) starting in `v0.21.1`. You can also build it from source (see below).
 
 ## Getting the CLI
 
@@ -35,8 +35,15 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `list <path> [--type <ClassID>] [--filter <text>] [--format text\|json\|jsonl\|csv]` | Lists the assets inside the files. `--type` takes a class name or number (`Texture2D`, `28`). `--filter` matches part of the asset name, container path or serialized file name, ignoring case. |
 | `inspect <path> --path-id <id> [--file <serialized file name>] [--format text\|json]` | Shows one asset: source file, container path, byte range, Unity version and its TypeTree dump. |
 | `export <path> --output <dir> [options]` | Converts and writes assets (see below). |
+| `export-object <path> <mode> --file <sf> --path-id <id> --output <dir>` | GUI-parity single/hierarchy object export: `mipmaps`, `exr`, `tiff`, `atlas`, `raw`, `dump`, `scene-glb`, `merge-glb`, `split-glb`, `prefab`, `unitypackage` (from `v0.21.1`). |
+| `extract-bundle <bundle> --output <dir>` | Decompresses and extracts raw bundle entries to disk (from `v0.21.1`). |
 | `export-live2d <path> --output <dir> [--report <json>]` | Discovers and exports complete Live2D Cubism 3/4/5 models (`.moc3`, `.model3.json`, textures, motions, expressions, physics) with diagnostics (from `v0.21.0`). |
-| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates an edited standalone file or uncompressed UnityFS bundle and an exact `.bak` of its source (from `v0.21.0`). |
+| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates a verified edited standalone file or UnityFS bundle (uncompressed, LZ4, or LZ4HC) and an exact `.bak` of its source (from `v0.21.0`, LZ4/LZ4HC & catalog updates in `v0.21.1`). |
+| `edit-texture <input> <path-id> <image-file> <new-output-directory> [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with optional UnityFS LZ4/LZ4HC repacking and Addressables catalog update (from `v0.21.1`). |
+| `edit-monobehaviour <input> <path-id> <json-file> <new-output-directory> [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields from JSON (from `v0.21.1`). |
+| `edit-mesh <input> <path-id> <glb-or-gltf-file> <new-output-directory> [options]` | Reimports an edited `.glb` / `.gltf` into a verified `Mesh` copy preserving Unity coordinates and submeshes (from `v0.21.1`). |
+| `update-catalog <catalog> <edited-bundle> <new-output-directory>` | Updates Addressables `catalog.json` / `catalog.bin` CRC and bundle size entries for an edited bundle copy (from `v0.21.1`). |
+| `capture-keys <game-dir-or-exe> [options]` | Captures runtime decryption keys from a running game on Windows or Linux. |
 | `--version` | Prints the CLI version and build revision (`release` or `dev+<commit>`). |
 | `--help` | Prints the usage. |
 
@@ -182,7 +189,7 @@ Files go to `<output>/<Type>/<name>.<ext>`. Names are cleaned for the file syste
 
 ### What the CLI does not do (GUI only)
 
-Scene export to `.glb`, Unity project / prefab / `.unitypackage` export, C# project export, build comparison, global search and previews. The CLI also does not load Addressables catalog dependencies or external `.assets` files that sit outside `<path>`.
+Full Unity project export, C# project export, build comparison, global search, and interactive visual/audio/3D/Live2D previews. The CLI also does not automatically load external `.assets` files or Addressables catalog dependencies that sit outside `<path>` unless passed explicitly.
 
 ## Exit codes and stream separation
 

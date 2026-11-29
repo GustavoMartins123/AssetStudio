@@ -9,14 +9,14 @@ Evidence levels used below:
 - **Real games (local)**: checked by hand on installed builds locally. It can't be reproduced by others.
 - **Not verified**: the code may handle it, but nobody has checked.
 
-The table describes release `v0.21.0` (and `main`). Earlier release `v0.20.1` read Unity up to `6000.5`; Unity `7000.0.0a22`, Tuanjie `1.0–1.11.2+`, Nintendo Switch block-linear texture deswizzling, Live2D Cubism 3/4/5 export, modular game variant adapters, and verified `TextAsset` copy editing were introduced in `v0.21.0`.
+The table describes release `v0.21.1` (and `main`). Earlier release `v0.21.0` introduced Unity `7000.0.0a22`, Tuanjie `1.0–1.11.2+`, Nintendo Switch block-linear texture deswizzling, Live2D Cubism 3/4/5 export, modular game variant adapters, and verified `TextAsset` copy editing; `v0.21.1` adds memory-less GPU-instanced full-scene 3D preview with Hi-Z occlusion culling, interactive Live2D GUI preview, Tuanjie ACL/Virtual Geometry decoding, verified `Texture2D` / `MonoBehaviour` / `.glb`-to-`Mesh` copy editing with LZ4/LZ4HC UnityFS repacking and Addressables catalog updates, GUI-parity CLI `export-object` / `extract-bundle` modes, and verified macOS/ARM64 CLI release packages.
 
 ## Unity versions
 
 | Unity | Detect | Read | Preview | Export | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | 7000.0 (`7000.0.0a22`, SharedTypeTrees / format 28, UnityFS v9) | validated | validated (shared type trees, registry frames, typed assets) | validated (dynamic font material previews + shared PBR/ShaderLab previews) | validated: textures, audio, text, fonts, meshes, shaders (incl. DXBC disassembly on Windows), animations, MonoBehaviour, GLB | Real Editor fixtures (CI) from `7000.0.0a22` (`StandaloneWindows64`, LZ4) under `AssetStudio.Tests/Fixtures/Unity/7000.0.0a22/` |
-| Tuanjie 1.0–1.11.2+ (`2022.3.*t*`) | validated (incl. UnityCN encryption flag detection) | validated (with TypeTrees & stripped binary layouts) | partial (standard textures/meshes/audio/text) | validated: TextAsset, Texture2D, AudioClip, Mesh, Renderer/SkinnedMeshRenderer, Shader, AnimationClip, Animator/AnimatorController | Real Tuanjie 1.11.2 (`2022.3.62t19`) Editor fixtures (CI: `lz4`, `raw-notypetree`, `protected`) under `AssetStudio.Tests/Fixtures/Tuanjie/2022.3.62t19/` + CI (synthetic). Encrypted UnityCN payloads require a user key/adapter; virtual geometry & ACL clips are skipped/partial. |
+| Tuanjie 1.0–1.11.2+ (`2022.3.*t*`) | validated (incl. UnityCN encryption flag detection) | validated (with TypeTrees & stripped binary layouts, plus ACL clip & Virtual Geometry cluster decoding) | partial (standard textures/meshes/audio/text) | validated: TextAsset, Texture2D, AudioClip, Mesh (incl. Virtual Geometry fallback), Renderer/SkinnedMeshRenderer, Shader, AnimationClip (incl. ACL), Animator/AnimatorController | Real Tuanjie 1.11.2 (`2022.3.62t19`) Editor fixtures (CI: `lz4`, `raw-notypetree`, `protected`) under `AssetStudio.Tests/Fixtures/Tuanjie/2022.3.62t19/` + CI (synthetic). Encrypted UnityCN payloads require a user key/adapter. |
 | 6000.5 (SerializedFile format 23) | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: textures (RGBA32/NPOT pixel-exact, native DXT1/DXT5/BC7/ETC2/ASTC decode), PCM audio & text/fonts byte-exact, sprites/SpriteAtlas, meshes, MonoBehaviour incl. `[SerializeReference]`, shaders, animation, GLB | Real Editor fixtures (CI) from `6000.5.10f1` (Windows & Android, LZ4, LZMA, uncompressed, stripped TypeTrees, extracted `tthm` TypeTrees, Mono player `.resS`/`.resource`) + CI (synthetic) for format 23 layout |
 | 6000.3 (SerializedFile format 22) | validated | validated (byte-exact objects) | partial (real local GUI checks) | validated: same Windows bundle checks + automated Unity Editor `6000.3.18f1` scene/prefab `.unitypackage` roundtrip (`UnityEditorRoundtripTests`) | Real Editor fixtures (CI) from `6000.3.18f1` (Windows LZ4 + Editor import verification baseline) |
 | 6000.4 | validated | expected (same layout as 6000.3 for known classes) | partial (real games local) | partial (scene `.unitypackage` imported in `6000.3.18f1`) | CI (synthetic) for `AnimatorController`/`Shader`/`MeshRenderer` layouts + real games (local); 6000.5 class changes apply only from `6000.5` onward |
@@ -33,14 +33,14 @@ The table describes release `v0.21.0` (and `main`). Earlier release `v0.20.1` re
 | Asset family | Detect | Read | Preview | Export | Evidence & limits |
 | --- | --- | --- | --- | --- | --- |
 | `Texture2D`, `Texture2DArray`, `Cubemap`, `Sprite`, `SpriteAtlas` | validated | validated | validated (channels, mipmaps, 9-slice/pivot) | validated (`png`/`tga`/`jpg`/`bmp`/`webp`, EXR/TIFF for HDR, atlas JSON, Switch block-linear deswizzling) | Real Editor fixtures (CI) + CI (synthetic). Compressed formats (DXT1/DXT5/BC7/ETC2/ASTC/PVRTC) need the native decoder in `x64/` (or `arm64/`). Nintendo Switch block-linear textures (`BuildTarget.Switch`) are deswizzled for RGBA32/BGRA32/RGBA64/Half/Float/BC1–BC7/ASTC with explicit diagnostics on unknown layouts. |
-| Live2D Cubism 3/4/5 (`.moc3`, motions, expressions, physics) | validated | validated | not supported (export only) | validated (`.moc3`, `.model3.json`, PNG textures, `.motion3.json`, `.exp3.json`, `.physics3.json`, optional pose/cdi/userdata) | CI (synthetic) across Cubism 3.0–5.x (`Live2DExporterTests`) in both GUI and CLI (`export-live2d`). Missing components and unverified versions are explicitly reported. |
+| Live2D Cubism 3/4/5 (`.moc3`, motions, expressions, physics) | validated | validated | validated (interactive GUI preview: gaze, pan/zoom, expressions/parameters) | validated (`.moc3`, `.model3.json`, PNG textures, `.motion3.json`, `.exp3.json`, `.physics3.json`, optional pose/cdi/userdata) | CI (synthetic) across Cubism 3.0–5.x (`Live2DExporterTests`, `MajorExpansionsTests`) in both GUI and CLI (`export-live2d`). Missing components and unverified versions are explicitly reported. |
 | `Mesh`, `SkinnedMeshRenderer`, `Avatar`, `Animator` | validated | validated | validated (OpenGL 3D, skeleton, wireframe) | validated (`glb`/`gltf`, binary `fbx`, `obj`, Unity `.unitypackage`) | Real Editor fixtures (CI) + CI (synthetic) + Blender roundtrip (CI) + Unity `6000.3.18f1` FBX/rig import baseline. |
 | `AnimationClip`, `AnimatorController` | validated | validated | validated (3D playback scrubber + Animator Graph) | validated (`.anim`, `.controller`, clip JSON metadata, Graphviz `.dot`) | Real Editor fixtures (CI) + CI (synthetic). Humanoid muscle/retargeting edge cases remain partial. |
 | `AudioClip`, `VideoClip`, `MovieTexture` | validated | validated | validated (FFmpeg playback) | validated (`wav`/`ogg`/native audio, embedded video bytes) | Real Editor fixtures (CI) + CI (synthetic). External FMOD `.bank`, Wwise, CRIWARE not supported. |
 | `Material`, `Shader` | validated | validated | explicit mode indicator: `D3D11 Shader` (Windows Built-in 5.3/2017.4/2018.2/2019.3/2020.3), `PBR Approximation` (cross-platform OpenGL Cook-Torrance GGX for URP, HDRP, Built-in, Shader Graph & custom materials/shader defaults), `Basic Fallback` (empty/unresolved utility materials), or `ShaderLab Text` | partial (ShaderLab disassembly; PBR approximation with explicit per-material diagnostics in glTF; Standard fallback in Unity `.mat`) | Real Editor fixtures (CI) + CI (synthetic headless visual PBR comparison in `ShaderPreviewPbrCoverageTests`). Compiled shader bytecode is not decompiled to original HLSL. |
 | `MonoBehaviour`, `ScriptableObject`, `MonoScript` | validated | validated (with TypeTrees or Managed/dummy DLLs) | validated (tree/JSON viewer + Script viewer) | validated (JSON, full streaming Unity YAML, C# `.sln`/`.csproj`, Ghidra scripts) | Real Editor fixtures (CI) + CI (synthetic) + Unity `6000.3.18f1` roundtrip baseline. IL2CPP outputs stubs (no native body decompilation). |
 | `Terrain`, `TerrainData`, `TerrainLayer` | validated | validated (incl. stripped 5.3–6000.4) | partial (heightmap/mesh via export) | partial (converted mesh `.fbx`/`.glb` + baked splatmap) | CI (synthetic) + real games (local) + Unity `6000.3.18f1` roundtrip baseline. Not exported as native `.asset` terrain. |
-| `GameObject`, `Transform`, `LODGroup`, Colliders, Scenes & Prefabs | validated | validated | validated (Scene Hierarchy + component inspector) | validated (`.glb` instanced scene, `.unity`, `.prefab`, `.unitypackage`, collider `.obj`) | Real Editor fixtures (CI) + CI (synthetic) + Unity `6000.3.18f1` roundtrip (`UnityEditorRoundtripTests`). |
+| `GameObject`, `Transform`, `LODGroup`, Colliders, Scenes & Prefabs | validated | validated | validated (Scene Hierarchy + component inspector + full-scene memory-less 3D PBR preview with Hi-Z occlusion culling) | validated (`.glb` instanced scene, `.unity`, `.prefab`, `.unitypackage`, collider `.obj`) | Real Editor fixtures (CI) + CI (synthetic) + Unity `6000.3.18f1` roundtrip (`UnityEditorRoundtripTests`). |
 | `Font`, `TMP_FontAsset`, `TextAsset` | validated | validated | validated (text, embedded media, font/TMP atlas) | validated (`.ttf`/`.otf`, raw bytes/detected media) | Real Editor fixtures (CI) + CI (synthetic). |
 
 ## How the build was made
@@ -79,16 +79,15 @@ The table describes release `v0.21.0` (and `main`). Earlier release `v0.20.1` re
 
 ## Where AssetStudio runs
 
-The development tree includes a manually triggered CLI portability workflow
-for macOS x64/ARM64 and Windows/Linux ARM64. It builds a framework-dependent
-.NET 10 package on each target, extracts it and checks pixels decoded from a
-BC1 texture. These are experimental CI artifacts. The table below describes
-the official release.
+Starting in `v0.21.1`, GitHub Releases also publish verified framework-dependent
+.NET 10 `AssetStudio.CLI` archives for macOS x64/ARM64 and Windows/Linux ARM64
+(each built, extracted, and verified against BC1 native texture decoding in CI).
+The table below describes the official release.
 
-| | Windows x64 | Linux x64 | Windows x86 | macOS, ARM64 |
+| | Windows x64 | Linux x64 | Windows x86 | macOS x64/ARM64, Linux/Win ARM64 |
 | --- | --- | --- | --- | --- |
 | GUI (`AssetStudio.Avalonia`) | released | released (`.AppImage`, `.deb`, `.tar.gz`) | can be built (`publish-windows.ps1 -Platform x86`), not released, not verified | not released, not verified |
-| CLI (`AssetStudio.CLI`) | released (`.zip`) | released (`.tar.gz`) | not verified | not verified |
+| CLI (`AssetStudio.CLI`) | released (`.zip`, self-contained) | released (`.tar.gz`, self-contained) | not verified | released (`.tar.gz`, framework-dependent .NET 10) |
 | 3D model preview (OpenGL) | yes | yes | not verified | – |
 | Shader and material visual preview | Direct3D 11 (Built-in) + OpenGL PBR Approximation (URP, HDRP, Shader Graph, Custom) | OpenGL PBR Approximation (URP, HDRP, Built-in, Shader Graph, Custom) + ShaderLab Text for utility shaders | not verified | – |
 | Audio and video preview | yes | yes (FFmpeg libraries bundled in the package) | not verified | – |
