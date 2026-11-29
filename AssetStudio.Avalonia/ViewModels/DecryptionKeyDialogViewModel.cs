@@ -785,8 +785,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private static readonly HashSet<string> SkippedSampleExtensions = new(StringComparer.OrdinalIgnoreCase)
         {
             ".exe", ".dll", ".pdb", ".so", ".dylib", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ico", ".webp", ".svg",
-            ".txt", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".log", ".meta", ".cs", ".h", ".cpp",
-            ".shader", ".hlsl", ".cginc", ".ttf", ".otf", ".wav", ".mp3", ".ogg", ".mp4", ".webm", ".db", ".db-wal", ".db-shm"
+            ".txt", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".config", ".info", ".log", ".meta", ".cs", ".h", ".cpp",
+            ".shader", ".hlsl", ".cginc", ".ttf", ".otf", ".wav", ".mp3", ".ogg", ".mp4", ".webm", ".db", ".db-wal", ".db-shm",
+            ".ress", ".resource"
         };
 
         private void CollectInitialCaptureCandidates()
@@ -819,7 +820,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     blockAligned.Add(path);
                 }
-                else
+                else if (IsMinimumSizedSampleFile(path))
                 {
                     others.Add(path);
                 }
@@ -836,7 +837,14 @@ namespace AssetStudio.Avalonia.ViewModels
                 var found = TryFindEncryptedSampleFileInDirectory(_context.ProjectRoot);
                 if (!string.IsNullOrWhiteSpace(found) && seen.Add(found))
                 {
-                    _captureCandidateFiles.Insert(0, found);
+                    if (_captureCandidateFiles.Count == 0 || IsBlockAlignedSampleFile(found))
+                    {
+                        _captureCandidateFiles.Insert(0, found);
+                    }
+                    else
+                    {
+                        _captureCandidateFiles.Add(found);
+                    }
                 }
             }
         }
@@ -847,6 +855,18 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 var length = new FileInfo(path).Length;
                 return length >= 64 && length % 16 == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsMinimumSizedSampleFile(string path)
+        {
+            try
+            {
+                return new FileInfo(path).Length >= 64;
             }
             catch
             {
@@ -907,7 +927,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
-            failureReason = "The selected executable could not be paired with a 16-byte-aligned encrypted bundle (required for runtime key capture).";
+            failureReason = "The selected executable could not be paired with an encrypted bundle (>= 64 bytes) for runtime key capture.";
             return null;
         }
 
@@ -990,6 +1010,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         continue;
                     }
 
+                    string? unalignedFallback = null;
                     foreach (var file in Directory.EnumerateFiles(searchRoot, "*", new EnumerationOptions
                     {
                         RecurseSubdirectories = true,
@@ -1007,10 +1028,20 @@ namespace AssetStudio.Avalonia.ViewModels
                             continue;
                         }
 
-                        if (LooksLikeEncryptedBundleCandidate(file))
+                        if (LooksLikeEncryptedBundleCandidate(file, out bool isBlockAligned))
                         {
-                            return file;
+                            if (isBlockAligned)
+                            {
+                                return file;
+                            }
+
+                            unalignedFallback ??= file;
                         }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(unalignedFallback))
+                    {
+                        return unalignedFallback;
                     }
                 }
             }
@@ -1022,16 +1053,19 @@ namespace AssetStudio.Avalonia.ViewModels
             return null;
         }
 
-        private static bool LooksLikeEncryptedBundleCandidate(string path)
+        private static bool LooksLikeEncryptedBundleCandidate(string path, out bool isBlockAligned)
         {
+            isBlockAligned = false;
             try
             {
                 using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 long length = stream.Length;
-                if (length < 64 || length % 16 != 0)
+                if (length < 64)
                 {
                     return false;
                 }
+
+                isBlockAligned = length % 16 == 0;
 
                 Span<byte> header = stackalloc byte[512];
                 int read = 0;

@@ -1,6 +1,8 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -40,7 +42,17 @@ namespace AssetStudio
     internal static class ProcessMemoryReader
     {
         private const uint ProcessQueryInformation = 0x0400;
+        private const uint ProcessQueryLimitedInformation = 0x1000;
         private const uint ProcessVmRead = 0x0010;
+        private const uint StillActive = 259;
+
+        internal const int WindowsErrorAccessDenied = 5;
+        internal const int WindowsErrorInvalidHandle = 6;
+        internal const int WindowsErrorInvalidParameter = 87;
+        internal const int LinuxErrorPerm = 1;
+        internal const int LinuxErrorNoEnt = 2;
+        internal const int LinuxErrorSrch = 3;
+        internal const int LinuxErrorAcces = 13;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MemoryBasicInformation
@@ -60,12 +72,122 @@ namespace AssetStudio
         private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr bytesRead);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern int VirtualQueryEx(IntPtr process, IntPtr address, out MemoryBasicInformation info, IntPtr length);
 
         public static bool IsSupported => OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
+
+        public static bool IsProcessExitedError(int nativeErrorCode, bool? isWindows = null)
+        {
+            bool windows = isWindows ?? OperatingSystem.IsWindows();
+            return windows
+                ? nativeErrorCode is WindowsErrorInvalidParameter or WindowsErrorInvalidHandle
+                : nativeErrorCode is LinuxErrorSrch or LinuxErrorNoEnt;
+        }
+
+        public static bool IsAccessDeniedError(int nativeErrorCode, bool? isWindows = null)
+        {
+            bool windows = isWindows ?? OperatingSystem.IsWindows();
+            return windows
+                ? nativeErrorCode == WindowsErrorAccessDenied
+                : nativeErrorCode is LinuxErrorAcces or LinuxErrorPerm;
+        }
+
+        public static bool IsProcessAlive(int processId)
+        {
+            if (processId <= 0)
+            {
+                return false;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+                if (handle != IntPtr.Zero)
+                {
+                    try
+                    {
+                        return GetExitCodeProcess(handle, out uint exitCode) && exitCode == StillActive;
+                    }
+                    finally
+                    {
+                        CloseHandle(handle);
+                    }
+                }
+
+                int error = Marshal.GetLastWin32Error();
+                if (error == WindowsErrorInvalidParameter)
+                {
+                    return false;
+                }
+
+                if (error == WindowsErrorAccessDenied)
+                {
+                    return true;
+                }
+
+                try
+                {
+                    using Process process = Process.GetProcessById(processId);
+                    return !process.HasExited;
+                }
+                catch (ArgumentException)
+                {
+                    return false;
+                }
+                catch (InvalidOperationException)
+                {
+                    return false;
+                }
+                catch (Win32Exception ex)
+                {
+                    return ex.NativeErrorCode == WindowsErrorAccessDenied;
+                }
+            }
+
+            if (OperatingSystem.IsLinux())
+            {
+                string procDir = $"/proc/{processId}";
+                if (!Directory.Exists(procDir))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    string stat = File.ReadAllText($"{procDir}/stat");
+                    int closeParen = stat.LastIndexOf(')');
+                    if (closeParen >= 0 && closeParen + 2 < stat.Length)
+                    {
+                        char state = stat[closeParen + 2];
+                        if (state is 'Z' or 'X' or 'x')
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return false;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return Directory.Exists(procDir);
+                }
+            }
+
+            return false;
+        }
 
         public static ProcessMemoryHandle? Open(int processId, out int errorCode)
         {
@@ -79,45 +201,84 @@ namespace AssetStudio
 
             if (!OperatingSystem.IsLinux())
             {
-                errorCode = 1;
+                errorCode = LinuxErrorPerm;
+                return null;
+            }
+
+            string procDir = $"/proc/{processId}";
+            if (!Directory.Exists(procDir))
+            {
+                errorCode = LinuxErrorSrch;
                 return null;
             }
 
             try
             {
-                const int PermissionError = 13;
-                errorCode = PermissionError;
-                var stream = new FileStream($"/proc/{processId}/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.None);
-                if (!CanReadMemory(stream, processId))
+                var stream = new FileStream($"{procDir}/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.None);
+                if (!CanReadMemory(stream, processId, out int readError))
                 {
                     stream.Dispose();
+                    errorCode = readError;
                     return null;
                 }
 
+                errorCode = 0;
                 return ProcessMemoryHandle.FromStream(processId, stream);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
+                errorCode = LinuxErrorSrch;
+                return null;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                errorCode = LinuxErrorAcces;
+                return null;
+            }
+            catch (IOException)
+            {
+                errorCode = Directory.Exists(procDir) ? LinuxErrorAcces : LinuxErrorSrch;
                 return null;
             }
         }
 
-        private static bool CanReadMemory(FileStream stream, int processId)
+        private static bool CanReadMemory(FileStream stream, int processId, out int errorCode)
         {
+            errorCode = 0;
+            string procDir = $"/proc/{processId}";
             try
             {
-                string? first = new StreamReader($"/proc/{processId}/maps").ReadLine();
+                using var reader = new StreamReader($"{procDir}/maps");
+                string? first = reader.ReadLine();
                 if (first == null || !TryParseRange(first, out long start, out _))
                 {
+                    errorCode = Directory.Exists(procDir) ? LinuxErrorAcces : LinuxErrorSrch;
                     return false;
                 }
 
                 Span<byte> probe = stackalloc byte[1];
                 stream.Seek(start, SeekOrigin.Begin);
-                return stream.Read(probe) == 1;
+                if (stream.Read(probe) == 1)
+                {
+                    return true;
+                }
+
+                errorCode = Directory.Exists(procDir) ? LinuxErrorAcces : LinuxErrorSrch;
+                return false;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
+                errorCode = LinuxErrorSrch;
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                errorCode = LinuxErrorAcces;
+                return false;
+            }
+            catch (Exception ex) when (ex is IOException or NotSupportedException)
+            {
+                errorCode = Directory.Exists(procDir) ? LinuxErrorAcces : LinuxErrorSrch;
                 return false;
             }
         }

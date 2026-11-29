@@ -294,12 +294,14 @@ public sealed record Scene3DFilterOptions(
     bool ShowTriggers,
     bool ShowInactiveObjects,
     bool EnableFrustumCulling,
-    IReadOnlySet<int>? VisibleLayers);
+    IReadOnlySet<int>? VisibleLayers,
+    bool EnableOcclusionCulling = true);
 
 public sealed record Scene3DVisibilityResult(
     IReadOnlyList<Scene3DRenderItem> VisibleItems,
     int CulledByFrustumCount,
-    int CulledByFilterCount);
+    int CulledByFilterCount,
+    int CulledByOcclusionCount = 0);
 
 /// <summary>
 /// Builds a GPU-instanced full-scene 3D preview graph reusing SceneGlbExporter/ModelConverter's exact
@@ -1105,6 +1107,52 @@ public static class Scene3DSceneBuilder
         }
 
         return new Scene3DVisibilityResult(visible, culledFrustum, culledFilter);
+    }
+
+    public static Scene3DVisibilityResult EvaluateVisibility(
+        IReadOnlyList<Scene3DRenderItem> items,
+        Scene3DFilterOptions filters,
+        ViewFrustum? frustum,
+        Scene3DOcclusionCuller? occlusionCuller,
+        IReadOnlyList<Scene3DOccluderMesh?>? occluderMeshes,
+        in Matrix4x4 viewProj,
+        System.Numerics.Vector3 cameraPos,
+        float nearPlane,
+        float viewportWidth,
+        float viewportHeight,
+        bool[]? textureHasAlpha = null)
+    {
+        var baseResult = EvaluateVisibility(items, filters, frustum);
+        if (!filters.EnableOcclusionCulling || occlusionCuller == null || baseResult.VisibleItems.Count == 0)
+        {
+            return baseResult;
+        }
+
+        var candidates = baseResult.VisibleItems;
+        occlusionCuller.BeginFrame(viewProj, cameraPos, nearPlane, viewportWidth, viewportHeight);
+        if (occluderMeshes != null && occluderMeshes.Count > 0)
+        {
+            occlusionCuller.RasterizeOccluders(candidates, occluderMeshes, textureHasAlpha);
+        }
+
+        var finalVisible = new List<Scene3DRenderItem>(candidates.Count);
+        int culledOcclusion = 0;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var item = candidates[i];
+            if (occlusionCuller.IsOccluded(item, enableSmallFeatureCulling: true))
+            {
+                culledOcclusion++;
+                continue;
+            }
+            finalVisible.Add(item);
+        }
+
+        return new Scene3DVisibilityResult(
+            finalVisible,
+            baseResult.CulledByFrustumCount,
+            baseResult.CulledByFilterCount,
+            culledOcclusion);
     }
 
     public static bool PassesFilter(Scene3DRenderItem item, Scene3DFilterOptions filters)

@@ -55,6 +55,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private string _sceneTitle = string.Empty;
     private bool _isFreeCameraEnabled = true;
     private bool _enableFrustumCulling = true;
+    private bool _enableOcclusionCulling = true;
     private bool _showRenderers = true;
     private bool _showColliders;
     private bool _showTriggers = true;
@@ -63,6 +64,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private int _totalItemCount;
     private int _visibleItemCount;
     private int _culledByFrustumCount;
+    private int _culledByOcclusionCount;
     private int _culledByFilterCount;
     private string _cameraPositionText = "Pos: (0.0, 0.0, 0.0)";
     private Scene3DPreviewSnapshot? _currentSnapshot;
@@ -206,6 +208,18 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
+    public bool EnableOcclusionCulling
+    {
+        get => _enableOcclusionCulling;
+        set
+        {
+            if (SetProperty(ref _enableOcclusionCulling, value))
+            {
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
     public bool ShowRenderers
     {
         get => _showRenderers;
@@ -300,6 +314,16 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
+    public int CulledByOcclusionCount
+    {
+        get => _culledByOcclusionCount;
+        private set
+        {
+            if (SetProperty(ref _culledByOcclusionCount, value))
+                OnPropertyChanged(nameof(StatsSummaryText));
+        }
+    }
+
     public int CulledByFilterCount
     {
         get => _culledByFilterCount;
@@ -312,7 +336,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public string StatsSummaryText => string.Create(
         CultureInfo.InvariantCulture,
-        $"Visible: {_visibleItemCount}/{_totalItemCount} | Frustum culled: {_culledByFrustumCount} | Filtered: {_culledByFilterCount}");
+        $"Visible: {_visibleItemCount}/{_totalItemCount} | Frustum: {_culledByFrustumCount} | Occluded: {_culledByOcclusionCount} | Filtered: {_culledByFilterCount}");
 
     public string CameraPositionText
     {
@@ -328,6 +352,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         TotalItemCount = snapshot.Items.Count;
         VisibleItemCount = snapshot.Items.Count;
         CulledByFrustumCount = 0;
+        CulledByOcclusionCount = 0;
         CulledByFilterCount = 0;
 
         var layerItems = snapshot.Layers
@@ -347,6 +372,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         TotalItemCount = 0;
         VisibleItemCount = 0;
         CulledByFrustumCount = 0;
+        CulledByOcclusionCount = 0;
         CulledByFilterCount = 0;
         LayerFilters.Clear();
         IsLoading = false;
@@ -373,27 +399,32 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             ShowTriggers: ShowTriggers,
             ShowInactiveObjects: ShowInactiveObjects,
             EnableFrustumCulling: EnableFrustumCulling,
-            VisibleLayers: visibleLayers);
+            VisibleLayers: visibleLayers,
+            EnableOcclusionCulling: EnableOcclusionCulling);
     }
 
     public Scene3DVisibilityResult EvaluateCurrentScene(ViewFrustum? frustum)
     {
         if (_currentSnapshot == null)
         {
-            UpdateTelemetry(0, 0, 0);
-            return new Scene3DVisibilityResult(Array.Empty<Scene3DRenderItem>(), 0, 0);
+            UpdateTelemetry(0, 0, 0, 0);
+            return new Scene3DVisibilityResult(Array.Empty<Scene3DRenderItem>(), 0, 0, 0);
         }
 
         var result = Scene3DSceneBuilder.EvaluateVisibility(_currentSnapshot.Items, CreateFilterOptions(), frustum);
-        UpdateTelemetry(result.VisibleItems.Count, result.CulledByFrustumCount, result.CulledByFilterCount);
+        UpdateTelemetry(result.VisibleItems.Count, result.CulledByFrustumCount, result.CulledByFilterCount, result.CulledByOcclusionCount);
         return result;
     }
 
     public void UpdateTelemetry(int visibleCount, int culledByFrustum, int culledByFilter)
+        => UpdateTelemetry(visibleCount, culledByFrustum, culledByFilter, 0);
+
+    public void UpdateTelemetry(int visibleCount, int culledByFrustum, int culledByFilter, int culledByOcclusion)
     {
         VisibleItemCount = visibleCount;
         CulledByFrustumCount = culledByFrustum;
         CulledByFilterCount = culledByFilter;
+        CulledByOcclusionCount = culledByOcclusion;
     }
 
     public void UpdateCameraReadout(System.Numerics.Vector3 position)

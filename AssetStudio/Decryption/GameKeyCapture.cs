@@ -5,30 +5,37 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
+[assembly: InternalsVisibleTo("AssetStudio.Tests")]
+
 namespace AssetStudio
 {
     public sealed class GameCaptureTarget
     {
         private const int MaxSampleFiles = 16;
+        private const int MaxProbeFiles = 64;
+        internal const int MinimumSampleFileBytes = 64;
 
-        internal GameCaptureTarget(string gameDirectory, string executablePath, string sourceDirectory, IReadOnlyList<string> sampleFiles)
+        internal GameCaptureTarget(string gameDirectory, string executablePath, string sourceDirectory, IReadOnlyList<string> sampleFiles, IReadOnlyList<string>? allSampleFiles = null)
         {
             GameDirectory = gameDirectory;
             ExecutablePath = executablePath;
             SourceDirectory = sourceDirectory;
             SampleFiles = sampleFiles;
+            AllSampleFiles = allSampleFiles ?? sampleFiles;
         }
 
         public string GameDirectory { get; }
         public string ExecutablePath { get; }
         public string SourceDirectory { get; }
         public IReadOnlyList<string> SampleFiles { get; }
+        internal IReadOnlyList<string> AllSampleFiles { get; }
         public string GameName => Path.GetFileNameWithoutExtension(ExecutablePath);
 
         public static GameCaptureTarget? TryResolve(string encryptedFilePath)
@@ -168,6 +175,11 @@ namespace AssetStudio
 
         private static GameCaptureTarget? Create(string executablePath, string encryptedFilePath)
         {
+            if (!File.Exists(encryptedFilePath))
+            {
+                return null;
+            }
+
             string sourceDirectory = Path.GetDirectoryName(encryptedFilePath) ?? string.Empty;
             if (sourceDirectory.Length == 0)
             {
@@ -175,14 +187,77 @@ namespace AssetStudio
             }
 
             string extension = Path.GetExtension(encryptedFilePath);
-            string[] samples = Directory.GetFiles(sourceDirectory)
+            var seedInfo = new FileInfo(encryptedFilePath);
+            bool seedAligned = seedInfo.Length >= MinimumSampleFileBytes && seedInfo.Length % 16 == 0;
+
+            FileInfo[] candidates = Directory.GetFiles(sourceDirectory)
                 .Where(path => extension.Length == 0 || string.Equals(Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase))
                 .Select(path => new FileInfo(path))
-                .Where(info => info.Length >= 64 && info.Length % 16 == 0)
+                .Where(info => info.Length >= MinimumSampleFileBytes)
+                .ToArray();
+
+            if (candidates.Length == 0)
+            {
+                return null;
+            }
+
+            FileInfo[] aligned = candidates
+                .Where(info => info.Length % 16 == 0)
                 .OrderByDescending(info => info.Length)
                 .Take(MaxSampleFiles)
-                .Select(info => info.FullName)
                 .ToArray();
+
+            string[] samples;
+            if ((seedAligned || seedInfo.Length < MinimumSampleFileBytes) && aligned.Length > 0)
+            {
+                samples = aligned.Select(info => info.FullName).ToArray();
+            }
+            else
+            {
+                List<FileInfo> prioritized = candidates
+                    .OrderBy(info => info.Length % 16 == 0 ? 0 : 1)
+                    .ThenByDescending(info => info.Length)
+                    .Take(MaxSampleFiles)
+                    .ToList();
+                if (seedInfo.Length >= MinimumSampleFileBytes
+                    && !prioritized.Any(info => string.Equals(info.FullName, seedInfo.FullName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (prioritized.Count >= MaxSampleFiles)
+                    {
+                        prioritized[^1] = seedInfo;
+                    }
+                    else
+                    {
+                        prioritized.Add(seedInfo);
+                    }
+                }
+
+                samples = prioritized.Select(info => info.FullName).ToArray();
+            }
+
+            var allSamples = new List<string>(Math.Min(MaxProbeFiles, candidates.Length));
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string sample in samples)
+            {
+                if (seen.Add(sample))
+                {
+                    allSamples.Add(sample);
+                }
+            }
+
+            foreach (FileInfo info in candidates.OrderByDescending(static info => info.Length))
+            {
+                if (allSamples.Count >= MaxProbeFiles)
+                {
+                    break;
+                }
+
+                if (seen.Add(info.FullName))
+                {
+                    allSamples.Add(info.FullName);
+                }
+            }
+
             string gameDirectory = Path.GetDirectoryName(executablePath) ?? sourceDirectory;
             string? current = gameDirectory;
             for (int depth = 0; current != null && depth < 3; depth++, current = Path.GetDirectoryName(current))
@@ -193,7 +268,7 @@ namespace AssetStudio
                     break;
                 }
             }
-            return samples.Length == 0 ? null : new GameCaptureTarget(gameDirectory, executablePath, sourceDirectory, samples);
+            return samples.Length == 0 ? null : new GameCaptureTarget(gameDirectory, executablePath, sourceDirectory, samples, allSamples);
         }
 
         private static string? FindDataDirectory(string? directory)
@@ -250,9 +325,14 @@ namespace AssetStudio
                 && !name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool IsAuxiliaryExecutable(string path)
+        internal static bool IsAuxiliaryExecutable(string? pathOrName)
         {
-            string name = Path.GetFileNameWithoutExtension(path);
+            if (string.IsNullOrWhiteSpace(pathOrName))
+            {
+                return false;
+            }
+
+            string name = Path.GetFileNameWithoutExtension(pathOrName);
             return name.StartsWith("UnityCrashHandler", StringComparison.OrdinalIgnoreCase)
                 || name.StartsWith("UnityShaderCompiler", StringComparison.OrdinalIgnoreCase)
                 || name.StartsWith("UnityPackageManager", StringComparison.OrdinalIgnoreCase);
@@ -295,11 +375,34 @@ namespace AssetStudio
 
     public readonly record struct GameCaptureProgress(string Message, double Percent);
 
+    internal readonly record struct CapturedProcessInfo(int Id, string Name, string? MainPath, long WorkingSetBytes);
+
+    internal interface IGameCaptureRuntime : IDisposable
+    {
+        bool IsSupported { get; }
+        TimeSpan EarlyExitGrace { get; }
+        TimeSpan PollDelay { get; }
+        TimeSpan EmptyProcessPollDelay { get; }
+        TimeSpan AccessDeniedRetryDelay { get; }
+        bool TryDetectAntiCheat(string gameDirectory, out string reason);
+        bool IsAlreadyRunning(GameCaptureTarget target);
+        bool TryLaunch(GameCaptureTarget target, out int launchedId, out string? error);
+        IReadOnlyList<CapturedProcessInfo> RefreshOwned();
+        bool IsProcessAlive(int processId);
+        bool IsProcessExitedError(int nativeErrorCode);
+        bool IsAccessDeniedError(int nativeErrorCode);
+        GameMemoryScanResult ScanProcess(int processId, KeyValidationContext validation, int maxDumpBytes, CancellationToken cancellationToken);
+        Task CloseAllAsync();
+    }
+
     public static class GameKeyCapture
     {
         public const string CapturedProfilePrefix = "captured-";
+        internal const int RequiredConsecutiveAccessDeniedChecks = 3;
         private static readonly TimeSpan EarlyExitGrace = TimeSpan.FromSeconds(45);
         private static readonly TimeSpan CloseGrace = TimeSpan.FromSeconds(20);
+        private static readonly TimeSpan DefaultPollDelay = TimeSpan.FromMilliseconds(500);
+        private static readonly TimeSpan DefaultAccessDeniedRetryDelay = TimeSpan.FromMilliseconds(500);
 
         public static TimeSpan DefaultTimeout { get; } = TimeSpan.FromSeconds(150);
         public static bool IsSupported => OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
@@ -317,7 +420,9 @@ namespace AssetStudio
                 using (process)
                 {
                     string? path = TryGetMainPath(process);
-                    if (path != null && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    if (path != null
+                        && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                        && !GameCaptureTarget.IsAuxiliaryExecutable(path))
                     {
                         return true;
                     }
@@ -430,40 +535,52 @@ namespace AssetStudio
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(scope)))[..12].ToLowerInvariant();
         }
 
-        public static async Task<GameCaptureResult> RunAsync(
+        public static Task<GameCaptureResult> RunAsync(
             GameCaptureTarget target,
             IProgress<GameCaptureProgress>? progress = null,
             TimeSpan? timeout = null,
             CancellationToken cancellationToken = default)
+            => RunAsync(target, progress, timeout, cancellationToken, runtimeOverride: null);
+
+        internal static async Task<GameCaptureResult> RunAsync(
+            GameCaptureTarget target,
+            IProgress<GameCaptureProgress>? progress,
+            TimeSpan? timeout,
+            CancellationToken cancellationToken,
+            IGameCaptureRuntime? runtimeOverride)
         {
             ArgumentNullException.ThrowIfNull(target);
-            if (!IsSupported)
+            using IGameCaptureRuntime? ownedRuntime = runtimeOverride == null ? new DefaultGameCaptureRuntime(target) : null;
+            IGameCaptureRuntime runtime = runtimeOverride ?? ownedRuntime!;
+
+            if (!runtime.IsSupported)
             {
                 return new GameCaptureResult(GameCaptureStatus.UnsupportedPlatform, "Capturing keys from a running game is only available on Windows and Linux.");
             }
 
-            if (AntiCheatDetector.TryDetect(target.GameDirectory, out string antiCheat))
+            if (runtime.TryDetectAntiCheat(target.GameDirectory, out string antiCheat))
             {
                 return new GameCaptureResult(GameCaptureStatus.AntiCheatDetected, antiCheat);
             }
 
-            if (IsRunning(target))
+            if (runtime.IsAlreadyRunning(target))
             {
                 return new GameCaptureResult(GameCaptureStatus.AlreadyRunning,
                     $"{target.GameName} is already running. Close it first: the key is only present in memory while the game starts up.");
             }
 
-            List<FileTail> tails = KeyValidationContext.LoadTails(target.SampleFiles);
-            if (tails.Count == 0)
+            IReadOnlyList<string> probeFiles = target.AllSampleFiles.Count > 0 ? target.AllSampleFiles : target.SampleFiles;
+            if (!HasSuitableEncryptedFiles(probeFiles))
             {
                 return new GameCaptureResult(GameCaptureStatus.NoSuitableFiles,
-                    "No block-aligned encrypted files were found to validate a captured key.");
+                    "No suitable encrypted files (>= 64 bytes) were found to validate a captured key.");
             }
 
-            KeyValidationContext validation = KeyValidationContext.Create(tails, target.SampleFiles, null);
+            List<FileTail> tails = KeyValidationContext.LoadTails(probeFiles);
+            KeyValidationContext validation = KeyValidationContext.Create(tails, probeFiles, null);
 
             TimeSpan limit = timeout ?? DefaultTimeout;
-            using var tracker = new OwnedProcessTracker(target);
+            TimeSpan exitGrace = runtime.EarlyExitGrace;
             var clock = Stopwatch.StartNew();
             double lastPercent = 0;
             void Report(string message, double percent)
@@ -473,22 +590,11 @@ namespace AssetStudio
             }
 
             Report($"Launching {target.GameName}…", 3);
-            int launchedId;
-            try
+            if (!runtime.TryLaunch(target, out _, out string? launchError))
             {
-                using Process? launched = Process.Start(new ProcessStartInfo(target.ExecutablePath)
-                {
-                    WorkingDirectory = target.GameDirectory,
-                    UseShellExecute = true,
-                });
-                launchedId = launched?.Id ?? 0;
-            }
-            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or FileNotFoundException)
-            {
-                return new GameCaptureResult(GameCaptureStatus.LaunchFailed, "Could not start the game: " + ex.Message);
+                return new GameCaptureResult(GameCaptureStatus.LaunchFailed, "Could not start the game: " + (launchError ?? "unknown launch error."));
             }
 
-            tracker.MarkLaunched(launchedId);
             var status = GameCaptureStatus.TimedOut;
             var message = "The key was not found in the game memory before the timeout.";
             CapturedCipher? cipher = null;
@@ -497,46 +603,101 @@ namespace AssetStudio
             int checkedCount = 0;
             var foundKeys = new Dictionary<string, CapturedKey>(StringComparer.Ordinal);
             var foundDumps = new Dictionary<string, PlaintextBundleDump>(StringComparer.Ordinal);
+            bool hasSeenMainProcess = false;
+            int consecutiveAccessDeniedPid = 0;
+            int consecutiveAccessDeniedCount = 0;
             try
             {
                 while (true)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    List<Process> owned = tracker.RefreshOwned();
-                    if (owned.Count == 0)
+                    IReadOnlyList<CapturedProcessInfo> owned = runtime.RefreshOwned();
+                    CapturedProcessInfo? primary = SelectPrimaryProcess(owned, target.GameName);
+                    if (primary == null)
                     {
-                        if (clock.Elapsed > EarlyExitGrace)
+                        consecutiveAccessDeniedPid = 0;
+                        consecutiveAccessDeniedCount = 0;
+                        if (clock.Elapsed > exitGrace)
                         {
                             status = GameCaptureStatus.ExitedEarly;
                             message = "The game closed before its keys could be captured.";
                             break;
                         }
 
-                        Report("Waiting for the game to start…", 5);
-                        await Task.Delay(1000, cancellationToken);
+                        if (clock.Elapsed > limit)
+                        {
+                            if (hasSeenMainProcess)
+                            {
+                                status = GameCaptureStatus.ExitedEarly;
+                                message = "The game closed before its keys could be captured.";
+                            }
+
+                            break;
+                        }
+
+                        Report(hasSeenMainProcess ? "Waiting for the game to restart…" : "Waiting for the game to start…", hasSeenMainProcess ? 6 : 5);
+                        await Task.Delay(runtime.EmptyProcessPollDelay, cancellationToken);
                         continue;
                     }
 
+                    hasSeenMainProcess = true;
                     if (clock.Elapsed > limit)
                     {
                         break;
                     }
 
-                    Process primary = owned.OrderByDescending(static process => WorkingSet(process)).First();
-                    double elapsedPercent = 8 + 70 * clock.Elapsed.TotalSeconds / limit.TotalSeconds;
+                    CapturedProcessInfo activePrimary = primary.Value;
+                    double elapsedPercent = 8 + 70 * clock.Elapsed.TotalSeconds / Math.Max(1.0, limit.TotalSeconds);
                     Report(foundKeys.Count > 0
                         ? $"Waiting for the game to load its encrypted bundles ({clock.Elapsed.TotalSeconds:0}s)…"
                         : $"Reading game memory ({clock.Elapsed.TotalSeconds:0}s)…", elapsedPercent);
                     GameMemoryScanResult scan;
                     try
                     {
-                        scan = await Task.Run(() => GameMemoryCapture.ScanProcess(primary.Id, validation, GameMemoryCapture.DefaultDumpBytes, cancellationToken), cancellationToken);
+                        scan = await Task.Run(() => runtime.ScanProcess(activePrimary.Id, validation, GameMemoryCapture.DefaultDumpBytes, cancellationToken), cancellationToken);
+                        consecutiveAccessDeniedPid = 0;
+                        consecutiveAccessDeniedCount = 0;
                     }
-                    catch (GameMemoryAccessException)
+                    catch (GameMemoryAccessException ex)
                     {
-                        status = GameCaptureStatus.AntiCheatDetected;
-                        message = "The game does not allow its memory to be read, so it is treated as protected. Capture aborted.";
-                        break;
+                        bool processExited = ex.ProcessExited
+                            || runtime.IsProcessExitedError(ex.NativeErrorCode)
+                            || !runtime.IsProcessAlive(activePrimary.Id);
+
+                        if (processExited || !runtime.IsAccessDeniedError(ex.NativeErrorCode))
+                        {
+                            consecutiveAccessDeniedPid = 0;
+                            consecutiveAccessDeniedCount = 0;
+                            if (clock.Elapsed > limit)
+                            {
+                                break;
+                            }
+
+                            Report("Waiting for the game to restart…", 6);
+                            await Task.Delay(runtime.EmptyProcessPollDelay, cancellationToken);
+                            continue;
+                        }
+
+                        if (consecutiveAccessDeniedPid == activePrimary.Id)
+                        {
+                            consecutiveAccessDeniedCount++;
+                        }
+                        else
+                        {
+                            consecutiveAccessDeniedPid = activePrimary.Id;
+                            consecutiveAccessDeniedCount = 1;
+                        }
+
+                        if (consecutiveAccessDeniedCount >= RequiredConsecutiveAccessDeniedChecks)
+                        {
+                            status = GameCaptureStatus.AntiCheatDetected;
+                            message = $"The game does not allow its memory to be read (OS error {ex.NativeErrorCode}), so it is treated as protected. Capture aborted.";
+                            break;
+                        }
+
+                        Report($"Verifying game memory access (OS error {ex.NativeErrorCode})…", elapsedPercent);
+                        await Task.Delay(runtime.AccessDeniedRetryDelay, cancellationToken);
+                        continue;
                     }
 
                     foreach (CapturedKey key in scan.Keys)
@@ -553,7 +714,7 @@ namespace AssetStudio
 
                     if (newDumps)
                     {
-                        validation = KeyValidationContext.Create(tails, target.SampleFiles, foundDumps.Values.ToArray());
+                        validation = KeyValidationContext.Create(tails, probeFiles, foundDumps.Values.ToArray());
                     }
 
                     if (foundKeys.Count > 0 && foundDumps.Count > 0)
@@ -562,12 +723,12 @@ namespace AssetStudio
                         CapturedCipher? best = null;
                         foreach (CapturedKey key in foundKeys.Values)
                         {
-                            if (!RuntimeCipherRecovery.TryRecover(key, target.SampleFiles, foundDumps.Values.ToArray(), out CapturedCipher? candidate) || candidate == null)
+                            if (!RuntimeCipherRecovery.TryRecover(key, probeFiles, foundDumps.Values.ToArray(), out CapturedCipher? candidate) || candidate == null)
                             {
                                 continue;
                             }
 
-                            int files = RuntimeCipherRecovery.ValidateOnFiles(candidate, target.SampleFiles, out int filesChecked);
+                            int files = RuntimeCipherRecovery.ValidateOnFiles(candidate, probeFiles, out int filesChecked);
                             if (files > validated || (files == validated && filesChecked > checkedCount))
                             {
                                 validated = files;
@@ -588,7 +749,7 @@ namespace AssetStudio
                         Report("Key found, but the header mask is not confirmed yet. Scanning again…", 85);
                     }
 
-                    await Task.Delay(500, cancellationToken);
+                    await Task.Delay(runtime.PollDelay, cancellationToken);
                 }
             }
             catch (OperationCanceledException)
@@ -599,7 +760,7 @@ namespace AssetStudio
             finally
             {
                 Report("Closing the game…", 95);
-                await tracker.CloseAllAsync();
+                await runtime.CloseAllAsync();
             }
 
             if (status == GameCaptureStatus.TimedOut && foundKeys.Count > 0)
@@ -610,6 +771,59 @@ namespace AssetStudio
 
             Report(status == GameCaptureStatus.Succeeded ? "Done. The game was closed." : message, status == GameCaptureStatus.Succeeded ? 100 : 0);
             return new GameCaptureResult(status, message, profile, validated, checkedCount, cipher?.VerifiedBytes ?? 0);
+        }
+
+        internal static CapturedProcessInfo? SelectPrimaryProcess(IReadOnlyList<CapturedProcessInfo> owned, string mainProcessName)
+        {
+            CapturedProcessInfo? best = null;
+            int bestPriority = int.MaxValue;
+            foreach (CapturedProcessInfo candidate in owned)
+            {
+                if (IsAuxiliaryProcess(candidate))
+                {
+                    continue;
+                }
+
+                int priority = string.Equals(candidate.Name, mainProcessName, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(candidate.MainPath)
+                        && string.Equals(Path.GetFileNameWithoutExtension(candidate.MainPath), mainProcessName, StringComparison.OrdinalIgnoreCase))
+                    ? 0
+                    : 1;
+
+                if (best == null
+                    || priority < bestPriority
+                    || (priority == bestPriority && candidate.WorkingSetBytes > best.Value.WorkingSetBytes)
+                    || (priority == bestPriority && candidate.WorkingSetBytes == best.Value.WorkingSetBytes && candidate.Id < best.Value.Id))
+                {
+                    best = candidate;
+                    bestPriority = priority;
+                }
+            }
+
+            return best;
+        }
+
+        internal static bool IsAuxiliaryProcess(CapturedProcessInfo process)
+            => GameCaptureTarget.IsAuxiliaryExecutable(process.Name)
+                || GameCaptureTarget.IsAuxiliaryExecutable(process.MainPath);
+
+        private static bool HasSuitableEncryptedFiles(IReadOnlyList<string> files)
+        {
+            foreach (string file in files)
+            {
+                try
+                {
+                    if (File.Exists(file) && new FileInfo(file).Length >= GameCaptureTarget.MinimumSampleFileBytes)
+                    {
+                        return true;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            return false;
         }
 
         private static string BuildPathPattern(GameCaptureTarget target)
@@ -644,6 +858,119 @@ namespace AssetStudio
             {
                 return 0;
             }
+        }
+
+        private static string SafeProcessName(Process process)
+        {
+            try
+            {
+                return process.ProcessName;
+            }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+            {
+                return string.Empty;
+            }
+        }
+
+        private static bool HasProcessExited(Process process)
+        {
+            try
+            {
+                return process.HasExited;
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+            catch (Win32Exception)
+            {
+                // Access denied while querying exit status means the process still exists (e.g., protected/elevated).
+                return false;
+            }
+        }
+
+        private sealed class DefaultGameCaptureRuntime : IGameCaptureRuntime
+        {
+            private readonly OwnedProcessTracker tracker;
+
+            public DefaultGameCaptureRuntime(GameCaptureTarget target)
+            {
+                tracker = new OwnedProcessTracker(target);
+            }
+
+            public bool IsSupported => GameKeyCapture.IsSupported;
+            public TimeSpan EarlyExitGrace => GameKeyCapture.EarlyExitGrace;
+            public TimeSpan PollDelay => DefaultPollDelay;
+            public TimeSpan EmptyProcessPollDelay => DefaultPollDelay;
+            public TimeSpan AccessDeniedRetryDelay => DefaultAccessDeniedRetryDelay;
+
+            public bool TryDetectAntiCheat(string gameDirectory, out string reason)
+                => AntiCheatDetector.TryDetect(gameDirectory, out reason);
+
+            public bool IsAlreadyRunning(GameCaptureTarget target)
+                => GameKeyCapture.IsRunning(target);
+
+            public bool TryLaunch(GameCaptureTarget target, out int launchedId, out string? error)
+            {
+                launchedId = 0;
+                error = null;
+                try
+                {
+                    using Process? launched = Process.Start(new ProcessStartInfo(target.ExecutablePath)
+                    {
+                        WorkingDirectory = target.GameDirectory,
+                        UseShellExecute = true,
+                    });
+                    launchedId = launched?.Id ?? 0;
+                    tracker.MarkLaunched(launchedId);
+                    return true;
+                }
+                catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or FileNotFoundException)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+
+            public IReadOnlyList<CapturedProcessInfo> RefreshOwned()
+            {
+                List<Process> processes = tracker.RefreshOwned();
+                var result = new List<CapturedProcessInfo>(processes.Count);
+                foreach (Process process in processes)
+                {
+                    try
+                    {
+                        result.Add(new CapturedProcessInfo(
+                            process.Id,
+                            SafeProcessName(process),
+                            TryGetMainPath(process),
+                            WorkingSet(process)));
+                    }
+                    catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+                    {
+                    }
+                }
+
+                return result;
+            }
+
+            public bool IsProcessAlive(int processId)
+                => ProcessMemoryReader.IsProcessAlive(processId);
+
+            public bool IsProcessExitedError(int nativeErrorCode)
+                => ProcessMemoryReader.IsProcessExitedError(nativeErrorCode);
+
+            public bool IsAccessDeniedError(int nativeErrorCode)
+                => ProcessMemoryReader.IsAccessDeniedError(nativeErrorCode);
+
+            public GameMemoryScanResult ScanProcess(int processId, KeyValidationContext validation, int maxDumpBytes, CancellationToken cancellationToken)
+                => GameMemoryCapture.ScanProcess(processId, validation, maxDumpBytes, cancellationToken);
+
+            public Task CloseAllAsync()
+                => tracker.CloseAllAsync();
+
+            public void Dispose()
+                => tracker.Dispose();
         }
 
         private sealed class OwnedProcessTracker : IDisposable
@@ -701,9 +1028,13 @@ namespace AssetStudio
                 }
 
                 owned.Clear();
-                owned.AddRange(current);
+                owned.AddRange(current.OrderBy(process => IsAuxiliaryProcess(process) ? 1 : 0));
                 return owned;
             }
+
+            private static bool IsAuxiliaryProcess(Process process)
+                => GameCaptureTarget.IsAuxiliaryExecutable(SafeProcessName(process))
+                    || GameCaptureTarget.IsAuxiliaryExecutable(TryGetMainPath(process));
 
             public async Task CloseAllAsync()
             {
@@ -765,7 +1096,7 @@ namespace AssetStudio
             {
                 try
                 {
-                    if (baseline.Contains(process.Id))
+                    if (baseline.Contains(process.Id) || HasProcessExited(process))
                     {
                         return false;
                     }

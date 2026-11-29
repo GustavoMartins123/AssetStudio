@@ -15,13 +15,17 @@ namespace AssetStudio
 {
     public sealed class GameMemoryAccessException : Exception
     {
-        public GameMemoryAccessException(int nativeErrorCode)
-            : base($"Unable to read the game process memory (native error {nativeErrorCode}).")
+        public GameMemoryAccessException(int nativeErrorCode, bool processExited = false)
+            : base(processExited
+                ? $"The game process exited before its memory could be read (native error {nativeErrorCode})."
+                : $"Unable to read the game process memory (native error {nativeErrorCode}).")
         {
             NativeErrorCode = nativeErrorCode;
+            ProcessExited = processExited;
         }
 
         public int NativeErrorCode { get; }
+        public bool ProcessExited { get; }
     }
 
     public enum CapturedCipherKind
@@ -102,7 +106,18 @@ namespace AssetStudio
 
     public sealed class KnownPlainProbe
     {
-        internal KnownPlainProbe(PlaintextBundleDump dump, string filePath, int offset, bool padding, int blockIndex, byte[] ivBlock, byte[] cipherBlock, byte[] previousCipherBlock, byte[] plainBlock)
+        internal KnownPlainProbe(
+            PlaintextBundleDump dump,
+            string filePath,
+            int offset,
+            bool padding,
+            int blockIndex,
+            byte[] ivBlock,
+            byte[] cipherBlock,
+            byte[] previousCipherBlock,
+            byte[] plainBlock,
+            byte[] previousPlainBlock,
+            bool blockAligned)
         {
             Dump = dump;
             FilePath = filePath;
@@ -113,6 +128,8 @@ namespace AssetStudio
             CipherBlock = cipherBlock;
             PreviousCipherBlock = previousCipherBlock;
             PlainBlock = plainBlock;
+            PreviousPlainBlock = previousPlainBlock;
+            BlockAligned = blockAligned;
         }
 
         public PlaintextBundleDump Dump { get; }
@@ -124,6 +141,8 @@ namespace AssetStudio
         public byte[] CipherBlock { get; }
         public byte[] PreviousCipherBlock { get; }
         public byte[] PlainBlock { get; }
+        public byte[] PreviousPlainBlock { get; }
+        public bool BlockAligned { get; }
     }
 
     public sealed class KeyValidationContext
@@ -173,14 +192,19 @@ namespace AssetStudio
                         foreach (int offset in new[] { 0, 16 })
                         {
                             long padding = length - offset - dump.DeclaredSize;
-                            if (padding is < 0 or > 16 || (length - offset) % 16 != 0)
+                            bool blockAligned = (length - offset) % 16 == 0;
+                            if (padding < 0 || padding > 16 || (padding > 0 && !blockAligned))
                             {
                                 continue;
                             }
 
-                            foreach (int blockIndex in new[] { 256, 16, lastBlock }.Distinct())
+                            int[] candidateBlocks = offset == 0
+                                ? new[] { 257, 17, lastBlock, 256, 16 }
+                                : new[] { 256, 16, lastBlock };
+
+                            foreach (int blockIndex in candidateBlocks.Distinct())
                             {
-                                if (blockIndex > lastBlock || probes.Count >= MaximumProbes)
+                                if (blockIndex < 1 || blockIndex > lastBlock || probes.Count >= MaximumProbes)
                                 {
                                     continue;
                                 }
@@ -200,7 +224,20 @@ namespace AssetStudio
 
                                     var plain = new byte[16];
                                     dump.Data.AsSpan(blockIndex * 16, 16).CopyTo(plain);
-                                    probes.Add(new KnownPlainProbe(dump, file, offset, padding > 0, blockIndex, iv, cipher.AsSpan(16, 16).ToArray(), cipher.AsSpan(0, 16).ToArray(), plain));
+                                    var previousPlain = new byte[16];
+                                    dump.Data.AsSpan((blockIndex - 1) * 16, 16).CopyTo(previousPlain);
+                                    probes.Add(new KnownPlainProbe(
+                                        dump,
+                                        file,
+                                        offset,
+                                        padding > 0,
+                                        blockIndex,
+                                        iv,
+                                        cipher.AsSpan(16, 16).ToArray(),
+                                        cipher.AsSpan(0, 16).ToArray(),
+                                        plain,
+                                        previousPlain,
+                                        blockAligned));
                                 }
                                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException)
                                 {
@@ -377,7 +414,8 @@ namespace AssetStudio
             using ProcessMemoryHandle? process = ProcessMemoryReader.Open(processId, out int errorCode);
             if (process == null)
             {
-                throw new GameMemoryAccessException(errorCode);
+                bool exited = ProcessMemoryReader.IsProcessExitedError(errorCode) || !ProcessMemoryReader.IsProcessAlive(processId);
+                throw new GameMemoryAccessException(errorCode, processExited: exited);
             }
 
             var chunks = ProcessMemoryReader.EnumerateReadableChunks(process, ChunkSize);
@@ -422,7 +460,7 @@ namespace AssetStudio
 
         internal static CapturedKey? Identify(ReadOnlySpan<byte> key, KeyValidationContext context, bool exhaustive, int requiredMatches)
         {
-            if (key.Length is not (16 or 24 or 32) || requiredMatches <= 0)
+            if (key.Length is not (16 or 24 or 32))
             {
                 return null;
             }
@@ -430,7 +468,7 @@ namespace AssetStudio
             int cbc = 0;
             int ecb = 0;
             int eligible = 0;
-            if (context.Tails.Count >= requiredMatches)
+            if (requiredMatches > 0 && context.Tails.Count >= requiredMatches)
             {
                 Aes cipher = GetAes(key);
                 Span<byte> last = stackalloc byte[AesBlockSize];
@@ -479,7 +517,7 @@ namespace AssetStudio
                 return probed;
             }
 
-            return IdentifyRijndael(key, context, requiredMatches);
+            return requiredMatches > 0 ? IdentifyRijndael(key, context, requiredMatches) : null;
         }
 
         private static CapturedKey? IdentifyByProbes(ReadOnlySpan<byte> key, KeyValidationContext context)
@@ -492,43 +530,76 @@ namespace AssetStudio
             Aes cipher = GetAes(key);
             Span<byte> block = stackalloc byte[AesBlockSize];
             Span<byte> counter = stackalloc byte[AesBlockSize];
+            Span<byte> prevKeystream = stackalloc byte[AesBlockSize];
+            Span<byte> currKeystream = stackalloc byte[AesBlockSize];
+            Span<byte> prevCounter = stackalloc byte[AesBlockSize];
+            Span<byte> currCounter = stackalloc byte[AesBlockSize];
             foreach (KnownPlainProbe probe in context.Probes)
             {
-                cipher.DecryptEcb(probe.CipherBlock, block, PaddingMode.None);
-                if (probe.Offset == 0 && block.SequenceEqual(probe.PlainBlock))
+                if (probe.BlockAligned)
                 {
-                    return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ecb, probe.Padding);
-                }
+                    cipher.DecryptEcb(probe.CipherBlock, block, PaddingMode.None);
+                    if (probe.Offset == 0 && block.SequenceEqual(probe.PlainBlock))
+                    {
+                        return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ecb, probe.Padding);
+                    }
 
-                for (int i = 0; i < AesBlockSize; i++)
-                {
-                    block[i] ^= probe.PreviousCipherBlock[i];
-                }
-
-                if (block.SequenceEqual(probe.PlainBlock))
-                {
-                    return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Cbc, probe.Padding);
-                }
-
-                if (probe.Offset != 16 || probe.Padding)
-                {
-                    continue;
-                }
-
-                for (int variant = 0; variant < 4; variant++)
-                {
-                    uint start = (uint)(variant & 1);
-                    bool littleEndian = (variant & 2) != 0;
-                    BuildCounterBlock(probe.IvBlock, (ulong)probe.BlockIndex + start, littleEndian, counter);
-                    cipher.EncryptEcb(counter, block, PaddingMode.None);
                     for (int i = 0; i < AesBlockSize; i++)
                     {
-                        block[i] ^= probe.CipherBlock[i];
+                        block[i] ^= probe.PreviousCipherBlock[i];
                     }
 
                     if (block.SequenceEqual(probe.PlainBlock))
                     {
-                        return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, false, start, littleEndian);
+                        return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Cbc, probe.Padding);
+                    }
+                }
+
+                if (probe.Padding)
+                {
+                    continue;
+                }
+
+                if (probe.Offset == 16)
+                {
+                    for (int variant = 0; variant < 4; variant++)
+                    {
+                        uint start = (uint)(variant & 1);
+                        bool littleEndian = (variant & 2) != 0;
+                        BuildCounterBlock(probe.IvBlock, (ulong)probe.BlockIndex + start, littleEndian, counter);
+                        cipher.EncryptEcb(counter, block, PaddingMode.None);
+                        for (int i = 0; i < AesBlockSize; i++)
+                        {
+                            block[i] ^= probe.CipherBlock[i];
+                        }
+
+                        if (block.SequenceEqual(probe.PlainBlock))
+                        {
+                            return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, false, start, littleEndian);
+                        }
+                    }
+                }
+                else if (probe.Offset == 0)
+                {
+                    for (int i = 0; i < AesBlockSize; i++)
+                    {
+                        prevKeystream[i] = (byte)(probe.PreviousCipherBlock[i] ^ probe.PreviousPlainBlock[i]);
+                        currKeystream[i] = (byte)(probe.CipherBlock[i] ^ probe.PlainBlock[i]);
+                    }
+
+                    cipher.DecryptEcb(prevKeystream, prevCounter, PaddingMode.None);
+                    cipher.DecryptEcb(currKeystream, currCounter, PaddingMode.None);
+
+                    BuildCounterBlock(prevCounter, 1, littleEndian: false, counter);
+                    if (counter.SequenceEqual(currCounter))
+                    {
+                        return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, false, counterStart: 0, counterLittleEndian: false);
+                    }
+
+                    BuildCounterBlock(prevCounter, 1, littleEndian: true, counter);
+                    if (counter.SequenceEqual(currCounter))
+                    {
+                        return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, false, counterStart: 0, counterLittleEndian: true);
                     }
                 }
             }
@@ -610,6 +681,50 @@ namespace AssetStudio
                     ulong sum = target[i] + (carry & 0xFFUL);
                     target[i] = (byte)sum;
                     carry = (carry >> 8) + (sum >> 8);
+                }
+            }
+        }
+
+        internal static void SubtractCounterBlock(ReadOnlySpan<byte> counter, ulong subtraction, bool littleEndian, Span<byte> target)
+        {
+            counter.CopyTo(target);
+            ulong borrow = subtraction;
+            if (littleEndian)
+            {
+                for (int i = 0; i < target.Length && borrow != 0; i++)
+                {
+                    ulong sub = borrow & 0xFFUL;
+                    ulong nextBorrow = borrow >> 8;
+                    if (target[i] < sub)
+                    {
+                        target[i] = (byte)(target[i] + 256UL - sub);
+                        nextBorrow++;
+                    }
+                    else
+                    {
+                        target[i] = (byte)(target[i] - sub);
+                    }
+
+                    borrow = nextBorrow;
+                }
+            }
+            else
+            {
+                for (int i = target.Length - 1; i >= 0 && borrow != 0; i--)
+                {
+                    ulong sub = borrow & 0xFFUL;
+                    ulong nextBorrow = borrow >> 8;
+                    if (target[i] < sub)
+                    {
+                        target[i] = (byte)(target[i] + 256UL - sub);
+                        nextBorrow++;
+                    }
+                    else
+                    {
+                        target[i] = (byte)(target[i] - sub);
+                    }
+
+                    borrow = nextBorrow;
                 }
             }
         }

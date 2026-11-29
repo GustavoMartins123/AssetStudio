@@ -57,7 +57,7 @@ namespace AssetStudio
             }
 
             using var state = new CipherState(key);
-            int[] offsets = key.Mode == CapturedCipherMode.Ecb ? new[] { 0 } : key.Mode == CapturedCipherMode.Ctr ? new[] { 16 } : new[] { 0, key.BlockSize };
+            int[] offsets = key.Mode == CapturedCipherMode.Ecb ? new[] { 0 } : new[] { 0, key.BlockSize };
             CapturedCipher? best = null;
             long bestScore = -1;
             foreach (PlaintextBundleDump dump in dumps.OrderByDescending(static item => item.Data.Length))
@@ -72,7 +72,9 @@ namespace AssetStudio
                     foreach (int offset in offsets)
                     {
                         long padding = length - offset - declaredSize;
-                        if ((key.Padding ? padding is < 1 or > 16 : padding != 0) || (length - offset) % key.BlockSize != 0)
+                        bool requiresBlockAlignment = key.Mode != CapturedCipherMode.Ctr;
+                        if ((key.Padding ? padding is < 1 or > 16 : padding != 0)
+                            || (requiresBlockAlignment && (length - offset) % key.BlockSize != 0))
                         {
                             continue;
                         }
@@ -227,6 +229,13 @@ namespace AssetStudio
             {
                 Array.Copy(head, 0, iv, 0, blockSize);
             }
+            else if (key.Mode == CapturedCipherMode.Ctr)
+            {
+                if (!TryRecoverCtrFixedIv(state, key, plain, head, offset, blocks, iv))
+                {
+                    return null;
+                }
+            }
 
             for (int i = 0; i < blocks; i++)
             {
@@ -279,7 +288,66 @@ namespace AssetStudio
                 }
             }
 
+            if (matching && key.Mode == CapturedCipherMode.Ctr)
+            {
+                int tailStart = blocks * blockSize;
+                int tailBytes = Math.Min(usable, head.Length - offset) - tailStart;
+                if (tailBytes > 0)
+                {
+                    GameMemoryCapture.BuildCounterBlock(iv, (ulong)blocks + key.CounterStart, key.CounterLittleEndian, state.Counter);
+                    state.Aes!.EncryptEcb(state.Counter, state.Block, PaddingMode.None);
+                    for (int m = 0; m < tailBytes; m++)
+                    {
+                        byte unmasked = (byte)(state.Block[m] ^ head[offset + tailStart + m]);
+                        if (unmasked != plain[tailStart + m])
+                        {
+                            matching = false;
+                            break;
+                        }
+
+                        verified++;
+                    }
+                }
+            }
+
             return new CapturedCipher(key, ivPrefix, iv, mask.AsSpan(0, maskBlocks * blockSize).ToArray(), verified, zeroBlocksAfterMask);
+        }
+
+        private static bool TryRecoverCtrFixedIv(CipherState state, CapturedKey key, byte[] plain, byte[] head, int offset, int blocks, byte[] recoveredIv)
+        {
+            if (state.Aes == null || blocks < 2)
+            {
+                return false;
+            }
+
+            const int blockSize = 16;
+            Span<byte> prevKeystream = stackalloc byte[blockSize];
+            Span<byte> currKeystream = stackalloc byte[blockSize];
+            Span<byte> prevCounter = stackalloc byte[blockSize];
+            Span<byte> currCounter = stackalloc byte[blockSize];
+            Span<byte> expectedCurr = stackalloc byte[blockSize];
+
+            for (int i = blocks - 1; i >= 1; i--)
+            {
+                int prevOff = (i - 1) * blockSize;
+                int currOff = i * blockSize;
+                for (int m = 0; m < blockSize; m++)
+                {
+                    prevKeystream[m] = (byte)(head[offset + prevOff + m] ^ plain[prevOff + m]);
+                    currKeystream[m] = (byte)(head[offset + currOff + m] ^ plain[currOff + m]);
+                }
+
+                state.Aes.DecryptEcb(prevKeystream, prevCounter, PaddingMode.None);
+                state.Aes.DecryptEcb(currKeystream, currCounter, PaddingMode.None);
+                GameMemoryCapture.BuildCounterBlock(prevCounter, 1, key.CounterLittleEndian, expectedCurr);
+                if (expectedCurr.SequenceEqual(currCounter))
+                {
+                    GameMemoryCapture.SubtractCounterBlock(currCounter, (ulong)i + key.CounterStart, key.CounterLittleEndian, recoveredIv);
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static void ComputeUnmasked(CipherState state, CapturedKey key, byte[] head, int offset, int index, byte[] iv)

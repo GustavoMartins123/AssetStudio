@@ -920,4 +920,427 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
             MaterialPbrAlphaMode.Mask,
             Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), "mat_wall", "Custom/Lit", shaderHasCutoutTag: true));
     }
+
+    /// <summary>
+    /// Creates a unit cube mesh in right-handed OpenGL space with CCW outward-facing triangles
+    /// (matching the output of BuildUniqueMeshCpuPayload for real Unity CW left-handed meshes).
+    /// </summary>
+    private static Scene3DOccluderMesh CreateRightHandedSolidUnitBoxOccluder()
+    {
+        float[] positions =
+        [
+            -0.5f, -0.5f, -0.5f, // 0
+             0.5f, -0.5f, -0.5f, // 1
+             0.5f,  0.5f, -0.5f, // 2
+            -0.5f,  0.5f, -0.5f, // 3
+            -0.5f, -0.5f,  0.5f, // 4
+             0.5f, -0.5f,  0.5f, // 5
+             0.5f,  0.5f,  0.5f, // 6
+            -0.5f,  0.5f,  0.5f  // 7
+        ];
+
+        // Outward-facing CCW triangles in right-handed OpenGL coordinates
+        int[] indices =
+        [
+            // -Z face (normal 0,0,-1)
+            0, 3, 2, 0, 2, 1,
+            // +Z face (normal 0,0,+1)
+            4, 5, 6, 4, 6, 7,
+            // -X face (normal -1,0,0)
+            0, 4, 7, 0, 7, 3,
+            // +X face (normal +1,0,0)
+            1, 2, 6, 1, 6, 5,
+            // +Y face (normal 0,+1,0)
+            3, 7, 6, 3, 6, 2,
+            // -Y face (normal 0,-1,0)
+            0, 1, 5, 0, 5, 4
+        ];
+
+        return new Scene3DOccluderMesh(positions, indices);
+    }
+
+    private static Scene3DRenderItem CreateBoxSceneItem(
+        int index,
+        int meshIndex,
+        string name,
+        System.Numerics.Vector3 center,
+        System.Numerics.Vector3 size,
+        int alphaMode = 0,
+        bool preserveAlpha = false,
+        bool isCollider = false,
+        bool isActive = true,
+        float tintAlpha = 1f,
+        int textureIndex = -1)
+    {
+        var half = size * 0.5f;
+        var world = System.Numerics.Matrix4x4.CreateScale(size)
+            * System.Numerics.Matrix4x4.CreateTranslation(center);
+        return new Scene3DRenderItem
+        {
+            Index = index,
+            MeshIndex = meshIndex,
+            TextureIndex = textureIndex,
+            Name = name,
+            Layer = 0,
+            LayerName = "Default",
+            IsActive = isActive,
+            IsCollider = isCollider,
+            PreserveAlpha = preserveAlpha,
+            AlphaMode = alphaMode,
+            WorldMatrix = world,
+            WorldMin = center - half,
+            WorldMax = center + half,
+            Tint = new System.Numerics.Vector4(0.8f, 0.8f, 0.8f, tintAlpha)
+        };
+    }
+
+    [Fact]
+    public void Scene3DOcclusionCuller_SolidWallWithDoorway_CullsOver90PercentBehindWallAndKeepsFrontAndDoorwayVisible()
+    {
+        var boxOccluder = CreateRightHandedSolidUnitBoxOccluder();
+        var occluderMeshes = new Scene3DOccluderMesh?[] { boxOccluder };
+
+        var cam = new FreeFlyCameraState
+        {
+            Position = new System.Numerics.Vector3(0f, 1.7f, -5f),
+            YawRadians = 0f, // looking along +Z
+            PitchRadians = 0f,
+            FovDegrees = 60f,
+            NearPlane = 0.1f,
+            FarPlane = 500f
+        };
+        const float viewportW = 1280f;
+        const float viewportH = 720f;
+        var vp = cam.ComputeViewProjectionMatrix(viewportW / viewportH);
+        var frustum = ViewFrustum.FromViewProjection(vp);
+
+        var items = new List<Scene3DRenderItem>(3100);
+        // Solid wall at z = 0 with a 4m wide, 3.4m tall doorway in the center (x in [-2, +2], y in [0, 3.4])
+        // Left wing: x in [-22, -2], y in [-6, 12], z in [-0.3, 0.3]
+        items.Add(CreateBoxSceneItem(items.Count, 0, "Wall_Left", new System.Numerics.Vector3(-12f, 3f, 0f), new System.Numerics.Vector3(20f, 18f, 0.6f)));
+        // Right wing: x in [+2, +22], y in [-6, 12], z in [-0.3, 0.3]
+        items.Add(CreateBoxSceneItem(items.Count, 0, "Wall_Right", new System.Numerics.Vector3(12f, 3f, 0f), new System.Numerics.Vector3(20f, 18f, 0.6f)));
+        // Top lintel above doorway: x in [-2.2, +2.2], y in [3.4, 12]
+        items.Add(CreateBoxSceneItem(items.Count, 0, "Wall_Lintel", new System.Numerics.Vector3(0f, 7.7f, 0f), new System.Numerics.Vector3(4.4f, 8.6f, 0.6f)));
+        // Floor under doorway: x in [-2.2, +2.2], y in [-6, 0]
+        items.Add(CreateBoxSceneItem(items.Count, 0, "Wall_Sill", new System.Numerics.Vector3(0f, -3f, 0f), new System.Numerics.Vector3(4.4f, 6f, 0.6f)));
+
+        var frontIndices = new HashSet<int>();
+        for (int i = 0; i < 25; i++)
+        {
+            // Place front props inside frustum in front of the left and right wall wings (leaving doorway sightline open)
+            bool rightSide = (i & 1) == 0;
+            float fx = (rightSide ? 1f : -1f) * (1.95f + ((i / 2) % 3) * 0.40f);
+            float fy = 0.55f + (i / 6) * 0.50f;
+            int idx = items.Count;
+            frontIndices.Add(idx);
+            items.Add(CreateBoxSceneItem(idx, 0, $"FrontProp_{i}", new System.Numerics.Vector3(fx, fy, -1.8f), new System.Numerics.Vector3(0.35f, 0.35f, 0.35f)));
+        }
+
+        var doorwayIndices = new HashSet<int>();
+        for (int i = 0; i < 25; i++)
+        {
+            float dx = -0.8f + (i % 5) * 0.4f;
+            float dy = 0.7f + (i / 5) * 0.45f;
+            float dz = 4.0f + (i % 5) * 3.0f;
+            int idx = items.Count;
+            doorwayIndices.Add(idx);
+            items.Add(CreateBoxSceneItem(idx, 0, $"DoorwayProp_{i}", new System.Numerics.Vector3(dx, dy, dz), new System.Numerics.Vector3(0.5f, 0.5f, 0.5f)));
+        }
+
+        // Also place a prop right at the doorway frame edge (partially behind wall, peeking into doorway) -> MUST stay visible
+        int peekingDoorwayIdx = items.Count;
+        doorwayIndices.Add(peekingDoorwayIdx);
+        items.Add(CreateBoxSceneItem(peekingDoorwayIdx, 0, "DoorwayEdgePeeker", new System.Numerics.Vector3(-2.65f, 1.7f, 2.0f), new System.Numerics.Vector3(0.6f, 0.6f, 0.6f)));
+
+        // 3,000 props inside frustum strictly behind the left and right solid wall wings
+        // (doorway at z=0 spans |x| <= 2.0 at d=5.0 -> |x|/d = 0.40; frustum horizontal tan(h/2) = 1.026)
+        var behindWallIndices = new HashSet<int>();
+        const int behindCount = 3_000;
+        for (int i = 0; i < behindCount; i++)
+        {
+            bool rightSide = (i & 1) == 0;
+            int row = (i / 2) % 30;
+            int col = (i / 60) % 25;
+            int layer = i / 1500;
+            float z = 8f + col * 1.2f;
+            float d = z - cam.Position.Z;
+            float xMin = d * 0.40f + 0.95f;
+            float xMax = d * 0.90f;
+            float xAbs = xMin + (row / 29f) * (xMax - xMin);
+            float x = rightSide ? xAbs : -xAbs;
+            float y = 0.5f + layer * 1.8f + ((row % 3) * 0.5f);
+
+            int idx = items.Count;
+            behindWallIndices.Add(idx);
+            items.Add(CreateBoxSceneItem(idx, 0, $"BehindWallProp_{i}", new System.Numerics.Vector3(x, y, z), new System.Numerics.Vector3(0.6f, 0.6f, 0.6f)));
+        }
+
+        var filters = new Scene3DFilterOptions(
+            ShowRenderers: true,
+            ShowColliders: false,
+            ShowTriggers: true,
+            ShowInactiveObjects: false,
+            EnableFrustumCulling: true,
+            VisibleLayers: null,
+            EnableOcclusionCulling: true);
+
+        var culler = new Scene3DOcclusionCuller();
+
+        // Cold run timing (must stay well under 15 ms even cold in CI/Release)
+        var swCold = Stopwatch.StartNew();
+        var coldResult = Scene3DSceneBuilder.EvaluateVisibility(
+            items, filters, frustum, culler, occluderMeshes, vp, cam.Position, cam.NearPlane, viewportW, viewportH);
+        swCold.Stop();
+
+        // Warm run timing (5 frames averaged)
+        var swWarm = Stopwatch.StartNew();
+        Scene3DVisibilityResult warmResult = coldResult;
+        for (int run = 0; run < 5; run++)
+        {
+            warmResult = Scene3DSceneBuilder.EvaluateVisibility(
+                items, filters, frustum, culler, occluderMeshes, vp, cam.Position, cam.NearPlane, viewportW, viewportH);
+        }
+        swWarm.Stop();
+        double warmAvgMs = swWarm.Elapsed.TotalMilliseconds / 5.0;
+
+        var visibleSet = new HashSet<int>(coldResult.VisibleItems.Select(static it => it.Index));
+
+        // 1) All 4 wall segments must remain visible
+        for (int w = 0; w < 4; w++)
+        {
+            Assert.Contains(w, visibleSet);
+        }
+
+        // 2) 100% of front objects must remain visible
+        int frontVisible = frontIndices.Count(visibleSet.Contains);
+        Assert.Equal(frontIndices.Count, frontVisible);
+
+        // 3) 100% of objects visible through the doorway must remain visible
+        int doorwayVisible = doorwayIndices.Count(visibleSet.Contains);
+        Assert.Equal(doorwayIndices.Count, doorwayVisible);
+
+        // 4) >= 90% of frustum-visible behind-wall objects must be culled by Hi-Z occlusion
+        var frustumOnlyResult = Scene3DSceneBuilder.EvaluateVisibility(items, filters with { EnableOcclusionCulling = false }, frustum);
+        int frustumVisibleBehind = frustumOnlyResult.VisibleItems.Count(it => behindWallIndices.Contains(it.Index));
+        int occludedBehind = frustumVisibleBehind - behindWallIndices.Count(visibleSet.Contains);
+        double cullRatio = occludedBehind / (double)Math.Max(1, frustumVisibleBehind);
+
+        _output.WriteLine(
+            $"[BENCH-Occlusion-3k] Cold: {swCold.Elapsed.TotalMilliseconds:F2} ms | Warm avg: {warmAvgMs:F2} ms | " +
+            $"Frustum-visible behind wall: {frustumVisibleBehind}/{behindCount} | Occluded: {occludedBehind} ({cullRatio * 100.0:F1}%) | " +
+            $"Front visible: {frontVisible}/{frontIndices.Count} | Doorway visible: {doorwayVisible}/{doorwayIndices.Count} | " +
+            $"Occluder tris: {culler.RasterizedTriangleCount}");
+
+        Assert.True(frustumVisibleBehind >= 2_700, $"Expected >= 2,700 behind-wall items inside frustum, got {frustumVisibleBehind}");
+        Assert.True(cullRatio >= 0.90, $"Expected >= 90% behind-wall occlusion culling, got {cullRatio * 100.0:F1}% ({occludedBehind}/{frustumVisibleBehind})");
+        Assert.Equal(coldResult.CulledByOcclusionCount, warmResult.CulledByOcclusionCount);
+        Assert.True(swCold.Elapsed.TotalMilliseconds < 15.0, $"Expected cold occlusion build+test on 3,000+ objects < 15 ms, got {swCold.Elapsed.TotalMilliseconds:F2} ms");
+    }
+
+    [Fact]
+    public void Scene3DOcclusionCuller_NearPlaneCrossingAndCameraEnclosingObjects_AreNeverCulled()
+    {
+        var boxOccluder = CreateRightHandedSolidUnitBoxOccluder();
+        var occluderMeshes = new Scene3DOccluderMesh?[] { boxOccluder };
+
+        var cam = new FreeFlyCameraState
+        {
+            Position = new System.Numerics.Vector3(0f, 0f, -3f),
+            YawRadians = 0f,
+            PitchRadians = 0f,
+            FovDegrees = 60f,
+            NearPlane = 0.2f,
+            FarPlane = 500f
+        };
+        var vp = cam.ComputeViewProjectionMatrix(16f / 9f);
+
+        // Giant solid wall directly in front of camera at z = -1 covering 100% of screen
+        var wall = CreateBoxSceneItem(0, 0, "FullScreenWall", new System.Numerics.Vector3(0f, 0f, -1f), new System.Numerics.Vector3(40f, 40f, 0.2f));
+        // Object enclosing camera
+        var enclosing = CreateBoxSceneItem(1, 0, "CameraRoom", new System.Numerics.Vector3(0f, 0f, -3f), new System.Numerics.Vector3(8f, 8f, 8f));
+        // Object crossing near plane (from z = -3.1 to z = +10 behind wall)
+        var crossingNear = CreateBoxSceneItem(2, 0, "NearCrossingBeam", new System.Numerics.Vector3(0f, 0f, 3.45f), new System.Numerics.Vector3(1f, 1f, 13.1f));
+        // Object touching near plane (camera at -3, near = 0.2 -> near plane at z = -2.8)
+        var touchingNear = CreateBoxSceneItem(3, 0, "NearTouching", new System.Numerics.Vector3(0f, 0f, -2.75f), new System.Numerics.Vector3(0.4f, 0.4f, 0.15f));
+        // Control object strictly behind wall -> MUST be occluded
+        var behindControl = CreateBoxSceneItem(4, 0, "BehindWallControl", new System.Numerics.Vector3(0f, 0f, 10f), new System.Numerics.Vector3(1f, 1f, 1f));
+
+        var culler = new Scene3DOcclusionCuller();
+        culler.BeginFrame(vp, cam.Position, cam.NearPlane, 1280f, 720f);
+        culler.RasterizeOccluders([wall], occluderMeshes);
+
+        Assert.True(culler.HasOccluders);
+        Assert.False(culler.IsOccluded(wall));
+        Assert.False(culler.IsOccluded(enclosing));
+        Assert.False(culler.IsOccluded(crossingNear));
+        Assert.False(culler.IsOccluded(touchingNear));
+        Assert.True(culler.IsOccluded(behindControl));
+
+        // Also verify an angled close wall whose own triangles cross the near plane still clips and occludes objects behind it
+        var angledWorld = System.Numerics.Matrix4x4.CreateScale(new System.Numerics.Vector3(30f, 20f, 0.2f))
+            * System.Numerics.Matrix4x4.CreateRotationY(0.45f)
+            * System.Numerics.Matrix4x4.CreateTranslation(new System.Numerics.Vector3(0f, 0f, -1.2f));
+        var angledWall = new Scene3DRenderItem
+        {
+            Index = 10,
+            MeshIndex = 0,
+            Name = "NearClippedAngledWall",
+            IsActive = true,
+            AlphaMode = 0,
+            WorldMatrix = angledWorld,
+            WorldMin = new System.Numerics.Vector3(-15f, -10f, -9f),
+            WorldMax = new System.Numerics.Vector3(15f, 10f, 7f),
+            Tint = new System.Numerics.Vector4(0.8f, 0.8f, 0.8f, 1f)
+        };
+        culler.BeginFrame(vp, cam.Position, cam.NearPlane, 1280f, 720f);
+        culler.RasterizeOccluders([angledWall], occluderMeshes);
+        Assert.True(culler.HasOccluders);
+        Assert.False(culler.IsOccluded(angledWall));
+        Assert.True(culler.IsOccluded(behindControl));
+    }
+
+    [Fact]
+    public void Scene3DOcclusionCuller_TransparentCutoutColliderAndInactiveWalls_NeverActAsOccluders()
+    {
+        var boxOccluder = CreateRightHandedSolidUnitBoxOccluder();
+        var occluderMeshes = new Scene3DOccluderMesh?[] { boxOccluder };
+
+        var cam = new FreeFlyCameraState
+        {
+            Position = new System.Numerics.Vector3(0f, 0f, -4f),
+            YawRadians = 0f,
+            PitchRadians = 0f,
+            FovDegrees = 60f,
+            NearPlane = 0.1f,
+            FarPlane = 500f
+        };
+        var vp = cam.ComputeViewProjectionMatrix(16f / 9f);
+
+        var nonOccluderWalls = new (string Label, Scene3DRenderItem Wall, bool[]? TextureHasAlpha)[]
+        {
+            ("BlendAlphaMode", CreateBoxSceneItem(0, 0, "GlassWall", new System.Numerics.Vector3(0f, 0f, 0f), new System.Numerics.Vector3(30f, 30f, 0.4f), alphaMode: 2), null),
+            ("CutoutAlphaMode", CreateBoxSceneItem(0, 0, "FenceWall", new System.Numerics.Vector3(0f, 0f, 0f), new System.Numerics.Vector3(30f, 30f, 0.4f), alphaMode: 1), null),
+            ("PreserveAlpha", CreateBoxSceneItem(0, 0, "AlphaTexWall", new System.Numerics.Vector3(0f, 0f, 0f), new System.Numerics.Vector3(30f, 30f, 0.4f), preserveAlpha: true), null),
+            ("TranslucentTint", CreateBoxSceneItem(0, 0, "TintedGlass", new System.Numerics.Vector3(0f, 0f, 0f), new System.Numerics.Vector3(30f, 30f, 0.4f), tintAlpha: 0.5f), null),
+            ("Collider", CreateBoxSceneItem(0, 0, "WallCollider", new System.Numerics.Vector3(0f, 0f, 0f), new System.Numerics.Vector3(30f, 30f, 0.4f), isCollider: true), null),
+            ("Inactive", CreateBoxSceneItem(0, 0, "DisabledWall", new System.Numerics.Vector3(0f, 0f, 0f), new System.Numerics.Vector3(30f, 30f, 0.4f), isActive: false), null),
+            ("GpuTextureHasAlpha", CreateBoxSceneItem(0, 0, "AlphaMaskTexWall", new System.Numerics.Vector3(0f, 0f, 0f), new System.Numerics.Vector3(30f, 30f, 0.4f), textureIndex: 0), [true])
+        };
+
+        var behindItems = new List<Scene3DRenderItem>(200);
+        for (int i = 0; i < 200; i++)
+        {
+            float x = -4f + (i % 20) * 0.4f;
+            float y = -2f + (i / 20) * 0.4f;
+            behindItems.Add(CreateBoxSceneItem(i + 1, 0, $"Behind_{i}", new System.Numerics.Vector3(x, y, 12f), new System.Numerics.Vector3(0.5f, 0.5f, 0.5f)));
+        }
+
+        var culler = new Scene3DOcclusionCuller();
+        foreach (var testCase in nonOccluderWalls)
+        {
+            Assert.False(Scene3DOcclusionCuller.IsEligibleOccluder(testCase.Wall, testCase.TextureHasAlpha), testCase.Label);
+            culler.BeginFrame(vp, cam.Position, cam.NearPlane, 1280f, 720f);
+            culler.RasterizeOccluders([testCase.Wall], occluderMeshes, testCase.TextureHasAlpha);
+            Assert.Equal(0, culler.RasterizedOccluderCount);
+            Assert.False(culler.HasOccluders);
+
+            int culled = behindItems.Count(item => culler.IsOccluded(item, enableSmallFeatureCulling: false));
+            Assert.Equal(0, culled);
+        }
+    }
+
+    [Fact]
+    public void Scene3DOcclusionCuller_SmallFeatureCulling_CullsTinyDistantItemsOnly()
+    {
+        var cam = new FreeFlyCameraState
+        {
+            Position = System.Numerics.Vector3.Zero,
+            YawRadians = 0f,
+            PitchRadians = 0f,
+            FovDegrees = 60f,
+            NearPlane = 0.1f,
+            FarPlane = 2000f
+        };
+        var vp = cam.ComputeViewProjectionMatrix(1280f / 720f);
+
+        var culler = new Scene3DOcclusionCuller();
+        culler.BeginFrame(vp, cam.Position, cam.NearPlane, 1280f, 720f);
+
+        // 0.05m pebble at 400m -> projects to ~0.08 px (< 1.5 px) -> culled
+        var tinyFar = CreateBoxSceneItem(0, 0, "TinyFarPebble", new System.Numerics.Vector3(0f, 0f, 400f), new System.Numerics.Vector3(0.05f, 0.05f, 0.05f));
+        // 0.05m pebble at 2m -> close item -> NEVER culled
+        var tinyClose = CreateBoxSceneItem(1, 0, "TinyClosePebble", new System.Numerics.Vector3(0f, 0f, 2f), new System.Numerics.Vector3(0.05f, 0.05f, 0.05f));
+        // 10m building at 400m -> projects to ~15 px -> NEVER culled
+        var largeFar = CreateBoxSceneItem(2, 0, "LargeFarBuilding", new System.Numerics.Vector3(0f, 0f, 400f), new System.Numerics.Vector3(10f, 10f, 10f));
+
+        Assert.True(culler.IsOccluded(tinyFar, enableSmallFeatureCulling: true));
+        Assert.False(culler.IsOccluded(tinyFar, enableSmallFeatureCulling: false));
+        Assert.False(culler.IsOccluded(tinyClose, enableSmallFeatureCulling: true));
+        Assert.False(culler.IsOccluded(largeFar, enableSmallFeatureCulling: true));
+    }
+
+    [Fact]
+    public void Scene3DPreviewViewModel_OcclusionCullingToggleTelemetryAndOccluderPayload_WorkCleanly()
+    {
+        var vm = new Scene3DPreviewViewModel();
+        Assert.True(vm.EnableOcclusionCulling);
+        Assert.True(vm.CreateFilterOptions().EnableOcclusionCulling);
+
+        int filterChanges = 0;
+        vm.FiltersChanged += () => filterChanges++;
+        vm.EnableOcclusionCulling = false;
+        Assert.Equal(1, filterChanges);
+        Assert.False(vm.CreateFilterOptions().EnableOcclusionCulling);
+
+        var snap = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "OcclusionTestScene",
+            Items = [CreateBoxSceneItem(0, 0, "Item0", System.Numerics.Vector3.Zero, System.Numerics.Vector3.One)],
+            BoundsMin = -System.Numerics.Vector3.One,
+            BoundsMax = System.Numerics.Vector3.One,
+            FocusBoundsMin = -System.Numerics.Vector3.One,
+            FocusBoundsMax = System.Numerics.Vector3.One
+        };
+        vm.LoadSnapshot(snap);
+
+        // Backwards-compatible 3-arg UpdateTelemetry
+        vm.UpdateTelemetry(1, 0, 0);
+        Assert.Equal(0, vm.CulledByOcclusionCount);
+        Assert.Equal("Visible: 1/1 | Frustum: 0 | Occluded: 0 | Filtered: 0", vm.StatsSummaryText);
+
+        // 4-arg UpdateTelemetry with occlusion count
+        vm.UpdateTelemetry(42, 100, 15, 3200);
+        Assert.Equal(3200, vm.CulledByOcclusionCount);
+        Assert.Equal("Visible: 42/1 | Frustum: 100 | Occluded: 3200 | Filtered: 15", vm.StatsSummaryText);
+
+        // BuildUniqueMeshCpuPayload populates compact OccluderMesh for normal meshes and null for colliders
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-occ-payload");
+        var cube = CreateUnitCubeMesh(sf, 777, "WallCube");
+        var normalPayload = MeshPreviewControl.BuildUniqueMeshCpuPayloadForTests(new Scene3DUniqueMesh
+        {
+            MeshIndex = 0,
+            Name = "WallCube",
+            SourceMesh = cube
+        });
+        Assert.NotNull(normalPayload.OccluderMesh);
+        Assert.Equal(8, normalPayload.OccluderMesh!.VertexCount);
+        Assert.Equal(12, normalPayload.OccluderMesh.TriangleCount);
+
+        var colPayload = MeshPreviewControl.BuildUniqueMeshCpuPayloadForTests(new Scene3DUniqueMesh
+        {
+            MeshIndex = 1,
+            Name = "BoxCol",
+            ColliderGeometry = new ColliderMeshGeometry
+            {
+                Name = "BoxCol",
+                ColliderKind = ColliderKind.Box,
+                Positions = [new AssetStudio.Vector3(0, 0, 0), new AssetStudio.Vector3(1, 0, 0), new AssetStudio.Vector3(0, 1, 0)],
+                Normals = [new AssetStudio.Vector3(0, 0, 1), new AssetStudio.Vector3(0, 0, 1), new AssetStudio.Vector3(0, 0, 1)],
+                TriangleIndices = [0, 1, 2]
+            }
+        });
+        Assert.Null(colPayload.OccluderMesh);
+    }
 }

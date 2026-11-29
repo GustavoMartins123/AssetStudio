@@ -1462,6 +1462,142 @@ namespace AssetStudio.Tests
             return ms.ToArray();
         }
 
+        [Fact]
+        public void StreamCiphers_And_DialogCandidateDiscovery_SupportNonBlockAlignedBundles()
+        {
+            DecryptionHelper.Clear();
+            var tempRoot = Path.Combine(Path.GetTempPath(), "AssetStudio_UnalignedStreamCipherTests_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempRoot);
+
+            try
+            {
+                // 1. Odd-sized payloads (length % 16 == 5, length % 64 == 5) decrypt bit-for-bit across partial final blocks.
+                byte[] oddPayload = CreatePatternPayload(1029); // 1029 % 16 == 5, 1029 % 64 == 5
+                Assert.Equal(5, oddPayload.Length % 16);
+                Assert.Equal(5, oddPayload.Length % 64);
+
+                byte[] key256 = Enumerable.Range(0, 32).Select(i => (byte)(i * 11 + 5)).ToArray();
+                byte[] iv16 = Enumerable.Range(0, 16).Select(i => (byte)(0x40 + i)).ToArray();
+                byte[] nonce12 = Enumerable.Range(0, 12).Select(i => (byte)(0x70 + i)).ToArray();
+                byte[] xorKey = new byte[] { 0x3A, 0xC5, 0x71, 0x9E, 0x12 };
+
+                // AES-CTR fixed IV (partial final 5-byte block)
+                byte[] ctrFixed = EncryptAesCtr(oddPayload, key256, iv16, counterStart: 0, littleEndian: false, rangeStart: 0, rangeLength: -1);
+                Assert.Equal(oddPayload.Length, ctrFixed.Length);
+                using (var ctrFixedStream = new CipherTransformStream(new MemoryStream(ctrFixed), StreamCipherAlgorithm.AesCtr, key256, iv16))
+                {
+                    Assert.Equal(oddPayload.Length, ctrFixedStream.Length);
+                    AssertRandomSeekMatches(ctrFixedStream, oddPayload);
+                    using var cloned = ctrFixedStream.Clone(new MemoryStream(ctrFixed));
+                    Assert.Equal(oddPayload, ReadAllBytes(cloned));
+                }
+
+                // AES-CTR stream-prefix IV (16 + 1029 = 1045 bytes, partial final 5-byte block)
+                byte[] ctrPrefixed = iv16.Concat(ctrFixed).ToArray();
+                Assert.Equal(5, ctrPrefixed.Length % 16);
+                using (var ctrPrefixStream = new CipherTransformStream(new MemoryStream(ctrPrefixed), StreamCipherAlgorithm.AesCtr, key256, iv16, headerSkipBytes: 16))
+                {
+                    Assert.Equal(oddPayload.Length, ctrPrefixStream.Length);
+                    AssertRandomSeekMatches(ctrPrefixStream, oddPayload);
+                }
+
+                // ChaCha20 odd-sized payload (partial final 5-byte block)
+                byte[] chachaOdd = ApplyChaCha20(oddPayload, key256, nonce12, counterStart: 1);
+                Assert.Equal(oddPayload.Length, chachaOdd.Length);
+                using (var chaChaStream = new CipherTransformStream(new MemoryStream(chachaOdd), StreamCipherAlgorithm.ChaCha20, key256, nonce12, counterStart: 1))
+                {
+                    Assert.Equal(oddPayload.Length, chaChaStream.Length);
+                    AssertRandomSeekMatches(chaChaStream, oddPayload);
+                }
+
+                // XOR odd-sized payload
+                byte[] xorOdd = new byte[oddPayload.Length];
+                for (int i = 0; i < oddPayload.Length; i++)
+                {
+                    xorOdd[i] = (byte)(oddPayload[i] ^ xorKey[i % xorKey.Length]);
+                }
+
+                using (var xorStream = new XorTransformStream(new MemoryStream(xorOdd), xorKey))
+                {
+                    Assert.Equal(oddPayload.Length, xorStream.Length);
+                    AssertRandomSeekMatches(xorStream, oddPayload);
+                }
+
+                // 2. DecryptionKeyDialogViewModel discovers & pairs non-16B-aligned encrypted bundles (both with barriers and via folder scan).
+                string gameRoot = Path.Combine(tempRoot, "StreamCipherGame");
+                string bundleDir = Path.Combine(gameRoot, "StreamCipherGame_Data", "StreamingAssets", "aa", "StandaloneWindows64");
+                Directory.CreateDirectory(bundleDir);
+                string exePath = Path.Combine(gameRoot, "StreamCipherGame.exe");
+                File.WriteAllBytes(exePath, new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+
+                byte[] plainBundle = Array.Empty<byte>();
+                for (int payloadLen = 1029; payloadLen < 1200; payloadLen++)
+                {
+                    byte[] candidate = RuntimeGameCaptureTests.BuildLz4Bundle("CAB-odd-ctr", payloadLen, seed: 73);
+                    if (candidate.Length % 16 == 5)
+                    {
+                        plainBundle = candidate;
+                        break;
+                    }
+                }
+
+                Assert.Equal(5, plainBundle.Length % 16);
+
+                byte[] encryptedBundle = EncryptAesCtr(plainBundle, key256, iv16, counterStart: 0, littleEndian: false, rangeStart: 0, rangeLength: -1);
+                string oddBundlePath = Path.Combine(bundleDir, "stage_stream.bundle");
+                File.WriteAllBytes(oddBundlePath, encryptedBundle);
+                Assert.Equal(5, new FileInfo(oddBundlePath).Length % 16);
+
+                // Case A: Barrier-provided unaligned encrypted bundle
+                var barrier = new StreamEncryptionBarrier("EncryptedBundleContainer", oddBundlePath, "Encrypted container", 0.9, "AA BB CC DD");
+                var barrierVm = new DecryptionKeyDialogViewModel(
+                    new DecryptionDialogContext(false, gameRoot, 0, 1, 0.0, new[] { barrier }),
+                    userProfilesDirectoryOverride: tempRoot);
+                Assert.Equal(GameKeyCapture.IsSupported, barrierVm.ShowGameCaptureSection);
+                if (GameKeyCapture.IsSupported)
+                {
+                    Assert.True(barrierVm.HasCaptureTarget);
+                    Assert.True(barrierVm.CaptureFromGameCommand.CanExecute(null));
+                }
+
+                // Case B: No pre-populated barriers -> folder scan fallback discovers non-16B-aligned bundle
+                var scanOnlyVm = new DecryptionKeyDialogViewModel(
+                    new DecryptionDialogContext(false, gameRoot, 0, 1, 0.0, Array.Empty<StreamEncryptionBarrier>()),
+                    userProfilesDirectoryOverride: tempRoot);
+                Assert.Equal(GameKeyCapture.IsSupported, scanOnlyVm.ShowGameCaptureSection);
+                if (GameKeyCapture.IsSupported)
+                {
+                    Assert.True(scanOnlyVm.HasCaptureTarget);
+                    Assert.True(scanOnlyVm.CaptureFromGameCommand.CanExecute(null));
+                }
+
+                // Case C: Manual executable selection pairs cleanly with non-16B-aligned bundle outside game root
+                string externalDir = Path.Combine(tempRoot, "external_odd");
+                Directory.CreateDirectory(externalDir);
+                string externalOddBundle = Path.Combine(externalDir, "loose_odd.bundle");
+                File.WriteAllBytes(externalOddBundle, encryptedBundle);
+                var manualVm = new DecryptionKeyDialogViewModel(
+                    new DecryptionDialogContext(
+                        false,
+                        externalDir,
+                        0,
+                        1,
+                        0.0,
+                        new[] { new StreamEncryptionBarrier("EncryptedBundleContainer", externalOddBundle, "Encrypted container", 0.9, "AA BB") }),
+                    userProfilesDirectoryOverride: tempRoot);
+                Assert.False(manualVm.HasCaptureTarget);
+                manualVm.SetCaptureExecutable(exePath);
+                Assert.False(manualVm.HasValidationError);
+                Assert.True(manualVm.HasCaptureTarget);
+                Assert.Equal(GameKeyCapture.IsSupported, manualVm.CaptureFromGameCommand.CanExecute(null));
+            }
+            finally
+            {
+                DecryptionHelper.Clear();
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
         private static byte[] CreatePatternPayload(int length)
         {
             var data = new byte[length];

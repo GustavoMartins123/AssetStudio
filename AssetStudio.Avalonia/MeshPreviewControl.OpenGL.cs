@@ -716,6 +716,7 @@ void main()
         private int uniformSceneInstancedHasTexture;
         private int uniformSceneInstancedAlphaTest;
         private int uniformSceneInstancedCameraPos;
+        private bool supportsBaseInstanceDraw;
 
         protected override void OnOpenGlInit(GlInterface gl)
         {
@@ -725,6 +726,10 @@ void main()
 
                 var version = gl.ContextInfo?.Version;
                 isGles = version.HasValue && version.Value.Type == GlProfileType.OpenGLES;
+                supportsBaseInstanceDraw = !isGles
+                    && version.HasValue
+                    && (version.Value.Major > 4 || (version.Value.Major == 4 && version.Value.Minor >= 2))
+                    && gl.GetProcAddress("glDrawElementsInstancedBaseInstance") != IntPtr.Zero;
                 string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
                 string precision = isGles ? "precision mediump float;" : "";
 
@@ -878,6 +883,7 @@ void main()
                 DeleteProgramIfCreated(ref pgmGreenID);
                 DeleteProgramIfCreated(ref pgmYellowID);
                 CleanupScene3DGpuResources();
+                supportsBaseInstanceDraw = false;
                 DeleteProgramIfCreated(ref pgmSceneInstancedID);
                 DeleteProgramIfCreated(ref pgmRedID);
                 DeletePreviewTextures();

@@ -629,6 +629,455 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        public async Task GameKeyCapture_ProcessExitDuringRestart_DoesNotTriggerAntiCheat_AndCapturesFromRelaunchedProcess()
+        {
+            string root = RuntimeGameCaptureTests.CreateTempDirectory();
+            try
+            {
+                string bundleDirectory = RuntimeGameCaptureTests.CreateGameLayout(root);
+                var random = new Random(211);
+                byte[] key = new byte[32];
+                random.NextBytes(key);
+                CaptureResult capture = Capture(bundleDirectory, random, key);
+                GameCaptureTarget target = GameCaptureTarget.TryResolve(capture.Files[0])!;
+
+                var image = new RuntimeGameCaptureTests.ManagedImage(random);
+                image.AddArray(key).AddArray(new byte[32]);
+                image.AddDump(RuntimeGameCaptureTests.MakeDump(capture.Plain[1], 8184));
+                image.AddDump(RuntimeGameCaptureTests.MakeDump(capture.Plain[0], capture.Plain[0].Length));
+                byte[] memoryBytes = image.ToArray();
+
+                const int initialPid = 41001;
+                const int terminatingPid = 41002;
+                const int crashHandlerPid = 41003;
+                const int relaunchedPid = 41004;
+
+                var ownedSteps = new Queue<IReadOnlyList<CapturedProcessInfo>>(new IReadOnlyList<CapturedProcessInfo>[]
+                {
+                    new[] { new CapturedProcessInfo(initialPid, GameName, target.ExecutablePath, 80_000_000) },
+                    new[] { new CapturedProcessInfo(initialPid, GameName, target.ExecutablePath, 80_000_000) },
+                    Array.Empty<CapturedProcessInfo>(),
+                    new[] { new CapturedProcessInfo(crashHandlerPid, "UnityCrashHandler64", Path.Combine(target.GameDirectory, "UnityCrashHandler64.exe"), 250_000_000) },
+                    new[] { new CapturedProcessInfo(terminatingPid, GameName, target.ExecutablePath, 60_000_000) },
+                    new[]
+                    {
+                        new CapturedProcessInfo(crashHandlerPid, "UnityCrashHandler64", Path.Combine(target.GameDirectory, "UnityCrashHandler64.exe"), 300_000_000),
+                        new CapturedProcessInfo(relaunchedPid, GameName, target.ExecutablePath, 90_000_000),
+                    },
+                });
+
+                int initialScans = 0;
+                var scannedPids = new List<int>();
+                var progressMessages = new List<string>();
+                using var runtime = new FakeGameCaptureRuntime(
+                    ownedSteps,
+                    isAlive: pid => pid == relaunchedPid || pid == crashHandlerPid,
+                    scan: (pid, validation, maxDumpBytes) =>
+                    {
+                        scannedPids.Add(pid);
+                        if (pid == initialPid)
+                        {
+                            initialScans++;
+                            if (initialScans == 1)
+                            {
+                                return new GameMemoryScanResult(Array.Empty<CapturedKey>(), Array.Empty<PlaintextBundleDump>());
+                            }
+
+                            throw new GameMemoryAccessException(ProcessMemoryReader.WindowsErrorInvalidParameter, processExited: true);
+                        }
+
+                        if (pid == terminatingPid)
+                        {
+                            throw new GameMemoryAccessException(ProcessMemoryReader.WindowsErrorAccessDenied, processExited: false);
+                        }
+
+                        var keys = new Dictionary<string, CapturedKey>(StringComparer.Ordinal);
+                        var dumps = new Dictionary<string, PlaintextBundleDump>(StringComparer.Ordinal);
+                        GameMemoryCapture.ScanBuffer(memoryBytes, validation, maxDumpBytes, keys, dumps);
+                        return new GameMemoryScanResult(keys.Values.ToArray(), dumps.Values.ToArray());
+                    });
+
+                GameCaptureResult result = await GameKeyCapture.RunAsync(
+                    target,
+                    new SyncProgress<GameCaptureProgress>(p => progressMessages.Add(p.Message)),
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None,
+                    runtime);
+
+                Assert.Equal(GameCaptureStatus.Succeeded, result.Status);
+                Assert.NotNull(result.Profile);
+                Assert.Equal(2, result.ValidatedFiles);
+                Assert.DoesNotContain(crashHandlerPid, scannedPids);
+                Assert.Contains(relaunchedPid, scannedPids);
+                Assert.Contains(progressMessages, msg => msg.Contains("Waiting for the game to restart", StringComparison.Ordinal));
+                Assert.True(runtime.Closed);
+            }
+            finally
+            {
+                RuntimeGameCaptureTests.TryDeleteDirectory(root);
+            }
+        }
+
+        [Fact]
+        public async Task GameKeyCapture_PersistentAccessDeniedOnLiveProcess_AbortsAsAntiCheatDetected_WithNativeErrorCode()
+        {
+            string root = RuntimeGameCaptureTests.CreateTempDirectory();
+            try
+            {
+                string bundleDirectory = RuntimeGameCaptureTests.CreateGameLayout(root);
+                CaptureResult capture = Capture(bundleDirectory, new Random(221));
+                GameCaptureTarget target = GameCaptureTarget.TryResolve(capture.Files[0])!;
+
+                const int protectedPid = 42001;
+                var liveProcess = new[] { new CapturedProcessInfo(protectedPid, GameName, target.ExecutablePath, 120_000_000) };
+                var ownedSteps = new Queue<IReadOnlyList<CapturedProcessInfo>>(new IReadOnlyList<CapturedProcessInfo>[]
+                {
+                    liveProcess,
+                    liveProcess,
+                    liveProcess,
+                    liveProcess,
+                });
+
+                int scanAttempts = 0;
+                using var runtime = new FakeGameCaptureRuntime(
+                    ownedSteps,
+                    isAlive: pid => pid == protectedPid,
+                    scan: (_, _, _) =>
+                    {
+                        scanAttempts++;
+                        throw new GameMemoryAccessException(ProcessMemoryReader.WindowsErrorAccessDenied, processExited: false);
+                    });
+
+                GameCaptureResult result = await GameKeyCapture.RunAsync(
+                    target,
+                    progress: null,
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None,
+                    runtime);
+
+                Assert.Equal(GameCaptureStatus.AntiCheatDetected, result.Status);
+                Assert.Equal(GameKeyCapture.RequiredConsecutiveAccessDeniedChecks, scanAttempts);
+                Assert.Contains("OS error 5", result.Message, StringComparison.Ordinal);
+                Assert.True(runtime.Closed);
+
+                // Verify platform-specific OS error classification for both Windows and Linux error codes.
+                Assert.True(ProcessMemoryReader.IsProcessExitedError(ProcessMemoryReader.WindowsErrorInvalidParameter, isWindows: true));
+                Assert.False(ProcessMemoryReader.IsAccessDeniedError(ProcessMemoryReader.WindowsErrorInvalidParameter, isWindows: true));
+                Assert.True(ProcessMemoryReader.IsAccessDeniedError(ProcessMemoryReader.WindowsErrorAccessDenied, isWindows: true));
+                Assert.False(ProcessMemoryReader.IsProcessExitedError(ProcessMemoryReader.WindowsErrorAccessDenied, isWindows: true));
+
+                Assert.True(ProcessMemoryReader.IsProcessExitedError(ProcessMemoryReader.LinuxErrorSrch, isWindows: false));
+                Assert.True(ProcessMemoryReader.IsProcessExitedError(ProcessMemoryReader.LinuxErrorNoEnt, isWindows: false));
+                Assert.False(ProcessMemoryReader.IsAccessDeniedError(ProcessMemoryReader.LinuxErrorSrch, isWindows: false));
+                Assert.True(ProcessMemoryReader.IsAccessDeniedError(ProcessMemoryReader.LinuxErrorAcces, isWindows: false));
+                Assert.True(ProcessMemoryReader.IsAccessDeniedError(ProcessMemoryReader.LinuxErrorPerm, isWindows: false));
+            }
+            finally
+            {
+                RuntimeGameCaptureTests.TryDeleteDirectory(root);
+            }
+        }
+
+        [Fact]
+        public void GameKeyCapture_DeprioritizesAndSkipsAuxiliaryCrashHandlerProcesses()
+        {
+            string fakeRoot = Path.Combine(Path.GetTempPath(), "SampleGame");
+            var crashHandler64 = new CapturedProcessInfo(101, "UnityCrashHandler64", Path.Combine(fakeRoot, "UnityCrashHandler64.exe"), 512_000_000);
+            var crashHandler32 = new CapturedProcessInfo(102, "UnityCrashHandler32", Path.Combine(fakeRoot, "UnityCrashHandler32.exe"), 256_000_000);
+            var shaderCompiler = new CapturedProcessInfo(103, "UnityShaderCompiler", Path.Combine(fakeRoot, "UnityShaderCompiler.exe"), 400_000_000);
+            var mainGame = new CapturedProcessInfo(104, "SampleGame", Path.Combine(fakeRoot, "SampleGame.exe"), 40_000_000);
+            var helperWorker = new CapturedProcessInfo(105, "HelperWorker", Path.Combine(fakeRoot, "HelperWorker.exe"), 200_000_000);
+
+            // Auxiliary crash handlers alone never become the primary scan target.
+            Assert.Null(GameKeyCapture.SelectPrimaryProcess(new[] { crashHandler64, crashHandler32, shaderCompiler }, "SampleGame"));
+
+            // Main game process beats larger auxiliary crash handlers and larger unrelated helper processes.
+            CapturedProcessInfo? selected = GameKeyCapture.SelectPrimaryProcess(
+                new[] { crashHandler64, helperWorker, mainGame },
+                "SampleGame");
+            Assert.NotNull(selected);
+            Assert.Equal(mainGame.Id, selected!.Value.Id);
+
+            // When no process matches the executable name (e.g. wrapper/interpreter process), pick the largest non-auxiliary process.
+            CapturedProcessInfo? fallback = GameKeyCapture.SelectPrimaryProcess(
+                new[] { crashHandler64, helperWorker },
+                "SampleGame");
+            Assert.NotNull(fallback);
+            Assert.Equal(helperWorker.Id, fallback!.Value.Id);
+        }
+
+        [Theory]
+        [InlineData(false, false, 0u, 0, 5)]
+        [InlineData(false, true, 0u, 256, 5)]
+        [InlineData(true, false, 0u, 256, 5)]
+        [InlineData(true, true, 1u, 0, 11)]
+        public async Task NonBlockAligned_AesCtr_Bundles_CaptureRecoverAndDecryptEndToEnd(
+            bool ivFromStreamPrefix,
+            bool counterLittleEndian,
+            uint counterStart,
+            int maskLength,
+            int targetRemainder)
+        {
+            string root = RuntimeGameCaptureTests.CreateTempDirectory();
+            string? profileId = null;
+            try
+            {
+                string bundleDirectory = RuntimeGameCaptureTests.CreateGameLayout(root);
+                var random = new Random(311 + (ivFromStreamPrefix ? 10 : 0) + (counterLittleEndian ? 20 : 0) + maskLength);
+                byte[] key = new byte[32];
+                byte[] iv = new byte[16];
+                byte[] mask = new byte[maskLength];
+                random.NextBytes(key);
+                random.NextBytes(iv);
+                random.NextBytes(mask);
+
+                byte[] smallPlain = BuildBundleWithRemainder(2800, targetRemainder, seed: 31);
+                byte[] bigPlain = BuildBundleWithRemainder(20000, targetRemainder, seed: 32);
+                Assert.Equal(targetRemainder, smallPlain.Length % 16);
+                Assert.Equal(targetRemainder, bigPlain.Length % 16);
+
+                string smallPath = Path.Combine(bundleDirectory, "small_ctr.enc");
+                string bigPath = Path.Combine(bundleDirectory, "big_ctr.enc");
+                File.WriteAllBytes(smallPath, EncryptAesCtrWithOptionalPrefix(smallPlain, key, iv, mask, counterStart, counterLittleEndian, ivFromStreamPrefix));
+                File.WriteAllBytes(bigPath, EncryptAesCtrWithOptionalPrefix(bigPlain, key, iv, mask, counterStart, counterLittleEndian, ivFromStreamPrefix));
+
+                Assert.NotEqual(0, new FileInfo(smallPath).Length % 16);
+                Assert.NotEqual(0, new FileInfo(bigPath).Length % 16);
+
+                // GameCaptureTarget accepts non-16B-aligned encrypted bundles via both TryResolve and FromExecutable.
+                GameCaptureTarget? target = GameCaptureTarget.TryResolve(smallPath);
+                Assert.NotNull(target);
+                Assert.Equal(2, target!.SampleFiles.Count);
+
+                GameCaptureTarget? fromExe = GameCaptureTarget.FromExecutable(target.ExecutablePath, smallPath);
+                Assert.NotNull(fromExe);
+                Assert.Equal(2, fromExe!.SampleFiles.Count);
+
+                // PKCS7 tails are empty for pure stream-cipher bundles, yet KnownPlainProbes + recovery succeed.
+                List<FileTail> tails = KeyValidationContext.LoadTails(target.SampleFiles);
+                Assert.Empty(tails);
+
+                var image = new RuntimeGameCaptureTests.ManagedImage(random);
+                image.AddArray(key).AddArray(new byte[32]);
+                image.AddDump(RuntimeGameCaptureTests.MakeDump(bigPlain, 8184));
+                image.AddDump(RuntimeGameCaptureTests.MakeDump(smallPlain, smallPlain.Length));
+                byte[] memoryBytes = image.ToArray();
+
+                // First scan discovers plaintext dumps; second scan builds KnownPlainProbes and captures the CTR key.
+                var initialKeys = new Dictionary<string, CapturedKey>(StringComparer.Ordinal);
+                var initialDumps = new Dictionary<string, PlaintextBundleDump>(StringComparer.Ordinal);
+                GameMemoryCapture.ScanBuffer(
+                    memoryBytes,
+                    KeyValidationContext.Create(tails, target.SampleFiles, null),
+                    GameMemoryCapture.DefaultDumpBytes,
+                    initialKeys,
+                    initialDumps);
+                Assert.Empty(initialKeys);
+                Assert.Equal(2, initialDumps.Count);
+
+                KeyValidationContext probeContext = KeyValidationContext.Create(tails, target.SampleFiles, initialDumps.Values.ToArray());
+                Assert.NotEmpty(probeContext.Probes);
+                Assert.All(probeContext.Probes, probe => Assert.False(probe.BlockAligned));
+
+                var probedKeys = new Dictionary<string, CapturedKey>(StringComparer.Ordinal);
+                GameMemoryCapture.ScanBuffer(memoryBytes, probeContext, GameMemoryCapture.DefaultDumpBytes, probedKeys, new Dictionary<string, PlaintextBundleDump>(StringComparer.Ordinal));
+                CapturedKey capturedKey = Assert.Single(probedKeys.Values);
+                Assert.Equal(key, capturedKey.Key);
+                Assert.Equal(CapturedCipherKind.Aes, capturedKey.Kind);
+                Assert.Equal(CapturedCipherMode.Ctr, capturedKey.Mode);
+                Assert.False(capturedKey.Padding);
+                Assert.Equal(counterLittleEndian, capturedKey.CounterLittleEndian);
+
+                // RuntimeCipherRecovery recovers exact IV, mask, and decrypts bit-for-bit identically through TryOpenDecoded.
+                Assert.True(RuntimeCipherRecovery.TryRecover(capturedKey, target.SampleFiles, initialDumps.Values.ToArray(), out CapturedCipher? recovered));
+                Assert.NotNull(recovered);
+                Assert.Equal(ivFromStreamPrefix, recovered!.IvFromStreamPrefix);
+                Assert.Equal(mask, recovered.Mask);
+                if (!ivFromStreamPrefix && counterStart == 0)
+                {
+                    Assert.Equal(iv, recovered.FixedIv);
+                }
+
+                foreach ((string filePath, byte[] expectedPlain) in new[] { (smallPath, smallPlain), (bigPath, bigPlain) })
+                {
+                    using var raw = File.OpenRead(filePath);
+                    Assert.True(RuntimeCipherRecovery.TryOpenDecoded(raw, recovered, out Stream decoded));
+                    using (decoded)
+                    {
+                        using var copy = new MemoryStream();
+                        decoded.CopyTo(copy);
+                        Assert.Equal(expectedPlain, copy.ToArray());
+                    }
+                }
+
+                // Full GameKeyCapture.RunAsync must NOT abort with NoSuitableFiles when tails are empty.
+                var liveProcess = new[] { new CapturedProcessInfo(43001, GameName, target.ExecutablePath, 100_000_000) };
+                using var runtime = new FakeGameCaptureRuntime(
+                    new Queue<IReadOnlyList<CapturedProcessInfo>>(new IReadOnlyList<CapturedProcessInfo>[] { liveProcess, liveProcess, liveProcess }),
+                    isAlive: _ => true,
+                    scan: (_, validation, maxDumpBytes) =>
+                    {
+                        var k = new Dictionary<string, CapturedKey>(StringComparer.Ordinal);
+                        var d = new Dictionary<string, PlaintextBundleDump>(StringComparer.Ordinal);
+                        GameMemoryCapture.ScanBuffer(memoryBytes, validation, maxDumpBytes, k, d);
+                        return new GameMemoryScanResult(k.Values.ToArray(), d.Values.ToArray());
+                    });
+
+                GameCaptureResult captureResult = await GameKeyCapture.RunAsync(target, progress: null, TimeSpan.FromSeconds(10), CancellationToken.None, runtime);
+                Assert.Equal(GameCaptureStatus.Succeeded, captureResult.Status);
+                Assert.NotNull(captureResult.Profile);
+                Assert.Equal(2, captureResult.ValidatedFiles);
+
+                DecryptionProfile profile = GameKeyCapture.BuildProfile(target, recovered);
+                Assert.True(profile.Validate(out string? validationError), validationError);
+                Assert.Equal("aes-ctr", profile.Algorithm);
+                Assert.Equal(ivFromStreamPrefix, profile.IvFromStreamPrefix);
+
+                DecryptionHelper.RegisterProfile(profile);
+                profileId = profile.Id;
+                foreach ((string filePath, byte[] expectedPlain) in new[] { (smallPath, smallPlain), (bigPath, bigPlain) })
+                {
+                    using var raw = File.OpenRead(filePath);
+                    using Stream? decoded = DecryptionHelper.CheckAndDecryptStream(raw, filePath, out string? providerId, out _);
+                    Assert.Equal("DeclarativeProfile", providerId);
+                    Assert.NotNull(decoded);
+                    using var copy = new MemoryStream();
+                    decoded!.CopyTo(copy);
+                    Assert.Equal(expectedPlain, copy.ToArray());
+                }
+            }
+            finally
+            {
+                if (profileId != null)
+                {
+                    DecryptionHelper.RemoveProfile(profileId);
+                }
+
+                RuntimeGameCaptureTests.TryDeleteDirectory(root);
+            }
+        }
+
+        private static byte[] BuildBundleWithRemainder(int startLength, int remainder, int seed)
+        {
+            for (int length = startLength; length < startLength + 128; length++)
+            {
+                byte[] bundle = RuntimeGameCaptureTests.BuildLz4Bundle("CAB-ctr-" + seed, length, seed);
+                if (bundle.Length % 16 == remainder)
+                {
+                    return bundle;
+                }
+            }
+
+            throw new InvalidOperationException($"Could not build a bundle with length % 16 == {remainder}.");
+        }
+
+        private static byte[] EncryptAesCtrWithOptionalPrefix(
+            byte[] plain,
+            byte[] key,
+            byte[] iv,
+            byte[] mask,
+            uint counterStart,
+            bool littleEndian,
+            bool ivPrefix)
+        {
+            var output = new byte[plain.Length];
+            using var aes = Aes.Create();
+            aes.Key = key;
+            aes.Mode = CipherMode.ECB;
+            aes.Padding = PaddingMode.None;
+            Span<byte> counter = stackalloc byte[16];
+            Span<byte> keystream = stackalloc byte[16];
+            for (int offset = 0; offset < plain.Length; offset += 16)
+            {
+                GameMemoryCapture.BuildCounterBlock(iv, (ulong)(offset / 16) + counterStart, littleEndian, counter);
+                aes.EncryptEcb(counter, keystream, PaddingMode.None);
+                for (int i = 0; i < 16 && offset + i < plain.Length; i++)
+                {
+                    byte masked = (byte)(plain[offset + i] ^ (offset + i < mask.Length ? mask[offset + i] : 0));
+                    output[offset + i] = (byte)(masked ^ keystream[i]);
+                }
+            }
+
+            return ivPrefix ? iv.Concat(output).ToArray() : output;
+        }
+
+        private sealed class SyncProgress<T> : IProgress<T>
+        {
+            private readonly Action<T> handler;
+
+            public SyncProgress(Action<T> handler) => this.handler = handler;
+
+            public void Report(T value) => handler(value);
+        }
+
+        private sealed class FakeGameCaptureRuntime : IGameCaptureRuntime
+        {
+            private readonly Queue<IReadOnlyList<CapturedProcessInfo>> ownedSteps;
+            private readonly Func<int, bool> isAlive;
+            private readonly Func<int, KeyValidationContext, int, GameMemoryScanResult> scan;
+            private IReadOnlyList<CapturedProcessInfo> lastOwned = Array.Empty<CapturedProcessInfo>();
+
+            public FakeGameCaptureRuntime(
+                Queue<IReadOnlyList<CapturedProcessInfo>> ownedSteps,
+                Func<int, bool> isAlive,
+                Func<int, KeyValidationContext, int, GameMemoryScanResult> scan)
+            {
+                this.ownedSteps = ownedSteps;
+                this.isAlive = isAlive;
+                this.scan = scan;
+            }
+
+            public bool Closed { get; private set; }
+            public bool IsSupported => true;
+            public TimeSpan EarlyExitGrace => TimeSpan.FromSeconds(10);
+            public TimeSpan PollDelay => TimeSpan.FromMilliseconds(5);
+            public TimeSpan EmptyProcessPollDelay => TimeSpan.FromMilliseconds(5);
+            public TimeSpan AccessDeniedRetryDelay => TimeSpan.FromMilliseconds(5);
+
+            public bool TryDetectAntiCheat(string gameDirectory, out string reason)
+            {
+                reason = string.Empty;
+                return false;
+            }
+
+            public bool IsAlreadyRunning(GameCaptureTarget target) => false;
+
+            public bool TryLaunch(GameCaptureTarget target, out int launchedId, out string? error)
+            {
+                launchedId = 41001;
+                error = null;
+                return true;
+            }
+
+            public IReadOnlyList<CapturedProcessInfo> RefreshOwned()
+            {
+                if (ownedSteps.Count > 0)
+                {
+                    lastOwned = ownedSteps.Dequeue();
+                }
+
+                return lastOwned;
+            }
+
+            public bool IsProcessAlive(int processId) => isAlive(processId);
+            public bool IsProcessExitedError(int nativeErrorCode) => ProcessMemoryReader.IsProcessExitedError(nativeErrorCode, isWindows: true);
+            public bool IsAccessDeniedError(int nativeErrorCode) => ProcessMemoryReader.IsAccessDeniedError(nativeErrorCode, isWindows: true);
+
+            public GameMemoryScanResult ScanProcess(int processId, KeyValidationContext validation, int maxDumpBytes, CancellationToken cancellationToken)
+                => scan(processId, validation, maxDumpBytes);
+
+            public Task CloseAllAsync()
+            {
+                Closed = true;
+                return Task.CompletedTask;
+            }
+
+            public void Dispose()
+            {
+            }
+        }
+
         private sealed record CaptureResult(CapturedCipher Cipher, byte[] Key, string[] Files, byte[][] Plain);
 
         private static CaptureResult Capture(string directory, Random random, byte[]? key = null)

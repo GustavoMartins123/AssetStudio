@@ -22,6 +22,25 @@ namespace AssetStudio.Avalonia
         {
             public float[] InterleavedPosNormUv = Array.Empty<float>(); // [px,py,pz, nx,ny,nz, u,v] * vCount
             public int[] Indices = Array.Empty<int>();
+            public Scene3DOccluderMesh? OccluderMesh;
+        }
+
+        private readonly struct SceneDrawSpan
+        {
+            public SceneDrawSpan(int meshIndex, int texIndex, int baseInstance, int count, float minDistSq)
+            {
+                MeshIndex = meshIndex;
+                TexIndex = texIndex;
+                BaseInstance = baseInstance;
+                Count = count;
+                MinDistSq = minDistSq;
+            }
+
+            public int MeshIndex { get; }
+            public int TexIndex { get; }
+            public int BaseInstance { get; }
+            public int Count { get; }
+            public float MinDistSq { get; }
         }
 
         private sealed class SceneUniqueGpuMesh
@@ -52,6 +71,12 @@ namespace AssetStudio.Avalonia
             public bool PreserveAlpha { get; }
         }
 
+        private static readonly Comparison<SceneDrawSpan> CompareSpanFrontToBack =
+            static (a, b) => a.MinDistSq.CompareTo(b.MinDistSq);
+
+        private static readonly Comparison<SceneDrawSpan> CompareSpanBackToFront =
+            static (a, b) => b.MinDistSq.CompareTo(a.MinDistSq);
+
         private readonly object scene3DUploadLock = new();
         private bool isScene3DMode;
         private bool hasPendingScene3DUpload;
@@ -60,20 +85,27 @@ namespace AssetStudio.Avalonia
         private PreparedUniqueMeshCpu[]? pendingScene3DCpuMeshes;
         private readonly List<PendingScene3DTextureUpload> pendingScene3DTextureUploads = new();
         private SceneUniqueGpuMesh[]? sceneUniqueGpuMeshes;
+        private Scene3DOccluderMesh?[]? sceneOccluderMeshes;
+        private readonly Scene3DOcclusionCuller sceneOcclusionCuller = new();
         private int[]? sceneGpuTextureIds;
         private bool[]? sceneGpuTextureHasAlpha;
         private int sceneInstanceVbo;
+        private int sceneInstanceVboCapacityInstances;
         private float[] sceneInstanceScratch = Array.Empty<float>();
-        private readonly Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> sceneOpaqueBuckets = new();
+        private readonly List<Scene3DRenderItem> sceneFrustumVisibleScratch = new(1024);
+        private readonly Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> sceneOpaqueCullableBuckets = new();
+        private readonly Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> sceneOpaqueDoubleSidedBuckets = new();
         private readonly Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> sceneOverlayBuckets = new();
-        private readonly List<(int MeshIndex, int TexIndex, int BaseInstance, int Count)> sceneOpaqueSpansScratch = new();
-        private readonly List<(int MeshIndex, int TexIndex, int BaseInstance, int Count)> sceneOverlaySpansScratch = new();
+        private readonly List<SceneDrawSpan> sceneOpaqueCullableSpansScratch = new();
+        private readonly List<SceneDrawSpan> sceneOpaqueDoubleSidedSpansScratch = new();
+        private readonly List<SceneDrawSpan> sceneOverlaySpansScratch = new();
 
         private Scene3DPreviewSnapshot? activeSceneSnapshot;
         private Scene3DPreviewViewModel? activeSceneViewModel;
         private readonly FreeFlyCameraState sceneFreeCamera = new();
         private int lastReportedVisible = -1;
         private int lastReportedFrustumCulled = -1;
+        private int lastReportedOcclusionCulled = -1;
         private int lastReportedFilterCulled = -1;
         private int scene3DLoadCounter;
 
@@ -100,6 +132,7 @@ namespace AssetStudio.Avalonia
             isScene3DMode = true;
             lastReportedVisible = -1;
             lastReportedFrustumCulled = -1;
+            lastReportedOcclusionCulled = -1;
             lastReportedFilterCulled = -1;
 
             ApplySceneCameraFocus(snapshot, viewModel);
@@ -250,11 +283,14 @@ namespace AssetStudio.Avalonia
                 sceneUniqueGpuMeshes = null;
             }
 
+            sceneOccluderMeshes = null;
+
             if (sceneInstanceVbo != 0)
             {
                 GL.DeleteBuffer(sceneInstanceVbo);
                 sceneInstanceVbo = 0;
             }
+            sceneInstanceVboCapacityInstances = 0;
         }
 
         private void CleanupScene3DTextureResources()
@@ -330,11 +366,14 @@ namespace AssetStudio.Avalonia
                 CleanupScene3DMeshResources();
                 if (cpuMeshes != null && cpuMeshes.Length > 0)
                 {
+                    const int initialInstanceCapacity = 1024;
                     GL.GenBuffers(1, out sceneInstanceVbo);
                     GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
-                    GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(1024 * InstanceByteStride), IntPtr.Zero, BufferUsageHint.StreamDraw);
+                    GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(initialInstanceCapacity * InstanceByteStride), IntPtr.Zero, BufferUsageHint.StreamDraw);
+                    sceneInstanceVboCapacityInstances = initialInstanceCapacity;
 
                     var gpuMeshes = new SceneUniqueGpuMesh[cpuMeshes.Length];
+                    var occluderMeshes = new Scene3DOccluderMesh?[cpuMeshes.Length];
                     for (int i = 0; i < cpuMeshes.Length; i++)
                     {
                         var cpu = cpuMeshes[i];
@@ -342,6 +381,8 @@ namespace AssetStudio.Avalonia
                         {
                             continue;
                         }
+
+                        occluderMeshes[i] = cpu.OccluderMesh;
 
                         int meshVao = GL.GenVertexArray();
                         GL.BindVertexArray(meshVao);
@@ -394,6 +435,7 @@ namespace AssetStudio.Avalonia
                     GL.BindVertexArray(0);
                     GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
                     sceneUniqueGpuMeshes = gpuMeshes;
+                    sceneOccluderMeshes = occluderMeshes;
                 }
             }
 
@@ -494,12 +536,15 @@ namespace AssetStudio.Avalonia
                 activeCamPos = eye;
             }
 
+            var sysViewProj = sysView * sysProj;
             ViewFrustum? frustum = vm.EnableFrustumCulling
-                ? ViewFrustum.FromViewProjection(sysView * sysProj)
+                ? ViewFrustum.FromViewProjection(sysViewProj)
                 : null;
 
-            foreach (var list in sceneOpaqueBuckets.Values) list.Clear();
+            foreach (var list in sceneOpaqueCullableBuckets.Values) list.Clear();
+            foreach (var list in sceneOpaqueDoubleSidedBuckets.Values) list.Clear();
             foreach (var list in sceneOverlayBuckets.Values) list.Clear();
+            sceneFrustumVisibleScratch.Clear();
 
             var filters = vm.CreateFilterOptions();
             var items = snapshot.Items;
@@ -509,6 +554,7 @@ namespace AssetStudio.Avalonia
             int visibleOpaque = 0;
             int visibleOverlay = 0;
             int culledFrustum = 0;
+            int culledOcclusion = 0;
             int culledFilter = 0;
 
             for (int i = 0; i < items.Count; i++)
@@ -532,36 +578,79 @@ namespace AssetStudio.Avalonia
                     continue;
                 }
 
+                sceneFrustumVisibleScratch.Add(item);
+            }
+
+            bool runOcclusion = vm.EnableOcclusionCulling && sceneFrustumVisibleScratch.Count > 0;
+            if (runOcclusion)
+            {
+                sceneOcclusionCuller.BeginFrame(sysViewProj, activeCamPos, sceneFreeCamera.NearPlane, width, height);
+                if (sceneOccluderMeshes != null)
+                {
+                    sceneOcclusionCuller.RasterizeOccluders(sceneFrustumVisibleScratch, sceneOccluderMeshes, gpuTexAlpha);
+                }
+            }
+
+            for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
+            {
+                var item = sceneFrustumVisibleScratch[i];
+                if (runOcclusion && sceneOcclusionCuller.IsOccluded(item, enableSmallFeatureCulling: true))
+                {
+                    culledOcclusion++;
+                    continue;
+                }
+
                 int effectiveTexIdx = (gpuTextures != null
                     && (uint)item.TextureIndex < (uint)gpuTextures.Length
                     && gpuTextures[item.TextureIndex] != 0)
                     ? item.TextureIndex
                     : -1;
 
-                var bucketKey = (meshIdx, effectiveTexIdx);
+                var bucketKey = (item.MeshIndex, effectiveTexIdx);
+                bool texHasAlpha = effectiveTexIdx >= 0
+                    && gpuTexAlpha != null
+                    && effectiveTexIdx < gpuTexAlpha.Length
+                    && gpuTexAlpha[effectiveTexIdx];
                 bool isOverlay = item.IsCollider || !item.IsActive || item.AlphaMode == 2 || item.Tint.W < 0.95f;
-                var targetMap = isOverlay ? sceneOverlayBuckets : sceneOpaqueBuckets;
+
+                Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> targetMap;
+                if (isOverlay)
+                {
+                    targetMap = sceneOverlayBuckets;
+                    visibleOverlay++;
+                }
+                else
+                {
+                    bool canBackfaceCull = item.AlphaMode == 0
+                        && !item.PreserveAlpha
+                        && !texHasAlpha
+                        && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(item.WorldMatrix) >= 0f;
+                    targetMap = canBackfaceCull ? sceneOpaqueCullableBuckets : sceneOpaqueDoubleSidedBuckets;
+                    visibleOpaque++;
+                }
+
                 if (!targetMap.TryGetValue(bucketKey, out var bucket))
                 {
                     bucket = new List<Scene3DRenderItem>(4);
                     targetMap[bucketKey] = bucket;
                 }
                 bucket.Add(item);
-
-                if (isOverlay) visibleOverlay++;
-                else visibleOpaque++;
             }
 
             int visibleTotal = visibleOpaque + visibleOverlay;
-            if (visibleTotal != lastReportedVisible || culledFrustum != lastReportedFrustumCulled || culledFilter != lastReportedFilterCulled)
+            if (visibleTotal != lastReportedVisible
+                || culledFrustum != lastReportedFrustumCulled
+                || culledOcclusion != lastReportedOcclusionCulled
+                || culledFilter != lastReportedFilterCulled)
             {
                 lastReportedVisible = visibleTotal;
                 lastReportedFrustumCulled = culledFrustum;
+                lastReportedOcclusionCulled = culledOcclusion;
                 lastReportedFilterCulled = culledFilter;
                 var camPosCopy = activeCamPos;
                 Dispatcher.UIThread.Post(() =>
                 {
-                    vm.UpdateTelemetry(visibleTotal, culledFrustum, culledFilter);
+                    vm.UpdateTelemetry(visibleTotal, culledFrustum, culledFilter, culledOcclusion);
                     vm.UpdateCameraReadout(camPosCopy);
                 }, DispatcherPriority.Background);
             }
@@ -579,39 +668,34 @@ namespace AssetStudio.Avalonia
             }
 
             int writeCursor = 0;
-            sceneOpaqueSpansScratch.Clear();
-            foreach (var kvp in sceneOpaqueBuckets)
+            PackBucketsToSpans(sceneOpaqueCullableBuckets, sceneOpaqueCullableSpansScratch, activeCamPos, ref writeCursor);
+            PackBucketsToSpans(sceneOpaqueDoubleSidedBuckets, sceneOpaqueDoubleSidedSpansScratch, activeCamPos, ref writeCursor);
+            PackBucketsToSpans(sceneOverlayBuckets, sceneOverlaySpansScratch, activeCamPos, ref writeCursor);
+
+            // Sort opaque spans front-to-back to maximize GPU Early-Z rejection, overlays back-to-front for blending
+            if (sceneOpaqueCullableSpansScratch.Count > 1)
             {
-                var bucket = kvp.Value;
-                if (bucket.Count == 0) continue;
-                int baseInst = writeCursor;
-                for (int k = 0; k < bucket.Count; k++)
-                {
-                    WriteInstanceToBuffer(bucket[k], sceneInstanceScratch, writeCursor * InstanceFloatStride);
-                    writeCursor++;
-                }
-                sceneOpaqueSpansScratch.Add((kvp.Key.MeshIndex, kvp.Key.TexIndex, baseInst, bucket.Count));
+                sceneOpaqueCullableSpansScratch.Sort(CompareSpanFrontToBack);
+            }
+            if (sceneOpaqueDoubleSidedSpansScratch.Count > 1)
+            {
+                sceneOpaqueDoubleSidedSpansScratch.Sort(CompareSpanFrontToBack);
+            }
+            if (sceneOverlaySpansScratch.Count > 1)
+            {
+                sceneOverlaySpansScratch.Sort(CompareSpanBackToFront);
             }
 
-            sceneOverlaySpansScratch.Clear();
-            foreach (var kvp in sceneOverlayBuckets)
-            {
-                var bucket = kvp.Value;
-                if (bucket.Count == 0) continue;
-                int baseInst = writeCursor;
-                for (int k = 0; k < bucket.Count; k++)
-                {
-                    WriteInstanceToBuffer(bucket[k], sceneInstanceScratch, writeCursor * InstanceFloatStride);
-                    writeCursor++;
-                }
-                sceneOverlaySpansScratch.Add((kvp.Key.MeshIndex, kvp.Key.TexIndex, baseInst, bucket.Count));
-            }
-
+            // Reuse persistent VBO capacity with BufferSubData instead of reallocating BufferData every frame
             GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
-            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(writeCursor * InstanceByteStride), sceneInstanceScratch, BufferUsageHint.StreamDraw);
+            if (writeCursor > sceneInstanceVboCapacityInstances)
+            {
+                int newCapacity = Math.Max(writeCursor, Math.Max(1024, sceneInstanceVboCapacityInstances * 2));
+                sceneInstanceVboCapacityInstances = newCapacity;
+                GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(newCapacity * InstanceByteStride), IntPtr.Zero, BufferUsageHint.StreamDraw);
+            }
+            GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)(writeCursor * InstanceByteStride), sceneInstanceScratch);
 
-            // Disable backface culling so left-handed / negative-scale mirrored Unity meshes never vanish
-            GL.Disable(EnableCap.CullFace);
             GL.UseProgram(pgmSceneInstancedID);
 
             var glView = ToOpenTkMatrix(sysView);
@@ -652,16 +736,34 @@ namespace AssetStudio.Avalonia
                 }
             }
 
-            // 1) Opaque instanced pass (1 GL.DrawElementsInstanced call per unique visible (mesh, texture) pair!)
+            // 1) Solid single-sided positive-determinant opaque pass (front-to-back + hardware backface culling)
             GL.DepthMask(true);
-            for (int i = 0; i < sceneOpaqueSpansScratch.Count; i++)
+            if (sceneOpaqueCullableSpansScratch.Count > 0)
             {
-                var span = sceneOpaqueSpansScratch[i];
-                BindTextureState(span.TexIndex);
-                DrawInstancedMeshSpan(gpuMeshes[span.MeshIndex], span.BaseInstance, span.Count);
+                GL.Enable(EnableCap.CullFace);
+                GL.CullFace(CullFaceMode.Back);
+                GL.FrontFace(FrontFaceDirection.Ccw);
+                for (int i = 0; i < sceneOpaqueCullableSpansScratch.Count; i++)
+                {
+                    var span = sceneOpaqueCullableSpansScratch[i];
+                    BindTextureState(span.TexIndex);
+                    DrawInstancedMeshSpan(gpuMeshes[span.MeshIndex], span.BaseInstance, span.Count);
+                }
             }
 
-            // 2) Translucent colliders / inactive overlays pass
+            // 2) Double-sided opaque / cutout / negative-determinant mirrored pass (CullFace disabled)
+            GL.Disable(EnableCap.CullFace);
+            if (sceneOpaqueDoubleSidedSpansScratch.Count > 0)
+            {
+                for (int i = 0; i < sceneOpaqueDoubleSidedSpansScratch.Count; i++)
+                {
+                    var span = sceneOpaqueDoubleSidedSpansScratch[i];
+                    BindTextureState(span.TexIndex);
+                    DrawInstancedMeshSpan(gpuMeshes[span.MeshIndex], span.BaseInstance, span.Count);
+                }
+            }
+
+            // 3) Translucent colliders / inactive overlays pass
             if (sceneOverlaySpansScratch.Count > 0)
             {
                 GL.DepthMask(false);
@@ -677,13 +779,53 @@ namespace AssetStudio.Avalonia
                 GL.DepthMask(true);
             }
 
+            GL.Disable(EnableCap.CullFace);
             GL.BindTexture(TextureTarget.Texture2D, 0);
             GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+        }
+
+        private void PackBucketsToSpans(
+            Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> buckets,
+            List<SceneDrawSpan> dstSpans,
+            System.Numerics.Vector3 cameraPos,
+            ref int writeCursor)
+        {
+            dstSpans.Clear();
+            foreach (var kvp in buckets)
+            {
+                var bucket = kvp.Value;
+                if (bucket.Count == 0) continue;
+                int baseInst = writeCursor;
+                float minDistSq = float.PositiveInfinity;
+                for (int k = 0; k < bucket.Count; k++)
+                {
+                    var item = bucket[k];
+                    WriteInstanceToBuffer(item, sceneInstanceScratch, writeCursor * InstanceFloatStride);
+                    writeCursor++;
+
+                    var closest = System.Numerics.Vector3.Clamp(cameraPos, item.WorldMin, item.WorldMax);
+                    float dSq = System.Numerics.Vector3.DistanceSquared(cameraPos, closest);
+                    if (dSq < minDistSq) minDistSq = dSq;
+                }
+                dstSpans.Add(new SceneDrawSpan(kvp.Key.MeshIndex, kvp.Key.TexIndex, baseInst, bucket.Count, minDistSq));
+            }
         }
 
         private void DrawInstancedMeshSpan(SceneUniqueGpuMesh gpuMesh, int baseInstance, int instanceCount)
         {
             GL.BindVertexArray(gpuMesh.Vao);
+            if (supportsBaseInstanceDraw)
+            {
+                GL.DrawElementsInstancedBaseInstance(
+                    PrimitiveType.Triangles,
+                    gpuMesh.IndexCount,
+                    DrawElementsType.UnsignedInt,
+                    IntPtr.Zero,
+                    instanceCount,
+                    baseInstance);
+                return;
+            }
+
             GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
             IntPtr baseByteOffset = (IntPtr)(baseInstance * InstanceByteStride);
             GL.VertexAttribPointer(4, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 0);
@@ -824,10 +966,15 @@ namespace AssetStudio.Avalonia
                     ComputeSmoothNormalsInPlace(verts, indices);
                 }
 
+                var occluderMesh = indices.Length >= 3
+                    ? Scene3DOccluderMesh.FromInterleavedPosNormUv(verts, indices, SceneVertexFloatStride)
+                    : null;
+
                 return new PreparedUniqueMeshCpu
                 {
                     InterleavedPosNormUv = verts,
-                    Indices = indices
+                    Indices = indices,
+                    OccluderMesh = occluderMesh != null && occluderMesh.IsValid ? occluderMesh : null
                 };
             }
 
