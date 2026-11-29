@@ -1219,11 +1219,82 @@
                                         </ItemsControl>
                                     </ScrollViewer>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <Border CornerRadius="3" Padding="5,1" Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}" IsVisible="{Binding Scene3DPreview.HasShadingSummary}" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Scene3DPreview.ShadingSummaryText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayTextBrush}" VerticalAlignment="Center" />
+                                        </Border>
                                         <TextBlock Text="{Binding Scene3DPreview.StatsSummaryText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
                                         <TextBlock Text="{Binding Scene3DPreview.CameraPositionText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Grid>
                             </StackPanel>
+                        </Border>
+                        <!-- Full-Scene 3D Selected Object Inspector Bar -->
+                        <Border x:Name="Scene3DSelectionOverlay"
+                                Classes="overlay-panel"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Bottom"
+                                Margin="8,0,8,8"
+                                Padding="10,6"
+                                IsVisible="{Binding Scene3DPreview.HasSelectedItem}">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                                <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Scene3DPreview.SelectedItemName}"
+                                               ToolTip.Tip="{Binding Scene3DPreview.SelectedItemHierarchyPath}"
+                                               FontWeight="SemiBold"
+                                               FontSize="12"
+                                               Foreground="{DynamicResource AppOverlayTextBrush}"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,8,0" />
+                                    <Border CornerRadius="3"
+                                            Padding="6,1"
+                                            Margin="0,0,8,0"
+                                            Background="{DynamicResource SystemControlHighlightAccentBrush}"
+                                            VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Scene3DPreview.SelectedItemShadingModeBadge}"
+                                                   FontSize="10"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="White"
+                                                   VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock Text="{Binding Scene3DPreview.SelectedItemMaterialSummary}"
+                                               FontSize="11"
+                                               Foreground="{DynamicResource AppOverlayMutedTextBrush}"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,8,0" />
+                                    <TextBlock Text="{Binding Scene3DPreview.SelectedItemFeaturesText}"
+                                               FontFamily="{StaticResource AppMonoFontFamily}"
+                                               FontSize="10"
+                                               Foreground="{DynamicResource AppOverlayMutedTextBrush}"
+                                               IsVisible="{Binding Scene3DPreview.HasSelectedItemFeatures}"
+                                               VerticalAlignment="Center" />
+                                </WrapPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                    <Button Content="Hierarchy"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Focus GameObject in Scene Hierarchy"
+                                            Command="{Binding Scene3DPreview.FocusSelectedInHierarchyCommand}" />
+                                    <Button Content="Mesh"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Inspect Mesh in Asset List"
+                                            Command="{Binding Scene3DPreview.InspectSelectedMeshCommand}" />
+                                    <Button Content="Material"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Open Material in Asset List"
+                                            Command="{Binding Scene3DPreview.InspectSelectedMaterialCommand}" />
+                                    <Button Content="×"
+                                            Height="22"
+                                            Padding="6,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Clear 3D selection"
+                                            Command="{Binding Scene3DPreview.ClearSelectionCommand}" />
+                                </StackPanel>
+                            </Grid>
                         </Border>
                         <!-- Full-Scene 3D Preview Live Loading Overlay -->
                         <Border x:Name="Scene3DLoadingOverlay"

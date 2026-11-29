@@ -1,6 +1,8 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
@@ -17,6 +19,362 @@ namespace AssetStudio.Avalonia
         private const int SceneVertexByteStride = SceneVertexFloatStride * sizeof(float); // 32 bytes
         private const int InstanceFloatStride = 32; // 16 mat4 + 4 tint + 4 uvScaleOffset + 4 pbrParams + 4 emissionAndMode
         private const int InstanceByteStride = InstanceFloatStride * sizeof(float); // 128 bytes
+        private const double Scene3DClickDragThresholdPx = 5.0;
+
+        private const string vsScenePbrInstancedSource = @"
+layout(location = 0) in vec3 vertexPosition;
+layout(location = 1) in vec3 normalDirection;
+layout(location = 2) in vec2 vertexTexCoord;
+layout(location = 4) in vec4 iModelCol0;
+layout(location = 5) in vec4 iModelCol1;
+layout(location = 6) in vec4 iModelCol2;
+layout(location = 7) in vec4 iModelCol3;
+layout(location = 8) in vec4 iTint;
+layout(location = 9) in vec4 iUvScaleOffset;
+layout(location = 10) in vec4 iPbrParams;
+layout(location = 11) in vec4 iEmissionAndMode;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+out vec2 vTexCoord;
+out vec4 vTint;
+out vec4 vUvScaleOffset;
+out vec4 vPbrParams;
+out vec4 vEmissionAndMode;
+out float vDetSign;
+void main()
+{
+	mat4 modelMat = mat4(iModelCol0, iModelCol1, iModelCol2, iModelCol3);
+	vec4 worldPos = modelMat * vec4(vertexPosition, 1.0);
+	gl_Position = projMatrix * viewMatrix * worldPos;
+	vWorldPos = worldPos.xyz;
+	mat3 m3 = mat3(modelMat);
+	float det = determinant(m3);
+	mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
+	vec3 wn = normalMat * normalDirection;
+	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+	vDetSign = det < 0.0 ? -1.0 : 1.0;
+	vTexCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y);
+	vTint = iTint;
+	vUvScaleOffset = iUvScaleOffset;
+	vPbrParams = iPbrParams;
+	vEmissionAndMode = iEmissionAndMode;
+}";
+
+        private const string fsScenePbrInstancedSource = @"
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+in vec2 vTexCoord;
+in vec4 vTint;
+in vec4 vUvScaleOffset;
+in vec4 vPbrParams;
+in vec4 vEmissionAndMode;
+in float vDetSign;
+uniform sampler2D uBaseMap;
+uniform sampler2D uNormalMap;
+uniform sampler2D uMaskMap;
+uniform sampler2D uEmissionMap;
+uniform int uHasTexture;
+uniform int uAlphaTest;
+uniform float uHasNormalMap;
+uniform float uNormalScale;
+uniform float uHasMaskMap;
+uniform int uMaskPackingKind;
+uniform float uHasEmissionMap;
+uniform float uIsDoubleSided;
+uniform float uIsToon;
+uniform vec3 uCameraPos;
+layout(location = 0) out vec4 outputColor;
+
+const float SCENE_PI = 3.14159265359;
+
+vec3 sceneSrgbToLinear(vec3 c)
+{
+	return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 sceneLinearToSrgb(vec3 c)
+{
+	return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+vec3 sceneAcesToneMap(vec3 x)
+{
+	return clamp((x * (2.51 * x + 0.03)) / max(x * (2.43 * x + 0.59) + 0.14, vec3(1e-5)), 0.0, 1.0);
+}
+
+vec3 scenePerturbNormal(vec3 N, vec3 worldPos, vec2 uv, vec3 mapN)
+{
+	vec3 dp1 = dFdx(worldPos);
+	vec3 dp2 = dFdy(worldPos);
+	vec2 duv1 = dFdx(uv);
+	vec2 duv2 = dFdy(uv);
+	vec3 dp2perp = cross(dp2, N);
+	vec3 dp1perp = cross(N, dp1);
+	vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+	vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+	float maxLenSq = max(dot(T, T), dot(B, B));
+	if (maxLenSq < 1e-10)
+	{
+		return N;
+	}
+	float invmax = inversesqrt(maxLenSq);
+	mat3 TBN = mat3(T * invmax, B * invmax, N);
+	vec3 perturbed = TBN * mapN;
+	return length(perturbed) > 1e-5 ? normalize(perturbed) : N;
+}
+
+float sceneDistGgx(float ndoth, float roughness)
+{
+	float a = roughness * roughness;
+	float a2 = a * a;
+	float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+	return a2 / max(SCENE_PI * d * d, 1e-6);
+}
+
+float sceneGeomSmith(float ndotv, float ndotl, float roughness)
+{
+	float r = roughness + 1.0;
+	float k = (r * r) * 0.125;
+	float gv = ndotv / max(ndotv * (1.0 - k) + k, 1e-5);
+	float gl = ndotl / max(ndotl * (1.0 - k) + k, 1e-5);
+	return gv * gl;
+}
+
+vec3 sceneEvalLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 kdBase, vec3 f0, float roughness)
+{
+	float ndotl = max(dot(N, L), 0.0);
+	if (ndotl <= 1e-5) return vec3(0.0);
+	float ndotv = max(dot(N, V), 0.001);
+	vec3 H = normalize(V + L);
+	float ndoth = max(dot(N, H), 0.0);
+	float vdoth = max(dot(V, H), 0.0);
+	float D = sceneDistGgx(ndoth, roughness);
+	float G = sceneGeomSmith(ndotv, ndotl, roughness);
+	vec3 F = f0 + (1.0 - f0) * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
+	vec3 spec = (D * G * F) / max(4.0 * ndotv * ndotl, 0.0001);
+	vec3 diff = (vec3(1.0) - F) * kdBase / SCENE_PI;
+	return (diff + spec) * radiance * ndotl;
+}
+
+void main()
+{
+	vec2 uv = vec2(
+		vTexCoord.x * vUvScaleOffset.x + vUvScaleOffset.z,
+		1.0 - ((1.0 - vTexCoord.y) * vUvScaleOffset.y + vUvScaleOffset.w));
+
+	vec3 albedo = sceneSrgbToLinear(vTint.rgb);
+	float alpha = vTint.a;
+	if (uHasTexture == 1)
+	{
+		vec4 texColor = texture(uBaseMap, uv);
+		albedo *= sceneSrgbToLinear(texColor.rgb);
+		alpha *= texColor.a;
+	}
+
+	float metallic = clamp(vPbrParams.x, 0.0, 1.0);
+	float roughness = clamp(vPbrParams.y, 0.04, 1.0);
+	float alphaCutoff = clamp(vPbrParams.z, 0.02, 0.98);
+	int isUnlit = vPbrParams.w > 0.5 ? 1 : 0;
+	int alphaMode = int(vEmissionAndMode.w + 0.5);
+
+	float outAlpha = 1.0;
+	if (alphaMode == 1)
+	{
+		if (alpha < alphaCutoff)
+		{
+			discard;
+		}
+		outAlpha = 1.0;
+	}
+	else if (uAlphaTest == 1 && alphaMode == 0)
+	{
+		if (alpha < max(alphaCutoff, 0.35))
+		{
+			discard;
+		}
+		outAlpha = 1.0;
+	}
+	else if (alphaMode == 2 || vTint.a < 0.99)
+	{
+		outAlpha = clamp(alpha, 0.0, 1.0);
+		if (outAlpha < 0.02) discard;
+	}
+
+	vec3 emission = max(vEmissionAndMode.rgb, vec3(0.0));
+	if (uHasEmissionMap > 0.5)
+	{
+		vec3 emTex = sceneSrgbToLinear(texture(uEmissionMap, uv).rgb);
+		vec3 emScale = (emission.r + emission.g + emission.b) > 1e-4 ? emission : vec3(1.0);
+		emission = emScale * emTex;
+	}
+
+	if (isUnlit == 1)
+	{
+		vec3 unlit = albedo + emission;
+		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? sceneAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
+		outputColor = vec4(sceneLinearToSrgb(mappedUnlit), outAlpha);
+		return;
+	}
+
+	vec3 N = normalize(vWorldNormal);
+	float facingSign = (gl_FrontFacing ? 1.0 : -1.0) * vDetSign;
+	if (facingSign < 0.0 || (uIsDoubleSided > 0.5 && !gl_FrontFacing))
+	{
+		N = -N;
+	}
+
+	if (uHasNormalMap > 0.5)
+	{
+		vec4 ns = texture(uNormalMap, uv);
+		vec2 nxy = (ns.rg * 2.0 - 1.0) * uNormalScale;
+		float nz = sqrt(max(0.001, 1.0 - min(0.999, dot(nxy, nxy))));
+		N = scenePerturbNormal(N, vWorldPos, uv, normalize(vec3(nxy, nz)));
+	}
+
+	float ao = 1.0;
+	if (uHasMaskMap > 0.5)
+	{
+		vec4 mask = texture(uMaskMap, uv);
+		if (uMaskPackingKind == 1)
+		{
+			metallic = clamp(mask.r, 0.0, 1.0);
+			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 2)
+		{
+			metallic = clamp(mask.r, 0.0, 1.0);
+			ao = clamp(mask.g, 0.0, 1.0);
+			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
+		}
+		else if (uMaskPackingKind == 3)
+		{
+			roughness = clamp(mask.g, 0.04, 1.0);
+			metallic = clamp(mask.b, 0.0, 1.0);
+		}
+		else if (uMaskPackingKind == 4)
+		{
+			ao = clamp(mask.g, 0.0, 1.0);
+		}
+	}
+
+	vec3 toCam = uCameraPos - vWorldPos;
+	vec3 V = length(toCam) > 1e-5 ? normalize(toCam) : vec3(0.0, 0.0, 1.0);
+
+	if (uIsToon > 0.5)
+	{
+		vec3 sunDir = normalize(vec3(0.50, 0.78, 0.38));
+		float ndotl = dot(N, sunDir);
+		float cel = smoothstep(0.02, 0.12, ndotl);
+		vec3 shadowAlbedo = albedo * vec3(0.68, 0.70, 0.80);
+		vec3 litColor = mix(shadowAlbedo, albedo * vec3(1.12, 1.10, 1.06), cel);
+		float ndotvToon = max(dot(N, V), 0.0);
+		float rim = pow(clamp(1.0 - ndotvToon, 0.0, 1.0), 3.2) * smoothstep(0.0, 0.45, ndotl + 0.35) * 0.22;
+		vec3 toonHdr = litColor * ao + albedo * rim + emission;
+		outputColor = vec4(sceneLinearToSrgb(sceneAcesToneMap(toonHdr)), outAlpha);
+		return;
+	}
+
+	vec3 f0 = mix(vec3(0.04), albedo, metallic);
+	vec3 kdBase = albedo * (1.0 - metallic);
+
+	vec3 direct = sceneEvalLight(N, V, normalize(vec3(0.50, 0.78, 0.38)), vec3(2.25, 2.18, 2.05), kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, normalize(vec3(-0.62, 0.45, -0.58)), vec3(0.62, 0.72, 0.88), kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, normalize(vec3(0.15, -0.85, -0.25)), vec3(0.26, 0.25, 0.24), kdBase, f0, roughness);
+
+	float ndotv = max(dot(N, V), 0.001);
+	float hemi = N.y * 0.5 + 0.5;
+	vec3 envDiff = mix(vec3(0.20, 0.20, 0.22), vec3(0.42, 0.48, 0.58), hemi);
+	vec3 R = reflect(-V, N);
+	float reflHemi = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+	float smoothFactor = 1.0 - roughness;
+	vec3 envSpec = mix(vec3(0.10, 0.11, 0.13), vec3(0.52, 0.58, 0.68), reflHemi) * (smoothFactor * smoothFactor);
+	float fresnelPow = pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
+	vec3 fIbl = f0 + (max(vec3(smoothFactor * 0.5), f0) - f0) * fresnelPow;
+	vec3 ambient = ((vec3(1.0) - fIbl) * kdBase * envDiff + fIbl * envSpec) * ao;
+
+	vec3 hdr = ambient + direct + emission;
+	outputColor = vec4(sceneLinearToSrgb(sceneAcesToneMap(hdr)), outAlpha);
+}";
+
+        private readonly record struct SceneBatchKey(
+            int MeshIndex,
+            int TexIndex,
+            int NormalTexIndex,
+            int MaskTexIndex,
+            int MaskPackingKind,
+            int EmissionTexIndex,
+            int AlphaMode,
+            bool IsDoubleSided,
+            bool IsToon,
+            int NormalScaleQuantized);
+
+        private sealed class SceneOccluderArrayDictionary : IReadOnlyDictionary<int, Scene3DOccluderMesh>
+        {
+            private readonly Scene3DOccluderMesh?[] _meshes;
+
+            public SceneOccluderArrayDictionary(Scene3DOccluderMesh?[] meshes)
+            {
+                _meshes = meshes;
+            }
+
+            public Scene3DOccluderMesh this[int key] => _meshes[key] ?? throw new KeyNotFoundException();
+            public IEnumerable<int> Keys
+            {
+                get
+                {
+                    for (int i = 0; i < _meshes.Length; i++)
+                    {
+                        if (_meshes[i] != null) yield return i;
+                    }
+                }
+            }
+            public IEnumerable<Scene3DOccluderMesh> Values
+            {
+                get
+                {
+                    for (int i = 0; i < _meshes.Length; i++)
+                    {
+                        if (_meshes[i] is { } m) yield return m;
+                    }
+                }
+            }
+            public int Count
+            {
+                get
+                {
+                    int c = 0;
+                    for (int i = 0; i < _meshes.Length; i++)
+                    {
+                        if (_meshes[i] != null) c++;
+                    }
+                    return c;
+                }
+            }
+            public bool ContainsKey(int key) => (uint)key < (uint)_meshes.Length && _meshes[key] != null;
+            public bool TryGetValue(int key, out Scene3DOccluderMesh value)
+            {
+                if ((uint)key < (uint)_meshes.Length && _meshes[key] is { } found)
+                {
+                    value = found;
+                    return true;
+                }
+                value = null!;
+                return false;
+            }
+            public IEnumerator<KeyValuePair<int, Scene3DOccluderMesh>> GetEnumerator()
+            {
+                for (int i = 0; i < _meshes.Length; i++)
+                {
+                    if (_meshes[i] is { } m)
+                    {
+                        yield return new KeyValuePair<int, Scene3DOccluderMesh>(i, m);
+                    }
+                }
+            }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
 
         internal sealed class PreparedUniqueMeshCpu
         {
@@ -27,17 +385,15 @@ namespace AssetStudio.Avalonia
 
         private readonly struct SceneDrawSpan
         {
-            public SceneDrawSpan(int meshIndex, int texIndex, int baseInstance, int count, float minDistSq)
+            public SceneDrawSpan(SceneBatchKey key, int baseInstance, int count, float minDistSq)
             {
-                MeshIndex = meshIndex;
-                TexIndex = texIndex;
+                Key = key;
                 BaseInstance = baseInstance;
                 Count = count;
                 MinDistSq = minDistSq;
             }
 
-            public int MeshIndex { get; }
-            public int TexIndex { get; }
+            public SceneBatchKey Key { get; }
             public int BaseInstance { get; }
             public int Count { get; }
             public float MinDistSq { get; }
@@ -113,12 +469,42 @@ namespace AssetStudio.Avalonia
         private int sceneInstanceVboCapacityInstances;
         private float[] sceneInstanceScratch = Array.Empty<float>();
         private readonly List<Scene3DRenderItem> sceneFrustumVisibleScratch = new(1024);
-        private readonly Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> sceneOpaqueCullableBuckets = new();
-        private readonly Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> sceneOpaqueDoubleSidedBuckets = new();
-        private readonly Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> sceneOverlayBuckets = new();
+        private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOpaqueCullableBuckets = new();
+        private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOpaqueDoubleSidedBuckets = new();
+        private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOverlayBuckets = new();
         private readonly List<SceneDrawSpan> sceneOpaqueCullableSpansScratch = new();
         private readonly List<SceneDrawSpan> sceneOpaqueDoubleSidedSpansScratch = new();
         private readonly List<SceneDrawSpan> sceneOverlaySpansScratch = new();
+
+        private int pgmScenePbrInstancedID;
+        private bool scenePbrShaderCompileAttempted;
+        private int uniformViewMatrixScenePbr;
+        private int uniformProjMatrixScenePbr;
+        private int uniformScenePbrCameraPos;
+        private int uniformScenePbrBaseMap;
+        private int uniformScenePbrNormalMap;
+        private int uniformScenePbrMaskMap;
+        private int uniformScenePbrEmissionMap;
+        private int uniformScenePbrHasTexture;
+        private int uniformScenePbrAlphaTest;
+        private int uniformScenePbrHasNormalMap;
+        private int uniformScenePbrNormalScale;
+        private int uniformScenePbrHasMaskMap;
+        private int uniformScenePbrMaskPackingKind;
+        private int uniformScenePbrHasEmissionMap;
+        private int uniformScenePbrIsDoubleSided;
+        private int uniformScenePbrIsToon;
+
+        private int sceneSelectionBoxVao;
+        private int sceneSelectionBoxVbo;
+        private readonly float[] sceneSelectionBoxVertsScratch = new float[24 * 3];
+        private int scene3DSelectedItemIndex = -1;
+        private bool scene3DPickingHandlersAttached;
+        private bool scene3DPointerDownLeft;
+        private global::Avalonia.Point scene3DPointerDownPos;
+        private int scene3DPointerClickCount;
+
+        public event Action<Scene3DPickHit?>? Scene3DObjectPicked;
 
         private Scene3DPreviewSnapshot? activeSceneSnapshot;
         private Scene3DPreviewViewModel? activeSceneViewModel;
@@ -137,11 +523,187 @@ namespace AssetStudio.Avalonia
 
         internal bool IsFreeCameraActive => isScene3DMode && (activeSceneViewModel?.IsFreeCameraEnabled ?? true);
 
+        public void SetSelectedScene3DItemIndex(int itemIndex)
+        {
+            if (scene3DSelectedItemIndex == itemIndex)
+            {
+                return;
+            }
+
+            scene3DSelectedItemIndex = itemIndex;
+            if (isScene3DMode)
+            {
+                RequestNextFrameRendering();
+            }
+        }
+
+        public void FocusCameraOnScene3DItem(Scene3DRenderItem item)
+        {
+            if (item == null || !isScene3DMode)
+            {
+                return;
+            }
+
+            var itemMin = item.WorldMin;
+            var itemMax = item.WorldMax;
+            var fullMin = activeSceneSnapshot?.BoundsMin ?? itemMin;
+            var fullMax = activeSceneSnapshot?.BoundsMax ?? itemMax;
+
+            sceneFreeCamera.FocusBounds(itemMin, itemMax, fullMin, fullMax);
+            sceneOrbitTarget = (itemMin + itemMax) * 0.5f;
+            float radius = MathF.Max(0.5f, (itemMax - itemMin).Length() * 0.5f);
+            sceneOrbitDistance = Math.Clamp(radius * 2.4f, 1.5f, 250f);
+
+            if (activeSceneViewModel != null)
+            {
+                activeSceneViewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
+                activeSceneViewModel.UpdateCameraReadout(sceneFreeCamera.Position);
+            }
+
+            RequestNextFrameRendering();
+        }
+
+        private void EnsureScene3DPickingHandlersAttached()
+        {
+            if (scene3DPickingHandlersAttached)
+            {
+                return;
+            }
+
+            scene3DPickingHandlersAttached = true;
+            AddHandler(InputElement.PointerPressedEvent, OnScene3DPointerPressed, RoutingStrategies.Bubble, handledEventsToo: true);
+            AddHandler(InputElement.PointerReleasedEvent, OnScene3DPointerReleased, RoutingStrategies.Bubble, handledEventsToo: true);
+            AddHandler(InputElement.PointerCaptureLostEvent, OnScene3DPointerCaptureLost, RoutingStrategies.Bubble, handledEventsToo: true);
+        }
+
+        private void OnScene3DPointerPressed(object? sender, PointerPressedEventArgs e)
+        {
+            if (!isScene3DMode)
+            {
+                scene3DPointerDownLeft = false;
+                return;
+            }
+
+            var props = e.GetCurrentPoint(this).Properties;
+            if (props.IsLeftButtonPressed && !props.IsRightButtonPressed && !props.IsMiddleButtonPressed)
+            {
+                scene3DPointerDownLeft = true;
+                scene3DPointerDownPos = e.GetPosition(this);
+                scene3DPointerClickCount = e.ClickCount;
+            }
+            else
+            {
+                scene3DPointerDownLeft = false;
+            }
+        }
+
+        private void OnScene3DPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+        {
+            scene3DPointerDownLeft = false;
+        }
+
+        private void OnScene3DPointerReleased(object? sender, PointerReleasedEventArgs e)
+        {
+            if (!isScene3DMode || !scene3DPointerDownLeft)
+            {
+                scene3DPointerDownLeft = false;
+                return;
+            }
+
+            scene3DPointerDownLeft = false;
+            if (e.InitialPressMouseButton != MouseButton.Left)
+            {
+                return;
+            }
+
+            var upPos = e.GetPosition(this);
+            double dx = upPos.X - scene3DPointerDownPos.X;
+            double dy = upPos.Y - scene3DPointerDownPos.Y;
+            if (Math.Sqrt(dx * dx + dy * dy) >= Scene3DClickDragThresholdPx)
+            {
+                return;
+            }
+
+            var hit = TryPickScene3DAtViewportPoint(upPos.X, upPos.Y);
+            scene3DSelectedItemIndex = hit?.Item.Index ?? -1;
+            if (scene3DPointerClickCount >= 2 && hit != null)
+            {
+                FocusCameraOnScene3DItem(hit.Item);
+            }
+
+            RequestNextFrameRendering();
+            Scene3DObjectPicked?.Invoke(hit);
+        }
+
+        private Scene3DPickHit? TryPickScene3DAtViewportPoint(double x, double y)
+        {
+            var snapshot = activeSceneSnapshot;
+            var vm = activeSceneViewModel;
+            if (!isScene3DMode || snapshot == null || vm == null || Bounds.Width <= 1.0 || Bounds.Height <= 1.0)
+            {
+                return null;
+            }
+
+            float width = (float)Bounds.Width;
+            float height = (float)Bounds.Height;
+            ComputeActiveScene3DMatrices(vm, width / height, out var sysView, out var sysProj, out _);
+            var sysViewProj = sysView * sysProj;
+
+            if (!Scene3DRayPicker.CreateCameraRayFromViewportPoint((float)x, (float)y, width, height, sysViewProj, out var rayOrigin, out var rayDir))
+            {
+                return null;
+            }
+
+            var filters = vm.CreateFilterOptions();
+            var gpuMeshes = sceneUniqueGpuMeshes;
+            int meshCount = gpuMeshes?.Length ?? 0;
+            IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluders = sceneOccluderMeshes != null
+                ? new SceneOccluderArrayDictionary(sceneOccluderMeshes)
+                : null;
+
+            return Scene3DRayPicker.PickClosestItem(
+                rayOrigin,
+                rayDir,
+                snapshot,
+                visibilityFilter: item =>
+                    (gpuMeshes == null || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
+                    && Scene3DSceneBuilder.PassesFilter(item, filters),
+                occluderMeshesByMeshIndex: occluders);
+        }
+
+        private void ComputeActiveScene3DMatrices(
+            Scene3DPreviewViewModel vm,
+            float aspect,
+            out System.Numerics.Matrix4x4 sysView,
+            out System.Numerics.Matrix4x4 sysProj,
+            out System.Numerics.Vector3 activeCamPos)
+        {
+            if (vm.IsFreeCameraEnabled)
+            {
+                sceneFreeCamera.MoveSpeed = (float)vm.CameraMoveSpeed;
+                sysView = sceneFreeCamera.ComputeViewMatrix();
+                sysProj = sceneFreeCamera.ComputeProjectionMatrix(aspect);
+                activeCamPos = sceneFreeCamera.Position;
+            }
+            else
+            {
+                float cosP = MathF.Cos(sceneOrbitPitch);
+                var eye = sceneOrbitTarget + new System.Numerics.Vector3(
+                    MathF.Sin(sceneOrbitYaw) * cosP * sceneOrbitDistance,
+                    MathF.Sin(sceneOrbitPitch) * sceneOrbitDistance,
+                    MathF.Cos(sceneOrbitYaw) * cosP * sceneOrbitDistance);
+                sysView = System.Numerics.Matrix4x4.CreateLookAt(eye, sceneOrbitTarget, System.Numerics.Vector3.UnitY);
+                sysProj = sceneFreeCamera.ComputeProjectionMatrix(aspect);
+                activeCamPos = eye;
+            }
+        }
+
         public void LoadFullScene3D(Scene3DPreviewSnapshot snapshot, Scene3DPreviewViewModel viewModel)
         {
             ArgumentNullException.ThrowIfNull(snapshot);
             ArgumentNullException.ThrowIfNull(viewModel);
 
+            EnsureScene3DPickingHandlersAttached();
             StopSceneFlyTimer();
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
@@ -150,6 +712,8 @@ namespace AssetStudio.Avalonia
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = viewModel;
             isScene3DMode = true;
+            scene3DSelectedItemIndex = -1;
+            scene3DPointerDownLeft = false;
             lastReportedVisible = -1;
             lastReportedFrustumCulled = -1;
             lastReportedOcclusionCulled = -1;
@@ -212,6 +776,7 @@ namespace AssetStudio.Avalonia
             ArgumentNullException.ThrowIfNull(snapshot);
             ArgumentNullException.ThrowIfNull(viewModel);
 
+            EnsureScene3DPickingHandlersAttached();
             StopSceneFlyTimer();
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
@@ -220,6 +785,8 @@ namespace AssetStudio.Avalonia
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = viewModel;
             isScene3DMode = true;
+            scene3DSelectedItemIndex = -1;
+            scene3DPointerDownLeft = false;
             lastReportedVisible = -1;
             lastReportedFrustumCulled = -1;
             lastReportedOcclusionCulled = -1;
@@ -428,6 +995,8 @@ namespace AssetStudio.Avalonia
         {
             StopSceneFlyTimer();
             isScene3DMode = false;
+            scene3DSelectedItemIndex = -1;
+            scene3DPointerDownLeft = false;
             activeSceneSnapshot?.ReleaseRetainedUnityAssets();
             activeSceneSnapshot?.ReleasePreparedMeshGeometries();
             activeSceneSnapshot = null;
@@ -522,6 +1091,59 @@ namespace AssetStudio.Avalonia
         {
             CleanupScene3DMeshResources();
             CleanupScene3DTextureResources();
+            if (sceneSelectionBoxVao != 0)
+            {
+                GL.DeleteVertexArray(sceneSelectionBoxVao);
+                sceneSelectionBoxVao = 0;
+            }
+            if (sceneSelectionBoxVbo != 0)
+            {
+                GL.DeleteBuffer(sceneSelectionBoxVbo);
+                sceneSelectionBoxVbo = 0;
+            }
+            DeleteProgramIfCreated(ref pgmScenePbrInstancedID);
+            scenePbrShaderCompileAttempted = false;
+        }
+
+        private void EnsureScene3DPbrShaderReady()
+        {
+            if (pgmScenePbrInstancedID != 0 || scenePbrShaderCompileAttempted)
+            {
+                return;
+            }
+
+            scenePbrShaderCompileAttempted = true;
+            try
+            {
+                string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
+                string precision = isGles ? "precision mediump float;" : "";
+                pgmScenePbrInstancedID = CreateShaderProgram(
+                    glslVersion,
+                    precision,
+                    vsScenePbrInstancedSource,
+                    fsScenePbrInstancedSource,
+                    nameof(pgmScenePbrInstancedID));
+                uniformViewMatrixScenePbr = GL.GetUniformLocation(pgmScenePbrInstancedID, "viewMatrix");
+                uniformProjMatrixScenePbr = GL.GetUniformLocation(pgmScenePbrInstancedID, "projMatrix");
+                uniformScenePbrCameraPos = GL.GetUniformLocation(pgmScenePbrInstancedID, "uCameraPos");
+                uniformScenePbrBaseMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uBaseMap");
+                uniformScenePbrNormalMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uNormalMap");
+                uniformScenePbrMaskMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uMaskMap");
+                uniformScenePbrEmissionMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uEmissionMap");
+                uniformScenePbrHasTexture = GL.GetUniformLocation(pgmScenePbrInstancedID, "uHasTexture");
+                uniformScenePbrAlphaTest = GL.GetUniformLocation(pgmScenePbrInstancedID, "uAlphaTest");
+                uniformScenePbrHasNormalMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uHasNormalMap");
+                uniformScenePbrNormalScale = GL.GetUniformLocation(pgmScenePbrInstancedID, "uNormalScale");
+                uniformScenePbrHasMaskMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uHasMaskMap");
+                uniformScenePbrMaskPackingKind = GL.GetUniformLocation(pgmScenePbrInstancedID, "uMaskPackingKind");
+                uniformScenePbrHasEmissionMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uHasEmissionMap");
+                uniformScenePbrIsDoubleSided = GL.GetUniformLocation(pgmScenePbrInstancedID, "uIsDoubleSided");
+                uniformScenePbrIsToon = GL.GetUniformLocation(pgmScenePbrInstancedID, "uIsToon");
+            }
+            catch
+            {
+                pgmScenePbrInstancedID = 0;
+            }
         }
 
         private void TryUploadPendingScene3DMeshes()
@@ -813,7 +1435,10 @@ namespace AssetStudio.Avalonia
             var gpuMeshes = sceneUniqueGpuMeshes;
             var snapshot = activeSceneSnapshot;
             var vm = activeSceneViewModel;
-            if (gpuMeshes == null || snapshot == null || vm == null || pgmSceneInstancedID == 0 || sceneInstanceVbo == 0)
+            EnsureScene3DPbrShaderReady();
+            bool usePbrShader = pgmScenePbrInstancedID != 0;
+            int activeProgram = usePbrShader ? pgmScenePbrInstancedID : pgmSceneInstancedID;
+            if (gpuMeshes == null || snapshot == null || vm == null || activeProgram == 0 || sceneInstanceVbo == 0)
             {
                 return;
             }
@@ -822,28 +1447,7 @@ namespace AssetStudio.Avalonia
             float height = (float)Math.Max(1.0, Bounds.Height);
             float aspect = width / height;
 
-            System.Numerics.Matrix4x4 sysView;
-            System.Numerics.Matrix4x4 sysProj;
-            System.Numerics.Vector3 activeCamPos;
-
-            if (vm.IsFreeCameraEnabled)
-            {
-                sceneFreeCamera.MoveSpeed = (float)vm.CameraMoveSpeed;
-                sysView = sceneFreeCamera.ComputeViewMatrix();
-                sysProj = sceneFreeCamera.ComputeProjectionMatrix(aspect);
-                activeCamPos = sceneFreeCamera.Position;
-            }
-            else
-            {
-                float cosP = MathF.Cos(sceneOrbitPitch);
-                var eye = sceneOrbitTarget + new System.Numerics.Vector3(
-                    MathF.Sin(sceneOrbitYaw) * cosP * sceneOrbitDistance,
-                    MathF.Sin(sceneOrbitPitch) * sceneOrbitDistance,
-                    MathF.Cos(sceneOrbitYaw) * cosP * sceneOrbitDistance);
-                sysView = System.Numerics.Matrix4x4.CreateLookAt(eye, sceneOrbitTarget, System.Numerics.Vector3.UnitY);
-                sysProj = sceneFreeCamera.ComputeProjectionMatrix(aspect);
-                activeCamPos = eye;
-            }
+            ComputeActiveScene3DMatrices(vm, aspect, out var sysView, out var sysProj, out var activeCamPos);
 
             var sysViewProj = sysView * sysProj;
             ViewFrustum? frustum = vm.EnableFrustumCulling
@@ -900,6 +1504,9 @@ namespace AssetStudio.Avalonia
                 }
             }
 
+            static int ResolveUploadedTexIndex(int[]? textures, int idx)
+                => (textures != null && (uint)idx < (uint)textures.Length && textures[idx] != 0) ? idx : -1;
+
             for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
             {
                 var item = sceneFrustumVisibleScratch[i];
@@ -909,20 +1516,33 @@ namespace AssetStudio.Avalonia
                     continue;
                 }
 
-                int effectiveTexIdx = (gpuTextures != null
-                    && (uint)item.TextureIndex < (uint)gpuTextures.Length
-                    && gpuTextures[item.TextureIndex] != 0)
-                    ? item.TextureIndex
-                    : -1;
+                int effectiveTexIdx = ResolveUploadedTexIndex(gpuTextures, item.TextureIndex);
+                int effectiveNormalIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.NormalTextureIndex) : -1;
+                int effectiveMaskIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.MaskTextureIndex) : -1;
+                int effectiveEmissionIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.EmissionTextureIndex) : -1;
+                int normalScaleQuantized = effectiveNormalIdx >= 0
+                    ? Math.Clamp((int)MathF.Round(item.NormalScale * 100f), 0, 400)
+                    : 100;
 
-                var bucketKey = (item.MeshIndex, effectiveTexIdx);
+                var bucketKey = new SceneBatchKey(
+                    MeshIndex: item.MeshIndex,
+                    TexIndex: effectiveTexIdx,
+                    NormalTexIndex: effectiveNormalIdx,
+                    MaskTexIndex: effectiveMaskIdx,
+                    MaskPackingKind: effectiveMaskIdx >= 0 ? item.MaskPackingKind : 0,
+                    EmissionTexIndex: effectiveEmissionIdx,
+                    AlphaMode: item.AlphaMode,
+                    IsDoubleSided: item.IsDoubleSided,
+                    IsToon: item.IsToon,
+                    NormalScaleQuantized: normalScaleQuantized);
+
                 bool texHasAlpha = effectiveTexIdx >= 0
                     && gpuTexAlpha != null
                     && effectiveTexIdx < gpuTexAlpha.Length
                     && gpuTexAlpha[effectiveTexIdx];
                 bool isOverlay = item.IsCollider || !item.IsActive || item.AlphaMode == 2 || item.Tint.W < 0.95f;
 
-                Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> targetMap;
+                Dictionary<SceneBatchKey, List<Scene3DRenderItem>> targetMap;
                 if (isOverlay)
                 {
                     targetMap = sceneOverlayBuckets;
@@ -930,7 +1550,8 @@ namespace AssetStudio.Avalonia
                 }
                 else
                 {
-                    bool canBackfaceCull = item.AlphaMode == 0
+                    bool canBackfaceCull = !item.IsDoubleSided
+                        && item.AlphaMode == 0
                         && !item.PreserveAlpha
                         && !texHasAlpha
                         && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(item.WorldMatrix) >= 0f;
@@ -1005,43 +1626,146 @@ namespace AssetStudio.Avalonia
             }
             GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)(writeCursor * InstanceByteStride), sceneInstanceScratch);
 
-            GL.UseProgram(pgmSceneInstancedID);
+            GL.UseProgram(activeProgram);
 
             var glView = ToOpenTkMatrix(sysView);
             var glProj = ToOpenTkMatrix(sysProj);
-            GL.UniformMatrix4(uniformViewMatrixSceneInstanced, false, ref glView);
-            GL.UniformMatrix4(uniformProjMatrixSceneInstanced, false, ref glProj);
-            if (uniformSceneInstancedCameraPos >= 0)
+            if (usePbrShader)
             {
-                GL.Uniform3(uniformSceneInstancedCameraPos, activeCamPos.X, activeCamPos.Y, activeCamPos.Z);
+                GL.UniformMatrix4(uniformViewMatrixScenePbr, false, ref glView);
+                GL.UniformMatrix4(uniformProjMatrixScenePbr, false, ref glProj);
+                if (uniformScenePbrCameraPos >= 0)
+                {
+                    GL.Uniform3(uniformScenePbrCameraPos, activeCamPos.X, activeCamPos.Y, activeCamPos.Z);
+                }
+                if (uniformScenePbrBaseMap >= 0) GL.Uniform1(uniformScenePbrBaseMap, 0);
+                if (uniformScenePbrNormalMap >= 0) GL.Uniform1(uniformScenePbrNormalMap, 1);
+                if (uniformScenePbrMaskMap >= 0) GL.Uniform1(uniformScenePbrMaskMap, 2);
+                if (uniformScenePbrEmissionMap >= 0) GL.Uniform1(uniformScenePbrEmissionMap, 3);
             }
-            GL.ActiveTexture(TextureUnit.Texture0);
-            GL.Uniform1(uniformSceneInstancedMainTex, 0);
+            else
+            {
+                GL.UniformMatrix4(uniformViewMatrixSceneInstanced, false, ref glView);
+                GL.UniformMatrix4(uniformProjMatrixSceneInstanced, false, ref glProj);
+                if (uniformSceneInstancedCameraPos >= 0)
+                {
+                    GL.Uniform3(uniformSceneInstancedCameraPos, activeCamPos.X, activeCamPos.Y, activeCamPos.Z);
+                }
+                GL.Uniform1(uniformSceneInstancedMainTex, 0);
+            }
 
-            int boundTexId = -1;
+            int boundBaseTexId = -1;
+            int boundNormalTexId = -1;
+            int boundMaskTexId = -1;
+            int boundEmissionTexId = -1;
             int boundHasTex = -1;
             int boundAlphaTest = -1;
+            int boundHasNormal = -1;
+            int boundNormalScaleQ = -1;
+            int boundHasMask = -1;
+            int boundMaskKind = -1;
+            int boundHasEmission = -1;
+            int boundDoubleSided = -1;
+            int boundToon = -1;
 
-            void BindTextureState(int texIdx)
+            void BindBatchMaterialState(in SceneBatchKey key)
             {
-                int texId = (texIdx >= 0 && gpuTextures != null && texIdx < gpuTextures.Length) ? gpuTextures[texIdx] : 0;
-                int hasTex = texId != 0 ? 1 : 0;
-                int alphaTest = (texId != 0 && gpuTexAlpha != null && texIdx < gpuTexAlpha.Length && gpuTexAlpha[texIdx]) ? 1 : 0;
+                int baseTexId = (key.TexIndex >= 0 && gpuTextures != null && key.TexIndex < gpuTextures.Length) ? gpuTextures[key.TexIndex] : 0;
+                int hasTex = baseTexId != 0 ? 1 : 0;
+                int alphaTest = (baseTexId != 0 && gpuTexAlpha != null && key.TexIndex < gpuTexAlpha.Length && gpuTexAlpha[key.TexIndex]) ? 1 : 0;
 
                 if (hasTex != boundHasTex)
                 {
-                    GL.Uniform1(uniformSceneInstancedHasTexture, hasTex);
+                    GL.Uniform1(usePbrShader ? uniformScenePbrHasTexture : uniformSceneInstancedHasTexture, hasTex);
                     boundHasTex = hasTex;
                 }
                 if (alphaTest != boundAlphaTest)
                 {
-                    GL.Uniform1(uniformSceneInstancedAlphaTest, alphaTest);
+                    GL.Uniform1(usePbrShader ? uniformScenePbrAlphaTest : uniformSceneInstancedAlphaTest, alphaTest);
                     boundAlphaTest = alphaTest;
                 }
-                if (texId != 0 && texId != boundTexId)
+                if (baseTexId != 0 && baseTexId != boundBaseTexId)
                 {
-                    GL.BindTexture(TextureTarget.Texture2D, texId);
-                    boundTexId = texId;
+                    GL.ActiveTexture(TextureUnit.Texture0);
+                    GL.BindTexture(TextureTarget.Texture2D, baseTexId);
+                    boundBaseTexId = baseTexId;
+                }
+
+                if (!usePbrShader)
+                {
+                    return;
+                }
+
+                int normalTexId = (key.NormalTexIndex >= 0 && gpuTextures != null && key.NormalTexIndex < gpuTextures.Length) ? gpuTextures[key.NormalTexIndex] : 0;
+                int hasNormal = normalTexId != 0 ? 1 : 0;
+                if (hasNormal != boundHasNormal)
+                {
+                    if (uniformScenePbrHasNormalMap >= 0) GL.Uniform1(uniformScenePbrHasNormalMap, hasNormal == 1 ? 1.0f : 0.0f);
+                    boundHasNormal = hasNormal;
+                }
+                if (hasNormal == 1)
+                {
+                    if (key.NormalScaleQuantized != boundNormalScaleQ)
+                    {
+                        if (uniformScenePbrNormalScale >= 0) GL.Uniform1(uniformScenePbrNormalScale, key.NormalScaleQuantized * 0.01f);
+                        boundNormalScaleQ = key.NormalScaleQuantized;
+                    }
+                    if (normalTexId != boundNormalTexId)
+                    {
+                        GL.ActiveTexture(TextureUnit.Texture1);
+                        GL.BindTexture(TextureTarget.Texture2D, normalTexId);
+                        boundNormalTexId = normalTexId;
+                    }
+                }
+
+                int maskTexId = (key.MaskTexIndex >= 0 && gpuTextures != null && key.MaskTexIndex < gpuTextures.Length) ? gpuTextures[key.MaskTexIndex] : 0;
+                int hasMask = maskTexId != 0 && key.MaskPackingKind > 0 ? 1 : 0;
+                if (hasMask != boundHasMask)
+                {
+                    if (uniformScenePbrHasMaskMap >= 0) GL.Uniform1(uniformScenePbrHasMaskMap, hasMask == 1 ? 1.0f : 0.0f);
+                    boundHasMask = hasMask;
+                }
+                if (hasMask == 1)
+                {
+                    if (key.MaskPackingKind != boundMaskKind)
+                    {
+                        if (uniformScenePbrMaskPackingKind >= 0) GL.Uniform1(uniformScenePbrMaskPackingKind, key.MaskPackingKind);
+                        boundMaskKind = key.MaskPackingKind;
+                    }
+                    if (maskTexId != boundMaskTexId)
+                    {
+                        GL.ActiveTexture(TextureUnit.Texture2);
+                        GL.BindTexture(TextureTarget.Texture2D, maskTexId);
+                        boundMaskTexId = maskTexId;
+                    }
+                }
+
+                int emissionTexId = (key.EmissionTexIndex >= 0 && gpuTextures != null && key.EmissionTexIndex < gpuTextures.Length) ? gpuTextures[key.EmissionTexIndex] : 0;
+                int hasEmission = emissionTexId != 0 ? 1 : 0;
+                if (hasEmission != boundHasEmission)
+                {
+                    if (uniformScenePbrHasEmissionMap >= 0) GL.Uniform1(uniformScenePbrHasEmissionMap, hasEmission == 1 ? 1.0f : 0.0f);
+                    boundHasEmission = hasEmission;
+                }
+                if (hasEmission == 1 && emissionTexId != boundEmissionTexId)
+                {
+                    GL.ActiveTexture(TextureUnit.Texture3);
+                    GL.BindTexture(TextureTarget.Texture2D, emissionTexId);
+                    boundEmissionTexId = emissionTexId;
+                }
+
+                int isDs = key.IsDoubleSided ? 1 : 0;
+                if (isDs != boundDoubleSided)
+                {
+                    if (uniformScenePbrIsDoubleSided >= 0) GL.Uniform1(uniformScenePbrIsDoubleSided, isDs == 1 ? 1.0f : 0.0f);
+                    boundDoubleSided = isDs;
+                }
+
+                int isToon = key.IsToon ? 1 : 0;
+                if (isToon != boundToon)
+                {
+                    if (uniformScenePbrIsToon >= 0) GL.Uniform1(uniformScenePbrIsToon, isToon == 1 ? 1.0f : 0.0f);
+                    boundToon = isToon;
                 }
             }
 
@@ -1055,8 +1779,8 @@ namespace AssetStudio.Avalonia
                 for (int i = 0; i < sceneOpaqueCullableSpansScratch.Count; i++)
                 {
                     var span = sceneOpaqueCullableSpansScratch[i];
-                    BindTextureState(span.TexIndex);
-                    DrawInstancedMeshSpan(gpuMeshes[span.MeshIndex], span.BaseInstance, span.Count);
+                    BindBatchMaterialState(span.Key);
+                    DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
                 }
             }
 
@@ -1067,8 +1791,8 @@ namespace AssetStudio.Avalonia
                 for (int i = 0; i < sceneOpaqueDoubleSidedSpansScratch.Count; i++)
                 {
                     var span = sceneOpaqueDoubleSidedSpansScratch[i];
-                    BindTextureState(span.TexIndex);
-                    DrawInstancedMeshSpan(gpuMeshes[span.MeshIndex], span.BaseInstance, span.Count);
+                    BindBatchMaterialState(span.Key);
+                    DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
                 }
             }
 
@@ -1081,20 +1805,99 @@ namespace AssetStudio.Avalonia
                 for (int i = 0; i < sceneOverlaySpansScratch.Count; i++)
                 {
                     var span = sceneOverlaySpansScratch[i];
-                    BindTextureState(span.TexIndex);
-                    DrawInstancedMeshSpan(gpuMeshes[span.MeshIndex], span.BaseInstance, span.Count);
+                    BindBatchMaterialState(span.Key);
+                    DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
                 }
                 GL.Disable(EnableCap.PolygonOffsetFill);
                 GL.DepthMask(true);
             }
 
+            // 4) Selection highlight wireframe bounding box for currently picked 3D object
+            if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
+            {
+                RenderSelectedScene3DHighlight(items[scene3DSelectedItemIndex], ref glView, ref glProj);
+            }
+
             GL.Disable(EnableCap.CullFace);
-            GL.BindTexture(TextureTarget.Texture2D, 0);
+            for (int unit = 3; unit >= 0; unit--)
+            {
+                GL.ActiveTexture(TextureUnit.Texture0 + unit);
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+            }
             GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
         }
 
+        private void RenderSelectedScene3DHighlight(Scene3DRenderItem selectedItem, ref Matrix4 glView, ref Matrix4 glProj)
+        {
+            if (pgmYellowID == 0)
+            {
+                return;
+            }
+
+            var min = selectedItem.WorldMin;
+            var max = selectedItem.WorldMax;
+            var pad = System.Numerics.Vector3.Max(new System.Numerics.Vector3(0.01f), (max - min) * 0.01f);
+            min -= pad;
+            max += pad;
+
+            float x0 = min.X, y0 = min.Y, z0 = min.Z;
+            float x1 = max.X, y1 = max.Y, z1 = max.Z;
+            var v = sceneSelectionBoxVertsScratch;
+            int p = 0;
+
+            void AddEdge(float ax, float ay, float az, float bx, float by, float bz)
+            {
+                v[p++] = ax; v[p++] = ay; v[p++] = az;
+                v[p++] = bx; v[p++] = by; v[p++] = bz;
+            }
+
+            // Bottom rectangle
+            AddEdge(x0, y0, z0, x1, y0, z0);
+            AddEdge(x1, y0, z0, x1, y0, z1);
+            AddEdge(x1, y0, z1, x0, y0, z1);
+            AddEdge(x0, y0, z1, x0, y0, z0);
+            // Top rectangle
+            AddEdge(x0, y1, z0, x1, y1, z0);
+            AddEdge(x1, y1, z0, x1, y1, z1);
+            AddEdge(x1, y1, z1, x0, y1, z1);
+            AddEdge(x0, y1, z1, x0, y1, z0);
+            // Vertical pillars
+            AddEdge(x0, y0, z0, x0, y1, z0);
+            AddEdge(x1, y0, z0, x1, y1, z0);
+            AddEdge(x1, y0, z1, x1, y1, z1);
+            AddEdge(x0, y0, z1, x0, y1, z1);
+
+            if (sceneSelectionBoxVao == 0)
+            {
+                sceneSelectionBoxVao = GL.GenVertexArray();
+                sceneSelectionBoxVbo = GL.GenBuffer();
+                GL.BindVertexArray(sceneSelectionBoxVao);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, sceneSelectionBoxVbo);
+                GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(v.Length * sizeof(float)), v, BufferUsageHint.StreamDraw);
+                GL.EnableVertexAttribArray(0);
+                GL.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, 3 * sizeof(float), 0);
+            }
+            else
+            {
+                GL.BindVertexArray(sceneSelectionBoxVao);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, sceneSelectionBoxVbo);
+                GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)(v.Length * sizeof(float)), v);
+            }
+
+            var identity = Matrix4.Identity;
+            GL.UseProgram(pgmYellowID);
+            GL.UniformMatrix4(uniformModelMatrixYellow, false, ref identity);
+            GL.UniformMatrix4(uniformViewMatrixYellow, false, ref glView);
+            GL.UniformMatrix4(uniformProjMatrixYellow, false, ref glProj);
+
+            GL.Disable(EnableCap.DepthTest);
+            GL.DrawArrays(PrimitiveType.Lines, 0, 24);
+            GL.Enable(EnableCap.DepthTest);
+            GL.BindVertexArray(0);
+        }
+
         private void PackBucketsToSpans(
-            Dictionary<(int MeshIndex, int TexIndex), List<Scene3DRenderItem>> buckets,
+            Dictionary<SceneBatchKey, List<Scene3DRenderItem>> buckets,
             List<SceneDrawSpan> dstSpans,
             System.Numerics.Vector3 cameraPos,
             ref int writeCursor)
@@ -1116,7 +1919,7 @@ namespace AssetStudio.Avalonia
                     float dSq = System.Numerics.Vector3.DistanceSquared(cameraPos, closest);
                     if (dSq < minDistSq) minDistSq = dSq;
                 }
-                dstSpans.Add(new SceneDrawSpan(kvp.Key.MeshIndex, kvp.Key.TexIndex, baseInst, bucket.Count, minDistSq));
+                dstSpans.Add(new SceneDrawSpan(kvp.Key, baseInst, bucket.Count, minDistSq));
             }
         }
 

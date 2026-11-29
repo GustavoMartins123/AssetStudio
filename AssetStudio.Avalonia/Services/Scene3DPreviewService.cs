@@ -44,6 +44,14 @@ public sealed class Scene3DUniqueMesh
     public System.Numerics.Vector3 LocalMax { get; init; }
 }
 
+public enum Scene3DShadingMode
+{
+    PbrApproximation = 0,
+    ToonApproximation = 1,
+    Unlit = 2,
+    BasicFallback = 3
+}
+
 public sealed record Scene3DTextureRef(
     int TextureIndex,
     string AssetUniqueId,
@@ -61,13 +69,33 @@ public sealed record Scene3DResolvedSurface(
     float AlphaCutoff = 0.5f,
     int AlphaMode = 0, // 0=Opaque, 1=Mask/Cutout, 2=Blend
     bool IsUnlit = false,
-    System.Numerics.Vector3 EmissionColor = default);
+    System.Numerics.Vector3 EmissionColor = default,
+    string NormalTextureAssetId = "",
+    float NormalScale = 1f,
+    string MaskTextureAssetId = "",
+    int MaskPackingKind = 0, // 0=None, 1=UnityMetallicGlossMap(R=Metal,A=Smooth), 2=HdrpMaskMap(R=Metal,G=AO,A=Smooth), 3=GltfMetallicRoughness(G=Rough,B=Metal), 4=OcclusionOnly(G=AO)
+    string EmissionTextureAssetId = "",
+    bool IsDoubleSided = false,
+    bool IsToon = false,
+    Scene3DShadingMode ShadingMode = Scene3DShadingMode.PbrApproximation,
+    string ShaderName = "",
+    string MaterialAssetId = "",
+    string MaterialSourceFileName = "",
+    long MaterialPathId = 0,
+    Texture2D? DirectNormalTexture = null,
+    Texture2D? DirectMaskTexture = null,
+    Texture2D? DirectEmissionTexture = null);
 
 public sealed class Scene3DRenderItem
 {
     public int Index { get; init; }
     public int MeshIndex { get; init; } = -1;
     public int TextureIndex { get; init; } = -1;
+    public int NormalTextureIndex { get; init; } = -1;
+    public float NormalScale { get; init; } = 1f;
+    public int MaskTextureIndex { get; init; } = -1;
+    public int MaskPackingKind { get; init; }
+    public int EmissionTextureIndex { get; init; } = -1;
     public string Name { get; init; } = string.Empty;
     public string HierarchyPath { get; init; } = string.Empty;
     public int Layer { get; init; }
@@ -82,7 +110,16 @@ public sealed class Scene3DRenderItem
     public float AlphaCutoff { get; init; } = 0.5f;
     public int AlphaMode { get; init; } // 0=Opaque, 1=Mask, 2=Blend
     public bool IsUnlit { get; init; }
+    public bool IsDoubleSided { get; init; }
+    public bool IsToon { get; init; }
+    public Scene3DShadingMode ShadingMode { get; init; } = Scene3DShadingMode.PbrApproximation;
     public System.Numerics.Vector3 EmissionColor { get; init; }
+    public string MaterialName { get; init; } = string.Empty;
+    public string ShaderName { get; init; } = string.Empty;
+    public string MaterialSourceFileName { get; init; } = string.Empty;
+    public long MaterialPathId { get; init; }
+    public string MeshSourceFileName { get; init; } = string.Empty;
+    public long MeshPathId { get; init; }
     public Mesh? SourceMesh { get; set; }
     public ColliderMeshGeometry? ColliderGeometry { get; init; }
     public Matrix4x4 WorldMatrix { get; init; } = Matrix4x4.Identity;
@@ -94,10 +131,22 @@ public sealed class Scene3DRenderItem
     public string SourceFileName { get; init; } = string.Empty;
 }
 
+public sealed record Scene3DPickHit(
+    Scene3DRenderItem Item,
+    float Distance,
+    System.Numerics.Vector3 WorldHitPoint,
+    bool UsedTriangleTest);
+
 public sealed record SceneLayerSummary(int Layer, string Name, int ItemCount);
 
 public sealed class Scene3DPreviewSnapshot
 {
+    private int _shadingCountsComputed;
+    private int _pbrItemCount;
+    private int _toonItemCount;
+    private int _unlitItemCount;
+    private int _fallbackItemCount;
+
     public string SceneTitle { get; init; } = string.Empty;
     public IReadOnlyList<Scene3DUniqueMesh> UniqueMeshes { get; init; } = Array.Empty<Scene3DUniqueMesh>();
     public IReadOnlyList<Scene3DTextureRef> UniqueTextures { get; init; } = Array.Empty<Scene3DTextureRef>();
@@ -118,6 +167,70 @@ public sealed class Scene3DPreviewSnapshot
     public int UniqueTextureCount => UniqueTextures.Count;
     public int SkippedLodRendererCount { get; init; }
     public int SkippedAuxiliaryRendererCount { get; init; }
+
+    public int PbrItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _pbrItemCount; }
+    }
+
+    public int ToonItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _toonItemCount; }
+    }
+
+    public int UnlitItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _unlitItemCount; }
+    }
+
+    public int FallbackItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _fallbackItemCount; }
+    }
+
+    private void EnsureShadingCountsComputed()
+    {
+        if (Volatile.Read(ref _shadingCountsComputed) != 0)
+        {
+            return;
+        }
+
+        int pbr = 0;
+        int toon = 0;
+        int unlit = 0;
+        int fallback = 0;
+        var items = Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null || item.IsCollider)
+            {
+                continue;
+            }
+
+            switch (item.ShadingMode)
+            {
+                case Scene3DShadingMode.ToonApproximation:
+                    toon++;
+                    break;
+                case Scene3DShadingMode.Unlit:
+                    unlit++;
+                    break;
+                case Scene3DShadingMode.BasicFallback:
+                    fallback++;
+                    break;
+                default:
+                    pbr++;
+                    break;
+            }
+        }
+
+        _pbrItemCount = pbr;
+        _toonItemCount = toon;
+        _unlitItemCount = unlit;
+        _fallbackItemCount = fallback;
+        Volatile.Write(ref _shadingCountsComputed, 1);
+    }
 
     /// <summary>
     /// Clears all strong references to Unity <see cref="Mesh"/> and <see cref="Texture2D"/> objects
@@ -717,6 +830,8 @@ public sealed record Scene3DVisibilityResult(
 /// </summary>
 public static class Scene3DSceneBuilder
 {
+    public const int MaxSecondarySceneTextures = 384;
+
     private static readonly string[] AuxiliaryNameMarkers =
     [
         "occlude", "ocllude", "occlusion", "navmesh", "minimap", "shadowonly", "shadow_proxy",
@@ -727,6 +842,36 @@ public static class Scene3DSceneBuilder
     private static readonly string[] MaterialColorPropertyNames =
     [
         "_BaseColor", "_Color", "_MainColor", "_AlbedoColor", "_DiffuseColor", "_TintColor", "_Tint"
+    ];
+
+    internal static readonly string[] NormalTextureSlotOrder =
+    [
+        "_BumpMap", "_NormalMap", "_NormalMap0", "_DetailNormalMap", "_Normal", "_NormalTex", "_Bump", "Normal", "normal"
+    ];
+
+    internal static readonly string[] HdrpMaskTextureSlotOrder =
+    [
+        "_MaskMap", "_MaskMap0", "_Mask0"
+    ];
+
+    internal static readonly string[] GltfMetallicRoughnessSlotOrder =
+    [
+        "_MetallicRoughnessMap", "_ORMMap", "_ARMMap", "_RMAOMap"
+    ];
+
+    internal static readonly string[] UnityMetallicGlossSlotOrder =
+    [
+        "_MetallicGlossMap", "_MetallicMap", "_MetalnessMap", "_SpecGlossMap", "_SpecularColorMap", "_SpecularMap"
+    ];
+
+    internal static readonly string[] OcclusionTextureSlotOrder =
+    [
+        "_OcclusionMap", "_AOMap", "_AmbientOcclusionMap", "_Occlusion", "_AO"
+    ];
+
+    internal static readonly string[] EmissionTextureSlotOrder =
+    [
+        "_EmissionMap", "_EmissiveColorMap", "_EmissiveMap", "_EmissionTex", "_GlowMap"
     ];
 
     private sealed record UniqueMeshKey(Mesh Mesh, int FirstSubMesh, int SubMeshCount);
@@ -949,6 +1094,9 @@ public static class Scene3DSceneBuilder
             int layer = Math.Clamp(entry.Layer, 0, 31);
             layerCounts[layer]++;
 
+            bool cachedDoubleSided = entry.AlphaMode == (int)MaterialPbrAlphaMode.Mask || entry.PreserveAlpha;
+            var cachedShadingMode = InferCachedItemShadingMode(entry);
+
             items.Add(new Scene3DRenderItem
             {
                 Index = items.Count,
@@ -968,7 +1116,11 @@ public static class Scene3DSceneBuilder
                 AlphaCutoff = entry.AlphaCutoff,
                 AlphaMode = entry.AlphaMode,
                 IsUnlit = entry.IsUnlit,
+                IsDoubleSided = cachedDoubleSided,
+                ShadingMode = cachedShadingMode,
                 EmissionColor = entry.EmissionColor,
+                MeshSourceFileName = uMesh.MeshSourceFileName,
+                MeshPathId = uMesh.MeshPathId,
                 SourceMesh = null,
                 ColliderGeometry = uMesh.ColliderGeometry,
                 WorldMatrix = entry.WorldMatrix,
@@ -1128,6 +1280,9 @@ public static class Scene3DSceneBuilder
             int layer = Math.Clamp(entry.Layer, 0, 31);
             layerCounts[layer]++;
 
+            bool cachedDoubleSided = entry.AlphaMode == (int)MaterialPbrAlphaMode.Mask || entry.PreserveAlpha;
+            var cachedShadingMode = InferCachedItemShadingMode(entry);
+
             items.Add(new Scene3DRenderItem
             {
                 Index = items.Count,
@@ -1147,7 +1302,11 @@ public static class Scene3DSceneBuilder
                 AlphaCutoff = entry.AlphaCutoff,
                 AlphaMode = entry.AlphaMode,
                 IsUnlit = entry.IsUnlit,
+                IsDoubleSided = cachedDoubleSided,
+                ShadingMode = cachedShadingMode,
                 EmissionColor = entry.EmissionColor,
+                MeshSourceFileName = uMesh.MeshSourceFileName,
+                MeshPathId = uMesh.MeshPathId,
                 SourceMesh = uMesh.SourceMesh,
                 ColliderGeometry = uMesh.ColliderGeometry,
                 WorldMatrix = entry.WorldMatrix,
@@ -1223,7 +1382,9 @@ public static class Scene3DSceneBuilder
         var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
         var layerCounts = new int[32];
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTexture)
+        int secondaryTextureCount = 0;
+
+        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTexture, bool isSecondary = false)
         {
             var effectiveId = assetUniqueId;
             if (string.IsNullOrWhiteSpace(effectiveId) && directTexture?.assetsFile != null)
@@ -1238,9 +1399,17 @@ public static class Scene3DSceneBuilder
             var key = (effectiveId!, preserveAlpha);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
+                if (isSecondary && secondaryTextureCount >= MaxSecondarySceneTextures)
+                {
+                    return -1;
+                }
                 texIdx = uniqueTextures.Count;
                 uniqueTextures.Add(new Scene3DTextureRef(texIdx, effectiveId!, preserveAlpha));
                 textureKeyToIndex[key] = texIdx;
+                if (isSecondary)
+                {
+                    secondaryTextureCount++;
+                }
             }
             if (directTexture != null && !directTexturesByIndex.ContainsKey(texIdx))
             {
@@ -1455,7 +1624,10 @@ public static class Scene3DSceneBuilder
                         }
 
                         bool itemActive = effectiveActive && !isAuxiliary;
-                        int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
+                        int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, isSecondary: false);
+                        int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture, isSecondary: true);
+                        int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture, isSecondary: true);
+                        int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture, isSecondary: true);
 
                         var tint = itemActive
                             ? surface.BaseColor
@@ -1466,11 +1638,20 @@ public static class Scene3DSceneBuilder
                             tint = new System.Numerics.Vector4(1f, 1f, 1f, tint.W);
                         }
 
+                        var shadingMode = surface.IsUnlit
+                            ? Scene3DShadingMode.Unlit
+                            : (surface.IsToon ? Scene3DShadingMode.ToonApproximation : surface.ShadingMode);
+
                         items.Add(new Scene3DRenderItem
                         {
                             Index = items.Count,
                             MeshIndex = uniqueIdx,
                             TextureIndex = texIdx,
+                            NormalTextureIndex = normalTexIdx,
+                            NormalScale = float.IsFinite(surface.NormalScale) ? Math.Clamp(surface.NormalScale, 0f, 4f) : 1f,
+                            MaskTextureIndex = maskTexIdx,
+                            MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
+                            EmissionTextureIndex = emissionTexIdx,
                             Name = string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name,
                             HierarchyPath = path,
                             Layer = layer,
@@ -1483,7 +1664,16 @@ public static class Scene3DSceneBuilder
                             AlphaCutoff = surface.AlphaCutoff,
                             AlphaMode = surface.AlphaMode,
                             IsUnlit = surface.IsUnlit,
+                            IsDoubleSided = surface.IsDoubleSided,
+                            IsToon = surface.IsToon,
+                            ShadingMode = shadingMode,
                             EmissionColor = surface.EmissionColor,
+                            MaterialName = surface.MaterialName ?? string.Empty,
+                            ShaderName = surface.ShaderName ?? string.Empty,
+                            MaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty,
+                            MaterialPathId = surface.MaterialPathId,
+                            MeshSourceFileName = uMesh.MeshSourceFileName,
+                            MeshPathId = uMesh.MeshPathId,
                             SourceMesh = resolvedMesh,
                             WorldMatrix = effectiveWorld,
                             WorldMin = wMin,
@@ -1538,6 +1728,9 @@ public static class Scene3DSceneBuilder
                     LayerName = layerName,
                     IsActive = effectiveActive,
                     IsCollider = false,
+                    ShadingMode = Scene3DShadingMode.BasicFallback,
+                    MeshSourceFileName = uMesh.MeshSourceFileName,
+                    MeshPathId = uMesh.MeshPathId,
                     SourceMesh = orphanMesh,
                     WorldMatrix = world,
                     WorldMin = wMin,
@@ -1876,6 +2069,13 @@ public static class Scene3DSceneBuilder
         Material? mat,
         Dictionary<Material, System.Numerics.Vector4> colorCache)
     {
+        return BuildResolvedSurfaceFromMaterial(mat);
+    }
+
+    public static Scene3DResolvedSurface BuildResolvedSurfaceFromMaterial(
+        Material? mat,
+        string? shaderNameOverride = null)
+    {
         if (mat == null)
         {
             return new Scene3DResolvedSurface(
@@ -1883,28 +2083,66 @@ public static class Scene3DSceneBuilder
                 TextureAssetId: string.Empty,
                 UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                 PreserveAlpha: false,
-                MaterialName: string.Empty);
+                MaterialName: string.Empty,
+                ShadingMode: Scene3DShadingMode.BasicFallback);
         }
 
         Texture2D? mainTex = null;
+        Texture2D? normalTex = null;
+        Texture2D? maskTex = null;
+        Texture2D? emissionTex = null;
+        int maskPackingKind = 0;
         var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
+
+        static string BuildTexId(Texture2D? tex)
+            => tex?.assetsFile != null ? AssetHandle.BuildUniqueID(tex.assetsFile, tex.m_PathID) : string.Empty;
+
+        static Texture2D? TryFindDirectTexInSlot(
+            KeyValuePair<string, UnityTexEnv>[]? envs,
+            string slotName,
+            out UnityTexEnv? matchedEnv)
+        {
+            matchedEnv = null;
+            if (envs == null || string.IsNullOrWhiteSpace(slotName))
+            {
+                return null;
+            }
+
+            for (int i = 0; i < envs.Length; i++)
+            {
+                if (!string.Equals(envs[i].Key, slotName, StringComparison.OrdinalIgnoreCase)) continue;
+                var env = envs[i].Value;
+                if (env?.m_Texture != null && !env.m_Texture.IsNull && env.m_Texture.TryGet(out var t) && t is Texture2D t2d)
+                {
+                    matchedEnv = env;
+                    return t2d;
+                }
+            }
+            return null;
+        }
+
         var texEnvs = mat.m_SavedProperties?.m_TexEnvs;
+        var pbr = MaterialPbrApproximationResolver.Resolve(mat, shaderNameOverride);
+
         if (texEnvs != null && texEnvs.Length > 0)
         {
-            foreach (var preferredSlot in MaterialPreviewBuilder.PreferredTextureSlots)
+            if (!string.IsNullOrWhiteSpace(pbr.BaseColorSlot?.PropertyName))
             {
-                for (int i = 0; i < texEnvs.Length; i++)
+                mainTex = TryFindDirectTexInSlot(texEnvs, pbr.BaseColorSlot!.PropertyName, out var baseEnv);
+                if (mainTex != null) uvScaleOffset = ExtractUvScaleOffset(baseEnv);
+            }
+
+            if (mainTex == null)
+            {
+                foreach (var preferredSlot in MaterialPreviewBuilder.PreferredTextureSlots)
                 {
-                    if (!string.Equals(texEnvs[i].Key, preferredSlot, StringComparison.OrdinalIgnoreCase)) continue;
-                    var env = texEnvs[i].Value;
-                    if (env?.m_Texture != null && !env.m_Texture.IsNull && env.m_Texture.TryGet(out var t) && t is Texture2D t2d)
+                    mainTex = TryFindDirectTexInSlot(texEnvs, preferredSlot, out var prefEnv);
+                    if (mainTex != null)
                     {
-                        mainTex = t2d;
-                        uvScaleOffset = ExtractUvScaleOffset(env);
+                        uvScaleOffset = ExtractUvScaleOffset(prefEnv);
                         break;
                     }
                 }
-                if (mainTex != null) break;
             }
 
             if (mainTex == null)
@@ -1921,9 +2159,83 @@ public static class Scene3DSceneBuilder
                     }
                 }
             }
+
+            // Secondary normal map
+            if (!string.IsNullOrWhiteSpace(pbr.NormalSlot?.PropertyName))
+            {
+                normalTex = TryFindDirectTexInSlot(texEnvs, pbr.NormalSlot!.PropertyName, out _);
+            }
+            if (normalTex == null)
+            {
+                foreach (var slot in NormalTextureSlotOrder)
+                {
+                    normalTex = TryFindDirectTexInSlot(texEnvs, slot, out _);
+                    if (normalTex != null) break;
+                }
+            }
+
+            // Secondary mask / metallic-roughness / occlusion map
+            if (!string.IsNullOrWhiteSpace(pbr.MetallicRoughnessOrMaskSlot?.PropertyName))
+            {
+                maskTex = TryFindDirectTexInSlot(texEnvs, pbr.MetallicRoughnessOrMaskSlot!.PropertyName, out _);
+                if (maskTex != null)
+                {
+                    maskPackingKind = MapMaskPackingKind(pbr.MaskPacking, pbr.MetallicRoughnessOrMaskSlot!.PropertyName);
+                }
+            }
+            if (maskTex == null)
+            {
+                foreach (var slot in HdrpMaskTextureSlotOrder)
+                {
+                    maskTex = TryFindDirectTexInSlot(texEnvs, slot, out _);
+                    if (maskTex != null) { maskPackingKind = 2; break; }
+                }
+            }
+            if (maskTex == null)
+            {
+                foreach (var slot in GltfMetallicRoughnessSlotOrder)
+                {
+                    maskTex = TryFindDirectTexInSlot(texEnvs, slot, out _);
+                    if (maskTex != null) { maskPackingKind = 3; break; }
+                }
+            }
+            if (maskTex == null)
+            {
+                foreach (var slot in UnityMetallicGlossSlotOrder)
+                {
+                    maskTex = TryFindDirectTexInSlot(texEnvs, slot, out _);
+                    if (maskTex != null) { maskPackingKind = 1; break; }
+                }
+            }
+            if (maskTex == null && !string.IsNullOrWhiteSpace(pbr.OcclusionSlot?.PropertyName))
+            {
+                maskTex = TryFindDirectTexInSlot(texEnvs, pbr.OcclusionSlot!.PropertyName, out _);
+                if (maskTex != null) maskPackingKind = 4;
+            }
+            if (maskTex == null)
+            {
+                foreach (var slot in OcclusionTextureSlotOrder)
+                {
+                    maskTex = TryFindDirectTexInSlot(texEnvs, slot, out _);
+                    if (maskTex != null) { maskPackingKind = 4; break; }
+                }
+            }
+
+            // Secondary emission map
+            if (!string.IsNullOrWhiteSpace(pbr.EmissionSlot?.PropertyName))
+            {
+                emissionTex = TryFindDirectTexInSlot(texEnvs, pbr.EmissionSlot!.PropertyName, out _);
+            }
+            if (emissionTex == null)
+            {
+                foreach (var slot in EmissionTextureSlotOrder)
+                {
+                    emissionTex = TryFindDirectTexInSlot(texEnvs, slot, out _);
+                    if (emissionTex != null) break;
+                }
+            }
         }
 
-        var pbr = MaterialPbrApproximationResolver.Resolve(mat);
         var color = pbr.BaseColor;
         if (color.X < 0.01f && color.Y < 0.01f && color.Z < 0.01f && mainTex != null)
         {
@@ -1931,11 +2243,46 @@ public static class Scene3DSceneBuilder
         }
 
         ClampSceneInstancedPbrScalars(pbr, out float metallic, out float roughness);
-        var alphaMode = InferSceneAlphaMode(pbr, mat.m_Name, pbr.ShaderName);
+        var effectiveShaderName = !string.IsNullOrWhiteSpace(shaderNameOverride)
+            ? shaderNameOverride.Trim()
+            : pbr.ShaderName;
+        var alphaMode = InferSceneAlphaMode(pbr, mat.m_Name, effectiveShaderName);
+        bool isUnlit = pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit;
+        bool isToon = !isUnlit && InferIsToon(pbr, mat.m_Name, effectiveShaderName);
 
-        string texId = mainTex?.assetsFile != null
-            ? AssetHandle.BuildUniqueID(mainTex.assetsFile, mainTex.m_PathID)
-            : string.Empty;
+        Dictionary<string, float>? floatMap = null;
+        if (mat.m_SavedProperties?.m_Floats is { Length: > 0 } rawFloats)
+        {
+            floatMap = new Dictionary<string, float>(rawFloats.Length, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rawFloats.Length; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(rawFloats[i].Key))
+                {
+                    floatMap.TryAdd(rawFloats[i].Key, rawFloats[i].Value);
+                }
+            }
+        }
+        bool isDoubleSided = InferIsDoubleSided(pbr, alphaMode, mat.m_Name, effectiveShaderName, floatMap);
+
+        bool hasSecondaryMaps = normalTex != null || maskTex != null || emissionTex != null;
+        bool hasMaterialOrShaderIdentity = !string.IsNullOrWhiteSpace(effectiveShaderName)
+            || (!string.IsNullOrWhiteSpace(mat.m_Name) && pbr.CanRenderVisualPreview);
+        var shadingMode = ClassifyShadingMode(
+            isUnlit: isUnlit,
+            isToon: isToon,
+            hasDiffuseTexture: mainTex != null,
+            hasSecondaryPbrMaps: hasSecondaryMaps,
+            hasMaterialOrShaderIdentity: hasMaterialOrShaderIdentity);
+
+        var emissionColor = pbr.EmissionColor;
+        if (emissionTex != null && emissionColor.LengthSquared() <= 1e-6f)
+        {
+            emissionColor = System.Numerics.Vector3.One;
+        }
+
+        string texId = BuildTexId(mainTex);
+        string matSfName = mat.assetsFile?.fileName ?? string.Empty;
+        string matAssetId = mat.assetsFile != null ? AssetHandle.BuildUniqueID(mat.assetsFile, mat.m_PathID) : string.Empty;
 
         return new Scene3DResolvedSurface(
             BaseColor: color,
@@ -1948,8 +2295,184 @@ public static class Scene3DSceneBuilder
             Roughness: roughness,
             AlphaCutoff: pbr.AlphaCutoff,
             AlphaMode: (int)alphaMode,
-            IsUnlit: pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit,
-            EmissionColor: pbr.EmissionColor);
+            IsUnlit: isUnlit,
+            EmissionColor: emissionColor,
+            NormalTextureAssetId: BuildTexId(normalTex),
+            NormalScale: float.IsFinite(pbr.NormalScale) ? Math.Clamp(pbr.NormalScale, 0f, 4f) : 1f,
+            MaskTextureAssetId: BuildTexId(maskTex),
+            MaskPackingKind: maskPackingKind,
+            EmissionTextureAssetId: BuildTexId(emissionTex),
+            IsDoubleSided: isDoubleSided,
+            IsToon: isToon,
+            ShadingMode: shadingMode,
+            ShaderName: effectiveShaderName ?? string.Empty,
+            MaterialAssetId: matAssetId,
+            MaterialSourceFileName: matSfName,
+            MaterialPathId: mat.m_PathID,
+            DirectNormalTexture: normalTex,
+            DirectMaskTexture: maskTex,
+            DirectEmissionTexture: emissionTex);
+    }
+
+    public static int MapMaskPackingKind(MaskMapPackingKind packing, string? slotName = null)
+    {
+        if (!string.IsNullOrWhiteSpace(slotName))
+        {
+            if (slotName.Contains("MaskMap", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(slotName, "_Mask0", StringComparison.OrdinalIgnoreCase))
+            {
+                return 2;
+            }
+
+            if (slotName.Contains("MetallicRoughness", StringComparison.OrdinalIgnoreCase)
+                || slotName.Contains("ORM", StringComparison.OrdinalIgnoreCase)
+                || slotName.Contains("ARM", StringComparison.OrdinalIgnoreCase)
+                || slotName.Contains("RMAO", StringComparison.OrdinalIgnoreCase))
+            {
+                return 3;
+            }
+
+            if (slotName.Contains("Occlusion", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(slotName, "_AOMap", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(slotName, "_AO", StringComparison.OrdinalIgnoreCase))
+            {
+                return 4;
+            }
+        }
+
+        return packing switch
+        {
+            MaskMapPackingKind.HdrpMaskMapRgba => 2,
+            MaskMapPackingKind.UnityMetallicAlphaSmoothness => 1,
+            MaskMapPackingKind.SpecularAlphaSmoothness => 1,
+            MaskMapPackingKind.SeparateRoughness => 3,
+            MaskMapPackingKind.SeparateMetallic => 1,
+            _ => 0
+        };
+    }
+
+    public static bool InferIsToon(MaterialPbrSurface? pbr, string? materialName, string? shaderName)
+    {
+        if (pbr != null
+            && (pbr.Workflow == MaterialPbrWorkflow.ToonApproximation
+                || pbr.SubFamily == ShaderPreviewSubFamily.CustomToon))
+        {
+            return true;
+        }
+
+        return ContainsToonHint(shaderName) || ContainsToonHint(materialName);
+    }
+
+    public static bool InferIsDoubleSided(
+        MaterialPbrSurface? pbr,
+        MaterialPbrAlphaMode alphaMode,
+        string? materialName,
+        string? shaderName,
+        IReadOnlyDictionary<string, float>? floats = null,
+        bool shaderCullOff = false)
+    {
+        if (shaderCullOff || alphaMode == MaterialPbrAlphaMode.Mask || pbr?.IsDoubleSided == true)
+        {
+            return true;
+        }
+
+        if (floats != null)
+        {
+            if (floats.TryGetValue("_Cull", out var cull) && cull < 0.5f) return true;
+            if (floats.TryGetValue("_CullMode", out var cullMode) && cullMode < 0.5f) return true;
+            if (floats.TryGetValue("_CullModeForward", out var cullFwd) && cullFwd < 0.5f) return true;
+            if (floats.TryGetValue("_DoubleSidedEnable", out var dsEnable) && dsEnable >= 0.5f) return true;
+            if (floats.TryGetValue("_RenderFace", out var renderFace) && renderFace < 0.5f) return true;
+        }
+
+        return ContainsDoubleSidedHint(shaderName) || ContainsDoubleSidedHint(materialName);
+    }
+
+    public static Scene3DShadingMode ClassifyShadingMode(
+        bool isUnlit,
+        bool isToon,
+        bool hasDiffuseTexture,
+        bool hasSecondaryPbrMaps,
+        bool hasMaterialOrShaderIdentity)
+    {
+        if (isUnlit)
+        {
+            return Scene3DShadingMode.Unlit;
+        }
+
+        if (isToon)
+        {
+            return Scene3DShadingMode.ToonApproximation;
+        }
+
+        if (!hasDiffuseTexture && !hasSecondaryPbrMaps && !hasMaterialOrShaderIdentity)
+        {
+            return Scene3DShadingMode.BasicFallback;
+        }
+
+        return Scene3DShadingMode.PbrApproximation;
+    }
+
+    private static Scene3DShadingMode InferCachedItemShadingMode(CachedScene3DInstanceEntry entry)
+    {
+        if (entry.IsUnlit)
+        {
+            return Scene3DShadingMode.Unlit;
+        }
+
+        bool hasTexture = entry.TextureIndex >= 0;
+        bool hasCustomPbr = entry.Metallic > 0.001f
+            || MathF.Abs(entry.Roughness - 0.65f) > 0.001f
+            || entry.EmissionColor.LengthSquared() > 1e-6f
+            || entry.AlphaMode != 0;
+
+        if (!hasTexture && !hasCustomPbr)
+        {
+            return Scene3DShadingMode.BasicFallback;
+        }
+
+        return Scene3DShadingMode.PbrApproximation;
+    }
+
+    private static bool ContainsToonHint(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return name.Contains("toon", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("mtoon", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("liltoon", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("flatlit", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("celshade", StringComparison.OrdinalIgnoreCase)
+            || ContainsTokenWord(name, "cel")
+            || ContainsTokenWord(name, "uts")
+            || ContainsTokenWord(name, "npr");
+    }
+
+    private static bool ContainsDoubleSidedHint(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return name.Contains("doublesided", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("double_sided", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("twosided", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("two_sided", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("culloff", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("cull_off", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ContainsTokenWord(string source, string token)
+    {
+        int idx = source.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+        while (idx >= 0)
+        {
+            bool leftOk = idx == 0 || !char.IsLetterOrDigit(source[idx - 1]);
+            int end = idx + token.Length;
+            bool rightOk = end >= source.Length || !char.IsLetterOrDigit(source[end]);
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+            idx = source.IndexOf(token, idx + 1, StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
     }
 
     /// <summary>
@@ -2300,5 +2823,306 @@ public static class Scene3DSceneBuilder
         }
         sceneMin = System.Numerics.Vector3.Min(sceneMin, min);
         sceneMax = System.Numerics.Vector3.Max(sceneMax, max);
+    }
+}
+
+/// <summary>
+/// Pure, headless-testable 3D ray picker supporting slab AABB broad-phase sorting
+/// and exact Möller–Trumbore ray-triangle narrow-phase hit testing against deduplicated
+/// right-handed occluder meshes.
+/// </summary>
+public static class Scene3DRayPicker
+{
+    private readonly struct AabbCandidate
+    {
+        public AabbCandidate(Scene3DRenderItem item, float tAabb)
+        {
+            Item = item;
+            TAabb = tAabb;
+        }
+
+        public Scene3DRenderItem Item { get; }
+        public float TAabb { get; }
+    }
+
+    public static bool CreateCameraRayFromViewportPoint(
+        float x,
+        float y,
+        float viewportWidth,
+        float viewportHeight,
+        in Matrix4x4 viewProj,
+        out System.Numerics.Vector3 rayOrigin,
+        out System.Numerics.Vector3 rayDirection)
+    {
+        rayOrigin = System.Numerics.Vector3.Zero;
+        rayDirection = System.Numerics.Vector3.UnitZ;
+        if (viewportWidth <= 1e-4f || viewportHeight <= 1e-4f)
+        {
+            return false;
+        }
+
+        if (!Matrix4x4.Invert(viewProj, out var invVp))
+        {
+            return false;
+        }
+
+        float ndcX = (2f * x / viewportWidth) - 1f;
+        float ndcY = 1f - (2f * y / viewportHeight);
+
+        var nearClip = new System.Numerics.Vector4(ndcX, ndcY, -1f, 1f);
+        var farClip = new System.Numerics.Vector4(ndcX, ndcY, 1f, 1f);
+        var nearWorld4 = System.Numerics.Vector4.Transform(nearClip, invVp);
+        var farWorld4 = System.Numerics.Vector4.Transform(farClip, invVp);
+        if (MathF.Abs(nearWorld4.W) < 1e-7f || MathF.Abs(farWorld4.W) < 1e-7f)
+        {
+            return false;
+        }
+
+        var nearWorld = new System.Numerics.Vector3(nearWorld4.X, nearWorld4.Y, nearWorld4.Z) / nearWorld4.W;
+        var farWorld = new System.Numerics.Vector3(farWorld4.X, farWorld4.Y, farWorld4.Z) / farWorld4.W;
+        var dir = farWorld - nearWorld;
+        float lenSq = dir.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq < 1e-12f)
+        {
+            return false;
+        }
+
+        rayOrigin = nearWorld;
+        rayDirection = dir / MathF.Sqrt(lenSq);
+        return true;
+    }
+
+    public static Scene3DPickHit? PickClosestItem(
+        System.Numerics.Vector3 rayOrigin,
+        System.Numerics.Vector3 rayDirection,
+        Scene3DPreviewSnapshot snapshot,
+        Func<Scene3DRenderItem, bool>? visibilityFilter = null,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshesByMeshIndex = null)
+    {
+        if (snapshot == null || snapshot.Items.Count == 0)
+        {
+            return null;
+        }
+
+        float dirLenSq = rayDirection.LengthSquared();
+        if (!float.IsFinite(dirLenSq) || dirLenSq < 1e-12f)
+        {
+            return null;
+        }
+
+        var dir = rayDirection / MathF.Sqrt(dirLenSq);
+        var items = snapshot.Items;
+        var candidates = new List<AabbCandidate>(32);
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null) continue;
+            if (visibilityFilter != null && !visibilityFilter(item)) continue;
+
+            if (TryIntersectRayAabb(rayOrigin, dir, item.WorldMin, item.WorldMax, out float tEnter, out float tExit))
+            {
+                if (tExit < 0f) continue;
+                float tAabb = tEnter >= 0f ? tEnter : 0f;
+                candidates.Add(new AabbCandidate(item, tAabb));
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        candidates.Sort(static (a, b) => a.TAabb.CompareTo(b.TAabb));
+
+        var uniqueMeshes = snapshot.UniqueMeshes;
+        float bestDist = float.PositiveInfinity;
+        Scene3DPickHit? bestHit = null;
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var candidate = candidates[i];
+            if (candidate.TAabb > bestDist)
+            {
+                break;
+            }
+
+            var item = candidate.Item;
+            Scene3DOccluderMesh? occMesh = null;
+            if (occluderMeshesByMeshIndex != null && occluderMeshesByMeshIndex.TryGetValue(item.MeshIndex, out var providedMesh) && providedMesh is { IsValid: true })
+            {
+                occMesh = providedMesh;
+            }
+            else if ((uint)item.MeshIndex < (uint)uniqueMeshes.Count)
+            {
+                var prepared = uniqueMeshes[item.MeshIndex].PreparedGeometry?.OccluderMesh;
+                if (prepared is { IsValid: true })
+                {
+                    occMesh = prepared;
+                }
+            }
+
+            if (occMesh != null && Matrix4x4.Invert(item.WorldMatrix, out var invWorld))
+            {
+                var localOrigin = System.Numerics.Vector3.Transform(rayOrigin, invWorld);
+                var localDirUnnorm = System.Numerics.Vector3.TransformNormal(dir, invWorld);
+                float localDirLenSq = localDirUnnorm.LengthSquared();
+                if (float.IsFinite(localDirLenSq) && localDirLenSq > 1e-12f)
+                {
+                    var localDir = localDirUnnorm / MathF.Sqrt(localDirLenSq);
+                    if (TryIntersectOccluderMesh(localOrigin, localDir, occMesh, out float localT))
+                    {
+                        var localHit = localOrigin + localDir * localT;
+                        var worldHit = System.Numerics.Vector3.Transform(localHit, item.WorldMatrix);
+                        float worldDist = System.Numerics.Vector3.Dot(worldHit - rayOrigin, dir);
+                        if (float.IsFinite(worldDist) && worldDist >= 0f && worldDist < bestDist)
+                        {
+                            bestDist = worldDist;
+                            bestHit = new Scene3DPickHit(item, worldDist, worldHit, UsedTriangleTest: true);
+                        }
+                    }
+
+                    // Mesh triangles existed: a miss on all triangles means the ray passed through empty AABB space.
+                    continue;
+                }
+            }
+
+            // Fallback to AABB hit distance when mesh triangles are not available yet.
+            if (candidate.TAabb < bestDist)
+            {
+                bestDist = candidate.TAabb;
+                bestHit = new Scene3DPickHit(
+                    item,
+                    candidate.TAabb,
+                    rayOrigin + dir * candidate.TAabb,
+                    UsedTriangleTest: false);
+            }
+        }
+
+        return bestHit;
+    }
+
+    public static bool TryIntersectRayAabb(
+        System.Numerics.Vector3 origin,
+        System.Numerics.Vector3 dir,
+        System.Numerics.Vector3 min,
+        System.Numerics.Vector3 max,
+        out float tMin,
+        out float tMax)
+    {
+        tMin = float.NegativeInfinity;
+        tMax = float.PositiveInfinity;
+
+        if (!IntersectSlab(origin.X, dir.X, min.X, max.X, ref tMin, ref tMax)) return false;
+        if (!IntersectSlab(origin.Y, dir.Y, min.Y, max.Y, ref tMin, ref tMax)) return false;
+        if (!IntersectSlab(origin.Z, dir.Z, min.Z, max.Z, ref tMin, ref tMax)) return false;
+
+        return tMax >= MathF.Max(tMin, 0f);
+    }
+
+    private static bool IntersectSlab(float origin, float dir, float min, float max, ref float tMin, ref float tMax)
+    {
+        if (MathF.Abs(dir) < 1e-8f)
+        {
+            return origin >= min && origin <= max;
+        }
+
+        float invD = 1f / dir;
+        float t0 = (min - origin) * invD;
+        float t1 = (max - origin) * invD;
+        if (t0 > t1)
+        {
+            (t0, t1) = (t1, t0);
+        }
+
+        if (t0 > tMin) tMin = t0;
+        if (t1 < tMax) tMax = t1;
+        return tMax >= tMin;
+    }
+
+    private static bool TryIntersectOccluderMesh(
+        System.Numerics.Vector3 localOrigin,
+        System.Numerics.Vector3 localDir,
+        Scene3DOccluderMesh mesh,
+        out float bestLocalT)
+    {
+        bestLocalT = float.PositiveInfinity;
+        var positions = mesh.Positions;
+        var indices = mesh.Indices;
+        int vertexCount = positions.Length / 3;
+        bool hitAny = false;
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            int i0 = indices[i];
+            int i1 = indices[i + 1];
+            int i2 = indices[i + 2];
+            if ((uint)i0 >= (uint)vertexCount || (uint)i1 >= (uint)vertexCount || (uint)i2 >= (uint)vertexCount)
+            {
+                continue;
+            }
+
+            int o0 = i0 * 3;
+            int o1 = i1 * 3;
+            int o2 = i2 * 3;
+            var v0 = new System.Numerics.Vector3(positions[o0], positions[o0 + 1], positions[o0 + 2]);
+            var v1 = new System.Numerics.Vector3(positions[o1], positions[o1 + 1], positions[o1 + 2]);
+            var v2 = new System.Numerics.Vector3(positions[o2], positions[o2 + 1], positions[o2 + 2]);
+
+            if (TryIntersectRayTriangle(localOrigin, localDir, v0, v1, v2, out float t) && t < bestLocalT)
+            {
+                bestLocalT = t;
+                hitAny = true;
+            }
+        }
+
+        return hitAny;
+    }
+
+    /// <summary>
+    /// Two-sided Möller–Trumbore ray-triangle intersection (handles double-sided and mirrored geometry cleanly).
+    /// </summary>
+    public static bool TryIntersectRayTriangle(
+        System.Numerics.Vector3 origin,
+        System.Numerics.Vector3 dir,
+        System.Numerics.Vector3 v0,
+        System.Numerics.Vector3 v1,
+        System.Numerics.Vector3 v2,
+        out float t)
+    {
+        t = 0f;
+        const float epsilon = 1e-7f;
+        var edge1 = v1 - v0;
+        var edge2 = v2 - v0;
+        var pvec = System.Numerics.Vector3.Cross(dir, edge2);
+        float det = System.Numerics.Vector3.Dot(edge1, pvec);
+        if (MathF.Abs(det) < epsilon)
+        {
+            return false;
+        }
+
+        float invDet = 1f / det;
+        var tvec = origin - v0;
+        float u = System.Numerics.Vector3.Dot(tvec, pvec) * invDet;
+        if (u < -1e-5f || u > 1f + 1e-5f)
+        {
+            return false;
+        }
+
+        var qvec = System.Numerics.Vector3.Cross(tvec, edge1);
+        float v = System.Numerics.Vector3.Dot(dir, qvec) * invDet;
+        if (v < -1e-5f || u + v > 1f + 1e-5f)
+        {
+            return false;
+        }
+
+        float hitT = System.Numerics.Vector3.Dot(edge2, qvec) * invDet;
+        if (hitT < 0f || !float.IsFinite(hitT))
+        {
+            return false;
+        }
+
+        t = hitT;
+        return true;
     }
 }

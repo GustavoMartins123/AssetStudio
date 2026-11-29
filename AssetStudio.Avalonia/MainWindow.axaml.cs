@@ -440,6 +440,7 @@ public partial class MainWindow : Window
         handlers.RestoreModPatchPackageAsync = RestoreModPatchPackageCommandHandlerAsync;
         handlers.OpenModdingHubAsync = OpenModdingHubCommandHandlerAsync;
         InitializeScene3DAndLive2DPreviewHooks();
+        InitializeScene3DPickingHooks();
         WireSceneHierarchyViewModelHandlers();
 
         handlers.ExportAllAssetsAsync = () => ExportAllAssetsAsync(ExportMode.Convert);
@@ -2647,6 +2648,7 @@ public partial class MainWindow : Window
         PreviewSession.ShaderPreview.PropertyChanged -= OnMaterialShaderPreviewChanged;
         if (GLPreviewControl != null)
         {
+            UnwireScene3DPickingHooks();
             GLPreviewControl.GpuErrorOccurred -= _glGpuErrorHandler;
             GLPreviewControl.AnimationFrameChanged -= _glAnimationFrameChangedHandler;
             GLPreviewControl.MaterialShaderCameraChanged -= PreviewSession.ShaderPreview.UpdateCamera;

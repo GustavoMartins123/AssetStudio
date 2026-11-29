@@ -119,6 +119,7 @@ public static class Scene3DStreamingSceneAssembler
         public bool HasCutoutTag;
         public bool HasTransparentTag;
         public bool ForwardPassIsBlend;
+        public bool HasCullOff;
     }
 
     private sealed class MeshMetaRecord
@@ -959,6 +960,7 @@ public static class Scene3DStreamingSceneAssembler
         if (shaderKeys.Count > 0)
         {
             var shadersByDisk = new Dictionary<string, List<AssetRefKey>>(StringComparer.OrdinalIgnoreCase);
+            var noDiskShaderKeys = new List<AssetRefKey>();
             foreach (var sk in shaderKeys)
             {
                 var diskPath = resolveDiskPathByFileName(sk.FileName);
@@ -970,6 +972,10 @@ public static class Scene3DStreamingSceneAssembler
                         shadersByDisk[diskPath] = list;
                     }
                     list.Add(sk);
+                }
+                else
+                {
+                    noDiskShaderKeys.Add(sk);
                 }
             }
 
@@ -989,6 +995,30 @@ public static class Scene3DStreamingSceneAssembler
                 {
                     var sk = group.Value[i];
                     var shader = scope.MaterializeObject<Shader>(sk.FileName, sk.PathId, cacheInSerializedFile: false);
+                    if (shader != null)
+                    {
+                        rawShaders[sk] = ExtractRawShaderData(shader);
+                    }
+                }
+            }
+
+            // Fallback for already-in-memory files with no disk path
+            for (int i = 0; i < noDiskShaderKeys.Count; i++)
+            {
+                var sk = noDiskShaderKeys[i];
+                if (mainAssetsManager.TryFindSerializedFile(sk.FileName, null, out var sf) && sf != null)
+                {
+                    Shader? shader = null;
+                    if (sf.TryGetObject(sk.PathId, out var existing) && existing is Shader existingShader)
+                    {
+                        shader = existingShader;
+                    }
+                    else if (sf.reader != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(sk.PathId, out var info))
+                    {
+                        using var localReader = sf.reader.Clone();
+                        shader = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Shader;
+                    }
+
                     if (shader != null)
                     {
                         rawShaders[sk] = ExtractRawShaderData(shader);
@@ -1168,7 +1198,11 @@ public static class Scene3DStreamingSceneAssembler
                     if (rt0?.destBlend != null && string.IsNullOrEmpty(rt0.destBlend.name) && rt0.destBlend.val >= 0.5f)
                     {
                         data.ForwardPassIsBlend = true;
-                        break;
+                    }
+                    var cullState = pass.m_State?.culling;
+                    if (cullState != null && string.IsNullOrEmpty(cullState.name) && cullState.val < 0.5f)
+                    {
+                        data.HasCullOff = true;
                     }
                 }
             }
@@ -1210,6 +1244,7 @@ public static class Scene3DStreamingSceneAssembler
         bool shaderHasCutoutTag = false;
         bool shaderHasTransparentTag = false;
         bool shaderForwardPassIsBlend = false;
+        bool shaderHasCullOff = false;
         bool preserveAlphaHint = false;
         string resolvedShaderName = string.Empty;
 
@@ -1234,6 +1269,7 @@ public static class Scene3DStreamingSceneAssembler
                     if (sh.HasCutoutTag) shaderHasCutoutTag = true;
                     if (sh.HasTransparentTag) shaderHasTransparentTag = true;
                     if (sh.ForwardPassIsBlend) shaderForwardPassIsBlend = true;
+                    if (sh.HasCullOff) shaderHasCullOff = true;
                 }
                 else if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(node.ShaderRef.FileName, node.ShaderRef.PathId, out _, out _, out var shUid, out _))
                 {
@@ -1389,6 +1425,107 @@ public static class Scene3DStreamingSceneAssembler
             }
         }
 
+        string FindSecondarySlotTextureId(string? slotName)
+        {
+            if (string.IsNullOrWhiteSpace(slotName)) return string.Empty;
+            for (int m = 0; m < chain.Count; m++)
+            {
+                var envs = chain[m].TexEnvs;
+                for (int i = 0; i < envs.Count; i++)
+                {
+                    if (string.Equals(envs[i].SlotName, slotName, StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrWhiteSpace(envs[i].TextureAssetId))
+                    {
+                        return envs[i].TextureAssetId;
+                    }
+                }
+            }
+            return string.Empty;
+        }
+
+        string FindFirstSecondarySlotTextureId(string[] slotNames)
+        {
+            for (int s = 0; s < slotNames.Length; s++)
+            {
+                var found = FindSecondarySlotTextureId(slotNames[s]);
+                if (!string.IsNullOrEmpty(found))
+                {
+                    return found;
+                }
+            }
+            return string.Empty;
+        }
+
+        // Resolve secondary PBR maps across variant chain: Normal, Mask/Metallic-Roughness/AO, Emission
+        string normalTexAssetId = FindSecondarySlotTextureId(pbr.NormalSlot?.PropertyName);
+        if (string.IsNullOrEmpty(normalTexAssetId))
+        {
+            normalTexAssetId = FindFirstSecondarySlotTextureId(Scene3DSceneBuilder.NormalTextureSlotOrder);
+        }
+
+        string maskTexAssetId = string.Empty;
+        int maskPackingKind = 0;
+        if (!string.IsNullOrWhiteSpace(pbr.MetallicRoughnessOrMaskSlot?.PropertyName))
+        {
+            maskTexAssetId = FindSecondarySlotTextureId(pbr.MetallicRoughnessOrMaskSlot!.PropertyName);
+            if (!string.IsNullOrEmpty(maskTexAssetId))
+            {
+                maskPackingKind = Scene3DSceneBuilder.MapMaskPackingKind(pbr.MaskPacking, pbr.MetallicRoughnessOrMaskSlot!.PropertyName);
+            }
+        }
+        if (string.IsNullOrEmpty(maskTexAssetId))
+        {
+            maskTexAssetId = FindFirstSecondarySlotTextureId(Scene3DSceneBuilder.HdrpMaskTextureSlotOrder);
+            if (!string.IsNullOrEmpty(maskTexAssetId)) maskPackingKind = 2;
+        }
+        if (string.IsNullOrEmpty(maskTexAssetId))
+        {
+            maskTexAssetId = FindFirstSecondarySlotTextureId(Scene3DSceneBuilder.GltfMetallicRoughnessSlotOrder);
+            if (!string.IsNullOrEmpty(maskTexAssetId)) maskPackingKind = 3;
+        }
+        if (string.IsNullOrEmpty(maskTexAssetId))
+        {
+            maskTexAssetId = FindFirstSecondarySlotTextureId(Scene3DSceneBuilder.UnityMetallicGlossSlotOrder);
+            if (!string.IsNullOrEmpty(maskTexAssetId)) maskPackingKind = 1;
+        }
+        if (string.IsNullOrEmpty(maskTexAssetId))
+        {
+            maskTexAssetId = FindSecondarySlotTextureId(pbr.OcclusionSlot?.PropertyName);
+            if (string.IsNullOrEmpty(maskTexAssetId))
+            {
+                maskTexAssetId = FindFirstSecondarySlotTextureId(Scene3DSceneBuilder.OcclusionTextureSlotOrder);
+            }
+            if (!string.IsNullOrEmpty(maskTexAssetId)) maskPackingKind = 4;
+        }
+
+        string emissionTexAssetId = FindSecondarySlotTextureId(pbr.EmissionSlot?.PropertyName);
+        if (string.IsNullOrEmpty(emissionTexAssetId))
+        {
+            emissionTexAssetId = FindFirstSecondarySlotTextureId(Scene3DSceneBuilder.EmissionTextureSlotOrder);
+        }
+
+        var effectiveShaderName = string.IsNullOrWhiteSpace(resolvedShaderName) ? pbr.ShaderName : resolvedShaderName;
+        bool isUnlit = pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit;
+        bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(pbr, rootRaw.Name, effectiveShaderName);
+        bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(pbr, alphaMode, rootRaw.Name, effectiveShaderName, floats, shaderHasCullOff);
+        bool hasSecondaryMaps = !string.IsNullOrEmpty(normalTexAssetId)
+            || !string.IsNullOrEmpty(maskTexAssetId)
+            || !string.IsNullOrEmpty(emissionTexAssetId);
+        bool hasMaterialOrShaderIdentity = !string.IsNullOrWhiteSpace(effectiveShaderName)
+            || (!string.IsNullOrWhiteSpace(rootRaw.Name) && pbr.CanRenderVisualPreview);
+        var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
+            isUnlit: isUnlit,
+            isToon: isToon,
+            hasDiffuseTexture: !string.IsNullOrEmpty(texAssetId),
+            hasSecondaryPbrMaps: hasSecondaryMaps,
+            hasMaterialOrShaderIdentity: hasMaterialOrShaderIdentity);
+
+        var emissionColor = pbr.EmissionColor;
+        if (!string.IsNullOrEmpty(emissionTexAssetId) && emissionColor.LengthSquared() <= 1e-6f)
+        {
+            emissionColor = System.Numerics.Vector3.One;
+        }
+
         return new Scene3DResolvedSurface(
             BaseColor: pbr.BaseColor,
             TextureAssetId: texAssetId,
@@ -1400,8 +1537,20 @@ public static class Scene3DStreamingSceneAssembler
             Roughness: effectiveRoughness,
             AlphaCutoff: pbr.AlphaCutoff,
             AlphaMode: (int)alphaMode,
-            IsUnlit: pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit,
-            EmissionColor: pbr.EmissionColor);
+            IsUnlit: isUnlit,
+            EmissionColor: emissionColor,
+            NormalTextureAssetId: normalTexAssetId,
+            NormalScale: float.IsFinite(pbr.NormalScale) ? Math.Clamp(pbr.NormalScale, 0f, 4f) : 1f,
+            MaskTextureAssetId: maskTexAssetId,
+            MaskPackingKind: maskPackingKind,
+            EmissionTextureAssetId: emissionTexAssetId,
+            IsDoubleSided: isDoubleSided,
+            IsToon: isToon,
+            ShadingMode: shadingMode,
+            ShaderName: effectiveShaderName ?? string.Empty,
+            MaterialAssetId: rootRaw.UniqueId,
+            MaterialSourceFileName: rootKey.FileName,
+            MaterialPathId: rootKey.PathId);
     }
 
     private static Scene3DResolvedSurface? TryResolveSurfaceFromSqliteMaterialCache(
@@ -1454,11 +1603,63 @@ public static class Scene3DStreamingSceneAssembler
 
                 var inferredAlpha = Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), cachedMat.MaterialName, cachedMat.ShaderName);
                 bool preserveAlpha = inferredAlpha != MaterialPbrAlphaMode.Opaque || shouldPreserveMaterialTextureAlpha(null, cachedMat.ShaderName);
+                var effectiveAlpha = preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
+                    ? MaterialPbrAlphaMode.Mask
+                    : inferredAlpha;
                 var baseColor = new System.Numerics.Vector4(
                     Math.Clamp(float.IsFinite(cachedMat.BaseColorR) ? cachedMat.BaseColorR : 1f, 0.05f, 1f),
                     Math.Clamp(float.IsFinite(cachedMat.BaseColorG) ? cachedMat.BaseColorG : 1f, 0.05f, 1f),
                     Math.Clamp(float.IsFinite(cachedMat.BaseColorB) ? cachedMat.BaseColorB : 1f, 0.05f, 1f),
                     Math.Clamp(float.IsFinite(cachedMat.BaseColorA) ? cachedMat.BaseColorA : 1f, 0.20f, 1f));
+
+                string normalTexId = string.Empty;
+                string maskTexId = string.Empty;
+                int maskKind = 0;
+                string emissionTexId = string.Empty;
+                for (int s = 0; s < slots.Count; s++)
+                {
+                    var sl = slots[s];
+                    if (string.IsNullOrWhiteSpace(sl.SlotName) || string.IsNullOrWhiteSpace(sl.TextureAssetId)) continue;
+                    if (string.IsNullOrEmpty(normalTexId) && Scene3DSceneBuilder.NormalTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        normalTexId = sl.TextureAssetId;
+                    }
+                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.HdrpMaskTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        maskTexId = sl.TextureAssetId;
+                        maskKind = 2;
+                    }
+                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.GltfMetallicRoughnessSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        maskTexId = sl.TextureAssetId;
+                        maskKind = 3;
+                    }
+                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.UnityMetallicGlossSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        maskTexId = sl.TextureAssetId;
+                        maskKind = 1;
+                    }
+                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.OcclusionTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        maskTexId = sl.TextureAssetId;
+                        maskKind = 4;
+                    }
+                    else if (string.IsNullOrEmpty(emissionTexId) && Scene3DSceneBuilder.EmissionTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        emissionTexId = sl.TextureAssetId;
+                    }
+                }
+
+                bool isUnlit = !string.IsNullOrWhiteSpace(cachedMat.ShaderName)
+                    && cachedMat.ShaderName.Contains("unlit", StringComparison.OrdinalIgnoreCase);
+                bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(null, cachedMat.MaterialName, cachedMat.ShaderName);
+                bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(null, effectiveAlpha, cachedMat.MaterialName, cachedMat.ShaderName);
+                var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
+                    isUnlit,
+                    isToon,
+                    hasDiffuseTexture: true,
+                    hasSecondaryPbrMaps: !string.IsNullOrEmpty(normalTexId) || !string.IsNullOrEmpty(maskTexId) || !string.IsNullOrEmpty(emissionTexId),
+                    hasMaterialOrShaderIdentity: !string.IsNullOrWhiteSpace(cachedMat.ShaderName) || !string.IsNullOrWhiteSpace(cachedMat.MaterialName));
 
                 return new Scene3DResolvedSurface(
                     BaseColor: baseColor,
@@ -1466,9 +1667,20 @@ public static class Scene3DStreamingSceneAssembler
                     UvScaleOffset: uvScaleOffset,
                     PreserveAlpha: preserveAlpha,
                     MaterialName: cachedMat.MaterialName,
-                    AlphaMode: preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
-                        ? (int)MaterialPbrAlphaMode.Mask
-                        : (int)inferredAlpha);
+                    AlphaMode: (int)effectiveAlpha,
+                    IsUnlit: isUnlit,
+                    EmissionColor: !string.IsNullOrEmpty(emissionTexId) ? System.Numerics.Vector3.One : default,
+                    NormalTextureAssetId: normalTexId,
+                    MaskTextureAssetId: maskTexId,
+                    MaskPackingKind: maskKind,
+                    EmissionTextureAssetId: emissionTexId,
+                    IsDoubleSided: isDoubleSided,
+                    IsToon: isToon,
+                    ShadingMode: shadingMode,
+                    ShaderName: cachedMat.ShaderName ?? string.Empty,
+                    MaterialAssetId: lookupId ?? string.Empty,
+                    MaterialSourceFileName: key.FileName,
+                    MaterialPathId: key.PathId);
             }
 
             lookupId = cachedMat.ParentMaterialAssetId;
@@ -1744,15 +1956,25 @@ public static class Scene3DStreamingSceneAssembler
         int rendererCount = 0;
         int colliderCount = 0;
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha)
+        int secondaryTextureCount = 0;
+
+        int InternTexture(string? assetUniqueId, bool preserveAlpha, bool isSecondary = false)
         {
             if (string.IsNullOrWhiteSpace(assetUniqueId)) return -1;
             var key = (assetUniqueId!, preserveAlpha);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
+                if (isSecondary && secondaryTextureCount >= Scene3DSceneBuilder.MaxSecondarySceneTextures)
+                {
+                    return -1;
+                }
                 texIdx = uniqueTextures.Count;
                 uniqueTextures.Add(new Scene3DTextureRef(texIdx, assetUniqueId!, preserveAlpha));
                 textureKeyToIndex[key] = texIdx;
+                if (isSecondary)
+                {
+                    secondaryTextureCount++;
+                }
             }
             return texIdx;
         }
@@ -1762,7 +1984,8 @@ public static class Scene3DStreamingSceneAssembler
             TextureAssetId: string.Empty,
             UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
             PreserveAlpha: false,
-            MaterialName: string.Empty);
+            MaterialName: string.Empty,
+            ShadingMode: Scene3DShadingMode.BasicFallback);
 
         for (int i = 0; i < pendingRenderers.Count; i++)
         {
@@ -1852,7 +2075,10 @@ public static class Scene3DStreamingSceneAssembler
                 if (isAuxiliary && !rendererCounted) skippedAuxCount++;
 
                 bool itemActive = rec.EffectiveActive && !isAuxiliary;
-                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha);
+                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, isSecondary: false);
+                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, isSecondary: true);
+                int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, isSecondary: true);
+                int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, isSecondary: true);
                 var tint = itemActive
                     ? surface.BaseColor
                     : new System.Numerics.Vector4(0.55f, 0.62f, 0.78f, 0.40f);
@@ -1861,11 +2087,20 @@ public static class Scene3DStreamingSceneAssembler
                     tint = new System.Numerics.Vector4(1f, 1f, 1f, tint.W);
                 }
 
+                var shadingMode = surface.IsUnlit
+                    ? Scene3DShadingMode.Unlit
+                    : (surface.IsToon ? Scene3DShadingMode.ToonApproximation : surface.ShadingMode);
+
                 items.Add(new Scene3DRenderItem
                 {
                     Index = items.Count,
                     MeshIndex = uniqueIdx,
                     TextureIndex = texIdx,
+                    NormalTextureIndex = normalTexIdx,
+                    NormalScale = float.IsFinite(surface.NormalScale) ? Math.Clamp(surface.NormalScale, 0f, 4f) : 1f,
+                    MaskTextureIndex = maskTexIdx,
+                    MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
+                    EmissionTextureIndex = emissionTexIdx,
                     Name = string.IsNullOrWhiteSpace(rec.Name) ? meta.Name : rec.Name,
                     HierarchyPath = rec.HierarchyPath,
                     Layer = rec.Layer,
@@ -1878,7 +2113,16 @@ public static class Scene3DStreamingSceneAssembler
                     AlphaCutoff = surface.AlphaCutoff,
                     AlphaMode = surface.AlphaMode,
                     IsUnlit = surface.IsUnlit,
+                    IsDoubleSided = surface.IsDoubleSided,
+                    IsToon = surface.IsToon,
+                    ShadingMode = shadingMode,
                     EmissionColor = surface.EmissionColor,
+                    MaterialName = surface.MaterialName ?? string.Empty,
+                    ShaderName = surface.ShaderName ?? string.Empty,
+                    MaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty,
+                    MaterialPathId = surface.MaterialPathId,
+                    MeshSourceFileName = uMesh.MeshSourceFileName,
+                    MeshPathId = uMesh.MeshPathId,
                     SourceMesh = null,
                     WorldMatrix = rec.WorldMatrix,
                     WorldMin = wMin,

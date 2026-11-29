@@ -67,7 +67,14 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private int _culledByOcclusionCount;
     private int _culledByFilterCount;
     private string _cameraPositionText = "Pos: (0.0, 0.0, 0.0)";
+    private string _shadingSummaryText = string.Empty;
     private Scene3DPreviewSnapshot? _currentSnapshot;
+    private Scene3DRenderItem? _selectedItem;
+    private string _selectedItemName = string.Empty;
+    private string _selectedItemHierarchyPath = string.Empty;
+    private string _selectedItemMaterialSummary = string.Empty;
+    private string _selectedItemShadingModeBadge = string.Empty;
+    private string _selectedItemFeaturesText = string.Empty;
 
     public Scene3DPreviewViewModel()
     {
@@ -77,6 +84,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ClearLayersCommand = new RelayCommand(() => SetAllLayersVisible(false));
         ExitSceneModeCommand = new RelayCommand(() =>
         {
+            ClearSelectionCore(raiseClearedEvent: true);
             IsLoading = false;
             IsSceneModeActive = false;
             ExitSceneModeRequested?.Invoke();
@@ -87,12 +95,46 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             LoadingStatusText = string.Empty;
             CancelLoadingRequested?.Invoke();
         });
+        FocusSelectedInHierarchyCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null)
+                {
+                    FocusInHierarchyRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanFocusSelectedInHierarchy);
+        InspectSelectedMeshCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null)
+                {
+                    InspectMeshRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanInspectSelectedMesh);
+        InspectSelectedMaterialCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null)
+                {
+                    InspectMaterialRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanInspectSelectedMaterial);
+        ClearSelectionCommand = new RelayCommand(
+            () => ClearSelectionCore(raiseClearedEvent: true),
+            () => HasSelectedItem);
     }
 
     public event Action? FiltersChanged;
     public event Action? ResetCameraRequested;
     public event Action? ExitSceneModeRequested;
     public event Action? CancelLoadingRequested;
+    public event Action<Scene3DRenderItem>? FocusInHierarchyRequested;
+    public event Action<Scene3DRenderItem>? InspectMeshRequested;
+    public event Action<Scene3DRenderItem>? InspectMaterialRequested;
+    public event Action? SelectionCleared;
 
     public BulkObservableCollection<SceneLayerFilterItem> LayerFilters { get; }
 
@@ -101,6 +143,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public ICommand ClearLayersCommand { get; }
     public ICommand ExitSceneModeCommand { get; }
     public ICommand CancelLoadingCommand { get; }
+    public RelayCommand FocusSelectedInHierarchyCommand { get; }
+    public RelayCommand InspectSelectedMeshCommand { get; }
+    public RelayCommand InspectSelectedMaterialCommand { get; }
+    public RelayCommand ClearSelectionCommand { get; }
 
     public Scene3DPreviewSnapshot? CurrentSnapshot => _currentSnapshot;
 
@@ -344,11 +390,195 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         private set => SetProperty(ref _cameraPositionText, value);
     }
 
+    public string ShadingSummaryText
+    {
+        get => _shadingSummaryText;
+        private set
+        {
+            if (SetProperty(ref _shadingSummaryText, value))
+            {
+                OnPropertyChanged(nameof(HasShadingSummary));
+            }
+        }
+    }
+
+    public bool HasShadingSummary => !string.IsNullOrEmpty(_shadingSummaryText);
+
+    public Scene3DRenderItem? SelectedItem
+    {
+        get => _selectedItem;
+        private set
+        {
+            if (SetProperty(ref _selectedItem, value))
+            {
+                OnPropertyChanged(nameof(HasSelectedItem));
+                OnPropertyChanged(nameof(CanFocusSelectedInHierarchy));
+                OnPropertyChanged(nameof(CanInspectSelectedMesh));
+                OnPropertyChanged(nameof(CanInspectSelectedMaterial));
+                FocusSelectedInHierarchyCommand.NotifyCanExecuteChanged();
+                InspectSelectedMeshCommand.NotifyCanExecuteChanged();
+                InspectSelectedMaterialCommand.NotifyCanExecuteChanged();
+                ClearSelectionCommand.NotifyCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool HasSelectedItem => _selectedItem != null;
+
+    public string SelectedItemName
+    {
+        get => _selectedItemName;
+        private set => SetProperty(ref _selectedItemName, value);
+    }
+
+    public string SelectedItemHierarchyPath
+    {
+        get => _selectedItemHierarchyPath;
+        private set => SetProperty(ref _selectedItemHierarchyPath, value);
+    }
+
+    public string SelectedItemMaterialSummary
+    {
+        get => _selectedItemMaterialSummary;
+        private set => SetProperty(ref _selectedItemMaterialSummary, value);
+    }
+
+    public string SelectedItemShadingModeBadge
+    {
+        get => _selectedItemShadingModeBadge;
+        private set => SetProperty(ref _selectedItemShadingModeBadge, value);
+    }
+
+    public string SelectedItemFeaturesText
+    {
+        get => _selectedItemFeaturesText;
+        private set
+        {
+            if (SetProperty(ref _selectedItemFeaturesText, value))
+            {
+                OnPropertyChanged(nameof(HasSelectedItemFeatures));
+            }
+        }
+    }
+
+    public bool HasSelectedItemFeatures => !string.IsNullOrEmpty(_selectedItemFeaturesText);
+
+    public bool CanFocusSelectedInHierarchy =>
+        _selectedItem != null && (_selectedItem.GameObjectPathId != 0 || !string.IsNullOrWhiteSpace(_selectedItem.HierarchyPath));
+
+    public bool CanInspectSelectedMesh =>
+        _selectedItem != null && !_selectedItem.IsCollider && (_selectedItem.MeshPathId != 0 || !string.IsNullOrWhiteSpace(_selectedItem.MeshSourceFileName));
+
+    public bool CanInspectSelectedMaterial =>
+        _selectedItem != null && !_selectedItem.IsCollider && (_selectedItem.MaterialPathId != 0 || !string.IsNullOrWhiteSpace(_selectedItem.MaterialName));
+
+    public void SelectPickedItem(Scene3DPickHit? hit)
+        => SelectItem(hit?.Item);
+
+    public void SelectItem(Scene3DRenderItem? item)
+    {
+        if (item == null)
+        {
+            ClearSelectionCore(raiseClearedEvent: false);
+            return;
+        }
+
+        SelectedItem = item;
+        SelectedItemName = string.IsNullOrWhiteSpace(item.Name) ? "Unnamed Object" : item.Name;
+        SelectedItemHierarchyPath = string.IsNullOrWhiteSpace(item.HierarchyPath) ? SelectedItemName : item.HierarchyPath;
+
+        if (item.IsCollider)
+        {
+            SelectedItemMaterialSummary = item.IsTrigger
+                ? $"Trigger Collider ({item.ColliderKind?.ToString() ?? "Shape"})"
+                : $"Collider ({item.ColliderKind?.ToString() ?? "Shape"})";
+        }
+        else if (!string.IsNullOrWhiteSpace(item.MaterialName) && !string.IsNullOrWhiteSpace(item.ShaderName))
+        {
+            SelectedItemMaterialSummary = $"{item.MaterialName} ({item.ShaderName})";
+        }
+        else if (!string.IsNullOrWhiteSpace(item.MaterialName))
+        {
+            SelectedItemMaterialSummary = item.MaterialName;
+        }
+        else if (!string.IsNullOrWhiteSpace(item.ShaderName))
+        {
+            SelectedItemMaterialSummary = item.ShaderName;
+        }
+        else
+        {
+            SelectedItemMaterialSummary = "Unassigned Material";
+        }
+
+        SelectedItemShadingModeBadge = FormatShadingModeBadge(item.ShadingMode);
+        SelectedItemFeaturesText = BuildItemFeaturesText(item);
+    }
+
+    public static string FormatShadingModeBadge(Scene3DShadingMode mode) => mode switch
+    {
+        Scene3DShadingMode.PbrApproximation => "PBR Approximation",
+        Scene3DShadingMode.ToonApproximation => "Toon Approximation",
+        Scene3DShadingMode.Unlit => "Unlit",
+        Scene3DShadingMode.BasicFallback => "Basic Fallback",
+        _ => "Basic Fallback"
+    };
+
+    private static string BuildItemFeaturesText(Scene3DRenderItem item)
+    {
+        var tags = new List<string>(6);
+        if (item.NormalTextureIndex >= 0) tags.Add("NormalMap");
+        if (item.MaskTextureIndex >= 0)
+        {
+            tags.Add(item.MaskPackingKind switch
+            {
+                2 => "MaskMap (HDRP)",
+                3 => "MaskMap (glTF)",
+                4 => "OcclusionMap",
+                _ => "MaskMap"
+            });
+        }
+        if (item.EmissionTextureIndex >= 0 || item.EmissionColor.LengthSquared() > 1e-4f)
+        {
+            tags.Add(item.EmissionTextureIndex >= 0 ? "EmissionMap" : "Emission");
+        }
+        if (item.IsDoubleSided) tags.Add("Double-Sided");
+        if (item.AlphaMode == 1) tags.Add("Cutout");
+        else if (item.AlphaMode == 2) tags.Add("Transparent");
+        return tags.Count > 0 ? string.Join(" · ", tags) : string.Empty;
+    }
+
+    private static string BuildShadingSummaryText(Scene3DPreviewSnapshot snapshot)
+    {
+        var parts = new List<string>(4);
+        if (snapshot.PbrItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.PbrItemCount:N0} PBR"));
+        if (snapshot.ToonItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.ToonItemCount:N0} Toon"));
+        if (snapshot.UnlitItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.UnlitItemCount:N0} Unlit"));
+        if (snapshot.FallbackItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.FallbackItemCount:N0} Fallback"));
+        return parts.Count > 0 ? $"Shading: {string.Join(" · ", parts)}" : string.Empty;
+    }
+
+    private void ClearSelectionCore(bool raiseClearedEvent)
+    {
+        bool hadSelection = _selectedItem != null;
+        SelectedItem = null;
+        SelectedItemName = string.Empty;
+        SelectedItemHierarchyPath = string.Empty;
+        SelectedItemMaterialSummary = string.Empty;
+        SelectedItemShadingModeBadge = string.Empty;
+        SelectedItemFeaturesText = string.Empty;
+        if (raiseClearedEvent && hadSelection)
+        {
+            SelectionCleared?.Invoke();
+        }
+    }
+
     public void LoadSnapshot(Scene3DPreviewSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = snapshot;
         SceneTitle = snapshot.SceneTitle;
+        ShadingSummaryText = BuildShadingSummaryText(snapshot);
         TotalItemCount = snapshot.Items.Count;
         VisibleItemCount = snapshot.Items.Count;
         CulledByFrustumCount = 0;
@@ -367,8 +597,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public void ClearScene()
     {
+        ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = null;
         SceneTitle = string.Empty;
+        ShadingSummaryText = string.Empty;
         TotalItemCount = 0;
         VisibleItemCount = 0;
         CulledByFrustumCount = 0;
