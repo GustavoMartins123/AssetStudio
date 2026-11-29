@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Threading;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -18,6 +19,8 @@ public sealed class Scene3DUniqueMesh
     public string Name { get; init; } = string.Empty;
     public Mesh? SourceMesh { get; init; }
     public ColliderMeshGeometry? ColliderGeometry { get; init; }
+    public string MeshSourceFileName { get; init; } = string.Empty;
+    public long MeshPathId { get; init; }
     public int FirstSubMesh { get; init; }
     public int SubMeshCount { get; init; } // <= 0 means all submeshes
     public System.Numerics.Vector3 LocalMin { get; init; }
@@ -317,14 +320,18 @@ public static class Scene3DSceneBuilder
         string? sceneTitle = null,
         Func<Renderer, Mesh?>? meshResolver = null,
         Func<Renderer, Mesh, int, Material?>? materialResolver = null,
-        Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null)
+        Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null,
+        CancellationToken cancellationToken = default,
+        Action<int, int, string>? progressCallback = null)
     {
         ArgumentNullException.ThrowIfNull(roots);
 
         // Reuse SceneGlbExporter's exact component hydration & LOD0 exclusion pass!
-        var collected = new List<GameObject>();
+        var collected = new List<GameObject>(Math.Max(roots.Count * 8, 64));
         var visited = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
-        var stack = new Stack<GameObject>();
+        var stack = new Stack<GameObject>(Math.Max(roots.Count, 64));
+        bool hasAnyLodGroup = false;
+        var seenFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
 
         for (int i = roots.Count - 1; i >= 0; i--)
         {
@@ -337,9 +344,30 @@ public static class Scene3DSceneBuilder
 
         while (stack.Count > 0)
         {
+            if ((collected.Count & 511) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             var go = stack.Pop();
             SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
             collected.Add(go);
+
+            if (!hasAnyLodGroup && go.assetsFile != null && seenFiles.Add(go.assetsFile))
+            {
+                var sf = go.assetsFile;
+                if (sf.Objects != null)
+                {
+                    for (int oi = 0; oi < sf.Objects.Count; oi++)
+                    {
+                        if (sf.Objects[oi] is LODGroup)
+                        {
+                            hasAnyLodGroup = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
             var transform = ResolveTransform(go);
             if (transform?.m_Children == null) continue;
@@ -356,16 +384,200 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        var lodExclusions = ModelConverter.ComputeLodGroupExclusions(roots, targetLodLevel: 0, includeInactive: true);
-        return BuildFromGameObjectsCore(collected, sceneTitle, meshResolver, materialResolver, colliderMeshResolver, lodExclusions);
+        progressCallback?.Invoke(15, 100, $"Traversing {collected.Count:N0} objects...");
+        var lodExclusions = hasAnyLodGroup
+            ? ModelConverter.ComputeLodGroupExclusions(roots, targetLodLevel: 0, includeInactive: true)
+            : null;
+        return BuildFromGameObjectsCore(
+            collected,
+            sceneTitle,
+            meshResolver,
+            materialResolver,
+            colliderMeshResolver,
+            lodExclusions,
+            alreadyLinked: true,
+            cancellationToken,
+            progressCallback);
     }
 
     public static Scene3DPreviewSnapshot BuildFromGameObjects(
         IReadOnlyList<GameObject> gameObjects,
         string? sceneTitle = null,
         Func<Renderer, Mesh?>? meshResolver = null,
-        Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null)
-        => BuildFromGameObjectsCore(gameObjects, sceneTitle, meshResolver, materialResolver: null, colliderMeshResolver, lodExclusions: null);
+        Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null,
+        CancellationToken cancellationToken = default)
+        => BuildFromGameObjectsCore(
+            gameObjects,
+            sceneTitle,
+            meshResolver,
+            materialResolver: null,
+            colliderMeshResolver,
+            lodExclusions: null,
+            alreadyLinked: false,
+            cancellationToken,
+            progressCallback: null);
+
+    /// <summary>
+    /// Rehydrates a persisted SQLite <see cref="CachedScene3DLayoutData"/> into a live GPU-ready
+    /// <see cref="Scene3DPreviewSnapshot"/> by resolving ONLY the deduplicated unique meshes
+    /// (skipping 50k+ GameObject/Transform/Material/LODGroup traversals).
+    /// </summary>
+    public static Scene3DPreviewSnapshot BuildFromCachedLayout(
+        CachedScene3DLayoutData layout,
+        Func<string, long, Mesh?> resolveUniqueMesh,
+        CancellationToken cancellationToken = default,
+        Action<int, int, string>? progressCallback = null)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(resolveUniqueMesh);
+
+        var cachedMeshes = layout.UniqueMeshes;
+        var uniqueMeshes = new List<Scene3DUniqueMesh>(cachedMeshes.Count);
+        var meshIndexRemap = new int[cachedMeshes.Count];
+        Array.Fill(meshIndexRemap, -1);
+
+        int resolvedMeshCount = 0;
+        for (int u = 0; u < cachedMeshes.Count; u++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((u & 15) == 0 && cachedMeshes.Count > 0)
+            {
+                progressCallback?.Invoke(
+                    10 + (int)(75.0 * u / cachedMeshes.Count),
+                    100,
+                    $"Hydrating cached meshes ({u + 1}/{cachedMeshes.Count})...");
+            }
+
+            var entry = cachedMeshes[u];
+            if (entry.IsColliderGeometry && entry.ColliderGeometry != null)
+            {
+                int newIdx = uniqueMeshes.Count;
+                uniqueMeshes.Add(new Scene3DUniqueMesh
+                {
+                    MeshIndex = newIdx,
+                    Name = entry.Name,
+                    ColliderGeometry = entry.ColliderGeometry,
+                    LocalMin = entry.LocalMin,
+                    LocalMax = entry.LocalMax
+                });
+                meshIndexRemap[u] = newIdx;
+                continue;
+            }
+
+            if (entry.MeshPathId == 0)
+            {
+                continue;
+            }
+
+            var mesh = resolveUniqueMesh(entry.MeshSourceFileName, entry.MeshPathId);
+            if (mesh == null)
+            {
+                continue;
+            }
+
+            mesh.EnsureProcessed();
+            if (mesh.m_VertexCount <= 0 || mesh.m_Vertices is not { Length: >= 3 })
+            {
+                continue;
+            }
+
+            int idx = uniqueMeshes.Count;
+            uniqueMeshes.Add(new Scene3DUniqueMesh
+            {
+                MeshIndex = idx,
+                Name = entry.Name,
+                SourceMesh = mesh,
+                MeshSourceFileName = entry.MeshSourceFileName,
+                MeshPathId = entry.MeshPathId,
+                FirstSubMesh = entry.FirstSubMesh,
+                SubMeshCount = entry.SubMeshCount,
+                LocalMin = entry.LocalMin,
+                LocalMax = entry.LocalMax
+            });
+            meshIndexRemap[u] = idx;
+            resolvedMeshCount++;
+        }
+
+        progressCallback?.Invoke(90, 100, $"Assembling {layout.Items.Count:N0} cached instances...");
+        var items = new List<Scene3DRenderItem>(layout.Items.Count);
+        var layerCounts = new int[32];
+        int rendererCount = 0;
+        int colliderCount = 0;
+
+        for (int i = 0; i < layout.Items.Count; i++)
+        {
+            if ((i & 1023) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var entry = layout.Items[i];
+            if ((uint)entry.MeshIndex >= (uint)meshIndexRemap.Length)
+            {
+                continue;
+            }
+
+            int mappedIdx = meshIndexRemap[entry.MeshIndex];
+            if (mappedIdx < 0)
+            {
+                continue;
+            }
+
+            var uMesh = uniqueMeshes[mappedIdx];
+            int layer = Math.Clamp(entry.Layer, 0, 31);
+            layerCounts[layer]++;
+
+            items.Add(new Scene3DRenderItem
+            {
+                Index = items.Count,
+                MeshIndex = mappedIdx,
+                Name = entry.Name,
+                HierarchyPath = entry.HierarchyPath,
+                Layer = layer,
+                LayerName = GetUnityLayerName(layer),
+                IsActive = entry.IsActive,
+                IsCollider = entry.IsCollider,
+                ColliderKind = entry.ColliderKind,
+                IsTrigger = entry.IsTrigger,
+                SourceMesh = uMesh.SourceMesh,
+                ColliderGeometry = uMesh.ColliderGeometry,
+                WorldMatrix = entry.WorldMatrix,
+                WorldMin = entry.WorldMin,
+                WorldMax = entry.WorldMax,
+                Tint = entry.Tint,
+                GameObjectPathId = entry.GameObjectPathId,
+                SourceFileName = entry.SourceFileName
+            });
+
+            if (entry.IsCollider) colliderCount++;
+            else rendererCount++;
+        }
+
+        var layers = new List<SceneLayerSummary>();
+        for (int l = 0; l < 32; l++)
+        {
+            if (layerCounts[l] > 0)
+            {
+                layers.Add(new SceneLayerSummary(l, GetUnityLayerName(l), layerCounts[l]));
+            }
+        }
+
+        return new Scene3DPreviewSnapshot
+        {
+            SceneTitle = string.IsNullOrWhiteSpace(layout.SceneTitle) ? "Scene 3D Preview" : layout.SceneTitle,
+            UniqueMeshes = uniqueMeshes,
+            Items = items,
+            Layers = layers,
+            BoundsMin = layout.BoundsMin,
+            BoundsMax = layout.BoundsMax,
+            FocusBoundsMin = layout.FocusBoundsMin,
+            FocusBoundsMax = layout.FocusBoundsMax,
+            RendererItemCount = rendererCount,
+            ColliderItemCount = colliderCount,
+            SkippedLodRendererCount = layout.SkippedLodRendererCount,
+            SkippedAuxiliaryRendererCount = layout.SkippedAuxiliaryRendererCount
+        };
+    }
 
     private static Scene3DPreviewSnapshot BuildFromGameObjectsCore(
         IReadOnlyList<GameObject> gameObjects,
@@ -373,16 +585,21 @@ public static class Scene3DSceneBuilder
         Func<Renderer, Mesh?>? meshResolver,
         Func<Renderer, Mesh, int, Material?>? materialResolver,
         Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver,
-        LodGroupExclusionResult? lodExclusions)
+        LodGroupExclusionResult? lodExclusions,
+        bool alreadyLinked,
+        CancellationToken cancellationToken,
+        Action<int, int, string>? progressCallback)
     {
         ArgumentNullException.ThrowIfNull(gameObjects);
-        var uniqueMeshes = new List<Scene3DUniqueMesh>();
-        var meshKeyToIndex = new Dictionary<UniqueMeshKey, int>();
-        var items = new List<Scene3DRenderItem>();
-        var worldMatrixCache = new Dictionary<Transform, Matrix4x4>(ReferenceEqualityComparer.Instance);
-        var hierarchyPathCache = new Dictionary<Transform, string>(ReferenceEqualityComparer.Instance);
-        var activeHierarchyCache = new Dictionary<Transform, bool>(ReferenceEqualityComparer.Instance);
-        var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(ReferenceEqualityComparer.Instance);
+        var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
+        var meshKeyToIndex = new Dictionary<UniqueMeshKey, int>(256);
+        var items = new List<Scene3DRenderItem>(Math.Max(64, gameObjects.Count / 3));
+        var worldMatrixCache = new Dictionary<Transform, Matrix4x4>(Math.Max(64, gameObjects.Count / 2), ReferenceEqualityComparer.Instance);
+        var hierarchyPathCache = new Dictionary<Transform, string>(Math.Max(64, gameObjects.Count / 3), ReferenceEqualityComparer.Instance);
+        var activeHierarchyCache = new Dictionary<Transform, bool>(Math.Max(64, gameObjects.Count / 2), ReferenceEqualityComparer.Instance);
+        var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(128, ReferenceEqualityComparer.Instance);
+        var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+        var layerCounts = new int[32];
 
         System.Numerics.Vector3 sceneMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
         System.Numerics.Vector3 sceneMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
@@ -391,33 +608,76 @@ public static class Scene3DSceneBuilder
         int colliderCount = 0;
         int skippedLodCount = 0;
         int skippedAuxCount = 0;
+        int totalGoCount = gameObjects.Count;
 
-        foreach (var go in gameObjects)
+        for (int goIdx = 0; goIdx < totalGoCount; goIdx++)
         {
-            if (go == null) continue;
-            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
-
-            Transform? transform = ResolveTransform(go);
-            Matrix4x4 world = transform != null ? ResolveWorldMatrix(transform, worldMatrixCache) : Matrix4x4.Identity;
-            string path = transform != null ? ResolveHierarchyPath(transform, hierarchyPathCache) : (go.m_Name ?? "GameObject");
-            bool effectiveActive = transform != null ? ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
-            int layer = Math.Clamp(go.m_Layer, 0, 31);
-            string layerName = GetUnityLayerName(layer);
-            string sourceFile = go.assetsFile?.fileName ?? string.Empty;
-
-            // Resolve active Renderer (MeshRenderer / SkinnedMeshRenderer) just like ModelConverter.CreateForScene
-            Renderer? renderer = go.m_MeshRenderer as Renderer ?? go.m_SkinnedMeshRenderer;
-            if (renderer == null && go.m_Components != null)
+            if ((goIdx & 511) == 0)
             {
-                foreach (var compPtr in go.m_Components)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (progressCallback != null && totalGoCount > 0)
                 {
-                    if (compPtr.TryGet(out var comp) && comp is Renderer r)
+                    int pct = 20 + (int)(70.0 * goIdx / totalGoCount);
+                    progressCallback(pct, 100, $"Assembling 3D scene ({goIdx:N0}/{totalGoCount:N0} objects, {rendererCount:N0} renderers)...");
+                }
+            }
+
+            var go = gameObjects[goIdx];
+            if (go == null) continue;
+            if (!alreadyLinked)
+            {
+                SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+            }
+
+            // Fast pre-check: skip empty transform-only GameObjects (often 70%+ of a 50k-object scene!)
+            // WITHOUT computing WorldMatrix, HierarchyPath, or EffectiveActive!
+            Renderer? renderer = go.m_MeshRenderer as Renderer ?? go.m_SkinnedMeshRenderer;
+            var components = go.m_Components;
+            bool hasMultiComponents = components is { Length: > 1 };
+            if (renderer == null && go.m_MeshFilter == null && !hasMultiComponents)
+            {
+                continue;
+            }
+
+            if (renderer == null && components != null)
+            {
+                for (int c = 0; c < components.Length; c++)
+                {
+                    if (components[c].TryGet(out var comp) && comp is Renderer r)
                     {
                         renderer = r;
                         break;
                     }
                 }
             }
+
+            // Detect colliders only if needed; skip GameObjects with neither renderer, meshFilter, nor collider.
+            List<Component>? colliders = null;
+            if (components != null && hasMultiComponents)
+            {
+                for (int c = 0; c < components.Length; c++)
+                {
+                    if (!components[c].TryGet(out var comp)) continue;
+                    if (comp.type is ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider)
+                    {
+                        colliders ??= new List<Component>(2);
+                        colliders.Add(comp);
+                    }
+                }
+            }
+
+            if (renderer == null && go.m_MeshFilter == null && colliders == null)
+            {
+                continue;
+            }
+
+            Transform? transform = ResolveTransform(go);
+            Matrix4x4 world = transform != null ? ResolveWorldMatrix(transform, worldMatrixCache, visitingScratch) : Matrix4x4.Identity;
+            string path = transform != null ? ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject");
+            bool effectiveActive = transform != null ? ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
+            int layer = Math.Clamp(go.m_Layer, 0, 31);
+            string layerName = GetUnityLayerName(layer);
+            string sourceFile = go.assetsFile?.fileName ?? string.Empty;
 
             if (renderer != null)
             {
@@ -494,6 +754,8 @@ public static class Scene3DSceneBuilder
                             MeshIndex = uniqueIdx,
                             Name = string.IsNullOrWhiteSpace(resolvedMesh.m_Name) ? $"Mesh_{uniqueIdx}" : resolvedMesh.m_Name,
                             SourceMesh = resolvedMesh,
+                            MeshSourceFileName = resolvedMesh.assetsFile?.fileName ?? string.Empty,
+                            MeshPathId = resolvedMesh.m_PathID,
                             FirstSubMesh = firstSub,
                             SubMeshCount = subCount,
                             LocalMin = localMin,
@@ -538,6 +800,7 @@ public static class Scene3DSceneBuilder
                         SourceFileName = sourceFile
                     });
                     ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                    layerCounts[layer]++;
                     rendererCount++;
                 }
             }
@@ -559,6 +822,8 @@ public static class Scene3DSceneBuilder
                         MeshIndex = uniqueIdx,
                         Name = orphanMesh.m_Name ?? $"Mesh_{uniqueIdx}",
                         SourceMesh = orphanMesh,
+                        MeshSourceFileName = orphanMesh.assetsFile?.fileName ?? string.Empty,
+                        MeshPathId = orphanMesh.m_PathID,
                         LocalMin = localMin,
                         LocalMax = localMax
                     });
@@ -588,20 +853,16 @@ public static class Scene3DSceneBuilder
                     SourceFileName = sourceFile
                 });
                 ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                layerCounts[layer]++;
                 rendererCount++;
             }
 
         CollectColliders:
-            if (go.m_Components != null)
+            if (colliders != null)
             {
-                foreach (var compPtr in go.m_Components)
+                for (int ci = 0; ci < colliders.Count; ci++)
                 {
-                    if (!compPtr.TryGet(out var comp)) continue;
-                    if (comp.type is not (ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider))
-                    {
-                        continue;
-                    }
-
+                    var comp = colliders[ci];
                     var colGeom = ColliderMeshConverter.TryBuildColliderMesh(comp, go.m_Name ?? string.Empty, meshResolver: colliderMeshResolver);
                     if (colGeom == null || colGeom.Positions.Length == 0 || colGeom.TriangleIndices.Length < 3)
                     {
@@ -645,6 +906,7 @@ public static class Scene3DSceneBuilder
                         SourceFileName = sourceFile
                     });
                     ExpandSceneBounds(cMin, cMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                    layerCounts[layer]++;
                     colliderCount++;
                 }
             }
@@ -658,11 +920,14 @@ public static class Scene3DSceneBuilder
 
         ComputeRobustFocusBounds(items, sceneMin, sceneMax, out var focusMin, out var focusMax);
 
-        var layers = items
-            .GroupBy(static i => i.Layer)
-            .OrderBy(static g => g.Key)
-            .Select(static g => new SceneLayerSummary(g.Key, GetUnityLayerName(g.Key), g.Count()))
-            .ToList();
+        var layers = new List<SceneLayerSummary>();
+        for (int l = 0; l < 32; l++)
+        {
+            if (layerCounts[l] > 0)
+            {
+                layers.Add(new SceneLayerSummary(l, GetUnityLayerName(l), layerCounts[l]));
+            }
+        }
 
         return new Scene3DPreviewSnapshot
         {
@@ -914,8 +1179,12 @@ public static class Scene3DSceneBuilder
         return null;
     }
 
-    private static Matrix4x4 ResolveWorldMatrix(Transform tr, Dictionary<Transform, Matrix4x4> cache)
-        => ResolveWorldMatrixCore(tr, cache, new HashSet<Transform>(ReferenceEqualityComparer.Instance));
+    private static Matrix4x4 ResolveWorldMatrix(Transform tr, Dictionary<Transform, Matrix4x4> cache, HashSet<Transform> visiting)
+    {
+        if (cache.TryGetValue(tr, out var cached)) return cached;
+        visiting.Clear();
+        return ResolveWorldMatrixCore(tr, cache, visiting);
+    }
 
     private static Matrix4x4 ResolveWorldMatrixCore(Transform tr, Dictionary<Transform, Matrix4x4> cache, HashSet<Transform> visiting)
     {
@@ -945,8 +1214,12 @@ public static class Scene3DSceneBuilder
         return s * r * t;
     }
 
-    private static string ResolveHierarchyPath(Transform tr, Dictionary<Transform, string> cache)
-        => ResolveHierarchyPathCore(tr, cache, new HashSet<Transform>(ReferenceEqualityComparer.Instance));
+    private static string ResolveHierarchyPath(Transform tr, Dictionary<Transform, string> cache, HashSet<Transform> visiting)
+    {
+        if (cache.TryGetValue(tr, out var cached)) return cached;
+        visiting.Clear();
+        return ResolveHierarchyPathCore(tr, cache, visiting);
+    }
 
     private static string ResolveHierarchyPathCore(Transform tr, Dictionary<Transform, string> cache, HashSet<Transform> visiting)
     {

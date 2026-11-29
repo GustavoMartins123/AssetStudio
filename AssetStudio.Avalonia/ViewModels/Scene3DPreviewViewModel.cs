@@ -47,6 +47,11 @@ public sealed class SceneLayerFilterItem : ViewModelBase
 public sealed class Scene3DPreviewViewModel : ViewModelBase
 {
     private bool _isSceneModeActive;
+    private bool _isLoading;
+    private string _loadingTitle = string.Empty;
+    private string _loadingStatusText = string.Empty;
+    private double _loadingProgressPercent;
+    private bool _isLoadingIndeterminate = true;
     private string _sceneTitle = string.Empty;
     private bool _isFreeCameraEnabled = true;
     private bool _enableFrustumCulling = true;
@@ -70,14 +75,22 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ClearLayersCommand = new RelayCommand(() => SetAllLayersVisible(false));
         ExitSceneModeCommand = new RelayCommand(() =>
         {
+            IsLoading = false;
             IsSceneModeActive = false;
             ExitSceneModeRequested?.Invoke();
+        });
+        CancelLoadingCommand = new RelayCommand(() =>
+        {
+            IsLoading = false;
+            LoadingStatusText = string.Empty;
+            CancelLoadingRequested?.Invoke();
         });
     }
 
     public event Action? FiltersChanged;
     public event Action? ResetCameraRequested;
     public event Action? ExitSceneModeRequested;
+    public event Action? CancelLoadingRequested;
 
     public BulkObservableCollection<SceneLayerFilterItem> LayerFilters { get; }
 
@@ -85,6 +98,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public ICommand SelectAllLayersCommand { get; }
     public ICommand ClearLayersCommand { get; }
     public ICommand ExitSceneModeCommand { get; }
+    public ICommand CancelLoadingCommand { get; }
 
     public Scene3DPreviewSnapshot? CurrentSnapshot => _currentSnapshot;
 
@@ -92,6 +106,71 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     {
         get => _isSceneModeActive;
         set => SetProperty(ref _isSceneModeActive, value);
+    }
+
+    public bool IsLoading
+    {
+        get => _isLoading;
+        set => SetProperty(ref _isLoading, value);
+    }
+
+    public string LoadingTitle
+    {
+        get => _loadingTitle;
+        private set => SetProperty(ref _loadingTitle, value);
+    }
+
+    public string LoadingStatusText
+    {
+        get => _loadingStatusText;
+        private set => SetProperty(ref _loadingStatusText, value);
+    }
+
+    public double LoadingProgressPercent
+    {
+        get => _loadingProgressPercent;
+        private set => SetProperty(ref _loadingProgressPercent, value);
+    }
+
+    public bool IsLoadingIndeterminate
+    {
+        get => _isLoadingIndeterminate;
+        private set => SetProperty(ref _isLoadingIndeterminate, value);
+    }
+
+    public void BeginLoading(string title, string initialStatus)
+    {
+        LoadingTitle = string.IsNullOrWhiteSpace(title) ? "Loading 3D Scene..." : title;
+        LoadingStatusText = string.IsNullOrWhiteSpace(initialStatus) ? "Preparing scene..." : initialStatus;
+        LoadingProgressPercent = 0;
+        IsLoadingIndeterminate = true;
+        IsLoading = true;
+    }
+
+    public void UpdateLoadingProgress(int percent, string status)
+    {
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            LoadingStatusText = status;
+        }
+        if (percent > 0)
+        {
+            IsLoadingIndeterminate = false;
+            LoadingProgressPercent = Math.Clamp(percent, 0, 100);
+        }
+        else
+        {
+            IsLoadingIndeterminate = true;
+            LoadingProgressPercent = 0;
+        }
+    }
+
+    public void EndLoading()
+    {
+        IsLoading = false;
+        LoadingStatusText = string.Empty;
+        LoadingProgressPercent = 0;
+        IsLoadingIndeterminate = true;
     }
 
     public string SceneTitle
@@ -255,6 +334,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             .Select(l => new SceneLayerFilterItem(l.Layer, l.Name, l.ItemCount, () => FiltersChanged?.Invoke()))
             .ToList();
         LayerFilters.ReplaceAll(layerItems);
+        IsLoading = false;
+        LoadingStatusText = string.Empty;
         IsSceneModeActive = true;
         FiltersChanged?.Invoke();
     }
@@ -268,6 +349,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         CulledByFrustumCount = 0;
         CulledByFilterCount = 0;
         LayerFilters.Clear();
+        IsLoading = false;
+        LoadingTitle = string.Empty;
+        LoadingStatusText = string.Empty;
         IsSceneModeActive = false;
     }
 

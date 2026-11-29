@@ -31,6 +31,11 @@ public class GameObjectNode : INotifyPropertyChanged
     public GameObject? GameObject { get; set; }
     public GameObjectNode? Parent { get; private set; }
     public LazySceneDescriptor? LazyScene { get; set; }
+    public long CachedGameObjectPathId { get; set; }
+    public string? CachedSerializedFileName { get; set; }
+    public bool IsCachedInactive { get; set; }
+    public bool HasCachedRenderer { get; set; }
+    public bool IsFromPersistentCache => GameObject == null && CachedGameObjectPathId != 0;
 
     public int Depth
     {
@@ -90,7 +95,7 @@ public class GameObjectNode : INotifyPropertyChanged
 
     public bool ShowCheckBox => !IsPlaceholder;
 
-    public bool IsInactiveGameObject => GameObject != null && !GameObject.m_IsActive;
+    public bool IsInactiveGameObject => (GameObject != null && !GameObject.m_IsActive) || (GameObject == null && IsCachedInactive);
 
     public double NodeTextOpacity => (IsPlaceholder || IsInactiveGameObject) ? 0.58 : 1.0;
 

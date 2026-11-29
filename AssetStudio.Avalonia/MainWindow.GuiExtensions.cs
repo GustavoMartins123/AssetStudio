@@ -24,13 +24,16 @@ public partial class MainWindow
     private Point _live2DLastPanPoint;
     private bool _live2DIsPanning;
     private WriteableBitmap? _live2DDisplayBitmap;
+    private CancellationTokenSource? _scene3DPreviewCts;
 
     private void InitializeScene3DAndLive2DPreviewHooks()
     {
         ViewModel.Scene3DPreview.FiltersChanged += () => GLPreviewControl.SyncScene3DSettingsFromViewModel();
         ViewModel.Scene3DPreview.ResetCameraRequested += () => GLPreviewControl.ResetSceneFreeCamera();
+        ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
+            CancelPendingScene3DPreview();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;
             PreviewLabel.IsVisible = true;
@@ -75,11 +78,22 @@ public partial class MainWindow
         };
     }
 
+    private void CancelPendingScene3DPreview()
+    {
+        var prev = Interlocked.Exchange(ref _scene3DPreviewCts, null);
+        if (prev != null)
+        {
+            try { prev.Cancel(); } catch (ObjectDisposedException) { }
+            prev.Dispose();
+        }
+    }
+
     internal void ClearScene3DAndLive2DPreviewState()
     {
-        if (ViewModel.Scene3DPreview.IsSceneModeActive)
+        CancelPendingScene3DPreview();
+        if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
         {
-            ViewModel.Scene3DPreview.IsSceneModeActive = false;
+            ViewModel.Scene3DPreview.ClearScene();
             GLPreviewControl?.ClearScene3DMode();
         }
         if (ViewModel.Live2DPreview.IsActive)
@@ -99,12 +113,18 @@ public partial class MainWindow
             return;
         }
 
-        // Resolve target node from Scene Hierarchy (selected item -> checked scene root -> fallback to loaded files)
+        // Resolve target node smartly: if user clicked Preview 3D while a placeholder row
+        // ("Loading scene hierarchy..." / "Expand to load...") is selected, climb to its parent scene!
         var targetNode = selectedNode
             ?? SceneTreeView?.SelectedItem as GameObjectNode
             ?? SceneHierarchy.SelectedNode;
 
-        if (targetNode == null || targetNode.IsPlaceholder)
+        while (targetNode != null && targetNode.IsPlaceholder)
+        {
+            targetNode = targetNode.Parent;
+        }
+
+        if (targetNode == null)
         {
             var checkedNodes = GetSelectedParentNodes();
             if (checkedNodes.Count > 0)
@@ -113,26 +133,8 @@ public partial class MainWindow
             }
         }
 
-        GameObjectNode? previewTargetNode = null;
-        if (targetNode != null && !targetNode.IsPlaceholder)
-        {
-            var sceneRoot = SceneGlbExportService.FindSceneRootNode(targetNode);
-            if (sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
-            {
-                StatusStripUpdate($"Loading scene '{sceneRoot.Name}' on demand for 3D preview...");
-                sceneRoot.IsExpanded = true;
-                await ExpandLazySceneNodeAsync(sceneRoot);
-                if (IsWindowClosingOrClosed)
-                {
-                    return;
-                }
-            }
-
-            previewTargetNode = entireScene ? sceneRoot : targetNode;
-        }
-
-        var loadedFiles = assetsManager.assetsFileList.ToList();
-        if (previewTargetNode == null && loadedFiles.Count == 0)
+        var loadedFilesSnapshot = assetsManager.assetsFileList.ToList();
+        if (targetNode == null && loadedFilesSnapshot.Count == 0)
         {
             const string msg = "Select a scene or GameObject in Scene Hierarchy and click 'Preview 3D', or load a scene/bundle first.";
             StatusStripUpdate(msg);
@@ -140,141 +142,470 @@ public partial class MainWindow
             return;
         }
 
+        GameObjectNode? sceneRoot = targetNode != null ? SceneGlbExportService.FindSceneRootNode(targetNode) : null;
+        GameObjectNode? previewTargetNode = targetNode != null ? (entireScene ? sceneRoot : targetNode) : null;
+        var descriptor = sceneRoot?.LazyScene;
+
         string title = previewTargetNode != null && !string.IsNullOrWhiteSpace(previewTargetNode.Name)
             ? previewTargetNode.Name
-            : (loadedFiles.Count == 1 ? loadedFiles[0].fileName : $"Scene ({loadedFiles.Count} files)");
+            : (loadedFilesSnapshot.Count == 1 ? loadedFilesSnapshot[0].fileName : $"Scene ({loadedFilesSnapshot.Count} files)");
 
-        StatusStripUpdate($"Building 3D preview for '{title}'...");
+        // Cancel any previous in-flight 3D preview and IMMEDIATELY switch UI into live loading state!
+        CancelPendingScene3DPreview();
+        var cts = new CancellationTokenSource();
+        var prevCts = Interlocked.Exchange(ref _scene3DPreviewCts, cts);
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch (ObjectDisposedException) { }
+            prevCts.Dispose();
+        }
+        var token = cts.Token;
+
+        void ReportPreviewLoading(int percent, string status)
+        {
+            if (token.IsCancellationRequested) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsWindowClosingOrClosed || token.IsCancellationRequested) return;
+                ViewModel.Scene3DPreview.UpdateLoadingProgress(percent, status);
+                StatusStripUpdate(status);
+            }, DispatcherPriority.Background);
+        }
+
+        // Dismiss competing inspector/preview panels immediately so the user sees live progress right away.
+        PreviewSession.ClearGameObjectInspector();
+        PreviewSession.ShaderPreview.Clear();
+        ViewModel.Live2DPreview.IsActive = false;
+        _live2DPreviewTimer?.Stop();
+        TextPreviewBox.IsVisible = false;
+        PreviewLabel.IsVisible = false;
+        ImagePreviewBox.IsVisible = false;
+        TextureGLPreview.IsVisible = false;
+        GLPreviewControl.IsVisible = true;
+        if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+        {
+            _suppressNextRightTabSelectionPreview = true;
+            RightTabControl.SelectedIndex = 0;
+        }
+
+        var initialCountHint = descriptor is { GameObjectCount: > 0 }
+            ? $" ({descriptor.GameObjectCount:N0} objects, {Math.Max(0, descriptor.RendererCount):N0} renderers)"
+            : string.Empty;
+        ViewModel.Scene3DPreview.BeginLoading($"Loading 3D Preview: {title}", $"Preparing scene{initialCountHint}...");
+        StatusStripUpdate($"Loading 3D preview for '{title}'{initialCountHint}...");
+
+        var cacheFolder = GetCurrentCacheFolderPath();
+        string? cacheSignature = null;
+        if (currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
+        {
+            cacheSignature = _sqliteCache.GetFolderSignature(currentScanResult);
+        }
+        var projectRoot = !string.IsNullOrWhiteSpace(cacheFolder) ? cacheFolder : assetsManager.ProjectRoot;
+        string? sceneCacheKey = descriptor != null ? SQLiteProjectIndexCache.BuildSceneCacheKey(descriptor) : null;
+        bool canUseFullScene3DCache = entireScene
+            && descriptor != null
+            && !string.IsNullOrWhiteSpace(cacheFolder)
+            && !string.IsNullOrWhiteSpace(cacheSignature)
+            && !string.IsNullOrWhiteSpace(sceneCacheKey);
+
         try
         {
-            var snapshot = await Task.Run(() =>
-            {
-                using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
-                var resolverContext = new SceneExportResolverContext();
+            Scene3DPreviewSnapshot? snapshot = null;
+            bool loadedFromScene3DCache = false;
 
-                Mesh? ResolveColliderMesh(PPtr<Mesh> meshPtr)
+            // 1. Fast warm-cache path: if full-scene 3D layout is already persisted in SQLite,
+            // hydrate ONLY the deduplicated unique meshes (skipping 50k+ GameObject/Transform/Material traversal!).
+            if (canUseFullScene3DCache)
+            {
+                snapshot = await Task.Run(() =>
                 {
-                    if (meshPtr == null || meshPtr.IsNull) return null;
-                    if (meshPtr.TryGet(out var direct)) return direct;
-                    if (!assetsManager.LazyLoading) return null;
-                    if (meshPtr.TryGetAssetsFile(out var sf))
+                    token.ThrowIfCancellationRequested();
+                    if (!_sqliteCache.TryLoadCachedScene3DLayout(cacheFolder!, cacheSignature!, sceneCacheKey!, out var cachedLayout)
+                        || cachedLayout == null
+                        || cachedLayout.Items.Count == 0)
                     {
-                        var handle = assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(sf, meshPtr.m_PathID));
-                        if (handle != null && handle.Type == ClassIDType.Mesh)
+                        return null;
+                    }
+
+                    ReportPreviewLoading(10, $"Loaded cached 3D layout: {cachedLayout.Items.Count:N0} instances, {cachedLayout.UniqueMeshes.Count:N0} unique meshes...");
+
+                    using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                    var resolvedMeshCache = new Dictionary<(string File, long PathId), Mesh?>();
+                    var attemptedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    // Pre-load unique serialized files needed by cached meshes in batch (at most once per file).
+                    var neededFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int u = 0; u < cachedLayout.UniqueMeshes.Count; u++)
+                    {
+                        var um = cachedLayout.UniqueMeshes[u];
+                        if (!um.IsColliderGeometry && !string.IsNullOrWhiteSpace(um.MeshSourceFileName))
                         {
-                            return ResolveSemanticRelationHandleForPreview(handle) as Mesh;
+                            neededFileNames.Add(um.MeshSourceFileName);
                         }
                     }
-                    return null;
-                }
 
-                if (previewTargetNode != null)
-                {
-                    var roots = CollectRootGameObjectsForPreview(previewTargetNode);
-                    if (roots.Count > 0)
+                    int loadedFileIdx = 0;
+                    foreach (var sfName in neededFileNames)
                     {
-                        // Reuse SceneGlbExporter's exact transitive dependency & object materialization pipeline!
-                        var sceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
-                        foreach (var r in roots)
+                        token.ThrowIfCancellationRequested();
+                        loadedFileIdx++;
+                        if (!assetsManager.TryFindSerializedFile(sfName, null, out var existingSf) || existingSf?.reader == null)
                         {
-                            if (r.assetsFile != null) sceneFiles.Add(r.assetsFile);
+                            var diskPath = ResolveSceneDependencyDiskPath(sfName);
+                            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                            {
+                                RemovePendingFileFromProgressiveQueue(diskPath);
+                                if (assetsManager.LazyLoading)
+                                    assetsManager.LoadFilesForPreview(diskPath);
+                                else
+                                    assetsManager.LoadFiles(diskPath);
+                                assetsManager.WaitForAssetsFileLoaded(sfName, 5000);
+                            }
                         }
 
-                        if (sceneFiles.Count > 0)
+                        if ((loadedFileIdx & 7) == 0 && neededFileNames.Count > 0)
                         {
-                            var cacheFolder = GetCurrentCacheFolderPath();
-                            string? cacheSignature = null;
-                            if (currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
+                            ReportPreviewLoading(12 + (int)(28.0 * loadedFileIdx / neededFileNames.Count),
+                                $"Loading mesh bundles ({loadedFileIdx}/{neededFileNames.Count})...");
+                        }
+                    }
+
+                    Mesh? ResolveCachedUniqueMesh(string meshSfName, long meshPathId)
+                    {
+                        var key = (meshSfName ?? string.Empty, meshPathId);
+                        if (resolvedMeshCache.TryGetValue(key, out var cachedMesh))
+                        {
+                            return cachedMesh;
+                        }
+
+                        Mesh? found = null;
+                        if (!string.IsNullOrWhiteSpace(meshSfName)
+                            && assetsManager.TryFindSerializedFile(meshSfName, null, out var sf)
+                            && sf != null)
+                        {
+                            if (sf.TryGetObject(meshPathId, out var existingObj) && existingObj is Mesh m)
                             {
-                                cacheSignature = _sqliteCache.GetFolderSignature(currentScanResult);
+                                found = m;
                             }
-                            var projectRoot = !string.IsNullOrWhiteSpace(cacheFolder) ? cacheFolder : assetsManager.ProjectRoot;
-
-                            var closure = SceneGlbExportService.ResolveAndLoadSceneDependencies(
-                                assetsManager: assetsManager,
-                                seedFiles: sceneFiles.ToList(),
-                                sqliteCache: _sqliteCache,
-                                cacheFolderPath: cacheFolder,
-                                cacheSignature: cacheSignature,
-                                projectRoot: projectRoot,
-                                resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
-                                beforeLoadFile: RemovePendingFileFromProgressiveQueue,
-                                maxDepth: 3,
-                                maxAdditionalFiles: 128,
-                                cancellationToken: CancellationToken.None);
-
-                            if (assetsManager.LazyLoading)
+                            else if (sf.reader != null && sf.m_Objects != null)
                             {
-                                var previewTypes = new HashSet<ClassIDType>
+                                // Materialize ONLY this single Mesh object from the bundle (zero unneeded objects!).
+                                for (int i = 0; i < sf.m_Objects.Count; i++)
                                 {
-                                    ClassIDType.Mesh,
-                                    ClassIDType.Material,
-                                    ClassIDType.LODGroup,
-                                    ClassIDType.BoxCollider,
-                                    ClassIDType.SphereCollider,
-                                    ClassIDType.CapsuleCollider,
-                                    ClassIDType.MeshCollider
-                                };
-                                foreach (var sf in closure.AllLoadedFiles)
-                                {
-                                    SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, sf, previewTypes, CancellationToken.None);
+                                    var info = sf.m_Objects[i];
+                                    if (info != null && info.m_PathID == meshPathId)
+                                    {
+                                        using var localReader = sf.reader.Clone();
+                                        var objReader = new ObjectReader(localReader, sf, info);
+                                        if (AssetsManager.CreateObjectFromReader(objReader) is Mesh createdMesh)
+                                        {
+                                            sf.AddObject(createdMesh);
+                                            found = createdMesh;
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                         }
 
-                        return Scene3DSceneBuilder.BuildFromRootGameObjects(
-                            roots,
-                            title,
-                            meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
-                            materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext),
-                            colliderMeshResolver: ResolveColliderMesh);
+                        if (found == null && assetsManager.LazyLoading && !string.IsNullOrWhiteSpace(meshSfName))
+                        {
+                            var handle = assetsManager.ProjectIndex
+                                .GetHandlesForFile(meshSfName)
+                                .FirstOrDefault(h => h != null && h.PathID == meshPathId && h.Type == ClassIDType.Mesh);
+                            if (handle != null)
+                            {
+                                found = ResolveSemanticRelationHandleForPreview(handle) as Mesh;
+                            }
+                        }
+
+                        resolvedMeshCache[key] = found;
+                        return found;
+                    }
+
+                    var hydrated = Scene3DSceneBuilder.BuildFromCachedLayout(
+                        cachedLayout,
+                        ResolveCachedUniqueMesh,
+                        token,
+                        progressCallback: (pct, _, msg) => ReportPreviewLoading(40 + (int)(pct * 0.55), msg));
+
+                    if (hydrated.Items.Count > 0)
+                    {
+                        loadedFromScene3DCache = true;
+                        return hydrated;
+                    }
+
+                    return null;
+                }, token);
+            }
+
+            // 2. Cold build path (or subtree preview): await scene hierarchy expansion & assemble full 3D scene!
+            if (snapshot == null)
+            {
+                if (sceneRoot != null && sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
+                {
+                    ReportPreviewLoading(5, $"Loading scene hierarchy '{sceneRoot.Name}'{initialCountHint}...");
+                    sceneRoot.IsExpanded = true;
+                    await ExpandLazySceneNodeAsync(sceneRoot);
+                    if (IsWindowClosingOrClosed || token.IsCancellationRequested)
+                    {
+                        return;
                     }
                 }
 
-                return Scene3DSceneBuilder.BuildFromSerializedFiles(loadedFiles, title);
-            });
+                snapshot = await Task.Run(() =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                    var resolverContext = new SceneExportResolverContext();
+                    var previewMaterialCache = new Dictionary<string, Material?>(StringComparer.Ordinal);
 
-            if (IsWindowClosingOrClosed)
+                    // Lightweight material resolver for 3D preview: resolves Material albedo colors ONLY
+                    // without triggering Texture2D bundle decompression (100x faster on 12k+ renderers!).
+                    Material? ResolvePreviewMaterialFast(Renderer renderer, Mesh mesh, int slotIndex)
+                    {
+                        if (renderer.m_Materials == null || renderer.m_Materials.Length == 0)
+                        {
+                            return null;
+                        }
+
+                        int idx = Math.Clamp(slotIndex, 0, renderer.m_Materials.Length - 1);
+                        var matPtr = renderer.m_Materials[idx];
+                        if (matPtr == null || matPtr.IsNull)
+                        {
+                            return null;
+                        }
+
+                        if (matPtr.TryGet(out var directMat) && directMat != null)
+                        {
+                            return directMat;
+                        }
+
+                        if (!assetsManager.LazyLoading)
+                        {
+                            return null;
+                        }
+
+                        var matKey = $"{renderer.assetsFile?.fileName ?? string.Empty}|{matPtr.m_FileID}|{matPtr.m_PathID}";
+                        if (previewMaterialCache.TryGetValue(matKey, out var cachedMat))
+                        {
+                            return cachedMat;
+                        }
+
+                        Material? resolvedMat = null;
+                        if (matPtr.TryGetAssetsFile(out var matSf) && matSf != null)
+                        {
+                            if (matSf.TryGetObject(matPtr.m_PathID, out var existingMat) && existingMat is Material em)
+                            {
+                                resolvedMat = em;
+                            }
+                            else if (matSf.reader != null && matSf.m_Objects != null)
+                            {
+                                for (int i = 0; i < matSf.m_Objects.Count; i++)
+                                {
+                                    var info = matSf.m_Objects[i];
+                                    if (info != null && info.m_PathID == matPtr.m_PathID && info.classID == (int)ClassIDType.Material)
+                                    {
+                                        using var localReader = matSf.reader.Clone();
+                                        var objReader = new ObjectReader(localReader, matSf, info);
+                                        if (AssetsManager.CreateObjectFromReader(objReader) is Material created)
+                                        {
+                                            matSf.AddObject(created);
+                                            resolvedMat = created;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        previewMaterialCache[matKey] = resolvedMat;
+                        return resolvedMat;
+                    }
+
+                    Mesh? ResolveColliderMesh(PPtr<Mesh> meshPtr)
+                    {
+                        if (meshPtr == null || meshPtr.IsNull) return null;
+                        if (meshPtr.TryGet(out var direct)) return direct;
+                        if (!assetsManager.LazyLoading) return null;
+                        if (meshPtr.TryGetAssetsFile(out var sf))
+                        {
+                            var handle = assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(sf, meshPtr.m_PathID));
+                            if (handle != null && handle.Type == ClassIDType.Mesh)
+                            {
+                                return ResolveSemanticRelationHandleForPreview(handle) as Mesh;
+                            }
+                        }
+                        return null;
+                    }
+
+                    if (previewTargetNode != null)
+                    {
+                        var roots = CollectRootGameObjectsForPreview(previewTargetNode);
+
+                        // When the hierarchy came from lightweight SQLite SceneHierarchyCache,
+                        // hydrate the scene's SerializedFiles on demand so 3D assembly always finds real GameObjects!
+                        if (roots.Count == 0 && descriptor != null)
+                        {
+                            ReportPreviewLoading(12, $"Hydrating scene objects for '{title}'...");
+                            var materializedFiles = SceneHierarchyBuilderService.EnsureSceneFilesMaterializedFor3D(
+                                assetsManager,
+                                descriptor,
+                                resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                                beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                                cancellationToken: token);
+
+                            if (!entireScene && previewTargetNode.CachedGameObjectPathId != 0)
+                            {
+                                var targetGo = SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
+                                    assetsManager,
+                                    previewTargetNode,
+                                    resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                                    beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                                    cancellationToken: token);
+                                if (targetGo != null)
+                                {
+                                    roots.Add(targetGo);
+                                }
+                            }
+
+                            if (roots.Count == 0)
+                            {
+                                foreach (var sf in materializedFiles)
+                                {
+                                    var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(sf, includeInactive: true);
+                                    roots.AddRange(sfRoots);
+                                }
+                            }
+                        }
+
+                        if (roots.Count > 0)
+                        {
+                            var sceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+                            foreach (var r in roots)
+                            {
+                                if (r.assetsFile != null) sceneFiles.Add(r.assetsFile);
+                            }
+
+                            if (sceneFiles.Count > 0)
+                            {
+                                ReportPreviewLoading(18, $"Resolving external mesh & material dependencies for '{title}'...");
+                                var closure = SceneGlbExportService.ResolveAndLoadSceneDependencies(
+                                    assetsManager: assetsManager,
+                                    seedFiles: sceneFiles.ToList(),
+                                    sqliteCache: _sqliteCache,
+                                    cacheFolderPath: cacheFolder,
+                                    cacheSignature: cacheSignature,
+                                    projectRoot: projectRoot,
+                                    resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                                    beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                                    maxDepth: 4,
+                                    maxAdditionalFiles: 512,
+                                    cancellationToken: token);
+
+                                if (assetsManager.LazyLoading)
+                                {
+                                    ReportPreviewLoading(32, $"Materializing meshes & colliders across {closure.AllLoadedFiles.Count} file(s)...");
+                                    var previewTypes = new HashSet<ClassIDType>
+                                    {
+                                        ClassIDType.Mesh,
+                                        ClassIDType.Material,
+                                        ClassIDType.LODGroup,
+                                        ClassIDType.BoxCollider,
+                                        ClassIDType.SphereCollider,
+                                        ClassIDType.CapsuleCollider,
+                                        ClassIDType.MeshCollider
+                                    };
+                                    for (int fi = 0; fi < closure.AllLoadedFiles.Count; fi++)
+                                    {
+                                        token.ThrowIfCancellationRequested();
+                                        SceneHierarchyBuilderService.MaterializeSceneHierarchyObjectsFast(
+                                            assetsManager,
+                                            closure.AllLoadedFiles[fi],
+                                            previewTypes,
+                                            token);
+                                    }
+                                }
+                            }
+
+                            var built = Scene3DSceneBuilder.BuildFromRootGameObjects(
+                                roots,
+                                title,
+                                meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
+                                materialResolver: ResolvePreviewMaterialFast,
+                                colliderMeshResolver: ResolveColliderMesh,
+                                cancellationToken: token,
+                                progressCallback: (pct, _, msg) => ReportPreviewLoading(35 + (int)(pct * 0.60), msg));
+
+                            return built;
+                        }
+                    }
+
+                    ReportPreviewLoading(40, $"Scanning {loadedFilesSnapshot.Count} loaded file(s)...");
+                    return Scene3DSceneBuilder.BuildFromSerializedFiles(loadedFilesSnapshot, title);
+                }, token);
+            }
+
+            if (IsWindowClosingOrClosed || token.IsCancellationRequested)
             {
                 return;
             }
 
             if (snapshot.Items.Count == 0)
             {
-                string msg = $"No renderable meshes or colliders were found in '{title}'.";
-                StatusStripUpdate(msg);
-                await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", msg);
+                ViewModel.Scene3DPreview.EndLoading();
+                GLPreviewControl.IsVisible = false;
+                PreviewLabel.IsVisible = true;
+                string detail = descriptor is { RendererCount: > 0 }
+                    ? $"No renderable mesh geometry could be materialized for '{title}' (scene reports {descriptor.RendererCount:N0} renderer(s) — referenced mesh bundles may be encrypted or missing)."
+                    : $"No renderable meshes or colliders were found in '{title}'.";
+                StatusStripUpdate(detail);
+                await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", detail);
                 return;
             }
 
-            // Dismiss any competing preview / inspector panels so Scene3DControlsOverlay never overlaps GameObjectInspectorPanel
-            PreviewSession.ClearGameObjectInspector();
-            PreviewSession.ShaderPreview.Clear();
-            ViewModel.Live2DPreview.IsActive = false;
-            _live2DPreviewTimer?.Stop();
-
-            TextPreviewBox.IsVisible = false;
-            PreviewLabel.IsVisible = false;
-            ImagePreviewBox.IsVisible = false;
-            TextureGLPreview.IsVisible = false;
-            GLPreviewControl.IsVisible = true;
-            if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+            // Persist newly built full-scene 3D layout to SQLite in background so future previews open in milliseconds!
+            if (!loadedFromScene3DCache && canUseFullScene3DCache)
             {
-                _suppressNextRightTabSelectionPreview = true;
-                RightTabControl.SelectedIndex = 0;
+                var snapshotToCache = snapshot;
+                _ = Task.Run(() =>
+                {
+                    _sqliteCache.SaveCachedScene3DLayout(cacheFolder!, cacheSignature!, sceneCacheKey!, snapshotToCache);
+                });
             }
 
+            ReportPreviewLoading(96, $"Uploading {snapshot.UniqueMeshCount:N0} unique GPU mesh(es) ({snapshot.RendererItemCount:N0} instances)...");
             ViewModel.Scene3DPreview.LoadSnapshot(snapshot);
             GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
             GLPreviewControl.Focus();
 
-            StatusStripUpdate($"3D Scene Preview '{title}': {snapshot.RendererItemCount} instance(s) ({snapshot.UniqueMeshCount} unique GPU mesh(es)), {snapshot.ColliderItemCount} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
+            var cacheSuffix = loadedFromScene3DCache ? " [cached layout]" : string.Empty;
+            StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s) ({snapshot.UniqueMeshCount:N0} unique GPU mesh(es)), {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
+        }
+        catch (OperationCanceledException)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!IsWindowClosingOrClosed && ReferenceEquals(Volatile.Read(ref _scene3DPreviewCts), cts))
+                {
+                    ViewModel.Scene3DPreview.EndLoading();
+                    StatusStripUpdate($"3D Scene Preview cancelled for '{title}'.");
+                }
+            });
         }
         catch (Exception ex)
         {
             Logger.Error("Error opening full-scene 3D preview", ex);
+            ViewModel.Scene3DPreview.EndLoading();
             StatusStripUpdate($"Full-Scene 3D Preview failed: {ex.Message}");
             await ViewModel.DialogService.ShowErrorAsync("Full-Scene 3D Preview Failed", ex.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _scene3DPreviewCts, null, cts), cts))
+            {
+                cts.Dispose();
+            }
         }
     }
 

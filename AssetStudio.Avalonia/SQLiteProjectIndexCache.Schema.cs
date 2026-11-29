@@ -414,6 +414,35 @@ namespace AssetStudio.Avalonia
                     FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
                 ) WITHOUT ROWID;
 
+                CREATE TABLE IF NOT EXISTS SceneHierarchyCache (
+                    ProjectId INTEGER NOT NULL,
+                    SceneKey TEXT NOT NULL,
+                    SerializedFileName TEXT NOT NULL DEFAULT '',
+                    TotalGameObjects INTEGER NOT NULL DEFAULT 0,
+                    RendererCount INTEGER NOT NULL DEFAULT 0,
+                    CompanionAttachmentCount INTEGER NOT NULL DEFAULT 0,
+                    FormatVersion INTEGER NOT NULL DEFAULT 1,
+                    UncompressedBytes INTEGER NOT NULL DEFAULT 0,
+                    PayloadBlob BLOB NOT NULL,
+                    UpdatedUtc TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (ProjectId, SceneKey),
+                    FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+
+                CREATE TABLE IF NOT EXISTS Scene3DLayoutCache (
+                    ProjectId INTEGER NOT NULL,
+                    SceneKey TEXT NOT NULL,
+                    RendererCount INTEGER NOT NULL DEFAULT 0,
+                    ColliderCount INTEGER NOT NULL DEFAULT 0,
+                    UniqueMeshCount INTEGER NOT NULL DEFAULT 0,
+                    FormatVersion INTEGER NOT NULL DEFAULT 1,
+                    UncompressedBytes INTEGER NOT NULL DEFAULT 0,
+                    PayloadBlob BLOB NOT NULL,
+                    UpdatedUtc TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (ProjectId, SceneKey),
+                    FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+
                 CREATE INDEX IF NOT EXISTS idx_source_externals_lookup ON SourceFileExternals(ProjectId, SourceFileId);
                 CREATE INDEX IF NOT EXISTS idx_scenes_project_build ON Scenes(ProjectId, BuildIndex, Name);";
             cmd.ExecuteNonQuery();
@@ -855,6 +884,8 @@ namespace AssetStudio.Avalonia
                 PRAGMA foreign_keys = OFF;
                 DROP TABLE IF EXISTS IndexingReadFiles;
                 DROP TABLE IF EXISTS ProjectIndexingState;
+                DROP TABLE IF EXISTS Scene3DLayoutCache;
+                DROP TABLE IF EXISTS SceneHierarchyCache;
                 DROP TABLE IF EXISTS Scenes;
                 DROP TABLE IF EXISTS SourceFileExternals;
                 DROP TABLE IF EXISTS AnimationClipTargets;
@@ -884,6 +915,8 @@ namespace AssetStudio.Avalonia
                     PRAGMA foreign_keys = OFF;
                     DROP TABLE IF EXISTS IndexingReadFiles;
                     DROP TABLE IF EXISTS ProjectIndexingState;
+                    DROP TABLE IF EXISTS Scene3DLayoutCache;
+                    DROP TABLE IF EXISTS SceneHierarchyCache;
                     DROP TABLE IF EXISTS Scenes;
                     DROP TABLE IF EXISTS SourceFileExternals;
                     DROP TABLE IF EXISTS PreviewCacheEntries;
@@ -1261,6 +1294,8 @@ namespace AssetStudio.Avalonia
             dropCmd.CommandText = includeSemanticTables
                 ? @"
                     DROP VIEW IF EXISTS AssetHandles;
+                    DROP TABLE IF EXISTS Scene3DLayoutCache;
+                    DROP TABLE IF EXISTS SceneHierarchyCache;
                     DROP TABLE IF EXISTS Scenes;
                     DROP TABLE IF EXISTS SourceFileExternals;
                     DROP TABLE IF EXISTS AnimationClipTargets;
@@ -1278,6 +1313,8 @@ namespace AssetStudio.Avalonia
                     DROP TABLE IF EXISTS SourceFiles;"
                 : @"
                     DROP VIEW IF EXISTS AssetHandles;
+                    DROP TABLE IF EXISTS Scene3DLayoutCache;
+                    DROP TABLE IF EXISTS SceneHierarchyCache;
                     DROP TABLE IF EXISTS Scenes;
                     DROP TABLE IF EXISTS SourceFileExternals;
                     DROP TABLE IF EXISTS Assets;

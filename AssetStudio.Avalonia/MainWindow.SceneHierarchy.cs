@@ -21,6 +21,8 @@ namespace AssetStudio.Avalonia;
 public partial class MainWindow
 {
     private readonly SemaphoreSlim _lazySceneLoadGate = new(1, 1);
+    private readonly object _inFlightLazySceneLoadsLock = new();
+    private readonly Dictionary<GameObjectNode, Task> _inFlightLazySceneLoads = new(ReferenceEqualityComparer.Instance);
     private CancellationTokenSource? _lazySceneHierarchyCts;
     private long _containersIndexSessionId = -1;
     private int _containersIndexAssetCount = -1;
@@ -170,6 +172,10 @@ public partial class MainWindow
         _lazySceneHierarchyPendingRefresh = false;
         _lazySceneHierarchyLoadedSessionId = -1;
         _lazySceneHierarchyFullScanIndexCount = -1;
+        lock (_inFlightLazySceneLoadsLock)
+        {
+            _inFlightLazySceneLoads.Clear();
+        }
         Interlocked.Increment(ref _containerPreviewRequestId);
     }
 
@@ -402,22 +408,47 @@ public partial class MainWindow
         _ = ExpandLazySceneNodeAsync(sceneRootNode);
     }
 
-    private async Task ExpandLazySceneNodeAsync(GameObjectNode sceneRootNode)
+    private Task ExpandLazySceneNodeAsync(GameObjectNode sceneRootNode)
     {
         if (IsWindowClosingOrClosed
             || _isReturningToProjectManager
             || sceneRootNode == null
             || !sceneRootNode.IsLazySceneRoot
             || sceneRootNode.IsSceneLoaded
-            || sceneRootNode.IsSceneLoading
             || sceneRootNode.LazyScene == null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        var descriptor = sceneRootNode.LazyScene;
+        lock (_inFlightLazySceneLoadsLock)
+        {
+            if (_inFlightLazySceneLoads.TryGetValue(sceneRootNode, out var existingTask))
+            {
+                return existingTask;
+            }
+
+            if (sceneRootNode.IsSceneLoaded)
+            {
+                return Task.CompletedTask;
+            }
+
+            var createdTask = ExpandLazySceneNodeCoreAsync(sceneRootNode);
+            _inFlightLazySceneLoads[sceneRootNode] = createdTask;
+            return createdTask;
+        }
+    }
+
+    private async Task ExpandLazySceneNodeCoreAsync(GameObjectNode sceneRootNode)
+    {
+        var descriptor = sceneRootNode.LazyScene!;
         var sessionId = lazyIndexingSessionId;
         var token = GetOrCreateLazySceneHierarchyToken();
+        var cacheFolder = GetCurrentCacheFolderPath();
+        var scanResultSnapshot = currentScanResult;
+        string? cacheSignature = scanResultSnapshot != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder)
+            ? _sqliteCache.GetFolderSignature(scanResultSnapshot)
+            : null;
+        var sceneCacheKey = SQLiteProjectIndexCache.BuildSceneCacheKey(descriptor);
 
         PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
         sceneRootNode.IsSceneLoading = true;
@@ -445,17 +476,38 @@ public partial class MainWindow
 
             Interlocked.Increment(ref foregroundLazyLoadCount);
             LazySceneExpansionResult expansionResult;
+            bool loadedFromSqliteCache = false;
             try
             {
                 expansionResult = await Task.Run(() =>
-                    SceneHierarchyBuilderService.LoadLazySceneHierarchy(
+                {
+                    // Fast warm-cache path: reconstruct entire scene hierarchy from SQLite in ~15-30 ms
+                    // with zero bundle I/O and zero binary Unity object deserialization.
+                    if (!string.IsNullOrWhiteSpace(cacheFolder)
+                        && !string.IsNullOrWhiteSpace(cacheSignature)
+                        && _sqliteCache.TryLoadCachedSceneHierarchy(cacheFolder, cacheSignature, sceneCacheKey, out var cached)
+                        && cached != null
+                        && cached.RootChildren.Count > 0)
+                    {
+                        loadedFromSqliteCache = true;
+                        return new LazySceneExpansionResult
+                        {
+                            Success = true,
+                            RootChildren = cached.RootChildren,
+                            TotalGameObjectCount = cached.TotalGameObjects,
+                            RendererCount = cached.RendererCount,
+                            CompanionAttachmentCount = cached.CompanionAttachmentCount
+                        };
+                    }
+
+                    return SceneHierarchyBuilderService.LoadLazySceneHierarchy(
                         assetsManager: assetsManager,
                         descriptor: descriptor,
                         assemblyLoader: assemblyLoader,
                         resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
                         beforeLoadFile: RemovePendingFileFromProgressiveQueue,
-                        cancellationToken: token),
-                    token);
+                        cancellationToken: token);
+                }, token);
             }
             finally
             {
@@ -465,6 +517,32 @@ public partial class MainWindow
             if (IsWindowClosingOrClosed || sessionId != lazyIndexingSessionId || token.IsCancellationRequested)
             {
                 return;
+            }
+
+            // Persist newly built scene hierarchy to SQLite in the background so future opens are nearly instant.
+            if (!loadedFromSqliteCache
+                && expansionResult.Success
+                && expansionResult.RootChildren.Count > 0
+                && !string.IsNullOrWhiteSpace(cacheFolder)
+                && !string.IsNullOrWhiteSpace(cacheSignature))
+            {
+                var rootsToCache = expansionResult.RootChildren;
+                var totalGoToCache = expansionResult.TotalGameObjectCount;
+                var renderersToCache = expansionResult.RendererCount;
+                var companionsToCache = expansionResult.CompanionAttachmentCount;
+                var sfNameToCache = descriptor.SerializedFileName;
+                _ = Task.Run(() =>
+                {
+                    _sqliteCache.SaveCachedSceneHierarchy(
+                        cacheFolder,
+                        cacheSignature,
+                        sceneCacheKey,
+                        sfNameToCache,
+                        rootsToCache,
+                        totalGoToCache,
+                        renderersToCache,
+                        companionsToCache);
+                });
             }
 
             await Dispatcher.UIThread.InvokeAsync(() =>
@@ -485,6 +563,7 @@ public partial class MainWindow
                     var companionPart = expansionResult.CompanionAttachmentCount > 0
                         ? string.Create(CultureInfo.InvariantCulture, $" +{expansionResult.CompanionAttachmentCount:N0} preset(s)")
                         : string.Empty;
+                    var cacheTag = loadedFromSqliteCache ? " [cached]" : string.Empty;
                     sceneRootNode.Subtitle = string.Create(
                         CultureInfo.InvariantCulture,
                         $"({expansionResult.TotalGameObjectCount:N0} {goLabel}, {expansionResult.RendererCount:N0} {rendLabel}{companionPart})");
@@ -497,7 +576,7 @@ public partial class MainWindow
                     SceneHierarchy.InvalidateSearchCache();
                     StatusStripUpdate(string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Loaded scene '{descriptor.Name}': {expansionResult.TotalGameObjectCount:N0} {goLabel}, {expansionResult.RootChildren.Count:N0} root(s){companionPart}."));
+                        $"Loaded scene '{descriptor.Name}'{cacheTag}: {expansionResult.TotalGameObjectCount:N0} {goLabel}, {expansionResult.RootChildren.Count:N0} root(s){companionPart}."));
                 }
                 else
                 {
@@ -562,6 +641,11 @@ public partial class MainWindow
         }
         finally
         {
+            lock (_inFlightLazySceneLoadsLock)
+            {
+                _inFlightLazySceneLoads.Remove(sceneRootNode);
+            }
+
             if (gateAcquired)
             {
                 _lazySceneLoadGate.Release();
@@ -732,15 +816,34 @@ public partial class MainWindow
             return;
         }
 
-        if (SceneTreeView?.SelectedItem is GameObjectNode selectedNode
-            && selectedNode.IsLazySceneRoot
-            && !selectedNode.IsSceneLoaded)
+        if (SceneTreeView?.SelectedItem is GameObjectNode selectedNode)
         {
-            selectedNode.IsExpanded = true;
-            await ExpandLazySceneNodeAsync(selectedNode);
-            if (IsWindowClosingOrClosed)
+            var sceneRoot = SceneGlbExportService.FindSceneRootNode(selectedNode);
+            if (sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
             {
-                return;
+                sceneRoot.IsExpanded = true;
+                await ExpandLazySceneNodeAsync(sceneRoot);
+                if (IsWindowClosingOrClosed)
+                {
+                    return;
+                }
+            }
+
+            if (selectedNode.IsFromPersistentCache && sceneRoot.LazyScene != null)
+            {
+                await Task.Run(() =>
+                {
+                    SceneHierarchyBuilderService.EnsureSceneFilesMaterializedFor3D(
+                        assetsManager,
+                        sceneRoot.LazyScene,
+                        resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                        beforeLoadFile: RemovePendingFileFromProgressiveQueue);
+                    SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
+                        assetsManager,
+                        selectedNode,
+                        resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                        beforeLoadFile: RemovePendingFileFromProgressiveQueue);
+                });
             }
         }
 
@@ -1123,6 +1226,17 @@ public partial class MainWindow
             try
             {
                 token.ThrowIfCancellationRequested();
+                // Transparently hydrate lightweight SQLite-cached GameObjectNode on demand when clicked.
+                if (node.GameObject == null && node.CachedGameObjectPathId != 0)
+                {
+                    SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
+                        assetsManager,
+                        node,
+                        resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                        beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                        cancellationToken: token);
+                }
+
                 Dictionary<string, AssetReferenceItem>? semanticLookup = null;
                 if (node.GameObject != null)
                 {

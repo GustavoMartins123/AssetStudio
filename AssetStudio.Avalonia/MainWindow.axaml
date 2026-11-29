@@ -40,6 +40,7 @@
                         </MenuItem.Icon>
                     </MenuItem>
                     <Separator />
+                    <MenuItem Header="Extract bundle..." Command="{Binding ExtractBundleCommand}" />
                     <MenuItem Header="Extract file" Command="{Binding ExtractFileCommand}">
                         <MenuItem.Icon>
                             <PathIcon Data="{StaticResource icon_extract}" Width="16" Height="16" />
@@ -197,6 +198,7 @@
                         <PathIcon Data="{StaticResource icon_export}" Width="16" Height="16" />
                     </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem Header="Export object with options..." Command="{Binding ExportObjectCommand}" />
                 <MenuItem Header="Selected assets" Command="{Binding ExportSelectedAssetsCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_export}" Width="16" Height="16" />
@@ -1150,6 +1152,42 @@
                                         <TextBlock Text="{Binding Scene3DPreview.CameraPositionText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Grid>
+                            </StackPanel>
+                        </Border>
+                        <!-- Full-Scene 3D Preview Live Loading Overlay -->
+                        <Border x:Name="Scene3DLoadingOverlay"
+                                Classes="overlay-panel"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                MinWidth="340"
+                                MaxWidth="520"
+                                Padding="18,14"
+                                IsVisible="{Binding Scene3DPreview.IsLoading}">
+                            <StackPanel Spacing="8">
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                                    <TextBlock Grid.Column="0"
+                                               Text="{Binding Scene3DPreview.LoadingTitle}"
+                                               FontWeight="SemiBold"
+                                               FontSize="13"
+                                               Foreground="{DynamicResource AppOverlayTextBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center" />
+                                    <Button Grid.Column="1"
+                                            Content="Cancel"
+                                            Height="24"
+                                            Padding="10,2"
+                                            FontSize="11"
+                                            Command="{Binding Scene3DPreview.CancelLoadingCommand}" />
+                                </Grid>
+                                <ProgressBar Minimum="0"
+                                             Maximum="100"
+                                             Height="6"
+                                             Value="{Binding Scene3DPreview.LoadingProgressPercent}"
+                                             IsIndeterminate="{Binding Scene3DPreview.IsLoadingIndeterminate}" />
+                                <TextBlock Text="{Binding Scene3DPreview.LoadingStatusText}"
+                                           FontSize="11"
+                                           Foreground="{DynamicResource AppOverlayMutedTextBrush}"
+                                           TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
                         <!-- Interactive Live2D Preview Panel -->

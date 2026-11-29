@@ -1,0 +1,941 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Numerics;
+using System.Text;
+using AssetStudio;
+using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.ViewModels;
+using K4os.Compression.LZ4;
+using Microsoft.Data.Sqlite;
+
+namespace AssetStudio.Avalonia
+{
+    public sealed class CachedSceneHierarchyData
+    {
+        public string SceneKey { get; init; } = string.Empty;
+        public string SerializedFileName { get; init; } = string.Empty;
+        public int TotalGameObjects { get; init; }
+        public int RendererCount { get; init; }
+        public int CompanionAttachmentCount { get; init; }
+        public IReadOnlyList<GameObjectNode> RootChildren { get; init; } = Array.Empty<GameObjectNode>();
+    }
+
+    public sealed class CachedScene3DUniqueMeshEntry
+    {
+        public int MeshIndex { get; init; }
+        public bool IsColliderGeometry { get; init; }
+        public string Name { get; init; } = string.Empty;
+        public string MeshSourceFileName { get; init; } = string.Empty;
+        public long MeshPathId { get; init; }
+        public int FirstSubMesh { get; init; }
+        public int SubMeshCount { get; init; }
+        public System.Numerics.Vector3 LocalMin { get; init; }
+        public System.Numerics.Vector3 LocalMax { get; init; }
+        public ColliderMeshGeometry? ColliderGeometry { get; init; }
+    }
+
+    public sealed class CachedScene3DInstanceEntry
+    {
+        public int MeshIndex { get; init; }
+        public string Name { get; init; } = string.Empty;
+        public string HierarchyPath { get; init; } = string.Empty;
+        public int Layer { get; init; }
+        public bool IsActive { get; init; }
+        public bool IsCollider { get; init; }
+        public bool IsTrigger { get; init; }
+        public ColliderKind? ColliderKind { get; init; }
+        public System.Numerics.Matrix4x4 WorldMatrix { get; init; }
+        public System.Numerics.Vector3 WorldMin { get; init; }
+        public System.Numerics.Vector3 WorldMax { get; init; }
+        public System.Numerics.Vector4 Tint { get; init; }
+        public long GameObjectPathId { get; init; }
+        public string SourceFileName { get; init; } = string.Empty;
+    }
+
+    public sealed class CachedScene3DLayoutData
+    {
+        public string SceneKey { get; init; } = string.Empty;
+        public string SceneTitle { get; init; } = string.Empty;
+        public System.Numerics.Vector3 BoundsMin { get; init; }
+        public System.Numerics.Vector3 BoundsMax { get; init; }
+        public System.Numerics.Vector3 FocusBoundsMin { get; init; }
+        public System.Numerics.Vector3 FocusBoundsMax { get; init; }
+        public int SkippedLodRendererCount { get; init; }
+        public int SkippedAuxiliaryRendererCount { get; init; }
+        public IReadOnlyList<CachedScene3DUniqueMeshEntry> UniqueMeshes { get; init; } = Array.Empty<CachedScene3DUniqueMeshEntry>();
+        public IReadOnlyList<CachedScene3DInstanceEntry> Items { get; init; } = Array.Empty<CachedScene3DInstanceEntry>();
+    }
+
+    public partial class SQLiteProjectIndexCache
+    {
+        internal const int SceneHierarchyCacheFormatVersion = 1;
+        internal const int Scene3DLayoutCacheFormatVersion = 1;
+        private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
+        private const int Scene3DLayoutMagic = 0x31443353; // "S3D1"
+
+        private const byte HierarchyNodeFlagInactive = 1 << 0;
+        private const byte HierarchyNodeFlagHasRenderer = 1 << 1;
+        private const byte HierarchyNodeFlagCustomSubtitle = 1 << 2;
+
+        private const byte Scene3DItemFlagActive = 1 << 0;
+        private const byte Scene3DItemFlagCollider = 1 << 1;
+        private const byte Scene3DItemFlagTrigger = 1 << 2;
+        private const byte Scene3DItemFlagHasColliderKind = 1 << 3;
+
+        public static string BuildSceneCacheKey(LazySceneDescriptor descriptor)
+        {
+            ArgumentNullException.ThrowIfNull(descriptor);
+            if (!string.IsNullOrWhiteSpace(descriptor.ScenePath))
+            {
+                return $"path:{descriptor.ScenePath.Trim().Replace('\\', '/')}";
+            }
+
+            if (!string.IsNullOrWhiteSpace(descriptor.SerializedFileName))
+            {
+                return $"file:{descriptor.SerializedFileName.Trim()}";
+            }
+
+            return $"name:{descriptor.Name.Trim()}";
+        }
+
+        public bool SaveCachedSceneHierarchy(
+            string folderPath,
+            string signature,
+            string sceneKey,
+            string serializedFileName,
+            IReadOnlyList<GameObjectNode> rootChildren,
+            int totalGameObjects,
+            int rendererCount,
+            int companionAttachmentCount)
+        {
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(sceneKey)
+                || rootChildren == null
+                || rootChildren.Count == 0)
+            {
+                return false;
+            }
+
+            EnsureInitialized(folderPath);
+            var dbPath = GetDbPath(folderPath);
+
+            byte[] compressedBlob;
+            int uncompressedBytes;
+            try
+            {
+                compressedBlob = SerializeSceneHierarchyBlob(
+                    rootChildren,
+                    totalGameObjects,
+                    rendererCount,
+                    companionAttachmentCount,
+                    out uncompressedBytes);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to serialize SceneHierarchyCache blob for '{sceneKey}': {ex.Message}");
+                return false;
+            }
+
+            try
+            {
+                lock (WriteGate)
+                {
+                    using var conn = CreateConnectionByDbPath(dbPath);
+                    var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
+                    if (projectId == null)
+                    {
+                        return false;
+                    }
+
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = @"
+                        INSERT OR REPLACE INTO SceneHierarchyCache (
+                            ProjectId, SceneKey, SerializedFileName, TotalGameObjects, RendererCount,
+                            CompanionAttachmentCount, FormatVersion, UncompressedBytes, PayloadBlob, UpdatedUtc)
+                        VALUES (
+                            @projectId, @sceneKey, @sfName, @totalGo, @rendererCount,
+                            @companionCount, @formatVersion, @uncompressedBytes, @payload, @updatedUtc);";
+                    cmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                    cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
+                    cmd.Parameters.AddWithValue("@sfName", serializedFileName ?? string.Empty);
+                    cmd.Parameters.AddWithValue("@totalGo", totalGameObjects);
+                    cmd.Parameters.AddWithValue("@rendererCount", rendererCount);
+                    cmd.Parameters.AddWithValue("@companionCount", companionAttachmentCount);
+                    cmd.Parameters.AddWithValue("@formatVersion", SceneHierarchyCacheFormatVersion);
+                    cmd.Parameters.AddWithValue("@uncompressedBytes", uncompressedBytes);
+                    cmd.Parameters.Add("@payload", SqliteType.Blob).Value = compressedBlob;
+                    cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                    cmd.ExecuteNonQuery();
+                    NotifyDatabaseMutated(dbPath);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to save SceneHierarchyCache for '{sceneKey}': {ex.Message}");
+                return false;
+            }
+        }
+
+        public bool TryLoadCachedSceneHierarchy(
+            string folderPath,
+            string signature,
+            string sceneKey,
+            out CachedSceneHierarchyData? cached)
+        {
+            cached = null;
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(sceneKey))
+            {
+                return false;
+            }
+
+            byte[]? payload = null;
+            string sfName = string.Empty;
+            int totalGo = 0;
+            int rendererCount = 0;
+            int companionCount = 0;
+            int formatVersion = 0;
+
+            ExecuteProjectReadQuery(folderPath, signature, "SceneHierarchyCache", (conn, tx, projectId) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+                    SELECT SerializedFileName, TotalGameObjects, RendererCount, CompanionAttachmentCount, FormatVersion, PayloadBlob
+                    FROM SceneHierarchyCache
+                    WHERE ProjectId = @projectId
+                      AND SceneKey = @sceneKey
+                    LIMIT 1;";
+                cmd.Parameters.AddWithValue("@projectId", projectId);
+                cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
+
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read())
+                {
+                    return;
+                }
+
+                sfName = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+                totalGo = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
+                rendererCount = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
+                companionCount = reader.IsDBNull(3) ? 0 : reader.GetInt32(3);
+                formatVersion = reader.IsDBNull(4) ? 0 : reader.GetInt32(4);
+                if (!reader.IsDBNull(5))
+                {
+                    payload = reader.GetFieldValue<byte[]>(5);
+                }
+            });
+
+            if (payload == null || payload.Length == 0 || formatVersion != SceneHierarchyCacheFormatVersion)
+            {
+                return false;
+            }
+
+            try
+            {
+                var deserialized = DeserializeSceneHierarchyBlob(payload, sceneKey, sfName);
+                if (deserialized == null || deserialized.RootChildren.Count == 0)
+                {
+                    return false;
+                }
+
+                cached = new CachedSceneHierarchyData
+                {
+                    SceneKey = sceneKey,
+                    SerializedFileName = sfName,
+                    TotalGameObjects = totalGo > 0 ? totalGo : deserialized.TotalGameObjects,
+                    RendererCount = rendererCount >= 0 ? rendererCount : deserialized.RendererCount,
+                    CompanionAttachmentCount = companionCount >= 0 ? companionCount : deserialized.CompanionAttachmentCount,
+                    RootChildren = deserialized.RootChildren
+                };
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Corrupt SceneHierarchyCache entry for '{sceneKey}', rebuilding on demand: {ex.Message}");
+                return false;
+            }
+        }
+
+        public bool SaveCachedScene3DLayout(
+            string folderPath,
+            string signature,
+            string sceneKey,
+            Scene3DPreviewSnapshot snapshot)
+        {
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(sceneKey)
+                || snapshot == null
+                || snapshot.Items.Count == 0)
+            {
+                return false;
+            }
+
+            EnsureInitialized(folderPath);
+            var dbPath = GetDbPath(folderPath);
+
+            byte[] compressedBlob;
+            int uncompressedBytes;
+            try
+            {
+                compressedBlob = SerializeScene3DLayoutBlob(snapshot, out uncompressedBytes);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to serialize Scene3DLayoutCache blob for '{sceneKey}': {ex.Message}");
+                return false;
+            }
+
+            try
+            {
+                lock (WriteGate)
+                {
+                    using var conn = CreateConnectionByDbPath(dbPath);
+                    var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
+                    if (projectId == null)
+                    {
+                        return false;
+                    }
+
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = @"
+                        INSERT OR REPLACE INTO Scene3DLayoutCache (
+                            ProjectId, SceneKey, RendererCount, ColliderCount, UniqueMeshCount,
+                            FormatVersion, UncompressedBytes, PayloadBlob, UpdatedUtc)
+                        VALUES (
+                            @projectId, @sceneKey, @rendererCount, @colliderCount, @uniqueMeshCount,
+                            @formatVersion, @uncompressedBytes, @payload, @updatedUtc);";
+                    cmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                    cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
+                    cmd.Parameters.AddWithValue("@rendererCount", snapshot.RendererItemCount);
+                    cmd.Parameters.AddWithValue("@colliderCount", snapshot.ColliderItemCount);
+                    cmd.Parameters.AddWithValue("@uniqueMeshCount", snapshot.UniqueMeshCount);
+                    cmd.Parameters.AddWithValue("@formatVersion", Scene3DLayoutCacheFormatVersion);
+                    cmd.Parameters.AddWithValue("@uncompressedBytes", uncompressedBytes);
+                    cmd.Parameters.Add("@payload", SqliteType.Blob).Value = compressedBlob;
+                    cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                    cmd.ExecuteNonQuery();
+                    NotifyDatabaseMutated(dbPath);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to save Scene3DLayoutCache for '{sceneKey}': {ex.Message}");
+                return false;
+            }
+        }
+
+        public bool TryLoadCachedScene3DLayout(
+            string folderPath,
+            string signature,
+            string sceneKey,
+            out CachedScene3DLayoutData? layout)
+        {
+            layout = null;
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(sceneKey))
+            {
+                return false;
+            }
+
+            byte[]? payload = null;
+            int formatVersion = 0;
+
+            ExecuteProjectReadQuery(folderPath, signature, "Scene3DLayoutCache", (conn, tx, projectId) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+                    SELECT FormatVersion, PayloadBlob
+                    FROM Scene3DLayoutCache
+                    WHERE ProjectId = @projectId
+                      AND SceneKey = @sceneKey
+                    LIMIT 1;";
+                cmd.Parameters.AddWithValue("@projectId", projectId);
+                cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
+
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read())
+                {
+                    return;
+                }
+
+                formatVersion = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
+                if (!reader.IsDBNull(1))
+                {
+                    payload = reader.GetFieldValue<byte[]>(1);
+                }
+            });
+
+            if (payload == null || payload.Length == 0 || formatVersion != Scene3DLayoutCacheFormatVersion)
+            {
+                return false;
+            }
+
+            try
+            {
+                layout = DeserializeScene3DLayoutBlob(payload, sceneKey);
+                return layout != null && layout.Items.Count > 0;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Corrupt Scene3DLayoutCache entry for '{sceneKey}', rebuilding on demand: {ex.Message}");
+                return false;
+            }
+        }
+
+        internal static byte[] SerializeSceneHierarchyBlob(
+            IReadOnlyList<GameObjectNode> rootChildren,
+            int totalGameObjects,
+            int rendererCount,
+            int companionAttachmentCount,
+            out int uncompressedBytes)
+        {
+            // Flatten pre-order into a compact list (single pass, zero recursion)
+            var flatNodes = new List<(GameObjectNode Node, int ParentIndex)>(Math.Max(16, totalGameObjects));
+            var stack = new Stack<(GameObjectNode Node, int ParentIndex)>();
+            for (int i = rootChildren.Count - 1; i >= 0; i--)
+            {
+                var r = rootChildren[i];
+                if (r != null && !r.IsPlaceholder)
+                {
+                    stack.Push((r, -1));
+                }
+            }
+
+            var fileNameToIndex = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
+            var fileNames = new List<string>();
+
+            short InternFileName(string? name)
+            {
+                if (string.IsNullOrEmpty(name))
+                {
+                    return -1;
+                }
+
+                if (fileNameToIndex.TryGetValue(name, out var existing))
+                {
+                    return existing;
+                }
+
+                if (fileNames.Count >= short.MaxValue)
+                {
+                    return -1;
+                }
+
+                var idx = (short)fileNames.Count;
+                fileNames.Add(name);
+                fileNameToIndex[name] = idx;
+                return idx;
+            }
+
+            while (stack.Count > 0)
+            {
+                var (node, parentIdx) = stack.Pop();
+                int myIndex = flatNodes.Count;
+                flatNodes.Add((node, parentIdx));
+
+                var sfName = node.GameObject?.assetsFile?.fileName ?? node.CachedSerializedFileName;
+                if (!string.IsNullOrEmpty(sfName))
+                {
+                    InternFileName(sfName);
+                }
+
+                var children = node.Children;
+                for (int c = children.Count - 1; c >= 0; c--)
+                {
+                    var child = children[c];
+                    if (child != null && !child.IsPlaceholder)
+                    {
+                        stack.Push((child, myIndex));
+                    }
+                }
+            }
+
+            using var ms = new MemoryStream(Math.Max(256, flatNodes.Count * 36));
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(SceneHierarchyMagic);
+                bw.Write(SceneHierarchyCacheFormatVersion);
+                bw.Write(flatNodes.Count);
+                bw.Write(totalGameObjects);
+                bw.Write(rendererCount);
+                bw.Write(companionAttachmentCount);
+
+                bw.Write(fileNames.Count);
+                for (int i = 0; i < fileNames.Count; i++)
+                {
+                    bw.Write(fileNames[i]);
+                }
+
+                for (int i = 0; i < flatNodes.Count; i++)
+                {
+                    var (node, parentIdx) = flatNodes[i];
+                    var go = node.GameObject;
+                    long pathId = go != null ? go.m_PathID : node.CachedGameObjectPathId;
+                    var sfName = go?.assetsFile?.fileName ?? node.CachedSerializedFileName;
+                    short sfIdx = InternFileName(sfName);
+
+                    bool isInactive = node.IsInactiveGameObject;
+                    bool hasRenderer = go != null
+                        ? (go.m_MeshRenderer != null || go.m_SkinnedMeshRenderer != null)
+                        : node.HasCachedRenderer;
+
+                    var subtitle = node.Subtitle;
+                    bool hasCustomSubtitle = !string.IsNullOrEmpty(subtitle)
+                        && !(isInactive && string.Equals(subtitle, "[Inactive]", StringComparison.Ordinal));
+
+                    byte nodeFlags = 0;
+                    if (isInactive) nodeFlags |= HierarchyNodeFlagInactive;
+                    if (hasRenderer) nodeFlags |= HierarchyNodeFlagHasRenderer;
+                    if (hasCustomSubtitle) nodeFlags |= HierarchyNodeFlagCustomSubtitle;
+
+                    bw.Write(parentIdx);
+                    bw.Write(pathId);
+                    bw.Write(sfIdx);
+                    bw.Write(nodeFlags);
+                    bw.Write(node.Name ?? string.Empty);
+                    if (hasCustomSubtitle)
+                    {
+                        bw.Write(subtitle);
+                    }
+                }
+            }
+
+            var raw = ms.ToArray();
+            uncompressedBytes = raw.Length;
+            return LZ4Pickler.Pickle(raw, LZ4Level.L00_FAST);
+        }
+
+        internal static CachedSceneHierarchyData? DeserializeSceneHierarchyBlob(
+            byte[] compressedBlob,
+            string sceneKey,
+            string serializedFileName)
+        {
+            var raw = LZ4Pickler.Unpickle(compressedBlob);
+            using var ms = new MemoryStream(raw, writable: false);
+            using var br = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false);
+
+            int magic = br.ReadInt32();
+            int version = br.ReadInt32();
+            if (magic != SceneHierarchyMagic || version != SceneHierarchyCacheFormatVersion)
+            {
+                return null;
+            }
+
+            int nodeCount = br.ReadInt32();
+            int totalGo = br.ReadInt32();
+            int rendererCount = br.ReadInt32();
+            int companionCount = br.ReadInt32();
+            if (nodeCount < 0 || nodeCount > 5_000_000)
+            {
+                return null;
+            }
+
+            int fileNameCount = br.ReadInt32();
+            var fileNames = fileNameCount > 0 ? new string[fileNameCount] : Array.Empty<string>();
+            for (int i = 0; i < fileNameCount; i++)
+            {
+                fileNames[i] = br.ReadString();
+            }
+
+            var nodes = new GameObjectNode[nodeCount];
+            var roots = new List<GameObjectNode>();
+
+            for (int i = 0; i < nodeCount; i++)
+            {
+                int parentIdx = br.ReadInt32();
+                long pathId = br.ReadInt64();
+                short sfIdx = br.ReadInt16();
+                byte nodeFlags = br.ReadByte();
+                string name = br.ReadString();
+                bool isInactive = (nodeFlags & HierarchyNodeFlagInactive) != 0;
+                bool hasRenderer = (nodeFlags & HierarchyNodeFlagHasRenderer) != 0;
+                bool hasCustomSubtitle = (nodeFlags & HierarchyNodeFlagCustomSubtitle) != 0;
+                string subtitle = hasCustomSubtitle
+                    ? br.ReadString()
+                    : (isInactive ? "[Inactive]" : string.Empty);
+
+                var node = new GameObjectNode
+                {
+                    Name = name,
+                    Subtitle = subtitle,
+                    CachedGameObjectPathId = pathId,
+                    CachedSerializedFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : null,
+                    IsCachedInactive = isInactive,
+                    HasCachedRenderer = hasRenderer
+                };
+
+                nodes[i] = node;
+                if (parentIdx < 0)
+                {
+                    roots.Add(node);
+                }
+                else if (parentIdx < i)
+                {
+                    nodes[parentIdx].AddChild(node);
+                }
+            }
+
+            return new CachedSceneHierarchyData
+            {
+                SceneKey = sceneKey,
+                SerializedFileName = serializedFileName,
+                TotalGameObjects = totalGo,
+                RendererCount = rendererCount,
+                CompanionAttachmentCount = companionCount,
+                RootChildren = roots
+            };
+        }
+
+        internal static byte[] SerializeScene3DLayoutBlob(Scene3DPreviewSnapshot snapshot, out int uncompressedBytes)
+        {
+            var fileNameToIndex = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
+            var fileNames = new List<string>();
+
+            short InternFileName(string? name)
+            {
+                if (string.IsNullOrEmpty(name))
+                {
+                    return -1;
+                }
+
+                if (fileNameToIndex.TryGetValue(name, out var existing))
+                {
+                    return existing;
+                }
+
+                if (fileNames.Count >= short.MaxValue)
+                {
+                    return -1;
+                }
+
+                var idx = (short)fileNames.Count;
+                fileNames.Add(name);
+                fileNameToIndex[name] = idx;
+                return idx;
+            }
+
+            // Pre-populate string table so we can write it once in the header
+            for (int u = 0; u < snapshot.UniqueMeshes.Count; u++)
+            {
+                var um = snapshot.UniqueMeshes[u];
+                var mfName = !string.IsNullOrEmpty(um.MeshSourceFileName)
+                    ? um.MeshSourceFileName
+                    : um.SourceMesh?.assetsFile?.fileName;
+                InternFileName(mfName);
+            }
+
+            for (int i = 0; i < snapshot.Items.Count; i++)
+            {
+                InternFileName(snapshot.Items[i].SourceFileName);
+            }
+
+            using var ms = new MemoryStream(Math.Max(1024, snapshot.Items.Count * 144 + snapshot.UniqueMeshes.Count * 64));
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(Scene3DLayoutMagic);
+                bw.Write(Scene3DLayoutCacheFormatVersion);
+                bw.Write(snapshot.SceneTitle ?? string.Empty);
+                WriteVec3(bw, snapshot.BoundsMin);
+                WriteVec3(bw, snapshot.BoundsMax);
+                WriteVec3(bw, snapshot.FocusBoundsMin);
+                WriteVec3(bw, snapshot.FocusBoundsMax);
+                bw.Write(snapshot.SkippedLodRendererCount);
+                bw.Write(snapshot.SkippedAuxiliaryRendererCount);
+
+                bw.Write(fileNames.Count);
+                for (int i = 0; i < fileNames.Count; i++)
+                {
+                    bw.Write(fileNames[i]);
+                }
+
+                bw.Write(snapshot.UniqueMeshes.Count);
+                for (int u = 0; u < snapshot.UniqueMeshes.Count; u++)
+                {
+                    var um = snapshot.UniqueMeshes[u];
+                    bool isColliderGeom = um.ColliderGeometry != null && um.SourceMesh == null;
+                    bw.Write(isColliderGeom ? (byte)1 : (byte)0);
+                    bw.Write(um.Name ?? string.Empty);
+                    WriteVec3(bw, um.LocalMin);
+                    WriteVec3(bw, um.LocalMax);
+
+                    if (!isColliderGeom)
+                    {
+                        var mfName = !string.IsNullOrEmpty(um.MeshSourceFileName)
+                            ? um.MeshSourceFileName
+                            : um.SourceMesh?.assetsFile?.fileName;
+                        long meshPathId = um.MeshPathId != 0
+                            ? um.MeshPathId
+                            : (um.SourceMesh?.m_PathID ?? 0L);
+                        bw.Write(InternFileName(mfName));
+                        bw.Write(meshPathId);
+                        bw.Write(um.FirstSubMesh);
+                        bw.Write(um.SubMeshCount);
+                    }
+                    else
+                    {
+                        var cg = um.ColliderGeometry!;
+                        bw.Write((byte)cg.ColliderKind);
+                        bw.Write(cg.IsTrigger);
+                        bw.Write(cg.Positions.Length);
+                        for (int p = 0; p < cg.Positions.Length; p++)
+                        {
+                            bw.Write(cg.Positions[p].X);
+                            bw.Write(cg.Positions[p].Y);
+                            bw.Write(cg.Positions[p].Z);
+                        }
+                        bw.Write(cg.Normals.Length);
+                        for (int n = 0; n < cg.Normals.Length; n++)
+                        {
+                            bw.Write(cg.Normals[n].X);
+                            bw.Write(cg.Normals[n].Y);
+                            bw.Write(cg.Normals[n].Z);
+                        }
+                        bw.Write(cg.TriangleIndices.Length);
+                        for (int t = 0; t < cg.TriangleIndices.Length; t++)
+                        {
+                            bw.Write(cg.TriangleIndices[t]);
+                        }
+                    }
+                }
+
+                bw.Write(snapshot.Items.Count);
+                for (int i = 0; i < snapshot.Items.Count; i++)
+                {
+                    var item = snapshot.Items[i];
+                    bw.Write(item.MeshIndex);
+                    bw.Write(item.Name ?? string.Empty);
+                    bw.Write((byte)Math.Clamp(item.Layer, 0, 31));
+
+                    byte itemFlags = 0;
+                    if (item.IsActive) itemFlags |= Scene3DItemFlagActive;
+                    if (item.IsCollider) itemFlags |= Scene3DItemFlagCollider;
+                    if (item.IsTrigger) itemFlags |= Scene3DItemFlagTrigger;
+                    if (item.ColliderKind.HasValue) itemFlags |= Scene3DItemFlagHasColliderKind;
+                    bw.Write(itemFlags);
+                    if (item.ColliderKind.HasValue)
+                    {
+                        bw.Write((byte)item.ColliderKind.Value);
+                    }
+
+                    WriteMat4(bw, item.WorldMatrix);
+                    WriteVec3(bw, item.WorldMin);
+                    WriteVec3(bw, item.WorldMax);
+                    WriteVec4(bw, item.Tint);
+                    bw.Write(item.GameObjectPathId);
+                    bw.Write(InternFileName(item.SourceFileName));
+                }
+            }
+
+            var raw = ms.ToArray();
+            uncompressedBytes = raw.Length;
+            return LZ4Pickler.Pickle(raw, LZ4Level.L00_FAST);
+        }
+
+        internal static CachedScene3DLayoutData? DeserializeScene3DLayoutBlob(byte[] compressedBlob, string sceneKey)
+        {
+            var raw = LZ4Pickler.Unpickle(compressedBlob);
+            using var ms = new MemoryStream(raw, writable: false);
+            using var br = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false);
+
+            int magic = br.ReadInt32();
+            int version = br.ReadInt32();
+            if (magic != Scene3DLayoutMagic || version != Scene3DLayoutCacheFormatVersion)
+            {
+                return null;
+            }
+
+            string title = br.ReadString();
+            var boundsMin = ReadVec3(br);
+            var boundsMax = ReadVec3(br);
+            var focusMin = ReadVec3(br);
+            var focusMax = ReadVec3(br);
+            int skippedLod = br.ReadInt32();
+            int skippedAux = br.ReadInt32();
+
+            int fileNameCount = br.ReadInt32();
+            var fileNames = fileNameCount > 0 ? new string[fileNameCount] : Array.Empty<string>();
+            for (int i = 0; i < fileNameCount; i++)
+            {
+                fileNames[i] = br.ReadString();
+            }
+
+            int uniqueCount = br.ReadInt32();
+            if (uniqueCount < 0 || uniqueCount > 1_000_000)
+            {
+                return null;
+            }
+
+            var uniqueMeshes = new List<CachedScene3DUniqueMeshEntry>(uniqueCount);
+            for (int u = 0; u < uniqueCount; u++)
+            {
+                byte kind = br.ReadByte();
+                string name = br.ReadString();
+                var localMin = ReadVec3(br);
+                var localMax = ReadVec3(br);
+
+                if (kind == 0)
+                {
+                    short sfIdx = br.ReadInt16();
+                    long meshPathId = br.ReadInt64();
+                    int firstSub = br.ReadInt32();
+                    int subCount = br.ReadInt32();
+                    uniqueMeshes.Add(new CachedScene3DUniqueMeshEntry
+                    {
+                        MeshIndex = u,
+                        IsColliderGeometry = false,
+                        Name = name,
+                        MeshSourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty,
+                        MeshPathId = meshPathId,
+                        FirstSubMesh = firstSub,
+                        SubMeshCount = subCount,
+                        LocalMin = localMin,
+                        LocalMax = localMax
+                    });
+                }
+                else
+                {
+                    var colKind = (ColliderKind)br.ReadByte();
+                    bool isTrigger = br.ReadBoolean();
+                    int posCount = br.ReadInt32();
+                    var positions = new AssetStudio.Vector3[posCount];
+                    for (int p = 0; p < posCount; p++)
+                    {
+                        positions[p] = new AssetStudio.Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                    }
+                    int normCount = br.ReadInt32();
+                    var normals = new AssetStudio.Vector3[normCount];
+                    for (int n = 0; n < normCount; n++)
+                    {
+                        normals[n] = new AssetStudio.Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+                    }
+                    int idxCount = br.ReadInt32();
+                    var indices = new int[idxCount];
+                    for (int t = 0; t < idxCount; t++)
+                    {
+                        indices[t] = br.ReadInt32();
+                    }
+
+                    uniqueMeshes.Add(new CachedScene3DUniqueMeshEntry
+                    {
+                        MeshIndex = u,
+                        IsColliderGeometry = true,
+                        Name = name,
+                        LocalMin = localMin,
+                        LocalMax = localMax,
+                        ColliderGeometry = new ColliderMeshGeometry
+                        {
+                            Name = name,
+                            ColliderKind = colKind,
+                            IsTrigger = isTrigger,
+                            Positions = positions,
+                            Normals = normals,
+                            TriangleIndices = indices
+                        }
+                    });
+                }
+            }
+
+            int itemCount = br.ReadInt32();
+            if (itemCount < 0 || itemCount > 5_000_000)
+            {
+                return null;
+            }
+
+            var items = new List<CachedScene3DInstanceEntry>(itemCount);
+            for (int i = 0; i < itemCount; i++)
+            {
+                int meshIdx = br.ReadInt32();
+                string name = br.ReadString();
+                int layer = br.ReadByte();
+                byte flags = br.ReadByte();
+                ColliderKind? colKind = (flags & Scene3DItemFlagHasColliderKind) != 0
+                    ? (ColliderKind)br.ReadByte()
+                    : null;
+                var worldMatrix = ReadMat4(br);
+                var worldMin = ReadVec3(br);
+                var worldMax = ReadVec3(br);
+                var tint = ReadVec4(br);
+                long goPathId = br.ReadInt64();
+                short sfIdx = br.ReadInt16();
+
+                items.Add(new CachedScene3DInstanceEntry
+                {
+                    MeshIndex = meshIdx,
+                    Name = name,
+                    Layer = layer,
+                    IsActive = (flags & Scene3DItemFlagActive) != 0,
+                    IsCollider = (flags & Scene3DItemFlagCollider) != 0,
+                    IsTrigger = (flags & Scene3DItemFlagTrigger) != 0,
+                    ColliderKind = colKind,
+                    WorldMatrix = worldMatrix,
+                    WorldMin = worldMin,
+                    WorldMax = worldMax,
+                    Tint = tint,
+                    GameObjectPathId = goPathId,
+                    SourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty
+                });
+            }
+
+            return new CachedScene3DLayoutData
+            {
+                SceneKey = sceneKey,
+                SceneTitle = title,
+                BoundsMin = boundsMin,
+                BoundsMax = boundsMax,
+                FocusBoundsMin = focusMin,
+                FocusBoundsMax = focusMax,
+                SkippedLodRendererCount = skippedLod,
+                SkippedAuxiliaryRendererCount = skippedAux,
+                UniqueMeshes = uniqueMeshes,
+                Items = items
+            };
+        }
+
+        private static void WriteVec3(BinaryWriter bw, System.Numerics.Vector3 v)
+        {
+            bw.Write(v.X);
+            bw.Write(v.Y);
+            bw.Write(v.Z);
+        }
+
+        private static System.Numerics.Vector3 ReadVec3(BinaryReader br)
+            => new(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+
+        private static void WriteVec4(BinaryWriter bw, System.Numerics.Vector4 v)
+        {
+            bw.Write(v.X);
+            bw.Write(v.Y);
+            bw.Write(v.Z);
+            bw.Write(v.W);
+        }
+
+        private static System.Numerics.Vector4 ReadVec4(BinaryReader br)
+            => new(br.ReadSingle(), br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+
+        private static void WriteMat4(BinaryWriter bw, System.Numerics.Matrix4x4 m)
+        {
+            bw.Write(m.M11); bw.Write(m.M12); bw.Write(m.M13); bw.Write(m.M14);
+            bw.Write(m.M21); bw.Write(m.M22); bw.Write(m.M23); bw.Write(m.M24);
+            bw.Write(m.M31); bw.Write(m.M32); bw.Write(m.M33); bw.Write(m.M34);
+            bw.Write(m.M41); bw.Write(m.M42); bw.Write(m.M43); bw.Write(m.M44);
+        }
+
+        private static System.Numerics.Matrix4x4 ReadMat4(BinaryReader br)
+            => new(
+                br.ReadSingle(), br.ReadSingle(), br.ReadSingle(), br.ReadSingle(),
+                br.ReadSingle(), br.ReadSingle(), br.ReadSingle(), br.ReadSingle(),
+                br.ReadSingle(), br.ReadSingle(), br.ReadSingle(), br.ReadSingle(),
+                br.ReadSingle(), br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+    }
+}

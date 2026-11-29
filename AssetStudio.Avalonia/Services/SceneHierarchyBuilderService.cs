@@ -56,6 +56,302 @@ namespace AssetStudio.Avalonia.Services
             };
         }
 
+        /// <summary>
+        /// Minimal object type set required to build the Scene Hierarchy tree (skips tens of thousands
+        /// of MonoBehaviour / MonoScript / Camera / Light / Animator objects until a node is inspected).
+        /// </summary>
+        public static HashSet<ClassIDType> GetFastSceneHierarchyObjectTypes()
+        {
+            return new HashSet<ClassIDType>
+            {
+                ClassIDType.GameObject,
+                ClassIDType.Transform,
+                ClassIDType.RectTransform,
+                ClassIDType.MeshFilter,
+                ClassIDType.MeshRenderer,
+                ClassIDType.SkinnedMeshRenderer
+            };
+        }
+
+        /// <summary>
+        /// Fast-path materialization for Scene Hierarchy expansion: avoids per-object string UniqueID /
+        /// ProjectIndex / LRU bookkeeping for tens of thousands of Transforms and GameObjects, and links
+        /// components in a single O(N) pass.
+        /// </summary>
+        public static void MaterializeSceneHierarchyObjectsFast(
+            AssetsManager assetsManager,
+            SerializedFile sourceFile,
+            HashSet<ClassIDType> objectTypes,
+            CancellationToken cancellationToken = default)
+        {
+            if (sourceFile?.reader == null || sourceFile.m_Objects == null || sourceFile.m_Objects.Count == 0)
+            {
+                return;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            FileReader? localReader = null;
+            List<GameObject>? newlyMaterializedGameObjects = null;
+            try
+            {
+                var infos = sourceFile.m_Objects;
+                for (var i = 0; i < infos.Count; i++)
+                {
+                    if ((i & 255) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    var objectInfo = infos[i];
+                    if (objectInfo == null)
+                    {
+                        continue;
+                    }
+
+                    var classId = ClassIDTypeHelper.FromClassId(objectInfo.classID);
+                    if (!objectTypes.Contains(classId))
+                    {
+                        continue;
+                    }
+
+                    if (sourceFile.TryGetObject(objectInfo.m_PathID, out var existing) && existing != null)
+                    {
+                        continue;
+                    }
+
+                    localReader ??= sourceFile.reader.Clone();
+                    try
+                    {
+                        var objectReader = new ObjectReader(localReader, sourceFile, objectInfo);
+                        var obj = AssetsManager.CreateObjectFromReader(objectReader);
+                        sourceFile.AddObject(obj);
+                        if (obj is GameObject go)
+                        {
+                            newlyMaterializedGameObjects ??= new List<GameObject>();
+                            newlyMaterializedGameObjects.Add(go);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warning($"Scene hierarchy skipped object {classId} PathID={objectInfo.m_PathID} in '{sourceFile.fileName}': {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                localReader?.Dispose();
+            }
+
+            if (objectTypes.Contains(ClassIDType.GameObject))
+            {
+                if (newlyMaterializedGameObjects != null)
+                {
+                    for (var i = 0; i < newlyMaterializedGameObjects.Count; i++)
+                    {
+                        SceneGlbExportService.EnsureGameObjectComponentsLinked(newlyMaterializedGameObjects[i]);
+                    }
+                }
+                else if (sourceFile.Objects != null)
+                {
+                    AssetStudio.Object[] objs;
+                    lock (sourceFile)
+                    {
+                        objs = sourceFile.Objects.ToArray();
+                    }
+                    for (var i = 0; i < objs.Length; i++)
+                    {
+                        if (objs[i] is GameObject go)
+                        {
+                            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Ensures the scene's serialized files are loaded and materialized for full-scene 3D preview
+        /// or export (used when the tree was expanded from persistent SQLite cache without loading bundles yet).
+        /// </summary>
+        public static List<SerializedFile> EnsureSceneFilesMaterializedFor3D(
+            AssetsManager assetsManager,
+            LazySceneDescriptor descriptor,
+            Func<string, string?>? resolveSourcePathByFileName = null,
+            Action<string>? beforeLoadFile = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(assetsManager);
+            ArgumentNullException.ThrowIfNull(descriptor);
+
+            var sceneFiles = EnsureSceneSerializedFilesLoaded(
+                assetsManager,
+                descriptor,
+                resolveSourcePathByFileName,
+                beforeLoadFile,
+                cancellationToken);
+
+            var types = GetFastSceneHierarchyObjectTypes();
+            types.Add(ClassIDType.LODGroup);
+            types.Add(ClassIDType.BoxCollider);
+            types.Add(ClassIDType.SphereCollider);
+            types.Add(ClassIDType.CapsuleCollider);
+            types.Add(ClassIDType.MeshCollider);
+
+            for (var i = 0; i < sceneFiles.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                MaterializeSceneHierarchyObjectsFast(assetsManager, sceneFiles[i], types, cancellationToken);
+            }
+
+            return sceneFiles;
+        }
+
+        /// <summary>
+        /// Lazily hydrates a single cached <see cref="GameObjectNode"/> (and its immediate components)
+        /// when the user selects it in the Inspector without forcing full-scene deserialization.
+        /// </summary>
+        public static GameObject? TryHydrateCachedGameObjectNode(
+            AssetsManager assetsManager,
+            GameObjectNode node,
+            Func<string, string?>? resolveSourcePathByFileName = null,
+            Action<string>? beforeLoadFile = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (node == null)
+            {
+                return null;
+            }
+
+            if (node.GameObject != null)
+            {
+                return node.GameObject;
+            }
+
+            if (node.CachedGameObjectPathId == 0)
+            {
+                return null;
+            }
+
+            var sceneRoot = SceneGlbExportService.FindSceneRootNode(node);
+            var sfName = !string.IsNullOrWhiteSpace(node.CachedSerializedFileName)
+                ? node.CachedSerializedFileName
+                : sceneRoot.LazyScene?.SerializedFileName;
+
+            SerializedFile? targetSf = null;
+            if (!string.IsNullOrWhiteSpace(sfName)
+                && assetsManager.TryFindSerializedFile(sfName, null, out var alreadyLoaded)
+                && alreadyLoaded != null)
+            {
+                targetSf = alreadyLoaded;
+            }
+            else if (sceneRoot.LazyScene != null)
+            {
+                var loadedFiles = EnsureSceneSerializedFilesLoaded(
+                    assetsManager,
+                    sceneRoot.LazyScene,
+                    resolveSourcePathByFileName,
+                    beforeLoadFile,
+                    cancellationToken);
+                targetSf = !string.IsNullOrWhiteSpace(sfName)
+                    ? loadedFiles.FirstOrDefault(sf => string.Equals(sf.fileName, sfName, StringComparison.OrdinalIgnoreCase)) ?? loadedFiles.FirstOrDefault()
+                    : loadedFiles.FirstOrDefault();
+            }
+
+            if (targetSf == null)
+            {
+                return null;
+            }
+
+            if (targetSf.TryGetObject(node.CachedGameObjectPathId, out var existingObj) && existingObj is GameObject existingGo)
+            {
+                SceneGlbExportService.EnsureGameObjectComponentsLinked(existingGo);
+                node.GameObject = existingGo;
+                return existingGo;
+            }
+
+            if (targetSf.reader == null || targetSf.m_Objects == null)
+            {
+                return null;
+            }
+
+            ObjectInfo? goInfo = null;
+            for (var i = 0; i < targetSf.m_Objects.Count; i++)
+            {
+                var candidate = targetSf.m_Objects[i];
+                if (candidate != null && candidate.m_PathID == node.CachedGameObjectPathId)
+                {
+                    goInfo = candidate;
+                    break;
+                }
+            }
+
+            if (goInfo == null)
+            {
+                return null;
+            }
+
+            using var localReader = targetSf.reader.Clone();
+            var goReader = new ObjectReader(localReader, targetSf, goInfo);
+            if (AssetsManager.CreateObjectFromReader(goReader) is not GameObject materializedGo)
+            {
+                return null;
+            }
+
+            targetSf.AddObject(materializedGo);
+
+            // Hydrate immediate same-file components (Transform, Renderers, Colliders, etc.) so Inspector is complete.
+            if (materializedGo.m_Components is { Length: > 0 })
+            {
+                Dictionary<long, ObjectInfo>? infoByPathId = null;
+                for (var c = 0; c < materializedGo.m_Components.Length; c++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var compPtr = materializedGo.m_Components[c];
+                    if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
+                    {
+                        continue;
+                    }
+
+                    if (targetSf.TryGetObject(compPtr.m_PathID, out var existingComp) && existingComp != null)
+                    {
+                        continue;
+                    }
+
+                    if (infoByPathId == null)
+                    {
+                        infoByPathId = new Dictionary<long, ObjectInfo>(targetSf.m_Objects.Count);
+                        for (var k = 0; k < targetSf.m_Objects.Count; k++)
+                        {
+                            var oi = targetSf.m_Objects[k];
+                            if (oi != null)
+                            {
+                                infoByPathId.TryAdd(oi.m_PathID, oi);
+                            }
+                        }
+                    }
+
+                    if (infoByPathId.TryGetValue(compPtr.m_PathID, out var compInfo))
+                    {
+                        try
+                        {
+                            var compReader = new ObjectReader(localReader, targetSf, compInfo);
+                            var compObj = AssetsManager.CreateObjectFromReader(compReader);
+                            targetSf.AddObject(compObj);
+                        }
+                        catch
+                        {
+                            // Best-effort single component hydration for inspector
+                        }
+                    }
+                }
+            }
+
+            SceneGlbExportService.EnsureGameObjectComponentsLinked(materializedGo);
+            node.GameObject = materializedGo;
+            return materializedGo;
+        }
+
         public static List<LazySceneDescriptor> BuildLazySceneDescriptors(
             IReadOnlyList<IndexedSceneRecord>? discoveredScenes,
             IReadOnlyList<IndexedSceneRecord>? sqliteIndexedScenes = null,
@@ -263,11 +559,15 @@ namespace AssetStudio.Avalonia.Services
                     };
                 }
 
-                var hierarchyTypes = GetSceneHierarchyObjectTypes();
+                var needsCompanionScripts = descriptor.CompanionStageFiles is { Count: > 0 }
+                    || customCompanionFieldProvider != null;
+                var hierarchyTypes = needsCompanionScripts
+                    ? GetSceneHierarchyObjectTypes()
+                    : GetFastSceneHierarchyObjectTypes();
                 for (var i = 0; i < sceneFiles.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    SceneGlbExportService.MaterializeSceneObjectsForFile(
+                    MaterializeSceneHierarchyObjectsFast(
                         assetsManager,
                         sceneFiles[i],
                         hierarchyTypes,
@@ -290,7 +590,7 @@ namespace AssetStudio.Avalonia.Services
                     foreach (var sibling in siblingFiles)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        SceneGlbExportService.MaterializeSceneObjectsForFile(
+                        MaterializeSceneHierarchyObjectsFast(
                             assetsManager,
                             sibling,
                             hierarchyTypes,
@@ -397,36 +697,115 @@ namespace AssetStudio.Avalonia.Services
             var localGameObjectCount = 0;
             var localRendererCount = 0;
 
-            var nodeByGameObject = new Dictionary<GameObject, GameObjectNode>();
-            var visited = new HashSet<GameObject>();
+            var estimatedNodes = Math.Max(rootGameObjects.Count * 4, 64);
+            var firstSf = rootGameObjects[0]?.assetsFile;
+            if (firstSf?.Objects != null)
+            {
+                estimatedNodes = Math.Max(estimatedNodes, firstSf.Objects.Count / 3);
+            }
+
+            var nodeByGameObject = new Dictionary<GameObject, GameObjectNode>(estimatedNodes, ReferenceEqualityComparer.Instance);
+            var visited = new HashSet<GameObject>(estimatedNodes, ReferenceEqualityComparer.Instance);
             var rootNodes = new List<GameObjectNode>(rootGameObjects.Count);
+
+            // O(N) one-time lazy fallback index per SerializedFile for synthetic/partially-linked files
+            // where only Transform.m_Father was populated (eliminates O(N^2) per-leaf full-file scans!).
+            Dictionary<SerializedFile, Dictionary<Transform, List<GameObject>>?>? fallbackByFile = null;
+            var childScratch = new List<GameObject>(16);
+            var childSeenScratch = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+            var createdChildrenScratch = new List<(GameObject ChildGo, GameObjectNode ChildNode)>(16);
+            var stack = new Stack<(GameObject Go, GameObjectNode Node)>(Math.Min(estimatedNodes, 1024));
+
+            Dictionary<Transform, List<GameObject>>? GetFallbackChildrenMap(SerializedFile sf)
+            {
+                fallbackByFile ??= new Dictionary<SerializedFile, Dictionary<Transform, List<GameObject>>?>(ReferenceEqualityComparer.Instance);
+                if (fallbackByFile.TryGetValue(sf, out var cachedMap))
+                {
+                    return cachedMap;
+                }
+
+                Dictionary<Transform, List<GameObject>>? map = null;
+                if (sf.Objects != null && sf.Objects.Count > 0)
+                {
+                    AssetStudio.Object[] objs;
+                    lock (sf)
+                    {
+                        objs = sf.Objects.ToArray();
+                    }
+
+                    for (var i = 0; i < objs.Length; i++)
+                    {
+                        if (objs[i] is not GameObject candidate)
+                        {
+                            continue;
+                        }
+
+                        var candTr = candidate.m_Transform;
+                        if (candTr == null)
+                        {
+                            SceneGlbExportService.EnsureGameObjectComponentsLinked(candidate);
+                            candTr = candidate.m_Transform;
+                        }
+
+                        if (candTr?.m_Father == null || candTr.m_Father.IsNull)
+                        {
+                            continue;
+                        }
+
+                        if (!candTr.m_Father.TryGet(out var fatherTr) || fatherTr == null)
+                        {
+                            continue;
+                        }
+
+                        // Only index orphans whose father lacks populated m_Children; normal Unity scenes allocate ZERO buckets!
+                        if (fatherTr.m_Children is { Length: > 0 })
+                        {
+                            continue;
+                        }
+
+                        map ??= new Dictionary<Transform, List<GameObject>>(ReferenceEqualityComparer.Instance);
+                        if (!map.TryGetValue(fatherTr, out var list))
+                        {
+                            list = new List<GameObject>(4);
+                            map[fatherTr] = list;
+                        }
+                        list.Add(candidate);
+                    }
+                }
+
+                fallbackByFile[sf] = map;
+                return map;
+            }
 
             GameObjectNode BuildSubtreeIterative(GameObject rootGo, string? rootSubtitle = null)
             {
                 var rootNode = CreateNodeForGameObject(rootGo, rootSubtitle);
-                var stack = new Stack<(GameObject Go, GameObjectNode Node)>();
                 stack.Push((rootGo, rootNode));
 
                 while (stack.Count > 0)
                 {
                     var (go, node) = stack.Pop();
-                    SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+                    if (go.m_Transform == null || (go.m_MeshRenderer == null && go.m_SkinnedMeshRenderer == null && go.m_Components is { Length: > 1 }))
+                    {
+                        SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+                    }
 
                     if (go.m_MeshRenderer != null || go.m_SkinnedMeshRenderer != null)
                     {
                         localRendererCount++;
                     }
 
-                    var childGameObjects = CollectOrderedChildGameObjects(go);
-                    if (childGameObjects.Count == 0)
+                    childScratch.Clear();
+                    CollectOrderedChildGameObjectsFast(go, childScratch, childSeenScratch, GetFallbackChildrenMap);
+                    if (childScratch.Count == 0)
                     {
                         continue;
                     }
 
-                    var createdChildren = new List<(GameObject ChildGo, GameObjectNode ChildNode)>(childGameObjects.Count);
-                    for (var i = 0; i < childGameObjects.Count; i++)
+                    createdChildrenScratch.Clear();
+                    for (var i = 0; i < childScratch.Count; i++)
                     {
-                        var childGo = childGameObjects[i];
+                        var childGo = childScratch[i];
                         if (childGo == null || !visited.Add(childGo))
                         {
                             continue;
@@ -434,12 +813,12 @@ namespace AssetStudio.Avalonia.Services
 
                         var childNode = CreateNodeForGameObject(childGo);
                         node.AddChild(childNode);
-                        createdChildren.Add((childGo, childNode));
+                        createdChildrenScratch.Add((childGo, childNode));
                     }
 
-                    for (var i = createdChildren.Count - 1; i >= 0; i--)
+                    for (var i = createdChildrenScratch.Count - 1; i >= 0; i--)
                     {
-                        stack.Push(createdChildren[i]);
+                        stack.Push(createdChildrenScratch[i]);
                     }
                 }
 
@@ -457,7 +836,9 @@ namespace AssetStudio.Avalonia.Services
                 {
                     Name = displayName,
                     GameObject = go,
-                    Subtitle = subtitle
+                    Subtitle = subtitle,
+                    CachedGameObjectPathId = go.m_PathID,
+                    CachedSerializedFileName = go.assetsFile?.fileName
                 };
                 nodeByGameObject.TryAdd(go, node);
                 return node;
@@ -527,21 +908,25 @@ namespace AssetStudio.Avalonia.Services
             return rootNodes;
         }
 
-        private static List<GameObject> CollectOrderedChildGameObjects(GameObject parentGo)
+        private static void CollectOrderedChildGameObjectsFast(
+            GameObject parentGo,
+            List<GameObject> result,
+            HashSet<GameObject> seen,
+            Func<SerializedFile, Dictionary<Transform, List<GameObject>>?> getFallbackMap)
         {
-            var result = new List<GameObject>();
             var transform = parentGo.m_Transform;
             if (transform == null)
             {
-                return result;
+                return;
             }
 
-            var seen = new HashSet<GameObject>();
             if (transform.m_Children is { Length: > 0 })
             {
-                for (var i = 0; i < transform.m_Children.Length; i++)
+                seen.Clear();
+                var children = transform.m_Children;
+                for (var i = 0; i < children.Length; i++)
                 {
-                    var childPtr = transform.m_Children[i];
+                    var childPtr = children[i];
                     if (childPtr == null || childPtr.IsNull)
                     {
                         continue;
@@ -565,38 +950,32 @@ namespace AssetStudio.Avalonia.Services
 
                 if (result.Count > 0)
                 {
-                    return result;
+                    return;
                 }
             }
 
-            // Fallback: handle synthetic or partially-linked files where only Transform.m_Father was populated.
+            // O(1) fallback lookup using pre-indexed per-file m_Father map (built at most once per SerializedFile).
             var sf = parentGo.assetsFile;
-            if (sf?.Objects == null)
+            if (sf == null)
             {
-                return result;
+                return;
             }
 
-            AssetStudio.Object[] objs;
-            lock (sf)
+            var fallbackMap = getFallbackMap(sf);
+            if (fallbackMap == null || !fallbackMap.TryGetValue(transform, out var orphanChildren))
             {
-                objs = sf.Objects.ToArray();
+                return;
             }
 
-            for (var i = 0; i < objs.Length; i++)
+            seen.Clear();
+            for (var i = 0; i < orphanChildren.Count; i++)
             {
-                if (objs[i] is GameObject candidate
-                    && !ReferenceEquals(candidate, parentGo)
-                    && candidate.m_Transform?.m_Father != null
-                    && !candidate.m_Transform.m_Father.IsNull
-                    && candidate.m_Transform.m_Father.TryGet(out var fatherTr)
-                    && ReferenceEquals(fatherTr, transform)
-                    && seen.Add(candidate))
+                var candidate = orphanChildren[i];
+                if (!ReferenceEquals(candidate, parentGo) && seen.Add(candidate))
                 {
                     result.Add(candidate);
                 }
             }
-
-            return result;
         }
 
         private static List<SerializedFile> EnsureSceneSerializedFilesLoaded(
