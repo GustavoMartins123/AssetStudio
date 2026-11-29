@@ -4,6 +4,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Enumeration;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
@@ -64,7 +65,7 @@ namespace AssetStudio
         public static string GetUserDecryptionPluginsDirectory()
             => Path.Combine(GetUserDataDirectory(), "Plugins", "Decryption");
 
-        private static string GetUserDataDirectory()
+        public static string GetUserDataDirectory()
         {
             string? overrideDirectory = Environment.GetEnvironmentVariable(UserDataDirectoryVariable);
             return string.IsNullOrWhiteSpace(overrideDirectory)
@@ -749,6 +750,207 @@ namespace AssetStudio
             {
                 return false;
             }
+        }
+
+        public static bool TryFindMatchingProfile(
+            string filePath,
+            out DecryptionProfile? matchedProfile,
+            out string? appliedProviderId)
+        {
+            matchedProfile = null;
+            appliedProviderId = null;
+
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            {
+                return false;
+            }
+
+            try
+            {
+                string? providerId;
+                using (var probeFs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (probeFs.Length < 20)
+                    {
+                        return false;
+                    }
+
+                    Stream? resolved = CheckAndDecryptStream(probeFs, filePath, out providerId, out _);
+                    if (resolved != null && !ReferenceEquals(resolved, probeFs))
+                    {
+                        resolved.Dispose();
+                    }
+                }
+
+                appliedProviderId = providerId;
+                if (string.IsNullOrEmpty(providerId))
+                {
+                    return false;
+                }
+
+                if (string.Equals(providerId, "Block512Catalog", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? token = TryResolveBlock512Token(filePath);
+                    if (string.IsNullOrWhiteSpace(token))
+                    {
+                        return false;
+                    }
+
+                    var synthesized = new DecryptionProfile
+                    {
+                        Id = "block512-catalog",
+                        Description = "Synthesized from Block512 Addressables catalog",
+                        Enabled = true,
+                        Algorithm = "chacha-512b-xor",
+                        Block512Token = token,
+                        ValidateUnityHeader = true
+                    };
+
+                    if (TryTestProfileOnFile(synthesized, filePath, out _))
+                    {
+                        matchedProfile = synthesized;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (!string.Equals(providerId, "DeclarativeProfile", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                var profiles = GetProfilesSnapshot();
+                if (profiles.Count == 0)
+                {
+                    return false;
+                }
+
+                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length < 20)
+                {
+                    return false;
+                }
+
+                int probeSize = (int)Math.Min(UnityHeaderProbe.DefaultProbeBufferSize, fs.Length);
+                byte[] headerBuffer = new byte[probeSize];
+                int read = 0;
+                while (read < probeSize)
+                {
+                    int n = fs.Read(headerBuffer, read, probeSize - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                fs.Position = 0;
+
+                ReadOnlySpan<byte> initialHeader = headerBuffer.AsSpan(0, read);
+                bool alreadyPlaintextUnity = UnityHeaderProbe.TryParseUnityBundleHeader(initialHeader, 0, fs.Length, out _, out _, out _, out _)
+                    || UnityHeaderProbe.IsSerializedFileHeader(initialHeader, fs.Length);
+
+                string fileName = Path.GetFileName(filePath);
+                string normalizedPath = filePath.Replace('\\', '/');
+
+                for (int i = 0; i < profiles.Count; i++)
+                {
+                    var profile = profiles[i];
+                    if (!profile.Enabled)
+                    {
+                        continue;
+                    }
+
+                    if (profile.ValidateUnityHeader && alreadyPlaintextUnity)
+                    {
+                        continue;
+                    }
+
+                    if (!MatchesProfileCriteria(profile, fileName, normalizedPath, initialHeader, fs.Length))
+                    {
+                        continue;
+                    }
+
+                    fs.Position = 0;
+                    if (DeclarativeProfileTransformProvider.TryTestProfileOnStream(profile, fs, filePath, out _))
+                    {
+                        matchedProfile = profile.Clone();
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool MatchesProfileCriteria(
+            DecryptionProfile profile,
+            string fileName,
+            string normalizedPath,
+            ReadOnlySpan<byte> initialHeader,
+            long streamLength)
+        {
+            if (profile.SkipBytes < 0 || profile.SkipBytes >= streamLength)
+            {
+                return false;
+            }
+
+            if (profile.MinFileSize > 0 && streamLength < profile.MinFileSize)
+            {
+                return false;
+            }
+
+            if (profile.SizeMultiple > 1 && ((streamLength - profile.SkipBytes) % profile.SizeMultiple) != 0)
+            {
+                return false;
+            }
+
+            bool hasMatcher = profile.ValidateUnityHeader;
+
+            if (!string.IsNullOrWhiteSpace(profile.FileNamePattern))
+            {
+                hasMatcher = true;
+                if (!MatchesAnyWildcardPattern(fileName, profile.FileNamePattern!))
+                {
+                    return false;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile.PathPattern))
+            {
+                hasMatcher = true;
+                if (!MatchesAnyWildcardPattern(normalizedPath, profile.PathPattern!))
+                {
+                    return false;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(profile.MagicHex))
+            {
+                hasMatcher = true;
+                byte[]? magic = DeclarativeProfileTransformProvider.TryParseHexBytes(profile.MagicHex);
+                if (magic == null || magic.Length == 0 || !UnityHeaderProbe.MatchesAt(initialHeader, profile.MagicOffset, magic))
+                {
+                    return false;
+                }
+            }
+
+            return hasMatcher;
+        }
+
+        private static bool MatchesAnyWildcardPattern(string text, string patternList)
+        {
+            var parts = patternList.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                var p = parts[i].Trim();
+                if (p.Length > 0 && FileSystemName.MatchesSimpleExpression(p, text, ignoreCase: true))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static string? TryResolveBlock512Token(string? filePath, string? explicitCatalogPath = null)
