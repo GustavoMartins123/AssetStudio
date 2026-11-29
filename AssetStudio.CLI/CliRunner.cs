@@ -125,6 +125,9 @@ namespace AssetStudio.CLI
             if (string.Equals(command, "edit-animation", StringComparison.OrdinalIgnoreCase))
                 return CliModdingPhase23.RunEditAnimation(subArgs, stdout, stderr, cancellationToken);
 
+            if (string.Equals(command, "edit-batch", StringComparison.OrdinalIgnoreCase))
+                return CliBatchEditing.Run(subArgs, stdout, stderr, cancellationToken);
+
             if (string.Equals(command, "mod-pack", StringComparison.OrdinalIgnoreCase))
                 return CliModdingPhase23.RunModPack(subArgs, stdout, stderr, cancellationToken);
 
@@ -1597,6 +1600,7 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.EditMaterialUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.EditAudioUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.EditAnimationUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliBatchEditing.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModPackUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModValidateUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModApplyUsage}");
