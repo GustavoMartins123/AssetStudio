@@ -40,58 +40,162 @@ layout(location = 6) in vec4 iModelCol2;
 layout(location = 7) in vec4 iModelCol3;
 layout(location = 8) in vec4 iTint;
 layout(location = 9) in vec4 iUvScaleOffset;
+layout(location = 10) in vec4 iPbrParams;
+layout(location = 11) in vec4 iEmissionAndMode;
 uniform mat4 viewMatrix;
 uniform mat4 projMatrix;
-out vec3 vWorldNormal;
+out vec3 vViewPos;
+out vec3 vViewNormal;
 out vec2 vTexCoord;
 out vec4 vTint;
 out vec4 vUvScaleOffset;
+out vec4 vPbrParams;
+out vec4 vEmissionAndMode;
 void main()
 {
 	mat4 modelMat = mat4(iModelCol0, iModelCol1, iModelCol2, iModelCol3);
-	gl_Position = projMatrix * viewMatrix * modelMat * vec4(vertexPosition, 1.0);
-	vec3 wn = mat3(modelMat) * normalDirection;
-	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+	vec4 mvPos = viewMatrix * modelMat * vec4(vertexPosition, 1.0);
+	gl_Position = projMatrix * mvPos;
+	vViewPos = mvPos.xyz;
+	vec3 vn = mat3(viewMatrix) * (mat3(modelMat) * normalDirection);
+	vViewNormal = length(vn) > 1e-5 ? normalize(vn) : vec3(0.0, 1.0, 0.0);
 	vTexCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y);
 	vTint = iTint;
 	vUvScaleOffset = iUvScaleOffset;
+	vPbrParams = iPbrParams;
+	vEmissionAndMode = iEmissionAndMode;
 }";
 
         private const string fsSceneInstancedSource = @"
-in vec3 vWorldNormal;
+in vec3 vViewPos;
+in vec3 vViewNormal;
 in vec2 vTexCoord;
 in vec4 vTint;
 in vec4 vUvScaleOffset;
+in vec4 vPbrParams;
+in vec4 vEmissionAndMode;
 uniform sampler2D uMainTex;
 uniform int uHasTexture;
 uniform int uAlphaTest;
 layout(location = 0) out vec4 outputColor;
+
+const float SCENE_PI = 3.14159265359;
+
+vec3 sceneSrgbToLinear(vec3 c)
+{
+	return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 sceneLinearToSrgb(vec3 c)
+{
+	return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+vec3 sceneAcesToneMap(vec3 x)
+{
+	return clamp((x * (2.51 * x + 0.03)) / max(x * (2.43 * x + 0.59) + 0.14, vec3(1e-5)), 0.0, 1.0);
+}
+
+float sceneDistGgx(float ndoth, float roughness)
+{
+	float a = roughness * roughness;
+	float a2 = a * a;
+	float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+	return a2 / max(SCENE_PI * d * d, 1e-6);
+}
+
+float sceneGeomSmith(float ndotv, float ndotl, float roughness)
+{
+	float r = roughness + 1.0;
+	float k = (r * r) * 0.125;
+	float gv = ndotv / max(ndotv * (1.0 - k) + k, 1e-5);
+	float gl = ndotl / max(ndotl * (1.0 - k) + k, 1e-5);
+	return gv * gl;
+}
+
+vec3 sceneEvalLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 kdBase, vec3 f0, float roughness)
+{
+	float ndotl = max(dot(N, L), 0.0);
+	if (ndotl <= 1e-5) return vec3(0.0);
+	float ndotv = max(dot(N, V), 0.001);
+	vec3 H = normalize(V + L);
+	float ndoth = max(dot(N, H), 0.0);
+	float vdoth = max(dot(V, H), 0.0);
+	float D = sceneDistGgx(ndoth, roughness);
+	float G = sceneGeomSmith(ndotv, ndotl, roughness);
+	vec3 F = f0 + (1.0 - f0) * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
+	vec3 spec = (D * G * F) / max(4.0 * ndotv * ndotl, 0.0001);
+	vec3 diff = (vec3(1.0) - F) * kdBase / SCENE_PI;
+	return (diff + spec) * radiance * ndotl;
+}
+
 void main()
 {
-	vec4 texColor = vec4(1.0);
+	vec3 albedo = sceneSrgbToLinear(vTint.rgb);
+	float alpha = vTint.a;
 	if (uHasTexture == 1)
 	{
 		vec2 uv = vec2(
 			vTexCoord.x * vUvScaleOffset.x + vUvScaleOffset.z,
 			1.0 - ((1.0 - vTexCoord.y) * vUvScaleOffset.y + vUvScaleOffset.w));
-		texColor = texture(uMainTex, uv);
-		if (uAlphaTest == 1 && texColor.a < 0.08)
+		vec4 texColor = texture(uMainTex, uv);
+		albedo *= sceneSrgbToLinear(texColor.rgb);
+		alpha *= texColor.a;
+	}
+
+	float metallic = clamp(vPbrParams.x, 0.0, 1.0);
+	float roughness = clamp(vPbrParams.y, 0.08, 1.0);
+	float alphaCutoff = clamp(vPbrParams.z, 0.02, 0.98);
+	int isUnlit = vPbrParams.w > 0.5 ? 1 : 0;
+	int alphaMode = int(vEmissionAndMode.w + 0.5);
+
+	float outAlpha = 1.0;
+	if (alphaMode == 1 || (uAlphaTest == 1 && alphaMode == 0))
+	{
+		if (alpha < alphaCutoff)
 		{
 			discard;
 		}
+		outAlpha = 1.0;
 	}
-	vec3 unitNormal = normalize(vWorldNormal);
+	else if (alphaMode == 2 || vTint.a < 0.99)
+	{
+		outAlpha = clamp(alpha, 0.0, 1.0);
+		if (outAlpha < 0.01) discard;
+	}
+
+	vec3 emission = max(vEmissionAndMode.rgb, vec3(0.0));
+	if (isUnlit == 1)
+	{
+		vec3 unlit = albedo + emission;
+		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? sceneAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
+		outputColor = vec4(sceneLinearToSrgb(mappedUnlit), outAlpha);
+		return;
+	}
+
+	vec3 N = normalize(vViewNormal);
 	if (!gl_FrontFacing)
-		unitNormal = -unitNormal;
-	float keyLight = max(dot(unitNormal, normalize(vec3(0.55, 0.72, 0.42))), 0.0);
-	float fillLight = max(dot(unitNormal, normalize(vec3(-0.60, 0.35, -0.50))), 0.0);
-	float hemi = 0.5 + 0.5 * unitNormal.y;
-	vec3 ambient = mix(vec3(0.28, 0.30, 0.34), vec3(0.42, 0.45, 0.50), hemi);
-	vec3 light = ambient + keyLight * vec3(0.52, 0.50, 0.48) + fillLight * vec3(0.16, 0.19, 0.24);
-	vec3 lit = texColor.rgb * vTint.rgb * light;
-	vec3 mapped = lit / (vec3(1.0) + max(lit - vec3(0.92), vec3(0.0)) * 0.55);
-	float outAlpha = vTint.a * (uHasTexture == 1 ? texColor.a : 1.0);
-	outputColor = vec4(clamp(mapped, 0.0, 1.0), outAlpha);
+		N = -N;
+	vec3 V = length(vViewPos) > 1e-5 ? normalize(-vViewPos) : vec3(0.0, 0.0, 1.0);
+	vec3 f0 = mix(vec3(0.04), albedo, metallic);
+	vec3 kdBase = albedo * (1.0 - metallic);
+
+	vec3 direct = sceneEvalLight(N, V, normalize(vec3(0.55, 0.65, 0.72)), vec3(2.2, 2.15, 2.05), kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, normalize(vec3(-0.65, 0.25, 0.55)), vec3(0.55, 0.62, 0.72), kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, normalize(vec3(-0.35, 0.55, -0.75)), vec3(0.65, 0.70, 0.82), kdBase, f0, roughness);
+
+	float ndotv = max(dot(N, V), 0.001);
+	float hemi = N.y * 0.5 + 0.5;
+	vec3 envDiff = mix(vec3(0.24, 0.24, 0.26), vec3(0.42, 0.48, 0.58), hemi);
+	vec3 R = reflect(-V, N);
+	float reflHemi = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+	vec3 envSpec = mix(vec3(0.16, 0.17, 0.20), vec3(0.70, 0.78, 0.90), reflHemi) * mix(1.0, 0.35, roughness);
+	float fresnelPow = pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
+	vec3 fIbl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * fresnelPow;
+	vec3 ambient = (vec3(1.0) - fIbl) * kdBase * envDiff + fIbl * envSpec;
+
+	vec3 hdr = ambient + direct + emission;
+	outputColor = vec4(sceneLinearToSrgb(sceneAcesToneMap(hdr)), outAlpha);
 }";
 
         private const string fsSource = @"

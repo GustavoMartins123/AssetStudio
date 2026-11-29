@@ -55,6 +55,12 @@ namespace AssetStudio.Avalonia
         public bool IsCollider { get; init; }
         public bool IsTrigger { get; init; }
         public bool PreserveAlpha { get; init; }
+        public float Metallic { get; init; }
+        public float Roughness { get; init; } = 0.65f;
+        public float AlphaCutoff { get; init; } = 0.5f;
+        public int AlphaMode { get; init; }
+        public bool IsUnlit { get; init; }
+        public System.Numerics.Vector3 EmissionColor { get; init; }
         public ColliderKind? ColliderKind { get; init; }
         public System.Numerics.Matrix4x4 WorldMatrix { get; init; }
         public System.Numerics.Vector3 WorldMin { get; init; }
@@ -83,9 +89,9 @@ namespace AssetStudio.Avalonia
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 2;
+        internal const int Scene3DLayoutCacheFormatVersion = 3;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
-        private const int Scene3DLayoutMagic = 0x32443353; // "S3D2"
+        private const int Scene3DLayoutMagic = 0x33443353; // "S3D3"
 
         private const byte HierarchyNodeFlagInactive = 1 << 0;
         private const byte HierarchyNodeFlagHasRenderer = 1 << 1;
@@ -96,6 +102,7 @@ namespace AssetStudio.Avalonia
         private const byte Scene3DItemFlagTrigger = 1 << 2;
         private const byte Scene3DItemFlagHasColliderKind = 1 << 3;
         private const byte Scene3DItemFlagPreserveAlpha = 1 << 4;
+        private const byte Scene3DItemFlagIsUnlit = 1 << 5;
 
         public static string BuildSceneCacheKey(LazySceneDescriptor descriptor)
         {
@@ -744,7 +751,9 @@ namespace AssetStudio.Avalonia
                     if (item.IsTrigger) itemFlags |= Scene3DItemFlagTrigger;
                     if (item.ColliderKind.HasValue) itemFlags |= Scene3DItemFlagHasColliderKind;
                     if (item.PreserveAlpha) itemFlags |= Scene3DItemFlagPreserveAlpha;
+                    if (item.IsUnlit) itemFlags |= Scene3DItemFlagIsUnlit;
                     bw.Write(itemFlags);
+                    bw.Write((byte)Math.Clamp(item.AlphaMode, 0, 2));
                     if (item.ColliderKind.HasValue)
                     {
                         bw.Write((byte)item.ColliderKind.Value);
@@ -755,6 +764,10 @@ namespace AssetStudio.Avalonia
                     WriteVec3(bw, item.WorldMax);
                     WriteVec4(bw, item.Tint);
                     WriteVec4(bw, item.UvScaleOffset);
+                    bw.Write(item.Metallic);
+                    bw.Write(item.Roughness);
+                    bw.Write(item.AlphaCutoff);
+                    WriteVec3(bw, item.EmissionColor);
                     bw.Write(item.GameObjectPathId);
                     bw.Write(InternFileName(item.SourceFileName));
                 }
@@ -902,6 +915,7 @@ namespace AssetStudio.Avalonia
                 string name = br.ReadString();
                 int layer = br.ReadByte();
                 byte flags = br.ReadByte();
+                int alphaMode = br.ReadByte();
                 ColliderKind? colKind = (flags & Scene3DItemFlagHasColliderKind) != 0
                     ? (ColliderKind)br.ReadByte()
                     : null;
@@ -910,6 +924,10 @@ namespace AssetStudio.Avalonia
                 var worldMax = ReadVec3(br);
                 var tint = ReadVec4(br);
                 var uvScaleOffset = ReadVec4(br);
+                float metallic = br.ReadSingle();
+                float roughness = br.ReadSingle();
+                float alphaCutoff = br.ReadSingle();
+                var emissionColor = ReadVec3(br);
                 long goPathId = br.ReadInt64();
                 short sfIdx = br.ReadInt16();
 
@@ -923,6 +941,12 @@ namespace AssetStudio.Avalonia
                     IsCollider = (flags & Scene3DItemFlagCollider) != 0,
                     IsTrigger = (flags & Scene3DItemFlagTrigger) != 0,
                     PreserveAlpha = (flags & Scene3DItemFlagPreserveAlpha) != 0,
+                    IsUnlit = (flags & Scene3DItemFlagIsUnlit) != 0,
+                    AlphaMode = alphaMode,
+                    Metallic = metallic,
+                    Roughness = roughness,
+                    AlphaCutoff = alphaCutoff,
+                    EmissionColor = emissionColor,
                     ColliderKind = colKind,
                     WorldMatrix = worldMatrix,
                     WorldMin = worldMin,

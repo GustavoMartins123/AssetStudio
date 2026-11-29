@@ -775,7 +775,13 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
                             "CAB-tex#1002",
                             new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                             PreserveAlpha: true,
-                            "GlassTop"));
+                            "GlassTop",
+                            Metallic: 0.75f,
+                            Roughness: 0.22f,
+                            AlphaCutoff: 0.35f,
+                            AlphaMode: (int)MaterialPbrAlphaMode.Mask,
+                            IsUnlit: false,
+                            EmissionColor: new System.Numerics.Vector3(0.2f, 0.4f, 0.6f)));
 
                 // 3 desks * 2 submeshes = 6 items, deduplicated into 2 unique (mesh,submesh) slices and 2 unique textures!
                 Assert.Equal(6, snap.Items.Count);
@@ -789,8 +795,11 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
                 Assert.Equal(0, snap.Items[0].TextureIndex);
                 Assert.Equal(1, snap.Items[1].TextureIndex);
                 Assert.True(snap.Items[1].PreserveAlpha);
+                Assert.Equal(0.75f, snap.Items[1].Metallic);
+                Assert.Equal(0.22f, snap.Items[1].Roughness);
+                Assert.Equal(new System.Numerics.Vector3(0.2f, 0.4f, 0.6f), snap.Items[1].EmissionColor);
 
-                // Round-trip through SQLite Scene3DLayoutCache v2
+                // Round-trip through SQLite Scene3DLayoutCache v3 (textures + full PBR parameters)
                 Assert.True(cache.SaveCachedScene3DLayout(projectDir, signature, "file:CAB-textured-room", snap));
                 Assert.True(cache.TryLoadCachedScene3DLayout(projectDir, signature, "file:CAB-textured-room", out var cached));
                 var hydrated = Scene3DSceneBuilder.BuildFromCachedLayout(cached!, (_, pathId) => pathId == mesh.m_PathID ? mesh : null);
@@ -803,6 +812,11 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
                 Assert.Equal(0, hydrated.Items[0].TextureIndex);
                 Assert.Equal(1, hydrated.Items[1].TextureIndex);
                 Assert.True(hydrated.Items[1].PreserveAlpha);
+                Assert.Equal(0.75f, hydrated.Items[1].Metallic);
+                Assert.Equal(0.22f, hydrated.Items[1].Roughness);
+                Assert.Equal(0.35f, hydrated.Items[1].AlphaCutoff);
+                Assert.Equal((int)MaterialPbrAlphaMode.Mask, hydrated.Items[1].AlphaMode);
+                Assert.Equal(new System.Numerics.Vector3(0.2f, 0.4f, 0.6f), hydrated.Items[1].EmissionColor);
             }
         }
         finally

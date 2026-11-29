@@ -15,8 +15,8 @@ namespace AssetStudio.Avalonia
     {
         private const int SceneVertexFloatStride = 8; // 3 pos + 3 normal + 2 uv
         private const int SceneVertexByteStride = SceneVertexFloatStride * sizeof(float); // 32 bytes
-        private const int InstanceFloatStride = 24; // 16 floats mat4 + 4 floats tint + 4 floats uvScaleOffset
-        private const int InstanceByteStride = InstanceFloatStride * sizeof(float); // 96 bytes
+        private const int InstanceFloatStride = 32; // 16 mat4 + 4 tint + 4 uvScaleOffset + 4 pbrParams + 4 emissionAndMode
+        private const int InstanceByteStride = InstanceFloatStride * sizeof(float); // 128 bytes
 
         private sealed class PreparedUniqueMeshCpu
         {
@@ -34,8 +34,9 @@ namespace AssetStudio.Avalonia
 
         private readonly struct PendingScene3DTextureUpload
         {
-            public PendingScene3DTextureUpload(int textureIndex, byte[] rgba, int width, int height, bool preserveAlpha)
+            public PendingScene3DTextureUpload(int loadId, int textureIndex, byte[] rgba, int width, int height, bool preserveAlpha)
             {
+                LoadId = loadId;
                 TextureIndex = textureIndex;
                 Rgba = rgba;
                 Width = width;
@@ -43,6 +44,7 @@ namespace AssetStudio.Avalonia
                 PreserveAlpha = preserveAlpha;
             }
 
+            public int LoadId { get; }
             public int TextureIndex { get; }
             public byte[] Rgba { get; }
             public int Width { get; }
@@ -53,6 +55,8 @@ namespace AssetStudio.Avalonia
         private readonly object scene3DUploadLock = new();
         private bool isScene3DMode;
         private bool hasPendingScene3DUpload;
+        private bool pendingResetSceneTextures;
+        private int uploadedSceneTextureLoadId;
         private PreparedUniqueMeshCpu[]? pendingScene3DCpuMeshes;
         private readonly List<PendingScene3DTextureUpload> pendingScene3DTextureUploads = new();
         private SceneUniqueGpuMesh[]? sceneUniqueGpuMeshes;
@@ -106,6 +110,7 @@ namespace AssetStudio.Avalonia
             lock (scene3DUploadLock)
             {
                 pendingScene3DTextureUploads.Clear();
+                pendingResetSceneTextures = true;
             }
 
             // Prepare ONLY unique meshes (deduplicated ~100-1,200 instead of 6,000+ instances!) on background thread
@@ -157,13 +162,14 @@ namespace AssetStudio.Avalonia
                     return;
                 }
 
+                int currentLoadId = scene3DLoadCounter;
                 for (int i = 0; i < batch.Count; i++)
                 {
                     var item = batch[i];
                     if (item.TextureIndex >= 0 && item.Rgba is { Length: > 0 } && item.Width > 0 && item.Height > 0)
                     {
                         pendingScene3DTextureUploads.Add(new PendingScene3DTextureUpload(
-                            item.TextureIndex, item.Rgba, item.Width, item.Height, item.PreserveAlpha));
+                            currentLoadId, item.TextureIndex, item.Rgba, item.Width, item.Height, item.PreserveAlpha));
                     }
                 }
             }
@@ -229,7 +235,7 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private void CleanupScene3DGpuResources()
+        private void CleanupScene3DMeshResources()
         {
             if (sceneUniqueGpuMeshes != null)
             {
@@ -244,6 +250,15 @@ namespace AssetStudio.Avalonia
                 sceneUniqueGpuMeshes = null;
             }
 
+            if (sceneInstanceVbo != 0)
+            {
+                GL.DeleteBuffer(sceneInstanceVbo);
+                sceneInstanceVbo = 0;
+            }
+        }
+
+        private void CleanupScene3DTextureResources()
+        {
             if (sceneGpuTextureIds != null)
             {
                 for (int i = 0; i < sceneGpuTextureIds.Length; i++)
@@ -256,12 +271,13 @@ namespace AssetStudio.Avalonia
                 sceneGpuTextureIds = null;
                 sceneGpuTextureHasAlpha = null;
             }
+            uploadedSceneTextureLoadId = 0;
+        }
 
-            if (sceneInstanceVbo != 0)
-            {
-                GL.DeleteBuffer(sceneInstanceVbo);
-                sceneInstanceVbo = 0;
-            }
+        private void CleanupScene3DGpuResources()
+        {
+            CleanupScene3DMeshResources();
+            CleanupScene3DTextureResources();
         }
 
         private void TryUploadPendingScene3DMeshes()
@@ -269,10 +285,18 @@ namespace AssetStudio.Avalonia
             PreparedUniqueMeshCpu[]? cpuMeshes = null;
             List<PendingScene3DTextureUpload>? texBatch = null;
             bool uploadMeshes = false;
+            bool resetTextures = false;
+            int currentLoadId = scene3DLoadCounter;
             int expectedTextureSlots = activeSceneSnapshot?.UniqueTextureCount ?? 0;
 
             lock (scene3DUploadLock)
             {
+                if (pendingResetSceneTextures)
+                {
+                    resetTextures = true;
+                    pendingResetSceneTextures = false;
+                }
+
                 if (hasPendingScene3DUpload)
                 {
                     cpuMeshes = pendingScene3DCpuMeshes;
@@ -288,9 +312,22 @@ namespace AssetStudio.Avalonia
                 }
             }
 
+            // Reset GPU textures ONLY once when switching to a brand-new scene snapshot —
+            // NEVER wipe textures that already streamed in for the current snapshot while meshes were building!
+            if (resetTextures && uploadedSceneTextureLoadId != currentLoadId)
+            {
+                CleanupScene3DTextureResources();
+                uploadedSceneTextureLoadId = currentLoadId;
+                if (expectedTextureSlots > 0)
+                {
+                    sceneGpuTextureIds = new int[expectedTextureSlots];
+                    sceneGpuTextureHasAlpha = new bool[expectedTextureSlots];
+                }
+            }
+
             if (uploadMeshes)
             {
-                CleanupScene3DGpuResources();
+                CleanupScene3DMeshResources();
                 if (cpuMeshes != null && cpuMeshes.Length > 0)
                 {
                     GL.GenBuffers(1, out sceneInstanceVbo);
@@ -323,7 +360,7 @@ namespace AssetStudio.Avalonia
                         GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
                         GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(cpu.Indices.Length * sizeof(int)), cpu.Indices, BufferUsageHint.StaticDraw);
 
-                        // Enable per-instance attribute slots (4..9) on this VAO with divisor = 1
+                        // Enable per-instance attribute slots (4..11) on this VAO with divisor = 1
                         GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
                         for (int col = 0; col < 4; col++)
                         {
@@ -338,6 +375,12 @@ namespace AssetStudio.Avalonia
                         GL.EnableVertexAttribArray(9);
                         GL.VertexAttribPointer(9, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 80);
                         GL.VertexAttribDivisor(9, 1);
+                        GL.EnableVertexAttribArray(10);
+                        GL.VertexAttribPointer(10, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 96);
+                        GL.VertexAttribDivisor(10, 1);
+                        GL.EnableVertexAttribArray(11);
+                        GL.VertexAttribPointer(11, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 112);
+                        GL.VertexAttribDivisor(11, 1);
 
                         gpuMeshes[i] = new SceneUniqueGpuMesh
                         {
@@ -351,11 +394,6 @@ namespace AssetStudio.Avalonia
                     GL.BindVertexArray(0);
                     GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
                     sceneUniqueGpuMeshes = gpuMeshes;
-                    if (expectedTextureSlots > 0)
-                    {
-                        sceneGpuTextureIds = new int[expectedTextureSlots];
-                        sceneGpuTextureHasAlpha = new bool[expectedTextureSlots];
-                    }
                 }
             }
 
@@ -364,7 +402,7 @@ namespace AssetStudio.Avalonia
                 int maxIdx = expectedTextureSlots;
                 for (int i = 0; i < texBatch.Count; i++)
                 {
-                    if (texBatch[i].TextureIndex + 1 > maxIdx)
+                    if (texBatch[i].LoadId == currentLoadId && texBatch[i].TextureIndex + 1 > maxIdx)
                     {
                         maxIdx = texBatch[i].TextureIndex + 1;
                     }
@@ -383,7 +421,7 @@ namespace AssetStudio.Avalonia
                 for (int i = 0; i < texBatch.Count; i++)
                 {
                     var item = texBatch[i];
-                    if ((uint)item.TextureIndex >= (uint)sceneGpuTextureIds.Length)
+                    if (item.LoadId != currentLoadId || (uint)item.TextureIndex >= (uint)sceneGpuTextureIds.Length)
                     {
                         continue;
                     }
@@ -501,7 +539,7 @@ namespace AssetStudio.Avalonia
                     : -1;
 
                 var bucketKey = (meshIdx, effectiveTexIdx);
-                bool isOverlay = item.IsCollider || !item.IsActive || item.Tint.W < 0.95f;
+                bool isOverlay = item.IsCollider || !item.IsActive || item.AlphaMode == 2 || item.Tint.W < 0.95f;
                 var targetMap = isOverlay ? sceneOverlayBuckets : sceneOpaqueBuckets;
                 if (!targetMap.TryGetValue(bucketKey, out var bucket))
                 {
@@ -650,6 +688,8 @@ namespace AssetStudio.Avalonia
             GL.VertexAttribPointer(7, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 48);
             GL.VertexAttribPointer(8, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 64);
             GL.VertexAttribPointer(9, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 80);
+            GL.VertexAttribPointer(10, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 96);
+            GL.VertexAttribPointer(11, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 112);
 
             GL.DrawElementsInstanced(PrimitiveType.Triangles, gpuMesh.IndexCount, DrawElementsType.UnsignedInt, IntPtr.Zero, instanceCount);
         }
@@ -674,6 +714,17 @@ namespace AssetStudio.Avalonia
             dst[offset + 21] = uv.Y;
             dst[offset + 22] = uv.Z;
             dst[offset + 23] = uv.W;
+
+            dst[offset + 24] = item.Metallic;
+            dst[offset + 25] = item.Roughness;
+            dst[offset + 26] = item.AlphaCutoff;
+            dst[offset + 27] = item.IsUnlit ? 1f : 0f;
+
+            var em = item.EmissionColor;
+            dst[offset + 28] = em.X;
+            dst[offset + 29] = em.Y;
+            dst[offset + 30] = em.Z;
+            dst[offset + 31] = item.AlphaMode;
         }
 
         private static PreparedUniqueMeshCpu BuildUniqueMeshCpuPayload(Scene3DUniqueMesh unique)

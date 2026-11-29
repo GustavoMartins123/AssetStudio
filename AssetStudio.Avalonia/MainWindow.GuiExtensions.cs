@@ -363,25 +363,51 @@ public partial class MainWindow
                     var surfaceByMatAssetId = new Dictionary<string, Scene3DResolvedSurface?>(StringComparer.Ordinal);
                     var resolvedSlotsByMeshRendererKey = new Dictionary<string, List<ResolvedMeshSubMeshMaterial>>(StringComparer.Ordinal);
 
-                    // Reuse the existing preview material + Material Variant + SQLite MaterialCache/MeshMaterialResolvedCache
-                    // pipeline WITHOUT loading Texture2D bundles during geometry assembly (textures stream right after!).
-                    Scene3DResolvedSurface? ResolveSurfaceFromLoadedMaterial(Material mat)
+                    // Reuse MaterialPbrApproximationResolver + full Material Variant (m_Parent) inheritance chain
+                    // (identical to GLB export's ModelConverter.Materials and Asset List's PBR Material preview!).
+                    Scene3DResolvedSurface? ResolveSurfaceFromLoadedMaterial(Material rootMat)
                     {
-                        var displayMat = ResolveMaterialForPreview(mat) ?? mat;
-                        var baseColTk = GetMeshMaterialBaseColor(displayMat);
-                        var baseColor = new System.Numerics.Vector4(
-                            Math.Clamp(float.IsFinite(baseColTk.X) ? baseColTk.X : 1f, 0.05f, 1f),
-                            Math.Clamp(float.IsFinite(baseColTk.Y) ? baseColTk.Y : 1f, 0.05f, 1f),
-                            Math.Clamp(float.IsFinite(baseColTk.Z) ? baseColTk.Z : 1f, 0.05f, 1f),
-                            Math.Clamp(float.IsFinite(baseColTk.W) ? baseColTk.W : 1f, 0.20f, 1f));
-                        bool preserveAlpha = ShouldPreserveMaterialTextureAlpha(displayMat);
+                        // 1. Materialize full m_Parent Material Variant chain (up to depth 8) so inherited
+                        // BaseColor, Metallic, Roughness, Emission, AlphaMode, and _BaseMap/_MainTex resolve 100%!
+                        var variantChain = new List<Material>(4);
+                        var seenMats = new HashSet<Material>(ReferenceEqualityComparer.Instance);
+                        Material? cursor = rootMat;
+                        int depth = 0;
+                        while (cursor != null && depth++ < 8 && seenMats.Add(cursor))
+                        {
+                            variantChain.Add(cursor);
+                            if (cursor.m_Parent != null && !cursor.m_Parent.IsNull)
+                            {
+                                if (!cursor.m_Parent.TryGet(out var parentMat) && assetsManager.LazyLoading)
+                                {
+                                    var parentHandle = FindMaterialHandleForPPtr(cursor, cursor.m_Parent);
+                                    parentMat = parentHandle != null
+                                        ? ResolveSemanticRelationHandleForPreview(parentHandle) as Material
+                                        : null;
+                                }
+                                cursor = parentMat;
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+
+                        // 2. Extract exact PBR material surface using Asset List's MaterialPbrApproximationResolver!
+                        var pbr = MaterialPbrApproximationResolver.Resolve(rootMat);
+                        var baseColor = pbr.BaseColor;
+                        bool preserveAlpha = pbr.AlphaMode != MaterialPbrAlphaMode.Opaque
+                            || ShouldPreserveMaterialTextureAlpha(rootMat, pbr.ShaderName);
 
                         string texAssetId = string.Empty;
                         Texture2D? directTex = null;
-                        var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
-                        var texEnvs = displayMat.m_SavedProperties?.m_TexEnvs;
+                        var uvScaleOffset = new System.Numerics.Vector4(
+                            float.IsFinite(pbr.BaseColorScale.X) && MathF.Abs(pbr.BaseColorScale.X) > 1e-5f ? pbr.BaseColorScale.X : 1f,
+                            float.IsFinite(pbr.BaseColorScale.Y) && MathF.Abs(pbr.BaseColorScale.Y) > 1e-5f ? pbr.BaseColorScale.Y : 1f,
+                            float.IsFinite(pbr.BaseColorOffset.X) ? pbr.BaseColorOffset.X : 0f,
+                            float.IsFinite(pbr.BaseColorOffset.Y) ? pbr.BaseColorOffset.Y : 0f);
 
-                        void TryAcceptTexEnv(UnityTexEnv? env)
+                        void TryAcceptTexEnv(Material ownerMat, UnityTexEnv? env)
                         {
                             if (env?.m_Texture == null || env.m_Texture.IsNull) return;
                             if (env.m_Texture.TryGet(out var loaded) && loaded is Texture2D t2d)
@@ -393,67 +419,115 @@ public partial class MainWindow
                             }
                             if (assetsManager.LazyLoading)
                             {
-                                var texHandle = FindTextureHandleForPPtr(displayMat, env.m_Texture);
+                                var texHandle = FindTextureHandleForPPtr(ownerMat, env.m_Texture);
                                 if (texHandle != null && !string.IsNullOrWhiteSpace(texHandle.UniqueID))
                                 {
                                     texAssetId = texHandle.UniqueID;
+                                    uvScaleOffset = Scene3DSceneBuilder.ExtractUvScaleOffset(env);
+                                    return;
+                                }
+
+                                // Fallback identical to GLB exporter's ResolveTextureForModelConverter
+                                var fallbackTex = ResolveTexturePPtrForPreview(ownerMat, env.m_Texture);
+                                if (fallbackTex != null)
+                                {
+                                    directTex = fallbackTex;
+                                    texAssetId = GetPreviewObjectKey(fallbackTex);
                                     uvScaleOffset = Scene3DSceneBuilder.ExtractUvScaleOffset(env);
                                 }
                             }
                         }
 
-                        if (texEnvs != null && texEnvs.Length > 0)
+                        // 3. Resolve diffuse texture walking child -> parent -> grandparent:
+                        // 3a. Exact BaseColorSlot chosen by MaterialPbrApproximationResolver first
+                        if (!string.IsNullOrWhiteSpace(pbr.BaseColorSlot?.PropertyName))
+                        {
+                            var pbrSlotName = pbr.BaseColorSlot!.PropertyName;
+                            for (int m = 0; m < variantChain.Count && string.IsNullOrEmpty(texAssetId) && directTex == null; m++)
+                            {
+                                var owner = variantChain[m];
+                                var envs = owner.m_SavedProperties?.m_TexEnvs;
+                                if (envs == null) continue;
+                                for (int i = 0; i < envs.Length; i++)
+                                {
+                                    if (string.Equals(envs[i].Key, pbrSlotName, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        TryAcceptTexEnv(owner, envs[i].Value);
+                                        if (!string.IsNullOrEmpty(texAssetId) || directTex != null) break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3b. Preferred diffuse slot order across the entire variant chain
+                        if (string.IsNullOrEmpty(texAssetId) && directTex == null)
                         {
                             foreach (var preferredSlot in MaterialPreviewBuilder.PreferredTextureSlots)
                             {
-                                for (int i = 0; i < texEnvs.Length; i++)
+                                for (int m = 0; m < variantChain.Count && string.IsNullOrEmpty(texAssetId) && directTex == null; m++)
                                 {
-                                    if (string.Equals(texEnvs[i].Key, preferredSlot, StringComparison.OrdinalIgnoreCase))
+                                    var owner = variantChain[m];
+                                    var envs = owner.m_SavedProperties?.m_TexEnvs;
+                                    if (envs == null) continue;
+                                    for (int i = 0; i < envs.Length; i++)
                                     {
-                                        TryAcceptTexEnv(texEnvs[i].Value);
-                                        if (!string.IsNullOrEmpty(texAssetId) || directTex != null) break;
+                                        if (string.Equals(envs[i].Key, preferredSlot, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            TryAcceptTexEnv(owner, envs[i].Value);
+                                            if (!string.IsNullOrEmpty(texAssetId) || directTex != null) break;
+                                        }
                                     }
                                 }
                                 if (!string.IsNullOrEmpty(texAssetId) || directTex != null) break;
                             }
+                        }
 
-                            if (string.IsNullOrEmpty(texAssetId) && directTex == null)
+                        // 3c. Any non-diffuse-filtered texture slot across the entire variant chain
+                        if (string.IsNullOrEmpty(texAssetId) && directTex == null)
+                        {
+                            for (int m = 0; m < variantChain.Count && string.IsNullOrEmpty(texAssetId) && directTex == null; m++)
                             {
-                                for (int i = 0; i < texEnvs.Length; i++)
+                                var owner = variantChain[m];
+                                var envs = owner.m_SavedProperties?.m_TexEnvs;
+                                if (envs == null) continue;
+                                for (int i = 0; i < envs.Length; i++)
                                 {
-                                    if (string.IsNullOrWhiteSpace(texEnvs[i].Key)
-                                        || MaterialPreviewBuilder.IsNonDiffuseTextureSlot(texEnvs[i].Key))
+                                    if (string.IsNullOrWhiteSpace(envs[i].Key)
+                                        || MaterialPreviewBuilder.IsNonDiffuseTextureSlot(envs[i].Key))
                                     {
                                         continue;
                                     }
-                                    TryAcceptTexEnv(texEnvs[i].Value);
+                                    TryAcceptTexEnv(owner, envs[i].Value);
                                     if (!string.IsNullOrEmpty(texAssetId) || directTex != null) break;
                                 }
                             }
                         }
 
-                        // Fallback to SQLite MaterialCache / MaterialTextures if PPtr couldn't resolve directly
+                        // 3d. SQLite MaterialCache / MaterialTextures fallback across the variant chain
                         if (string.IsNullOrEmpty(texAssetId)
                             && directTex == null
                             && assetsManager.LazyLoading
                             && !string.IsNullOrWhiteSpace(cacheFolder)
-                            && !string.IsNullOrWhiteSpace(cacheSignature)
-                            && displayMat.assetsFile != null)
+                            && !string.IsNullOrWhiteSpace(cacheSignature))
                         {
-                            var matUniqueId = AssetHandle.BuildUniqueID(displayMat.assetsFile, displayMat.m_PathID);
-                            var cachedMat = _sqliteCache.LoadMaterialCacheEntry(cacheFolder, cacheSignature, matUniqueId);
-                            if (cachedMat != null
-                                && !string.IsNullOrWhiteSpace(cachedMat.MainTextureAssetId)
-                                && !MaterialPreviewBuilder.IsNonDiffuseTextureSlot(cachedMat.MainTextureSlotName))
+                            for (int m = 0; m < variantChain.Count && string.IsNullOrEmpty(texAssetId); m++)
                             {
-                                texAssetId = cachedMat.MainTextureAssetId;
-                            }
-                            else
-                            {
+                                var owner = variantChain[m];
+                                if (owner.assetsFile == null) continue;
+                                var matUniqueId = AssetHandle.BuildUniqueID(owner.assetsFile, owner.m_PathID);
+                                var cachedMat = _sqliteCache.LoadMaterialCacheEntry(cacheFolder, cacheSignature, matUniqueId);
+                                if (cachedMat != null
+                                    && !string.IsNullOrWhiteSpace(cachedMat.MainTextureAssetId)
+                                    && !MaterialPreviewBuilder.IsNonDiffuseTextureSlot(cachedMat.MainTextureSlotName))
+                                {
+                                    texAssetId = cachedMat.MainTextureAssetId;
+                                    break;
+                                }
                                 var texIds = _sqliteCache.LoadMaterialTextureAssetIds(cacheFolder, cacheSignature, matUniqueId, slotName: null);
                                 if (texIds.Count > 0)
                                 {
                                     texAssetId = texIds[0];
+                                    break;
                                 }
                             }
                         }
@@ -463,8 +537,14 @@ public partial class MainWindow
                             TextureAssetId: texAssetId,
                             UvScaleOffset: uvScaleOffset,
                             PreserveAlpha: preserveAlpha,
-                            MaterialName: displayMat.m_Name ?? mat.m_Name ?? string.Empty,
-                            DirectTexture: directTex);
+                            MaterialName: rootMat.m_Name ?? string.Empty,
+                            DirectTexture: directTex,
+                            Metallic: pbr.Metallic,
+                            Roughness: pbr.Roughness,
+                            AlphaCutoff: pbr.AlphaCutoff,
+                            AlphaMode: (int)pbr.AlphaMode,
+                            IsUnlit: pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit,
+                            EmissionColor: pbr.EmissionColor);
                     }
 
                     Scene3DResolvedSurface? ResolveSurfaceByMaterialAssetId(string matAssetId)
@@ -476,53 +556,68 @@ public partial class MainWindow
                         }
 
                         Scene3DResolvedSurface? resolved = null;
-                        if (!string.IsNullOrWhiteSpace(cacheFolder) && !string.IsNullOrWhiteSpace(cacheSignature))
+
+                        // Prefer resolving from the live Material when already loaded (gives full PBR + Material Variant properties!)
+                        var matHandle = ResolveMaterialHandleByAssetIdForPreview(matAssetId);
+                        if (matHandle?.RealObject is Material inMemoryMat)
                         {
-                            var cachedMat = _sqliteCache.LoadMaterialCacheEntry(cacheFolder, cacheSignature, matAssetId);
-                            if (cachedMat != null
-                                && !string.IsNullOrWhiteSpace(cachedMat.MainTextureAssetId)
-                                && !MaterialPreviewBuilder.IsNonDiffuseTextureSlot(cachedMat.MainTextureSlotName))
+                            resolved = ResolveSurfaceFromLoadedMaterial(inMemoryMat);
+                        }
+
+                        if (resolved == null && !string.IsNullOrWhiteSpace(cacheFolder) && !string.IsNullOrWhiteSpace(cacheSignature))
+                        {
+                            // Follow ParentMaterialAssetId chain in SQLite MaterialCache (O(1) WAL lookup!)
+                            var lookupId = matAssetId;
+                            for (int hop = 0; hop < 4 && !string.IsNullOrWhiteSpace(lookupId); hop++)
                             {
-                                var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
-                                var slots = _sqliteCache.LoadMaterialTextureSlots(cacheFolder, cacheSignature, matAssetId);
-                                for (int s = 0; s < slots.Count; s++)
+                                var cachedMat = _sqliteCache.LoadMaterialCacheEntry(cacheFolder, cacheSignature, lookupId);
+                                if (cachedMat == null) break;
+
+                                if (!string.IsNullOrWhiteSpace(cachedMat.MainTextureAssetId)
+                                    && !MaterialPreviewBuilder.IsNonDiffuseTextureSlot(cachedMat.MainTextureSlotName))
                                 {
-                                    var sl = slots[s];
-                                    if (string.Equals(sl.SlotName, cachedMat.MainTextureSlotName, StringComparison.OrdinalIgnoreCase)
-                                        || string.Equals(sl.TextureAssetId, cachedMat.MainTextureAssetId, StringComparison.Ordinal))
+                                    var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
+                                    var slots = _sqliteCache.LoadMaterialTextureSlots(cacheFolder, cacheSignature, lookupId);
+                                    for (int s = 0; s < slots.Count; s++)
                                     {
-                                        float sx = float.IsFinite(sl.ScaleX) && MathF.Abs(sl.ScaleX) > 1e-5f ? sl.ScaleX : 1f;
-                                        float sy = float.IsFinite(sl.ScaleY) && MathF.Abs(sl.ScaleY) > 1e-5f ? sl.ScaleY : 1f;
-                                        float ox = float.IsFinite(sl.OffsetX) ? sl.OffsetX : 0f;
-                                        float oy = float.IsFinite(sl.OffsetY) ? sl.OffsetY : 0f;
-                                        uvScaleOffset = new System.Numerics.Vector4(sx, sy, ox, oy);
-                                        break;
+                                        var sl = slots[s];
+                                        if (string.Equals(sl.SlotName, cachedMat.MainTextureSlotName, StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(sl.TextureAssetId, cachedMat.MainTextureAssetId, StringComparison.Ordinal))
+                                        {
+                                            float sx = float.IsFinite(sl.ScaleX) && MathF.Abs(sl.ScaleX) > 1e-5f ? sl.ScaleX : 1f;
+                                            float sy = float.IsFinite(sl.ScaleY) && MathF.Abs(sl.ScaleY) > 1e-5f ? sl.ScaleY : 1f;
+                                            float ox = float.IsFinite(sl.OffsetX) ? sl.OffsetX : 0f;
+                                            float oy = float.IsFinite(sl.OffsetY) ? sl.OffsetY : 0f;
+                                            uvScaleOffset = new System.Numerics.Vector4(sx, sy, ox, oy);
+                                            break;
+                                        }
                                     }
+
+                                    bool preserveAlpha = ShouldPreserveMaterialTextureAlpha(null, cachedMat.ShaderName);
+                                    var baseColor = new System.Numerics.Vector4(
+                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorR) ? cachedMat.BaseColorR : 1f, 0.05f, 1f),
+                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorG) ? cachedMat.BaseColorG : 1f, 0.05f, 1f),
+                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorB) ? cachedMat.BaseColorB : 1f, 0.05f, 1f),
+                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorA) ? cachedMat.BaseColorA : 1f, 0.20f, 1f));
+
+                                    resolved = new Scene3DResolvedSurface(
+                                        BaseColor: baseColor,
+                                        TextureAssetId: cachedMat.MainTextureAssetId,
+                                        UvScaleOffset: uvScaleOffset,
+                                        PreserveAlpha: preserveAlpha,
+                                        MaterialName: cachedMat.MaterialName,
+                                        AlphaMode: preserveAlpha ? (int)MaterialPbrAlphaMode.Mask : (int)MaterialPbrAlphaMode.Opaque);
+                                    break;
                                 }
 
-                                bool preserveAlpha = ShouldPreserveMaterialTextureAlpha(null, cachedMat.ShaderName);
-                                var baseColor = new System.Numerics.Vector4(
-                                    Math.Clamp(float.IsFinite(cachedMat.BaseColorR) ? cachedMat.BaseColorR : 1f, 0.05f, 1f),
-                                    Math.Clamp(float.IsFinite(cachedMat.BaseColorG) ? cachedMat.BaseColorG : 1f, 0.05f, 1f),
-                                    Math.Clamp(float.IsFinite(cachedMat.BaseColorB) ? cachedMat.BaseColorB : 1f, 0.05f, 1f),
-                                    Math.Clamp(float.IsFinite(cachedMat.BaseColorA) ? cachedMat.BaseColorA : 1f, 0.20f, 1f));
-
-                                resolved = new Scene3DResolvedSurface(
-                                    BaseColor: baseColor,
-                                    TextureAssetId: cachedMat.MainTextureAssetId,
-                                    UvScaleOffset: uvScaleOffset,
-                                    PreserveAlpha: preserveAlpha,
-                                    MaterialName: cachedMat.MaterialName);
+                                lookupId = cachedMat.ParentMaterialAssetId;
                             }
                         }
 
-                        if (resolved == null)
+                        // Cold fallback: materialize the Material object (and its variant chain) just like GLB export does!
+                        if (resolved == null && matHandle != null && ResolveSemanticRelationHandleForPreview(matHandle) is Material loadedMat)
                         {
-                            var matHandle = ResolveMaterialHandleByAssetIdForPreview(matAssetId);
-                            if (matHandle != null && ResolveSemanticRelationHandleForPreview(matHandle) is Material loadedMat)
-                            {
-                                resolved = ResolveSurfaceFromLoadedMaterial(loadedMat);
-                            }
+                            resolved = ResolveSurfaceFromLoadedMaterial(loadedMat);
                         }
 
                         surfaceByMatAssetId[matAssetId] = resolved;

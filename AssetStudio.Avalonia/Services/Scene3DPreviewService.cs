@@ -38,7 +38,13 @@ public sealed record Scene3DResolvedSurface(
     System.Numerics.Vector4 UvScaleOffset,
     bool PreserveAlpha,
     string MaterialName,
-    Texture2D? DirectTexture = null);
+    Texture2D? DirectTexture = null,
+    float Metallic = 0f,
+    float Roughness = 0.65f,
+    float AlphaCutoff = 0.5f,
+    int AlphaMode = 0, // 0=Opaque, 1=Mask/Cutout, 2=Blend
+    bool IsUnlit = false,
+    System.Numerics.Vector3 EmissionColor = default);
 
 public sealed class Scene3DRenderItem
 {
@@ -54,6 +60,12 @@ public sealed class Scene3DRenderItem
     public ColliderKind? ColliderKind { get; init; }
     public bool IsTrigger { get; init; }
     public bool PreserveAlpha { get; init; }
+    public float Metallic { get; init; }
+    public float Roughness { get; init; } = 0.65f;
+    public float AlphaCutoff { get; init; } = 0.5f;
+    public int AlphaMode { get; init; } // 0=Opaque, 1=Mask, 2=Blend
+    public bool IsUnlit { get; init; }
+    public System.Numerics.Vector3 EmissionColor { get; init; }
     public Mesh? SourceMesh { get; init; }
     public ColliderMeshGeometry? ColliderGeometry { get; init; }
     public Matrix4x4 WorldMatrix { get; init; } = Matrix4x4.Identity;
@@ -563,6 +575,12 @@ public static class Scene3DSceneBuilder
                 ColliderKind = entry.ColliderKind,
                 IsTrigger = entry.IsTrigger,
                 PreserveAlpha = entry.PreserveAlpha,
+                Metallic = entry.Metallic,
+                Roughness = entry.Roughness,
+                AlphaCutoff = entry.AlphaCutoff,
+                AlphaMode = entry.AlphaMode,
+                IsUnlit = entry.IsUnlit,
+                EmissionColor = entry.EmissionColor,
                 SourceMesh = uMesh.SourceMesh,
                 ColliderGeometry = uMesh.ColliderGeometry,
                 WorldMatrix = entry.WorldMatrix,
@@ -891,6 +909,12 @@ public static class Scene3DSceneBuilder
                             IsActive = itemActive,
                             IsCollider = false,
                             PreserveAlpha = surface.PreserveAlpha,
+                            Metallic = surface.Metallic,
+                            Roughness = surface.Roughness,
+                            AlphaCutoff = surface.AlphaCutoff,
+                            AlphaMode = surface.AlphaMode,
+                            IsUnlit = surface.IsUnlit,
+                            EmissionColor = surface.EmissionColor,
                             SourceMesh = resolvedMesh,
                             WorldMatrix = effectiveWorld,
                             WorldMin = wMin,
@@ -1284,10 +1308,11 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        var color = ResolveMaterialTint(mat, isActive: true, colorCache);
-        if (mainTex != null && color == new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f))
+        var pbr = MaterialPbrApproximationResolver.Resolve(mat);
+        var color = pbr.BaseColor;
+        if (color.X < 0.01f && color.Y < 0.01f && color.Z < 0.01f && mainTex != null)
         {
-            color = new System.Numerics.Vector4(1f, 1f, 1f, 1f);
+            color = new System.Numerics.Vector4(1f, 1f, 1f, Math.Clamp(color.W, 0.2f, 1f));
         }
 
         string texId = mainTex?.assetsFile != null
@@ -1298,9 +1323,15 @@ public static class Scene3DSceneBuilder
             BaseColor: color,
             TextureAssetId: texId,
             UvScaleOffset: uvScaleOffset,
-            PreserveAlpha: false,
+            PreserveAlpha: pbr.AlphaMode != MaterialPbrAlphaMode.Opaque,
             MaterialName: mat.m_Name ?? string.Empty,
-            DirectTexture: mainTex);
+            DirectTexture: mainTex,
+            Metallic: pbr.Metallic,
+            Roughness: pbr.Roughness,
+            AlphaCutoff: pbr.AlphaCutoff,
+            AlphaMode: (int)pbr.AlphaMode,
+            IsUnlit: pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit,
+            EmissionColor: pbr.EmissionColor);
     }
 
     public static System.Numerics.Vector4 ExtractUvScaleOffset(UnityTexEnv? env)
