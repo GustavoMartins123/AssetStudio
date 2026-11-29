@@ -28,15 +28,21 @@ namespace AssetStudio
         public bool TryGetAssetsFile([System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out SerializedFile result)
         {
             result = null!;
+            if (assetsFile == null)
+            {
+                return false;
+            }
+
             if (m_FileID == 0)
             {
                 result = assetsFile;
                 return true;
             }
 
-            if (m_FileID > 0 && m_FileID - 1 < assetsFile.m_Externals.Count)
+            var externals = assetsFile.m_Externals;
+            var assetsManager = assetsFile.assetsManager;
+            if (m_FileID > 0 && externals != null && m_FileID - 1 < externals.Count && assetsManager != null)
             {
-                var assetsManager = assetsFile.assetsManager;
                 lock (assetsManager.loadLock)
                 {
                     var assetsFileList = assetsManager.assetsFileList;
@@ -44,7 +50,7 @@ namespace AssetStudio
 
                     if (index == -2 || (index == -1 && cachedAssetsFileCount != assetsFileList.Count))
                     {
-                        var m_External = assetsFile.m_Externals[m_FileID - 1];
+                        var m_External = externals[m_FileID - 1];
                         var name = m_External.fileName;
                         var cacheKey = name + "|" + m_External.pathName;
                         if (!assetsFileIndexCache.TryGetValue(cacheKey, out index) || index < 0)
@@ -107,6 +113,12 @@ namespace AssetStudio
 
         private bool TryGetObject<TObject>(SerializedFile sourceFile, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out TObject result) where TObject : Object
         {
+            if (sourceFile == null)
+            {
+                result = null!;
+                return false;
+            }
+
             // SerializedFile.TryGetObject synchronizes on the file's internal objectCollectionLock,
             // the same lock used by AddObject/RemoveObject (lazy materialization / LRU eviction).
             if (sourceFile.TryGetObject(m_PathID, out var existing) && existing is TObject existingObject)
@@ -133,7 +145,7 @@ namespace AssetStudio
         private bool TryGetObjectFromLoadedFiles<TObject>([System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out TObject result) where TObject : Object
         {
             result = null!;
-            if (m_FileID <= 0)
+            if (m_FileID <= 0 || assetsFile == null || assetsFile.assetsManager == null)
             {
                 return false;
             }

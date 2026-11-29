@@ -1716,4 +1716,41 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
             s.WriteByte((byte)(u >> shift));
         }
     }
+
+    [Fact]
+    public void DetachedExternalPPtr_DoesNotThrowInTryGetAssetsFileOrMergedMaterialResolution()
+    {
+        var detachedExternal = new PPtr<Texture>(fileID: 2, pathID: 987654321L, assetsFile: null!);
+        Assert.False(detachedExternal.TryGetAssetsFile(out var sf1));
+        Assert.Null(sf1);
+        Assert.False(detachedExternal.TryGet(out var tex1));
+        Assert.Null(tex1);
+
+        var detachedLocal = new PPtr<Texture>(fileID: 0, pathID: 12345L, assetsFile: null!);
+        Assert.False(detachedLocal.TryGetAssetsFile(out var sf2));
+        Assert.Null(sf2);
+        Assert.False(detachedLocal.TryGet(out var tex2));
+        Assert.Null(tex2);
+
+        var texEnvs = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["_BaseMap"] = new UnityTexEnv(detachedExternal, new Vector2(2f, 3f), new Vector2(0.25f, 0.5f))
+        };
+
+        var surface = MaterialPbrApproximationResolver.ResolveFromMergedProperties(
+            materialName: "StreamingDetachedMat",
+            shaderName: "Universal Render Pipeline/Lit",
+            colors: new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase),
+            floats: new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase),
+            texEnvs: texEnvs,
+            keywords: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            tags: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            renderQueue: 2000);
+
+        Assert.NotNull(surface.BaseColorSlot);
+        Assert.Equal("_BaseMap", surface.BaseColorSlot!.PropertyName);
+        Assert.True(surface.BaseColorSlot.HasAssignedTexture);
+        Assert.Equal(2f, surface.BaseColorScale.X, 4);
+        Assert.Equal(3f, surface.BaseColorScale.Y, 4);
+    }
 }
