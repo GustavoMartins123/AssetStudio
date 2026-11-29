@@ -84,6 +84,13 @@ uniform int uMaskPackingKind;
 uniform float uHasEmissionMap;
 uniform float uIsDoubleSided;
 uniform float uIsToon;
+uniform int uDisplayMode;
+uniform int uShadingMode;
+uniform vec3 uKeyLightDir;
+uniform vec3 uKeyLightColor;
+uniform vec3 uFillLightDir;
+uniform vec3 uFillLightColor;
+uniform vec3 uAmbientColor;
 uniform vec3 uCameraPos;
 layout(location = 0) out vec4 outputColor;
 
@@ -202,19 +209,16 @@ void main()
 		if (outAlpha < 0.02) discard;
 	}
 
-	vec3 emission = max(vEmissionAndMode.rgb, vec3(0.0));
-	if (uHasEmissionMap > 0.5)
+	if (uDisplayMode == 1)
 	{
-		vec3 emTex = sceneSrgbToLinear(texture(uEmissionMap, uv).rgb);
-		vec3 emScale = (emission.r + emission.g + emission.b) > 1e-4 ? emission : vec3(1.0);
-		emission = emScale * emTex;
+		outputColor = vec4(sceneLinearToSrgb(clamp(albedo, 0.0, 1.0)), outAlpha);
+		return;
 	}
 
-	if (isUnlit == 1)
+	if (uDisplayMode == 2)
 	{
-		vec3 unlit = albedo + emission;
-		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? sceneAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
-		outputColor = vec4(sceneLinearToSrgb(mappedUnlit), outAlpha);
+		vec3 wireColor = mix(sceneLinearToSrgb(clamp(albedo, 0.0, 1.0)), vec3(0.85, 0.92, 1.0), 0.35);
+		outputColor = vec4(wireColor, outAlpha);
 		return;
 	}
 
@@ -231,6 +235,50 @@ void main()
 		vec2 nxy = (ns.rg * 2.0 - 1.0) * uNormalScale;
 		float nz = sqrt(max(0.001, 1.0 - min(0.999, dot(nxy, nxy))));
 		N = scenePerturbNormal(N, vWorldPos, uv, normalize(vec3(nxy, nz)));
+	}
+
+	if (uDisplayMode == 3)
+	{
+		outputColor = vec4(clamp(N * 0.5 + 0.5, 0.0, 1.0), outAlpha);
+		return;
+	}
+
+	vec3 keyDir = length(uKeyLightDir) > 1e-5 ? normalize(uKeyLightDir) : normalize(vec3(0.50, 0.78, 0.38));
+
+	if (uDisplayMode == 4)
+	{
+		vec3 heatColor = vec3(0.18, 0.78, 0.42);
+		if (uShadingMode == 1)
+		{
+			heatColor = vec3(0.20, 0.72, 0.95);
+		}
+		else if (uShadingMode == 2)
+		{
+			heatColor = vec3(0.95, 0.72, 0.18);
+		}
+		else if (uShadingMode == 3)
+		{
+			heatColor = vec3(0.92, 0.24, 0.44);
+		}
+		float softLight = 0.45 + 0.55 * max(dot(N, keyDir), 0.0);
+		outputColor = vec4(clamp(heatColor * softLight, 0.0, 1.0), outAlpha);
+		return;
+	}
+
+	vec3 emission = max(vEmissionAndMode.rgb, vec3(0.0));
+	if (uHasEmissionMap > 0.5)
+	{
+		vec3 emTex = sceneSrgbToLinear(texture(uEmissionMap, uv).rgb);
+		vec3 emScale = (emission.r + emission.g + emission.b) > 1e-4 ? emission : vec3(1.0);
+		emission = emScale * emTex;
+	}
+
+	if (isUnlit == 1)
+	{
+		vec3 unlit = albedo + emission;
+		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? sceneAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
+		outputColor = vec4(sceneLinearToSrgb(mappedUnlit), outAlpha);
+		return;
 	}
 
 	float ao = 1.0;
@@ -264,11 +312,12 @@ void main()
 
 	if (uIsToon > 0.5)
 	{
-		vec3 sunDir = normalize(vec3(0.50, 0.78, 0.38));
-		float ndotl = dot(N, sunDir);
+		float ndotl = dot(N, keyDir);
 		float cel = smoothstep(0.02, 0.12, ndotl);
-		vec3 shadowAlbedo = albedo * vec3(0.68, 0.70, 0.80);
-		vec3 litColor = mix(shadowAlbedo, albedo * vec3(1.12, 1.10, 1.06), cel);
+		vec3 keyTint = clamp(uKeyLightColor * 0.52 + vec3(0.45), vec3(0.45), vec3(1.35));
+		vec3 shadowTint = clamp(uAmbientColor * 1.9 + uFillLightColor * 0.25, vec3(0.42), vec3(0.88));
+		vec3 shadowAlbedo = albedo * shadowTint;
+		vec3 litColor = mix(shadowAlbedo, albedo * keyTint, cel);
 		float ndotvToon = max(dot(N, V), 0.0);
 		float rim = pow(clamp(1.0 - ndotvToon, 0.0, 1.0), 3.2) * smoothstep(0.0, 0.45, ndotl + 0.35) * 0.22;
 		vec3 toonHdr = litColor * ao + albedo * rim + emission;
@@ -279,17 +328,21 @@ void main()
 	vec3 f0 = mix(vec3(0.04), albedo, metallic);
 	vec3 kdBase = albedo * (1.0 - metallic);
 
-	vec3 direct = sceneEvalLight(N, V, normalize(vec3(0.50, 0.78, 0.38)), vec3(2.25, 2.18, 2.05), kdBase, f0, roughness)
-		+ sceneEvalLight(N, V, normalize(vec3(-0.62, 0.45, -0.58)), vec3(0.62, 0.72, 0.88), kdBase, f0, roughness)
-		+ sceneEvalLight(N, V, normalize(vec3(0.15, -0.85, -0.25)), vec3(0.26, 0.25, 0.24), kdBase, f0, roughness);
+	vec3 fillDir = length(uFillLightDir) > 1e-5 ? normalize(uFillLightDir) : normalize(vec3(-0.62, 0.45, -0.58));
+	vec3 bounceDir = normalize(vec3(0.15, -0.85, -0.25));
+	vec3 bounceColor = uAmbientColor * 0.72;
+
+	vec3 direct = sceneEvalLight(N, V, keyDir, uKeyLightColor, kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, fillDir, uFillLightColor, kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, bounceDir, bounceColor, kdBase, f0, roughness);
 
 	float ndotv = max(dot(N, V), 0.001);
 	float hemi = N.y * 0.5 + 0.5;
-	vec3 envDiff = mix(vec3(0.20, 0.20, 0.22), vec3(0.42, 0.48, 0.58), hemi);
+	vec3 envDiff = mix(uAmbientColor * 0.60, uAmbientColor * 1.28, hemi);
 	vec3 R = reflect(-V, N);
 	float reflHemi = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
 	float smoothFactor = 1.0 - roughness;
-	vec3 envSpec = mix(vec3(0.10, 0.11, 0.13), vec3(0.52, 0.58, 0.68), reflHemi) * (smoothFactor * smoothFactor);
+	vec3 envSpec = mix(uAmbientColor * 0.30, uAmbientColor * 1.55, reflHemi) * (smoothFactor * smoothFactor);
 	float fresnelPow = pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
 	vec3 fIbl = f0 + (max(vec3(smoothFactor * 0.5), f0) - f0) * fresnelPow;
 	vec3 ambient = ((vec3(1.0) - fIbl) * kdBase * envDiff + fIbl * envSpec) * ao;
@@ -297,6 +350,8 @@ void main()
 	vec3 hdr = ambient + direct + emission;
 	outputColor = vec4(sceneLinearToSrgb(sceneAcesToneMap(hdr)), outAlpha);
 }";
+
+        internal static string Scene3DPbrFragmentShaderSource => fsScenePbrInstancedSource;
 
         private readonly record struct SceneBatchKey(
             int MeshIndex,
@@ -308,7 +363,8 @@ void main()
             int AlphaMode,
             bool IsDoubleSided,
             bool IsToon,
-            int NormalScaleQuantized);
+            int NormalScaleQuantized,
+            int ShadingMode);
 
         private sealed class SceneOccluderArrayDictionary : IReadOnlyDictionary<int, Scene3DOccluderMesh>
         {
@@ -494,6 +550,17 @@ void main()
         private int uniformScenePbrHasEmissionMap;
         private int uniformScenePbrIsDoubleSided;
         private int uniformScenePbrIsToon;
+        private int uniformScenePbrDisplayMode;
+        private int uniformScenePbrShadingMode;
+        private int uniformScenePbrKeyLightDir;
+        private int uniformScenePbrKeyLightColor;
+        private int uniformScenePbrFillLightDir;
+        private int uniformScenePbrFillLightColor;
+        private int uniformScenePbrAmbientColor;
+
+        private Scene3DDisplayMode _scene3DDisplayMode = Scene3DDisplayMode.LitPbr;
+        private bool _scene3DUseSceneLights = true;
+        private bool scene3DSuspendedByHiddenTab;
 
         private int sceneSelectionBoxVao;
         private int sceneSelectionBoxVbo;
@@ -522,6 +589,67 @@ void main()
         private System.Numerics.Vector3 sceneOrbitTarget = System.Numerics.Vector3.Zero;
 
         internal bool IsFreeCameraActive => isScene3DMode && (activeSceneViewModel?.IsFreeCameraEnabled ?? true);
+        internal bool IsScene3DSuspendedByHiddenTab => scene3DSuspendedByHiddenTab;
+
+        public Scene3DDisplayMode Scene3DDisplayMode => _scene3DDisplayMode;
+        public bool Scene3DUseSceneLights => _scene3DUseSceneLights;
+
+        public void SetScene3DDisplayMode(Scene3DDisplayMode mode)
+        {
+            if (_scene3DDisplayMode == mode)
+            {
+                return;
+            }
+
+            _scene3DDisplayMode = mode;
+            if (isScene3DMode)
+            {
+                RequestNextFrameRendering();
+            }
+        }
+
+        public void SetScene3DUseSceneLights(bool useSceneLights)
+        {
+            if (_scene3DUseSceneLights == useSceneLights)
+            {
+                return;
+            }
+
+            _scene3DUseSceneLights = useSceneLights;
+            if (isScene3DMode)
+            {
+                RequestNextFrameRendering();
+            }
+        }
+
+        internal void SuspendScene3DForHiddenTab()
+        {
+            if (!isScene3DMode)
+            {
+                return;
+            }
+
+            scene3DSuspendedByHiddenTab = true;
+            scene3DPointerDownLeft = false;
+            StopSceneFlyTimer();
+        }
+
+        internal void ResumeScene3DAfterHiddenTab()
+        {
+            bool wasSuspended = scene3DSuspendedByHiddenTab;
+            scene3DSuspendedByHiddenTab = false;
+            if (!isScene3DMode)
+            {
+                return;
+            }
+
+            if (wasSuspended && pressedFlyKeys.Count > 0 && IsFreeCameraActive)
+            {
+                EnsureSceneFlyTimerRunning();
+            }
+
+            RequestNextFrameRendering();
+        }
 
         public void SetSelectedScene3DItemIndex(int itemIndex)
         {
@@ -712,6 +840,7 @@ void main()
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = viewModel;
             isScene3DMode = true;
+            scene3DSuspendedByHiddenTab = false;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             lastReportedVisible = -1;
@@ -785,6 +914,7 @@ void main()
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = viewModel;
             isScene3DMode = true;
+            scene3DSuspendedByHiddenTab = false;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             lastReportedVisible = -1;
@@ -995,6 +1125,7 @@ void main()
         {
             StopSceneFlyTimer();
             isScene3DMode = false;
+            scene3DSuspendedByHiddenTab = false;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             activeSceneSnapshot?.ReleaseRetainedUnityAssets();
@@ -1139,6 +1270,13 @@ void main()
                 uniformScenePbrHasEmissionMap = GL.GetUniformLocation(pgmScenePbrInstancedID, "uHasEmissionMap");
                 uniformScenePbrIsDoubleSided = GL.GetUniformLocation(pgmScenePbrInstancedID, "uIsDoubleSided");
                 uniformScenePbrIsToon = GL.GetUniformLocation(pgmScenePbrInstancedID, "uIsToon");
+                uniformScenePbrDisplayMode = GL.GetUniformLocation(pgmScenePbrInstancedID, "uDisplayMode");
+                uniformScenePbrShadingMode = GL.GetUniformLocation(pgmScenePbrInstancedID, "uShadingMode");
+                uniformScenePbrKeyLightDir = GL.GetUniformLocation(pgmScenePbrInstancedID, "uKeyLightDir");
+                uniformScenePbrKeyLightColor = GL.GetUniformLocation(pgmScenePbrInstancedID, "uKeyLightColor");
+                uniformScenePbrFillLightDir = GL.GetUniformLocation(pgmScenePbrInstancedID, "uFillLightDir");
+                uniformScenePbrFillLightColor = GL.GetUniformLocation(pgmScenePbrInstancedID, "uFillLightColor");
+                uniformScenePbrAmbientColor = GL.GetUniformLocation(pgmScenePbrInstancedID, "uAmbientColor");
             }
             catch
             {
@@ -1534,7 +1672,8 @@ void main()
                     AlphaMode: item.AlphaMode,
                     IsDoubleSided: item.IsDoubleSided,
                     IsToon: item.IsToon,
-                    NormalScaleQuantized: normalScaleQuantized);
+                    NormalScaleQuantized: normalScaleQuantized,
+                    ShadingMode: (int)item.ShadingMode);
 
                 bool texHasAlpha = effectiveTexIdx >= 0
                     && gpuTexAlpha != null
@@ -1632,6 +1771,7 @@ void main()
             var glProj = ToOpenTkMatrix(sysProj);
             if (usePbrShader)
             {
+                var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, _scene3DUseSceneLights);
                 GL.UniformMatrix4(uniformViewMatrixScenePbr, false, ref glView);
                 GL.UniformMatrix4(uniformProjMatrixScenePbr, false, ref glProj);
                 if (uniformScenePbrCameraPos >= 0)
@@ -1642,6 +1782,12 @@ void main()
                 if (uniformScenePbrNormalMap >= 0) GL.Uniform1(uniformScenePbrNormalMap, 1);
                 if (uniformScenePbrMaskMap >= 0) GL.Uniform1(uniformScenePbrMaskMap, 2);
                 if (uniformScenePbrEmissionMap >= 0) GL.Uniform1(uniformScenePbrEmissionMap, 3);
+                if (uniformScenePbrDisplayMode >= 0) GL.Uniform1(uniformScenePbrDisplayMode, (int)_scene3DDisplayMode);
+                if (uniformScenePbrKeyLightDir >= 0) GL.Uniform3(uniformScenePbrKeyLightDir, lighting.KeyLightDirection.X, lighting.KeyLightDirection.Y, lighting.KeyLightDirection.Z);
+                if (uniformScenePbrKeyLightColor >= 0) GL.Uniform3(uniformScenePbrKeyLightColor, lighting.KeyLightColor.X, lighting.KeyLightColor.Y, lighting.KeyLightColor.Z);
+                if (uniformScenePbrFillLightDir >= 0) GL.Uniform3(uniformScenePbrFillLightDir, lighting.FillLightDirection.X, lighting.FillLightDirection.Y, lighting.FillLightDirection.Z);
+                if (uniformScenePbrFillLightColor >= 0) GL.Uniform3(uniformScenePbrFillLightColor, lighting.FillLightColor.X, lighting.FillLightColor.Y, lighting.FillLightColor.Z);
+                if (uniformScenePbrAmbientColor >= 0) GL.Uniform3(uniformScenePbrAmbientColor, lighting.AmbientColor.X, lighting.AmbientColor.Y, lighting.AmbientColor.Z);
             }
             else
             {
@@ -1667,6 +1813,7 @@ void main()
             int boundHasEmission = -1;
             int boundDoubleSided = -1;
             int boundToon = -1;
+            int boundShadingMode = -1;
 
             void BindBatchMaterialState(in SceneBatchKey key)
             {
@@ -1767,49 +1914,71 @@ void main()
                     if (uniformScenePbrIsToon >= 0) GL.Uniform1(uniformScenePbrIsToon, isToon == 1 ? 1.0f : 0.0f);
                     boundToon = isToon;
                 }
-            }
 
-            // 1) Solid single-sided positive-determinant opaque pass (front-to-back + hardware backface culling)
-            GL.DepthMask(true);
-            if (sceneOpaqueCullableSpansScratch.Count > 0)
-            {
-                GL.Enable(EnableCap.CullFace);
-                GL.CullFace(CullFaceMode.Back);
-                GL.FrontFace(FrontFaceDirection.Ccw);
-                for (int i = 0; i < sceneOpaqueCullableSpansScratch.Count; i++)
+                if (key.ShadingMode != boundShadingMode)
                 {
-                    var span = sceneOpaqueCullableSpansScratch[i];
-                    BindBatchMaterialState(span.Key);
-                    DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
+                    if (uniformScenePbrShadingMode >= 0) GL.Uniform1(uniformScenePbrShadingMode, key.ShadingMode);
+                    boundShadingMode = key.ShadingMode;
                 }
             }
 
-            // 2) Double-sided opaque / cutout / negative-determinant mirrored pass (CullFace disabled)
-            GL.Disable(EnableCap.CullFace);
-            if (sceneOpaqueDoubleSidedSpansScratch.Count > 0)
+            bool wireframePolygonMode = _scene3DDisplayMode == Scene3DDisplayMode.Wireframe && !isGles;
+            if (wireframePolygonMode)
             {
-                for (int i = 0; i < sceneOpaqueDoubleSidedSpansScratch.Count; i++)
-                {
-                    var span = sceneOpaqueDoubleSidedSpansScratch[i];
-                    BindBatchMaterialState(span.Key);
-                    DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
-                }
+                GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Line);
             }
 
-            // 3) Translucent colliders / inactive overlays pass
-            if (sceneOverlaySpansScratch.Count > 0)
+            try
             {
-                GL.DepthMask(false);
-                GL.Enable(EnableCap.PolygonOffsetFill);
-                GL.PolygonOffset(-1.5f, -1.5f);
-                for (int i = 0; i < sceneOverlaySpansScratch.Count; i++)
-                {
-                    var span = sceneOverlaySpansScratch[i];
-                    BindBatchMaterialState(span.Key);
-                    DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
-                }
-                GL.Disable(EnableCap.PolygonOffsetFill);
+                // 1) Solid single-sided positive-determinant opaque pass (front-to-back + hardware backface culling)
                 GL.DepthMask(true);
+                if (sceneOpaqueCullableSpansScratch.Count > 0)
+                {
+                    GL.Enable(EnableCap.CullFace);
+                    GL.CullFace(CullFaceMode.Back);
+                    GL.FrontFace(FrontFaceDirection.Ccw);
+                    for (int i = 0; i < sceneOpaqueCullableSpansScratch.Count; i++)
+                    {
+                        var span = sceneOpaqueCullableSpansScratch[i];
+                        BindBatchMaterialState(span.Key);
+                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
+                    }
+                }
+
+                // 2) Double-sided opaque / cutout / negative-determinant mirrored pass (CullFace disabled)
+                GL.Disable(EnableCap.CullFace);
+                if (sceneOpaqueDoubleSidedSpansScratch.Count > 0)
+                {
+                    for (int i = 0; i < sceneOpaqueDoubleSidedSpansScratch.Count; i++)
+                    {
+                        var span = sceneOpaqueDoubleSidedSpansScratch[i];
+                        BindBatchMaterialState(span.Key);
+                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
+                    }
+                }
+
+                // 3) Translucent colliders / inactive overlays pass
+                if (sceneOverlaySpansScratch.Count > 0)
+                {
+                    GL.DepthMask(false);
+                    GL.Enable(EnableCap.PolygonOffsetFill);
+                    GL.PolygonOffset(-1.5f, -1.5f);
+                    for (int i = 0; i < sceneOverlaySpansScratch.Count; i++)
+                    {
+                        var span = sceneOverlaySpansScratch[i];
+                        BindBatchMaterialState(span.Key);
+                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
+                    }
+                    GL.Disable(EnableCap.PolygonOffsetFill);
+                    GL.DepthMask(true);
+                }
+            }
+            finally
+            {
+                if (wireframePolygonMode)
+                {
+                    GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Fill);
+                }
             }
 
             // 4) Selection highlight wireframe bounding box for currently picked 3D object

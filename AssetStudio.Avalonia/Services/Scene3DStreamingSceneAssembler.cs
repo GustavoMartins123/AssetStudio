@@ -160,6 +160,7 @@ public static class Scene3DStreamingSceneAssembler
         var pendingRenderers = new List<PendingRendererRecord>(512);
         var pendingPrimitiveColliders = new List<PendingPrimitiveColliderRecord>(64);
         var pendingMeshColliders = new List<PendingMeshColliderRecord>(64);
+        var collectedLights = new List<Scene3DLightInfo>(16);
         int skippedLodCount = 0;
         int skippedAuxCount = 0;
 
@@ -176,6 +177,7 @@ public static class Scene3DStreamingSceneAssembler
                 pendingRenderers,
                 pendingPrimitiveColliders,
                 pendingMeshColliders,
+                collectedLights,
                 ref skippedLodCount,
                 ref skippedAuxCount,
                 cancellationToken);
@@ -201,12 +203,7 @@ public static class Scene3DStreamingSceneAssembler
                 return null;
             }
 
-            var sceneGraphTypes = SceneHierarchyBuilderService.GetFastSceneHierarchyObjectTypes();
-            sceneGraphTypes.Add(ClassIDType.LODGroup);
-            sceneGraphTypes.Add(ClassIDType.BoxCollider);
-            sceneGraphTypes.Add(ClassIDType.SphereCollider);
-            sceneGraphTypes.Add(ClassIDType.CapsuleCollider);
-            sceneGraphTypes.Add(ClassIDType.MeshCollider);
+            var sceneGraphTypes = CreateWaveASceneGraphTypes();
 
             var targetFiles = new List<SerializedFile>(sceneScope.SerializedFiles.Count);
             var preferredSf = sceneScope.FindSerializedFile(descriptor.SerializedFileName);
@@ -261,16 +258,21 @@ public static class Scene3DStreamingSceneAssembler
                     pendingRenderers,
                     pendingPrimitiveColliders,
                     pendingMeshColliders,
+                    collectedLights,
                     ref skippedLodCount,
                     ref skippedAuxCount,
                     cancellationToken);
             }
-            // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects & Transforms BEFORE Pass 2!
+            // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects, Transforms & Lights BEFORE Pass 2!
         }
 
         if (pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
         {
-            return new Scene3DPreviewSnapshot { SceneTitle = sceneTitle };
+            return new Scene3DPreviewSnapshot
+            {
+                SceneTitle = sceneTitle,
+                SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights)
+            };
         }
 
         // =====================================================================
@@ -342,12 +344,25 @@ public static class Scene3DStreamingSceneAssembler
             pendingRenderers,
             pendingPrimitiveColliders,
             pendingMeshColliders,
+            collectedLights,
             resolvedSurfaces,
             meshMetaByKey,
             meshColliderGeomByKey,
             skippedLodCount,
             skippedAuxCount,
             cancellationToken);
+    }
+
+    internal static HashSet<ClassIDType> CreateWaveASceneGraphTypes()
+    {
+        var sceneGraphTypes = SceneHierarchyBuilderService.GetFastSceneHierarchyObjectTypes();
+        sceneGraphTypes.Add(ClassIDType.LODGroup);
+        sceneGraphTypes.Add(ClassIDType.Light);
+        sceneGraphTypes.Add(ClassIDType.BoxCollider);
+        sceneGraphTypes.Add(ClassIDType.SphereCollider);
+        sceneGraphTypes.Add(ClassIDType.CapsuleCollider);
+        sceneGraphTypes.Add(ClassIDType.MeshCollider);
+        return sceneGraphTypes;
     }
 
     /// <summary>
@@ -574,6 +589,7 @@ public static class Scene3DStreamingSceneAssembler
         List<PendingRendererRecord> pendingRenderers,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
+        List<Scene3DLightInfo> collectedLights,
         ref int skippedLodCount,
         ref int skippedAuxCount,
         CancellationToken cancellationToken)
@@ -657,7 +673,9 @@ public static class Scene3DStreamingSceneAssembler
             Renderer? renderer = go.m_MeshRenderer as Renderer ?? go.m_SkinnedMeshRenderer;
             var components = go.m_Components;
             bool hasMultiComponents = components is { Length: > 1 };
-            if (renderer == null && go.m_MeshFilter == null && !hasMultiComponents)
+            bool hasNonTransformSingleComponent = components is { Length: 1 }
+                && (go.m_Transform == null || components[0].m_PathID != go.m_Transform.m_PathID);
+            if (renderer == null && go.m_MeshFilter == null && !hasMultiComponents && !hasNonTransformSingleComponent)
             {
                 continue;
             }
@@ -675,7 +693,8 @@ public static class Scene3DStreamingSceneAssembler
             }
 
             List<Component>? colliders = null;
-            if (components != null && hasMultiComponents)
+            List<Light>? lights = null;
+            if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
                 {
@@ -685,10 +704,15 @@ public static class Scene3DStreamingSceneAssembler
                         colliders ??= new List<Component>(2);
                         colliders.Add(comp);
                     }
+                    else if (comp is Light lightComp)
+                    {
+                        lights ??= new List<Light>(1);
+                        lights.Add(lightComp);
+                    }
                 }
             }
 
-            if (renderer == null && go.m_MeshFilter == null && colliders == null)
+            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null)
             {
                 continue;
             }
@@ -701,6 +725,14 @@ public static class Scene3DStreamingSceneAssembler
             bool effectiveActive = transform != null ? Scene3DSceneBuilder.ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string sourceFile = go.assetsFile?.fileName ?? string.Empty;
+
+            if (lights != null)
+            {
+                for (int li = 0; li < lights.Count; li++)
+                {
+                    collectedLights.Add(Scene3DSceneBuilder.ExtractLightInfo(lights[li], go.m_Name, world, effectiveActive));
+                }
+            }
 
             if (renderer != null)
             {
@@ -1936,6 +1968,7 @@ public static class Scene3DStreamingSceneAssembler
         List<PendingRendererRecord> pendingRenderers,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
+        List<Scene3DLightInfo> collectedLights,
         Dictionary<AssetRefKey, Scene3DResolvedSurface> resolvedSurfaces,
         Dictionary<AssetRefKey, MeshMetaRecord> meshMetaByKey,
         Dictionary<AssetRefKey, ColliderMeshGeometry> meshColliderGeomByKey,
@@ -2262,6 +2295,7 @@ public static class Scene3DStreamingSceneAssembler
             DirectTexturesByIndex = null,
             Items = items,
             Layers = layers,
+            SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights),
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,

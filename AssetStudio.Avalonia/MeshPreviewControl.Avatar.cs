@@ -1337,6 +1337,8 @@ namespace AssetStudio.Avalonia
                 isAnimPlaying = false;
                 animPausedByHiddenTab = true;
             }
+
+            SuspendScene3DForHiddenTab();
         }
 
         public void ResumeAfterHiddenTab()
@@ -1352,7 +1354,11 @@ namespace AssetStudio.Avalonia
                 }
             }
 
-            if (IsVisible)
+            if (isScene3DMode)
+            {
+                ResumeScene3DAfterHiddenTab();
+            }
+            else if (IsVisible)
             {
                 RequestNextFrameRendering();
             }

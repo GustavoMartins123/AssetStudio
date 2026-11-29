@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
@@ -51,6 +52,33 @@ public enum Scene3DShadingMode
     Unlit = 2,
     BasicFallback = 3
 }
+
+public enum Scene3DDisplayMode
+{
+    LitPbr = 0,
+    AlbedoOnly = 1,
+    Wireframe = 2,
+    Normals = 3,
+    ShadingHeatmap = 4
+}
+
+public sealed record Scene3DLightInfo(
+    string Name,
+    LightType Kind,
+    System.Numerics.Vector3 DirectionOrPositionRH,
+    System.Numerics.Vector3 ColorRgb,
+    float Intensity,
+    float Range,
+    bool IsEnabled);
+
+public sealed record Scene3DEffectiveLighting(
+    System.Numerics.Vector3 KeyLightDirection,
+    System.Numerics.Vector3 KeyLightColor,
+    System.Numerics.Vector3 FillLightDirection,
+    System.Numerics.Vector3 FillLightColor,
+    System.Numerics.Vector3 AmbientColor,
+    bool UsingSceneLights,
+    string SummaryText);
 
 public sealed record Scene3DTextureRef(
     int TextureIndex,
@@ -153,6 +181,7 @@ public sealed class Scene3DPreviewSnapshot
     public IReadOnlyDictionary<int, Texture2D>? DirectTexturesByIndex { get; set; }
     public IReadOnlyList<Scene3DRenderItem> Items { get; init; } = Array.Empty<Scene3DRenderItem>();
     public IReadOnlyList<SceneLayerSummary> Layers { get; init; } = Array.Empty<SceneLayerSummary>();
+    public IReadOnlyList<Scene3DLightInfo> SceneLights { get; init; } = Array.Empty<Scene3DLightInfo>();
     public System.Numerics.Vector3 BoundsMin { get; init; }
     public System.Numerics.Vector3 BoundsMax { get; init; }
     /// <summary>
@@ -831,6 +860,245 @@ public sealed record Scene3DVisibilityResult(
 public static class Scene3DSceneBuilder
 {
     public const int MaxSecondarySceneTextures = 384;
+    public const int MaxSceneLights = 16;
+
+    private static readonly System.Numerics.Vector3 StudioKeyLightDirection =
+        System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.50f, 0.78f, 0.38f));
+    private static readonly System.Numerics.Vector3 StudioKeyLightColor = new(2.25f, 2.18f, 2.05f);
+    private static readonly System.Numerics.Vector3 StudioFillLightDirection =
+        System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(-0.62f, 0.45f, -0.58f));
+    private static readonly System.Numerics.Vector3 StudioFillLightColor = new(0.62f, 0.72f, 0.88f);
+    private static readonly System.Numerics.Vector3 StudioAmbientColor = new(0.34f, 0.38f, 0.44f);
+
+    public static Scene3DEffectiveLighting ComputeEffectiveLighting(
+        IReadOnlyList<Scene3DLightInfo>? sceneLights,
+        bool useSceneLights)
+    {
+        if (!useSceneLights)
+        {
+            return new Scene3DEffectiveLighting(
+                StudioKeyLightDirection,
+                StudioKeyLightColor,
+                StudioFillLightDirection,
+                StudioFillLightColor,
+                StudioAmbientColor,
+                UsingSceneLights: false,
+                SummaryText: "Studio Lighting");
+        }
+
+        List<Scene3DLightInfo>? activeDirectionals = null;
+        int activeOtherCount = 0;
+
+        if (sceneLights != null)
+        {
+            for (int i = 0; i < sceneLights.Count; i++)
+            {
+                var light = sceneLights[i];
+                if (light == null || !light.IsEnabled || !float.IsFinite(light.Intensity) || light.Intensity <= 0.01f)
+                {
+                    continue;
+                }
+
+                if (light.Kind == LightType.Directional)
+                {
+                    activeDirectionals ??= new List<Scene3DLightInfo>(4);
+                    activeDirectionals.Add(light);
+                }
+                else
+                {
+                    activeOtherCount++;
+                }
+            }
+        }
+
+        if (activeDirectionals == null || activeDirectionals.Count == 0)
+        {
+            return new Scene3DEffectiveLighting(
+                StudioKeyLightDirection,
+                StudioKeyLightColor,
+                StudioFillLightDirection,
+                StudioFillLightColor,
+                StudioAmbientColor,
+                UsingSceneLights: false,
+                SummaryText: "Studio Lighting (no active directional light)");
+        }
+
+        activeDirectionals.Sort(static (a, b) =>
+        {
+            float scoreA = ComputeDirectionalLightScore(a);
+            float scoreB = ComputeDirectionalLightScore(b);
+            int cmp = scoreB.CompareTo(scoreA);
+            return cmp != 0 ? cmp : b.Intensity.CompareTo(a.Intensity);
+        });
+
+        var primary = activeDirectionals[0];
+        var keyDir = ResolveSurfaceToLightDirection(primary.DirectionOrPositionRH, StudioKeyLightDirection);
+        var primaryColor = ClampColor(primary.ColorRgb);
+        float keyIntensity = Math.Clamp(primary.Intensity, 0.2f, 2.5f);
+        var keyColor = primaryColor * keyIntensity;
+
+        System.Numerics.Vector3 fillDir;
+        System.Numerics.Vector3 fillColor;
+        if (activeDirectionals.Count >= 2)
+        {
+            var secondary = activeDirectionals[1];
+            fillDir = ResolveSurfaceToLightDirection(secondary.DirectionOrPositionRH, ComputeOppositeFillDirection(keyDir));
+            float fillIntensity = Math.Clamp(secondary.Intensity * 0.5f, 0.15f, 1.0f);
+            fillColor = ClampColor(secondary.ColorRgb) * fillIntensity;
+        }
+        else
+        {
+            fillDir = ComputeOppositeFillDirection(keyDir);
+            float fillScale = Math.Clamp(0.55f + keyIntensity * 0.20f, 0.45f, 1.0f);
+            fillColor = new System.Numerics.Vector3(0.42f, 0.50f, 0.62f) * fillScale;
+        }
+
+        var ambientBase = new System.Numerics.Vector3(0.28f, 0.32f, 0.38f);
+        var ambientKeyInfluence = primaryColor * 0.36f + new System.Numerics.Vector3(0.12f, 0.14f, 0.18f);
+        var ambientColor = System.Numerics.Vector3.Lerp(ambientBase, ambientKeyInfluence, 0.35f);
+
+        string primaryName = string.IsNullOrWhiteSpace(primary.Name) ? "Directional Light" : primary.Name;
+        int extraActiveLights = (activeDirectionals.Count - 1) + activeOtherCount;
+        string summary = extraActiveLights > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"Scene Light: {primaryName} ({primary.Intensity:0.##}x, +{extraActiveLights} more)")
+            : string.Create(CultureInfo.InvariantCulture, $"Scene Light: {primaryName} ({primary.Intensity:0.##}x)");
+
+        return new Scene3DEffectiveLighting(
+            keyDir,
+            keyColor,
+            fillDir,
+            fillColor,
+            ambientColor,
+            UsingSceneLights: true,
+            SummaryText: summary);
+    }
+
+    internal static Scene3DLightInfo ExtractLightInfo(
+        Light light,
+        string? gameObjectName,
+        in Matrix4x4 rhWorld,
+        bool effectiveGameObjectActive)
+    {
+        System.Numerics.Vector3 dirOrPos;
+        if (light.m_Type == LightType.Directional)
+        {
+            var forward = System.Numerics.Vector3.TransformNormal(System.Numerics.Vector3.UnitZ, rhWorld);
+            float lenSq = forward.LengthSquared();
+            dirOrPos = float.IsFinite(lenSq) && lenSq > 1e-8f
+                ? forward / MathF.Sqrt(lenSq)
+                : System.Numerics.Vector3.UnitZ;
+        }
+        else
+        {
+            var pos = rhWorld.Translation;
+            dirOrPos = float.IsFinite(pos.X) && float.IsFinite(pos.Y) && float.IsFinite(pos.Z)
+                ? pos
+                : System.Numerics.Vector3.Zero;
+        }
+
+        float r = float.IsFinite(light.m_Color.R) ? Math.Clamp(light.m_Color.R, 0f, 4f) : 1f;
+        float g = float.IsFinite(light.m_Color.G) ? Math.Clamp(light.m_Color.G, 0f, 4f) : 1f;
+        float b = float.IsFinite(light.m_Color.B) ? Math.Clamp(light.m_Color.B, 0f, 4f) : 1f;
+        float intensity = float.IsFinite(light.m_Intensity) ? MathF.Max(0f, light.m_Intensity) : 0f;
+        float range = float.IsFinite(light.m_Range) ? MathF.Max(0f, light.m_Range) : 0f;
+        string name = !string.IsNullOrWhiteSpace(gameObjectName)
+            ? gameObjectName!
+            : $"{light.m_Type} Light";
+
+        return new Scene3DLightInfo(
+            Name: name,
+            Kind: light.m_Type,
+            DirectionOrPositionRH: dirOrPos,
+            ColorRgb: new System.Numerics.Vector3(r, g, b),
+            Intensity: intensity,
+            Range: range,
+            IsEnabled: light.Enabled && effectiveGameObjectActive);
+    }
+
+    internal static IReadOnlyList<Scene3DLightInfo> FinalizeSceneLights(
+        List<Scene3DLightInfo>? collectedLights,
+        int maxLights = MaxSceneLights)
+    {
+        if (collectedLights == null || collectedLights.Count == 0 || maxLights <= 0)
+        {
+            return Array.Empty<Scene3DLightInfo>();
+        }
+
+        collectedLights.Sort(static (a, b) =>
+        {
+            int rankA = GetLightPriorityRank(a);
+            int rankB = GetLightPriorityRank(b);
+            int cmp = rankA.CompareTo(rankB);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            float scoreA = a.Kind == LightType.Directional
+                ? ComputeDirectionalLightScore(a)
+                : a.Intensity * MathF.Max(1f, a.Range);
+            float scoreB = b.Kind == LightType.Directional
+                ? ComputeDirectionalLightScore(b)
+                : b.Intensity * MathF.Max(1f, b.Range);
+            cmp = scoreB.CompareTo(scoreA);
+            return cmp != 0 ? cmp : string.CompareOrdinal(a.Name, b.Name);
+        });
+
+        int count = Math.Min(collectedLights.Count, maxLights);
+        var result = new Scene3DLightInfo[count];
+        for (int i = 0; i < count; i++)
+        {
+            result[i] = collectedLights[i];
+        }
+        return result;
+    }
+
+    private static int GetLightPriorityRank(Scene3DLightInfo light)
+    {
+        if (light.IsEnabled && light.Kind == LightType.Directional) return 0;
+        if (light.IsEnabled) return 1;
+        if (light.Kind == LightType.Directional) return 2;
+        return 3;
+    }
+
+    private static float ComputeDirectionalLightScore(Scene3DLightInfo light)
+    {
+        var c = ClampColor(light.ColorRgb);
+        float luminance = 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
+        return MathF.Max(0f, light.Intensity) * luminance;
+    }
+
+    private static System.Numerics.Vector3 ClampColor(System.Numerics.Vector3 c) => new(
+        float.IsFinite(c.X) ? Math.Clamp(c.X, 0f, 1f) : 1f,
+        float.IsFinite(c.Y) ? Math.Clamp(c.Y, 0f, 1f) : 1f,
+        float.IsFinite(c.Z) ? Math.Clamp(c.Z, 0f, 1f) : 1f);
+
+    private static System.Numerics.Vector3 ResolveSurfaceToLightDirection(
+        System.Numerics.Vector3 lightForwardDirRH,
+        System.Numerics.Vector3 fallback)
+    {
+        var toLight = -lightForwardDirRH;
+        float lenSq = toLight.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq <= 1e-8f)
+        {
+            return fallback;
+        }
+        return toLight / MathF.Sqrt(lenSq);
+    }
+
+    private static System.Numerics.Vector3 ComputeOppositeFillDirection(System.Numerics.Vector3 keyDir)
+    {
+        var opp = new System.Numerics.Vector3(
+            -keyDir.X,
+            Math.Clamp(-keyDir.Y * 0.25f + 0.45f, 0.2f, 0.85f),
+            -keyDir.Z);
+        float lenSq = opp.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq <= 1e-6f)
+        {
+            return StudioFillLightDirection;
+        }
+        return opp / MathF.Sqrt(lenSq);
+    }
 
     private static readonly string[] AuxiliaryNameMarkers =
     [
@@ -1381,6 +1649,7 @@ public static class Scene3DSceneBuilder
         var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(128, ReferenceEqualityComparer.Instance);
         var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
         var layerCounts = new int[32];
+        var collectedLights = new List<Scene3DLightInfo>(16);
 
         int secondaryTextureCount = 0;
 
@@ -1451,7 +1720,9 @@ public static class Scene3DSceneBuilder
             Renderer? renderer = go.m_MeshRenderer as Renderer ?? go.m_SkinnedMeshRenderer;
             var components = go.m_Components;
             bool hasMultiComponents = components is { Length: > 1 };
-            if (renderer == null && go.m_MeshFilter == null && !hasMultiComponents)
+            bool hasNonTransformSingleComponent = components is { Length: 1 }
+                && (go.m_Transform == null || components[0].m_PathID != go.m_Transform.m_PathID);
+            if (renderer == null && go.m_MeshFilter == null && !hasMultiComponents && !hasNonTransformSingleComponent)
             {
                 continue;
             }
@@ -1468,9 +1739,10 @@ public static class Scene3DSceneBuilder
                 }
             }
 
-            // Detect colliders only if needed; skip GameObjects with neither renderer, meshFilter, nor collider.
+            // Detect colliders and lights only if needed; skip GameObjects with neither renderer, meshFilter, collider, nor light.
             List<Component>? colliders = null;
-            if (components != null && hasMultiComponents)
+            List<Light>? lights = null;
+            if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
                 {
@@ -1480,10 +1752,15 @@ public static class Scene3DSceneBuilder
                         colliders ??= new List<Component>(2);
                         colliders.Add(comp);
                     }
+                    else if (comp is Light lightComp)
+                    {
+                        lights ??= new List<Light>(1);
+                        lights.Add(lightComp);
+                    }
                 }
             }
 
-            if (renderer == null && go.m_MeshFilter == null && colliders == null)
+            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null)
             {
                 continue;
             }
@@ -1497,6 +1774,14 @@ public static class Scene3DSceneBuilder
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string layerName = GetUnityLayerName(layer);
             string sourceFile = go.assetsFile?.fileName ?? string.Empty;
+
+            if (lights != null)
+            {
+                for (int li = 0; li < lights.Count; li++)
+                {
+                    collectedLights.Add(ExtractLightInfo(lights[li], go.m_Name, world, effectiveActive));
+                }
+            }
 
             if (renderer != null)
             {
@@ -1826,6 +2111,7 @@ public static class Scene3DSceneBuilder
             DirectTexturesByIndex = directTexturesByIndex.Count > 0 ? directTexturesByIndex : null,
             Items = items,
             Layers = layers,
+            SceneLights = FinalizeSceneLights(collectedLights),
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,
