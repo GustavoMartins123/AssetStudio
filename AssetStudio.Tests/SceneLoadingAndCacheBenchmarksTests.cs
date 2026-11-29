@@ -678,4 +678,137 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void Scene3DBuilder_PerSubMeshSurfaces_DeduplicatesTexturesAndRoundTripsSqliteV2LayoutCache()
+    {
+        var (cache, tempRoot, projectDir, signature) = CreateInitializedProjectCache("scene3d_textures_v2");
+        try
+        {
+            using (cache)
+            using (var am = new AssetsManager { LazyLoading = true })
+            {
+                var sf = CreateSyntheticSerializedFile(am, "CAB-textured-room");
+                var mesh = CreateUnitCubeMesh(sf, 100, "DeskMultiSubMesh");
+                mesh.m_SubMeshes = new[]
+                {
+                    new SubMesh
+                    {
+                        firstByte = 0,
+                        indexCount = 18,
+                        topology = GfxPrimitiveType.Triangles,
+                        localAABB = new AABB { m_Center = new AssetStudio.Vector3(0, 0, 0), m_Extent = new AssetStudio.Vector3(0.5f, 0.5f, 0.5f) }
+                    },
+                    new SubMesh
+                    {
+                        firstByte = 18 * 4,
+                        indexCount = 18,
+                        topology = GfxPrimitiveType.Triangles,
+                        localAABB = new AABB { m_Center = new AssetStudio.Vector3(0, 0, 0), m_Extent = new AssetStudio.Vector3(0.5f, 0.5f, 0.5f) }
+                    }
+                };
+
+                var roots = new List<GameObject>();
+                for (int i = 0; i < 3; i++)
+                {
+                    var go = (GameObject)RuntimeHelpers.GetUninitializedObject(typeof(GameObject));
+                    go.assetsFile = sf;
+                    go.m_PathID = 200 + i * 10;
+                    go.type = ClassIDType.GameObject;
+                    go.m_Name = $"Desk_{i}";
+                    go.m_IsActive = true;
+                    sf.AddObject(go);
+
+                    var tr = (Transform)RuntimeHelpers.GetUninitializedObject(typeof(Transform));
+                    tr.assetsFile = sf;
+                    tr.m_PathID = 201 + i * 10;
+                    tr.type = ClassIDType.Transform;
+                    tr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+                    tr.m_LocalPosition = new AssetStudio.Vector3(i * 3f, 0f, 0f);
+                    tr.m_LocalRotation = new AssetStudio.Quaternion(0, 0, 0, 1);
+                    tr.m_LocalScale = new AssetStudio.Vector3(1, 1, 1);
+                    tr.m_Father = new PPtr<Transform>(0, 0, sf);
+                    tr.m_Children = Array.Empty<PPtr<Transform>>();
+                    sf.AddObject(tr);
+
+                    var mf = (MeshFilter)RuntimeHelpers.GetUninitializedObject(typeof(MeshFilter));
+                    mf.assetsFile = sf;
+                    mf.m_PathID = 202 + i * 10;
+                    mf.type = ClassIDType.MeshFilter;
+                    mf.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+                    mf.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, sf);
+                    sf.AddObject(mf);
+
+                    var mr = (MeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(MeshRenderer));
+                    mr.assetsFile = sf;
+                    mr.m_PathID = 203 + i * 10;
+                    mr.type = ClassIDType.MeshRenderer;
+                    mr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+                    mr.m_Enabled = true;
+                    mr.m_Materials = Array.Empty<PPtr<Material>>();
+                    sf.AddObject(mr);
+
+                    go.m_Transform = tr;
+                    go.m_MeshFilter = mf;
+                    go.m_MeshRenderer = mr;
+                    go.m_Components = new[]
+                    {
+                        new PPtr<Component>(0, tr.m_PathID, sf),
+                        new PPtr<Component>(0, mf.m_PathID, sf),
+                        new PPtr<Component>(0, mr.m_PathID, sf)
+                    };
+                    roots.Add(go);
+                }
+
+                var snap = Scene3DSceneBuilder.BuildFromRootGameObjects(
+                    roots,
+                    "TexturedOffice",
+                    surfaceResolver: (_, _, slot) => slot == 0
+                        ? new Scene3DResolvedSurface(
+                            new System.Numerics.Vector4(0.95f, 0.90f, 0.85f, 1f),
+                            "CAB-tex#1001",
+                            new System.Numerics.Vector4(2f, 2f, 0.25f, 0.5f),
+                            PreserveAlpha: false,
+                            "WoodDesk")
+                        : new Scene3DResolvedSurface(
+                            new System.Numerics.Vector4(0.8f, 0.9f, 1f, 1f),
+                            "CAB-tex#1002",
+                            new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                            PreserveAlpha: true,
+                            "GlassTop"));
+
+                // 3 desks * 2 submeshes = 6 items, deduplicated into 2 unique (mesh,submesh) slices and 2 unique textures!
+                Assert.Equal(6, snap.Items.Count);
+                Assert.Equal(2, snap.UniqueMeshCount);
+                Assert.Equal(2, snap.UniqueTextureCount);
+                Assert.Equal("CAB-tex#1001", snap.UniqueTextures[0].AssetUniqueId);
+                Assert.False(snap.UniqueTextures[0].PreserveAlpha);
+                Assert.Equal("CAB-tex#1002", snap.UniqueTextures[1].AssetUniqueId);
+                Assert.True(snap.UniqueTextures[1].PreserveAlpha);
+                Assert.Equal(new System.Numerics.Vector4(2f, 2f, 0.25f, 0.5f), snap.Items[0].UvScaleOffset);
+                Assert.Equal(0, snap.Items[0].TextureIndex);
+                Assert.Equal(1, snap.Items[1].TextureIndex);
+                Assert.True(snap.Items[1].PreserveAlpha);
+
+                // Round-trip through SQLite Scene3DLayoutCache v2
+                Assert.True(cache.SaveCachedScene3DLayout(projectDir, signature, "file:CAB-textured-room", snap));
+                Assert.True(cache.TryLoadCachedScene3DLayout(projectDir, signature, "file:CAB-textured-room", out var cached));
+                var hydrated = Scene3DSceneBuilder.BuildFromCachedLayout(cached!, (_, pathId) => pathId == mesh.m_PathID ? mesh : null);
+
+                Assert.Equal(6, hydrated.Items.Count);
+                Assert.Equal(2, hydrated.UniqueTextureCount);
+                Assert.Equal("CAB-tex#1001", hydrated.UniqueTextures[0].AssetUniqueId);
+                Assert.Equal("CAB-tex#1002", hydrated.UniqueTextures[1].AssetUniqueId);
+                Assert.Equal(new System.Numerics.Vector4(2f, 2f, 0.25f, 0.5f), hydrated.Items[0].UvScaleOffset);
+                Assert.Equal(0, hydrated.Items[0].TextureIndex);
+                Assert.Equal(1, hydrated.Items[1].TextureIndex);
+                Assert.True(hydrated.Items[1].PreserveAlpha);
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

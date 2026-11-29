@@ -27,10 +27,24 @@ public sealed class Scene3DUniqueMesh
     public System.Numerics.Vector3 LocalMax { get; init; }
 }
 
+public sealed record Scene3DTextureRef(
+    int TextureIndex,
+    string AssetUniqueId,
+    bool PreserveAlpha);
+
+public sealed record Scene3DResolvedSurface(
+    System.Numerics.Vector4 BaseColor,
+    string TextureAssetId,
+    System.Numerics.Vector4 UvScaleOffset,
+    bool PreserveAlpha,
+    string MaterialName,
+    Texture2D? DirectTexture = null);
+
 public sealed class Scene3DRenderItem
 {
     public int Index { get; init; }
     public int MeshIndex { get; init; } = -1;
+    public int TextureIndex { get; init; } = -1;
     public string Name { get; init; } = string.Empty;
     public string HierarchyPath { get; init; } = string.Empty;
     public int Layer { get; init; }
@@ -39,12 +53,14 @@ public sealed class Scene3DRenderItem
     public bool IsCollider { get; init; }
     public ColliderKind? ColliderKind { get; init; }
     public bool IsTrigger { get; init; }
+    public bool PreserveAlpha { get; init; }
     public Mesh? SourceMesh { get; init; }
     public ColliderMeshGeometry? ColliderGeometry { get; init; }
     public Matrix4x4 WorldMatrix { get; init; } = Matrix4x4.Identity;
     public System.Numerics.Vector3 WorldMin { get; init; }
     public System.Numerics.Vector3 WorldMax { get; init; }
     public System.Numerics.Vector4 Tint { get; init; } = new(0.80f, 0.82f, 0.86f, 1.0f);
+    public System.Numerics.Vector4 UvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
     public long GameObjectPathId { get; init; }
     public string SourceFileName { get; init; } = string.Empty;
 }
@@ -55,6 +71,8 @@ public sealed class Scene3DPreviewSnapshot
 {
     public string SceneTitle { get; init; } = string.Empty;
     public IReadOnlyList<Scene3DUniqueMesh> UniqueMeshes { get; init; } = Array.Empty<Scene3DUniqueMesh>();
+    public IReadOnlyList<Scene3DTextureRef> UniqueTextures { get; init; } = Array.Empty<Scene3DTextureRef>();
+    public IReadOnlyDictionary<int, Texture2D>? DirectTexturesByIndex { get; init; }
     public IReadOnlyList<Scene3DRenderItem> Items { get; init; } = Array.Empty<Scene3DRenderItem>();
     public IReadOnlyList<SceneLayerSummary> Layers { get; init; } = Array.Empty<SceneLayerSummary>();
     public System.Numerics.Vector3 BoundsMin { get; init; }
@@ -68,6 +86,7 @@ public sealed class Scene3DPreviewSnapshot
     public int RendererItemCount { get; init; }
     public int ColliderItemCount { get; init; }
     public int UniqueMeshCount => UniqueMeshes.Count;
+    public int UniqueTextureCount => UniqueTextures.Count;
     public int SkippedLodRendererCount { get; init; }
     public int SkippedAuxiliaryRendererCount { get; init; }
 }
@@ -322,7 +341,8 @@ public static class Scene3DSceneBuilder
         Func<Renderer, Mesh, int, Material?>? materialResolver = null,
         Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver = null,
         CancellationToken cancellationToken = default,
-        Action<int, int, string>? progressCallback = null)
+        Action<int, int, string>? progressCallback = null,
+        Func<Renderer, Mesh, int, Scene3DResolvedSurface?>? surfaceResolver = null)
     {
         ArgumentNullException.ThrowIfNull(roots);
 
@@ -397,7 +417,8 @@ public static class Scene3DSceneBuilder
             lodExclusions,
             alreadyLinked: true,
             cancellationToken,
-            progressCallback);
+            progressCallback,
+            surfaceResolver);
     }
 
     public static Scene3DPreviewSnapshot BuildFromGameObjects(
@@ -415,7 +436,8 @@ public static class Scene3DSceneBuilder
             lodExclusions: null,
             alreadyLinked: false,
             cancellationToken,
-            progressCallback: null);
+            progressCallback: null,
+            surfaceResolver: null);
 
     /// <summary>
     /// Rehydrates a persisted SQLite <see cref="CachedScene3DLayoutData"/> into a live GPU-ready
@@ -531,6 +553,7 @@ public static class Scene3DSceneBuilder
             {
                 Index = items.Count,
                 MeshIndex = mappedIdx,
+                TextureIndex = entry.TextureIndex,
                 Name = entry.Name,
                 HierarchyPath = entry.HierarchyPath,
                 Layer = layer,
@@ -539,18 +562,27 @@ public static class Scene3DSceneBuilder
                 IsCollider = entry.IsCollider,
                 ColliderKind = entry.ColliderKind,
                 IsTrigger = entry.IsTrigger,
+                PreserveAlpha = entry.PreserveAlpha,
                 SourceMesh = uMesh.SourceMesh,
                 ColliderGeometry = uMesh.ColliderGeometry,
                 WorldMatrix = entry.WorldMatrix,
                 WorldMin = entry.WorldMin,
                 WorldMax = entry.WorldMax,
                 Tint = entry.Tint,
+                UvScaleOffset = entry.UvScaleOffset,
                 GameObjectPathId = entry.GameObjectPathId,
                 SourceFileName = entry.SourceFileName
             });
 
             if (entry.IsCollider) colliderCount++;
             else rendererCount++;
+        }
+
+        var uniqueTextures = new List<Scene3DTextureRef>(layout.UniqueTextures.Count);
+        for (int t = 0; t < layout.UniqueTextures.Count; t++)
+        {
+            var ct = layout.UniqueTextures[t];
+            uniqueTextures.Add(new Scene3DTextureRef(ct.TextureIndex, ct.AssetUniqueId, ct.PreserveAlpha));
         }
 
         var layers = new List<SceneLayerSummary>();
@@ -566,6 +598,7 @@ public static class Scene3DSceneBuilder
         {
             SceneTitle = string.IsNullOrWhiteSpace(layout.SceneTitle) ? "Scene 3D Preview" : layout.SceneTitle,
             UniqueMeshes = uniqueMeshes,
+            UniqueTextures = uniqueTextures,
             Items = items,
             Layers = layers,
             BoundsMin = layout.BoundsMin,
@@ -588,11 +621,15 @@ public static class Scene3DSceneBuilder
         LodGroupExclusionResult? lodExclusions,
         bool alreadyLinked,
         CancellationToken cancellationToken,
-        Action<int, int, string>? progressCallback)
+        Action<int, int, string>? progressCallback,
+        Func<Renderer, Mesh, int, Scene3DResolvedSurface?>? surfaceResolver)
     {
         ArgumentNullException.ThrowIfNull(gameObjects);
         var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
         var meshKeyToIndex = new Dictionary<UniqueMeshKey, int>(256);
+        var uniqueTextures = new List<Scene3DTextureRef>(128);
+        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha), int>();
+        var directTexturesByIndex = new Dictionary<int, Texture2D>();
         var items = new List<Scene3DRenderItem>(Math.Max(64, gameObjects.Count / 3));
         var worldMatrixCache = new Dictionary<Transform, Matrix4x4>(Math.Max(64, gameObjects.Count / 2), ReferenceEqualityComparer.Instance);
         var hierarchyPathCache = new Dictionary<Transform, string>(Math.Max(64, gameObjects.Count / 3), ReferenceEqualityComparer.Instance);
@@ -600,6 +637,32 @@ public static class Scene3DSceneBuilder
         var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(128, ReferenceEqualityComparer.Instance);
         var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
         var layerCounts = new int[32];
+
+        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTexture)
+        {
+            var effectiveId = assetUniqueId;
+            if (string.IsNullOrWhiteSpace(effectiveId) && directTexture?.assetsFile != null)
+            {
+                effectiveId = AssetHandle.BuildUniqueID(directTexture.assetsFile, directTexture.m_PathID);
+            }
+            if (string.IsNullOrWhiteSpace(effectiveId))
+            {
+                return -1;
+            }
+
+            var key = (effectiveId!, preserveAlpha);
+            if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
+            {
+                texIdx = uniqueTextures.Count;
+                uniqueTextures.Add(new Scene3DTextureRef(texIdx, effectiveId!, preserveAlpha));
+                textureKeyToIndex[key] = texIdx;
+            }
+            if (directTexture != null && !directTexturesByIndex.ContainsKey(texIdx))
+            {
+                directTexturesByIndex[texIdx] = directTexture;
+            }
+            return texIdx;
+        }
 
         System.Numerics.Vector3 sceneMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
         System.Numerics.Vector3 sceneMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
@@ -721,87 +784,127 @@ public static class Scene3DSceneBuilder
 
                 if (resolvedMesh != null)
                 {
-                    int firstSub = 0;
-                    int subCount = 0;
+                    resolvedMesh.EnsureProcessed();
+                    if (resolvedMesh.m_VertexCount <= 0 || resolvedMesh.m_Vertices is not { Length: >= 3 })
+                    {
+                        goto CollectColliders;
+                    }
+
+                    int meshSubMeshTotal = resolvedMesh.m_SubMeshes is { Length: > 0 } ? resolvedMesh.m_SubMeshes.Length : 1;
                     bool isStaticBatched = false;
+                    int sliceCount;
+                    int baseSubMesh = 0;
+                    uint[]? subsetIndices = null;
+
                     if (renderer.m_StaticBatchInfo is { subMeshCount: > 0 } sbi)
                     {
-                        firstSub = sbi.firstSubMesh;
-                        subCount = sbi.subMeshCount;
+                        baseSubMesh = sbi.firstSubMesh;
+                        sliceCount = Math.Min(sbi.subMeshCount, Math.Max(1, meshSubMeshTotal - sbi.firstSubMesh));
                         isStaticBatched = true;
                     }
                     else if (renderer.m_SubsetIndices is { Length: > 0 } subsets)
                     {
-                        firstSub = (int)subsets.Min();
-                        subCount = subsets.Length;
+                        subsetIndices = subsets;
+                        sliceCount = subsets.Length;
                         isStaticBatched = true;
                     }
-
-                    // Deduplicate unique (Mesh, submesh range) ONCE — avoids reprocessing the same mesh 200 times!
-                    var key = new UniqueMeshKey(resolvedMesh, firstSub, subCount);
-                    if (!meshKeyToIndex.TryGetValue(key, out int uniqueIdx))
+                    else
                     {
-                        resolvedMesh.EnsureProcessed();
-                        if (resolvedMesh.m_VertexCount <= 0 || resolvedMesh.m_Vertices is not { Length: >= 3 })
-                        {
-                            goto CollectColliders;
-                        }
-
-                        ComputeLocalBoundsForSubMeshes(resolvedMesh, firstSub, subCount, out var localMin, out var localMax);
-                        uniqueIdx = uniqueMeshes.Count;
-                        uniqueMeshes.Add(new Scene3DUniqueMesh
-                        {
-                            MeshIndex = uniqueIdx,
-                            Name = string.IsNullOrWhiteSpace(resolvedMesh.m_Name) ? $"Mesh_{uniqueIdx}" : resolvedMesh.m_Name,
-                            SourceMesh = resolvedMesh,
-                            MeshSourceFileName = resolvedMesh.assetsFile?.fileName ?? string.Empty,
-                            MeshPathId = resolvedMesh.m_PathID,
-                            FirstSubMesh = firstSub,
-                            SubMeshCount = subCount,
-                            LocalMin = localMin,
-                            LocalMax = localMax
-                        });
-                        meshKeyToIndex[key] = uniqueIdx;
+                        sliceCount = meshSubMeshTotal;
                     }
 
-                    var uMesh = uniqueMeshes[uniqueIdx];
                     // Static-batched Unity meshes already store vertices in world/batch-root space!
                     Matrix4x4 effectiveWorld = isStaticBatched ? Matrix4x4.Identity : world;
-                    TransformAabb(uMesh.LocalMin, uMesh.LocalMax, effectiveWorld, out var wMin, out var wMax);
+                    bool rendererCounted = false;
 
-                    // Extract real Material albedo tint (matching SceneGlbExporter's material resolution!)
-                    Material? primaryMat = materialResolver?.Invoke(renderer, resolvedMesh, firstSub)
-                        ?? TryResolveDirectMaterial(renderer, firstSub);
-                    bool isAuxiliary = !renderer.m_Enabled || IsLikelyAuxiliaryHelper(go.m_Name, path, primaryMat);
-                    if (isAuxiliary)
+                    for (int slice = 0; slice < sliceCount; slice++)
                     {
-                        skippedAuxCount++;
+                        int subIdx = subsetIndices != null ? (int)subsetIndices[slice] : (baseSubMesh + slice);
+                        if (subIdx < 0 || subIdx >= meshSubMeshTotal)
+                        {
+                            continue;
+                        }
+
+                        int uniqueFirstSub = meshSubMeshTotal > 1 ? subIdx : 0;
+                        int uniqueSubCount = meshSubMeshTotal > 1 ? 1 : 0;
+                        var key = new UniqueMeshKey(resolvedMesh, uniqueFirstSub, uniqueSubCount);
+                        if (!meshKeyToIndex.TryGetValue(key, out int uniqueIdx))
+                        {
+                            ComputeLocalBoundsForSubMeshes(resolvedMesh, uniqueFirstSub, uniqueSubCount, out var localMin, out var localMax);
+                            uniqueIdx = uniqueMeshes.Count;
+                            uniqueMeshes.Add(new Scene3DUniqueMesh
+                            {
+                                MeshIndex = uniqueIdx,
+                                Name = string.IsNullOrWhiteSpace(resolvedMesh.m_Name) ? $"Mesh_{uniqueIdx}" : resolvedMesh.m_Name,
+                                SourceMesh = resolvedMesh,
+                                MeshSourceFileName = resolvedMesh.assetsFile?.fileName ?? string.Empty,
+                                MeshPathId = resolvedMesh.m_PathID,
+                                FirstSubMesh = uniqueFirstSub,
+                                SubMeshCount = uniqueSubCount,
+                                LocalMin = localMin,
+                                LocalMax = localMax
+                            });
+                            meshKeyToIndex[key] = uniqueIdx;
+                        }
+
+                        var uMesh = uniqueMeshes[uniqueIdx];
+                        TransformAabb(uMesh.LocalMin, uMesh.LocalMax, effectiveWorld, out var wMin, out var wMax);
+
+                        // Reuse the existing preview material/texture surface resolver when provided,
+                        // otherwise extract color + direct main texture + UV scale/offset from Material.
+                        var surface = surfaceResolver?.Invoke(renderer, resolvedMesh, slice);
+                        Material? fallbackMat = null;
+                        if (surface == null)
+                        {
+                            fallbackMat = materialResolver?.Invoke(renderer, resolvedMesh, slice)
+                                ?? TryResolveDirectMaterial(renderer, slice);
+                            surface = BuildDefaultSurfaceFromMaterial(fallbackMat, materialColorCache);
+                        }
+
+                        bool isAuxiliary = !renderer.m_Enabled || IsLikelyAuxiliaryHelper(go.m_Name, path, surface.MaterialName);
+                        if (isAuxiliary)
+                        {
+                            if (!rendererCounted) skippedAuxCount++;
+                        }
+
+                        bool itemActive = effectiveActive && !isAuxiliary;
+                        int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
+
+                        var tint = itemActive
+                            ? surface.BaseColor
+                            : new System.Numerics.Vector4(0.55f, 0.62f, 0.78f, 0.40f);
+                        if (itemActive && texIdx >= 0 && tint.X < 0.08f && tint.Y < 0.08f && tint.Z < 0.08f)
+                        {
+                            // Prevent dark uninitialized material colors from blacking out a valid diffuse texture.
+                            tint = new System.Numerics.Vector4(1f, 1f, 1f, tint.W);
+                        }
+
+                        items.Add(new Scene3DRenderItem
+                        {
+                            Index = items.Count,
+                            MeshIndex = uniqueIdx,
+                            TextureIndex = texIdx,
+                            Name = string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name,
+                            HierarchyPath = path,
+                            Layer = layer,
+                            LayerName = layerName,
+                            IsActive = itemActive,
+                            IsCollider = false,
+                            PreserveAlpha = surface.PreserveAlpha,
+                            SourceMesh = resolvedMesh,
+                            WorldMatrix = effectiveWorld,
+                            WorldMin = wMin,
+                            WorldMax = wMax,
+                            Tint = tint,
+                            UvScaleOffset = surface.UvScaleOffset,
+                            GameObjectPathId = go.m_PathID,
+                            SourceFileName = sourceFile
+                        });
+                        ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                        layerCounts[layer]++;
+                        rendererCount++;
+                        rendererCounted = true;
                     }
-                    bool itemActive = effectiveActive && !isAuxiliary;
-
-                    var tint = ResolveMaterialTint(primaryMat, itemActive, materialColorCache);
-
-                    items.Add(new Scene3DRenderItem
-                    {
-                        Index = items.Count,
-                        MeshIndex = uniqueIdx,
-                        Name = string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name,
-                        HierarchyPath = path,
-                        Layer = layer,
-                        LayerName = layerName,
-                        IsActive = itemActive,
-                        IsCollider = false,
-                        SourceMesh = resolvedMesh,
-                        WorldMatrix = effectiveWorld,
-                        WorldMin = wMin,
-                        WorldMax = wMax,
-                        Tint = tint,
-                        GameObjectPathId = go.m_PathID,
-                        SourceFileName = sourceFile
-                    });
-                    ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
-                    layerCounts[layer]++;
-                    rendererCount++;
                 }
             }
             else if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var orphanMesh))
@@ -933,6 +1036,8 @@ public static class Scene3DSceneBuilder
         {
             SceneTitle = string.IsNullOrWhiteSpace(sceneTitle) ? "Scene 3D Preview" : sceneTitle!,
             UniqueMeshes = uniqueMeshes,
+            UniqueTextures = uniqueTextures,
+            DirectTexturesByIndex = directTexturesByIndex.Count > 0 ? directTexturesByIndex : null,
             Items = items,
             Layers = layers,
             BoundsMin = sceneMin,
@@ -1128,7 +1233,87 @@ public static class Scene3DSceneBuilder
         return tint;
     }
 
-    private static bool IsLikelyAuxiliaryHelper(string? goName, string hierarchyPath, Material? mat)
+    private static Scene3DResolvedSurface BuildDefaultSurfaceFromMaterial(
+        Material? mat,
+        Dictionary<Material, System.Numerics.Vector4> colorCache)
+    {
+        if (mat == null)
+        {
+            return new Scene3DResolvedSurface(
+                BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
+                TextureAssetId: string.Empty,
+                UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                PreserveAlpha: false,
+                MaterialName: string.Empty);
+        }
+
+        Texture2D? mainTex = null;
+        var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
+        var texEnvs = mat.m_SavedProperties?.m_TexEnvs;
+        if (texEnvs != null && texEnvs.Length > 0)
+        {
+            foreach (var preferredSlot in MaterialPreviewBuilder.PreferredTextureSlots)
+            {
+                for (int i = 0; i < texEnvs.Length; i++)
+                {
+                    if (!string.Equals(texEnvs[i].Key, preferredSlot, StringComparison.OrdinalIgnoreCase)) continue;
+                    var env = texEnvs[i].Value;
+                    if (env?.m_Texture != null && !env.m_Texture.IsNull && env.m_Texture.TryGet(out var t) && t is Texture2D t2d)
+                    {
+                        mainTex = t2d;
+                        uvScaleOffset = ExtractUvScaleOffset(env);
+                        break;
+                    }
+                }
+                if (mainTex != null) break;
+            }
+
+            if (mainTex == null)
+            {
+                for (int i = 0; i < texEnvs.Length; i++)
+                {
+                    if (string.IsNullOrWhiteSpace(texEnvs[i].Key) || MaterialPreviewBuilder.IsNonDiffuseTextureSlot(texEnvs[i].Key)) continue;
+                    var env = texEnvs[i].Value;
+                    if (env?.m_Texture != null && !env.m_Texture.IsNull && env.m_Texture.TryGet(out var t) && t is Texture2D t2d)
+                    {
+                        mainTex = t2d;
+                        uvScaleOffset = ExtractUvScaleOffset(env);
+                        break;
+                    }
+                }
+            }
+        }
+
+        var color = ResolveMaterialTint(mat, isActive: true, colorCache);
+        if (mainTex != null && color == new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f))
+        {
+            color = new System.Numerics.Vector4(1f, 1f, 1f, 1f);
+        }
+
+        string texId = mainTex?.assetsFile != null
+            ? AssetHandle.BuildUniqueID(mainTex.assetsFile, mainTex.m_PathID)
+            : string.Empty;
+
+        return new Scene3DResolvedSurface(
+            BaseColor: color,
+            TextureAssetId: texId,
+            UvScaleOffset: uvScaleOffset,
+            PreserveAlpha: false,
+            MaterialName: mat.m_Name ?? string.Empty,
+            DirectTexture: mainTex);
+    }
+
+    public static System.Numerics.Vector4 ExtractUvScaleOffset(UnityTexEnv? env)
+    {
+        if (env == null) return new System.Numerics.Vector4(1f, 1f, 0f, 0f);
+        float sx = float.IsFinite(env.m_Scale.X) && MathF.Abs(env.m_Scale.X) > 1e-5f ? env.m_Scale.X : 1f;
+        float sy = float.IsFinite(env.m_Scale.Y) && MathF.Abs(env.m_Scale.Y) > 1e-5f ? env.m_Scale.Y : 1f;
+        float ox = float.IsFinite(env.m_Offset.X) ? env.m_Offset.X : 0f;
+        float oy = float.IsFinite(env.m_Offset.Y) ? env.m_Offset.Y : 0f;
+        return new System.Numerics.Vector4(sx, sy, ox, oy);
+    }
+
+    private static bool IsLikelyAuxiliaryHelper(string? goName, string hierarchyPath, string? matName)
     {
         string combined = $"{goName} {hierarchyPath}";
         foreach (var marker in AuxiliaryNameMarkers)
@@ -1138,11 +1323,11 @@ public static class Scene3DSceneBuilder
                 return true;
             }
         }
-        if (mat != null && !string.IsNullOrEmpty(mat.m_Name))
+        if (!string.IsNullOrEmpty(matName))
         {
-            if (mat.m_Name.Contains("occlude", StringComparison.OrdinalIgnoreCase)
-                || mat.m_Name.Contains("collider", StringComparison.OrdinalIgnoreCase)
-                || mat.m_Name.Contains("invisible", StringComparison.OrdinalIgnoreCase))
+            if (matName.Contains("occlude", StringComparison.OrdinalIgnoreCase)
+                || matName.Contains("collider", StringComparison.OrdinalIgnoreCase)
+                || matName.Contains("invisible", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

@@ -33,39 +33,65 @@ void main()
         private const string vsSceneInstancedSource = @"
 layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 normalDirection;
+layout(location = 2) in vec2 vertexTexCoord;
 layout(location = 4) in vec4 iModelCol0;
 layout(location = 5) in vec4 iModelCol1;
 layout(location = 6) in vec4 iModelCol2;
 layout(location = 7) in vec4 iModelCol3;
 layout(location = 8) in vec4 iTint;
+layout(location = 9) in vec4 iUvScaleOffset;
 uniform mat4 viewMatrix;
 uniform mat4 projMatrix;
 out vec3 vWorldNormal;
+out vec2 vTexCoord;
 out vec4 vTint;
+out vec4 vUvScaleOffset;
 void main()
 {
 	mat4 modelMat = mat4(iModelCol0, iModelCol1, iModelCol2, iModelCol3);
 	gl_Position = projMatrix * viewMatrix * modelMat * vec4(vertexPosition, 1.0);
 	vec3 wn = mat3(modelMat) * normalDirection;
 	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+	vTexCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y);
 	vTint = iTint;
+	vUvScaleOffset = iUvScaleOffset;
 }";
 
         private const string fsSceneInstancedSource = @"
 in vec3 vWorldNormal;
+in vec2 vTexCoord;
 in vec4 vTint;
+in vec4 vUvScaleOffset;
+uniform sampler2D uMainTex;
+uniform int uHasTexture;
+uniform int uAlphaTest;
 layout(location = 0) out vec4 outputColor;
 void main()
 {
+	vec4 texColor = vec4(1.0);
+	if (uHasTexture == 1)
+	{
+		vec2 uv = vec2(
+			vTexCoord.x * vUvScaleOffset.x + vUvScaleOffset.z,
+			1.0 - ((1.0 - vTexCoord.y) * vUvScaleOffset.y + vUvScaleOffset.w));
+		texColor = texture(uMainTex, uv);
+		if (uAlphaTest == 1 && texColor.a < 0.08)
+		{
+			discard;
+		}
+	}
 	vec3 unitNormal = normalize(vWorldNormal);
 	if (!gl_FrontFacing)
 		unitNormal = -unitNormal;
 	float keyLight = max(dot(unitNormal, normalize(vec3(0.55, 0.72, 0.42))), 0.0);
 	float fillLight = max(dot(unitNormal, normalize(vec3(-0.60, 0.35, -0.50))), 0.0);
 	float hemi = 0.5 + 0.5 * unitNormal.y;
-	vec3 ambient = mix(vec3(0.24, 0.25, 0.29), vec3(0.46, 0.50, 0.58), hemi);
-	vec3 light = ambient + keyLight * vec3(0.68, 0.66, 0.62) + fillLight * vec3(0.22, 0.26, 0.34);
-	outputColor = vec4(clamp(vTint.rgb * light, 0.0, 1.0), vTint.a);
+	vec3 ambient = mix(vec3(0.28, 0.30, 0.34), vec3(0.42, 0.45, 0.50), hemi);
+	vec3 light = ambient + keyLight * vec3(0.52, 0.50, 0.48) + fillLight * vec3(0.16, 0.19, 0.24);
+	vec3 lit = texColor.rgb * vTint.rgb * light;
+	vec3 mapped = lit / (vec3(1.0) + max(lit - vec3(0.92), vec3(0.0)) * 0.55);
+	float outAlpha = vTint.a * (uHasTexture == 1 ? texColor.a : 1.0);
+	outputColor = vec4(clamp(mapped, 0.0, 1.0), outAlpha);
 }";
 
         private const string fsSource = @"
@@ -561,6 +587,9 @@ void main()
         private int pgmSceneInstancedID;
         private int uniformViewMatrixSceneInstanced;
         private int uniformProjMatrixSceneInstanced;
+        private int uniformSceneInstancedMainTex;
+        private int uniformSceneInstancedHasTexture;
+        private int uniformSceneInstancedAlphaTest;
 
         protected override void OnOpenGlInit(GlInterface gl)
         {
@@ -661,6 +690,9 @@ void main()
                 pgmSceneInstancedID = CreateShaderProgram(glslVersion, precision, vsSceneInstancedSource, fsSceneInstancedSource, nameof(pgmSceneInstancedID));
                 uniformViewMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "viewMatrix");
                 uniformProjMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "projMatrix");
+                uniformSceneInstancedMainTex = GL.GetUniformLocation(pgmSceneInstancedID, "uMainTex");
+                uniformSceneInstancedHasTexture = GL.GetUniformLocation(pgmSceneInstancedID, "uHasTexture");
+                uniformSceneInstancedAlphaTest = GL.GetUniformLocation(pgmSceneInstancedID, "uAlphaTest");
 
                 // Force clean viewport & GPU buffer/texture re-upload if the GL context was re-initialized while geometry is loaded.
                 lastWidth = 0;

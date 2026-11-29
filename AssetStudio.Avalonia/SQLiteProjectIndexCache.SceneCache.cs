@@ -37,20 +37,30 @@ namespace AssetStudio.Avalonia
         public ColliderMeshGeometry? ColliderGeometry { get; init; }
     }
 
+    public sealed class CachedScene3DTextureEntry
+    {
+        public int TextureIndex { get; init; }
+        public string AssetUniqueId { get; init; } = string.Empty;
+        public bool PreserveAlpha { get; init; }
+    }
+
     public sealed class CachedScene3DInstanceEntry
     {
         public int MeshIndex { get; init; }
+        public int TextureIndex { get; init; } = -1;
         public string Name { get; init; } = string.Empty;
         public string HierarchyPath { get; init; } = string.Empty;
         public int Layer { get; init; }
         public bool IsActive { get; init; }
         public bool IsCollider { get; init; }
         public bool IsTrigger { get; init; }
+        public bool PreserveAlpha { get; init; }
         public ColliderKind? ColliderKind { get; init; }
         public System.Numerics.Matrix4x4 WorldMatrix { get; init; }
         public System.Numerics.Vector3 WorldMin { get; init; }
         public System.Numerics.Vector3 WorldMax { get; init; }
         public System.Numerics.Vector4 Tint { get; init; }
+        public System.Numerics.Vector4 UvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
         public long GameObjectPathId { get; init; }
         public string SourceFileName { get; init; } = string.Empty;
     }
@@ -66,15 +76,16 @@ namespace AssetStudio.Avalonia
         public int SkippedLodRendererCount { get; init; }
         public int SkippedAuxiliaryRendererCount { get; init; }
         public IReadOnlyList<CachedScene3DUniqueMeshEntry> UniqueMeshes { get; init; } = Array.Empty<CachedScene3DUniqueMeshEntry>();
+        public IReadOnlyList<CachedScene3DTextureEntry> UniqueTextures { get; init; } = Array.Empty<CachedScene3DTextureEntry>();
         public IReadOnlyList<CachedScene3DInstanceEntry> Items { get; init; } = Array.Empty<CachedScene3DInstanceEntry>();
     }
 
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 1;
+        internal const int Scene3DLayoutCacheFormatVersion = 2;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
-        private const int Scene3DLayoutMagic = 0x31443353; // "S3D1"
+        private const int Scene3DLayoutMagic = 0x32443353; // "S3D2"
 
         private const byte HierarchyNodeFlagInactive = 1 << 0;
         private const byte HierarchyNodeFlagHasRenderer = 1 << 1;
@@ -84,6 +95,7 @@ namespace AssetStudio.Avalonia
         private const byte Scene3DItemFlagCollider = 1 << 1;
         private const byte Scene3DItemFlagTrigger = 1 << 2;
         private const byte Scene3DItemFlagHasColliderKind = 1 << 3;
+        private const byte Scene3DItemFlagPreserveAlpha = 1 << 4;
 
         public static string BuildSceneCacheKey(LazySceneDescriptor descriptor)
         {
@@ -709,11 +721,20 @@ namespace AssetStudio.Avalonia
                     }
                 }
 
+                bw.Write(snapshot.UniqueTextures.Count);
+                for (int t = 0; t < snapshot.UniqueTextures.Count; t++)
+                {
+                    var ut = snapshot.UniqueTextures[t];
+                    bw.Write(ut.AssetUniqueId ?? string.Empty);
+                    bw.Write(ut.PreserveAlpha);
+                }
+
                 bw.Write(snapshot.Items.Count);
                 for (int i = 0; i < snapshot.Items.Count; i++)
                 {
                     var item = snapshot.Items[i];
                     bw.Write(item.MeshIndex);
+                    bw.Write(item.TextureIndex);
                     bw.Write(item.Name ?? string.Empty);
                     bw.Write((byte)Math.Clamp(item.Layer, 0, 31));
 
@@ -722,6 +743,7 @@ namespace AssetStudio.Avalonia
                     if (item.IsCollider) itemFlags |= Scene3DItemFlagCollider;
                     if (item.IsTrigger) itemFlags |= Scene3DItemFlagTrigger;
                     if (item.ColliderKind.HasValue) itemFlags |= Scene3DItemFlagHasColliderKind;
+                    if (item.PreserveAlpha) itemFlags |= Scene3DItemFlagPreserveAlpha;
                     bw.Write(itemFlags);
                     if (item.ColliderKind.HasValue)
                     {
@@ -732,6 +754,7 @@ namespace AssetStudio.Avalonia
                     WriteVec3(bw, item.WorldMin);
                     WriteVec3(bw, item.WorldMax);
                     WriteVec4(bw, item.Tint);
+                    WriteVec4(bw, item.UvScaleOffset);
                     bw.Write(item.GameObjectPathId);
                     bw.Write(InternFileName(item.SourceFileName));
                 }
@@ -846,6 +869,25 @@ namespace AssetStudio.Avalonia
                 }
             }
 
+            int uniqueTexCount = br.ReadInt32();
+            if (uniqueTexCount < 0 || uniqueTexCount > 1_000_000)
+            {
+                return null;
+            }
+
+            var uniqueTextures = new List<CachedScene3DTextureEntry>(uniqueTexCount);
+            for (int t = 0; t < uniqueTexCount; t++)
+            {
+                string texAssetId = br.ReadString();
+                bool preserveAlpha = br.ReadBoolean();
+                uniqueTextures.Add(new CachedScene3DTextureEntry
+                {
+                    TextureIndex = t,
+                    AssetUniqueId = texAssetId,
+                    PreserveAlpha = preserveAlpha
+                });
+            }
+
             int itemCount = br.ReadInt32();
             if (itemCount < 0 || itemCount > 5_000_000)
             {
@@ -856,6 +898,7 @@ namespace AssetStudio.Avalonia
             for (int i = 0; i < itemCount; i++)
             {
                 int meshIdx = br.ReadInt32();
+                int texIdx = br.ReadInt32();
                 string name = br.ReadString();
                 int layer = br.ReadByte();
                 byte flags = br.ReadByte();
@@ -866,22 +909,26 @@ namespace AssetStudio.Avalonia
                 var worldMin = ReadVec3(br);
                 var worldMax = ReadVec3(br);
                 var tint = ReadVec4(br);
+                var uvScaleOffset = ReadVec4(br);
                 long goPathId = br.ReadInt64();
                 short sfIdx = br.ReadInt16();
 
                 items.Add(new CachedScene3DInstanceEntry
                 {
                     MeshIndex = meshIdx,
+                    TextureIndex = texIdx,
                     Name = name,
                     Layer = layer,
                     IsActive = (flags & Scene3DItemFlagActive) != 0,
                     IsCollider = (flags & Scene3DItemFlagCollider) != 0,
                     IsTrigger = (flags & Scene3DItemFlagTrigger) != 0,
+                    PreserveAlpha = (flags & Scene3DItemFlagPreserveAlpha) != 0,
                     ColliderKind = colKind,
                     WorldMatrix = worldMatrix,
                     WorldMin = worldMin,
                     WorldMax = worldMax,
                     Tint = tint,
+                    UvScaleOffset = uvScaleOffset,
                     GameObjectPathId = goPathId,
                     SourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty
                 });
@@ -898,6 +945,7 @@ namespace AssetStudio.Avalonia
                 SkippedLodRendererCount = skippedLod,
                 SkippedAuxiliaryRendererCount = skippedAux,
                 UniqueMeshes = uniqueMeshes,
+                UniqueTextures = uniqueTextures,
                 Items = items
             };
         }
