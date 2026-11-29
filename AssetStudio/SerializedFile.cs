@@ -38,6 +38,8 @@ namespace AssetStudio
         public string? userInformation;
         /// <summary>Types whose TypeTree was extracted to a separate TypeTree data archive and is not resolved yet.</summary>
         public int ExternalTypeTreeCount;
+        /// <summary>Number of stripped/empty types attached from externally loaded TypeTree schemas (.tpk / .json).</summary>
+        public int ExternalSchemaAttachedCount { get; private set; }
 
         public SerializedFile(FileReader reader, AssetsManager assetsManager)
             : this(reader, assetsManager, requireKnownFormat: false)
@@ -541,40 +543,66 @@ namespace AssetStudio
         }
 
         /// <summary>
-        /// Attaches TypeTrees that the build extracted to a separate archive, matched by m_TypeTreeHash.
-        /// Returns how many types are still without their TypeTree.
+        /// Attaches TypeTrees from extracted TypeTree data archives (matched by m_TypeTreeHash)
+        /// and from externally loaded schemas (.tpk / .json) for stripped types without embedded TypeTrees.
+        /// Returns how many ExtractTypeTree types are still without their TypeTree.
         /// </summary>
         public int ResolveExternalTypeTrees(TypeTreeStore store)
         {
-            if (ExternalTypeTreeCount == 0 || store.Count == 0)
+            if (store == null || !store.HasAnySchemas)
             {
                 return ExternalTypeTreeCount;
             }
-            int missing = 0;
-            foreach (var list in new[] { m_Types, m_RefTypes })
+
+            if (ExternalTypeTreeCount > 0 && (store.Count > 0 || store.ExternalSchemaEntryCount > 0))
             {
-                if (list == null)
+                int missing = 0;
+                foreach (var list in new[] { m_Types, m_RefTypes })
                 {
-                    continue;
-                }
-                foreach (var type in list)
-                {
-                    if (type.m_Type != null || type.m_TypeTreeHash == null)
+                    if (list == null)
                     {
                         continue;
                     }
-                    if (store.TryGet(type.m_TypeTreeHash, out var tree))
+                    foreach (var type in list)
                     {
-                        type.m_Type = tree;
-                    }
-                    else
-                    {
-                        missing++;
+                        if ((type.m_Type != null && type.m_Type.m_Nodes.Count > 0) || type.m_TypeTreeHash == null)
+                        {
+                            continue;
+                        }
+                        if (store.TryGet(type.m_TypeTreeHash, out var tree) ||
+                            (store.ExternalSchemaEntryCount > 0 &&
+                             store.TryGetForType(type.classID, version, buildType, type.m_TypeTreeHash, type.m_ScriptID, out tree)))
+                        {
+                            type.m_Type = tree;
+                        }
+                        else
+                        {
+                            missing++;
+                        }
                     }
                 }
+                ExternalTypeTreeCount = missing;
             }
-            ExternalTypeTreeCount = missing;
-            return missing;
+
+            if (store.ExternalSchemaEntryCount > 0 && m_Types != null)
+            {
+                int attached = 0;
+                foreach (var type in m_Types)
+                {
+                    if (type.m_Type != null && type.m_Type.m_Nodes.Count > 0)
+                    {
+                        continue;
+                    }
+                    if (store.TryGetForType(type.classID, version, buildType, type.m_OldTypeHash, type.m_ScriptID, out var resolved))
+                    {
+                        type.m_Type = resolved;
+                        attached++;
+                    }
+                }
+                ExternalSchemaAttachedCount += attached;
+            }
+
+            return ExternalTypeTreeCount;
         }
 
         public void WriteRawObject(ObjectInfo info, Stream destination, System.Threading.CancellationToken cancellationToken = default)

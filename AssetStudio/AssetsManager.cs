@@ -3126,8 +3126,42 @@ namespace AssetStudio
             }
         }
 
-        // Attaches extracted TypeTrees to every loaded file (the archive can be opened before or after the bundles)
-        // and warns about the files being read that still miss some.
+        /// <summary>
+        /// Loads external TypeTree schemas from a .tpk package file, a .json schema file, or a directory
+        /// containing .tpk/.json schemas into <see cref="TypeTreeStore"/> and immediately resolves TypeTrees
+        /// across all currently loaded serialized files.
+        /// </summary>
+        public int LoadExternalTypeTreeSchema(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("Schema path must not be empty.", nameof(path));
+            }
+
+            int loadedCount;
+            if (Directory.Exists(path))
+            {
+                loadedCount = TypeTreeStore.LoadExternalSchemaDirectory(path);
+            }
+            else if (File.Exists(path))
+            {
+                loadedCount = TypeTreeStore.LoadExternalSchemaFile(path);
+            }
+            else
+            {
+                throw new FileNotFoundException($"External TypeTree schema path not found: '{path}'.", path);
+            }
+
+            if (loadedCount > 0)
+            {
+                ResolveExternalTypeTrees(Array.Empty<SerializedFile>());
+            }
+
+            return loadedCount;
+        }
+
+        // Attaches extracted TypeTrees and external schemas to every loaded file (they can be loaded before
+        // or after the bundles) and warns about the files being read that still miss ExtractTypeTree hashes.
         private void ResolveExternalTypeTrees(IEnumerable<SerializedFile> filesBeingRead)
         {
             SerializedFile[] loaded;
@@ -3135,9 +3169,10 @@ namespace AssetStudio
             {
                 loaded = assetsFileList.ToArray();
             }
+            bool hasExternalSchemas = TypeTreeStore.ExternalSchemaEntryCount > 0;
             foreach (var file in loaded)
             {
-                if (file.ExternalTypeTreeCount > 0)
+                if (file.ExternalTypeTreeCount > 0 || hasExternalSchemas)
                 {
                     file.ResolveExternalTypeTrees(TypeTreeStore);
                 }
