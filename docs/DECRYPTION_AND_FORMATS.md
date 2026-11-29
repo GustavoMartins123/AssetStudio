@@ -11,7 +11,9 @@ Detection, decryption, parsing, and accurate export are distinct stages:
 | **Detects** | `ProjectScanner` and `FileReader` recognize that a file is not a standard plaintext Unity container and classify it as `Encrypted` or `Other` instead of crashing. |
 | **Accepts user profile / key** | A user-supplied declarative JSON profile (`DecryptionProfile`) or custom `IStreamTransformProvider` plugin transforms the byte stream on read. |
 | **Opens known variant** | After stream transformation, `FileReader` validates a known Unity signature (`UnityFS`, `UnityWeb`, `UnityRaw`, `UnityArchive`, or valid serialized header) and parses objects. |
-| **Exports content accurately** | Decoded textures, audio, meshes, and data assets pass content-level checks (verified in synthetic CI tests for every supported cipher mode). |
+| **Exports & edits content accurately** | Decoded textures, audio, meshes, and data assets pass content-level checks (verified in synthetic CI tests for every supported cipher mode), and encrypted UnityFS bundles matched by a reversible declarative `DecryptionProfile` can also be edited, repacked, re-encrypted, and verified byte-for-byte on read-back (`v0.22.0`). |
+
+Running-game key capture (`Decryption Settings → Capture key from game` / CLI `capture-keys`) tests candidate keys and IVs/nonces extracted from process memory **directly against the encrypted bundle headers on disk** across AES-CBC, AES-ECB, AES-CTR, ChaCha20, Rijndael-256-CBC, and repeating XOR — succeeding immediately once validated on disk without waiting for the game to load encrypted bundles into RAM (retaining in-memory bundle dumps as a fallback for custom header masks).
 
 AssetStudio does **not** claim universal automatic decryption of arbitrary modified engines or proprietary anti-tamper schemes.
 
@@ -97,8 +99,8 @@ Advanced users can place managed `.dll` plugins implementing `AssetStudio.IStrea
 | **FMOD Studio `.bank`** | Not supported | External middleware container outside Unity `AudioClip` assets. |
 | **Wwise `.bnk` / `.wem`** | Not supported | External middleware sound banks; use dedicated Wwise tools. |
 | **CRIWARE `.acb` / `.awb` / `.usm` / `.cpk`** | Not supported | External middleware audio/video/archive containers. |
-| **Nintendo Switch swizzled textures** | Not supported | Block-linear Tegra X1 deswizzling is not implemented; reading may succeed while decoded image pixels remain swizzled. |
-| **Custom modified Unity engines (e.g. Tuanjie) / Unity 7000.x** | Not supported | Unverified serialization layout changes are not treated as supported. |
+| **Nintendo Switch swizzled textures** | Supported (Tegra X1 block-linear) | Standard block-linear formats (RGBA32, BGRA32, RGBA64/Half/Float, BC1–BC7, ASTC 4x4–12x12) and mip chains are deswizzled (`v0.21.0+`); unknown platform blobs fail cleanly with diagnostics. |
+| **Tuanjie (`2022.3.*t*`) & Unity `7000.0.0a22`** | Supported (validated fixtures) | Standard Tuanjie 1.0–1.11.2+ (incl. ACL & Virtual Geometry) and Unity `7000.0.0a22` (SharedTypeTrees, UnityFS v9) are validated in CI; encrypted UnityCN bundles still require a user-supplied key/adapter. |
 
 ## 4. Interpreting Load & Parsing Diagnostics
 

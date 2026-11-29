@@ -3,7 +3,7 @@
 AssetStudio is a cross-platform (Windows x64 and Linux x64) desktop and command-line tool for exploring, inspecting, and exporting Unity assets and AssetBundles — featuring a persistent SQLite project index, lazy/low-memory loading, semantic asset references and global search, integrated 3D/shader/media previews, glTF/GLB/FBX/Unity export, and a headless CLI for batch automation.
 
 - **Downloads:** prebuilt self-contained packages are published on [GitHub Releases](https://github.com/GustavoMartins123/AssetStudio/releases) (Windows x64 `.zip`; Linux x64 `.AppImage`, `.deb`, `.tar.gz`; plus `AssetStudio.CLI` archives for Windows/Linux x64 and portable macOS/ARM64 targets with `SHA256SUMS.txt`).
-- **Availability:** see [`SUPPORTED_FEATURES.md`](SUPPORTED_FEATURES.md) for a plain-language list separating features in the latest release (`v0.21.1`) from features currently on `main` or under study.
+- **Availability:** see [`SUPPORTED_FEATURES.md`](SUPPORTED_FEATURES.md) for a plain-language list separating features in the latest release (`v0.22.0`) from features currently on `main` or under study.
 
 ### Documentation
 
@@ -27,21 +27,24 @@ This fork is an independent community maintenance effort. It is not an official 
 ## Features
 
 * Supported Unity versions:
-  * 3.4 – 6000.5, Unity `7000.0.0a22` (shared type trees, UnityFS v9, DXBC disassembly on Windows, dynamic font material previews, scripting API), and Tuanjie 1.0–1.11.2+ (`2022.3.*t*`, including ACL clips and Virtual Geometry decoding) in release `v0.21.1`. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for what is verified per version.
+  * 3.4 – 6000.5, Unity `7000.0.0a22` (shared type trees, UnityFS v9, DXBC disassembly on Windows, dynamic font material previews, scripting API), and Tuanjie 1.0–1.11.2+ (`2022.3.*t*`, including ACL clips and Virtual Geometry decoding), plus external TypeTree schema loading (`.tpk` and per-version JSON) for stripped builds in release `v0.22.0`. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for what is verified per version.
 * Supported asset types:
   * **Texture2D & Texture2DArray / Cubemap**: convert to `png`, `tga`, `jpeg`, `bmp`, `webp`, and HDR EXR/TIFF, with preview, mipmap selector, color channel toggles, Nintendo Switch block-linear deswizzling, and verified copy editing + UnityFS LZ4/LZ4HC repacking.
   * **Sprite & SpriteAtlas**: crop `Texture2D` / `SpriteAtlas` to `png`, `tga`, `jpeg`, `bmp`, `webp`, with atlas JSON metadata export.
   * **Live2D Cubism 3/4/5**: interactive GUI preview (gaze, pan/zoom, expression & parameter sliders) and full model export (`.moc3`, `.model3.json`, PNG textures, `.motion3.json`, `.exp3.json`, `.physics3.json`) from both GUI and CLI (`export-live2d`).
-  * **AudioClip**: export to `wav`, `ogg`, `mp3`, `m4a`, `fsb` (including FSB5 Vorbis decoding), with audio playback preview.
+  * **AudioClip**: export to `wav`, `ogg`, `mp3`, `m4a`, `fsb` (including FSB5 Vorbis decoding), audio playback preview, and verified WAV/FSB5 copy replacement (inline or streamed `.resource`).
   * **Font**: export `ttf`, `otf`; preview embedded fonts, dynamic font materials, bitmap font atlases, and TextMeshPro font atlases.
-  * **Mesh, Avatar, Animator & AnimationClip**: export to `glb`, `gltf`, `fbx`, `obj`, and Unity `.anim` / `.meta`; 3D OpenGL preview (single models, full-scene memory-less GPU-instanced PBR preview with Hi-Z occlusion culling & WASD/QE free-fly camera), skeleton overlay, multi-part model groups, synchronized animation playback with frame scrubber, batch animation export, direct export from preview, and verified `.glb` / `.gltf` reimport into `Mesh` copies.
+  * **Mesh, Avatar, Animator & AnimationClip**: export to `glb`, `gltf`, `fbx`, `obj`, and Unity `.anim` / `.meta`; 3D OpenGL preview (single models, full-scene memory-less GPU-instanced PBR preview with Hi-Z occlusion culling & WASD/QE free-fly camera), skeleton overlay, multi-part model groups, synchronized animation playback with frame scrubber, batch animation export, direct export from preview, verified `.glb` / `.gltf` reimport into `Mesh` copies, and verified Unity `.anim` YAML replacement into `AnimationClip` copies.
   * **TextAsset**: text viewer plus detection, preview, export for common embedded video/audio/image/font/binary formats, and verified copy editing with UnityFS LZ4/LZ4HC repacking & Addressables catalog updates (GUI & CLI).
-  * **Shader & Material**: ShaderLab export (with DXBC disassembly on Windows), plus Direct3D 11 Built-in shader preview and cross-platform OpenGL PBR approximation for URP/HDRP/Shader Graph/custom materials.
+  * **Shader & Material**: ShaderLab export (with DXBC disassembly on Windows), Direct3D 11 Built-in shader preview, cross-platform OpenGL PBR approximation for URP/HDRP/Shader Graph/custom materials, and a visual **Material Property Editor** (colors with live swatch/RGBA/hex, floats/ints, texture PPtr picker, shader/render-state/keywords) writing verified copies.
   * **MovieTexture & VideoClip**: video playback preview and export.
-  * **MonoBehaviour & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, verified JSON field copy editing, and export to `json` or Unity YAML/prefabs/packages.
+  * **MonoBehaviour & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, visual **MonoBehaviour Field Editor** for TypeTree-backed fields, and export to `json` or Unity YAML/prefabs/packages.
+* Safe Modding Workflow (`v0.22.0`):
+  * **Modding Hub & History** (`Modding → Modding Hub & History...`, `Ctrl+Shift+M`): centralized ledger tracking verified asset edits and applied `.asmod` mod patch packages with live on-disk SHA-256 verification, conflict detection, backup import, and 1-click restore to original files.
+  * **Multi-Asset Batch Editing & Reversible Re-encryption**: patch multiple assets across the same UnityFS bundle in a single repack pass (`edit-batch`), and seamlessly edit & re-encrypt encrypted bundles matched by a reversible `DecryptionProfile` with full read-back verification.
 * Cross-Platform Support (Windows & Linux):
   * **AssetStudio.Avalonia**
-  * Avalonia UI frontend on .NET 10 with Light/Dark theme, Project Manager, Scene Hierarchy search & GameObject inspector, Asset List sorting & filters, Asset Classes explorer, Preview / Dump / References tabs with Back/Forward navigation, Log Viewer, and saved settings.
+  * Avalonia UI frontend on .NET 10 with Light/Dark theme, Project Manager, Scene Hierarchy search & GameObject inspector, Asset List sorting & filters, Asset Classes explorer, Preview / Dump / References tabs with Back/Forward navigation, Modding Hub & visual editors, Log Viewer, and saved settings.
 
 ## Requirements
 

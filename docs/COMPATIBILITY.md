@@ -9,7 +9,7 @@ Evidence levels used below:
 - **Real games (local)**: checked by hand on installed builds locally. It can't be reproduced by others.
 - **Not verified**: the code may handle it, but nobody has checked.
 
-The table describes release `v0.21.1` (and `main`). Earlier release `v0.21.0` introduced Unity `7000.0.0a22`, Tuanjie `1.0–1.11.2+`, Nintendo Switch block-linear texture deswizzling, Live2D Cubism 3/4/5 export, modular game variant adapters, and verified `TextAsset` copy editing; `v0.21.1` adds memory-less GPU-instanced full-scene 3D preview with Hi-Z occlusion culling, interactive Live2D GUI preview, Tuanjie ACL/Virtual Geometry decoding, verified `Texture2D` / `MonoBehaviour` / `.glb`-to-`Mesh` copy editing with LZ4/LZ4HC UnityFS repacking and Addressables catalog updates, GUI-parity CLI `export-object` / `extract-bundle` modes, and verified macOS/ARM64 CLI release packages.
+The table describes release `v0.22.0` (and `main`). Earlier releases introduced Unity `7000.0.0a22`, Tuanjie `1.0–1.11.2+` (including ACL clips & Virtual Geometry), Nintendo Switch block-linear texture deswizzling, Live2D Cubism 3/4/5 preview & export, modular game variant adapters, memory-less GPU-instanced full-scene 3D preview with Hi-Z occlusion culling, GUI-parity CLI export modes, and verified macOS/ARM64 CLI packages. `v0.22.0` completes Modding Phase 2/3 (`Material`, `AudioClip`, `AnimationClip`, multi-asset `BatchAssetEditor` / `edit-batch`, visual Material & MonoBehaviour GUI editors, non-destructive `.asmod` mod packages, persistent `ModHistoryStore`, and the dedicated **Modding Hub & History** GUI with 1-click SHA-256 restore), adds external `.tpk` / per-version JSON TypeTree schema loading, reversible symmetric re-encryption when editing encrypted UnityFS bundles, direct encrypted bundle-header key probing during running-game key capture, and fixes lazy-mode `Animator` hierarchy hydration, LRU-safe `AnimationClip` exports, and detached external texture `PPtr` resolution in streaming 3D scene previews.
 
 ## Unity versions
 
@@ -48,7 +48,7 @@ The table describes release `v0.21.1` (and `main`). Earlier release `v0.21.0` in
 | Variant | Status | Evidence |
 | --- | --- | --- |
 | With TypeTrees | read and exported | Real Editor fixtures (CI): `6000.3` & `6000.5` + CI (synthetic): `2019.4`–`6000.0` |
-| Without TypeTrees (player builds, stripped bundles) | read and exported; `MonoBehaviour` custom fields need Managed assemblies (or IL2CPP dummy DLLs) | Real Editor fixtures (CI): `6000.5` `raw-notypetree` & Mono player + CI (synthetic): `2019.4`–`6000.0` |
+| Without TypeTrees (player builds, stripped bundles) | read and exported; `MonoBehaviour` custom fields can use Managed assemblies, IL2CPP dummy DLLs, or external `.tpk` / JSON TypeTree schemas (`v0.22.0`) | Real Editor fixtures (CI): `6000.5` `raw-notypetree` & Mono player + CI (synthetic): `2019.4`–`6000.0` (`ExternalTypeTreeSchemaTests`) |
 | Extracted TypeTrees (`ContentBuildFlags.ExtractTypeTree`, Unity 6000.5) | read and exported when the TypeTree archive (`typetrees.bin`) is opened with the bundles, in any order | Real Editor fixtures (CI) + CI (synthetic) |
 | IL2CPP metadata | read for metadata v24–v31, v39 (6000.3) and v107 (6000.5) | CI (synthetic) + real games (local) |
 

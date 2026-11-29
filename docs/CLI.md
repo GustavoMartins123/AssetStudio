@@ -38,12 +38,23 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `export-object <path> <mode> --file <sf> --path-id <id> --output <dir>` | GUI-parity single/hierarchy object export: `mipmaps`, `exr`, `tiff`, `atlas`, `raw`, `dump`, `scene-glb`, `merge-glb`, `split-glb`, `prefab`, `unitypackage` (from `v0.21.1`). |
 | `extract-bundle <bundle> --output <dir>` | Decompresses and extracts raw bundle entries to disk (from `v0.21.1`). |
 | `export-live2d <path> --output <dir> [--report <json>]` | Discovers and exports complete Live2D Cubism 3/4/5 models (`.moc3`, `.model3.json`, textures, motions, expressions, physics) with diagnostics (from `v0.21.0`). |
-| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates a verified edited standalone file or UnityFS bundle (uncompressed, LZ4, or LZ4HC) and an exact `.bak` of its source (from `v0.21.0`, LZ4/LZ4HC & catalog updates in `v0.21.1`). |
-| `edit-texture <input> <path-id> <image-file> <new-output-directory> [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with optional UnityFS LZ4/LZ4HC repacking and Addressables catalog update (from `v0.21.1`). |
-| `edit-monobehaviour <input> <path-id> <json-file> <new-output-directory> [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields from JSON (from `v0.21.1`). |
-| `edit-mesh <input> <path-id> <glb-or-gltf-file> <new-output-directory> [options]` | Reimports an edited `.glb` / `.gltf` into a verified `Mesh` copy preserving Unity coordinates and submeshes (from `v0.21.1`). |
-| `update-catalog <catalog> <edited-bundle> <new-output-directory>` | Updates Addressables `catalog.json` / `catalog.bin` CRC and bundle size entries for an edited bundle copy (from `v0.21.1`). |
-| `capture-keys <game-dir-or-exe> [options]` | Captures runtime decryption keys from a running game on Windows or Linux. |
+| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates a verified edited standalone file or UnityFS bundle (uncompressed, LZ4, or LZ4HC; re-encrypted automatically when matched by a reversible `DecryptionProfile`) and an exact `.bak` of its source (`v0.21.0`–`v0.22.0`). |
+| `edit-texture <input> <path-id> <image-file> <new-output-directory> [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with optional UnityFS LZ4/LZ4HC repacking and Addressables catalog update (`v0.21.1`). |
+| `edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields (supports embedded or external `--type-tree` schemas; `v0.21.1`–`v0.22.0`). |
+| `edit-mesh <input> <path-id> <glb-or-gltf-file> <new-output-directory> [options]` | Reimports an edited `.glb` / `.gltf` into a verified `Mesh` copy preserving Unity coordinates and submeshes (`v0.21.1`). |
+| `edit-material <input> <path-id> <new-output-directory> [--patch-json <file> \| --color \| --float \| --int \| --texture \| ...]` | Edits `Material` colors, floats, ints, texture PPtrs, shader, render queue, and keywords into a verified copy (`v0.22.0`). |
+| `edit-audio <input> <path-id> <replacement-wav-or-fsb5> <new-output-directory> [options]` | Replaces an `AudioClip` payload from WAV or FSB5 (inline or streamed `.resource`) into a verified copy (`v0.22.0`). |
+| `edit-animation <input> <path-id> <replacement-anim-yaml> <new-output-directory> [options]` | Replaces an `AnimationClip` curve set from a Unity `.anim` YAML file into a verified copy (`v0.22.0`). |
+| `edit-batch <input> <batch-spec.json> <new-output-directory> [options]` | Applies multiple asset edits across the same bundle or serialized file in a single verified repack/re-encryption pass (`v0.22.0`). |
+| `update-catalog <catalog> <edited-bundle> <new-output-directory>` | Updates Addressables `catalog.json` / `catalog.bin` CRC and bundle size entries for an edited bundle copy (`v0.21.1`). |
+| `mod-pack <original-root> <modified-root> <output.asmod> --id <id> --name <name> [options]` | Packages only changed/added files between original and modified folders into a non-destructive `.asmod` archive with SHA-256 hashes (`v0.22.0`). |
+| `mod-validate <package> <target-game-root> [--format text\|json]` | Checks whether a `.asmod` package matches the target game's original SHA-256 hashes before applying (`v0.22.0`). |
+| `mod-apply <package> <target-game-root> --backup-dir <dir> [--allow-hash-mismatch]` | Applies a `.asmod` package atomically after creating verified original backups and `restore-manifest.json`, and records the install in `mod-history.json` (`v0.22.0`). |
+| `mod-restore <restore-manifest.json> <target-game-root> [--delete-backup]` | Restores original overridden files (SHA-256 verified) and removes mod-added files, updating `mod-history.json` (`v0.22.0`). |
+| `mod-conflicts <package1> <package2> [...] [--format text\|json]` | Detects overlapping modified file paths across two or more `.asmod` packages (`v0.22.0`). |
+| `mod-history [--verify] [--format text\|json] [--import-backups <dir>]` | Lists tracked asset edits and applied/restored mod packages from `mod-history.json`, with optional live on-disk SHA-256 verification and backup discovery (`v0.22.0`). |
+| `capture-keys <game-dir-or-exe> [options]` | Captures runtime decryption keys from a running game on Windows or Linux, probing candidate memory keys and IVs directly against encrypted bundle headers on disk (`v0.22.0`). |
+| `--type-tree <.tpk\|.json\|dir>` | Global read/inspect/export option loading external TypeTree schemas for stripped Unity files (`v0.22.0`). |
 | `--version` | Prints the CLI version and build revision (`release` or `dev+<commit>`). |
 | `--help` | Prints the usage. |
 
