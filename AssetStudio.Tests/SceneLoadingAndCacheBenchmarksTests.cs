@@ -7,11 +7,13 @@ using System.Linq;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using K4os.Compression.LZ4;
 using Microsoft.Data.Sqlite;
 using Xunit;
 using Xunit.Abstractions;
@@ -1342,5 +1344,376 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
             }
         });
         Assert.Null(colPayload.OccluderMesh);
+    }
+
+    [Fact]
+    public void UnityFsBlockStream_LazyBlockDecompression_DecompressesOnlyTouchedBlocksAndSupportsCloning()
+    {
+        const int blockSize = 128 * 1024;
+        const int totalBlocks = 32; // 4 MiB uncompressed payload across 32 independent LZ4 blocks
+        const int headerNodeSize = 16 * 1024;
+        const int ressNodeSize = totalBlocks * blockSize - headerNodeSize;
+
+        var headerBytes = new byte[headerNodeSize];
+        var ressBytes = new byte[ressNodeSize];
+        var rng = new Random(20261129);
+        rng.NextBytes(headerBytes);
+        rng.NextBytes(ressBytes);
+
+        byte[] bundleBytes = BuildMultiBlockLz4UnityFsV6Bundle(
+            blockSize,
+            ("CAB-lazy-test", 4u, headerBytes),
+            ("CAB-lazy-test.resS", 0u, ressBytes));
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"AssetStudio_LazyBlock_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string bundlePath = Path.Combine(tempDir, "lazy_blocks.bundle");
+        try
+        {
+            File.WriteAllBytes(bundlePath, bundleBytes);
+
+            // 1. Disk-backed SharedFileHandle path
+            using (var reader = new FileReader(bundlePath))
+            using (var bundle = new BundleFile(
+                reader,
+                decompressionCache: null,
+                allowParallelDecompression: false,
+                lowMemoryThresholdOverride: null,
+                serializedFilesOnly: false,
+                lazyBlockDecompression: true))
+            {
+                Assert.True(bundle.UsedLazyBlockDecompression);
+                var lazyStream = Assert.IsType<UnityFsBlockStream>(bundle.BlocksStream);
+                Assert.Equal(totalBlocks, lazyStream.BlockCount);
+                // Zero blocks should be decompressed simply by opening the bundle header!
+                Assert.Equal(0, lazyStream.DecompressedBlockReadCount);
+                Assert.Equal(0, lazyStream.TotalDecompressedBytes);
+                Assert.Equal(2, bundle.fileList.Length);
+
+                // Read 4 KiB from entry 0 (block 0)
+                var headerSample = new byte[4096];
+                bundle.fileList[0].stream.Position = 128;
+                int hRead = bundle.fileList[0].stream.Read(headerSample, 0, headerSample.Length);
+                Assert.Equal(headerSample.Length, hRead);
+                Assert.Equal(headerBytes.AsSpan(128, 4096).ToArray(), headerSample);
+
+                // Read 8 KiB near block 30 of .resS via a cloned FileReader (verifies O(1) SubStream cloning)
+                int targetRessOffset = 30 * blockSize - headerNodeSize + 2048;
+                using var ressReader = new FileReader("CAB-lazy-test.resS", bundle.fileList[1].stream);
+                using var clonedRessReader = ressReader.Clone();
+                clonedRessReader.Position = targetRessOffset;
+                byte[] ressSample = clonedRessReader.ReadBytes(8192);
+                Assert.Equal(ressBytes.AsSpan(targetRessOffset, 8192).ToArray(), ressSample);
+
+                // Only the 2 touched blocks (block 0 and block 30) were decompressed out of 32 total blocks!
+                Assert.InRange(lazyStream.DecompressedBlockReadCount, 1, 3);
+                double pctDecompressed = (double)lazyStream.TotalDecompressedBytes / (totalBlocks * blockSize) * 100.0;
+                _output.WriteLine($"[BENCH-LazyBlockStream] Decompressed {lazyStream.DecompressedBlockReadCount}/{totalBlocks} blocks ({lazyStream.TotalDecompressedBytes / 1024:N0} KiB / {(totalBlocks * blockSize) / 1024:N0} KiB = {pctDecompressed:F1}%).");
+                Assert.True(pctDecompressed < 15.0, $"Expected <15% decompressed, got {pctDecompressed:F1}%");
+            }
+
+            // 2. Non-FileStream seekable source path (same path used for encrypted CipherTransformStream/MemoryStream)
+            using (var mem = new MemoryStream(bundleBytes, writable: false))
+            using (var reader = new FileReader("memory.bundle", mem))
+            using (var bundle = new BundleFile(
+                reader,
+                decompressionCache: null,
+                allowParallelDecompression: false,
+                lowMemoryThresholdOverride: null,
+                serializedFilesOnly: false,
+                lazyBlockDecompression: true))
+            {
+                Assert.True(bundle.UsedLazyBlockDecompression);
+                var lazyStream = Assert.IsType<UnityFsBlockStream>(bundle.BlocksStream);
+                Assert.Equal(0, lazyStream.DecompressedBlockReadCount);
+
+                int tailOffset = ressNodeSize - 4096;
+                bundle.fileList[1].stream.Position = tailOffset;
+                var tailBuf = new byte[4096];
+                int read = bundle.fileList[1].stream.Read(tailBuf, 0, tailBuf.Length);
+                Assert.Equal(4096, read);
+                Assert.Equal(ressBytes.AsSpan(tailOffset, 4096).ToArray(), tailBuf);
+                Assert.Equal(1, lazyStream.DecompressedBlockReadCount);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Scene3DPreviewSnapshot_BuildMetadataSnapshotFromCachedLayout_RetainsZeroUnityRefsAndReleaseWorks()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-metadata-cache-test");
+        var meshA = CreateUnitCubeMesh(sf, 1001, "WallMesh");
+        var meshB = CreateUnitCubeMesh(sf, 1002, "PropMesh");
+
+        var items = new List<Scene3DRenderItem>(2000);
+        for (int i = 0; i < 2000; i++)
+        {
+            int mIdx = i % 2;
+            var pos = new System.Numerics.Vector3((i % 50) * 2f, 0f, (i / 50) * 2f);
+            items.Add(new Scene3DRenderItem
+            {
+                Index = i,
+                MeshIndex = mIdx,
+                TextureIndex = mIdx,
+                Name = $"Obj_{i}",
+                HierarchyPath = $"Root/Obj_{i}",
+                Layer = mIdx,
+                LayerName = Scene3DSceneBuilder.GetUnityLayerName(mIdx),
+                IsActive = true,
+                SourceMesh = mIdx == 0 ? meshA : meshB,
+                WorldMatrix = System.Numerics.Matrix4x4.CreateTranslation(pos),
+                WorldMin = pos - System.Numerics.Vector3.One,
+                WorldMax = pos + System.Numerics.Vector3.One,
+                Tint = System.Numerics.Vector4.One,
+                UvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                GameObjectPathId = 5000 + i,
+                SourceFileName = sf.fileName
+            });
+        }
+
+        var original = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "MemoryLessCacheScene",
+            UniqueMeshes =
+            [
+                new Scene3DUniqueMesh
+                {
+                    MeshIndex = 0,
+                    Name = "WallMesh",
+                    SourceMesh = meshA,
+                    PreparedGeometry = Scene3DMeshGeometryBuilder.BuildFromMesh(meshA),
+                    MeshSourceFileName = sf.fileName,
+                    MeshPathId = 1001,
+                    LocalMin = -System.Numerics.Vector3.One,
+                    LocalMax = System.Numerics.Vector3.One
+                },
+                new Scene3DUniqueMesh
+                {
+                    MeshIndex = 1,
+                    Name = "PropMesh",
+                    SourceMesh = meshB,
+                    PreparedGeometry = Scene3DMeshGeometryBuilder.BuildFromMesh(meshB),
+                    MeshSourceFileName = sf.fileName,
+                    MeshPathId = 1002,
+                    LocalMin = -System.Numerics.Vector3.One,
+                    LocalMax = System.Numerics.Vector3.One
+                }
+            ],
+            UniqueTextures =
+            [
+                new Scene3DTextureRef(0, "CAB-tex#10", false),
+                new Scene3DTextureRef(1, "CAB-tex#20", true)
+            ],
+            Items = items,
+            Layers = [new SceneLayerSummary(0, "Default", 1000), new SceneLayerSummary(1, "TransparentFX", 1000)],
+            BoundsMin = new System.Numerics.Vector3(-1f, -1f, -1f),
+            BoundsMax = new System.Numerics.Vector3(101f, 1f, 81f),
+            FocusBoundsMin = new System.Numerics.Vector3(-1f, -1f, -1f),
+            FocusBoundsMax = new System.Numerics.Vector3(101f, 1f, 81f),
+            RendererItemCount = 2000
+        };
+
+        byte[] blob = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(original, out _);
+        var cachedLayout = SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(blob, "scene:memoryless");
+        Assert.NotNull(cachedLayout);
+
+        var metadataOnly = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(cachedLayout!);
+        Assert.Equal(2000, metadataOnly.Items.Count);
+        Assert.Equal(2, metadataOnly.UniqueMeshes.Count);
+        Assert.Equal(2, metadataOnly.UniqueTextures.Count);
+        Assert.Null(metadataOnly.DirectTexturesByIndex);
+        Assert.All(metadataOnly.UniqueMeshes, u =>
+        {
+            Assert.Null(u.SourceMesh);
+            Assert.Null(u.PreparedGeometry);
+            Assert.NotEqual(0, u.MeshPathId);
+        });
+        Assert.All(metadataOnly.Items, it => Assert.Null(it.SourceMesh));
+
+        // Streaming meshes from in-memory fallback packs both unique meshes without loading any bundles into a fresh manager
+        var streamedIndices = new List<int>();
+        var stats = Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
+            mainAssetsManager: am,
+            snapshot: metadataOnly,
+            resolveDiskPathByFileName: _ => null,
+            onMeshBatch: batch =>
+            {
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    Assert.True(batch[i].Payload.IsValid);
+                    Assert.NotNull(batch[i].Payload.OccluderMesh);
+                    streamedIndices.Add(batch[i].MeshIndex);
+                }
+            });
+        Assert.Equal(2, stats.StreamedMeshCount);
+        Assert.Equal(0, stats.OpenedBundleCount);
+        Assert.Equal([0, 1], streamedIndices.OrderBy(static x => x).ToArray());
+
+        // Release helpers strip all retained Unity references from eager snapshots too
+        original.ReleaseRetainedUnityAssets();
+        original.ReleasePreparedMeshGeometries();
+        Assert.Null(original.DirectTexturesByIndex);
+        Assert.All(original.UniqueMeshes, u =>
+        {
+            Assert.Null(u.SourceMesh);
+            Assert.Null(u.PreparedGeometry);
+        });
+        Assert.All(original.Items, it => Assert.Null(it.SourceMesh));
+    }
+
+    [Fact]
+    public void Scene3DMeshGeometryBuilder_StaticBatchedSubMeshCompaction_ShrinksVertexBufferToUsedSubset()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-static-batch-compact");
+        var combined = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        combined.assetsFile = sf;
+        combined.m_PathID = 9001;
+        combined.m_Name = "CombinedMesh_StaticBatch";
+        combined.m_VertexCount = 4000;
+        combined.m_Vertices = new float[4000 * 3];
+        combined.m_Normals = new float[4000 * 3];
+        combined.m_UV0 = new float[4000 * 2];
+        for (int v = 0; v < 4000; v++)
+        {
+            combined.m_Vertices[v * 3 + 0] = v * 0.1f;
+            combined.m_Vertices[v * 3 + 1] = 0f;
+            combined.m_Vertices[v * 3 + 2] = 0f;
+            combined.m_Normals[v * 3 + 1] = 1f;
+        }
+
+        // SubMesh 1 uses ONLY 4 vertices (3996..3999) out of 4,000!
+        int b = 3996;
+        combined.m_Vertices[(b + 0) * 3 + 0] = 0f; combined.m_Vertices[(b + 0) * 3 + 1] = 0f; combined.m_Vertices[(b + 0) * 3 + 2] = 0f;
+        combined.m_Vertices[(b + 1) * 3 + 0] = 2f; combined.m_Vertices[(b + 1) * 3 + 1] = 0f; combined.m_Vertices[(b + 1) * 3 + 2] = 0f;
+        combined.m_Vertices[(b + 2) * 3 + 0] = 2f; combined.m_Vertices[(b + 2) * 3 + 1] = 2f; combined.m_Vertices[(b + 2) * 3 + 2] = 0f;
+        combined.m_Vertices[(b + 3) * 3 + 0] = 0f; combined.m_Vertices[(b + 3) * 3 + 1] = 2f; combined.m_Vertices[(b + 3) * 3 + 2] = 0f;
+
+        combined.m_Indices = [0u, 1u, 2u, (uint)(b + 0), (uint)(b + 1), (uint)(b + 2), (uint)(b + 0), (uint)(b + 2), (uint)(b + 3)];
+        combined.m_SubMeshes =
+        [
+            new SubMesh { firstByte = 0, indexCount = 3, topology = GfxPrimitiveType.Triangles },
+            new SubMesh { firstByte = 6, indexCount = 6, topology = GfxPrimitiveType.Triangles }
+        ];
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(combined, true);
+
+        var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(combined, firstSubMesh: 1, subMeshCount: 1);
+        Assert.True(payload.IsValid);
+        // Compacted from 4,000 vertices down to 4 vertices (1,000x memory savings)!
+        Assert.Equal(4 * Scene3DMeshGeometryBuilder.VertexFloatStride, payload.InterleavedPosNormUv.Length);
+        Assert.Equal(6, payload.Indices.Length);
+        Assert.All(payload.Indices, idx => Assert.InRange(idx, 0, 3));
+        Assert.NotNull(payload.OccluderMesh);
+        Assert.Equal(4, payload.OccluderMesh!.VertexCount);
+        Assert.Equal(2, payload.OccluderMesh.TriangleCount);
+    }
+
+    private static byte[] BuildMultiBlockLz4UnityFsV6Bundle(
+        int blockSize,
+        params (string Path, uint Flags, byte[] Data)[] entries)
+    {
+        using var payloadMs = new MemoryStream();
+        var nodes = new List<(long Offset, long Size, uint Flags, string Path)>(entries.Length);
+        foreach (var entry in entries)
+        {
+            long offset = payloadMs.Position;
+            payloadMs.Write(entry.Data, 0, entry.Data.Length);
+            nodes.Add((offset, entry.Data.Length, entry.Flags, entry.Path));
+        }
+
+        byte[] rawPayload = payloadMs.ToArray();
+        var blocks = new List<(uint UncompressedSize, uint CompressedSize, StorageBlockFlags Flags)>();
+        using var compressedBodyMs = new MemoryStream();
+
+        for (int pos = 0; pos < rawPayload.Length; pos += blockSize)
+        {
+            int len = Math.Min(blockSize, rawPayload.Length - pos);
+            var dst = new byte[LZ4Codec.MaximumOutputSize(len)];
+            int encoded = LZ4Codec.Encode(rawPayload, pos, len, dst, 0, dst.Length, LZ4Level.L00_FAST);
+            Assert.True(encoded > 0);
+            compressedBodyMs.Write(dst, 0, encoded);
+            blocks.Add(((uint)len, (uint)encoded, (StorageBlockFlags)CompressionType.Lz4));
+        }
+
+        using var blocksInfoMs = new MemoryStream();
+        blocksInfoMs.Write(new byte[16]); // uncompressedDataHash
+        WriteInt32BE(blocksInfoMs, blocks.Count);
+        foreach (var b in blocks)
+        {
+            WriteUInt32BE(blocksInfoMs, b.UncompressedSize);
+            WriteUInt32BE(blocksInfoMs, b.CompressedSize);
+            WriteUInt16BE(blocksInfoMs, (ushort)b.Flags);
+        }
+        WriteInt32BE(blocksInfoMs, nodes.Count);
+        foreach (var n in nodes)
+        {
+            WriteInt64BE(blocksInfoMs, n.Offset);
+            WriteInt64BE(blocksInfoMs, n.Size);
+            WriteUInt32BE(blocksInfoMs, n.Flags);
+            WriteNullTerminatedUtf8(blocksInfoMs, n.Path);
+        }
+
+        byte[] uncompBlocksInfo = blocksInfoMs.ToArray();
+        var compBlocksInfoBuf = new byte[LZ4Codec.MaximumOutputSize(uncompBlocksInfo.Length)];
+        int compBlocksInfoLen = LZ4Codec.Encode(uncompBlocksInfo, 0, uncompBlocksInfo.Length, compBlocksInfoBuf, 0, compBlocksInfoBuf.Length, LZ4Level.L00_FAST);
+        Assert.True(compBlocksInfoLen > 0);
+        byte[] compBlocksInfo = compBlocksInfoBuf.AsSpan(0, compBlocksInfoLen).ToArray();
+        byte[] compressedBody = compressedBodyMs.ToArray();
+
+        ArchiveFlags flags = (ArchiveFlags)CompressionType.Lz4 | ArchiveFlags.BlocksAndDirectoryInfoCombined;
+        using var headerOnly = new MemoryStream();
+        WriteNullTerminatedUtf8(headerOnly, "UnityFS");
+        WriteUInt32BE(headerOnly, 6u);
+        WriteNullTerminatedUtf8(headerOnly, "5.x.x");
+        WriteNullTerminatedUtf8(headerOnly, "2022.3.10f1");
+        long headerSize = headerOnly.Length + 8 + 4 + 4 + 4;
+        long totalSize = headerSize + compBlocksInfo.Length + compressedBody.Length;
+
+        using var finalMs = new MemoryStream((int)totalSize);
+        WriteNullTerminatedUtf8(finalMs, "UnityFS");
+        WriteUInt32BE(finalMs, 6u);
+        WriteNullTerminatedUtf8(finalMs, "5.x.x");
+        WriteNullTerminatedUtf8(finalMs, "2022.3.10f1");
+        WriteInt64BE(finalMs, totalSize);
+        WriteUInt32BE(finalMs, (uint)compBlocksInfo.Length);
+        WriteUInt32BE(finalMs, (uint)uncompBlocksInfo.Length);
+        WriteUInt32BE(finalMs, (uint)flags);
+        finalMs.Write(compBlocksInfo, 0, compBlocksInfo.Length);
+        finalMs.Write(compressedBody, 0, compressedBody.Length);
+        return finalMs.ToArray();
+    }
+
+    private static void WriteNullTerminatedUtf8(Stream s, string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value);
+        s.Write(bytes, 0, bytes.Length);
+        s.WriteByte(0);
+    }
+
+    private static void WriteInt32BE(Stream s, int value) => WriteUInt32BE(s, (uint)value);
+    private static void WriteUInt16BE(Stream s, ushort value)
+    {
+        s.WriteByte((byte)(value >> 8));
+        s.WriteByte((byte)value);
+    }
+    private static void WriteUInt32BE(Stream s, uint value)
+    {
+        s.WriteByte((byte)(value >> 24));
+        s.WriteByte((byte)(value >> 16));
+        s.WriteByte((byte)(value >> 8));
+        s.WriteByte((byte)value);
+    }
+    private static void WriteInt64BE(Stream s, long value)
+    {
+        ulong u = (ulong)value;
+        for (int shift = 56; shift >= 0; shift -= 8)
+        {
+            s.WriteByte((byte)(u >> shift));
+        }
     }
 }

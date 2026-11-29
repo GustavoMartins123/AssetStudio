@@ -215,7 +215,7 @@ namespace AssetStudio
             }
         }
 
-        internal void RegisterResourceFileReader(BinaryReader? reader, params string?[] keys)
+        public void RegisterResourceFileReader(BinaryReader? reader, params string?[] keys)
         {
             RegisterResourceFileReader(reader, context: null, keys);
         }

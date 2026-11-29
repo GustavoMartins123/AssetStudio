@@ -158,11 +158,13 @@ namespace AssetStudio
             }
             else if (BaseStream is SubStream subStream)
             {
-                Stream newStream = !string.IsNullOrEmpty(subStream.FilePath)
-                    ? new SubStream(subStream.FilePath, subStream.Offset, subStream.Length)
-                    : subStream.BaseStream != null
-                        ? new SubStream(CloneStream(subStream.BaseStream), subStream.Offset, subStream.Length, leaveOpen: false)
-                        : throw new NotSupportedException("Cannot clone detached SubStream.");
+                Stream newStream = subStream.BaseStream is UnityFsBlockStream
+                    ? new SubStream(subStream.BaseStream, subStream.Offset, subStream.Length, subStream.SyncRoot, leaveOpen: true)
+                    : !string.IsNullOrEmpty(subStream.FilePath)
+                        ? new SubStream(subStream.FilePath, subStream.Offset, subStream.Length)
+                        : subStream.BaseStream != null
+                            ? new SubStream(CloneStream(subStream.BaseStream), subStream.Offset, subStream.Length, leaveOpen: false)
+                            : throw new NotSupportedException("Cannot clone detached SubStream.");
                 return new FileReader(FullPath, newStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
             }
             else if (BaseStream is FileStream fileStream)
@@ -203,6 +205,10 @@ namespace AssetStudio
             }
             if (src is SubStream subStream)
             {
+                if (subStream.BaseStream is UnityFsBlockStream)
+                {
+                    return new SubStream(subStream.BaseStream, subStream.Offset, subStream.Length, subStream.SyncRoot, leaveOpen: true);
+                }
                 return new SubStream(subStream.FilePath, subStream.Offset, subStream.Length);
             }
             if (src is FileStream fileStream)

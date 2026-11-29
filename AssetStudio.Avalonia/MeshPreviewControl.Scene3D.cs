@@ -51,6 +51,20 @@ namespace AssetStudio.Avalonia
             public int IndexCount;
         }
 
+        private readonly struct PendingScene3DMeshUpload
+        {
+            public PendingScene3DMeshUpload(int loadId, int meshIndex, Scene3DMeshGeometryPayload payload)
+            {
+                LoadId = loadId;
+                MeshIndex = meshIndex;
+                Payload = payload;
+            }
+
+            public int LoadId { get; }
+            public int MeshIndex { get; }
+            public Scene3DMeshGeometryPayload Payload { get; }
+        }
+
         private readonly struct PendingScene3DTextureUpload
         {
             public PendingScene3DTextureUpload(int loadId, int textureIndex, byte[] rgba, int width, int height, bool preserveAlpha)
@@ -80,9 +94,15 @@ namespace AssetStudio.Avalonia
         private readonly object scene3DUploadLock = new();
         private bool isScene3DMode;
         private bool hasPendingScene3DUpload;
+        private volatile bool hasPendingScene3DMeshBatches;
+        private bool pendingResetSceneMeshes;
         private bool pendingResetSceneTextures;
+        private bool pendingCleanupScene3DGpuResources;
+        private int uploadedSceneMeshLoadId;
         private int uploadedSceneTextureLoadId;
         private PreparedUniqueMeshCpu[]? pendingScene3DCpuMeshes;
+        private readonly List<PendingScene3DMeshUpload> pendingScene3DMeshUploads = new();
+        private long pendingScene3DMeshUploadBytes;
         private readonly List<PendingScene3DTextureUpload> pendingScene3DTextureUploads = new();
         private SceneUniqueGpuMesh[]? sceneUniqueGpuMeshes;
         private Scene3DOccluderMesh?[]? sceneOccluderMeshes;
@@ -142,6 +162,11 @@ namespace AssetStudio.Avalonia
 
             lock (scene3DUploadLock)
             {
+                pendingCleanupScene3DGpuResources = false;
+                pendingScene3DMeshUploads.Clear();
+                System.Threading.Interlocked.Exchange(ref pendingScene3DMeshUploadBytes, 0);
+                hasPendingScene3DMeshBatches = false;
+                pendingResetSceneMeshes = false;
                 pendingScene3DTextureUploads.Clear();
                 pendingResetSceneTextures = true;
             }
@@ -156,6 +181,8 @@ namespace AssetStudio.Avalonia
                 {
                     if (loadId != scene3DLoadCounter) return;
                     prepared[u] = BuildUniqueMeshCpuPayload(uniqueList[u]);
+                    // Drop any pre-built CPU geometry on the snapshot once copied into the staging batch.
+                    uniqueList[u].PreparedGeometry = null;
                 }
 
                 if (loadId != scene3DLoadCounter) return;
@@ -173,6 +200,150 @@ namespace AssetStudio.Avalonia
                     MeshGeometryLoaded?.Invoke(false);
                 });
             });
+        }
+
+        /// <summary>
+        /// Enters full-scene 3D preview mode immediately without waiting for every bundle's meshes to be in RAM.
+        /// Any inline/collider geometry is queued right away; remaining meshes stream in progressively via
+        /// <see cref="ApplyScene3DMeshBatch"/> and CPU staging buffers are discarded immediately after GL upload.
+        /// </summary>
+        public void LoadFullScene3DStreaming(Scene3DPreviewSnapshot snapshot, Scene3DPreviewViewModel viewModel)
+        {
+            ArgumentNullException.ThrowIfNull(snapshot);
+            ArgumentNullException.ThrowIfNull(viewModel);
+
+            StopSceneFlyTimer();
+            ClearAvatarPreviewState();
+            ClearMeshPreviewSource();
+            ApplyMaterialResetState(resetMaterialOverrides: true);
+
+            activeSceneSnapshot = snapshot;
+            activeSceneViewModel = viewModel;
+            isScene3DMode = true;
+            lastReportedVisible = -1;
+            lastReportedFrustumCulled = -1;
+            lastReportedOcclusionCulled = -1;
+            lastReportedFilterCulled = -1;
+
+            ApplySceneCameraFocus(snapshot, viewModel);
+
+            int loadId = ++scene3DLoadCounter;
+            ++meshLoadCounter;
+
+            List<PendingScene3DMeshUpload>? initialInlineMeshes = null;
+            long initialBytes = 0;
+            var uniqueList = snapshot.UniqueMeshes;
+            for (int u = 0; u < uniqueList.Count; u++)
+            {
+                var um = uniqueList[u];
+                if (um.PreparedGeometry is { IsValid: true } prebuilt)
+                {
+                    initialInlineMeshes ??= new List<PendingScene3DMeshUpload>(16);
+                    initialInlineMeshes.Add(new PendingScene3DMeshUpload(loadId, um.MeshIndex, prebuilt));
+                    initialBytes += prebuilt.EstimatedCpuBytes;
+                    um.PreparedGeometry = null;
+                }
+                else if (um.ColliderGeometry != null)
+                {
+                    var colPayload = Scene3DMeshGeometryBuilder.BuildFromCollider(um.ColliderGeometry);
+                    if (colPayload.IsValid)
+                    {
+                        initialInlineMeshes ??= new List<PendingScene3DMeshUpload>(16);
+                        initialInlineMeshes.Add(new PendingScene3DMeshUpload(loadId, um.MeshIndex, colPayload));
+                        initialBytes += colPayload.EstimatedCpuBytes;
+                    }
+                }
+            }
+
+            lock (scene3DUploadLock)
+            {
+                pendingCleanupScene3DGpuResources = false;
+                pendingScene3DCpuMeshes = null;
+                hasPendingScene3DUpload = false;
+                pendingScene3DMeshUploads.Clear();
+                pendingScene3DTextureUploads.Clear();
+                pendingResetSceneMeshes = true;
+                pendingResetSceneTextures = true;
+
+                if (initialInlineMeshes != null && initialInlineMeshes.Count > 0)
+                {
+                    pendingScene3DMeshUploads.AddRange(initialInlineMeshes);
+                    System.Threading.Interlocked.Exchange(ref pendingScene3DMeshUploadBytes, initialBytes);
+                    hasPendingScene3DMeshBatches = true;
+                }
+                else
+                {
+                    System.Threading.Interlocked.Exchange(ref pendingScene3DMeshUploadBytes, 0);
+                    hasPendingScene3DMeshBatches = false;
+                }
+            }
+
+            RequestNextFrameRendering();
+            MeshGeometryLoaded?.Invoke(false);
+        }
+
+        /// <summary>
+        /// Streams compact right-handed GPU-ready mesh payloads from an ephemeral bundle reader directly
+        /// to OpenGL VRAM while the user navigates the scene; CPU arrays are released right after upload.
+        /// </summary>
+        public void ApplyScene3DMeshBatch(
+            Scene3DPreviewSnapshot expectedSnapshot,
+            IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch)
+        {
+            if (expectedSnapshot == null || batch == null || batch.Count == 0)
+            {
+                return;
+            }
+
+            bool addedAny = false;
+            lock (scene3DUploadLock)
+            {
+                if (!isScene3DMode || !ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                {
+                    return;
+                }
+
+                int currentLoadId = scene3DLoadCounter;
+                long addedBytes = 0;
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var item = batch[i];
+                    if (item.MeshIndex >= 0 && item.Payload != null && item.Payload.IsValid)
+                    {
+                        pendingScene3DMeshUploads.Add(new PendingScene3DMeshUpload(currentLoadId, item.MeshIndex, item.Payload));
+                        addedBytes += item.Payload.EstimatedCpuBytes;
+                        addedAny = true;
+                    }
+                }
+
+                if (addedAny)
+                {
+                    System.Threading.Interlocked.Add(ref pendingScene3DMeshUploadBytes, addedBytes);
+                    hasPendingScene3DMeshBatches = true;
+                }
+            }
+
+            if (addedAny)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (isScene3DMode && ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                    {
+                        RequestNextFrameRendering();
+                    }
+                }, DispatcherPriority.Render);
+            }
+        }
+
+        public long GetPendingScene3DMeshUploadBytes()
+            => System.Threading.Interlocked.Read(ref pendingScene3DMeshUploadBytes);
+
+        public int GetPendingScene3DTextureUploadCount()
+        {
+            lock (scene3DUploadLock)
+            {
+                return pendingScene3DTextureUploads.Count;
+            }
         }
 
         /// <summary>
@@ -257,6 +428,8 @@ namespace AssetStudio.Avalonia
         {
             StopSceneFlyTimer();
             isScene3DMode = false;
+            activeSceneSnapshot?.ReleaseRetainedUnityAssets();
+            activeSceneSnapshot?.ReleasePreparedMeshGeometries();
             activeSceneSnapshot = null;
             activeSceneViewModel = null;
             ++scene3DLoadCounter;
@@ -264,7 +437,42 @@ namespace AssetStudio.Avalonia
             {
                 pendingScene3DCpuMeshes = null;
                 hasPendingScene3DUpload = false;
+                pendingScene3DMeshUploads.Clear();
+                System.Threading.Interlocked.Exchange(ref pendingScene3DMeshUploadBytes, 0);
+                hasPendingScene3DMeshBatches = false;
+                pendingResetSceneMeshes = false;
+                pendingResetSceneTextures = false;
                 pendingScene3DTextureUploads.Clear();
+                pendingCleanupScene3DGpuResources = true;
+            }
+
+            sceneOccluderMeshes = null;
+            sceneFrustumVisibleScratch.Clear();
+            sceneOpaqueCullableBuckets.Clear();
+            sceneOpaqueDoubleSidedBuckets.Clear();
+            sceneOverlayBuckets.Clear();
+            sceneOpaqueCullableSpansScratch.Clear();
+            sceneOpaqueDoubleSidedSpansScratch.Clear();
+            sceneOverlaySpansScratch.Clear();
+            sceneInstanceScratch = Array.Empty<float>();
+            RequestNextFrameRendering();
+        }
+
+        private void TryCleanupPendingScene3DGpuResources()
+        {
+            bool shouldCleanup = false;
+            lock (scene3DUploadLock)
+            {
+                if (pendingCleanupScene3DGpuResources && !isScene3DMode)
+                {
+                    pendingCleanupScene3DGpuResources = false;
+                    shouldCleanup = true;
+                }
+            }
+
+            if (shouldCleanup)
+            {
+                CleanupScene3DGpuResources();
             }
         }
 
@@ -319,14 +527,23 @@ namespace AssetStudio.Avalonia
         private void TryUploadPendingScene3DMeshes()
         {
             PreparedUniqueMeshCpu[]? cpuMeshes = null;
+            List<PendingScene3DMeshUpload>? meshBatch = null;
             List<PendingScene3DTextureUpload>? texBatch = null;
-            bool uploadMeshes = false;
+            bool uploadFullMeshes = false;
+            bool resetMeshes = false;
             bool resetTextures = false;
             int currentLoadId = scene3DLoadCounter;
+            int expectedMeshSlots = activeSceneSnapshot?.UniqueMeshCount ?? 0;
             int expectedTextureSlots = activeSceneSnapshot?.UniqueTextureCount ?? 0;
 
             lock (scene3DUploadLock)
             {
+                if (pendingResetSceneMeshes)
+                {
+                    resetMeshes = true;
+                    pendingResetSceneMeshes = false;
+                }
+
                 if (pendingResetSceneTextures)
                 {
                     resetTextures = true;
@@ -338,7 +555,15 @@ namespace AssetStudio.Avalonia
                     cpuMeshes = pendingScene3DCpuMeshes;
                     pendingScene3DCpuMeshes = null;
                     hasPendingScene3DUpload = false;
-                    uploadMeshes = true;
+                    uploadFullMeshes = true;
+                }
+
+                if (pendingScene3DMeshUploads.Count > 0)
+                {
+                    meshBatch = new List<PendingScene3DMeshUpload>(pendingScene3DMeshUploads);
+                    pendingScene3DMeshUploads.Clear();
+                    System.Threading.Interlocked.Exchange(ref pendingScene3DMeshUploadBytes, 0);
+                    hasPendingScene3DMeshBatches = false;
                 }
 
                 if (pendingScene3DTextureUploads.Count > 0)
@@ -361,81 +586,87 @@ namespace AssetStudio.Avalonia
                 }
             }
 
-            if (uploadMeshes)
+            // Reset GPU mesh buffers ONLY once per scene snapshot when streaming meshes incrementally.
+            if (resetMeshes && uploadedSceneMeshLoadId != currentLoadId)
             {
                 CleanupScene3DMeshResources();
+                uploadedSceneMeshLoadId = currentLoadId;
+                EnsureSceneInstanceVboAllocated();
+                if (expectedMeshSlots > 0)
+                {
+                    sceneUniqueGpuMeshes = new SceneUniqueGpuMesh[expectedMeshSlots];
+                    sceneOccluderMeshes = new Scene3DOccluderMesh?[expectedMeshSlots];
+                }
+            }
+
+            if (uploadFullMeshes)
+            {
+                CleanupScene3DMeshResources();
+                uploadedSceneMeshLoadId = currentLoadId;
                 if (cpuMeshes != null && cpuMeshes.Length > 0)
                 {
-                    const int initialInstanceCapacity = 1024;
-                    GL.GenBuffers(1, out sceneInstanceVbo);
-                    GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
-                    GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(initialInstanceCapacity * InstanceByteStride), IntPtr.Zero, BufferUsageHint.StreamDraw);
-                    sceneInstanceVboCapacityInstances = initialInstanceCapacity;
-
-                    var gpuMeshes = new SceneUniqueGpuMesh[cpuMeshes.Length];
-                    var occluderMeshes = new Scene3DOccluderMesh?[cpuMeshes.Length];
+                    EnsureSceneInstanceVboAllocated();
+                    sceneUniqueGpuMeshes = new SceneUniqueGpuMesh[cpuMeshes.Length];
+                    sceneOccluderMeshes = new Scene3DOccluderMesh?[cpuMeshes.Length];
                     for (int i = 0; i < cpuMeshes.Length; i++)
                     {
                         var cpu = cpuMeshes[i];
-                        if (cpu.InterleavedPosNormUv.Length == 0 || cpu.Indices.Length < 3)
+                        if (cpu == null || cpu.InterleavedPosNormUv.Length == 0 || cpu.Indices.Length < 3)
                         {
                             continue;
                         }
 
-                        occluderMeshes[i] = cpu.OccluderMesh;
-
-                        int meshVao = GL.GenVertexArray();
-                        GL.BindVertexArray(meshVao);
-
-                        int vbo = GL.GenBuffer();
-                        GL.BindBuffer(BufferTarget.ArrayBuffer, vbo);
-                        GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(cpu.InterleavedPosNormUv.Length * sizeof(float)), cpu.InterleavedPosNormUv, BufferUsageHint.StaticDraw);
-                        GL.EnableVertexAttribArray(0);
-                        GL.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, SceneVertexByteStride, 0);
-                        GL.EnableVertexAttribArray(1);
-                        GL.VertexAttribPointer(1, 3, VertexAttribPointerType.Float, false, SceneVertexByteStride, 3 * sizeof(float));
-                        GL.EnableVertexAttribArray(2);
-                        GL.VertexAttribPointer(2, 2, VertexAttribPointerType.Float, false, SceneVertexByteStride, 6 * sizeof(float));
-
-                        int ebo = GL.GenBuffer();
-                        GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
-                        GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(cpu.Indices.Length * sizeof(int)), cpu.Indices, BufferUsageHint.StaticDraw);
-
-                        // Enable per-instance attribute slots (4..11) on this VAO with divisor = 1
-                        GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
-                        for (int col = 0; col < 4; col++)
-                        {
-                            int loc = 4 + col;
-                            GL.EnableVertexAttribArray(loc);
-                            GL.VertexAttribPointer(loc, 4, VertexAttribPointerType.Float, false, InstanceByteStride, col * 16);
-                            GL.VertexAttribDivisor(loc, 1);
-                        }
-                        GL.EnableVertexAttribArray(8);
-                        GL.VertexAttribPointer(8, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 64);
-                        GL.VertexAttribDivisor(8, 1);
-                        GL.EnableVertexAttribArray(9);
-                        GL.VertexAttribPointer(9, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 80);
-                        GL.VertexAttribDivisor(9, 1);
-                        GL.EnableVertexAttribArray(10);
-                        GL.VertexAttribPointer(10, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 96);
-                        GL.VertexAttribDivisor(10, 1);
-                        GL.EnableVertexAttribArray(11);
-                        GL.VertexAttribPointer(11, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 112);
-                        GL.VertexAttribDivisor(11, 1);
-
-                        gpuMeshes[i] = new SceneUniqueGpuMesh
-                        {
-                            Vao = meshVao,
-                            VertexVbo = vbo,
-                            ElementEbo = ebo,
-                            IndexCount = cpu.Indices.Length
-                        };
+                        UploadSingleSceneGpuMesh(i, cpu.InterleavedPosNormUv, cpu.Indices, cpu.OccluderMesh);
                     }
 
                     GL.BindVertexArray(0);
                     GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
-                    sceneUniqueGpuMeshes = gpuMeshes;
-                    sceneOccluderMeshes = occluderMeshes;
+                }
+            }
+
+            if (meshBatch != null && meshBatch.Count > 0)
+            {
+                int maxIdx = expectedMeshSlots;
+                for (int i = 0; i < meshBatch.Count; i++)
+                {
+                    if (meshBatch[i].LoadId == currentLoadId && meshBatch[i].MeshIndex + 1 > maxIdx)
+                    {
+                        maxIdx = meshBatch[i].MeshIndex + 1;
+                    }
+                }
+
+                if (maxIdx > 0)
+                {
+                    EnsureSceneInstanceVboAllocated();
+                    if (sceneUniqueGpuMeshes == null || sceneUniqueGpuMeshes.Length < maxIdx)
+                    {
+                        var oldMeshes = sceneUniqueGpuMeshes;
+                        var oldOccluders = sceneOccluderMeshes;
+                        sceneUniqueGpuMeshes = new SceneUniqueGpuMesh[maxIdx];
+                        sceneOccluderMeshes = new Scene3DOccluderMesh?[maxIdx];
+                        if (oldMeshes != null) Array.Copy(oldMeshes, sceneUniqueGpuMeshes, oldMeshes.Length);
+                        if (oldOccluders != null) Array.Copy(oldOccluders, sceneOccluderMeshes, oldOccluders.Length);
+                    }
+
+                    for (int i = 0; i < meshBatch.Count; i++)
+                    {
+                        var item = meshBatch[i];
+                        if (item.LoadId != currentLoadId || (uint)item.MeshIndex >= (uint)sceneUniqueGpuMeshes.Length)
+                        {
+                            continue;
+                        }
+
+                        var payload = item.Payload;
+                        if (payload == null || !payload.IsValid)
+                        {
+                            continue;
+                        }
+
+                        UploadSingleSceneGpuMesh(item.MeshIndex, payload.InterleavedPosNormUv, payload.Indices, payload.OccluderMesh);
+                    }
+
+                    GL.BindVertexArray(0);
+                    GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
                 }
             }
 
@@ -497,6 +728,84 @@ namespace AssetStudio.Avalonia
 
                 GL.BindTexture(TextureTarget.Texture2D, 0);
             }
+        }
+
+        private void EnsureSceneInstanceVboAllocated()
+        {
+            if (sceneInstanceVbo != 0)
+            {
+                return;
+            }
+
+            const int initialInstanceCapacity = 1024;
+            GL.GenBuffers(1, out sceneInstanceVbo);
+            GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
+            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(initialInstanceCapacity * InstanceByteStride), IntPtr.Zero, BufferUsageHint.StreamDraw);
+            sceneInstanceVboCapacityInstances = initialInstanceCapacity;
+        }
+
+        private void UploadSingleSceneGpuMesh(
+            int meshIndex,
+            float[] interleavedPosNormUv,
+            int[] indices,
+            Scene3DOccluderMesh? occluderMesh)
+        {
+            var existing = sceneUniqueGpuMeshes![meshIndex];
+            if (existing != null)
+            {
+                if (existing.Vao != 0) GL.DeleteVertexArray(existing.Vao);
+                if (existing.VertexVbo != 0) GL.DeleteBuffer(existing.VertexVbo);
+                if (existing.ElementEbo != 0) GL.DeleteBuffer(existing.ElementEbo);
+            }
+
+            sceneOccluderMeshes![meshIndex] = occluderMesh;
+
+            int meshVao = GL.GenVertexArray();
+            GL.BindVertexArray(meshVao);
+
+            int vbo = GL.GenBuffer();
+            GL.BindBuffer(BufferTarget.ArrayBuffer, vbo);
+            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(interleavedPosNormUv.Length * sizeof(float)), interleavedPosNormUv, BufferUsageHint.StaticDraw);
+            GL.EnableVertexAttribArray(0);
+            GL.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, SceneVertexByteStride, 0);
+            GL.EnableVertexAttribArray(1);
+            GL.VertexAttribPointer(1, 3, VertexAttribPointerType.Float, false, SceneVertexByteStride, 3 * sizeof(float));
+            GL.EnableVertexAttribArray(2);
+            GL.VertexAttribPointer(2, 2, VertexAttribPointerType.Float, false, SceneVertexByteStride, 6 * sizeof(float));
+
+            int ebo = GL.GenBuffer();
+            GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
+            GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(indices.Length * sizeof(int)), indices, BufferUsageHint.StaticDraw);
+
+            // Enable per-instance attribute slots (4..11) on this VAO with divisor = 1
+            GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
+            for (int col = 0; col < 4; col++)
+            {
+                int loc = 4 + col;
+                GL.EnableVertexAttribArray(loc);
+                GL.VertexAttribPointer(loc, 4, VertexAttribPointerType.Float, false, InstanceByteStride, col * 16);
+                GL.VertexAttribDivisor(loc, 1);
+            }
+            GL.EnableVertexAttribArray(8);
+            GL.VertexAttribPointer(8, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 64);
+            GL.VertexAttribDivisor(8, 1);
+            GL.EnableVertexAttribArray(9);
+            GL.VertexAttribPointer(9, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 80);
+            GL.VertexAttribDivisor(9, 1);
+            GL.EnableVertexAttribArray(10);
+            GL.VertexAttribPointer(10, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 96);
+            GL.VertexAttribDivisor(10, 1);
+            GL.EnableVertexAttribArray(11);
+            GL.VertexAttribPointer(11, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 112);
+            GL.VertexAttribDivisor(11, 1);
+
+            sceneUniqueGpuMeshes[meshIndex] = new SceneUniqueGpuMesh
+            {
+                Vao = meshVao,
+                VertexVbo = vbo,
+                ElementEbo = ebo,
+                IndexCount = indices.Length
+            };
         }
 
         private void RenderFullScene3DInstancedPass()
@@ -878,264 +1187,13 @@ namespace AssetStudio.Avalonia
 
         private static PreparedUniqueMeshCpu BuildUniqueMeshCpuPayload(Scene3DUniqueMesh unique)
         {
-            if (unique.SourceMesh != null)
+            var payload = Scene3DMeshGeometryBuilder.BuildFromUniqueMesh(unique);
+            return new PreparedUniqueMeshCpu
             {
-                var mesh = unique.SourceMesh;
-                mesh.EnsureProcessed();
-                if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Indices == null || mesh.m_Indices.Count < 3)
-                {
-                    return new PreparedUniqueMeshCpu();
-                }
-
-                // Reuse the exact 3/4-component vertex and normal stride rules from MeshPreviewControl.MeshProcessing
-                // and ModelConverter (Unity 6 SNorm16x4 / Float16x4 streams decode as 4-float elements!).
-                int posStride = mesh.m_Vertices.Length == mesh.m_VertexCount * 4 ? 4 : 3;
-                int vCount = Math.Min(mesh.m_VertexCount, mesh.m_Vertices.Length / posStride);
-                if (vCount <= 0)
-                {
-                    return new PreparedUniqueMeshCpu();
-                }
-
-                int normStride = mesh.m_Normals != null && mesh.m_Normals.Length == mesh.m_VertexCount * 4 ? 4 : 3;
-                bool hasNormals = mesh.m_Normals != null && mesh.m_Normals.Length >= vCount * normStride;
-                var uvData = BuildPreviewUvData(mesh.m_UV0, vCount);
-                bool hasUvs = uvData != null && uvData.Length >= vCount;
-
-                int validNormalCount = 0;
-                var verts = new float[vCount * SceneVertexFloatStride];
-                for (int v = 0; v < vCount; v++)
-                {
-                    int o = v * SceneVertexFloatStride;
-                    int po = v * posStride;
-                    float vx = mesh.m_Vertices[po + 0];
-                    float vy = mesh.m_Vertices[po + 1];
-                    float vz = mesh.m_Vertices[po + 2];
-                    // Convert Unity left-handed (+X right, +Y up, +Z forward) to right-handed OpenGL
-                    // matching ModelConverter.cs (-X, Y, Z) so signs, buildings, and text are never mirrored.
-                    verts[o + 0] = float.IsFinite(vx) ? -vx : 0f;
-                    verts[o + 1] = float.IsFinite(vy) ? vy : 0f;
-                    verts[o + 2] = float.IsFinite(vz) ? vz : 0f;
-                    if (hasNormals)
-                    {
-                        int no = v * normStride;
-                        float nx = mesh.m_Normals![no + 0];
-                        float ny = mesh.m_Normals[no + 1];
-                        float nz = mesh.m_Normals[no + 2];
-                        if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
-                        {
-                            float lenSq = nx * nx + ny * ny + nz * nz;
-                            if (lenSq > 1e-8f)
-                            {
-                                float invLen = 1f / MathF.Sqrt(lenSq);
-                                verts[o + 3] = -nx * invLen;
-                                verts[o + 4] = ny * invLen;
-                                verts[o + 5] = nz * invLen;
-                                validNormalCount++;
-                            }
-                            else
-                            {
-                                verts[o + 3] = 0f;
-                                verts[o + 4] = 1f;
-                                verts[o + 5] = 0f;
-                            }
-                        }
-                        else
-                        {
-                            verts[o + 3] = 0f;
-                            verts[o + 4] = 1f;
-                            verts[o + 5] = 0f;
-                        }
-                    }
-                    else
-                    {
-                        verts[o + 3] = 0f;
-                        verts[o + 4] = 1f;
-                        verts[o + 5] = 0f;
-                    }
-
-                    if (hasUvs)
-                    {
-                        verts[o + 6] = uvData![v].X;
-                        verts[o + 7] = uvData[v].Y;
-                    }
-                }
-
-                int[] indices = ExtractMeshSubMeshIndices(mesh, unique.FirstSubMesh, unique.SubMeshCount, vCount);
-                if ((!hasNormals || validNormalCount == 0) && indices.Length >= 3)
-                {
-                    ComputeSmoothNormalsInPlace(verts, indices);
-                }
-
-                var occluderMesh = indices.Length >= 3
-                    ? Scene3DOccluderMesh.FromInterleavedPosNormUv(verts, indices, SceneVertexFloatStride)
-                    : null;
-
-                return new PreparedUniqueMeshCpu
-                {
-                    InterleavedPosNormUv = verts,
-                    Indices = indices,
-                    OccluderMesh = occluderMesh != null && occluderMesh.IsValid ? occluderMesh : null
-                };
-            }
-
-            if (unique.ColliderGeometry != null)
-            {
-                var geom = unique.ColliderGeometry;
-                int vCount = geom.Positions.Length;
-                if (vCount == 0 || geom.TriangleIndices.Length < 3)
-                {
-                    return new PreparedUniqueMeshCpu();
-                }
-
-                var verts = new float[vCount * SceneVertexFloatStride];
-                for (int v = 0; v < vCount; v++)
-                {
-                    int o = v * SceneVertexFloatStride;
-                    verts[o + 0] = -geom.Positions[v].X;
-                    verts[o + 1] = geom.Positions[v].Y;
-                    verts[o + 2] = geom.Positions[v].Z;
-                    if (v < geom.Normals.Length)
-                    {
-                        verts[o + 3] = -geom.Normals[v].X;
-                        verts[o + 4] = geom.Normals[v].Y;
-                        verts[o + 5] = geom.Normals[v].Z;
-                    }
-                    else
-                    {
-                        verts[o + 3] = 0f;
-                        verts[o + 4] = 1f;
-                        verts[o + 5] = 0f;
-                    }
-                }
-
-                var validIndices = new List<int>(geom.TriangleIndices.Length);
-                for (int i = 0; i + 2 < geom.TriangleIndices.Length; i += 3)
-                {
-                    int i0 = geom.TriangleIndices[i + 0];
-                    int i1 = geom.TriangleIndices[i + 1];
-                    int i2 = geom.TriangleIndices[i + 2];
-                    if ((uint)i0 < (uint)vCount && (uint)i1 < (uint)vCount && (uint)i2 < (uint)vCount)
-                    {
-                        // Reverse winding to match X-reflection into right-handed OpenGL space
-                        validIndices.Add(i0);
-                        validIndices.Add(i2);
-                        validIndices.Add(i1);
-                    }
-                }
-
-                return new PreparedUniqueMeshCpu
-                {
-                    InterleavedPosNormUv = verts,
-                    Indices = validIndices.ToArray()
-                };
-            }
-
-            return new PreparedUniqueMeshCpu();
-        }
-
-        private static int[] ExtractMeshSubMeshIndices(Mesh mesh, int firstSubMesh, int subMeshCount, int vertexCount)
-        {
-            var src = mesh.m_Indices;
-            if (src == null || src.Count < 3) return Array.Empty<int>();
-
-            if (subMeshCount > 0 && mesh.m_SubMeshes != null && firstSubMesh < mesh.m_SubMeshes.Length)
-            {
-                // Sum exact submesh indexCounts matching Mesh.GetTriangles() / BuildSubMeshIndexCounts
-                int indexCursor = 0;
-                int endSub = Math.Min(mesh.m_SubMeshes.Length, firstSubMesh + subMeshCount);
-                var sliced = new List<int>();
-                for (int s = 0; s < endSub; s++)
-                {
-                    int count = (int)mesh.m_SubMeshes[s].indexCount;
-                    if (s >= firstSubMesh)
-                    {
-                        int limit = Math.Min(src.Count, indexCursor + count);
-                        for (int i = indexCursor; i + 2 < limit; i += 3)
-                        {
-                            uint i0 = src[i + 0];
-                            uint i1 = src[i + 1];
-                            uint i2 = src[i + 2];
-                            if (i0 < (uint)vertexCount && i1 < (uint)vertexCount && i2 < (uint)vertexCount)
-                            {
-                                // Reverse triangle winding (i0, i2, i1) to match X-reflection into right-handed space
-                                sliced.Add((int)i0);
-                                sliced.Add((int)i2);
-                                sliced.Add((int)i1);
-                            }
-                        }
-                    }
-                    indexCursor += count;
-                }
-                if (sliced.Count >= 3) return sliced.ToArray();
-            }
-
-            var all = new List<int>(src.Count);
-            for (int i = 0; i + 2 < src.Count; i += 3)
-            {
-                uint i0 = src[i + 0];
-                uint i1 = src[i + 1];
-                uint i2 = src[i + 2];
-                if (i0 < (uint)vertexCount && i1 < (uint)vertexCount && i2 < (uint)vertexCount)
-                {
-                    all.Add((int)i0);
-                    all.Add((int)i2);
-                    all.Add((int)i1);
-                }
-            }
-            return all.ToArray();
-        }
-
-        private static void ComputeSmoothNormalsInPlace(float[] interleaved, int[] indices)
-        {
-            int vCount = interleaved.Length / SceneVertexFloatStride;
-            for (int v = 0; v < vCount; v++)
-            {
-                int o = v * SceneVertexFloatStride;
-                interleaved[o + 3] = 0f;
-                interleaved[o + 4] = 0f;
-                interleaved[o + 5] = 0f;
-            }
-
-            for (int i = 0; i + 2 < indices.Length; i += 3)
-            {
-                int a = indices[i] * SceneVertexFloatStride;
-                int b = indices[i + 1] * SceneVertexFloatStride;
-                int c = indices[i + 2] * SceneVertexFloatStride;
-
-                float e1x = interleaved[b] - interleaved[a];
-                float e1y = interleaved[b + 1] - interleaved[a + 1];
-                float e1z = interleaved[b + 2] - interleaved[a + 2];
-                float e2x = interleaved[c] - interleaved[a];
-                float e2y = interleaved[c + 1] - interleaved[a + 1];
-                float e2z = interleaved[c + 2] - interleaved[a + 2];
-
-                float nx = e1y * e2z - e1z * e2y;
-                float ny = e1z * e2x - e1x * e2z;
-                float nz = e1x * e2y - e1y * e2x;
-
-                interleaved[a + 3] += nx; interleaved[a + 4] += ny; interleaved[a + 5] += nz;
-                interleaved[b + 3] += nx; interleaved[b + 4] += ny; interleaved[b + 5] += nz;
-                interleaved[c + 3] += nx; interleaved[c + 4] += ny; interleaved[c + 5] += nz;
-            }
-
-            for (int v = 0; v < vCount; v++)
-            {
-                int o = v * SceneVertexFloatStride + 3;
-                float x = interleaved[o], y = interleaved[o + 1], z = interleaved[o + 2];
-                float len = MathF.Sqrt(x * x + y * y + z * z);
-                if (len > 1e-6f)
-                {
-                    interleaved[o] = x / len;
-                    interleaved[o + 1] = y / len;
-                    interleaved[o + 2] = z / len;
-                }
-                else
-                {
-                    interleaved[o] = 0f;
-                    interleaved[o + 1] = 1f;
-                    interleaved[o + 2] = 0f;
-                }
-            }
+                InterleavedPosNormUv = payload.InterleavedPosNormUv,
+                Indices = payload.Indices,
+                OccluderMesh = payload.OccluderMesh
+            };
         }
 
         private static Matrix4 ToOpenTkMatrix(System.Numerics.Matrix4x4 m) => new(

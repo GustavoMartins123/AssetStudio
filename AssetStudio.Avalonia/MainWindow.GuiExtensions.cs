@@ -213,9 +213,10 @@ public partial class MainWindow
         {
             Scene3DPreviewSnapshot? snapshot = null;
             bool loadedFromScene3DCache = false;
+            bool useStreamingGpuUpload = false;
 
-            // 1. Fast warm-cache path: if full-scene 3D layout is already persisted in SQLite,
-            // hydrate ONLY the deduplicated unique meshes (skipping 50k+ GameObject/Transform/Material traversal!).
+            // 1. Fast warm-cache path (memory-less): load ONLY the lightweight layout metadata from SQLite
+            // with ZERO bundle loading into assetsManager; meshes and textures stream 1 bundle at a time to GPU!
             if (canUseFullScene3DCache)
             {
                 snapshot = await Task.Run(() =>
@@ -228,122 +229,70 @@ public partial class MainWindow
                         return null;
                     }
 
-                    ReportPreviewLoading(10, $"Loaded cached 3D layout: {cachedLayout.Items.Count:N0} instances, {cachedLayout.UniqueMeshes.Count:N0} unique meshes...");
-
-                    using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
-                    var resolvedMeshCache = new Dictionary<(string File, long PathId), Mesh?>();
-                    var attemptedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                    // Pre-load unique serialized files needed by cached meshes in batch (at most once per file).
-                    var neededFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    for (int u = 0; u < cachedLayout.UniqueMeshes.Count; u++)
-                    {
-                        var um = cachedLayout.UniqueMeshes[u];
-                        if (!um.IsColliderGeometry && !string.IsNullOrWhiteSpace(um.MeshSourceFileName))
-                        {
-                            neededFileNames.Add(um.MeshSourceFileName);
-                        }
-                    }
-
-                    int loadedFileIdx = 0;
-                    foreach (var sfName in neededFileNames)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        loadedFileIdx++;
-                        if (!assetsManager.TryFindSerializedFile(sfName, null, out var existingSf) || existingSf?.reader == null)
-                        {
-                            var diskPath = ResolveSceneDependencyDiskPath(sfName);
-                            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
-                            {
-                                RemovePendingFileFromProgressiveQueue(diskPath);
-                                if (assetsManager.LazyLoading)
-                                    assetsManager.LoadFilesForPreview(diskPath);
-                                else
-                                    assetsManager.LoadFiles(diskPath);
-                                assetsManager.WaitForAssetsFileLoaded(sfName, 5000);
-                            }
-                        }
-
-                        if ((loadedFileIdx & 7) == 0 && neededFileNames.Count > 0)
-                        {
-                            ReportPreviewLoading(12 + (int)(28.0 * loadedFileIdx / neededFileNames.Count),
-                                $"Loading mesh bundles ({loadedFileIdx}/{neededFileNames.Count})...");
-                        }
-                    }
-
-                    Mesh? ResolveCachedUniqueMesh(string meshSfName, long meshPathId)
-                    {
-                        var key = (meshSfName ?? string.Empty, meshPathId);
-                        if (resolvedMeshCache.TryGetValue(key, out var cachedMesh))
-                        {
-                            return cachedMesh;
-                        }
-
-                        Mesh? found = null;
-                        if (!string.IsNullOrWhiteSpace(meshSfName)
-                            && assetsManager.TryFindSerializedFile(meshSfName, null, out var sf)
-                            && sf != null)
-                        {
-                            if (sf.TryGetObject(meshPathId, out var existingObj) && existingObj is Mesh m)
-                            {
-                                found = m;
-                            }
-                            else if (sf.reader != null && sf.m_Objects != null)
-                            {
-                                // Materialize ONLY this single Mesh object from the bundle (zero unneeded objects!).
-                                for (int i = 0; i < sf.m_Objects.Count; i++)
-                                {
-                                    var info = sf.m_Objects[i];
-                                    if (info != null && info.m_PathID == meshPathId)
-                                    {
-                                        using var localReader = sf.reader.Clone();
-                                        var objReader = new ObjectReader(localReader, sf, info);
-                                        if (AssetsManager.CreateObjectFromReader(objReader) is Mesh createdMesh)
-                                        {
-                                            sf.AddObject(createdMesh);
-                                            found = createdMesh;
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        if (found == null && assetsManager.LazyLoading && !string.IsNullOrWhiteSpace(meshSfName))
-                        {
-                            var handle = assetsManager.ProjectIndex
-                                .GetHandlesForFile(meshSfName)
-                                .FirstOrDefault(h => h != null && h.PathID == meshPathId && h.Type == ClassIDType.Mesh);
-                            if (handle != null)
-                            {
-                                found = ResolveSemanticRelationHandleForPreview(handle) as Mesh;
-                            }
-                        }
-
-                        resolvedMeshCache[key] = found;
-                        return found;
-                    }
-
-                    var hydrated = Scene3DSceneBuilder.BuildFromCachedLayout(
-                        cachedLayout,
-                        ResolveCachedUniqueMesh,
-                        token,
-                        progressCallback: (pct, _, msg) => ReportPreviewLoading(40 + (int)(pct * 0.55), msg));
-
-                    if (hydrated.Items.Count > 0)
+                    ReportPreviewLoading(50, $"Loaded cached 3D layout: {cachedLayout.Items.Count:N0} instances, {cachedLayout.UniqueMeshes.Count:N0} unique meshes...");
+                    var metadataSnapshot = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(cachedLayout, token);
+                    if (metadataSnapshot.Items.Count > 0)
                     {
                         loadedFromScene3DCache = true;
-                        return hydrated;
+                        useStreamingGpuUpload = true;
+                        return metadataSnapshot;
                     }
 
                     return null;
                 }, token);
             }
 
-            // 2. Cold build path (or subtree preview): await scene hierarchy expansion & assemble full 3D scene!
+            // 2. Memory-less lazy cold-build path: never loads whole bundles into assetsManager or calls
+            // ResolveAndLoadSceneDependencies(2048); reads scene graph, materials, shaders, and mesh headers
+            // ephemerally 1 bundle at a time and streams geometry + textures directly to GPU!
+            if (snapshot == null && assetsManager.LazyLoading && (descriptor != null || previewTargetNode != null))
+            {
+                snapshot = await Task.Run(() =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    List<GameObject>? alreadyLoadedRoots = null;
+                    if (!entireScene && previewTargetNode != null)
+                    {
+                        var collected = CollectRootGameObjectsForPreview(previewTargetNode);
+                        if (collected.Count > 0)
+                        {
+                            alreadyLoadedRoots = collected;
+                        }
+                    }
+
+                    long targetSubtreePathId = !entireScene && previewTargetNode != null
+                        ? (previewTargetNode.GameObject?.m_PathID ?? previewTargetNode.CachedGameObjectPathId)
+                        : 0L;
+
+                    var lazyBuilt = Scene3DStreamingSceneAssembler.BuildLazySceneMetadataSnapshot(
+                        mainAssetsManager: assetsManager,
+                        descriptor: descriptor,
+                        alreadyLoadedRoots: alreadyLoadedRoots,
+                        sceneTitle: title,
+                        entireScene: entireScene,
+                        targetSubtreeGameObjectPathId: targetSubtreePathId,
+                        resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
+                        shouldPreserveMaterialTextureAlpha: ShouldPreserveMaterialTextureAlpha,
+                        sqliteCache: _sqliteCache,
+                        cacheFolder: cacheFolder,
+                        cacheSignature: cacheSignature,
+                        cancellationToken: token,
+                        progressCallback: (pct, _, msg) => ReportPreviewLoading(pct, msg));
+
+                    if (lazyBuilt != null && lazyBuilt.Items.Count > 0)
+                    {
+                        useStreamingGpuUpload = true;
+                        return lazyBuilt;
+                    }
+
+                    return null;
+                }, token);
+            }
+
+            // 3. Eager / in-memory fallback path (used when LazyLoading is disabled or files exist only in memory)
             if (snapshot == null)
             {
-                if (sceneRoot != null && sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
+                if (!assetsManager.LazyLoading && sceneRoot != null && sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
                 {
                     ReportPreviewLoading(5, $"Loading scene hierarchy '{sceneRoot.Name}'{initialCountHint}...");
                     sceneRoot.IsExpanded = true;
@@ -1032,21 +981,31 @@ public partial class MainWindow
 
             Volatile.Write(ref previewFinishedLoading, true);
             ViewModel.Scene3DPreview.LoadSnapshot(snapshot);
-            GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
+            if (useStreamingGpuUpload)
+            {
+                GLPreviewControl.LoadFullScene3DStreaming(snapshot, ViewModel.Scene3DPreview);
+            }
+            else
+            {
+                GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
+            }
             GLPreviewControl.Focus();
 
             var cacheSuffix = loadedFromScene3DCache ? " [cached layout]" : string.Empty;
+            var streamPart = useStreamingGpuUpload
+                ? $", streaming {snapshot.UniqueMeshCount:N0} mesh(es)"
+                : $" ({snapshot.UniqueMeshCount:N0} unique GPU mesh(es)";
             var texPart = snapshot.UniqueTextureCount > 0
-                ? $", streaming {snapshot.UniqueTextureCount:N0} texture(s)..."
-                : string.Empty;
-            StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s) ({snapshot.UniqueMeshCount:N0} unique GPU mesh(es){texPart}), {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
+                ? $", {snapshot.UniqueTextureCount:N0} texture(s)..."
+                : (useStreamingGpuUpload ? "..." : ")");
+            StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s){streamPart}{texPart} {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
 
-            // Stream real textures asynchronously reusing the existing PreviewCacheEntries thumbnail cache
-            // and per-bundle grouped Texture2D decoder (scene is already interactive at 60 FPS!).
-            if (snapshot.UniqueTextureCount > 0)
+            // Stream GPU meshes and/or textures asynchronously 1 bundle at a time via ephemeral UnityFsBlockStream
+            // (zero whole-bundle retention in assetsManager, bounded staging RAM, scene already interactive!).
+            if (useStreamingGpuUpload || snapshot.UniqueTextureCount > 0)
             {
-                _ = StreamScene3DPreviewTexturesAsync(snapshot, title, cacheSuffix, token, cts);
-                // Transfer CTS ownership to the streaming task so closing/cancelling aborts texture decoding too.
+                _ = StreamScene3DPreviewAssetsAsync(snapshot, title, cacheSuffix, streamMeshes: useStreamingGpuUpload, token, cts);
+                // Transfer CTS ownership to the streaming task so closing/cancelling aborts mesh & texture streaming too.
                 cts = null!;
             }
         }
@@ -1079,23 +1038,68 @@ public partial class MainWindow
         }
     }
 
-    private async Task StreamScene3DPreviewTexturesAsync(
+    private async Task StreamScene3DPreviewAssetsAsync(
         Scene3DPreviewSnapshot snapshot,
         string title,
         string cacheSuffix,
+        bool streamMeshes,
         CancellationToken token,
         CancellationTokenSource ownedCts)
     {
         try
         {
+            int totalMeshes = snapshot.UniqueMeshCount;
+            int streamedMeshCount = streamMeshes ? 0 : totalMeshes;
             int totalTextures = snapshot.UniqueTextures.Count;
-            int loadedCount = 0;
+            int loadedTexCount = 0;
 
             await Task.Run(() =>
             {
-                using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                // Stage 1: Stream unique GPU meshes 1 bundle at a time using UnityFsBlockStream (zero bundle retention!)
+                if (streamMeshes && totalMeshes > 0)
+                {
+                    var meshStats = Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
+                        mainAssetsManager: assetsManager,
+                        snapshot: snapshot,
+                        resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
+                        onMeshBatch: batch => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch),
+                        getPendingUploadBytes: GLPreviewControl.GetPendingScene3DMeshUploadBytes,
+                        onProgress: (done, total) =>
+                        {
+                            streamedMeshCount = done;
+                            Dispatcher.UIThread.Post(() =>
+                            {
+                                if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
+                                {
+                                    StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), meshes {done:N0}/{total:N0}...");
+                                }
+                            }, DispatcherPriority.Background);
+                        },
+                        cancellationToken: token);
+
+                    streamedMeshCount = meshStats.StreamedMeshCount;
+                }
+
+                // Stage 2: Stream unique textures (Pass 1 = SQLite thumbnail cache, Pass 2 = 1 bundle at a time via ephemeral reader)
+                if (totalTextures == 0)
+                {
+                    return;
+                }
+
                 var pendingBatch = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(24);
-                var coldMisses = new List<(int TexIndex, string AssetId, AssetHandle Handle, string SourceKey, bool PreserveAlpha)>();
+                var coldMissesByDiskPath = new Dictionary<string, List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>>(StringComparer.OrdinalIgnoreCase);
+                var coldMissesNoDisk = new List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>();
+
+                void WaitForTextureBackpressure()
+                {
+                    int waits = 0;
+                    while (!token.IsCancellationRequested
+                        && GLPreviewControl.GetPendingScene3DTextureUploadCount() >= 24
+                        && waits++ < 250)
+                    {
+                        Thread.Sleep(10);
+                    }
+                }
 
                 void FlushBatch(bool force)
                 {
@@ -1104,10 +1108,13 @@ public partial class MainWindow
                         return;
                     }
 
+                    WaitForTextureBackpressure();
+                    if (token.IsCancellationRequested) return;
+
                     var batchCopy = pendingBatch.ToArray();
                     pendingBatch.Clear();
                     GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batchCopy);
-                    int snapshotLoaded = loadedCount;
+                    int snapshotLoaded = loadedTexCount;
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
@@ -1117,14 +1124,14 @@ public partial class MainWindow
                     }, DispatcherPriority.Background);
                 }
 
-                // Pass 1: warm SQLite PreviewCacheEntries PNG thumbnail hits & already-in-memory Texture2D instances (0 bundle I/O!)
+                // Pass 2a: warm SQLite PreviewCacheEntries PNG thumbnail hits & already-in-memory Texture2D instances (0 bundle I/O!)
                 for (int i = 0; i < totalTextures; i++)
                 {
                     if (token.IsCancellationRequested) return;
                     var texRef = snapshot.UniqueTextures[i];
                     if (string.IsNullOrWhiteSpace(texRef.AssetUniqueId)) continue;
 
-                    // 1a. Warm SQLite thumbnail cache hit
+                    // Warm SQLite thumbnail cache hit
                     if (assetsManager.LazyLoading)
                     {
                         try
@@ -1134,7 +1141,7 @@ public partial class MainWindow
                             if (rgba != null)
                             {
                                 pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
-                                loadedCount++;
+                                loadedTexCount++;
                                 FlushBatch(force: false);
                                 continue;
                             }
@@ -1144,7 +1151,7 @@ public partial class MainWindow
                         }
                     }
 
-                    // 1b. Direct already-loaded Texture2D (Eager mode or already materialized bundle)
+                    // Direct already-loaded Texture2D (Eager mode)
                     if (snapshot.DirectTexturesByIndex != null
                         && snapshot.DirectTexturesByIndex.TryGetValue(texRef.TextureIndex, out var directTex)
                         && directTex != null)
@@ -1156,7 +1163,7 @@ public partial class MainWindow
                             if (rgba != null)
                             {
                                 pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
-                                loadedCount++;
+                                loadedTexCount++;
                                 FlushBatch(force: false);
                                 continue;
                             }
@@ -1166,38 +1173,82 @@ public partial class MainWindow
                         }
                     }
 
-                    // 1c. Queue cold miss for Pass 2 grouped by bundle file
+                    // Queue cold miss grouped by physical bundle disk path (NEVER loads bundles into main assetsManager!)
                     if (assetsManager.LazyLoading)
                     {
+                        string? sfName = null;
+                        long pathId = 0;
+                        string? diskPath = null;
+
                         var handle = assetsManager.ProjectIndex.GetHandle(texRef.AssetUniqueId);
                         if (handle != null)
                         {
-                            var sourceKey = ResolveLazyHandleSourcePath(handle) ?? handle.SerializedFileName ?? string.Empty;
-                            coldMisses.Add((texRef.TextureIndex, texRef.AssetUniqueId, handle, sourceKey, texRef.PreserveAlpha));
+                            sfName = handle.SerializedFileName;
+                            pathId = handle.PathID;
+                            diskPath = ResolveLazyHandleSourcePath(handle)
+                                ?? (!string.IsNullOrWhiteSpace(sfName) ? ResolveSceneDependencyDiskPath(sfName) : null);
+                        }
+                        else if (TryParseSceneAssetUniqueId(texRef.AssetUniqueId, out var parsedSf, out var parsedPid))
+                        {
+                            sfName = parsedSf;
+                            pathId = parsedPid;
+                            diskPath = ResolveSceneDependencyDiskPath(parsedSf);
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(sfName) && pathId != 0)
+                        {
+                            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                            {
+                                if (!coldMissesByDiskPath.TryGetValue(diskPath, out var list))
+                                {
+                                    list = new List<(int, string, long, bool)>(4);
+                                    coldMissesByDiskPath[diskPath] = list;
+                                }
+                                list.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
+                            }
+                            else
+                            {
+                                coldMissesNoDisk.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
+                            }
                         }
                     }
                 }
 
                 FlushBatch(force: true);
 
-                // Pass 2: group cold misses by source bundle so each texture bundle is opened at most once!
-                foreach (var group in coldMisses.GroupBy(static item => item.SourceKey, StringComparer.OrdinalIgnoreCase))
+                // Pass 2b: stream cold textures 1 physical bundle at a time using UnityFsBlockStream & dispose immediately!
+                foreach (var group in coldMissesByDiskPath)
                 {
                     if (token.IsCancellationRequested) return;
-                    foreach (var item in group)
+                    using var scope = Scene3DEphemeralBundleReader.Open(
+                        group.Key,
+                        projectRoot: assetsManager.ProjectRoot,
+                        specifyUnityVersion: assetsManager.SpecifyUnityVersion,
+                        externalTypeTreeStore: assetsManager.TypeTreeStore,
+                        serializedFilesOnly: false,
+                        lazyBlockDecompression: true);
+                    if (scope == null)
+                    {
+                        continue;
+                    }
+
+                    var items = group.Value;
+                    for (int i = 0; i < items.Count; i++)
                     {
                         if (token.IsCancellationRequested) return;
+                        var item = items[i];
                         try
                         {
-                            var obj = ResolveSemanticRelationHandleForPreview(item.Handle);
-                            if (obj is Texture2D tex)
+                            // cacheInSerializedFile: false -> Texture2D is GC-eligible immediately after thumbnail decode!
+                            var tex = scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false);
+                            if (tex != null)
                             {
                                 using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
                                 var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
                                 if (rgba != null)
                                 {
                                     pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));
-                                    loadedCount++;
+                                    loadedTexCount++;
                                     FlushBatch(force: false);
                                 }
                             }
@@ -1206,9 +1257,52 @@ public partial class MainWindow
                         {
                         }
                     }
+                    // scope.Dispose() frees UnityFsBlockStream + pooled buffers + file handles immediately!
+                }
+
+                // Fallback for non-disk in-memory files
+                for (int i = 0; i < coldMissesNoDisk.Count; i++)
+                {
+                    if (token.IsCancellationRequested) return;
+                    var item = coldMissesNoDisk[i];
+                    try
+                    {
+                        if (assetsManager.TryFindSerializedFile(item.SfName, null, out var sf) && sf != null)
+                        {
+                            Texture2D? tex = null;
+                            if (sf.TryGetObject(item.PathId, out var existing) && existing is Texture2D existingTex)
+                            {
+                                tex = existingTex;
+                            }
+                            else if (sf.reader != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(item.PathId, out var info))
+                            {
+                                using var localReader = sf.reader.Clone();
+                                tex = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Texture2D;
+                            }
+
+                            if (tex != null)
+                            {
+                                using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
+                                var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
+                                if (rgba != null)
+                                {
+                                    pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));
+                                    loadedTexCount++;
+                                    FlushBatch(force: false);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
                 }
 
                 FlushBatch(force: true);
+                if (assetsManager.LazyLoading)
+                {
+                    snapshot.ReleaseRetainedUnityAssets();
+                }
             }, token);
 
             if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
@@ -1217,7 +1311,7 @@ public partial class MainWindow
                 {
                     if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
                     {
-                        StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s) ({snapshot.UniqueMeshCount:N0} unique GPU mesh(es), {loadedCount:N0}/{totalTextures:N0} texture(s)), {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
+                        StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s) ({snapshot.UniqueMeshCount:N0} unique GPU mesh(es), {loadedTexCount:N0}/{totalTextures:N0} texture(s)), {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
                     }
                 });
             }
@@ -1227,7 +1321,7 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Scene 3D preview texture streaming error for '{title}': {ex.Message}");
+            Logger.Warning($"Scene 3D preview streaming error for '{title}': {ex.Message}");
         }
         finally
         {
@@ -1236,6 +1330,26 @@ public partial class MainWindow
                 ownedCts.Dispose();
             }
         }
+    }
+
+    private static bool TryParseSceneAssetUniqueId(string uniqueId, out string serializedFileName, out long pathId)
+    {
+        serializedFileName = string.Empty;
+        pathId = 0;
+        if (string.IsNullOrWhiteSpace(uniqueId))
+        {
+            return false;
+        }
+
+        int sep = uniqueId.LastIndexOf('#');
+        if (sep <= 0 || sep >= uniqueId.Length - 1)
+        {
+            return false;
+        }
+
+        serializedFileName = uniqueId.Substring(0, sep);
+        return long.TryParse(uniqueId.AsSpan(sep + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out pathId)
+            && pathId != 0;
     }
 
     private static List<GameObject> CollectRootGameObjectsForPreview(GameObjectNode node)

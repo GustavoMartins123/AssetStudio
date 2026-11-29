@@ -573,6 +573,35 @@ namespace AssetStudio
                 hasAnySurfaceDefaultProp: false);
         }
 
+        /// <summary>
+        /// Resolves a PBR surface from pre-merged property sheets (e.g., cross-bundle Material Variant chains
+        /// collected ephemerally one bundle at a time without retaining Unity <see cref="Material"/> objects).
+        /// </summary>
+        public static MaterialPbrSurface ResolveFromMergedProperties(
+            string materialName,
+            string? shaderName,
+            Dictionary<string, Color> colors,
+            Dictionary<string, float> floats,
+            Dictionary<string, UnityTexEnv> texEnvs,
+            HashSet<string> keywords,
+            Dictionary<string, string> tags,
+            int renderQueue)
+        {
+            return ResolveCore(
+                materialName: materialName ?? string.Empty,
+                shaderName: shaderName?.Trim() ?? string.Empty,
+                colors: colors ?? new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase),
+                floats: floats ?? new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase),
+                texEnvs: texEnvs ?? new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase),
+                resolvedTextures: null,
+                keywords: keywords ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                tags: tags ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                renderQueue: renderQueue,
+                isFromShaderDefaults: false,
+                declaredTexturePropertyCount: 0,
+                hasAnySurfaceDefaultProp: false);
+        }
+
         public static MaterialPbrSurface ResolveFromShaderDefaults(Shader? shader, string? shaderName = null)
         {
             var resolvedShaderName = !string.IsNullOrWhiteSpace(shaderName)

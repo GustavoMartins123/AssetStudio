@@ -33,6 +33,8 @@ namespace AssetStudio
 
         public Stream? BaseStream => baseStream;
 
+        internal object? SyncRoot => streamLock;
+
         public SubStream(string filePath, long offset, long length)
         {
             if (string.IsNullOrWhiteSpace(filePath))

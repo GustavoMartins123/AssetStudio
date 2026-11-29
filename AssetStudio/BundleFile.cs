@@ -99,17 +99,18 @@ namespace AssetStudio
         public string? CachedBlocksPath { get; private set; }
         public bool UsedParallelDecompression { get; private set; }
         public bool UsedPartialDecompression { get; private set; }
+        public bool UsedLazyBlockDecompression { get; private set; }
         public int DecompressedBlockCount { get; private set; }
         public EngineVariant EngineVariant { get; private set; } = EngineVariant.Unknown;
         public bool IsTuanjie => EngineVariant == EngineVariant.Tuanjie;
 
         public BundleFile(FileReader reader)
-            : this(reader, null, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false)
+            : this(reader, null, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false, lazyBlockDecompression: false)
         {
         }
 
         public BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache)
-            : this(reader, decompressionCache, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false)
+            : this(reader, decompressionCache, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false, lazyBlockDecompression: false)
         {
         }
 
@@ -118,18 +119,19 @@ namespace AssetStudio
             DecompressedBundleCache? decompressionCache,
             bool allowParallelDecompression,
             long? lowMemoryThresholdOverride = null,
-            bool serializedFilesOnly = false)
-            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, null)
+            bool serializedFilesOnly = false,
+            bool lazyBlockDecompression = false)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, null)
         {
         }
 
         internal BundleFile(FileReader reader, int editSizeLimit)
-            : this(reader, null, false, long.MaxValue, false, editSizeLimit)
+            : this(reader, null, false, long.MaxValue, false, false, editSizeLimit)
         {
         }
 
         private BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache,
-            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, int? editSizeLimit)
+            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit)
         {
             this.editSizeLimit = editSizeLimit;
             this.allowParallelDecompression = allowParallelDecompression;
@@ -301,6 +303,10 @@ namespace AssetStudio
                             break;
                         }
                         if (serializedFilesOnly && TryReadSerializedNodesPartial(reader))
+                        {
+                            break;
+                        }
+                        if (lazyBlockDecompression && !serializedFilesOnly && TryReadFilesLazyBlocks(reader))
                         {
                             break;
                         }
@@ -1288,6 +1294,147 @@ namespace AssetStudio
             return true;
         }
 
+        private bool TryReadFilesLazyBlocks(FileReader reader)
+        {
+            if (m_DirectoryInfo == null || m_DirectoryInfo.Length == 0 || m_BlocksInfo == null || m_BlocksInfo.Length == 0)
+            {
+                return false;
+            }
+
+            if (!reader.BaseStream.CanSeek)
+            {
+                return false;
+            }
+
+            if (!TryBuildBlockOffsets(
+                m_BlocksInfo,
+                out var compressedOffsets,
+                out var uncompressedOffsets,
+                out var totalCompressedSize,
+                out var totalUncompressedSize))
+            {
+                return false;
+            }
+
+            if (totalUncompressedSize <= 0)
+            {
+                return false;
+            }
+
+            long baseCompressedOffset = reader.Position;
+            if (baseCompressedOffset < 0 || baseCompressedOffset > reader.BaseStream.Length - totalCompressedSize)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < m_DirectoryInfo.Length; i++)
+            {
+                var node = m_DirectoryInfo[i];
+                if (node.offset < 0 || node.size < 0 || node.offset > totalUncompressedSize - node.size)
+                {
+                    throw new InvalidDataException($"Invalid bundle node '{node.path}' range (offset {node.offset}, size {node.size}, stream length {totalUncompressedSize}).");
+                }
+            }
+
+            for (int i = 0; i < m_BlocksInfo.Length; i++)
+            {
+                var block = m_BlocksInfo[i];
+                var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+                if (compressionType == CompressionType.Lz4 || compressionType == CompressionType.Lz4HC)
+                {
+                    ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
+                }
+            }
+
+            UnityFsBlockStream lazyStream;
+            if (reader.BaseStream is FileStream fs && !string.IsNullOrEmpty(fs.Name))
+            {
+                var sharedHandle = SharedFileHandle.Acquire(fs.Name);
+                try
+                {
+                    lazyStream = new UnityFsBlockStream(
+                        sharedHandle,
+                        baseCompressedOffset,
+                        m_BlocksInfo,
+                        compressedOffsets,
+                        uncompressedOffsets,
+                        totalUncompressedSize);
+                }
+                catch
+                {
+                    sharedHandle.Release();
+                    throw;
+                }
+            }
+            else if (reader.BaseStream is SubStream ss && ss.SharedHandle != null)
+            {
+                var sharedHandle = ss.SharedHandle.AddRef();
+                try
+                {
+                    lazyStream = new UnityFsBlockStream(
+                        sharedHandle,
+                        ss.Offset + baseCompressedOffset,
+                        m_BlocksInfo,
+                        compressedOffsets,
+                        uncompressedOffsets,
+                        totalUncompressedSize);
+                }
+                catch
+                {
+                    sharedHandle.Release();
+                    throw;
+                }
+            }
+            else
+            {
+                var clonedReader = reader.Clone();
+                try
+                {
+                    lazyStream = new UnityFsBlockStream(
+                        clonedReader.BaseStream,
+                        clonedReader,
+                        baseCompressedOffset,
+                        m_BlocksInfo,
+                        compressedOffsets,
+                        uncompressedOffsets,
+                        totalUncompressedSize);
+                }
+                catch
+                {
+                    clonedReader.Dispose();
+                    throw;
+                }
+            }
+
+            try
+            {
+                var lazyFiles = new StreamFile[m_DirectoryInfo.Length];
+                for (int i = 0; i < m_DirectoryInfo.Length; i++)
+                {
+                    var node = m_DirectoryInfo[i];
+                    lazyFiles[i] = new StreamFile
+                    {
+                        path = node.path,
+                        fileName = Path.GetFileName(node.path.Replace('\\', '/')),
+                        stream = new SubStream(lazyStream, node.offset, node.size, syncRoot: lazyStream.SyncRoot, leaveOpen: true)
+                    };
+                }
+
+                fileList = lazyFiles;
+                BlocksStream = lazyStream;
+                UsedLazyBlockDecompression = true;
+                UsedPartialDecompression = true;
+                UsedParallelDecompression = false;
+                DecompressedBlockCount = 0;
+                return true;
+            }
+            catch
+            {
+                lazyStream.Dispose();
+                throw;
+            }
+        }
+
         private static int FindBlockIndexForOffset(long[] uncompressedOffsets, StorageBlock[] blocksInfo, long targetOffset)
         {
             int lo = 0;
@@ -1386,7 +1533,7 @@ namespace AssetStudio
 
         private const uint MaxSingleZstdBlockBytes = 256u * 1024u * 1024u;
 
-        private static void ValidateLz4BlockBounds(uint compressedSize, uint uncompressedSize)
+        internal static void ValidateLz4BlockBounds(uint compressedSize, uint uncompressedSize)
         {
             if (compressedSize > int.MaxValue || uncompressedSize > int.MaxValue)
             {
