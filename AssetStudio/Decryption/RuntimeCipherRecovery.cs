@@ -34,7 +34,17 @@ namespace AssetStudio
         public static bool TryRecover(CapturedKey key, IReadOnlyList<string> sampleFiles, IReadOnlyList<PlaintextBundleDump> dumps, out CapturedCipher? cipher)
         {
             cipher = null;
-            if (sampleFiles.Count == 0 || dumps.Count == 0)
+            if (sampleFiles.Count == 0)
+            {
+                return false;
+            }
+
+            if (key.Kind is CapturedCipherKind.ChaCha20 or CapturedCipherKind.Xor)
+            {
+                return TryRecoverDirect(key, sampleFiles, candidateIvs: null, out cipher);
+            }
+
+            if (dumps.Count == 0)
             {
                 return false;
             }
@@ -109,6 +119,399 @@ namespace AssetStudio
             return best != null;
         }
 
+        public static bool TryRecoverDirect(
+            CapturedKey key,
+            IReadOnlyList<string> sampleFiles,
+            IReadOnlyList<byte[]>? candidateIvs,
+            out CapturedCipher? cipher)
+        {
+            cipher = null;
+            if (sampleFiles.Count == 0 || key.Key.Length == 0)
+            {
+                return false;
+            }
+
+            var files = new List<(string Path, long Length)>();
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string file in sampleFiles)
+            {
+                if (string.IsNullOrWhiteSpace(file) || !seenFiles.Add(file))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    long length = new FileInfo(file).Length;
+                    if (length >= 32)
+                    {
+                        files.Add((file, length));
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            if (files.Count == 0)
+            {
+                return false;
+            }
+
+            string[] probeList = files.OrderByDescending(static item => item.Length).Take(16).Select(static item => item.Path).ToArray();
+            int maxValidate = Math.Min(8, probeList.Length);
+
+            var uniqueIv12 = new List<byte[]>();
+            var uniqueIv16 = new List<byte[]>();
+            var uniqueIv32 = new List<byte[]>();
+            if (candidateIvs != null && candidateIvs.Count > 0)
+            {
+                var seenIvs = new HashSet<string>(StringComparer.Ordinal);
+                foreach (byte[] iv in candidateIvs)
+                {
+                    if (iv == null || iv.Length is not (12 or 16 or 32))
+                    {
+                        continue;
+                    }
+
+                    if (!HasNonZeroByte(iv) || !seenIvs.Add(Convert.ToHexString(iv)))
+                    {
+                        continue;
+                    }
+
+                    if (iv.Length == 12)
+                    {
+                        uniqueIv12.Add(iv);
+                    }
+                    else if (iv.Length == 16)
+                    {
+                        uniqueIv16.Add(iv);
+                    }
+                    else
+                    {
+                        uniqueIv32.Add(iv);
+                    }
+                }
+            }
+
+            CapturedCipher? best = null;
+            int bestValidated = 0;
+            int bestChecked = 0;
+
+            void Evaluate(CapturedCipher candidate, Stream? probeStream)
+            {
+                if (probeStream != null)
+                {
+                    try
+                    {
+                        probeStream.Position = 0;
+                        if (!TryOpenDecoded(probeStream, candidate, out Stream decoded))
+                        {
+                            return;
+                        }
+
+                        using (decoded)
+                        {
+                            if (!DeclarativeProfileTransformProvider.ValidateDecryptedUnityHeader(decoded, out _))
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or CryptographicException)
+                    {
+                        return;
+                    }
+                }
+
+                int valid = ValidateOnFiles(candidate, probeList, out int checkedCount, maxValidate);
+                if (valid <= 0)
+                {
+                    return;
+                }
+
+                if (best == null || valid > bestValidated || (valid == bestValidated && checkedCount > bestChecked))
+                {
+                    best = candidate;
+                    bestValidated = valid;
+                    bestChecked = checkedCount;
+                }
+            }
+
+            if (key.Kind == CapturedCipherKind.Xor)
+            {
+                using FileStream? probeStream = TryOpenReadOnly(probeList[0]);
+                var candidate = new CapturedCipher(
+                    new CapturedKey(key.Key, CapturedCipherKind.Xor, CapturedCipherMode.Stream, padding: false),
+                    ivFromStreamPrefix: false,
+                    fixedIv: Array.Empty<byte>(),
+                    mask: Array.Empty<byte>(),
+                    verifiedBytes: 256,
+                    zeroBlocksAfterMask: 1);
+                Evaluate(candidate, probeStream);
+                cipher = best;
+                return best != null;
+            }
+
+            if (key.Kind == CapturedCipherKind.ChaCha20)
+            {
+                if (key.Key.Length != 32)
+                {
+                    return false;
+                }
+
+                using FileStream? probeStream = TryOpenReadOnly(probeList[0]);
+                uint firstCounter = key.CounterStart <= 1 ? key.CounterStart : 0u;
+                uint[] counterStarts = firstCounter == 0u ? new[] { 0u, 1u } : new[] { 1u, 0u };
+                byte[] zeroNonce = new byte[12];
+                foreach (uint counterStart in counterStarts)
+                {
+                    var variantKey = new CapturedKey(key.Key, CapturedCipherKind.ChaCha20, CapturedCipherMode.Stream, padding: false, counterStart, counterLittleEndian: false);
+                    Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, zeroNonce, Array.Empty<byte>(), 256, 1), probeStream);
+                    if (bestValidated >= maxValidate)
+                    {
+                        break;
+                    }
+
+                    Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: true, Array.Empty<byte>(), Array.Empty<byte>(), 256, 1), probeStream);
+                    if (bestValidated >= maxValidate)
+                    {
+                        break;
+                    }
+
+                    foreach (byte[] nonce in uniqueIv12)
+                    {
+                        Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, nonce, Array.Empty<byte>(), 256, 1), probeStream);
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (bestValidated >= maxValidate)
+                    {
+                        break;
+                    }
+                }
+
+                cipher = best;
+                return best != null;
+            }
+
+            if (key.Kind == CapturedCipherKind.Rijndael256)
+            {
+                if (key.Key.Length is not (16 or 24 or 32))
+                {
+                    return false;
+                }
+
+                string? aligned32File = files.OrderByDescending(static item => item.Length)
+                    .FirstOrDefault(static item => item.Length % 32 == 0).Path;
+                if (aligned32File == null)
+                {
+                    return false;
+                }
+
+                using FileStream? probeStream = TryOpenReadOnly(aligned32File);
+                byte[] zeroIv32 = new byte[32];
+                foreach (bool padding in new[] { false, true })
+                {
+                    var variantKey = new CapturedKey(key.Key, CapturedCipherKind.Rijndael256, CapturedCipherMode.Cbc, padding);
+                    Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, zeroIv32, Array.Empty<byte>(), 256, 1), probeStream);
+                    Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: true, Array.Empty<byte>(), Array.Empty<byte>(), 256, 1), probeStream);
+                    foreach (byte[] iv32 in uniqueIv32)
+                    {
+                        Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, iv32, Array.Empty<byte>(), 256, 1), probeStream);
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (bestValidated >= maxValidate)
+                    {
+                        break;
+                    }
+                }
+
+                cipher = best;
+                return best != null;
+            }
+
+            // AES (CBC, ECB, CTR): try key.Mode first, then fall back to remaining AES modes if none validated.
+            if (key.Key.Length is not (16 or 24 or 32))
+            {
+                return false;
+            }
+
+            string? aligned16File = files.OrderByDescending(static item => item.Length)
+                .FirstOrDefault(static item => item.Length % 16 == 0).Path;
+
+            CapturedCipherMode[] modesToTry = key.Mode switch
+            {
+                CapturedCipherMode.Ecb => new[] { CapturedCipherMode.Ecb, CapturedCipherMode.Cbc, CapturedCipherMode.Ctr },
+                CapturedCipherMode.Ctr => new[] { CapturedCipherMode.Ctr, CapturedCipherMode.Cbc, CapturedCipherMode.Ecb },
+                _ => new[] { CapturedCipherMode.Cbc, CapturedCipherMode.Ecb, CapturedCipherMode.Ctr },
+            };
+
+            byte[] zeroIv16 = new byte[16];
+            foreach (CapturedCipherMode mode in modesToTry)
+            {
+                if (mode == CapturedCipherMode.Ecb)
+                {
+                    if (aligned16File == null)
+                    {
+                        continue;
+                    }
+
+                    using FileStream? probeStream = TryOpenReadOnly(aligned16File);
+                    foreach (bool padding in new[] { false, true })
+                    {
+                        var variantKey = new CapturedKey(key.Key, CapturedCipherKind.Aes, CapturedCipherMode.Ecb, padding);
+                        Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, Array.Empty<byte>(), Array.Empty<byte>(), 256, 1), probeStream);
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+                    }
+                }
+                else if (mode == CapturedCipherMode.Cbc)
+                {
+                    if (aligned16File == null)
+                    {
+                        continue;
+                    }
+
+                    using FileStream? probeStream = TryOpenReadOnly(aligned16File);
+                    foreach (bool padding in new[] { false, true })
+                    {
+                        var variantKey = new CapturedKey(key.Key, CapturedCipherKind.Aes, CapturedCipherMode.Cbc, padding);
+                        Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, zeroIv16, Array.Empty<byte>(), 256, 1), probeStream);
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+
+                        Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: true, Array.Empty<byte>(), Array.Empty<byte>(), 256, 1), probeStream);
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+
+                        foreach (byte[] iv16 in uniqueIv16)
+                        {
+                            Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, iv16, Array.Empty<byte>(), 256, 1), probeStream);
+                            if (bestValidated >= maxValidate)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+                    }
+                }
+                else if (mode == CapturedCipherMode.Ctr)
+                {
+                    using FileStream? probeStream = TryOpenReadOnly(probeList[0]);
+                    var ctrVariants = new List<(uint CounterStart, bool LittleEndian)>(4);
+                    if (key.Mode == CapturedCipherMode.Ctr && key.CounterStart <= 1)
+                    {
+                        ctrVariants.Add((key.CounterStart, key.CounterLittleEndian));
+                    }
+
+                    foreach ((uint cs, bool le) in new[] { (0u, false), (0u, true), (1u, false), (1u, true) })
+                    {
+                        if (!ctrVariants.Contains((cs, le)))
+                        {
+                            ctrVariants.Add((cs, le));
+                        }
+                    }
+
+                    foreach ((uint cs, bool le) in ctrVariants)
+                    {
+                        var variantKey = new CapturedKey(key.Key, CapturedCipherKind.Aes, CapturedCipherMode.Ctr, padding: false, cs, le);
+                        Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, zeroIv16, Array.Empty<byte>(), 256, 1), probeStream);
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+
+                        Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: true, Array.Empty<byte>(), Array.Empty<byte>(), 256, 1), probeStream);
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+
+                        foreach (byte[] iv16 in uniqueIv16)
+                        {
+                            Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, iv16, Array.Empty<byte>(), 256, 1), probeStream);
+                            if (bestValidated >= maxValidate)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+
+                        foreach (byte[] nonce12 in uniqueIv12)
+                        {
+                            var paddedIv = new byte[16];
+                            nonce12.CopyTo(paddedIv, 0);
+                            Evaluate(new CapturedCipher(variantKey, ivFromStreamPrefix: false, paddedIv, Array.Empty<byte>(), 256, 1), probeStream);
+                            if (bestValidated >= maxValidate)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (bestValidated >= maxValidate)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (best != null && bestValidated > 0)
+                {
+                    break;
+                }
+            }
+
+            cipher = best;
+            return best != null;
+        }
+
+        private static bool HasNonZeroByte(byte[] data)
+        {
+            for (int i = 0; i < data.Length; i++)
+            {
+                if (data[i] != 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static FileStream? TryOpenReadOnly(string path)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
         public static bool IsMaskConfirmed(CapturedCipher cipher) => cipher.VerifiedBytes >= MinimumEvidenceBytes || cipher.ZeroBlocksAfterMask > 0;
 
         private static bool IsTrustworthy(CapturedCipher cipher) => cipher.VerifiedBytes >= cipher.Key.BlockSize || cipher.ZeroBlocksAfterMask > 0;
@@ -153,17 +556,33 @@ namespace AssetStudio
         {
             decoded = Stream.Null;
             CapturedKey key = cipher.Key;
-            int blockSize = key.BlockSize;
-            byte[] iv = cipher.FixedIv;
-            long skip = 0;
-            if (cipher.IvFromStreamPrefix)
+            if (key.Kind == CapturedCipherKind.Xor)
             {
-                if (raw.Length < blockSize * 3)
+                if (key.Key.Length == 0 || raw.Length == 0)
                 {
                     return false;
                 }
 
-                iv = new byte[blockSize];
+                Stream xorStream = new XorTransformStream(raw, key.Key, headerSkipBytes: 0, rangeStart: 0, rangeLength: -1)
+                {
+                    LeaveBaseStreamOpen = true,
+                };
+                decoded = cipher.Mask.Length > 0 ? new HeaderMaskStream(xorStream, cipher.Mask) : xorStream;
+                return true;
+            }
+
+            int ivSize = key.IvSize;
+            byte[] iv = cipher.FixedIv;
+            long skip = 0;
+            if (cipher.IvFromStreamPrefix)
+            {
+                int minLength = ivSize + 20;
+                if (ivSize <= 0 || raw.Length < minLength)
+                {
+                    return false;
+                }
+
+                iv = new byte[ivSize];
                 raw.Position = 0;
                 int read = 0;
                 while (read < iv.Length)
@@ -177,13 +596,31 @@ namespace AssetStudio
                     read += count;
                 }
 
-                skip = blockSize;
+                skip = ivSize;
             }
 
             Stream cipherStream;
             if (key.Kind == CapturedCipherKind.Rijndael256)
             {
-                cipherStream = new RijndaelCbcTransformStream(raw, new RijndaelBlockCipher(key.Key, 256), iv, headerSkipBytes: skip, pkcs7Padding: key.Padding)
+                byte[] effectiveIv = iv.Length == 32 ? iv : new byte[32];
+                cipherStream = new RijndaelCbcTransformStream(raw, new RijndaelBlockCipher(key.Key, 256), effectiveIv, headerSkipBytes: skip, pkcs7Padding: key.Padding)
+                {
+                    LeaveBaseStreamOpen = true,
+                };
+            }
+            else if (key.Kind == CapturedCipherKind.ChaCha20)
+            {
+                byte[] effectiveNonce = iv.Length == 12 ? iv : new byte[12];
+                cipherStream = new CipherTransformStream(
+                    raw,
+                    StreamCipherAlgorithm.ChaCha20,
+                    key.Key,
+                    effectiveNonce,
+                    headerSkipBytes: skip,
+                    rangeLength: -1,
+                    pkcs7Padding: false,
+                    counterStart: key.CounterStart,
+                    counterLittleEndian: false)
                 {
                     LeaveBaseStreamOpen = true,
                 };

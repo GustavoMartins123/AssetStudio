@@ -435,18 +435,31 @@ namespace AssetStudio
         public static DecryptionProfile BuildProfile(GameCaptureTarget target, CapturedCipher cipher)
         {
             CapturedKey key = cipher.Key;
-            string algorithm = key.Kind == CapturedCipherKind.Rijndael256 ? "rijndael-cbc"
-                : key.Mode == CapturedCipherMode.Cbc ? "aes-cbc"
-                : key.Mode == CapturedCipherMode.Ecb ? "aes-ecb"
-                : "aes-ctr";
+            string algorithm = key.Kind switch
+            {
+                CapturedCipherKind.Rijndael256 => "rijndael-cbc",
+                CapturedCipherKind.ChaCha20 => "chacha20",
+                CapturedCipherKind.Xor => "xor",
+                _ => key.Mode == CapturedCipherMode.Cbc ? "aes-cbc"
+                    : key.Mode == CapturedCipherMode.Ecb ? "aes-ecb"
+                    : "aes-ctr",
+            };
             var profile = new DecryptionProfile
             {
                 Id = CapturedProfilePrefix + algorithm + "-" + ScopeFingerprint(target),
                 Algorithm = algorithm,
-                KeyHex = Convert.ToHexString(key.Key),
                 Padding = key.Padding ? "pkcs7" : "none",
                 ValidateUnityHeader = true,
             };
+
+            if (key.Kind == CapturedCipherKind.Xor)
+            {
+                profile.XorKeyHex = Convert.ToHexString(key.Key);
+            }
+            else
+            {
+                profile.KeyHex = Convert.ToHexString(key.Key);
+            }
 
             string extension = Path.GetExtension(target.SampleFiles[0]);
             profile.FileNamePattern = extension.Length == 0 ? "*" : "*" + extension;
@@ -461,19 +474,36 @@ namespace AssetStudio
                 profile.BlockSizeBits = 256;
             }
 
-            if (cipher.IvFromStreamPrefix)
+            if (key.Kind == CapturedCipherKind.ChaCha20)
             {
-                profile.IvFromStreamPrefix = true;
-            }
-            else if (key.Mode != CapturedCipherMode.Ecb)
-            {
-                profile.IvHex = Convert.ToHexString(cipher.FixedIv);
-            }
+                if (cipher.IvFromStreamPrefix)
+                {
+                    profile.IvFromStreamPrefix = true;
+                }
+                else
+                {
+                    byte[] nonce = cipher.FixedIv.Length == 12 ? cipher.FixedIv : new byte[12];
+                    profile.NonceHex = Convert.ToHexString(nonce);
+                }
 
-            if (key.Mode == CapturedCipherMode.Ctr)
-            {
                 profile.CounterStart = key.CounterStart;
-                profile.CounterLittleEndian = key.CounterLittleEndian;
+            }
+            else if (key.Kind != CapturedCipherKind.Xor)
+            {
+                if (cipher.IvFromStreamPrefix)
+                {
+                    profile.IvFromStreamPrefix = true;
+                }
+                else if (key.Mode != CapturedCipherMode.Ecb)
+                {
+                    profile.IvHex = Convert.ToHexString(cipher.FixedIv);
+                }
+
+                if (key.Mode == CapturedCipherMode.Ctr)
+                {
+                    profile.CounterStart = key.CounterStart;
+                    profile.CounterLittleEndian = key.CounterLittleEndian;
+                }
             }
 
             if (cipher.Mask.Length > 0)
@@ -577,7 +607,8 @@ namespace AssetStudio
             }
 
             List<FileTail> tails = KeyValidationContext.LoadTails(probeFiles);
-            KeyValidationContext validation = KeyValidationContext.Create(tails, probeFiles, null);
+            List<FileHeadSample> fileHeads = KeyValidationContext.LoadFileHeads(probeFiles);
+            KeyValidationContext validation = KeyValidationContext.Create(tails, probeFiles, null, fileHeads);
 
             TimeSpan limit = timeout ?? DefaultTimeout;
             TimeSpan exitGrace = runtime.EarlyExitGrace;
@@ -595,6 +626,7 @@ namespace AssetStudio
                 return new GameCaptureResult(GameCaptureStatus.LaunchFailed, "Could not start the game: " + (launchError ?? "unknown launch error."));
             }
 
+            const int maxAccumulatedIvCandidates = 512;
             var status = GameCaptureStatus.TimedOut;
             var message = "The key was not found in the game memory before the timeout.";
             CapturedCipher? cipher = null;
@@ -603,6 +635,7 @@ namespace AssetStudio
             int checkedCount = 0;
             var foundKeys = new Dictionary<string, CapturedKey>(StringComparer.Ordinal);
             var foundDumps = new Dictionary<string, PlaintextBundleDump>(StringComparer.Ordinal);
+            var foundIvs = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             bool hasSeenMainProcess = false;
             int consecutiveAccessDeniedPid = 0;
             int consecutiveAccessDeniedCount = 0;
@@ -649,7 +682,7 @@ namespace AssetStudio
                     CapturedProcessInfo activePrimary = primary.Value;
                     double elapsedPercent = 8 + 70 * clock.Elapsed.TotalSeconds / Math.Max(1.0, limit.TotalSeconds);
                     Report(foundKeys.Count > 0
-                        ? $"Waiting for the game to load its encrypted bundles ({clock.Elapsed.TotalSeconds:0}s)…"
+                        ? $"Testing {foundKeys.Count} key candidate(s) against encrypted bundles ({clock.Elapsed.TotalSeconds:0}s)…"
                         : $"Reading game memory ({clock.Elapsed.TotalSeconds:0}s)…", elapsedPercent);
                     GameMemoryScanResult scan;
                     try
@@ -712,33 +745,71 @@ namespace AssetStudio
                         foundDumps[dump.Id] = dump;
                     }
 
-                    if (newDumps)
+                    bool newIvs = false;
+                    foreach (byte[] iv in scan.IvCandidates)
                     {
-                        validation = KeyValidationContext.Create(tails, probeFiles, foundDumps.Values.ToArray());
+                        if (iv.Length is not (12 or 16) || foundIvs.Count >= maxAccumulatedIvCandidates)
+                        {
+                            continue;
+                        }
+
+                        if (foundIvs.TryAdd(Convert.ToHexString(iv), iv))
+                        {
+                            newIvs = true;
+                        }
                     }
 
-                    if (foundKeys.Count > 0 && foundDumps.Count > 0)
+                    if (newDumps || newIvs)
                     {
-                        Report("Key found. Recovering IV and header mask…", 85);
+                        validation = KeyValidationContext.Create(
+                            tails,
+                            probeFiles,
+                            foundDumps.Count > 0 ? foundDumps.Values.ToArray() : null,
+                            fileHeads,
+                            foundIvs.Count > 0 ? foundIvs.Values.ToArray() : null);
+                    }
+
+                    if (foundKeys.Count > 0)
+                    {
+                        Report("Key candidate found. Testing directly against encrypted bundles…", 85);
                         CapturedCipher? best = null;
+                        int bestValidated = 0;
+                        int bestChecked = 0;
+                        byte[][] candidateIvs = foundIvs.Count > 0 ? foundIvs.Values.ToArray() : Array.Empty<byte[]>();
+                        PlaintextBundleDump[]? dumpsArray = foundDumps.Count > 0 ? foundDumps.Values.ToArray() : null;
+
                         foreach (CapturedKey key in foundKeys.Values)
                         {
-                            if (!RuntimeCipherRecovery.TryRecover(key, probeFiles, foundDumps.Values.ToArray(), out CapturedCipher? candidate) || candidate == null)
+                            if (RuntimeCipherRecovery.TryRecoverDirect(key, probeFiles, candidateIvs, out CapturedCipher? directCandidate)
+                                && directCandidate != null)
                             {
-                                continue;
+                                int files = RuntimeCipherRecovery.ValidateOnFiles(directCandidate, probeFiles, out int filesChecked);
+                                if (IsBetterCipherCandidate(directCandidate, files, filesChecked, best, bestValidated, bestChecked))
+                                {
+                                    bestValidated = files;
+                                    bestChecked = filesChecked;
+                                    best = directCandidate;
+                                }
                             }
 
-                            int files = RuntimeCipherRecovery.ValidateOnFiles(candidate, probeFiles, out int filesChecked);
-                            if (files > validated || (files == validated && filesChecked > checkedCount))
+                            if (dumpsArray != null
+                                && RuntimeCipherRecovery.TryRecover(key, probeFiles, dumpsArray, out CapturedCipher? dumpCandidate)
+                                && dumpCandidate != null)
                             {
-                                validated = files;
-                                checkedCount = filesChecked;
-                                best = candidate;
+                                int files = RuntimeCipherRecovery.ValidateOnFiles(dumpCandidate, probeFiles, out int filesChecked);
+                                if (IsBetterCipherCandidate(dumpCandidate, files, filesChecked, best, bestValidated, bestChecked))
+                                {
+                                    bestValidated = files;
+                                    bestChecked = filesChecked;
+                                    best = dumpCandidate;
+                                }
                             }
                         }
 
-                        if (best != null && validated > 0)
+                        if (best != null && bestValidated > 0)
                         {
+                            validated = bestValidated;
+                            checkedCount = bestChecked;
                             cipher = best;
                             profile = BuildProfile(target, best);
                             status = GameCaptureStatus.Succeeded;
@@ -746,7 +817,7 @@ namespace AssetStudio
                             break;
                         }
 
-                        Report("Key found, but the header mask is not confirmed yet. Scanning again…", 85);
+                        Report("Key candidate(s) found, but direct decryption is not confirmed yet. Scanning again…", 85);
                     }
 
                     await Task.Delay(runtime.PollDelay, cancellationToken);
@@ -766,11 +837,42 @@ namespace AssetStudio
             if (status == GameCaptureStatus.TimedOut && foundKeys.Count > 0)
             {
                 status = GameCaptureStatus.UnconfirmedKey;
-                message = "A key candidate was found, but no decrypted bundle in memory could confirm its IV and header mask.";
+                message = "Key candidate(s) were found in memory, but none could decrypt the encrypted bundles directly (an unknown IV or custom header mask may be in use).";
             }
 
             Report(status == GameCaptureStatus.Succeeded ? "Done. The game was closed." : message, status == GameCaptureStatus.Succeeded ? 100 : 0);
             return new GameCaptureResult(status, message, profile, validated, checkedCount, cipher?.VerifiedBytes ?? 0);
+        }
+
+        private static bool IsBetterCipherCandidate(
+            CapturedCipher candidate,
+            int candidateValidated,
+            int candidateChecked,
+            CapturedCipher? currentBest,
+            int currentValidated,
+            int currentChecked)
+        {
+            if (candidateValidated <= 0)
+            {
+                return false;
+            }
+
+            if (currentBest == null)
+            {
+                return true;
+            }
+
+            if (candidateValidated != currentValidated)
+            {
+                return candidateValidated > currentValidated;
+            }
+
+            if (candidate.VerifiedBytes != currentBest.VerifiedBytes)
+            {
+                return candidate.VerifiedBytes > currentBest.VerifiedBytes;
+            }
+
+            return candidateChecked > currentChecked;
         }
 
         internal static CapturedProcessInfo? SelectPrimaryProcess(IReadOnlyList<CapturedProcessInfo> owned, string mainProcessName)

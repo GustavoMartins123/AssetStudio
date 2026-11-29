@@ -32,6 +32,8 @@ namespace AssetStudio
     {
         Aes,
         Rijndael256,
+        ChaCha20,
+        Xor,
     }
 
     public enum CapturedCipherMode
@@ -39,6 +41,7 @@ namespace AssetStudio
         Cbc,
         Ecb,
         Ctr,
+        Stream,
     }
 
     public sealed class CapturedKey
@@ -59,9 +62,33 @@ namespace AssetStudio
         public bool Padding { get; }
         public uint CounterStart { get; }
         public bool CounterLittleEndian { get; }
-        public int BlockSize => Kind == CapturedCipherKind.Aes ? 16 : 32;
+        public int BlockSize => Kind switch
+        {
+            CapturedCipherKind.Aes => 16,
+            CapturedCipherKind.Rijndael256 => 32,
+            CapturedCipherKind.ChaCha20 => 64,
+            CapturedCipherKind.Xor => Math.Max(1, Key.Length),
+            _ => 16,
+        };
+
+        public int IvSize => Kind switch
+        {
+            CapturedCipherKind.Aes => Mode == CapturedCipherMode.Ecb ? 0 : 16,
+            CapturedCipherKind.Rijndael256 => Mode == CapturedCipherMode.Ecb ? 0 : 32,
+            CapturedCipherKind.ChaCha20 => 12,
+            CapturedCipherKind.Xor => 0,
+            _ => 0,
+        };
+
         public string Id => $"{Kind}|{Mode}|{Padding}|{CounterStart}|{CounterLittleEndian}|{Convert.ToHexString(Key)}";
-        public string DisplayName => (Kind == CapturedCipherKind.Aes ? "AES" : "Rijndael-256") + "-" + Mode.ToString().ToUpperInvariant() + (Padding ? " (PKCS7)" : string.Empty);
+        public string DisplayName => Kind switch
+        {
+            CapturedCipherKind.Aes => "AES-" + Mode.ToString().ToUpperInvariant() + (Padding ? " (PKCS7)" : string.Empty),
+            CapturedCipherKind.Rijndael256 => "Rijndael-256-" + Mode.ToString().ToUpperInvariant() + (Padding ? " (PKCS7)" : string.Empty),
+            CapturedCipherKind.ChaCha20 => "ChaCha20",
+            CapturedCipherKind.Xor => "XOR",
+            _ => Kind.ToString(),
+        };
     }
 
     public sealed class PlaintextBundleDump
@@ -145,21 +172,78 @@ namespace AssetStudio
         public bool BlockAligned { get; }
     }
 
+    public sealed class FileHeadSample
+    {
+        internal FileHeadSample(string filePath, byte[] bytes, long length)
+        {
+            FilePath = filePath;
+            Bytes = bytes;
+            Length = length;
+        }
+
+        public string FilePath { get; }
+        public byte[] Bytes { get; }
+        public long Length { get; }
+    }
+
     public sealed class KeyValidationContext
     {
         public const int MaximumProbes = 24;
+        public const int MaximumFileHeads = 16;
+        public const int DefaultFileHeadBytes = 256;
         private const int MaximumTails = 8;
 
-        internal KeyValidationContext(IReadOnlyList<FileTail> tails, IReadOnlyList<KnownPlainProbe> probes)
+        internal KeyValidationContext(
+            IReadOnlyList<FileTail> tails,
+            IReadOnlyList<KnownPlainProbe> probes,
+            IReadOnlyList<FileHeadSample>? fileHeadSamples = null,
+            IReadOnlyList<byte[]>? candidateIvs = null)
         {
             Tails = tails;
             Probes = probes;
+            FileHeadSamples = fileHeadSamples ?? Array.Empty<FileHeadSample>();
+            CandidateIvs = candidateIvs ?? Array.Empty<byte[]>();
+
+            for (int i = 0; i < FileHeadSamples.Count; i++)
+            {
+                FileHeadSample sample = FileHeadSamples[i];
+                if (FirstHead == null && sample.Bytes.Length >= 32)
+                {
+                    FirstHead = sample;
+                }
+
+                if (FirstAligned16Head == null && sample.Length % 16 == 0 && sample.Bytes.Length >= 32)
+                {
+                    FirstAligned16Head = sample;
+                }
+
+                if (FirstAligned32Head == null && sample.Length % 32 == 0 && sample.Bytes.Length >= 32)
+                {
+                    FirstAligned32Head = sample;
+                }
+            }
         }
 
         public IReadOnlyList<FileTail> Tails { get; }
         public IReadOnlyList<KnownPlainProbe> Probes { get; }
+        public IReadOnlyList<FileHeadSample> FileHeadSamples { get; }
+        public IReadOnlyList<byte[]> CandidateIvs { get; }
+        internal FileHeadSample? FirstHead { get; }
+        internal FileHeadSample? FirstAligned16Head { get; }
+        internal FileHeadSample? FirstAligned32Head { get; }
 
-        public static KeyValidationContext Create(IReadOnlyList<FileTail> tails, IReadOnlyList<string> sampleFiles, IReadOnlyList<PlaintextBundleDump>? dumps)
+        public static KeyValidationContext Create(
+            IReadOnlyList<FileTail> tails,
+            IReadOnlyList<string> sampleFiles,
+            IReadOnlyList<PlaintextBundleDump>? dumps)
+            => Create(tails, sampleFiles, dumps, fileHeadSamples: null, candidateIvs: null);
+
+        public static KeyValidationContext Create(
+            IReadOnlyList<FileTail> tails,
+            IReadOnlyList<string> sampleFiles,
+            IReadOnlyList<PlaintextBundleDump>? dumps,
+            IReadOnlyList<FileHeadSample>? fileHeadSamples,
+            IReadOnlyList<byte[]>? candidateIvs = null)
         {
             var probes = new List<KnownPlainProbe>();
             if (dumps != null)
@@ -248,7 +332,85 @@ namespace AssetStudio
                 }
             }
 
-            return new KeyValidationContext(tails, probes);
+            return new KeyValidationContext(tails, probes, fileHeadSamples, candidateIvs);
+        }
+
+        public static List<FileHeadSample> LoadFileHeads(
+            IEnumerable<string> files,
+            int maxHeads = MaximumFileHeads,
+            int maxBytesPerFile = DefaultFileHeadBytes)
+        {
+            var heads = new List<FileHeadSample>();
+            if (maxHeads <= 0 || maxBytesPerFile < 32)
+            {
+                return heads;
+            }
+
+            var ordered = new List<(string Path, long Length)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string file in files)
+            {
+                if (string.IsNullOrWhiteSpace(file) || !seen.Add(file))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    long length = new FileInfo(file).Length;
+                    if (length >= 32)
+                    {
+                        ordered.Add((file, length));
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            foreach ((string path, long length) in ordered.OrderByDescending(static item => item.Length))
+            {
+                if (heads.Count >= maxHeads)
+                {
+                    break;
+                }
+
+                try
+                {
+                    int toRead = (int)Math.Min(maxBytesPerFile, length);
+                    var bytes = new byte[toRead];
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    int total = 0;
+                    while (total < toRead)
+                    {
+                        int read = stream.Read(bytes, total, toRead - total);
+                        if (read <= 0)
+                        {
+                            break;
+                        }
+
+                        total += read;
+                    }
+
+                    if (total < 32)
+                    {
+                        continue;
+                    }
+
+                    byte[] sampleBytes = total == toRead ? bytes : bytes.AsSpan(0, total).ToArray();
+                    if (UnityHeaderProbe.TryParseUnityBundleHeader(sampleBytes, 0, length, out _, out _, out _, out _, requireStrictValidation: true))
+                    {
+                        continue;
+                    }
+
+                    heads.Add(new FileHeadSample(path, sampleBytes, length));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            return heads;
         }
 
         public static List<FileTail> LoadTails(IEnumerable<string> files, int maxTails = MaximumTails)
@@ -298,13 +460,23 @@ namespace AssetStudio
     public sealed class GameMemoryScanResult
     {
         internal GameMemoryScanResult(IReadOnlyList<CapturedKey> keys, IReadOnlyList<PlaintextBundleDump> dumps)
+            : this(keys, dumps, Array.Empty<byte[]>())
+        {
+        }
+
+        internal GameMemoryScanResult(
+            IReadOnlyList<CapturedKey> keys,
+            IReadOnlyList<PlaintextBundleDump> dumps,
+            IReadOnlyList<byte[]>? ivCandidates)
         {
             Keys = keys;
             Dumps = dumps;
+            IvCandidates = ivCandidates ?? Array.Empty<byte[]>();
         }
 
         public IReadOnlyList<CapturedKey> Keys { get; }
         public IReadOnlyList<PlaintextBundleDump> Dumps { get; }
+        public IReadOnlyList<byte[]> IvCandidates { get; }
     }
 
     public static class GameMemoryCapture
@@ -313,7 +485,11 @@ namespace AssetStudio
         private const int ChunkSize = 4 << 20;
         private const int OverlapBytes = 256;
         private const int MaximumWindowArrayBytes = 64;
-        private const int MaximumTextLength = 64;
+        private const int MaximumTextLength = 128;
+        private const int MaximumIvCandidatesPerScan = 256;
+        private const int MaximumPlainStringIvsPerChunk = 64;
+        private const int MaximumDirectStreamIvChecks = 64;
+        private const int MaximumDirectHeaderBytes = 256;
         private const ulong MaximumClassPointer = 0x7FFFFFFFFFFFUL;
         private const int AesBlockSize = 16;
 
@@ -375,7 +551,23 @@ namespace AssetStudio
             return true;
         }
 
-        public static void ScanBuffer(ReadOnlySpan<byte> data, KeyValidationContext context, int maxDumpBytes, IDictionary<string, CapturedKey> keys, IDictionary<string, PlaintextBundleDump> dumps, long address = 0)
+        public static void ScanBuffer(
+            ReadOnlySpan<byte> data,
+            KeyValidationContext context,
+            int maxDumpBytes,
+            IDictionary<string, CapturedKey> keys,
+            IDictionary<string, PlaintextBundleDump> dumps,
+            long address = 0)
+            => ScanBuffer(data, context, maxDumpBytes, keys, dumps, ivCandidates: null, address);
+
+        public static void ScanBuffer(
+            ReadOnlySpan<byte> data,
+            KeyValidationContext context,
+            int maxDumpBytes,
+            IDictionary<string, CapturedKey> keys,
+            IDictionary<string, PlaintextBundleDump> dumps,
+            IDictionary<string, byte[]>? ivCandidates,
+            long address = 0)
         {
             ArgumentNullException.ThrowIfNull(context);
             if (data.Length < 64 || data.IndexOfAnyExcept((byte)0) < 0)
@@ -383,10 +575,18 @@ namespace AssetStudio
                 return;
             }
 
-            if (context.Tails.Count > 0 || context.Probes.Count > 0)
+            bool shouldScanKeys = context.Tails.Count > 0 || context.Probes.Count > 0 || context.FileHeadSamples.Count > 0;
+            if (shouldScanKeys || ivCandidates != null)
             {
-                ScanManagedArrays(data, context, keys);
-                ScanManagedStrings(data, context, keys);
+                List<byte[]>? chunkIvs = (context.FileHeadSamples.Count > 0 || ivCandidates != null)
+                    ? CollectChunkIvCandidates(data, context.CandidateIvs, ivCandidates)
+                    : null;
+
+                if (shouldScanKeys)
+                {
+                    ScanManagedArrays(data, context, keys, chunkIvs);
+                    ScanManagedStrings(data, context, keys, chunkIvs);
+                }
             }
 
             if (maxDumpBytes > 0)
@@ -411,6 +611,7 @@ namespace AssetStudio
 
             var keys = new ConcurrentDictionary<string, CapturedKey>();
             var dumps = new ConcurrentDictionary<string, PlaintextBundleDump>();
+            var ivCandidates = new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal);
             using ProcessMemoryHandle? process = ProcessMemoryReader.Open(processId, out int errorCode);
             if (process == null)
             {
@@ -433,7 +634,7 @@ namespace AssetStudio
                 {
                     if (ProcessMemoryReader.TryRead(process, chunk.Address, buffer, length))
                     {
-                        ScanBuffer(buffer.AsSpan(0, length), context, maxDumpBytes, keys, dumps, chunk.Address);
+                        ScanBuffer(buffer.AsSpan(0, length), context, maxDumpBytes, keys, dumps, ivCandidates, chunk.Address);
                     }
                     else
                     {
@@ -442,7 +643,7 @@ namespace AssetStudio
                             int piece = (int)Math.Min(65536, chunk.Size - offset);
                             if (ProcessMemoryReader.TryRead(process, chunk.Address + offset, buffer, piece))
                             {
-                                ScanBuffer(buffer.AsSpan(0, piece), context, maxDumpBytes, keys, dumps, chunk.Address + offset);
+                                ScanBuffer(buffer.AsSpan(0, piece), context, maxDumpBytes, keys, dumps, ivCandidates, chunk.Address + offset);
                             }
                         }
                     }
@@ -455,14 +656,43 @@ namespace AssetStudio
 
             return new GameMemoryScanResult(
                 keys.Values.OrderBy(static key => key.Key.Length).ThenBy(static key => key.Id, StringComparer.Ordinal).ToArray(),
-                dumps.Values.OrderByDescending(static dump => dump.Data.Length).ThenBy(static dump => dump.Address).ToArray());
+                dumps.Values.OrderByDescending(static dump => dump.Data.Length).ThenBy(static dump => dump.Address).ToArray(),
+                ivCandidates.Values
+                    .OrderBy(static iv => iv.Length)
+                    .ThenBy(static iv => Convert.ToHexString(iv), StringComparer.Ordinal)
+                    .ToArray());
         }
 
-        internal static CapturedKey? Identify(ReadOnlySpan<byte> key, KeyValidationContext context, bool exhaustive, int requiredMatches)
+        internal static CapturedKey? Identify(
+            ReadOnlySpan<byte> key,
+            KeyValidationContext context,
+            bool exhaustive,
+            int requiredMatches,
+            IReadOnlyList<byte[]>? candidateIvs = null)
         {
+            if (context.FileHeadSamples.Count > 0)
+            {
+                CapturedKey? xorMatch = IdentifyXor(key, context);
+                if (xorMatch != null)
+                {
+                    return xorMatch;
+                }
+            }
+
             if (key.Length is not (16 or 24 or 32))
             {
                 return null;
+            }
+
+            Aes? cipher = null;
+            if (context.FileHeadSamples.Count > 0 && context.FirstAligned16Head != null)
+            {
+                cipher = GetAes(key);
+                CapturedKey? directAesBlock = IdentifyAesBlockByFileHeads(cipher, key, context.FirstAligned16Head, candidateIvs);
+                if (directAesBlock != null)
+                {
+                    return directAesBlock;
+                }
             }
 
             int cbc = 0;
@@ -470,7 +700,7 @@ namespace AssetStudio
             int eligible = 0;
             if (requiredMatches > 0 && context.Tails.Count >= requiredMatches)
             {
-                Aes cipher = GetAes(key);
+                cipher ??= GetAes(key);
                 Span<byte> last = stackalloc byte[AesBlockSize];
                 foreach (FileTail tail in context.Tails)
                 {
@@ -511,23 +741,646 @@ namespace AssetStudio
                 return null;
             }
 
-            CapturedKey? probed = IdentifyByProbes(key, context);
+            if (context.FileHeadSamples.Count > 0 && context.FirstHead != null)
+            {
+                cipher ??= GetAes(key);
+                CapturedKey? directCtr = IdentifyAesCtrByFileHeads(cipher, key, context.FirstHead, candidateIvs);
+                if (directCtr != null)
+                {
+                    return directCtr;
+                }
+
+                if (key.Length == 32)
+                {
+                    CapturedKey? directChaCha = IdentifyChaCha20ByFileHeads(key, context.FirstHead, candidateIvs);
+                    if (directChaCha != null)
+                    {
+                        return directChaCha;
+                    }
+                }
+            }
+
+            CapturedKey? probed = IdentifyByProbes(cipher, key, context);
             if (probed != null)
             {
                 return probed;
             }
 
-            return requiredMatches > 0 ? IdentifyRijndael(key, context, requiredMatches) : null;
+            if (requiredMatches > 0 || context.FirstAligned32Head != null)
+            {
+                return IdentifyRijndael(key, context, requiredMatches);
+            }
+
+            return null;
         }
 
-        private static CapturedKey? IdentifyByProbes(ReadOnlySpan<byte> key, KeyValidationContext context)
+        private static bool StartsWithUnityBundleMagic(ReadOnlySpan<byte> block)
+        {
+            if (block.Length < 8 || block[0] != (byte)'U' || block[1] != (byte)'n')
+            {
+                return false;
+            }
+
+            return block.StartsWith("UnityFS\0"u8)
+                || block.StartsWith("UnityWeb\0"u8)
+                || block.StartsWith("UnityRaw\0"u8);
+        }
+
+        internal static bool ValidateDecryptedBundleHeader(
+            ReadOnlySpan<byte> decryptedHeader,
+            long ciphertextPayloadLength,
+            int blockSize,
+            bool allowPkcs7Padding,
+            out bool usesPkcs7Padding)
+        {
+            usesPkcs7Padding = false;
+            if (decryptedHeader.Length < 32 || !StartsWithUnityBundleMagic(decryptedHeader))
+            {
+                return false;
+            }
+
+            if (!UnityHeaderProbe.TryParseUnityBundleHeader(
+                decryptedHeader,
+                0,
+                totalStreamLength: 0,
+                out string signature,
+                out _,
+                out _,
+                out long declaredSize,
+                requireStrictValidation: true))
+            {
+                return false;
+            }
+
+            if (string.Equals(signature, "UnityFS", StringComparison.Ordinal))
+            {
+                if (declaredSize <= 0 || declaredSize > ciphertextPayloadLength)
+                {
+                    return false;
+                }
+
+                long diff = ciphertextPayloadLength - declaredSize;
+                if (diff == 0)
+                {
+                    usesPkcs7Padding = false;
+                    return true;
+                }
+
+                if (allowPkcs7Padding
+                    && blockSize > 0
+                    && ciphertextPayloadLength % blockSize == 0
+                    && diff >= 1
+                    && diff <= blockSize)
+                {
+                    usesPkcs7Padding = true;
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (allowPkcs7Padding && blockSize > 0 && ciphertextPayloadLength % blockSize != 0)
+            {
+                return false;
+            }
+
+            return ciphertextPayloadLength >= 32;
+        }
+
+        private static CapturedKey? IdentifyXor(ReadOnlySpan<byte> key, KeyValidationContext context)
+        {
+            FileHeadSample? head = context.FirstHead;
+            if (head == null || key.Length < 4 || key.Length > MaximumWindowArrayBytes || head.Bytes.Length < 32)
+            {
+                return null;
+            }
+
+            if (key.IndexOfAnyExcept((byte)0) < 0)
+            {
+                return null;
+            }
+
+            Span<byte> first8 = stackalloc byte[8];
+            for (int i = 0; i < 8; i++)
+            {
+                first8[i] = (byte)(head.Bytes[i] ^ key[i % key.Length]);
+            }
+
+            if (!StartsWithUnityBundleMagic(first8))
+            {
+                return null;
+            }
+
+            int decodeLength = Math.Min(head.Bytes.Length, MaximumDirectHeaderBytes);
+            Span<byte> decoded = stackalloc byte[MaximumDirectHeaderBytes];
+            Span<byte> slice = decoded.Slice(0, decodeLength);
+            head.Bytes.AsSpan(0, decodeLength).CopyTo(slice);
+            UnityHeaderProbe.XorBytesRepeating(slice, 0, key);
+
+            if (ValidateDecryptedBundleHeader(slice, head.Length, blockSize: 0, allowPkcs7Padding: false, out _))
+            {
+                return new CapturedKey(key.ToArray(), CapturedCipherKind.Xor, CapturedCipherMode.Stream, padding: false);
+            }
+
+            return null;
+        }
+
+        private static CapturedKey? IdentifyAesBlockByFileHeads(
+            Aes cipher,
+            ReadOnlySpan<byte> key,
+            FileHeadSample head,
+            IReadOnlyList<byte[]>? candidateIvs)
+        {
+            if (head.Bytes.Length < 32 || head.Length % AesBlockSize != 0)
+            {
+                return null;
+            }
+
+            Span<byte> dec0 = stackalloc byte[AesBlockSize];
+            Span<byte> dec1 = stackalloc byte[AesBlockSize];
+            Span<byte> plain1 = stackalloc byte[AesBlockSize];
+            Span<byte> candidateFirst8 = stackalloc byte[8];
+            Span<byte> zeroIv = stackalloc byte[AesBlockSize];
+            zeroIv.Clear();
+
+            cipher.DecryptEcb(head.Bytes.AsSpan(0, AesBlockSize), dec0, PaddingMode.None);
+            if (StartsWithUnityBundleMagic(dec0))
+            {
+                if (TryVerifyAesCbcHeader(cipher, head, zeroIv, dataOffset: 0, out bool cbcPadding))
+                {
+                    return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Cbc, cbcPadding);
+                }
+
+                if (TryVerifyAesEcbHeader(cipher, head, out bool ecbPadding))
+                {
+                    return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ecb, ecbPadding);
+                }
+            }
+
+            if (candidateIvs != null && candidateIvs.Count > 0)
+            {
+                for (int idx = 0; idx < candidateIvs.Count; idx++)
+                {
+                    byte[] iv = candidateIvs[idx];
+                    if (iv.Length != AesBlockSize)
+                    {
+                        continue;
+                    }
+
+                    for (int i = 0; i < 8; i++)
+                    {
+                        candidateFirst8[i] = (byte)(dec0[i] ^ iv[i]);
+                    }
+
+                    if (StartsWithUnityBundleMagic(candidateFirst8)
+                        && TryVerifyAesCbcHeader(cipher, head, iv, dataOffset: 0, out bool cbcIvPadding))
+                    {
+                        return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Cbc, cbcIvPadding);
+                    }
+                }
+            }
+
+            cipher.DecryptEcb(head.Bytes.AsSpan(AesBlockSize, AesBlockSize), dec1, PaddingMode.None);
+            for (int i = 0; i < AesBlockSize; i++)
+            {
+                plain1[i] = (byte)(dec1[i] ^ head.Bytes[i]);
+            }
+
+            if (StartsWithUnityBundleMagic(plain1)
+                && head.Bytes.Length >= 48
+                && head.Length >= 48
+                && TryVerifyAesCbcHeader(cipher, head, head.Bytes.AsSpan(0, AesBlockSize), dataOffset: AesBlockSize, out bool prefixPadding))
+            {
+                return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Cbc, prefixPadding);
+            }
+
+            if (plain1[0] == (byte)'x'
+                && plain1[1] == 0
+                && head.Bytes.Length >= 64
+                && TryVerifyAesCbcFromBlock1(cipher, head, plain1, out bool unknownIvPadding))
+            {
+                return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Cbc, unknownIvPadding);
+            }
+
+            return null;
+        }
+
+        private static bool TryVerifyAesCbcHeader(
+            Aes cipher,
+            FileHeadSample head,
+            ReadOnlySpan<byte> iv,
+            int dataOffset,
+            out bool usesPkcs7Padding)
+        {
+            usesPkcs7Padding = false;
+            int available = Math.Min(head.Bytes.Length - dataOffset, MaximumDirectHeaderBytes);
+            int blocks = available / AesBlockSize;
+            if (blocks < 2)
+            {
+                return false;
+            }
+
+            int decodeLen = blocks * AesBlockSize;
+            Span<byte> plain = stackalloc byte[MaximumDirectHeaderBytes];
+            Span<byte> slice = plain.Slice(0, decodeLen);
+            ReadOnlySpan<byte> cipherSpan = head.Bytes.AsSpan(dataOffset, decodeLen);
+            cipher.DecryptEcb(cipherSpan, slice, PaddingMode.None);
+
+            for (int i = 0; i < AesBlockSize; i++)
+            {
+                slice[i] ^= iv[i];
+            }
+
+            for (int i = AesBlockSize; i < decodeLen; i++)
+            {
+                slice[i] ^= cipherSpan[i - AesBlockSize];
+            }
+
+            return ValidateDecryptedBundleHeader(slice, head.Length - dataOffset, AesBlockSize, allowPkcs7Padding: true, out usesPkcs7Padding);
+        }
+
+        private static bool TryVerifyAesEcbHeader(
+            Aes cipher,
+            FileHeadSample head,
+            out bool usesPkcs7Padding)
+        {
+            usesPkcs7Padding = false;
+            int available = Math.Min(head.Bytes.Length, MaximumDirectHeaderBytes);
+            int blocks = available / AesBlockSize;
+            if (blocks < 2)
+            {
+                return false;
+            }
+
+            int decodeLen = blocks * AesBlockSize;
+            Span<byte> plain = stackalloc byte[MaximumDirectHeaderBytes];
+            Span<byte> slice = plain.Slice(0, decodeLen);
+            cipher.DecryptEcb(head.Bytes.AsSpan(0, decodeLen), slice, PaddingMode.None);
+            return ValidateDecryptedBundleHeader(slice, head.Length, AesBlockSize, allowPkcs7Padding: true, out usesPkcs7Padding);
+        }
+
+        private static bool TryVerifyAesCbcFromBlock1(
+            Aes cipher,
+            FileHeadSample head,
+            ReadOnlySpan<byte> plainBlock1,
+            out bool usesPkcs7Padding)
+        {
+            usesPkcs7Padding = false;
+            if (head.Bytes.Length < 64 || head.Length % AesBlockSize != 0)
+            {
+                return false;
+            }
+
+            Span<byte> plain = stackalloc byte[48];
+            plainBlock1.CopyTo(plain.Slice(0, AesBlockSize));
+
+            cipher.DecryptEcb(head.Bytes.AsSpan(32, 32), plain.Slice(AesBlockSize, 32), PaddingMode.None);
+            for (int i = 0; i < 32; i++)
+            {
+                plain[AesBlockSize + i] ^= head.Bytes[AesBlockSize + i];
+            }
+
+            int end = 2;
+            while (end < plain.Length && plain[end] != 0 && end - 2 <= 32)
+            {
+                end++;
+            }
+
+            int revLen = end - 2;
+            if (revLen < 3 || revLen > 32 || end + 9 > plain.Length)
+            {
+                return false;
+            }
+
+            bool hasDigit = false;
+            bool hasDot = false;
+            for (int i = 2; i < end; i++)
+            {
+                byte c = plain[i];
+                if (c is >= (byte)'0' and <= (byte)'9')
+                {
+                    hasDigit = true;
+                }
+                else if (c == (byte)'.')
+                {
+                    hasDot = true;
+                }
+                else if (c is not ((>= (byte)'a' and <= (byte)'z') or (>= (byte)'A' and <= (byte)'Z') or (byte)'_' or (byte)'-'))
+                {
+                    return false;
+                }
+            }
+
+            if (!hasDigit || !hasDot)
+            {
+                return false;
+            }
+
+            long declaredSize = BinaryPrimitives.ReadInt64BigEndian(plain.Slice(end + 1, 8));
+            if (declaredSize <= 0 || declaredSize > head.Length)
+            {
+                return false;
+            }
+
+            long diff = head.Length - declaredSize;
+            if (diff == 0)
+            {
+                usesPkcs7Padding = false;
+                return true;
+            }
+
+            if (diff >= 1 && diff <= AesBlockSize)
+            {
+                usesPkcs7Padding = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static CapturedKey? IdentifyAesCtrByFileHeads(
+            Aes cipher,
+            ReadOnlySpan<byte> key,
+            FileHeadSample head,
+            IReadOnlyList<byte[]>? candidateIvs)
+        {
+            if (head.Bytes.Length < 32)
+            {
+                return null;
+            }
+
+            Span<byte> zeroIv = stackalloc byte[AesBlockSize];
+            zeroIv.Clear();
+            if (TryVerifyAesCtrWithIv(cipher, head, zeroIv, dataOffset: 0, out uint counterStart, out bool littleEndian))
+            {
+                return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, padding: false, counterStart, littleEndian);
+            }
+
+            if (head.Bytes.Length >= 48
+                && TryVerifyAesCtrWithIv(cipher, head, head.Bytes.AsSpan(0, AesBlockSize), dataOffset: AesBlockSize, out counterStart, out littleEndian))
+            {
+                return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, padding: false, counterStart, littleEndian);
+            }
+
+            if (candidateIvs != null && candidateIvs.Count > 0)
+            {
+                Span<byte> paddedIv = stackalloc byte[AesBlockSize];
+                int tested = 0;
+                for (int idx = 0; idx < candidateIvs.Count && tested < MaximumDirectStreamIvChecks; idx++)
+                {
+                    byte[] iv = candidateIvs[idx];
+                    if (iv.Length == AesBlockSize)
+                    {
+                        tested++;
+                        if (TryVerifyAesCtrWithIv(cipher, head, iv, dataOffset: 0, out counterStart, out littleEndian))
+                        {
+                            return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, padding: false, counterStart, littleEndian);
+                        }
+                    }
+                    else if (iv.Length == 12)
+                    {
+                        paddedIv.Clear();
+                        iv.CopyTo(paddedIv);
+                        tested++;
+                        if (TryVerifyAesCtrWithIv(cipher, head, paddedIv, dataOffset: 0, out counterStart, out littleEndian))
+                        {
+                            return new CapturedKey(key.ToArray(), CapturedCipherKind.Aes, CapturedCipherMode.Ctr, padding: false, counterStart, littleEndian);
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static bool TryVerifyAesCtrWithIv(
+            Aes cipher,
+            FileHeadSample head,
+            ReadOnlySpan<byte> iv16,
+            int dataOffset,
+            out uint matchedCounterStart,
+            out bool matchedLittleEndian)
+        {
+            matchedCounterStart = 0;
+            matchedLittleEndian = false;
+            int available = head.Bytes.Length - dataOffset;
+            if (available < 32)
+            {
+                return false;
+            }
+
+            Span<byte> counter = stackalloc byte[AesBlockSize];
+            Span<byte> keystream = stackalloc byte[AesBlockSize];
+            Span<byte> first8 = stackalloc byte[8];
+            ReadOnlySpan<byte> cipherHead = head.Bytes.AsSpan(dataOffset, 8);
+
+            // CounterStart == 0 (block 0 counter is identical for big-endian and little-endian)
+            cipher.EncryptEcb(iv16, keystream, PaddingMode.None);
+            for (int i = 0; i < 8; i++)
+            {
+                first8[i] = (byte)(cipherHead[i] ^ keystream[i]);
+            }
+
+            if (StartsWithUnityBundleMagic(first8))
+            {
+                if (TryVerifyAesCtrFullHeader(cipher, head, iv16, dataOffset, counterStart: 0, littleEndian: false))
+                {
+                    matchedCounterStart = 0;
+                    matchedLittleEndian = false;
+                    return true;
+                }
+
+                if (TryVerifyAesCtrFullHeader(cipher, head, iv16, dataOffset, counterStart: 0, littleEndian: true))
+                {
+                    matchedCounterStart = 0;
+                    matchedLittleEndian = true;
+                    return true;
+                }
+            }
+
+            // CounterStart == 1, big-endian
+            BuildCounterBlock(iv16, 1, littleEndian: false, counter);
+            cipher.EncryptEcb(counter, keystream, PaddingMode.None);
+            for (int i = 0; i < 8; i++)
+            {
+                first8[i] = (byte)(cipherHead[i] ^ keystream[i]);
+            }
+
+            if (StartsWithUnityBundleMagic(first8)
+                && TryVerifyAesCtrFullHeader(cipher, head, iv16, dataOffset, counterStart: 1, littleEndian: false))
+            {
+                matchedCounterStart = 1;
+                matchedLittleEndian = false;
+                return true;
+            }
+
+            // CounterStart == 1, little-endian
+            BuildCounterBlock(iv16, 1, littleEndian: true, counter);
+            cipher.EncryptEcb(counter, keystream, PaddingMode.None);
+            for (int i = 0; i < 8; i++)
+            {
+                first8[i] = (byte)(cipherHead[i] ^ keystream[i]);
+            }
+
+            if (StartsWithUnityBundleMagic(first8)
+                && TryVerifyAesCtrFullHeader(cipher, head, iv16, dataOffset, counterStart: 1, littleEndian: true))
+            {
+                matchedCounterStart = 1;
+                matchedLittleEndian = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryVerifyAesCtrFullHeader(
+            Aes cipher,
+            FileHeadSample head,
+            ReadOnlySpan<byte> iv16,
+            int dataOffset,
+            uint counterStart,
+            bool littleEndian)
+        {
+            int decodeLen = Math.Min(head.Bytes.Length - dataOffset, MaximumDirectHeaderBytes);
+            Span<byte> plain = stackalloc byte[MaximumDirectHeaderBytes];
+            Span<byte> counter = stackalloc byte[AesBlockSize];
+            Span<byte> keystream = stackalloc byte[AesBlockSize];
+
+            int offset = 0;
+            ulong blockIndex = 0;
+            while (offset < decodeLen)
+            {
+                BuildCounterBlock(iv16, blockIndex + counterStart, littleEndian, counter);
+                cipher.EncryptEcb(counter, keystream, PaddingMode.None);
+                int count = Math.Min(AesBlockSize, decodeLen - offset);
+                for (int i = 0; i < count; i++)
+                {
+                    plain[offset + i] = (byte)(head.Bytes[dataOffset + offset + i] ^ keystream[i]);
+                }
+
+                offset += count;
+                blockIndex++;
+            }
+
+            return ValidateDecryptedBundleHeader(plain.Slice(0, decodeLen), head.Length - dataOffset, blockSize: 0, allowPkcs7Padding: false, out _);
+        }
+
+        private static CapturedKey? IdentifyChaCha20ByFileHeads(
+            ReadOnlySpan<byte> key32,
+            FileHeadSample head,
+            IReadOnlyList<byte[]>? candidateIvs)
+        {
+            if (key32.Length != 32 || head.Bytes.Length < 32)
+            {
+                return null;
+            }
+
+            Span<byte> zeroNonce = stackalloc byte[12];
+            zeroNonce.Clear();
+            if (TryVerifyChaCha20WithNonce(key32, head, zeroNonce, dataOffset: 0, out uint counterStart))
+            {
+                return new CapturedKey(key32.ToArray(), CapturedCipherKind.ChaCha20, CapturedCipherMode.Stream, padding: false, counterStart, counterLittleEndian: false);
+            }
+
+            if (head.Bytes.Length >= 44
+                && TryVerifyChaCha20WithNonce(key32, head, head.Bytes.AsSpan(0, 12), dataOffset: 12, out counterStart))
+            {
+                return new CapturedKey(key32.ToArray(), CapturedCipherKind.ChaCha20, CapturedCipherMode.Stream, padding: false, counterStart, counterLittleEndian: false);
+            }
+
+            if (candidateIvs != null && candidateIvs.Count > 0)
+            {
+                int tested = 0;
+                for (int idx = 0; idx < candidateIvs.Count && tested < MaximumDirectStreamIvChecks; idx++)
+                {
+                    byte[] iv = candidateIvs[idx];
+                    if (iv.Length != 12)
+                    {
+                        continue;
+                    }
+
+                    tested++;
+                    if (TryVerifyChaCha20WithNonce(key32, head, iv, dataOffset: 0, out counterStart))
+                    {
+                        return new CapturedKey(key32.ToArray(), CapturedCipherKind.ChaCha20, CapturedCipherMode.Stream, padding: false, counterStart, counterLittleEndian: false);
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static bool TryVerifyChaCha20WithNonce(
+            ReadOnlySpan<byte> key32,
+            FileHeadSample head,
+            ReadOnlySpan<byte> nonce12,
+            int dataOffset,
+            out uint matchedCounterStart)
+        {
+            matchedCounterStart = 0;
+            int decodeLen = Math.Min(head.Bytes.Length - dataOffset, MaximumDirectHeaderBytes);
+            if (decodeLen < 32)
+            {
+                return false;
+            }
+
+            Span<byte> keystream = stackalloc byte[64];
+            Span<byte> first8 = stackalloc byte[8];
+            Span<byte> plain = stackalloc byte[MaximumDirectHeaderBytes];
+            ReadOnlySpan<byte> cipherHead = head.Bytes.AsSpan(dataOffset, 8);
+
+            for (uint counterStart = 0; counterStart <= 1; counterStart++)
+            {
+                CipherTransformStream.GenerateChaCha20Block(key32, nonce12, counterStart, keystream);
+                for (int i = 0; i < 8; i++)
+                {
+                    first8[i] = (byte)(cipherHead[i] ^ keystream[i]);
+                }
+
+                if (!StartsWithUnityBundleMagic(first8))
+                {
+                    continue;
+                }
+
+                int firstCount = Math.Min(64, decodeLen);
+                for (int i = 0; i < firstCount; i++)
+                {
+                    plain[i] = (byte)(head.Bytes[dataOffset + i] ^ keystream[i]);
+                }
+
+                int offset = firstCount;
+                uint blockCounter = unchecked(counterStart + 1);
+                while (offset < decodeLen)
+                {
+                    CipherTransformStream.GenerateChaCha20Block(key32, nonce12, blockCounter, keystream);
+                    int count = Math.Min(64, decodeLen - offset);
+                    for (int i = 0; i < count; i++)
+                    {
+                        plain[offset + i] = (byte)(head.Bytes[dataOffset + offset + i] ^ keystream[i]);
+                    }
+
+                    offset += count;
+                    blockCounter = unchecked(blockCounter + 1);
+                }
+
+                if (ValidateDecryptedBundleHeader(plain.Slice(0, decodeLen), head.Length - dataOffset, blockSize: 0, allowPkcs7Padding: false, out _))
+                {
+                    matchedCounterStart = counterStart;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static CapturedKey? IdentifyByProbes(Aes? existingCipher, ReadOnlySpan<byte> key, KeyValidationContext context)
         {
             if (context.Probes.Count == 0)
             {
                 return null;
             }
 
-            Aes cipher = GetAes(key);
+            Aes cipher = existingCipher ?? GetAes(key);
             Span<byte> block = stackalloc byte[AesBlockSize];
             Span<byte> counter = stackalloc byte[AesBlockSize];
             Span<byte> prevKeystream = stackalloc byte[AesBlockSize];
@@ -611,12 +1464,47 @@ namespace AssetStudio
         {
             rijndaelSchedule ??= new uint[RijndaelBlockCipher.MaxKeyScheduleWords];
             int rounds = RijndaelBlockCipher.ExpandDecryptKey(key, 256, rijndaelSchedule);
-            if (rounds < 0 || context.Tails.Count < requiredMatches)
+            if (rounds < 0)
             {
                 return null;
             }
 
             const int blockSize = 32;
+            FileHeadSample? head = context.FirstAligned32Head;
+            if (head != null && head.Bytes.Length >= blockSize && head.Length % blockSize == 0)
+            {
+                Span<byte> dec0 = stackalloc byte[blockSize];
+                Span<byte> zeroIv = stackalloc byte[blockSize];
+                zeroIv.Clear();
+                RijndaelBlockCipher.DecryptBlock(rijndaelSchedule, 256, rounds, head.Bytes.AsSpan(0, blockSize), dec0);
+                if (StartsWithUnityBundleMagic(dec0)
+                    && TryVerifyRijndaelCbcHeader(rijndaelSchedule, rounds, head, zeroIv, dataOffset: 0, out bool zeroIvPadding))
+                {
+                    return new CapturedKey(key.ToArray(), CapturedCipherKind.Rijndael256, CapturedCipherMode.Cbc, zeroIvPadding);
+                }
+
+                if (head.Bytes.Length >= blockSize * 2 && head.Length >= blockSize * 2)
+                {
+                    Span<byte> dec1 = stackalloc byte[blockSize];
+                    RijndaelBlockCipher.DecryptBlock(rijndaelSchedule, 256, rounds, head.Bytes.AsSpan(blockSize, blockSize), dec1);
+                    for (int i = 0; i < blockSize; i++)
+                    {
+                        dec1[i] ^= head.Bytes[i];
+                    }
+
+                    if (StartsWithUnityBundleMagic(dec1)
+                        && TryVerifyRijndaelCbcHeader(rijndaelSchedule, rounds, head, head.Bytes.AsSpan(0, blockSize), dataOffset: blockSize, out bool prefixPadding))
+                    {
+                        return new CapturedKey(key.ToArray(), CapturedCipherKind.Rijndael256, CapturedCipherMode.Cbc, prefixPadding);
+                    }
+                }
+            }
+
+            if (requiredMatches <= 0 || context.Tails.Count < requiredMatches)
+            {
+                return null;
+            }
+
             Span<byte> block = stackalloc byte[blockSize];
             int cbc = 0;
             int ecb = 0;
@@ -659,6 +1547,39 @@ namespace AssetStudio
             return ecb >= requiredMatches
                 ? new CapturedKey(key.ToArray(), CapturedCipherKind.Rijndael256, CapturedCipherMode.Ecb, true)
                 : null;
+        }
+
+        private static bool TryVerifyRijndaelCbcHeader(
+            ReadOnlySpan<uint> schedule,
+            int rounds,
+            FileHeadSample head,
+            ReadOnlySpan<byte> iv32,
+            int dataOffset,
+            out bool usesPkcs7Padding)
+        {
+            const int blockSize = 32;
+            usesPkcs7Padding = false;
+            int available = Math.Min(head.Bytes.Length - dataOffset, MaximumDirectHeaderBytes);
+            int blocks = available / blockSize;
+            if (blocks < 1)
+            {
+                return false;
+            }
+
+            int decodeLen = blocks * blockSize;
+            Span<byte> plain = stackalloc byte[MaximumDirectHeaderBytes];
+            for (int b = 0; b < blocks; b++)
+            {
+                int off = b * blockSize;
+                RijndaelBlockCipher.DecryptBlock(schedule, 256, rounds, head.Bytes.AsSpan(dataOffset + off, blockSize), plain.Slice(off, blockSize));
+                ReadOnlySpan<byte> prev = b == 0 ? iv32 : head.Bytes.AsSpan(dataOffset + off - blockSize, blockSize);
+                for (int i = 0; i < blockSize; i++)
+                {
+                    plain[off + i] ^= prev[i];
+                }
+            }
+
+            return ValidateDecryptedBundleHeader(plain.Slice(0, decodeLen), head.Length - dataOffset, blockSize, allowPkcs7Padding: true, out usesPkcs7Padding);
         }
 
         internal static void BuildCounterBlock(ReadOnlySpan<byte> iv, ulong addition, bool littleEndian, Span<byte> target)
@@ -775,14 +1696,207 @@ namespace AssetStudio
             return true;
         }
 
-        private static void ScanManagedArrays(ReadOnlySpan<byte> data, KeyValidationContext context, IDictionary<string, CapturedKey> keys)
+        private static List<byte[]> CollectChunkIvCandidates(
+            ReadOnlySpan<byte> data,
+            IReadOnlyList<byte[]> contextIvs,
+            IDictionary<string, byte[]>? globalIvs)
+        {
+            var local = new List<byte[]>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var deferredPlainStrings = new List<byte[]>();
+
+            void AddIvCandidate(ReadOnlySpan<byte> candidate)
+            {
+                if (candidate.Length is not (12 or 16) || candidate.IndexOfAnyExcept((byte)0) < 0)
+                {
+                    return;
+                }
+
+                string hex = Convert.ToHexString(candidate);
+                if (!seen.Add(hex))
+                {
+                    return;
+                }
+
+                byte[] copy = candidate.ToArray();
+                if (local.Count < MaximumIvCandidatesPerScan)
+                {
+                    local.Add(copy);
+                }
+
+                TryRecordGlobalIv(globalIvs, hex, copy);
+            }
+
+            Span<byte> decoded = stackalloc byte[32];
+
+            // Pass 1: Managed byte[] arrays (exact 12/16B or ASCII hex/base64 encoding 12/16B).
+            for (int offset = 32; offset + 12 <= data.Length; offset += 8)
+            {
+                long length = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(offset - 8, 8));
+                if (length < 12 || length > 32)
+                {
+                    continue;
+                }
+
+                if (BinaryPrimitives.ReadInt64LittleEndian(data.Slice(offset - 16, 8)) != 0
+                    || BinaryPrimitives.ReadInt64LittleEndian(data.Slice(offset - 24, 8)) != 0)
+                {
+                    continue;
+                }
+
+                long classPointer = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(offset - 32, 8));
+                if (classPointer <= 0 || (ulong)classPointer > MaximumClassPointer || offset + length > data.Length)
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<byte> bytes = data.Slice(offset, (int)length);
+                if (length is 12 or 16)
+                {
+                    AddIvCandidate(bytes);
+                }
+
+                if (IsPrintableAscii(bytes))
+                {
+                    if (length is 24 or 32 && TryDecodeHex(bytes, decoded, out int hexWritten) && hexWritten is 12 or 16)
+                    {
+                        AddIvCandidate(decoded.Slice(0, hexWritten));
+                    }
+
+                    if (length is 16 or 22 or 24 && TryDecodeBase64(bytes, decoded, out int b64Written) && b64Written is 12 or 16)
+                    {
+                        AddIvCandidate(decoded.Slice(0, b64Written));
+                    }
+                }
+            }
+
+            // Pass 2: Managed strings (hex/base64 prioritized; plain 12/16-char ASCII deferred & bounded).
+            Span<byte> chars = stackalloc byte[32];
+            for (int offset = 20; offset + 24 <= data.Length; offset += 8)
+            {
+                int length = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(offset - 4, 4));
+                if (length < 12 || length > 32)
+                {
+                    continue;
+                }
+
+                long classPointer = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(offset - 20, 8));
+                if (classPointer <= 0 || (ulong)classPointer > MaximumClassPointer || offset + (long)length * 2 > data.Length)
+                {
+                    continue;
+                }
+
+                bool ascii = true;
+                for (int i = 0; i < length; i++)
+                {
+                    if (data[offset + i * 2 + 1] != 0)
+                    {
+                        ascii = false;
+                        break;
+                    }
+
+                    byte ch = data[offset + i * 2];
+                    if (ch < 0x20 || ch > 0x7E)
+                    {
+                        ascii = false;
+                        break;
+                    }
+
+                    chars[i] = ch;
+                }
+
+                if (!ascii)
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<byte> text = chars.Slice(0, length);
+                if (length is 24 or 32 && TryDecodeHex(text, decoded, out int hexWritten) && hexWritten is 12 or 16)
+                {
+                    AddIvCandidate(decoded.Slice(0, hexWritten));
+                }
+
+                if (length is 16 or 22 or 24 && TryDecodeBase64(text, decoded, out int b64Written) && b64Written is 12 or 16)
+                {
+                    AddIvCandidate(decoded.Slice(0, b64Written));
+                }
+
+                if (length is 12 or 16 && deferredPlainStrings.Count < MaximumPlainStringIvsPerChunk)
+                {
+                    deferredPlainStrings.Add(text.ToArray());
+                }
+            }
+
+            foreach (byte[] plainIv in deferredPlainStrings)
+            {
+                AddIvCandidate(plainIv);
+            }
+
+            for (int i = 0; i < contextIvs.Count && local.Count < MaximumIvCandidatesPerScan; i++)
+            {
+                byte[] iv = contextIvs[i];
+                if (iv.Length is not (12 or 16) || iv.AsSpan().IndexOfAnyExcept((byte)0) < 0)
+                {
+                    continue;
+                }
+
+                if (seen.Add(Convert.ToHexString(iv)))
+                {
+                    local.Add(iv);
+                }
+            }
+
+            return local;
+        }
+
+        private static void TryRecordGlobalIv(IDictionary<string, byte[]>? globalIvs, string hex, byte[] iv)
+        {
+            if (globalIvs == null)
+            {
+                return;
+            }
+
+            if (globalIvs is ConcurrentDictionary<string, byte[]> concurrent)
+            {
+                if (concurrent.Count < MaximumIvCandidatesPerScan)
+                {
+                    concurrent.TryAdd(hex, iv);
+                }
+            }
+            else if (globalIvs.Count < MaximumIvCandidatesPerScan && !globalIvs.ContainsKey(hex))
+            {
+                globalIvs[hex] = iv;
+            }
+        }
+
+        private static bool IsPrintableAscii(ReadOnlySpan<byte> bytes)
+        {
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                if (bytes[i] < 0x20 || bytes[i] > 0x7E)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void ScanManagedArrays(
+            ReadOnlySpan<byte> data,
+            KeyValidationContext context,
+            IDictionary<string, CapturedKey> keys,
+            IReadOnlyList<byte[]>? chunkIvs)
         {
             int required = Math.Min(2, context.Tails.Count);
             int strict = context.Tails.Count;
-            for (int offset = 32; offset + 16 <= data.Length; offset += 8)
+            bool hasDirectHeads = context.FileHeadSamples.Count > 0;
+            int minLength = hasDirectHeads ? 4 : 16;
+
+            for (int offset = 32; offset + minLength <= data.Length; offset += 8)
             {
                 long length = BinaryPrimitives.ReadInt64LittleEndian(data.Slice(offset - 8, 8));
-                if (length < 16 || length > MaximumWindowArrayBytes)
+                if (length < minLength || length > MaximumWindowArrayBytes)
                 {
                     continue;
                 }
@@ -802,10 +1916,14 @@ namespace AssetStudio
                 ReadOnlySpan<byte> bytes = data.Slice(offset, (int)length);
                 if (length is 16 or 24 or 32)
                 {
-                    Add(keys, Identify(bytes, context, true, required));
+                    Add(keys, Identify(bytes, context, true, required, chunkIvs));
+                }
+                else if (hasDirectHeads)
+                {
+                    Add(keys, IdentifyXor(bytes, context));
                 }
 
-                AddTextCandidates(bytes, context, keys, required);
+                AddTextCandidates(bytes, context, keys, required, chunkIvs);
                 if (length > 32)
                 {
                     for (int start = 0; start + 16 <= length; start += 8)
@@ -814,7 +1932,7 @@ namespace AssetStudio
                         {
                             if (start + size <= length)
                             {
-                                Add(keys, Identify(bytes.Slice(start, size), context, false, strict));
+                                Add(keys, Identify(bytes.Slice(start, size), context, false, strict, chunkIvs));
                             }
                         }
                     }
@@ -822,15 +1940,23 @@ namespace AssetStudio
             }
         }
 
-        private static void ScanManagedStrings(ReadOnlySpan<byte> data, KeyValidationContext context, IDictionary<string, CapturedKey> keys)
+        private static void ScanManagedStrings(
+            ReadOnlySpan<byte> data,
+            KeyValidationContext context,
+            IDictionary<string, CapturedKey> keys,
+            IReadOnlyList<byte[]>? chunkIvs)
         {
             int required = Math.Min(2, context.Tails.Count);
+            bool hasDirectHeads = context.FileHeadSamples.Count > 0;
+            int minLength = hasDirectHeads ? 4 : 16;
+            int maxLength = hasDirectHeads ? MaximumTextLength : 64;
             Span<byte> chars = stackalloc byte[MaximumTextLength];
-            Span<byte> decoded = stackalloc byte[32];
-            for (int offset = 20; offset + 32 <= data.Length; offset += 8)
+            Span<byte> decoded = stackalloc byte[64];
+
+            for (int offset = 20; offset + minLength * 2 <= data.Length; offset += 8)
             {
                 int length = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(offset - 4, 4));
-                if (length < 16 || length > MaximumTextLength)
+                if (length < minLength || length > maxLength)
                 {
                     continue;
                 }
@@ -861,40 +1987,62 @@ namespace AssetStudio
                 ReadOnlySpan<byte> text = chars.Slice(0, length);
                 if (length is 16 or 24 or 32)
                 {
-                    Add(keys, Identify(text, context, true, required));
+                    Add(keys, Identify(text, context, true, required, chunkIvs));
+                }
+                else if (hasDirectHeads && length <= MaximumWindowArrayBytes)
+                {
+                    Add(keys, IdentifyXor(text, context));
                 }
 
                 if (length is 32 or 48 or 64 && TryDecodeHex(text, decoded, out int written))
                 {
-                    Add(keys, Identify(decoded.Slice(0, written), context, true, required));
+                    Add(keys, Identify(decoded.Slice(0, written), context, true, required, chunkIvs));
+                }
+                else if (hasDirectHeads && (length & 1) == 0 && length >= 8 && TryDecodeHex(text, decoded, out written))
+                {
+                    Add(keys, IdentifyXor(decoded.Slice(0, written), context));
                 }
 
                 if (length is 22 or 24 or 32 or 43 or 44 && TryDecodeBase64(text, decoded, out written) && written is 16 or 24 or 32)
                 {
-                    Add(keys, Identify(decoded.Slice(0, written), context, true, required));
+                    Add(keys, Identify(decoded.Slice(0, written), context, true, required, chunkIvs));
+                }
+                else if (hasDirectHeads && length >= 6 && length <= 88 && TryDecodeBase64(text, decoded, out written) && written is >= 4 and <= MaximumWindowArrayBytes)
+                {
+                    Add(keys, IdentifyXor(decoded.Slice(0, written), context));
                 }
             }
         }
 
-        private static void AddTextCandidates(ReadOnlySpan<byte> bytes, KeyValidationContext context, IDictionary<string, CapturedKey> keys, int required)
+        private static void AddTextCandidates(
+            ReadOnlySpan<byte> bytes,
+            KeyValidationContext context,
+            IDictionary<string, CapturedKey> keys,
+            int required,
+            IReadOnlyList<byte[]>? chunkIvs)
         {
-            foreach (byte b in bytes)
+            if (!IsPrintableAscii(bytes))
             {
-                if (b < 0x20 || b > 0x7E)
-                {
-                    return;
-                }
+                return;
             }
 
-            Span<byte> decoded = stackalloc byte[32];
+            Span<byte> decoded = stackalloc byte[64];
             if (bytes.Length is 32 or 48 or 64 && TryDecodeHex(bytes, decoded, out int written))
             {
-                Add(keys, Identify(decoded.Slice(0, written), context, true, required));
+                Add(keys, Identify(decoded.Slice(0, written), context, true, required, chunkIvs));
+            }
+            else if (context.FileHeadSamples.Count > 0 && (bytes.Length & 1) == 0 && bytes.Length >= 8 && TryDecodeHex(bytes, decoded, out written))
+            {
+                Add(keys, IdentifyXor(decoded.Slice(0, written), context));
             }
 
-            if (bytes.Length is 24 or 32 or 44 && TryDecodeBase64(bytes, decoded, out written) && written is 16 or 24 or 32)
+            if (bytes.Length is 22 or 24 or 32 or 43 or 44 && TryDecodeBase64(bytes, decoded, out written) && written is 16 or 24 or 32)
             {
-                Add(keys, Identify(decoded.Slice(0, written), context, true, required));
+                Add(keys, Identify(decoded.Slice(0, written), context, true, required, chunkIvs));
+            }
+            else if (context.FileHeadSamples.Count > 0 && bytes.Length >= 6 && TryDecodeBase64(bytes, decoded, out written) && written is >= 4 and <= MaximumWindowArrayBytes)
+            {
+                Add(keys, IdentifyXor(decoded.Slice(0, written), context));
             }
         }
 
