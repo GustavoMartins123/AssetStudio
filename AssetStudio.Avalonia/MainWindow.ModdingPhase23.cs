@@ -25,7 +25,17 @@ public partial class MainWindow
         return string.IsNullOrWhiteSpace(cacheFolder) ? null : cacheFolder;
     }
 
-    internal async Task OpenModdingHubCommandHandlerAsync()
+    private enum AssetEditDispatchChoice
+    {
+        Cancel,
+        SaveImmediate,
+        AddToBatchQueue
+    }
+
+    internal Task OpenModdingHubCommandHandlerAsync()
+        => OpenModdingHubCommandHandlerAsync(initialTabIndex: 0);
+
+    internal async Task OpenModdingHubCommandHandlerAsync(int initialTabIndex)
     {
         if (IsWindowClosingOrClosed)
         {
@@ -35,7 +45,11 @@ public partial class MainWindow
         string? projectRoot = ResolveCurrentProjectRootForHistory();
         var vm = new ModdingHubViewModel(
             historyStore: ModHistoryStore.Default,
-            currentProjectRoot: projectRoot);
+            currentProjectRoot: projectRoot,
+            batchQueue: ModBatchQueueService.Default)
+        {
+            SelectedTabIndex = initialTabIndex
+        };
         var window = new ModdingHubWindow(vm);
 
         if (IsVisible)
@@ -46,6 +60,119 @@ public partial class MainWindow
         {
             window.Show();
         }
+    }
+
+    private async Task<AssetEditDispatchChoice> AskSaveNowOrQueueAsync(
+        string dialogTitle,
+        string assetLabel,
+        string changeSummary)
+    {
+        if (!IsVisible)
+        {
+            return AssetEditDispatchChoice.SaveImmediate;
+        }
+
+        int existingCount = ModBatchQueueService.Default.Count;
+        string queueHint = existingCount > 0
+            ? $"There are currently {existingCount} edit(s) staged in the Batch Queue."
+            : "Use the Batch Queue to combine multiple edits into one single repack/re-encryption pass per bundle or build a .asmod package directly.";
+
+        string prompt =
+            $"Ready to apply edit to {assetLabel}:\n" +
+            $"  {changeSummary}\n\n" +
+            $"{queueHint}\n\n" +
+            "How would you like to proceed?";
+
+        var vm = new MessageBoxViewModel(
+            message: prompt,
+            title: dialogTitle,
+            variant: MessageBoxVariant.RiskyLoad,
+            primaryButtonLabel: "Save Verified Copy Now...",
+            secondaryButtonLabel: "Add to Batch Queue",
+            cancelButtonLabel: "Cancel",
+            showCopyButton: false,
+            useMonospaceLines: false,
+            isPrimaryBold: true,
+            dialogWidth: 560,
+            dialogHeight: 240,
+            dialogMinWidth: 460,
+            dialogMinHeight: 200,
+            canResize: false);
+
+        var result = await MessageBox.ShowDialogAsync(this, vm);
+        return result switch
+        {
+            MessageBoxResult.Primary => AssetEditDispatchChoice.SaveImmediate,
+            MessageBoxResult.Secondary => AssetEditDispatchChoice.AddToBatchQueue,
+            _ => AssetEditDispatchChoice.Cancel
+        };
+    }
+
+    private async Task EnqueueBatchEditAndNotifyAsync(
+        string sourcePath,
+        string? serializedEntryName,
+        string assetType,
+        string assetName,
+        long pathId,
+        string summary,
+        BatchEditOperation operation)
+    {
+        string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+        string? projectRoot = ResolveCurrentProjectRootForHistory();
+
+        var queued = ModBatchQueueService.Default.Enqueue(ModBatchQueuedItem.Create(
+            sourceFilePath: sourcePath,
+            serializedEntryName: serializedEntryName,
+            assetType: assetType,
+            assetName: assetName,
+            pathId: pathId,
+            summary: summary,
+            operation: operation,
+            projectRoot: projectRoot,
+            catalogPath: catalogPath));
+
+        int totalQueued = ModBatchQueueService.Default.Count;
+        int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;
+        StatusStripUpdate(
+            $"Queued {assetType} '{queued.AssetName}' for batch repack ({totalQueued} item(s) across {distinctFiles} file(s)). Open Modding Hub (Ctrl+Shift+M) to execute.");
+
+        if (!IsVisible)
+        {
+            return;
+        }
+
+        bool openHub = await MessageBox.ShowConfirmationAsync(
+            this,
+            $"Staged {assetType} '{queued.AssetName}' (PathID {pathId}) in the Batch Queue.\n\n" +
+            $"Change: {summary}\n" +
+            $"Source: {Path.GetFileName(sourcePath)}\n" +
+            $"Queue total: {totalQueued} edit(s) across {distinctFiles} file(s).\n\n" +
+            "Open Modding Hub now to review or execute the Batch Queue?",
+            title: "Added to Batch Queue",
+            confirmLabel: "Open Modding Hub",
+            cancelLabel: "Keep Editing");
+
+        if (openHub)
+        {
+            await OpenModdingHubCommandHandlerAsync(initialTabIndex: 2);
+        }
+    }
+
+    private static string DescribeMaterialSpecSummary(MaterialEditSpec spec)
+    {
+        int changes = 0;
+        changes += spec.Colors?.Count ?? 0;
+        changes += spec.Floats?.Count ?? 0;
+        changes += spec.Ints?.Count ?? 0;
+        changes += spec.Textures?.Count ?? 0;
+        changes += spec.RemoveProperties?.Count ?? 0;
+        changes += spec.AddValidKeywords?.Count ?? 0;
+        changes += spec.RemoveValidKeywords?.Count ?? 0;
+        if (spec.ShaderPPtr.HasValue) changes++;
+        if (spec.CustomRenderQueue.HasValue) changes++;
+        if (spec.EnableInstancingVariants.HasValue) changes++;
+        if (spec.DoubleSidedGI.HasValue) changes++;
+        return string.Create(CultureInfo.InvariantCulture, $"{changes} property/state change(s)");
     }
 
     internal async Task EditSelectedMaterialCopyCommandHandlerAsync()
@@ -95,12 +222,24 @@ public partial class MainWindow
                 return;
             }
 
-            if (editorVm.ConfirmedSpec == null)
+            if (editorVm.Outcome == MaterialEditorDialogOutcome.Cancelled || editorVm.ConfirmedSpec == null)
             {
                 return;
             }
 
             spec = editorVm.ConfirmedSpec;
+            if (editorVm.Outcome == MaterialEditorDialogOutcome.AddToBatchQueue)
+            {
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "Material",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: DescribeMaterialSpecSummary(spec),
+                    operation: new BatchMaterialEdit(serializedEntryName, item.PathID, spec));
+                return;
+            }
         }
         else
         {
@@ -124,6 +263,27 @@ public partial class MainWindow
                 Logger.Error("Error parsing Material patch JSON", ex);
                 StatusStripUpdate($"Material patch parse failed: {ex.Message}");
                 await ViewModel.DialogService.ShowErrorAsync("Edit & Repack Material Properties Failed", ex.Message);
+                return;
+            }
+
+            var choice = await AskSaveNowOrQueueAsync(
+                "Edit & Repack Material Properties",
+                $"Material '{item.Name}' (PathID {item.PathID})",
+                $"{DescribeMaterialSpecSummary(spec)} from '{Path.GetFileName(patchFiles[0])}'");
+            if (choice == AssetEditDispatchChoice.Cancel)
+            {
+                return;
+            }
+            if (choice == AssetEditDispatchChoice.AddToBatchQueue)
+            {
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "Material",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: DescribeMaterialSpecSummary(spec),
+                    operation: new BatchMaterialEdit(serializedEntryName, item.PathID, spec));
                 return;
             }
         }
@@ -292,6 +452,51 @@ public partial class MainWindow
         if (audioFiles.Count == 0 || string.IsNullOrWhiteSpace(audioFiles[0]))
             return;
 
+        var audioChoice = await AskSaveNowOrQueueAsync(
+            "Replace AudioClip Copy",
+            $"AudioClip '{item.Name}' (PathID {item.PathID})",
+            $"Replace audio from '{Path.GetFileName(audioFiles[0])}'");
+        if (audioChoice == AssetEditDispatchChoice.Cancel)
+            return;
+
+        if (audioChoice == AssetEditDispatchChoice.AddToBatchQueue)
+        {
+            try
+            {
+                var spec = await Task.Run(() =>
+                {
+                    byte[] audioBytes = File.ReadAllBytes(audioFiles[0]);
+                    bool isFsb5 = audioBytes.Length >= 4
+                        && audioBytes[0] == 'F'
+                        && audioBytes[1] == 'S'
+                        && audioBytes[2] == 'B'
+                        && audioBytes[3] == '5';
+                    return isFsb5
+                        ? AudioClipReplacementSpec.FromFsb5Bytes(audioBytes, writeToStreamedResource: null)
+                        : AudioClipReplacementSpec.FromWavBytes(audioBytes, writeToStreamedResource: null);
+                });
+
+                string summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{spec.Channels}ch {spec.Frequency} Hz {spec.LengthSeconds:F2}s ({spec.CompressionFormat}, {Path.GetFileName(audioFiles[0])})");
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "AudioClip",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: summary,
+                    operation: new BatchAudioClipEdit(serializedEntryName, item.PathID, spec));
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error staging AudioClip replacement in batch queue", ex);
+                StatusStripUpdate($"AudioClip batch staging failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Replace AudioClip Copy Failed", ex.Message);
+            }
+            return;
+        }
+
         var outputRoot = await PickExportFolderDialogAsync("Select destination folder for verified AudioClip edited copy (original file is never modified)");
         if (string.IsNullOrWhiteSpace(outputRoot))
             return;
@@ -379,6 +584,39 @@ public partial class MainWindow
             }));
         if (animFiles.Count == 0 || string.IsNullOrWhiteSpace(animFiles[0]))
             return;
+
+        var animChoice = await AskSaveNowOrQueueAsync(
+            "Replace AnimationClip Copy",
+            $"AnimationClip '{item.Name}' (PathID {item.PathID})",
+            $"Replace curves from '{Path.GetFileName(animFiles[0])}'");
+        if (animChoice == AssetEditDispatchChoice.Cancel)
+            return;
+
+        if (animChoice == AssetEditDispatchChoice.AddToBatchQueue)
+        {
+            try
+            {
+                var spec = await Task.Run(() => AnimationClipReplacementSpec.FromUnityAnimFile(animFiles[0]));
+                string summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{spec.TotalCurveCount} curve(s) ({Path.GetFileName(animFiles[0])})");
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "AnimationClip",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: summary,
+                    operation: new BatchAnimationClipEdit(serializedEntryName, item.PathID, spec));
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error staging AnimationClip replacement in batch queue", ex);
+                StatusStripUpdate($"AnimationClip batch staging failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Replace AnimationClip Copy Failed", ex.Message);
+            }
+            return;
+        }
 
         var outputRoot = await PickExportFolderDialogAsync("Select destination folder for verified AnimationClip edited copy (original file is never modified)");
         if (string.IsNullOrWhiteSpace(outputRoot))

@@ -1558,6 +1558,45 @@ public partial class MainWindow
             return;
         }
 
+        var meshChoice = await AskSaveNowOrQueueAsync(
+            "Reimport .glb / .gltf into Mesh Copy",
+            $"Mesh '{item.Name}' (PathID {item.PathID})",
+            $"Reimport mesh from '{Path.GetFileName(replacementFiles[0])}'");
+        if (meshChoice == AssetEditDispatchChoice.Cancel)
+        {
+            return;
+        }
+
+        if (meshChoice == AssetEditDispatchChoice.AddToBatchQueue)
+        {
+            try
+            {
+                var spec = await Task.Run(() => GltfMeshImporter.LoadFromFile(
+                    replacementFiles[0],
+                    meshIndex: 0,
+                    mergeAllMeshes: false,
+                    writeToStreamedResS: null));
+                string meshSummary = string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{spec.VertexCount:N0} verts, {spec.Indices.Length / 3:N0} tris, {spec.SubMeshes.Length} submesh(es) ({Path.GetFileName(replacementFiles[0])})");
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "Mesh",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: meshSummary,
+                    operation: new BatchMeshEdit(serializedEntryName, item.PathID, spec));
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error staging Mesh replacement in batch queue", ex);
+                StatusStripUpdate($"Mesh batch staging failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Reimport .glb / .gltf into Mesh Copy Failed", ex.Message);
+            }
+            return;
+        }
+
         var outputRoot = await PickExportFolderDialogAsync("Select destination folder for verified Mesh edited copy (original file is never modified)");
         if (string.IsNullOrWhiteSpace(outputRoot))
         {
@@ -1705,6 +1744,52 @@ public partial class MainWindow
             return;
         }
 
+        var textChoice = await AskSaveNowOrQueueAsync(
+            "Edit & Repack TextAsset Copy",
+            $"TextAsset '{item.Name}' (PathID {item.PathID})",
+            $"Replace payload from '{Path.GetFileName(replacementFiles[0])}'");
+        if (textChoice == AssetEditDispatchChoice.Cancel)
+        {
+            return;
+        }
+
+        if (textChoice == AssetEditDispatchChoice.AddToBatchQueue)
+        {
+            try
+            {
+                byte[] replacementBytes = await Task.Run(() =>
+                {
+                    using var fs = File.Open(replacementFiles[0], FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (fs.Length > GuiFeatureBridgeService.MaxTextAssetEditBytes)
+                    {
+                        throw new NotSupportedException("Replacement file must be at most 128 MiB.");
+                    }
+                    byte[] data = new byte[checked((int)fs.Length)];
+                    fs.ReadExactly(data);
+                    return data;
+                });
+
+                string textSummary = string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{replacementBytes.Length:N0} byte(s) ({Path.GetFileName(replacementFiles[0])})");
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "TextAsset",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: textSummary,
+                    operation: new BatchTextAssetEdit(serializedEntryName, item.PathID, replacementBytes));
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error staging TextAsset replacement in batch queue", ex);
+                StatusStripUpdate($"TextAsset batch staging failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Edit & Repack TextAsset Copy Failed", ex.Message);
+            }
+            return;
+        }
+
         var outputRoot = await PickExportFolderDialogAsync("Select destination folder for verified edited copy (original file is never modified)");
         if (string.IsNullOrWhiteSpace(outputRoot))
         {
@@ -1799,6 +1884,44 @@ public partial class MainWindow
             return;
         }
 
+        var texChoice = await AskSaveNowOrQueueAsync(
+            "Edit & Repack Texture2D Copy",
+            $"Texture2D '{item.Name}' (PathID {item.PathID})",
+            $"Replace image from '{Path.GetFileName(replacementFiles[0])}'");
+        if (texChoice == AssetEditDispatchChoice.Cancel)
+        {
+            return;
+        }
+
+        if (texChoice == AssetEditDispatchChoice.AddToBatchQueue)
+        {
+            try
+            {
+                var spec = await Task.Run(() => Texture2DImageLoader.LoadFromImageFile(
+                    replacementFiles[0],
+                    generateMipmaps: true,
+                    writeToStreamedResS: null));
+                string texSummary = string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{spec.Width}x{spec.Height} {spec.Format}, {spec.MipCount} mip(s) ({Path.GetFileName(replacementFiles[0])})");
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "Texture2D",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: texSummary,
+                    operation: new BatchTexture2DEdit(serializedEntryName, item.PathID, spec));
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error staging Texture2D replacement in batch queue", ex);
+                StatusStripUpdate($"Texture2D batch staging failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Edit & Repack Texture2D Copy Failed", ex.Message);
+            }
+            return;
+        }
+
         var outputRoot = await PickExportFolderDialogAsync("Select destination folder for verified Texture2D edited copy (original file is never modified)");
         if (string.IsNullOrWhiteSpace(outputRoot))
         {
@@ -1886,6 +2009,7 @@ public partial class MainWindow
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
         IReadOnlyList<MonoBehaviourFieldPatch>? patches = null;
+        TypeTree? externalTypeTreeForBatch = null;
         MonoBehaviour? resolvedMb = item.Asset as MonoBehaviour;
         if (resolvedMb == null)
         {
@@ -1894,7 +2018,13 @@ public partial class MainWindow
 
         if (resolvedMb != null)
         {
+            bool hasEmbeddedTypeTree = resolvedMb.serializedType?.m_Type?.m_Nodes is { Count: > 0 };
             var (typeTree, parsedValues) = await Task.Run(() => ResolveMonoBehaviourTypeTreeAndValuesForEditor(resolvedMb));
+            if (typeTree != null && !hasEmbeddedTypeTree)
+            {
+                externalTypeTreeForBatch = typeTree;
+            }
+
             if (typeTree != null && parsedValues != null)
             {
                 string scriptTitle = ResolveMonoBehaviourScriptTitle(resolvedMb, item, resolvedMb.assetsFile);
@@ -1916,12 +2046,29 @@ public partial class MainWindow
                     return;
                 }
 
-                if (editorVm.ConfirmedPatches == null || editorVm.ConfirmedPatches.Count == 0)
+                if (editorVm.Outcome == ViewModels.MonoBehaviourEditorDialogOutcome.Cancelled
+                    || editorVm.ConfirmedPatches == null
+                    || editorVm.ConfirmedPatches.Count == 0)
                 {
                     return;
                 }
 
                 patches = editorVm.ConfirmedPatches;
+                if (editorVm.Outcome == ViewModels.MonoBehaviourEditorDialogOutcome.AddToBatchQueue)
+                {
+                    string mbSummary = string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $"{patches.Count} field patch(es)");
+                    await EnqueueBatchEditAndNotifyAsync(
+                        sourcePath,
+                        serializedEntryName,
+                        assetType: "MonoBehaviour",
+                        assetName: item.Name,
+                        pathId: item.PathID,
+                        summary: mbSummary,
+                        operation: new BatchMonoBehaviourEdit(serializedEntryName, item.PathID, patches, externalTypeTreeForBatch));
+                    return;
+                }
             }
             else if (typeTree == null)
             {
@@ -1958,6 +2105,30 @@ public partial class MainWindow
                 Logger.Error("Error parsing MonoBehaviour patch file", ex);
                 StatusStripUpdate($"MonoBehaviour patch parse failed: {ex.Message}");
                 await ViewModel.DialogService.ShowErrorAsync("Edit & Repack MonoBehaviour Fields Failed", ex.Message);
+                return;
+            }
+
+            var mbChoice = await AskSaveNowOrQueueAsync(
+                "Edit & Repack MonoBehaviour Fields",
+                $"MonoBehaviour '{item.Name}' (PathID {item.PathID})",
+                $"{patches.Count} field patch(es) from '{Path.GetFileName(patchFiles[0])}'");
+            if (mbChoice == AssetEditDispatchChoice.Cancel)
+            {
+                return;
+            }
+            if (mbChoice == AssetEditDispatchChoice.AddToBatchQueue)
+            {
+                string mbSummary = string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{patches.Count} field patch(es)");
+                await EnqueueBatchEditAndNotifyAsync(
+                    sourcePath,
+                    serializedEntryName,
+                    assetType: "MonoBehaviour",
+                    assetName: item.Name,
+                    pathId: item.PathID,
+                    summary: mbSummary,
+                    operation: new BatchMonoBehaviourEdit(serializedEntryName, item.PathID, patches, externalTypeTreeForBatch));
                 return;
             }
         }

@@ -231,29 +231,82 @@ namespace AssetStudio.Avalonia.ViewModels
         public string Summary => Entry.Summary;
     }
 
-    public sealed class ModdingHubViewModel : ViewModelBase
+    public sealed class ModBatchQueueRowViewModel
+    {
+        public ModBatchQueueRowViewModel(ModBatchQueuedItem item, Action<string> removeAction, Func<bool> canRemove)
+        {
+            Item = item ?? throw new ArgumentNullException(nameof(item));
+            ArgumentNullException.ThrowIfNull(removeAction);
+            ArgumentNullException.ThrowIfNull(canRemove);
+
+            RemoveCommand = new RelayCommand(() => removeAction(Item.Id), canRemove);
+        }
+
+        public ModBatchQueuedItem Item { get; }
+
+        public string Id => Item.Id;
+
+        public string TimestampText => Item.QueuedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+        public string AssetType => Item.AssetType;
+
+        public string AssetName => string.IsNullOrWhiteSpace(Item.AssetName) ? $"#{Item.PathId}" : Item.AssetName;
+
+        public long PathId => Item.PathId;
+
+        public string PathIdText => Item.PathId.ToString(CultureInfo.InvariantCulture);
+
+        public string AssetNameAndPathId => $"{AssetName} (#{PathIdText})";
+
+        public string SourceFilePath => Item.SourceFilePath;
+
+        public string SourceFileName => string.IsNullOrWhiteSpace(Item.SourceFilePath)
+            ? "—"
+            : Path.GetFileName(Item.SourceFilePath);
+
+        public string SerializedEntryName => string.IsNullOrWhiteSpace(Item.SerializedEntryName)
+            ? "(auto / standalone)"
+            : Item.SerializedEntryName!;
+
+        public string ProjectRoot => Item.ProjectRoot ?? string.Empty;
+
+        public string CatalogPath => Item.CatalogPath ?? string.Empty;
+
+        public string Summary => Item.Summary;
+
+        public RelayCommand RemoveCommand { get; }
+    }
+
+    public sealed class ModdingHubViewModel : ViewModelBase, IDisposable
     {
         private readonly ModHistoryStore _store;
+        private readonly ModBatchQueueService _batchQueue;
         private readonly string _defaultBackupDirectory;
         private readonly List<ModInstallRowViewModel> _allModInstalls = new();
         private readonly List<ModAssetEditRowViewModel> _allAssetEdits = new();
+        private readonly List<ModBatchQueueRowViewModel> _allBatchQueueItems = new();
 
         private string _searchText = string.Empty;
         private bool _filterToCurrentProject;
         private int _selectedTabIndex;
+        private int _selectedCompressionModeIndex;
         private bool _isSafetyGuideExpanded = true;
         private bool _isBusy;
+        private bool _disposed;
         private string _summaryBadgeText = "0 active mod(s) · 0 restored · 0 verified asset edit(s)";
         private string _statusText = "Ready.";
         private ModInstallRowViewModel? _selectedModInstall;
         private ModAssetEditRowViewModel? _selectedAssetEdit;
+        private ModBatchQueueRowViewModel? _selectedBatchQueueItem;
 
         public ModdingHubViewModel(
             ModHistoryStore? historyStore = null,
             string? currentProjectRoot = null,
-            string? defaultBackupDirectory = null)
+            string? defaultBackupDirectory = null,
+            ModBatchQueueService? batchQueue = null)
         {
             _store = historyStore ?? ModHistoryStore.Default;
+            _batchQueue = batchQueue ?? ModBatchQueueService.Default;
             CurrentProjectRoot = NormalizeFolderPath(currentProjectRoot);
             _defaultBackupDirectory = string.IsNullOrWhiteSpace(defaultBackupDirectory)
                 ? Path.Combine(DecryptionHelper.GetUserDataDirectory(), "ModBackups")
@@ -261,6 +314,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             FilteredModInstalls = new ObservableCollection<ModInstallRowViewModel>();
             FilteredAssetEdits = new ObservableCollection<ModAssetEditRowViewModel>();
+            FilteredBatchQueueItems = new ObservableCollection<ModBatchQueueRowViewModel>();
             SelectedInstallFiles = new ObservableCollection<ModInstallFileRowViewModel>();
 
             ApplyModCommand = new AsyncRelayCommand(ApplyModAsync, () => !IsBusy);
@@ -290,9 +344,23 @@ namespace AssetStudio.Avalonia.ViewModels
                 RemoveSelectedEditFromHistoryAsync,
                 () => !IsBusy && SelectedAssetEdit != null);
 
+            ExecuteBatchQueueCommand = new AsyncRelayCommand(
+                ExecuteBatchQueueAsync,
+                () => !IsBusy && _allBatchQueueItems.Count > 0);
+            ExecuteBatchAndPackModCommand = new AsyncRelayCommand(
+                ExecuteBatchAndPackModAsync,
+                () => !IsBusy && _allBatchQueueItems.Count > 0);
+            RemoveSelectedQueueItemCommand = new RelayCommand(
+                RemoveSelectedQueueItem,
+                () => !IsBusy && SelectedBatchQueueItem != null);
+            ClearBatchQueueCommand = new AsyncRelayCommand(
+                ClearBatchQueueAsync,
+                () => !IsBusy && _allBatchQueueItems.Count > 0);
+
             RefreshCommand = new AsyncRelayCommand(RefreshAsync, () => !IsBusy);
             CloseCommand = new RelayCommand(() => RequestClose?.Invoke());
 
+            _batchQueue.QueueChanged += OnBatchQueueChanged;
             ReloadFromStore(preserveSelectedInstallId: null, preserveSelectedEditId: null);
         }
 
@@ -305,6 +373,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<string, string, Task>? ShowMessageAsync { get; set; }
         public Func<string, string, Task>? ShowErrorAsync { get; set; }
         public Action<string>? OpenFolderInShell { get; set; }
+        public Action<Action>? DispatchToUi { get; set; }
 
         public string DialogTitle => "Modding Hub & History";
 
@@ -318,15 +387,65 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public ObservableCollection<ModAssetEditRowViewModel> FilteredAssetEdits { get; }
 
+        public ObservableCollection<ModBatchQueueRowViewModel> FilteredBatchQueueItems { get; }
+
         public ObservableCollection<ModInstallFileRowViewModel> SelectedInstallFiles { get; }
+
+        public IReadOnlyList<string> CompressionModeOptions { get; } = new[]
+        {
+            "LZ4HC (Recommended)",
+            "LZ4 (Fast)",
+            "None (Uncompressed)"
+        };
+
+        public int SelectedCompressionModeIndex
+        {
+            get => _selectedCompressionModeIndex;
+            set
+            {
+                int clamped = Math.Clamp(value, 0, CompressionModeOptions.Count - 1);
+                if (SetProperty(ref _selectedCompressionModeIndex, clamped))
+                {
+                    OnPropertyChanged(nameof(SelectedCompressionMode));
+                }
+            }
+        }
+
+        public UnityFsCompressionMode SelectedCompressionMode => _selectedCompressionModeIndex switch
+        {
+            1 => UnityFsCompressionMode.Lz4,
+            2 => UnityFsCompressionMode.None,
+            _ => UnityFsCompressionMode.Lz4HC
+        };
 
         public bool HasSelectedModInstall => _selectedModInstall != null;
 
         public bool HasSelectedAssetEdit => _selectedAssetEdit != null;
 
+        public bool HasSelectedBatchQueueItem => _selectedBatchQueueItem != null;
+
         public bool HasNoModInstalls => FilteredModInstalls.Count == 0;
 
         public bool HasNoAssetEdits => FilteredAssetEdits.Count == 0;
+
+        public bool HasNoBatchQueueItems => FilteredBatchQueueItems.Count == 0;
+
+        public int BatchQueueCount => _allBatchQueueItems.Count;
+
+        public int BatchQueueFileCount => _allBatchQueueItems
+            .Select(static x => x.SourceFilePath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count();
+
+        public string BatchQueueTabHeader => BatchQueueCount > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"Batch Queue ({BatchQueueCount})")
+            : "Batch Queue";
+
+        public string BatchQueueGroupSummaryText => BatchQueueCount == 0
+            ? "Batch Queue is empty — use 'Add to Batch Queue' in any asset editor (Material, MonoBehaviour, Texture2D, Mesh, AudioClip, AnimationClip, TextAsset) to stage edits for single-pass repacking."
+            : string.Create(
+                CultureInfo.InvariantCulture,
+                $"{BatchQueueCount} queued edit(s) across {BatchQueueFileCount} bundle/asset file(s) — each file will be repacked & verified once.");
 
         public bool IsSafetyGuideExpanded
         {
@@ -339,11 +458,12 @@ namespace AssetStudio.Avalonia.ViewModels
             get => _selectedTabIndex;
             set
             {
-                int clamped = value == 1 ? 1 : 0;
+                int clamped = Math.Clamp(value, 0, 2);
                 if (SetProperty(ref _selectedTabIndex, clamped))
                 {
                     OnPropertyChanged(nameof(IsInstalledModsTab));
                     OnPropertyChanged(nameof(IsAssetEditsTab));
+                    OnPropertyChanged(nameof(IsBatchQueueTab));
                 }
             }
         }
@@ -351,6 +471,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool IsInstalledModsTab => _selectedTabIndex == 0;
 
         public bool IsAssetEditsTab => _selectedTabIndex == 1;
+
+        public bool IsBatchQueueTab => _selectedTabIndex == 2;
 
         public string SearchText
         {
@@ -428,6 +550,19 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public ModBatchQueueRowViewModel? SelectedBatchQueueItem
+        {
+            get => _selectedBatchQueueItem;
+            set
+            {
+                if (SetProperty(ref _selectedBatchQueueItem, value))
+                {
+                    OnPropertyChanged(nameof(HasSelectedBatchQueueItem));
+                    NotifyAllCommands();
+                }
+            }
+        }
+
         public AsyncRelayCommand ApplyModCommand { get; }
         public AsyncRelayCommand RestoreSelectedModCommand { get; }
         public AsyncRelayCommand VerifyAllInstallsCommand { get; }
@@ -439,8 +574,23 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand RemoveSelectedInstallFromHistoryCommand { get; }
         public RelayCommand OpenSelectedEditOutputFolderCommand { get; }
         public AsyncRelayCommand RemoveSelectedEditFromHistoryCommand { get; }
+        public AsyncRelayCommand ExecuteBatchQueueCommand { get; }
+        public AsyncRelayCommand ExecuteBatchAndPackModCommand { get; }
+        public RelayCommand RemoveSelectedQueueItemCommand { get; }
+        public AsyncRelayCommand ClearBatchQueueCommand { get; }
         public AsyncRelayCommand RefreshCommand { get; }
         public RelayCommand CloseCommand { get; }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _batchQueue.QueueChanged -= OnBatchQueueChanged;
+        }
 
         public void ReloadFromStore(string? preserveSelectedInstallId = null, string? preserveSelectedEditId = null)
         {
@@ -467,7 +617,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 _allAssetEdits.Add(new ModAssetEditRowViewModel(edit));
             }
 
-            RebuildFilteredCollections(preserveSelectedInstallId, preserveSelectedEditId);
+            RefreshBatchQueueBackingList();
+            RebuildFilteredCollections(preserveSelectedInstallId, preserveSelectedEditId, SelectedBatchQueueItem?.Id);
+            NotifyBatchQueueSummaryProperties();
             UpdateSummaryBadge();
             NotifyAllCommands();
         }
@@ -1006,7 +1158,245 @@ namespace AssetStudio.Avalonia.ViewModels
                 : "History entry was already removed.";
         }
 
-        private void RebuildFilteredCollections(string? preserveSelectedInstallId = null, string? preserveSelectedEditId = null)
+        private void OnBatchQueueChanged()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            void Apply()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                string? selectedQueueId = _selectedBatchQueueItem?.Id;
+                RefreshBatchQueueBackingList();
+                RebuildFilteredBatchQueue(selectedQueueId);
+                NotifyBatchQueueSummaryProperties();
+                UpdateSummaryBadge();
+                NotifyAllCommands();
+            }
+
+            var dispatch = DispatchToUi;
+            if (dispatch != null)
+            {
+                dispatch(Apply);
+            }
+            else
+            {
+                Apply();
+            }
+        }
+
+        private void RefreshBatchQueueBackingList()
+        {
+            _allBatchQueueItems.Clear();
+            foreach (var queued in _batchQueue.GetSnapshot())
+            {
+                _allBatchQueueItems.Add(new ModBatchQueueRowViewModel(queued, RemoveQueueItemById, () => !IsBusy));
+            }
+        }
+
+        private void RemoveQueueItemById(string id)
+        {
+            if (IsBusy || string.IsNullOrWhiteSpace(id))
+            {
+                return;
+            }
+
+            if (_batchQueue.Remove(id))
+            {
+                StatusText = $"Removed queued edit. {_batchQueue.Count} item(s) remaining in Batch Queue.";
+            }
+        }
+
+        private void RemoveSelectedQueueItem()
+        {
+            var selected = SelectedBatchQueueItem;
+            if (selected == null)
+            {
+                return;
+            }
+
+            RemoveQueueItemById(selected.Id);
+        }
+
+        private async Task ClearBatchQueueAsync()
+        {
+            int count = _batchQueue.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            if (ConfirmActionAsync != null)
+            {
+                bool confirmed = await ConfirmActionAsync(
+                    "Clear Batch Queue",
+                    $"Remove all {count} staged edit(s) from the Batch Queue?\n\nNo files on disk will be modified or deleted.");
+                if (!confirmed)
+                {
+                    return;
+                }
+            }
+
+            _batchQueue.Clear();
+            StatusText = "Cleared all staged edits from the Batch Queue.";
+        }
+
+        private async Task ExecuteBatchQueueAsync()
+        {
+            if (_batchQueue.Count == 0 || PickFolderAsync == null)
+            {
+                return;
+            }
+
+            string? outputRoot = await PickFolderAsync(
+                "Select destination folder for batch-repacked verified copies (original files are never modified)",
+                null);
+            if (string.IsNullOrWhiteSpace(outputRoot))
+            {
+                return;
+            }
+
+            var compression = SelectedCompressionMode;
+            IsBusy = true;
+            StatusText = $"Executing {_batchQueue.Count} queued edit(s) across {BatchQueueFileCount} file(s)...";
+            try
+            {
+                var result = await Task.Run(() => _batchQueue.ExecuteQueue(
+                    outputRootDirectory: outputRoot,
+                    compression: compression,
+                    clearQueueOnSuccess: true,
+                    alsoBuildModPackage: false,
+                    historyStore: _store));
+
+                ReloadFromStore(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
+
+                var sb = new StringBuilder();
+                sb.AppendLine($"Batch execution completed safely (original source files were not modified).");
+                sb.AppendLine();
+                sb.AppendLine($"Total edits applied: {result.TotalOperationsApplied}");
+                sb.AppendLine($"Files repacked (single pass per file): {result.TotalFilesRepacked}");
+                sb.AppendLine($"Output root: {result.OutputRootDirectory}");
+                sb.AppendLine();
+                foreach (var file in result.Files)
+                {
+                    string kind = file.IsUnityFsBundle ? $"UnityFS ({compression})" : "Standalone";
+                    string encNote = !string.IsNullOrWhiteSpace(file.ReEncryptedProfileId)
+                        ? $" [Re-encrypted: {file.ReEncryptedProfileId}]"
+                        : string.Empty;
+                    string catNote = file.CatalogUpdate != null
+                        ? $" [Catalog CRC 0x{file.CatalogUpdate.NewCrc32:X8}]"
+                        : string.Empty;
+                    sb.AppendLine($"- {Path.GetFileName(file.SourceFilePath)} ({kind}, {file.OperationCount} edit(s)){encNote}{catNote}");
+                    sb.AppendLine($"    Edited: {file.EditedFilePath}");
+                }
+
+                StatusText = $"Batch complete: applied {result.TotalOperationsApplied} edit(s) across {result.TotalFilesRepacked} file(s).";
+                await ShowMessageSafeAsync("Batch Queue Executed", sb.ToString().TrimEnd());
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Batch execution failed: {ex.Message}";
+                await ShowErrorSafeAsync("Batch Queue Execution Failed", ex.Message);
+            }
+            finally
+            {
+                IsBusy = false;
+            }
+        }
+
+        private async Task ExecuteBatchAndPackModAsync()
+        {
+            if (_batchQueue.Count == 0 || PickFolderAsync == null)
+            {
+                return;
+            }
+
+            string? suggestedGameRoot = HasCurrentProject
+                ? CurrentProjectRoot
+                : _allBatchQueueItems.Select(static x => x.ProjectRoot).FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p));
+
+            string? gameRoot = await PickFolderAsync(
+                "Step 1/2: Select ORIGINAL game folder (all queued source files must be inside this folder)",
+                suggestedGameRoot);
+            if (string.IsNullOrWhiteSpace(gameRoot))
+            {
+                return;
+            }
+
+            string? outputRoot = await PickFolderAsync(
+                "Step 2/2: Select output folder for verified copies and .asmod package",
+                null);
+            if (string.IsNullOrWhiteSpace(outputRoot))
+            {
+                return;
+            }
+
+            string folderName = Path.GetFileName(Path.TrimEndingDirectorySeparator(gameRoot));
+            if (string.IsNullOrWhiteSpace(folderName))
+            {
+                folderName = "batch_mod";
+            }
+
+            string modId = AssetExportHelper.FixFileName(folderName).ToLowerInvariant().Replace(' ', '-');
+            if (string.IsNullOrWhiteSpace(modId))
+            {
+                modId = "batch-mod";
+            }
+
+            var metadata = new ModPatchMetadata(
+                Id: $"{modId}-batch",
+                Name: $"{folderName} Batch Mod",
+                Version: "1.0.0",
+                Description: string.Create(CultureInfo.InvariantCulture, $"Generated from {_batchQueue.Count} batch-queued edit(s)."));
+
+            var compression = SelectedCompressionMode;
+            IsBusy = true;
+            StatusText = "Executing batch queue and building .asmod patch package...";
+            try
+            {
+                var result = await Task.Run(() => _batchQueue.ExecuteQueue(
+                    outputRootDirectory: outputRoot,
+                    compression: compression,
+                    clearQueueOnSuccess: true,
+                    alsoBuildModPackage: true,
+                    gameRootForModPackage: gameRoot,
+                    modPackageMetadata: metadata,
+                    historyStore: _store));
+
+                ReloadFromStore(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
+
+                var sb = new StringBuilder();
+                sb.AppendLine("Batch execution and .asmod packaging completed safely (original game files were not modified).");
+                sb.AppendLine();
+                sb.AppendLine($"Package: {result.CreatedModPackagePath}");
+                sb.AppendLine($"Total edits applied: {result.TotalOperationsApplied}");
+                sb.AppendLine($"Files repacked (single pass per file): {result.TotalFilesRepacked}");
+                sb.AppendLine($"Verified copies folder: {result.OutputRootDirectory}");
+
+                StatusText = $"Batch complete & created .asmod package: {result.CreatedModPackagePath}";
+                await ShowMessageSafeAsync("Batch Queue & .asmod Package Created", sb.ToString().TrimEnd());
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Batch & package failed: {ex.Message}";
+                await ShowErrorSafeAsync("Batch Queue & .asmod Package Failed", ex.Message);
+            }
+            finally
+            {
+                IsBusy = false;
+            }
+        }
+
+        private void RebuildFilteredCollections(
+            string? preserveSelectedInstallId = null,
+            string? preserveSelectedEditId = null,
+            string? preserveSelectedQueueItemId = null)
         {
             string? targetInstallId = preserveSelectedInstallId ?? _selectedModInstall?.InstallId;
             string? targetEditId = preserveSelectedEditId ?? _selectedAssetEdit?.Id;
@@ -1057,8 +1447,51 @@ namespace AssetStudio.Avalonia.ViewModels
                     ?? FilteredAssetEdits.FirstOrDefault()
                 : FilteredAssetEdits.FirstOrDefault();
 
+            RebuildFilteredBatchQueue(preserveSelectedQueueItemId);
+
             OnPropertyChanged(nameof(HasNoModInstalls));
             OnPropertyChanged(nameof(HasNoAssetEdits));
+        }
+
+        private void RebuildFilteredBatchQueue(string? preserveSelectedQueueItemId = null)
+        {
+            string? targetQueueId = preserveSelectedQueueItemId ?? _selectedBatchQueueItem?.Id;
+            string needle = _searchText.Trim();
+            bool restrictToProject = _filterToCurrentProject && HasCurrentProject;
+
+            FilteredBatchQueueItems.Clear();
+            foreach (var item in _allBatchQueueItems)
+            {
+                if (restrictToProject
+                    && !IsUnderOrEqualProjectRoot(item.ProjectRoot, CurrentProjectRoot)
+                    && !IsUnderOrEqualProjectRoot(item.SourceFilePath, CurrentProjectRoot))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(needle) && !MatchesQueueSearch(item, needle))
+                {
+                    continue;
+                }
+
+                FilteredBatchQueueItems.Add(item);
+            }
+
+            SelectedBatchQueueItem = !string.IsNullOrEmpty(targetQueueId)
+                ? FilteredBatchQueueItems.FirstOrDefault(q => string.Equals(q.Id, targetQueueId, StringComparison.OrdinalIgnoreCase))
+                    ?? FilteredBatchQueueItems.FirstOrDefault()
+                : FilteredBatchQueueItems.FirstOrDefault();
+
+            OnPropertyChanged(nameof(HasNoBatchQueueItems));
+        }
+
+        private void NotifyBatchQueueSummaryProperties()
+        {
+            OnPropertyChanged(nameof(BatchQueueCount));
+            OnPropertyChanged(nameof(BatchQueueFileCount));
+            OnPropertyChanged(nameof(BatchQueueTabHeader));
+            OnPropertyChanged(nameof(BatchQueueGroupSummaryText));
+            OnPropertyChanged(nameof(HasNoBatchQueueItems));
         }
 
         private void RebuildSelectedInstallFiles()
@@ -1080,9 +1513,15 @@ namespace AssetStudio.Avalonia.ViewModels
             int activeCount = _allModInstalls.Count(static r => r.IsActiveOnDisk);
             int restoredCount = _allModInstalls.Count(static r => r.IsRestoredOnDisk);
             int editCount = _allAssetEdits.Count;
-            SummaryBadgeText = string.Create(
-                CultureInfo.InvariantCulture,
-                $"{activeCount} active mod(s) · {restoredCount} restored · {editCount} verified asset edit(s)");
+            int queuedCount = _allBatchQueueItems.Count;
+
+            SummaryBadgeText = queuedCount > 0
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{activeCount} active mod(s) · {restoredCount} restored · {editCount} edit(s) · {queuedCount} queued")
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{activeCount} active mod(s) · {restoredCount} restored · {editCount} verified asset edit(s)");
         }
 
         private void NotifyAllCommands()
@@ -1098,7 +1537,15 @@ namespace AssetStudio.Avalonia.ViewModels
             RemoveSelectedInstallFromHistoryCommand.NotifyCanExecuteChanged();
             OpenSelectedEditOutputFolderCommand.NotifyCanExecuteChanged();
             RemoveSelectedEditFromHistoryCommand.NotifyCanExecuteChanged();
+            ExecuteBatchQueueCommand.NotifyCanExecuteChanged();
+            ExecuteBatchAndPackModCommand.NotifyCanExecuteChanged();
+            RemoveSelectedQueueItemCommand.NotifyCanExecuteChanged();
+            ClearBatchQueueCommand.NotifyCanExecuteChanged();
             RefreshCommand.NotifyCanExecuteChanged();
+            foreach (var row in _allBatchQueueItems)
+            {
+                row.RemoveCommand.NotifyCanExecuteChanged();
+            }
         }
 
         private Task ShowMessageSafeAsync(string title, string message)
@@ -1143,6 +1590,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 || edit.OutputFilePath.Contains(needle, StringComparison.OrdinalIgnoreCase)
                 || edit.ReEncryptedBadge.Contains(needle, StringComparison.OrdinalIgnoreCase)
                 || edit.Summary.Contains(needle, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool MatchesQueueSearch(ModBatchQueueRowViewModel item, string needle)
+        {
+            return item.AssetType.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || item.AssetName.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || item.PathIdText.Contains(needle, StringComparison.Ordinal)
+                || item.SourceFilePath.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || item.SerializedEntryName.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || item.ProjectRoot.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || item.Summary.Contains(needle, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsUnderOrEqualProjectRoot(string? candidatePath, string normalizedProjectRoot)

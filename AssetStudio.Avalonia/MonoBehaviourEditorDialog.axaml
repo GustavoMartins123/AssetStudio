@@ -195,6 +195,10 @@
                         Padding="10,6"
                         IsCancel="True"
                         Command="{Binding CancelCommand}" />
+                <Button Content="Add to Batch Queue"
+                        Padding="12,6"
+                        IsEnabled="{Binding CanSave}"
+                        Command="{Binding QueueCommand}" />
                 <Button Content="Save Verified Copy..."
                         Padding="14,6"
                         FontWeight="SemiBold"

@@ -440,6 +440,180 @@
                     </Grid>
                 </Grid>
             </TabItem>
+
+            <!-- Tab 3: Batch Queue -->
+            <TabItem Header="{Binding BatchQueueTabHeader}">
+                <Grid RowDefinitions="Auto,Auto,*" Margin="0,8,0,0" RowSpacing="8">
+                    <!-- Grouped Summary Info Bar -->
+                    <Border Grid.Row="0"
+                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4"
+                            Padding="10,7">
+                        <TextBlock Text="{Binding BatchQueueGroupSummaryText}"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   TextWrapping="Wrap" />
+                    </Border>
+
+                    <!-- Action Toolbar + Compression Selector -->
+                    <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                        <WrapPanel Grid.Column="0" Orientation="Horizontal">
+                            <Button Content="Execute Batch (Verified Copies)..."
+                                    Margin="0,0,8,4"
+                                    Padding="10,5"
+                                    FontWeight="SemiBold"
+                                    Command="{Binding ExecuteBatchQueueCommand}" />
+                            <Button Content="Execute &amp; Build .asmod Package..."
+                                    Margin="0,0,8,4"
+                                    Padding="10,5"
+                                    FontWeight="SemiBold"
+                                    Command="{Binding ExecuteBatchAndPackModCommand}" />
+                            <Button Content="Remove Selected"
+                                    Margin="0,0,8,4"
+                                    Padding="10,5"
+                                    Command="{Binding RemoveSelectedQueueItemCommand}" />
+                            <Button Content="Clear Queue"
+                                    Margin="0,0,0,4"
+                                    Padding="10,5"
+                                    Command="{Binding ClearBatchQueueCommand}" />
+                        </WrapPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <TextBlock Text="UnityFS Compression:"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                            <ComboBox ItemsSource="{Binding CompressionModeOptions}"
+                                      SelectedIndex="{Binding SelectedCompressionModeIndex, Mode=TwoWay}"
+                                      MinWidth="168"
+                                      VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Master / Detail Split -->
+                    <Grid Grid.Row="2" RowDefinitions="*,6,145">
+                        <Border Grid.Row="0"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4">
+                            <Grid RowDefinitions="Auto,*">
+                                <Border Grid.Row="0"
+                                        Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="0,0,0,1"
+                                        Padding="10,6">
+                                    <Grid ColumnDefinitions="105,190,155,155,*,74" ColumnSpacing="8">
+                                        <TextBlock Grid.Column="0" Text="Asset Type" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="1" Text="Asset &amp; PathID" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="2" Text="Source File" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="3" Text="Serialized Entry" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="4" Text="Summary" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="5" Text="Action" FontWeight="SemiBold" FontSize="11" />
+                                    </Grid>
+                                </Border>
+
+                                <Grid Grid.Row="1">
+                                    <ListBox ItemsSource="{Binding FilteredBatchQueueItems}"
+                                             SelectedItem="{Binding SelectedBatchQueueItem, Mode=TwoWay}"
+                                             Background="Transparent"
+                                             BorderThickness="0">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ModBatchQueueRowViewModel" x:CompileBindings="True">
+                                                <Grid ColumnDefinitions="105,190,155,155,*,74" ColumnSpacing="8" Margin="2,2">
+                                                    <TextBlock Grid.Column="0"
+                                                               Text="{Binding AssetType}"
+                                                               FontWeight="SemiBold"
+                                                               FontSize="11.5"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1"
+                                                               Text="{Binding AssetNameAndPathId}"
+                                                               FontSize="11.5"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding AssetNameAndPathId}"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="2"
+                                                               Text="{Binding SourceFileName}"
+                                                               FontSize="11.5"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding SourceFilePath}"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="3"
+                                                               Text="{Binding SerializedEntryName}"
+                                                               FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                               FontSize="11"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding SerializedEntryName}"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="4"
+                                                               Text="{Binding Summary}"
+                                                               FontSize="11.5"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding Summary}"
+                                                               VerticalAlignment="Center" />
+                                                    <Button Grid.Column="5"
+                                                            Content="Remove"
+                                                            Padding="8,3"
+                                                            FontSize="11"
+                                                            Command="{Binding RemoveCommand}"
+                                                            VerticalAlignment="Center" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+
+                                    <TextBlock Text="No queued edits match the current filter. Use 'Add to Batch Queue' in any asset editor to stage edits for single-pass repacking."
+                                               IsVisible="{Binding HasNoBatchQueueItems}"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               TextWrapping="Wrap"
+                                               Margin="16"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                </Grid>
+                            </Grid>
+                        </Border>
+
+                        <GridSplitter Grid.Row="1"
+                                      ResizeDirection="Rows"
+                                      Background="Transparent" />
+
+                        <Border Grid.Row="2"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="10,8"
+                                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}">
+                            <StackPanel Spacing="4" IsVisible="{Binding HasSelectedBatchQueueItem}">
+                                <TextBlock FontSize="12" FontWeight="SemiBold">
+                                    <Run Text="{Binding SelectedBatchQueueItem.AssetType}" />
+                                    <Run Text=" — " />
+                                    <Run Text="{Binding SelectedBatchQueueItem.AssetNameAndPathId}" />
+                                    <Run Text=" (Queued " />
+                                    <Run Text="{Binding SelectedBatchQueueItem.TimestampText}" />
+                                    <Run Text=")" />
+                                </TextBlock>
+                                <TextBlock FontSize="11.5" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding SelectedBatchQueueItem.SourceFilePath}">
+                                    <Run Text="Source File: " FontWeight="SemiBold" />
+                                    <Run Text="{Binding SelectedBatchQueueItem.SourceFilePath}" />
+                                </TextBlock>
+                                <TextBlock FontSize="11.5" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding SelectedBatchQueueItem.SerializedEntryName}">
+                                    <Run Text="Serialized Entry: " FontWeight="SemiBold" />
+                                    <Run Text="{Binding SelectedBatchQueueItem.SerializedEntryName}" />
+                                </TextBlock>
+                                <TextBlock FontSize="11.5"
+                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                           TextWrapping="Wrap">
+                                    <Run Text="Summary: " FontWeight="SemiBold" />
+                                    <Run Text="{Binding SelectedBatchQueueItem.Summary}" />
+                                </TextBlock>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </Grid>
+            </TabItem>
         </TabControl>
 
         <!-- Footer -->

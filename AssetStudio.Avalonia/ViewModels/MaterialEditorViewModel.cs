@@ -12,6 +12,13 @@ using UnityColor = AssetStudio.Color;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
+    public enum MaterialEditorDialogOutcome
+    {
+        Cancelled,
+        SaveImmediate,
+        AddToBatchQueue
+    }
+
     public readonly record struct PreviewRgbaColor(byte A, byte R, byte G, byte B)
     {
         public string ToArgbHex() =>
@@ -1643,6 +1650,7 @@ namespace AssetStudio.Avalonia.ViewModels
             AddTextureSlotCommand = new RelayCommand(AddTextureSlot, CanAddTextureSlot);
             AddKeywordCommand = new RelayCommand(AddKeyword, CanAddKeyword);
             ResetAllCommand = new RelayCommand(ResetAll, () => PendingChangeCount > 0 || HasValidationErrors);
+            QueueCommand = new RelayCommand(QueueAndClose, () => CanSave);
             SaveCommand = new RelayCommand(SaveAndClose, () => CanSave);
             CancelCommand = new RelayCommand(CancelAndClose);
 
@@ -1907,6 +1915,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public MaterialEditSpec? ConfirmedSpec { get; private set; }
 
+        public MaterialEditorDialogOutcome Outcome { get; private set; } = MaterialEditorDialogOutcome.Cancelled;
+
         public RelayCommand AddColorCommand { get; }
 
         public RelayCommand AddScalarCommand { get; }
@@ -1916,6 +1926,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand AddKeywordCommand { get; }
 
         public RelayCommand ResetAllCommand { get; }
+
+        public RelayCommand QueueCommand { get; }
 
         public RelayCommand SaveCommand { get; }
 
@@ -2785,12 +2797,26 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             OnPropertyChanged(nameof(CanSave));
+            QueueCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
             ResetAllCommand.NotifyCanExecuteChanged();
             AddColorCommand.NotifyCanExecuteChanged();
             AddScalarCommand.NotifyCanExecuteChanged();
             AddTextureSlotCommand.NotifyCanExecuteChanged();
             AddKeywordCommand.NotifyCanExecuteChanged();
+        }
+
+        private void QueueAndClose()
+        {
+            var spec = BuildEditSpec();
+            if (spec == null)
+            {
+                return;
+            }
+
+            ConfirmedSpec = spec;
+            Outcome = MaterialEditorDialogOutcome.AddToBatchQueue;
+            RequestClose?.Invoke(true);
         }
 
         private void SaveAndClose()
@@ -2802,12 +2828,14 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             ConfirmedSpec = spec;
+            Outcome = MaterialEditorDialogOutcome.SaveImmediate;
             RequestClose?.Invoke(true);
         }
 
         private void CancelAndClose()
         {
             ConfirmedSpec = null;
+            Outcome = MaterialEditorDialogOutcome.Cancelled;
             RequestClose?.Invoke(false);
         }
     }

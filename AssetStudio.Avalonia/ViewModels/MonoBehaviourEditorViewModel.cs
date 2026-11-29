@@ -13,6 +13,13 @@ using AssetStudio.Editing;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
+    public enum MonoBehaviourEditorDialogOutcome
+    {
+        Cancelled,
+        SaveImmediate,
+        AddToBatchQueue
+    }
+
     public sealed record MonoBehaviourExtractedField(
         string FieldPath,
         string FieldType,
@@ -386,6 +393,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             ResetAllCommand = new RelayCommand(ResetAll, () => PendingChangeCount > 0 || HasValidationErrors);
+            QueueCommand = new RelayCommand(QueueAndClose, () => CanSave);
             SaveCommand = new RelayCommand(SaveAndClose, () => CanSave);
             CancelCommand = new RelayCommand(CancelAndClose);
 
@@ -508,7 +516,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<MonoBehaviourFieldPatch>? ConfirmedPatches { get; private set; }
 
+        public MonoBehaviourEditorDialogOutcome Outcome { get; private set; } = MonoBehaviourEditorDialogOutcome.Cancelled;
+
         public RelayCommand ResetAllCommand { get; }
+
+        public RelayCommand QueueCommand { get; }
 
         public RelayCommand SaveCommand { get; }
 
@@ -756,8 +768,22 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             OnPropertyChanged(nameof(CanSave));
+            QueueCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
             ResetAllCommand.NotifyCanExecuteChanged();
+        }
+
+        private void QueueAndClose()
+        {
+            var patches = BuildPatches();
+            if (patches.Count == 0)
+            {
+                return;
+            }
+
+            ConfirmedPatches = patches;
+            Outcome = MonoBehaviourEditorDialogOutcome.AddToBatchQueue;
+            RequestClose?.Invoke(true);
         }
 
         private void SaveAndClose()
@@ -769,12 +795,14 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             ConfirmedPatches = patches;
+            Outcome = MonoBehaviourEditorDialogOutcome.SaveImmediate;
             RequestClose?.Invoke(true);
         }
 
         private void CancelAndClose()
         {
             ConfirmedPatches = null;
+            Outcome = MonoBehaviourEditorDialogOutcome.Cancelled;
             RequestClose?.Invoke(false);
         }
 

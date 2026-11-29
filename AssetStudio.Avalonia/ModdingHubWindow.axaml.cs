@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
@@ -31,6 +32,7 @@ public sealed partial class ModdingHubWindow : Window
         ViewModel.ShowMessageAsync = ShowMessageAsync;
         ViewModel.ShowErrorAsync = ShowErrorAsync;
         ViewModel.OpenFolderInShell = OpenFolderInShell;
+        ViewModel.DispatchToUi = action => Dispatcher.UIThread.Post(action);
         ViewModel.RequestClose += OnRequestClose;
     }
 
@@ -61,6 +63,8 @@ public sealed partial class ModdingHubWindow : Window
         ViewModel.ShowMessageAsync = null;
         ViewModel.ShowErrorAsync = null;
         ViewModel.OpenFolderInShell = null;
+        ViewModel.DispatchToUi = null;
+        ViewModel.Dispose();
         base.OnClosed(e);
     }
 

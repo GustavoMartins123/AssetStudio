@@ -1246,7 +1246,7 @@ namespace AssetStudio.Avalonia.Services
                 throw new ArgumentException("Destination directory is required.", nameof(destinationRootDirectory));
         }
 
-        private static bool ProbeIsUnityFsBundle(string fullSource)
+        internal static bool ProbeIsUnityFsBundle(string fullSource)
         {
             using var sourceStream = File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (sourceStream.Length > MaxTextAssetEditBytes)
@@ -1329,7 +1329,7 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
-        private static string? TryResolveReEncryptedProfileId(string fullSource, bool isBundle)
+        internal static string? TryResolveReEncryptedProfileId(string fullSource, bool isBundle)
         {
             if (!isBundle)
             {
@@ -1348,7 +1348,7 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
-        private static void TryRecordAssetEdit(
+        internal static void TryRecordAssetEdit(
             ModHistoryStore? historyStore,
             string? projectRoot,
             string assetType,
@@ -1394,7 +1394,7 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
-        private static void CopyExactBackup(string fullSource, string stagedBackup)
+        internal static void CopyExactBackup(string fullSource, string stagedBackup)
         {
             using var sourceStream = File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
             using var backupStream = new FileStream(stagedBackup, FileMode.CreateNew, FileAccess.Write, FileShare.None);
@@ -1402,7 +1402,7 @@ namespace AssetStudio.Avalonia.Services
             backupStream.Flush(flushToDisk: true);
         }
 
-        private static AddressablesCatalogUpdateResult? RelocateCatalogResult(AddressablesCatalogUpdateResult? staged, string finalOutputDir)
+        internal static AddressablesCatalogUpdateResult? RelocateCatalogResult(AddressablesCatalogUpdateResult? staged, string finalOutputDir)
         {
             if (staged == null) return null;
             string finalCat = Path.Combine(finalOutputDir, Path.GetFileName(staged.OutputCatalogPath));
@@ -1420,7 +1420,7 @@ namespace AssetStudio.Avalonia.Services
             return AllocateUniqueSubdirectory(rootDir, $"{prefix}_{safeBase}_{pathId.ToString(CultureInfo.InvariantCulture)}");
         }
 
-        private static string AllocateUniqueSubdirectory(string rootDir, string baseName)
+        internal static string AllocateUniqueSubdirectory(string rootDir, string baseName)
         {
             string candidate = Path.Combine(rootDir, baseName);
             if (!Directory.Exists(candidate) && !File.Exists(candidate))
