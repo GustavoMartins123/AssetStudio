@@ -1200,6 +1200,16 @@
                                     <CheckBox Content="Inactive" IsChecked="{Binding Scene3DPreview.ShowInactiveObjects, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,10,0" />
                                     <TextBlock Text="{Binding Scene3DPreview.CameraSpeedText}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,4,0" />
                                     <Slider Width="80" Minimum="0.5" Maximum="100" Value="{Binding Scene3DPreview.CameraMoveSpeed, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                    <ComboBox Width="122" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,8,0"
+                                              ItemsSource="{Binding Scene3DPreview.DisplayModeOptions}"
+                                              SelectedIndex="{Binding Scene3DPreview.SelectedDisplayModeIndex, Mode=TwoWay}"
+                                              ToolTip.Tip="Scene 3D display / diagnostic mode" />
+                                    <CheckBox Content="Scene Lights"
+                                              IsChecked="{Binding Scene3DPreview.UseSceneLights, Mode=TwoWay}"
+                                              ToolTip.Tip="{Binding Scene3DPreview.LightingSummaryText}"
+                                              Foreground="{DynamicResource AppOverlayTextBrush}"
+                                              FontSize="11"
+                                              Margin="0,0,8,0" />
                                     <Button Content="Reset Cam" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ResetCameraCommand}" Margin="0,0,4,0" />
                                     <Button Content="Close" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ExitSceneModeCommand}" />
                                 </WrapPanel>
@@ -1226,6 +1236,17 @@
                                         <TextBlock Text="{Binding Scene3DPreview.CameraPositionText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Grid>
+                                <Border CornerRadius="3"
+                                        Padding="6,2"
+                                        HorizontalAlignment="Left"
+                                        Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
+                                        IsVisible="{Binding Scene3DPreview.IsHeatmapModeActive}">
+                                    <TextBlock Text="{Binding Scene3DPreview.HeatmapLegendText}"
+                                               FontFamily="{StaticResource AppMonoFontFamily}"
+                                               FontSize="10"
+                                               Foreground="{DynamicResource AppOverlayTextBrush}"
+                                               VerticalAlignment="Center" />
+                                </Border>
                             </StackPanel>
                         </Border>
                         <!-- Full-Scene 3D Selected Object Inspector Bar -->
@@ -1269,6 +1290,26 @@
                                                VerticalAlignment="Center" />
                                 </WrapPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                    <Button Content="Edit Material..."
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            FontWeight="SemiBold"
+                                            IsEnabled="{Binding Scene3DPreview.CanInspectSelectedMaterial}"
+                                            ToolTip.Tip="Open Visual Material Editor (Save Copy or Add to Batch Queue) without closing the 3D scene"
+                                            Command="{Binding Scene3DPreview.EditSelectedMaterialCommand}" />
+                                    <Button Content="Dump"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Inspect object dump without closing the 3D scene"
+                                            Command="{Binding Scene3DPreview.InspectSelectedDumpCommand}" />
+                                    <Button Content="Refs"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Inspect asset references without closing the 3D scene"
+                                            Command="{Binding Scene3DPreview.InspectSelectedReferencesCommand}" />
                                     <Button Content="Hierarchy"
                                             Height="22"
                                             Padding="7,1"

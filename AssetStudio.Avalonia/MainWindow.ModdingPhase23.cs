@@ -186,7 +186,31 @@ public partial class MainWindow
             return;
         }
 
+        await EditMaterialAssetItemAsync(item);
+    }
+
+    internal async Task EditMaterialAssetItemAsync(AssetItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
         string? sourcePath = ResolveEditableSourceFilePath(item);
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            string? fallbackSfName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+            if (!string.IsNullOrWhiteSpace(fallbackSfName))
+            {
+                string? diskPath = ResolveSceneDependencyDiskPath(fallbackSfName);
+                if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                {
+                    sourcePath = diskPath;
+                }
+            }
+        }
+
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
             const string msg = "Could not locate the source file on disk for the selected Material.";
@@ -204,12 +228,18 @@ public partial class MainWindow
             resolvedMaterial = await Task.Run(() => ResolveAssetForPreview(item)) as Material;
         }
 
+        string materialDisplayName = !string.IsNullOrWhiteSpace(item.Name)
+            ? item.Name
+            : (!string.IsNullOrWhiteSpace(resolvedMaterial?.m_Name)
+                ? resolvedMaterial!.m_Name
+                : string.Create(CultureInfo.InvariantCulture, $"Material #{item.PathID}"));
+
         if (resolvedMaterial != null)
         {
             var availableTextures = CollectAvailableTextureChoicesForMaterial(
                 resolvedMaterial.assetsFile ?? item.SourceFile,
                 serializedEntryName);
-            var editorVm = new MaterialEditorViewModel(resolvedMaterial, availableTextures, item.Name);
+            var editorVm = new MaterialEditorViewModel(resolvedMaterial, availableTextures, materialDisplayName);
             var dialog = new MaterialEditorDialog(editorVm);
 
             if (IsVisible)
@@ -234,7 +264,7 @@ public partial class MainWindow
                     sourcePath,
                     serializedEntryName,
                     assetType: "Material",
-                    assetName: item.Name,
+                    assetName: materialDisplayName,
                     pathId: item.PathID,
                     summary: DescribeMaterialSpecSummary(spec),
                     operation: new BatchMaterialEdit(serializedEntryName, item.PathID, spec));
@@ -244,7 +274,7 @@ public partial class MainWindow
         else
         {
             var patchFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
-                title: $"Select Material patch JSON for '{item.Name}' (PathID {item.PathID})",
+                title: $"Select Material patch JSON for '{materialDisplayName}' (PathID {item.PathID})",
                 allowMultiple: false,
                 fileTypeFilters: new[]
                 {
@@ -268,7 +298,7 @@ public partial class MainWindow
 
             var choice = await AskSaveNowOrQueueAsync(
                 "Edit & Repack Material Properties",
-                $"Material '{item.Name}' (PathID {item.PathID})",
+                $"Material '{materialDisplayName}' (PathID {item.PathID})",
                 $"{DescribeMaterialSpecSummary(spec)} from '{Path.GetFileName(patchFiles[0])}'");
             if (choice == AssetEditDispatchChoice.Cancel)
             {
@@ -280,7 +310,7 @@ public partial class MainWindow
                     sourcePath,
                     serializedEntryName,
                     assetType: "Material",
-                    assetName: item.Name,
+                    assetName: materialDisplayName,
                     pathId: item.PathID,
                     summary: DescribeMaterialSpecSummary(spec),
                     operation: new BatchMaterialEdit(serializedEntryName, item.PathID, spec));
@@ -293,7 +323,7 @@ public partial class MainWindow
             return;
 
         SaveExportFolder(outputRoot);
-        StatusStripUpdate($"Editing Material '{item.Name}'...");
+        StatusStripUpdate($"Editing Material '{materialDisplayName}'...");
 
         try
         {
@@ -310,7 +340,7 @@ public partial class MainWindow
                 cancellationToken: CancellationToken.None,
                 historyStore: ModHistoryStore.Default,
                 projectRoot: projectRoot,
-                assetName: item.Name));
+                assetName: materialDisplayName));
 
             string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
             StatusStripUpdate($"Created verified Material {kind} copy: {result.EditedFilePath}");

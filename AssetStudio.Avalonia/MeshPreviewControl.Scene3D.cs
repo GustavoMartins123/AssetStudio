@@ -849,6 +849,7 @@ void main()
             lastReportedFilterCulled = -1;
 
             ApplySceneCameraFocus(snapshot, viewModel);
+            SyncScene3DSettingsFromViewModel();
 
             int loadId = ++scene3DLoadCounter;
             ++meshLoadCounter;
@@ -923,6 +924,7 @@ void main()
             lastReportedFilterCulled = -1;
 
             ApplySceneCameraFocus(snapshot, viewModel);
+            SyncScene3DSettingsFromViewModel();
 
             int loadId = ++scene3DLoadCounter;
             ++meshLoadCounter;
@@ -1118,6 +1120,11 @@ void main()
         {
             if (!isScene3DMode || activeSceneViewModel == null) return;
             sceneFreeCamera.MoveSpeed = (float)activeSceneViewModel.CameraMoveSpeed;
+            int modeIndex = Math.Clamp(activeSceneViewModel.SelectedDisplayModeIndex, 0, (int)Scene3DDisplayMode.ShadingHeatmap);
+            _scene3DDisplayMode = (Scene3DDisplayMode)modeIndex;
+            _scene3DUseSceneLights = activeSceneViewModel.UseSceneLights;
+            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(activeSceneSnapshot?.SceneLights, _scene3DUseSceneLights);
+            activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
             RequestNextFrameRendering();
         }
 

@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
@@ -12,6 +13,7 @@ namespace AssetStudio.Avalonia;
 public partial class MainWindow
 {
     private bool _scene3DPickingHooksWired;
+    private AssetItem? _scene3DInspectOverrideTarget;
 
     private void InitializeScene3DPickingHooks()
     {
@@ -29,6 +31,9 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.FocusInHierarchyRequested += OnScene3DFocusInHierarchyRequested;
         ViewModel.Scene3DPreview.InspectMeshRequested += OnScene3DInspectMeshRequested;
         ViewModel.Scene3DPreview.InspectMaterialRequested += OnScene3DInspectMaterialRequested;
+        ViewModel.Scene3DPreview.EditMaterialRequested += OnScene3DEditMaterialRequested;
+        ViewModel.Scene3DPreview.InspectDumpRequested += OnScene3DInspectDumpRequested;
+        ViewModel.Scene3DPreview.InspectReferencesRequested += OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared += OnScene3DSelectionCleared;
     }
 
@@ -48,6 +53,9 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.FocusInHierarchyRequested -= OnScene3DFocusInHierarchyRequested;
         ViewModel.Scene3DPreview.InspectMeshRequested -= OnScene3DInspectMeshRequested;
         ViewModel.Scene3DPreview.InspectMaterialRequested -= OnScene3DInspectMaterialRequested;
+        ViewModel.Scene3DPreview.EditMaterialRequested -= OnScene3DEditMaterialRequested;
+        ViewModel.Scene3DPreview.InspectDumpRequested -= OnScene3DInspectDumpRequested;
+        ViewModel.Scene3DPreview.InspectReferencesRequested -= OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared -= OnScene3DSelectionCleared;
     }
 
@@ -58,6 +66,7 @@ public partial class MainWindow
             return;
         }
 
+        _scene3DInspectOverrideTarget = null;
         ViewModel.Scene3DPreview.SelectPickedItem(hit);
         if (hit == null)
         {
@@ -81,6 +90,7 @@ public partial class MainWindow
             return;
         }
 
+        _scene3DInspectOverrideTarget = null;
         GLPreviewControl?.SetSelectedScene3DItemIndex(-1);
     }
 
@@ -204,6 +214,578 @@ public partial class MainWindow
         }
 
         _ = NavigateToReferencedAssetCommandHandlerAsync(reference);
+    }
+
+    private void OnScene3DEditMaterialRequested(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
+        _ = EditScene3DMaterialAsync(item);
+    }
+
+    private async Task EditScene3DMaterialAsync(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
+        var matDisplayName = string.IsNullOrWhiteSpace(item.MaterialName) ? item.Name : item.MaterialName;
+        StatusStripUpdate($"Resolving Material '{matDisplayName}'...");
+
+        var materialItem = await ResolveScene3DMaterialAssetItemAsync(item);
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        if (materialItem == null)
+        {
+            var msg = $"Could not locate Material '{matDisplayName}' in the loaded files, project index, or on disk for editing.";
+            StatusStripUpdate(msg);
+            await ViewModel.DialogService.ShowMessageAsync("Edit Material", msg);
+            return;
+        }
+
+        await EditMaterialAssetItemAsync(materialItem);
+    }
+
+    private void OnScene3DInspectDumpRequested(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
+        _ = InspectScene3DItemInRightTabAsync(item, targetTabIndex: 1);
+    }
+
+    private void OnScene3DInspectReferencesRequested(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
+        _ = InspectScene3DItemInRightTabAsync(item, targetTabIndex: 2);
+    }
+
+    private async Task InspectScene3DItemInRightTabAsync(Scene3DRenderItem item, int targetTabIndex)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
+        string tabLabel = targetTabIndex == 1 ? "Dump" : "References";
+        StatusStripUpdate($"Resolving '{item.Name}' for {tabLabel}...");
+
+        var resolvedTarget = await ResolveScene3DPickedAssetItemForInspectionAsync(item);
+        if (IsWindowClosingOrClosed || !ViewModel.Scene3DPreview.IsSceneModeActive)
+        {
+            return;
+        }
+
+        if (resolvedTarget == null)
+        {
+            StatusStripUpdate($"Could not resolve an inspectable asset for '{item.Name}'.");
+            return;
+        }
+
+        _scene3DInspectOverrideTarget = resolvedTarget;
+        if (RightTabControl != null && RightTabControl.SelectedIndex != targetTabIndex)
+        {
+            RightTabControl.SelectedIndex = targetTabIndex;
+        }
+        else if (targetTabIndex == 1)
+        {
+            await UpdateDumpForSelectedAsset();
+        }
+        else if (targetTabIndex == 2)
+        {
+            await UpdateReferencesForActiveSelectionAsync();
+        }
+
+        StatusStripUpdate($"Inspecting {tabLabel} for {resolvedTarget.DisplayType}: {resolvedTarget.Name} (return to Preview tab to resume 3D scene).");
+    }
+
+    internal async Task<AssetItem?> ResolveScene3DMaterialAssetItemAsync(Scene3DRenderItem item)
+    {
+        if (item == null || item.IsCollider)
+        {
+            return null;
+        }
+
+        string matName = string.IsNullOrWhiteSpace(item.MaterialName) ? item.Name : item.MaterialName;
+
+        var resolved = await ResolveScene3DAssetItemAsync(
+            item.MaterialSourceFileName,
+            item.MaterialPathId,
+            ClassIDType.Material,
+            matName);
+        if (resolved != null)
+        {
+            return resolved;
+        }
+
+        if (item.MaterialPathId != 0
+            && !string.IsNullOrWhiteSpace(item.SourceFileName)
+            && !string.Equals(item.SourceFileName, item.MaterialSourceFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            resolved = await ResolveScene3DAssetItemAsync(
+                item.SourceFileName,
+                item.MaterialPathId,
+                ClassIDType.Material,
+                matName);
+            if (resolved != null)
+            {
+                return resolved;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.MaterialName))
+        {
+            resolved = FindAssetItemByNameAndType(item.MaterialName, ClassIDType.Material, item.MaterialSourceFileName, item.SourceFileName);
+            if (resolved != null)
+            {
+                return resolved;
+            }
+        }
+
+        return null;
+    }
+
+    internal AssetItem? ResolveScene3DPickedAssetItemForInspection(Scene3DRenderItem item, bool preferScriptComponent = false)
+    {
+        if (item == null)
+        {
+            return null;
+        }
+
+        var goItem = ResolveScene3DAssetItem(
+            item.SourceFileName,
+            item.GameObjectPathId,
+            ClassIDType.GameObject,
+            item.Name);
+        if (goItem != null)
+        {
+            if (preferScriptComponent)
+            {
+                var attachedScript = TryResolveAttachedMonoBehaviourAssetItem(goItem);
+                if (attachedScript != null)
+                {
+                    return attachedScript;
+                }
+            }
+            return goItem;
+        }
+
+        if (!item.IsCollider)
+        {
+            var matItem = ResolveScene3DAssetItem(
+                item.MaterialSourceFileName,
+                item.MaterialPathId,
+                ClassIDType.Material,
+                string.IsNullOrWhiteSpace(item.MaterialName) ? item.Name : item.MaterialName);
+            if (matItem != null)
+            {
+                return matItem;
+            }
+
+            var meshItem = ResolveScene3DAssetItem(
+                item.MeshSourceFileName,
+                item.MeshPathId,
+                ClassIDType.Mesh,
+                item.Name);
+            if (meshItem != null)
+            {
+                return meshItem;
+            }
+        }
+
+        return null;
+    }
+
+    internal async Task<AssetItem?> ResolveScene3DPickedAssetItemForInspectionAsync(Scene3DRenderItem item, bool preferScriptComponent = false)
+    {
+        if (item == null)
+        {
+            return null;
+        }
+
+        var goItem = await ResolveScene3DAssetItemAsync(
+            item.SourceFileName,
+            item.GameObjectPathId,
+            ClassIDType.GameObject,
+            item.Name);
+        if (goItem != null)
+        {
+            if (preferScriptComponent)
+            {
+                var attachedScript = TryResolveAttachedMonoBehaviourAssetItem(goItem);
+                if (attachedScript != null)
+                {
+                    return attachedScript;
+                }
+            }
+            return goItem;
+        }
+
+        if (!item.IsCollider)
+        {
+            var matItem = await ResolveScene3DMaterialAssetItemAsync(item);
+            if (matItem != null)
+            {
+                return matItem;
+            }
+
+            var meshItem = await ResolveScene3DAssetItemAsync(
+                item.MeshSourceFileName,
+                item.MeshPathId,
+                ClassIDType.Mesh,
+                item.Name);
+            if (meshItem != null)
+            {
+                return meshItem;
+            }
+        }
+
+        return null;
+    }
+
+    internal AssetItem? ResolveScene3DAssetItem(
+        string? sourceFileName,
+        long pathId,
+        ClassIDType expectedType,
+        string? displayName)
+    {
+        string sfName = sourceFileName ?? string.Empty;
+        string fallbackName = displayName ?? string.Empty;
+
+        // 1. Already loaded in assetsManager.assetsFileList (zero I/O)
+        if (!string.IsNullOrWhiteSpace(sfName) && pathId != 0
+            && assetsManager.TryFindSerializedFile(sfName, null, out var loadedSf)
+            && loadedSf != null)
+        {
+            if (loadedSf.TryGetObject(pathId, out var loadedObj)
+                && loadedObj != null
+                && (expectedType == ClassIDType.UnknownType || loadedObj.type == expectedType))
+            {
+                return CreateAssetItemFromLoadedObject(loadedObj, fallbackName);
+            }
+
+            if (loadedSf.ObjectInfoDic != null
+                && loadedSf.ObjectInfoDic.TryGetValue(pathId, out var objInfo)
+                && objInfo != null
+                && (expectedType == ClassIDType.UnknownType || (ClassIDType)objInfo.classID == expectedType))
+            {
+                var handleFromLoaded = TryFindIndexedHandle(loadedSf.fileName, pathId)
+                    ?? new AssetHandle
+                    {
+                        SourceFile = loadedSf,
+                        SerializedFileName = loadedSf.fileName ?? sfName,
+                        OriginalPath = !string.IsNullOrWhiteSpace(loadedSf.originalPath)
+                            ? loadedSf.originalPath
+                            : (!string.IsNullOrWhiteSpace(loadedSf.fullName)
+                                ? loadedSf.fullName
+                                : (ResolveSceneDependencyDiskPath(loadedSf.fileName ?? sfName) ?? string.Empty)),
+                        PathID = pathId,
+                        ByteStart = objInfo.byteStart,
+                        ByteSize = objInfo.byteSize,
+                        Type = (ClassIDType)objInfo.classID,
+                        Name = fallbackName,
+                        UniqueID = $"{loadedSf.fileName ?? sfName}#{pathId}"
+                    };
+                handleFromLoaded.SourceFile ??= loadedSf;
+                return WrapHandleAsAssetItem(handleFromLoaded, fallbackName);
+            }
+        }
+
+        // 2. Indexed in assetsManager.ProjectIndex (works in Lazy Mode without loading files yet)
+        if (!string.IsNullOrWhiteSpace(sfName) && pathId != 0)
+        {
+            var indexedHandle = TryFindIndexedHandle(sfName, pathId);
+            if (indexedHandle != null
+                && (expectedType == ClassIDType.UnknownType || indexedHandle.Type == expectedType))
+            {
+                return WrapHandleAsAssetItem(indexedHandle, fallbackName);
+            }
+        }
+
+        // 3. Eager exportable asset list match by exact PathID (+ optional file name)
+        if (pathId != 0)
+        {
+            var eager = _eagerExportableAssets;
+            AssetItem? pathIdFallback = null;
+            for (int i = 0; i < eager.Count; i++)
+            {
+                var candidate = eager[i];
+                if (candidate.PathID != pathId)
+                {
+                    continue;
+                }
+                if (expectedType != ClassIDType.UnknownType && candidate.Type != expectedType)
+                {
+                    continue;
+                }
+
+                string candidateSf = candidate.SourceFile?.fileName ?? candidate.Handle?.SerializedFileName ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(sfName)
+                    || string.Equals(candidateSf, sfName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+                pathIdFallback ??= candidate;
+            }
+
+            if (pathIdFallback != null && string.IsNullOrWhiteSpace(sfName))
+            {
+                return pathIdFallback;
+            }
+        }
+
+        // 4. Fallback lookup by name and type when PathID is unavailable
+        if (pathId == 0 && !string.IsNullOrWhiteSpace(fallbackName) && expectedType != ClassIDType.UnknownType)
+        {
+            return FindAssetItemByNameAndType(fallbackName, expectedType, sfName, null);
+        }
+
+        return null;
+    }
+
+    internal async Task<AssetItem?> ResolveScene3DAssetItemAsync(
+        string? sourceFileName,
+        long pathId,
+        ClassIDType expectedType,
+        string? displayName)
+    {
+        var immediate = ResolveScene3DAssetItem(sourceFileName, pathId, expectedType, displayName);
+        if (immediate != null)
+        {
+            return immediate;
+        }
+
+        if (string.IsNullOrWhiteSpace(sourceFileName) || pathId == 0)
+        {
+            return null;
+        }
+
+        string? diskPath = ResolveSceneDependencyDiskPath(sourceFileName);
+        if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                RemovePendingFileFromProgressiveQueue(diskPath);
+                assetsManager.LoadFilesForPreview(diskPath);
+                assetsManager.WaitForAssetsFileLoaded(sourceFileName, 5000);
+            });
+        }
+        catch (Exception ex)
+        {
+            logger.Log(LoggerEvent.Warning, $"Failed to load Scene 3D dependency '{sourceFileName}' from '{diskPath}': {ex.Message}");
+            return null;
+        }
+
+        if (IsWindowClosingOrClosed)
+        {
+            return null;
+        }
+
+        return ResolveScene3DAssetItem(sourceFileName, pathId, expectedType, displayName);
+    }
+
+    private AssetHandle? TryFindIndexedHandle(string serializedFileName, long pathId)
+    {
+        if (string.IsNullOrWhiteSpace(serializedFileName) || pathId == 0)
+        {
+            return null;
+        }
+
+        if (assetsManager.TryFindIndexedAssetByFileNameAndPathId(
+            serializedFileName,
+            pathId,
+            out _,
+            out _,
+            out var indexedUniqueId,
+            out _)
+            && !string.IsNullOrWhiteSpace(indexedUniqueId))
+        {
+            return assetsManager.ProjectIndex.GetHandle(indexedUniqueId);
+        }
+
+        return null;
+    }
+
+    private AssetItem WrapHandleAsAssetItem(AssetHandle handle, string fallbackName)
+    {
+        if (handle.Tag is AssetItem existingItem)
+        {
+            if (string.IsNullOrWhiteSpace(existingItem.Name) && !string.IsNullOrWhiteSpace(fallbackName))
+            {
+                existingItem.Name = fallbackName;
+            }
+            return existingItem;
+        }
+
+        var item = new AssetItem(handle);
+        if (string.IsNullOrWhiteSpace(item.Name) && !string.IsNullOrWhiteSpace(fallbackName))
+        {
+            item.Name = fallbackName;
+        }
+        return item;
+    }
+
+    private AssetItem CreateAssetItemFromLoadedObject(AssetStudio.Object loadedObj, string fallbackName)
+    {
+        var sfName = loadedObj.assetsFile?.fileName ?? string.Empty;
+        var indexedHandle = TryFindIndexedHandle(sfName, loadedObj.m_PathID);
+        if (indexedHandle != null)
+        {
+            indexedHandle.SourceFile ??= loadedObj.assetsFile;
+            indexedHandle.RealObject ??= loadedObj;
+            var wrapped = WrapHandleAsAssetItem(indexedHandle, fallbackName);
+            wrapped.Asset = loadedObj;
+            wrapped.SourceFile ??= loadedObj.assetsFile;
+            return wrapped;
+        }
+
+        string resolvedName = loadedObj switch
+        {
+            GameObject go when !string.IsNullOrWhiteSpace(go.m_Name) => go.m_Name,
+            NamedObject named when !string.IsNullOrWhiteSpace(named.m_Name) => named.m_Name,
+            _ when !string.IsNullOrWhiteSpace(fallbackName) => fallbackName,
+            _ => loadedObj.type.ToString()
+        };
+
+        var item = new AssetItem(loadedObj)
+        {
+            Name = resolvedName,
+            UniqueID = !string.IsNullOrWhiteSpace(sfName)
+                ? $"{sfName}#{loadedObj.m_PathID}"
+                : loadedObj.m_PathID.ToString(CultureInfo.InvariantCulture)
+        };
+        return item;
+    }
+
+    private AssetItem? FindAssetItemByNameAndType(
+        string assetName,
+        ClassIDType expectedType,
+        string? primaryFileName,
+        string? secondaryFileName)
+    {
+        var eager = _eagerExportableAssets;
+        for (int i = 0; i < eager.Count; i++)
+        {
+            var candidate = eager[i];
+            if (candidate.Type == expectedType && string.Equals(candidate.Name, assetName, StringComparison.OrdinalIgnoreCase))
+            {
+                return candidate;
+            }
+        }
+
+        var loadedFiles = GetLoadedFilesSnapshot();
+        for (int i = 0; i < loadedFiles.Count; i++)
+        {
+            var sf = loadedFiles[i];
+            if (sf?.Objects == null)
+            {
+                continue;
+            }
+            for (int j = 0; j < sf.Objects.Count; j++)
+            {
+                var obj = sf.Objects[j];
+                if (obj == null || obj.type != expectedType)
+                {
+                    continue;
+                }
+                string? objName = obj switch
+                {
+                    GameObject go => go.m_Name,
+                    NamedObject named => named.m_Name,
+                    _ => null
+                };
+                if (!string.IsNullOrWhiteSpace(objName) && string.Equals(objName, assetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return CreateAssetItemFromLoadedObject(obj, assetName);
+                }
+            }
+        }
+
+        foreach (var fileCandidate in new[] { primaryFileName, secondaryFileName })
+        {
+            if (string.IsNullOrWhiteSpace(fileCandidate))
+            {
+                continue;
+            }
+
+            foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(fileCandidate))
+            {
+                if (handle.Type == expectedType && string.Equals(handle.Name, assetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return WrapHandleAsAssetItem(handle, assetName);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private AssetItem? TryResolveAttachedMonoBehaviourAssetItem(AssetItem gameObjectItem)
+    {
+        if (gameObjectItem.Asset is not GameObject go || go.m_Components == null)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < go.m_Components.Length; i++)
+        {
+            if (go.m_Components[i].TryGet(out var comp) && comp is MonoBehaviour mb)
+            {
+                return CreateAssetItemFromLoadedObject(mb, string.IsNullOrWhiteSpace(mb.m_Name) ? go.m_Name : mb.m_Name);
+            }
+        }
+
+        return null;
+    }
+
+    internal async Task<(AssetItem? AssetItem, bool IsScene3DTarget, Scene3DRenderItem? PickedItem)> ResolveInspectionTargetForRightTabAsync(bool preferScriptComponent)
+    {
+        if (ViewModel.Scene3DPreview.IsSceneModeActive && ViewModel.Scene3DPreview.SelectedItem != null)
+        {
+            var picked = ViewModel.Scene3DPreview.SelectedItem;
+            if (_scene3DInspectOverrideTarget != null)
+            {
+                var overrideTarget = _scene3DInspectOverrideTarget;
+                if (preferScriptComponent)
+                {
+                    var attachedScript = TryResolveAttachedMonoBehaviourAssetItem(overrideTarget);
+                    if (attachedScript != null)
+                    {
+                        return (attachedScript, true, picked);
+                    }
+                }
+                return (overrideTarget, true, picked);
+            }
+
+            if (AssetListDataGrid.SelectedItem is not AssetItem)
+            {
+                var resolved = await ResolveScene3DPickedAssetItemForInspectionAsync(picked, preferScriptComponent);
+                if (resolved != null)
+                {
+                    return (resolved, true, picked);
+                }
+            }
+        }
+
+        return (AssetListDataGrid.SelectedItem as AssetItem, false, null);
     }
 
     private AssetReferenceItem? BuildAssetReferenceForScene3DTarget(

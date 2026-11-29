@@ -68,6 +68,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private int _culledByFilterCount;
     private string _cameraPositionText = "Pos: (0.0, 0.0, 0.0)";
     private string _shadingSummaryText = string.Empty;
+    private int _selectedDisplayModeIndex;
+    private bool _useSceneLights = true;
+    private string _lightingSummaryText = "Lighting: Studio";
     private Scene3DPreviewSnapshot? _currentSnapshot;
     private Scene3DRenderItem? _selectedItem;
     private string _selectedItemName = string.Empty;
@@ -122,6 +125,33 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 }
             },
             () => CanInspectSelectedMaterial);
+        EditSelectedMaterialCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null && CanInspectSelectedMaterial)
+                {
+                    EditMaterialRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanInspectSelectedMaterial);
+        InspectSelectedDumpCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null)
+                {
+                    InspectDumpRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => HasSelectedItem);
+        InspectSelectedReferencesCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null)
+                {
+                    InspectReferencesRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => HasSelectedItem);
         ClearSelectionCommand = new RelayCommand(
             () => ClearSelectionCore(raiseClearedEvent: true),
             () => HasSelectedItem);
@@ -134,9 +164,21 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? FocusInHierarchyRequested;
     public event Action<Scene3DRenderItem>? InspectMeshRequested;
     public event Action<Scene3DRenderItem>? InspectMaterialRequested;
+    public event Action<Scene3DRenderItem>? EditMaterialRequested;
+    public event Action<Scene3DRenderItem>? InspectDumpRequested;
+    public event Action<Scene3DRenderItem>? InspectReferencesRequested;
     public event Action? SelectionCleared;
 
     public BulkObservableCollection<SceneLayerFilterItem> LayerFilters { get; }
+
+    public IReadOnlyList<string> DisplayModeOptions { get; } = new[]
+    {
+        "Lit PBR",
+        "Albedo Only",
+        "Wireframe",
+        "Normals",
+        "Shading Heatmap"
+    };
 
     public ICommand ResetCameraCommand { get; }
     public ICommand SelectAllLayersCommand { get; }
@@ -146,6 +188,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public RelayCommand FocusSelectedInHierarchyCommand { get; }
     public RelayCommand InspectSelectedMeshCommand { get; }
     public RelayCommand InspectSelectedMaterialCommand { get; }
+    public RelayCommand EditSelectedMaterialCommand { get; }
+    public RelayCommand InspectSelectedDumpCommand { get; }
+    public RelayCommand InspectSelectedReferencesCommand { get; }
     public RelayCommand ClearSelectionCommand { get; }
 
     public Scene3DPreviewSnapshot? CurrentSnapshot => _currentSnapshot;
@@ -404,6 +449,47 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public bool HasShadingSummary => !string.IsNullOrEmpty(_shadingSummaryText);
 
+    public int SelectedDisplayModeIndex
+    {
+        get => _selectedDisplayModeIndex;
+        set
+        {
+            var clamped = Math.Clamp(value, 0, DisplayModeOptions.Count - 1);
+            if (SetProperty(ref _selectedDisplayModeIndex, clamped))
+            {
+                OnPropertyChanged(nameof(IsHeatmapModeActive));
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool IsHeatmapModeActive => _selectedDisplayModeIndex == 4;
+
+    public string HeatmapLegendText => "Heatmap: Green=PBR · Cyan=Toon · Amber=Unlit · Magenta=Fallback";
+
+    public bool UseSceneLights
+    {
+        get => _useSceneLights;
+        set
+        {
+            if (SetProperty(ref _useSceneLights, value))
+            {
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public string LightingSummaryText
+    {
+        get => _lightingSummaryText;
+        private set => SetProperty(ref _lightingSummaryText, value);
+    }
+
+    public void UpdateLightingSummary(string summaryText)
+    {
+        LightingSummaryText = string.IsNullOrWhiteSpace(summaryText) ? "Lighting: Studio" : summaryText.Trim();
+    }
+
     public Scene3DRenderItem? SelectedItem
     {
         get => _selectedItem;
@@ -418,6 +504,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 FocusSelectedInHierarchyCommand.NotifyCanExecuteChanged();
                 InspectSelectedMeshCommand.NotifyCanExecuteChanged();
                 InspectSelectedMaterialCommand.NotifyCanExecuteChanged();
+                EditSelectedMaterialCommand.NotifyCanExecuteChanged();
+                InspectSelectedDumpCommand.NotifyCanExecuteChanged();
+                InspectSelectedReferencesCommand.NotifyCanExecuteChanged();
                 ClearSelectionCommand.NotifyCanExecuteChanged();
             }
         }
@@ -601,6 +690,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         _currentSnapshot = null;
         SceneTitle = string.Empty;
         ShadingSummaryText = string.Empty;
+        LightingSummaryText = "Lighting: Studio";
         TotalItemCount = 0;
         VisibleItemCount = 0;
         CulledByFrustumCount = 0;

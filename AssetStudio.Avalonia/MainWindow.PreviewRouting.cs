@@ -1,8 +1,10 @@
 using Avalonia.Controls;
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -94,6 +96,7 @@ public partial class MainWindow : Window
         if (isRefreshingFilterList) return;
 
         PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
+        _scene3DInspectOverrideTarget = null;
         var selectedItem = sender is DataGrid grid ? grid.SelectedItem : AssetListDataGrid.SelectedItem;
         if (selectedItem is AssetItem assetItem)
         {
@@ -110,11 +113,11 @@ public partial class MainWindow : Window
             }
             else if (RightTabControl.SelectedIndex == 2)
             {
-                await UpdateReferencesForSelectedAssetAsync();
+                await UpdateReferencesForActiveSelectionAsync();
             }
             else if (RightTabControl.SelectedIndex == 3)
             {
-                await UpdateScriptForSelectedAssetAsync();
+                await UpdateScriptForActiveSelectionAsync();
             }
             UpdatePreloadWindow(assetItem);
             QueuePreviewAsset(assetItem);
@@ -129,7 +132,12 @@ public partial class MainWindow : Window
             PreviewSession.ClearReferences();
             PreviewSession.ClearScript();
             CancelPendingPreview();
-            ClearPreview("Preview Panel");
+            if (!ViewModel.Scene3DPreview.IsSceneModeActive
+                && !ViewModel.Scene3DPreview.IsLoading
+                && !ViewModel.Live2DPreview.IsActive)
+            {
+                ClearPreview("Preview Panel");
+            }
             lock (preloaderLock)
             {
                 preloaderCts?.Cancel();
@@ -166,7 +174,7 @@ public partial class MainWindow : Window
                 }
                 CancelPendingPreview();
                 GLPreviewControl?.SuspendForHiddenTab();
-                await UpdateReferencesForSelectedAssetAsync();
+                await UpdateReferencesForActiveSelectionAsync();
             }
             else if (RightTabControl.SelectedIndex == 3)
             {
@@ -179,7 +187,7 @@ public partial class MainWindow : Window
                 }
                 CancelPendingPreview();
                 GLPreviewControl?.SuspendForHiddenTab();
-                await UpdateScriptForSelectedAssetAsync();
+                await UpdateScriptForActiveSelectionAsync();
             }
             else if (RightTabControl.SelectedIndex == 0)
             {
@@ -190,6 +198,45 @@ public partial class MainWindow : Window
                 if (_suppressNextRightTabSelectionPreview)
                 {
                     _suppressNextRightTabSelectionPreview = false;
+                    return;
+                }
+
+                if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
+                {
+                    TextPreviewBox.IsVisible = false;
+                    PreviewLabel.IsVisible = false;
+                    if (ImagePreviewBox != null)
+                    {
+                        ImagePreviewBox.IsVisible = false;
+                    }
+                    if (TextureGLPreview != null)
+                    {
+                        TextureGLPreview.IsVisible = false;
+                    }
+                    if (GLPreviewControl != null)
+                    {
+                        GLPreviewControl.IsVisible = true;
+                        GLPreviewControl.ResumeAfterHiddenTab();
+                    }
+                    return;
+                }
+
+                if (ViewModel.Live2DPreview.IsActive)
+                {
+                    TextPreviewBox.IsVisible = false;
+                    PreviewLabel.IsVisible = false;
+                    if (ImagePreviewBox != null)
+                    {
+                        ImagePreviewBox.IsVisible = false;
+                    }
+                    if (TextureGLPreview != null)
+                    {
+                        TextureGLPreview.IsVisible = false;
+                    }
+                    if (GLPreviewControl != null)
+                    {
+                        GLPreviewControl.IsVisible = false;
+                    }
                     return;
                 }
 
@@ -220,6 +267,13 @@ public partial class MainWindow : Window
     {
         if (AssetListDataGrid.SelectedItem is not AssetItem assetItem)
         {
+            if (ViewModel.Scene3DPreview.IsSceneModeActive
+                || ViewModel.Scene3DPreview.IsLoading
+                || ViewModel.Live2DPreview.IsActive)
+            {
+                return;
+            }
+
             ClearPreview("Preview Panel");
             return;
         }
@@ -323,9 +377,119 @@ public partial class MainWindow : Window
         textBox.Text = TruncatePreviewText(text, fallbackText);
     }
 
+    private bool IsInspectionTargetStillCurrent(AssetItem assetItem, bool isScene3DTarget, Scene3DRenderItem? pickedItemSnapshot)
+    {
+        if (isScene3DTarget)
+        {
+            return ViewModel.Scene3DPreview.IsSceneModeActive
+                && ReferenceEquals(ViewModel.Scene3DPreview.SelectedItem, pickedItemSnapshot);
+        }
+
+        return ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem);
+    }
+
+    private async Task UpdateReferencesForActiveSelectionAsync()
+    {
+        var (target, isScene3DTarget, pickedItemSnapshot) = await ResolveInspectionTargetForRightTabAsync(preferScriptComponent: false);
+        if (isScene3DTarget && target != null)
+        {
+            await UpdateReferencesForScene3DAssetItemAsync(target, pickedItemSnapshot);
+            return;
+        }
+
+        await UpdateReferencesForSelectedAssetAsync();
+    }
+
+    private async Task UpdateReferencesForScene3DAssetItemAsync(AssetItem assetItem, Scene3DRenderItem? pickedItemSnapshot)
+    {
+        var token = PreviewSession.BeginReferencesRequest(out var requestId, assetItem);
+        PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
+
+        var filesSnapshot = GetLoadedFilesSnapshot();
+        var isLazy = assetsManager.LazyLoading;
+        var scanResultSnapshot = currentScanResult;
+        var folderPath = GetCurrentCacheFolderPath();
+
+        try
+        {
+            var snapshot = await Task.Run(() =>
+            {
+                token.ThrowIfCancellationRequested();
+
+                AssetStudio.Object? resolvedObj = assetItem.Asset;
+                if (resolvedObj == null && isLazy && assetItem.Handle != null)
+                {
+                    if (assetItem.Handle.RealObject != null)
+                    {
+                        resolvedObj = assetItem.Handle.RealObject;
+                    }
+                    else
+                    {
+                        EnsureLazyAssetReadyForPreview(assetItem);
+                        resolvedObj = assetItem.Asset;
+                    }
+                }
+
+                token.ThrowIfCancellationRequested();
+
+                Action<string, List<AssetReferenceItem>, List<AssetReferenceItem>, int>? semanticLoader = null;
+                if (scanResultSnapshot != null && !string.IsNullOrWhiteSpace(folderPath))
+                {
+                    var signature = _sqliteCache.GetFolderSignature(scanResultSnapshot);
+                    semanticLoader = (uid, usedByOut, usesOut, limit) =>
+                        _sqliteCache.LoadAssetReferencesFromSemanticCache(folderPath, signature, uid, usedByOut, usesOut, limit);
+                }
+
+                var context = new AssetReferencesQueryContext
+                {
+                    LoadedFiles = filesSnapshot,
+                    ProjectIndex = assetsManager.ProjectIndex,
+                    SemanticCacheLoader = semanticLoader,
+                    MaxItemsPerDirection = 500
+                };
+
+                return AssetReferencesService.BuildReferences(assetItem, resolvedObj, context, token);
+            }, token);
+
+            if (token.IsCancellationRequested
+                || !PreviewSession.IsReferencesRequestCurrent(requestId, token)
+                || !IsInspectionTargetStillCurrent(assetItem, isScene3DTarget: true, pickedItemSnapshot))
+            {
+                return;
+            }
+
+            PreviewSession.CompleteReferencesRequest(requestId, snapshot);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.Log(LoggerEvent.Warning, $"Failed to build references for Scene 3D object {assetItem.Name}: {ex.Message}");
+            if (PreviewSession.IsReferencesRequestCurrent(requestId, token)
+                && IsInspectionTargetStillCurrent(assetItem, isScene3DTarget: true, pickedItemSnapshot))
+            {
+                PreviewSession.FailReferencesRequest(requestId, ex.Message);
+            }
+        }
+    }
+
+    private async Task UpdateScriptForActiveSelectionAsync()
+    {
+        var (target, isScene3DTarget, _) = await ResolveInspectionTargetForRightTabAsync(preferScriptComponent: true);
+        if (isScene3DTarget && target != null)
+        {
+            await UpdateScriptForSelectedAssetAsync(overrideAsset: target);
+            return;
+        }
+
+        await UpdateScriptForSelectedAssetAsync();
+    }
+
     private async Task UpdateDumpForSelectedAsset()
     {
-        if (AssetListDataGrid.SelectedItem is not AssetItem assetItem)
+        var (assetItem, isScene3DTarget, pickedItemSnapshot) = await ResolveInspectionTargetForRightTabAsync(preferScriptComponent: false);
+        if (assetItem == null)
         {
             PreviewSession.CancelPendingDump();
             PreviewSession.DumpTextContent = string.Empty;
@@ -355,7 +519,7 @@ public partial class MainWindow : Window
 
             if (token.IsCancellationRequested
                 || !_dumpRequestCoordinator.IsCurrent(requestId)
-                || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                || !IsInspectionTargetStillCurrent(assetItem, isScene3DTarget, pickedItemSnapshot))
             {
                 return;
             }
@@ -370,7 +534,7 @@ public partial class MainWindow : Window
             var truncatedDump = await Task.Run(() => TruncatePreviewText(dump, "No Dump Available"), token);
             if (token.IsCancellationRequested
                 || !_dumpRequestCoordinator.IsCurrent(requestId)
-                || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                || !IsInspectionTargetStillCurrent(assetItem, isScene3DTarget, pickedItemSnapshot))
             {
                 return;
             }
@@ -382,7 +546,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             if (!_dumpRequestCoordinator.IsCurrent(requestId)
-                || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                || !IsInspectionTargetStillCurrent(assetItem, isScene3DTarget, pickedItemSnapshot))
             {
                 return;
             }
