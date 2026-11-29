@@ -29,6 +29,8 @@ public sealed class SceneGlbExportOptions
 {
     public required string OutputPath { get; init; }
     public bool RelativeManifestPaths { get; init; }
+    public IReadOnlyList<Material> SelectedMaterials { get; init; } = [];
+    public IReadOnlyList<Texture2D> SelectedTextures { get; init; } = [];
     public string SceneName { get; init; } = "Scene";
     public string ScenePath { get; init; } = string.Empty;
     public int BuildIndex { get; init; } = -1;
@@ -1205,6 +1207,7 @@ public class SceneGlbExporter
                 materialResolver: trackedMaterialResolver,
                 skipDisabledRenderers: options.SkipDisabledRenderers,
                 sceneOptions: conversionOptions);
+            converted.IncludeSelectedAssets(options.SelectedMaterials, options.SelectedTextures, cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
             progressCallback?.Invoke(85, 100, $"Writing {Path.GetFileName(fullOutputPath)} with glTF instancing...");

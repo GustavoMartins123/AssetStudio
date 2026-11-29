@@ -343,6 +343,7 @@ namespace AssetStudio
 
     public class ImportedTexture
     {
+        public bool ExplicitlySelected { get; set; }
         public string Name { get; set; }
         public byte[]? Data { get; set; }
 

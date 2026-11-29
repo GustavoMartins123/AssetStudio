@@ -567,7 +567,7 @@ public class CombatActor : MonoBehaviour // TypeDefIndex: 101
 
             // Drop a native/corrupted fake DLL alongside a real managed assembly with missing external refs
             File.WriteAllBytes(Path.Combine(managedDir, "CorruptedNative.dll"), new byte[] { 0x4D, 0x5A, 0x00, 0xFF, 0x10, 0x20 });
-            File.Copy(typeof(AssetStudio.Avalonia.Services.Scripting.UnityProjectGuidUtility).Assembly.Location, Path.Combine(managedDir, "AssetStudio.Avalonia.dll"));
+            File.Copy(typeof(CSharpProjectExporterService).Assembly.Location, Path.Combine(managedDir, "AssetStudio.Avalonia.dll"));
 
             var outDir = Path.Combine(tempRoot, "OutPartial");
             var exporter = new CSharpProjectExporterService();

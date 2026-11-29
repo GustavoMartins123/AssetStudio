@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using System.Diagnostics;
+using System.Threading.Tasks;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
@@ -101,9 +103,24 @@ public sealed class CliObjectExportTests : IDisposable
     [Theory]
     [InlineData("prefab")]
     [InlineData("unitypackage")]
-    public void PrefabExportIncludesHierarchyAndReferences(string mode)
+    public async Task CliExecutableExportsPrefabWithHierarchyAndReferences(string mode)
     {
-        Export(mode, Root);
+        var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory,
+            OperatingSystem.IsWindows() ? "AssetStudio.CLI.exe" : "AssetStudio.CLI"))
+        {
+            UseShellExecute = false,
+            RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "export-object", Fixture, mode, "--file", Cab, "--path-id", Root,
+            "--material", Cab, "6870802820410144989", "--texture", Cab, "364381391042425936",
+            "--dependency", Cab, "--output", Output, "--no-local-profiles", "--no-decompression-cache" })
+            start.ArgumentList.Add(arg);
+        using var process = Process.Start(start)!;
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
+        Assert.Single(Directory.GetFiles(Output, "tex_npot.png", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(Output, "*Font*Material*.mat", SearchOption.AllDirectories));
         var prefab = Directory.GetFiles(Output, "*.prefab", SearchOption.AllDirectories).Single();
         Assert.Contains("FixtureRoot", File.ReadAllText(prefab));
         Assert.True(File.Exists(prefab + ".meta"));
@@ -113,7 +130,54 @@ public sealed class CliObjectExportTests : IDisposable
             var package = UnityPackageExporterService.InspectUnityPackage(Path.Combine(Output, "prefab.unitypackage"));
             Assert.True(package.IsValid, package.ErrorMessage);
             Assert.Contains(package.Pathnames, p => p.EndsWith(".prefab", StringComparison.Ordinal));
+            Assert.Contains(package.Pathnames, p => p.EndsWith("tex_npot.png", StringComparison.Ordinal));
         }
+    }
+
+    [Theory]
+    [InlineData("scene-glb")]
+    [InlineData("merge-glb")]
+    [InlineData("split-glb")]
+    public void ExplicitSceneAssetsAreEmbeddedInGlb(string mode)
+    {
+        Export(mode, Root, "--material", Cab, "6870802820410144989", "--texture", Cab, "364381391042425936",
+            "--dependency", Cab);
+        var glb = File.ReadAllBytes(Directory.GetFiles(Output, "*.glb").Single());
+        using var json = JsonDocument.Parse(glb.AsMemory(20, BinaryPrimitives.ReadInt32LittleEndian(glb.AsSpan(12))));
+        Assert.Contains(json.RootElement.GetProperty("materials").EnumerateArray(), m => m.GetProperty("name").GetString() == "Font Material");
+        Assert.Contains(json.RootElement.GetProperty("images").EnumerateArray(), i =>
+            i.GetProperty("name").GetString() == "tex_npot" && i.TryGetProperty("bufferView", out _));
+    }
+
+    [Fact]
+    public void AdditionalSerializedFileAppearsInSceneManifest()
+    {
+        const string dependency = "another.assets";
+        var inputs = Directory.CreateDirectory(Path.Combine(temp, "inputs")).FullName;
+        File.Copy(Fixture, Path.Combine(inputs, "fixture"));
+        var payload = FormatsAndCliTests.BuildTexture2DBinary("explicit_texture", 1, 1, TextureFormat.RGBA32,
+            new byte[] { 1, 2, 3, 255 });
+        File.WriteAllBytes(Path.Combine(inputs, dependency), FormatsAndCliTests.BuildSerializedFileWithObjects(
+            "2021.3.16f1", new[] { (1L, (int)ClassIDType.Texture2D, payload, false) }));
+        Run("export-object", inputs, "scene-glb", "--file", Cab, "--path-id", Root, "--output", Output,
+            "--dependency", dependency, "--texture", dependency, "1");
+        using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(Output, "scene.manifest.json")));
+        Assert.Contains(manifest.RootElement.GetProperty("resolvedDependencies").EnumerateArray(),
+            file => file.GetString() == dependency);
+    }
+
+    [Theory]
+    [InlineData("--texture", "6870802820410144989")]
+    [InlineData("--material", "364381391042425936")]
+    [InlineData("--dependency", "missing.assets")]
+    public void InvalidSceneSelectionLeavesDestinationAbsent(string option, string value)
+    {
+        using var log = new StringWriter();
+        var selection = option == "--dependency" ? new[] { option, value } : new[] { option, Cab, value };
+        var args = new[] { "export-object", Fixture, "scene-glb", "--file", Cab, "--path-id", Root,
+            "--output", Output, "--no-local-profiles", "--no-decompression-cache" };
+        Assert.Equal(CliRunner.ExitRuntimeError, CliRunner.Run(args.Concat(selection).ToArray(), log, log));
+        Assert.False(Directory.Exists(Output));
     }
 
     public void Dispose() => Directory.Delete(temp, recursive: true);

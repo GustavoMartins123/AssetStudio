@@ -11,18 +11,45 @@ namespace AssetStudio
 {
     public partial class ModelConverter
     {
+        private readonly Dictionary<Material, ImportedMaterial> convertedMaterials = new();
+
+        internal void IncludeSelectedAssets(IReadOnlyList<Material> materials, IReadOnlyList<Texture2D> textures,
+            CancellationToken token)
+        {
+            if (materials.Count == 0 && textures.Count == 0) return;
+            foreach (var material in materials)
+            {
+                token.ThrowIfCancellationRequested();
+                ConvertMaterial(material);
+            }
+            foreach (var texture in textures)
+            {
+                token.ThrowIfCancellationRequested();
+                var name = AllocateOrGetConvertedTextureName(texture);
+                ConvertTexture2D(texture, name, string.Empty, string.Empty);
+            }
+            FlushPendingTextures();
+            foreach (var texture in textures)
+            {
+                var imported = ImportedHelpers.FindTexture(textureNameDictionary[texture], TextureList)
+                    ?? throw new InvalidDataException($"Cannot decode selected texture '{texture.m_Name}' ({texture.m_PathID}).");
+                imported.ExplicitlySelected = true;
+            }
+        }
+
         private ImportedMaterial ConvertMaterial(Material? mat)
         {
             ImportedMaterial? iMat;
-            if (mat != null && !string.IsNullOrEmpty(mat.m_Name))
+            if (mat != null)
             {
-                iMat = ImportedHelpers.FindMaterial(mat.m_Name, MaterialList);
-                if (iMat != null)
-                {
-                    return iMat;
-                }
-                iMat = new ImportedMaterial();
-                iMat.Name = mat.m_Name;
+                if (convertedMaterials.TryGetValue(mat, out var existing))
+                    return existing;
+                var baseName = string.IsNullOrEmpty(mat.m_Name) ? $"Material_{mat.m_PathID}" : mat.m_Name;
+                var name = baseName;
+                for (int suffix = 2; ImportedHelpers.FindMaterial(name, MaterialList) != null; suffix++)
+                    name = $"{baseName}_{suffix}";
+                iMat = new ImportedMaterial { Name = name };
+                convertedMaterials.Add(mat, iMat);
                 //default values
                 iMat.Diffuse = new Color(0.8f, 0.8f, 0.8f, 1);
                 iMat.Ambient = new Color(0.2f, 0.2f, 0.2f, 1);

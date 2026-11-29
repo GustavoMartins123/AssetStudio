@@ -398,8 +398,8 @@ namespace AssetStudio.Tests
                 Path.Combine(repoRoot, "AssetStudioUtility", "OperationLifecycle.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "ProjectSessionCoordinatorService.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "PreviewResolutionCoordinatorService.cs"),
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "UnityProjectExporterService.cs"),
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "UnityProjectExporterService.Yaml.cs"),
+                Path.Combine(repoRoot, "AssetStudioUtility", "SceneExport", "UnityProjectExporterService.cs"),
+                Path.Combine(repoRoot, "AssetStudioUtility", "SceneExport", "UnityProjectExporterService.Yaml.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "SemanticGraphService.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "SemanticGraphService.Materials.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "SemanticGraphService.Animations.cs")

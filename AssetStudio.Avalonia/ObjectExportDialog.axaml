@@ -1,0 +1,30 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="AssetStudio.Avalonia.ObjectExportDialog"
+        Title="Export selected object" Width="620" Height="540"
+        MinWidth="440" MinHeight="320" WindowStartupLocation="CenterOwner">
+    <DockPanel Margin="18">
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Spacing="8"
+                    HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button Content="Cancel" IsCancel="True" Click="CancelClick" />
+            <Button Content="Choose output folder..." IsDefault="True" Click="ExportClick" />
+        </StackPanel>
+        <ScrollViewer>
+            <StackPanel Spacing="6">
+                <TextBlock Text="Primary object" />
+                <ComboBox x:Name="Primary" HorizontalAlignment="Stretch" SelectionChanged="PrimaryChanged" />
+                <TextBlock Text="Export mode" Margin="0,8,0,0" />
+                <ComboBox x:Name="Mode" HorizontalAlignment="Stretch" SelectionChanged="ModeChanged" />
+                <StackPanel x:Name="ExtrasPanel" Spacing="4" Margin="0,8,0,0">
+                    <TextBlock Text="Additional assets from your selection" />
+                    <ListBox x:Name="Extras" SelectionMode="Multiple,Toggle" MaxHeight="140" />
+                </StackPanel>
+                <StackPanel x:Name="DependencyPanel" Spacing="4" Margin="0,8,0,0">
+                    <TextBlock Text="Additional serialized files for dependency resolution" />
+                    <ListBox x:Name="Dependencies" SelectionMode="Multiple,Toggle" MaxHeight="140" />
+                </StackPanel>
+                <CheckBox x:Name="UseAssemblies" Content="Choose a Managed folder for the dump" Margin="0,8,0,0" />
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>

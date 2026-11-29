@@ -920,9 +920,9 @@ namespace AssetStudio.Tests
             var repoRoot = FindRepoRoot();
             var serviceFiles = new[]
             {
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "UnityPackageExporterService.cs"),
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "ColliderMeshConverter.cs"),
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "UnityProjectExporterService.cs")
+                Path.Combine(repoRoot, "AssetStudioUtility", "SceneExport", "UnityPackageExporterService.cs"),
+                Path.Combine(repoRoot, "AssetStudioUtility", "SceneExport", "ColliderMeshConverter.cs"),
+                Path.Combine(repoRoot, "AssetStudioUtility", "SceneExport", "UnityProjectExporterService.cs")
             };
 
             foreach (var file in serviceFiles)

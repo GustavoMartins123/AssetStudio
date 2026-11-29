@@ -47,6 +47,8 @@ public sealed class UnityProjectExportOptions
     public string? UnityPackageOutputPath { get; init; } = null;
     public bool WriteManifest { get; init; } = true;
     public bool RelativeManifestPaths { get; init; }
+    public IReadOnlyList<Material> SelectedMaterials { get; init; } = [];
+    public IReadOnlyList<Texture2D> SelectedTextures { get; init; } = [];
 
     public int MaxTerrainGridResolution { get; init; } = TerrainMeshConverter.DefaultMaxGridResolution;
     public int MaxTerrainBakedTextureSize { get; init; } = TerrainMeshConverter.DefaultMaxBakedTextureSize;
@@ -460,6 +462,19 @@ public sealed partial class UnityProjectExporterService
             // Pass 1: Traverse hierarchy iteratively, assign deterministic positive fileIDs, and index all unique assets.
             progressCallback?.Invoke(8, 100, $"Indexing {(isPrefabExport ? "prefab" : "scene")} '{safePrimaryName}' hierarchy...");
             CollectSceneGraph(rootGameObjects, state, cancellationToken);
+            if ((!options.ExportMaterials && options.SelectedMaterials.Count > 0)
+                || (!options.ExportTextures && options.SelectedTextures.Count > 0))
+                throw new InvalidDataException("Selected materials or textures cannot be included with their export disabled.");
+            foreach (var material in options.SelectedMaterials)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RegisterMaterialAsset(material, state);
+            }
+            foreach (var texture in options.SelectedTextures)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RegisterTextureAsset(texture, false, state);
+            }
             if (!isPrefabExport && options.ScriptSpawnAttachments is { Count: > 0 })
             {
                 AttachScriptSpawnedSubtrees(options.ScriptSpawnAttachments, state, cancellationToken);
@@ -490,6 +505,9 @@ public sealed partial class UnityProjectExporterService
             {
                 progressCallback?.Invoke(25, 100, $"Exporting {state.TexturesToExport.Count:N0} texture(s)...");
                 ExportTextures(state, texturesDir, cancellationToken);
+                foreach (var texture in options.SelectedTextures)
+                    if (!state.TexturesByRef[texture].Exported)
+                        throw new InvalidDataException($"Cannot write selected texture '{texture.m_Name}' ({texture.m_PathID}).");
             }
 
             // Pass 2c: Export unique Meshes (.obj + .obj.meta).

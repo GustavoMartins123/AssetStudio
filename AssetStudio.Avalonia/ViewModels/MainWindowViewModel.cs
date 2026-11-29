@@ -15,6 +15,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? LoadFolderAsync { get; set; }
         public Func<Task>? LoadFolderEagerAsync { get; set; }
         public Func<Task>? ExtractFileAsync { get; set; }
+        public Func<Task>? ExtractBundleAsync { get; set; }
         public Func<Task>? ExtractFolderAsync { get; set; }
         public Func<Task>? OpenProjectManagerAsync { get; set; }
 
@@ -32,6 +33,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? ExportSelectedSubtreeGlbAsync { get; set; }
         public Func<Task>? ExportSceneToUnityProjectAsync { get; set; }
         public Func<Task>? ExportSceneToUnityPackageAsync { get; set; }
+        public Func<Task>? ExportObjectAsync { get; set; }
         public Func<Task>? ExportSelectedPrefabToUnityProjectAsync { get; set; }
         public Func<Task>? ExportSelectedPrefabToUnityPackageAsync { get; set; }
 
@@ -131,6 +133,7 @@ namespace AssetStudio.Avalonia.ViewModels
             LoadFolderAsync = null;
             LoadFolderEagerAsync = null;
             ExtractFileAsync = null;
+            ExtractBundleAsync = null;
             ExtractFolderAsync = null;
             OpenProjectManagerAsync = null;
 
@@ -148,6 +151,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportSelectedSubtreeGlbAsync = null;
             ExportSceneToUnityProjectAsync = null;
             ExportSceneToUnityPackageAsync = null;
+            ExportObjectAsync = null;
             ExportSelectedPrefabToUnityProjectAsync = null;
             ExportSelectedPrefabToUnityPackageAsync = null;
 
@@ -307,6 +311,9 @@ namespace AssetStudio.Avalonia.ViewModels
             LoadFolderCommand = new AsyncRelayCommand(ExecuteLoadFolderAsync, onException: HandleCommandException);
             LoadFolderEagerCommand = new AsyncRelayCommand(ExecuteLoadFolderEagerAsync, onException: HandleCommandException);
             ExtractFileCommand = new AsyncRelayCommand(ExecuteExtractFileAsync, onException: HandleCommandException);
+            ExtractBundleCommand = new AsyncRelayCommand(
+                () => (CommandHandlers.ExtractBundleAsync ?? throw new InvalidOperationException("Export handler is unavailable."))(),
+                canExecute: () => !_disposed, onException: HandleCommandException);
             ExtractFolderCommand = new AsyncRelayCommand(ExecuteExtractFolderAsync, onException: HandleCommandException);
             OpenProjectManagerCommand = new AsyncRelayCommand(
                 ExecuteOpenProjectManagerAsync,
@@ -327,6 +334,9 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportSelectedSubtreeGlbCommand = new AsyncRelayCommand(ExecuteExportSelectedSubtreeGlbAsync, onException: HandleCommandException);
             ExportSceneToUnityProjectCommand = new AsyncRelayCommand(ExecuteExportSceneToUnityProjectAsync, onException: HandleCommandException);
             ExportSceneToUnityPackageCommand = new AsyncRelayCommand(ExecuteExportSceneToUnityPackageAsync, onException: HandleCommandException);
+            ExportObjectCommand = new AsyncRelayCommand(
+                () => (CommandHandlers.ExportObjectAsync ?? throw new InvalidOperationException("Export handler is unavailable."))(),
+                canExecute: () => !_disposed, onException: HandleCommandException);
             ExportSelectedPrefabToUnityProjectCommand = new AsyncRelayCommand(ExecuteExportSelectedPrefabToUnityProjectAsync, onException: HandleCommandException);
             ExportSelectedPrefabToUnityPackageCommand = new AsyncRelayCommand(ExecuteExportSelectedPrefabToUnityPackageAsync, onException: HandleCommandException);
 
@@ -518,6 +528,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand LoadFolderCommand { get; }
         public AsyncRelayCommand LoadFolderEagerCommand { get; }
         public AsyncRelayCommand ExtractFileCommand { get; }
+        public AsyncRelayCommand ExtractBundleCommand { get; }
         public AsyncRelayCommand ExtractFolderCommand { get; }
         public AsyncRelayCommand OpenProjectManagerCommand { get; }
 
@@ -535,6 +546,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand ExportSelectedSubtreeGlbCommand { get; }
         public AsyncRelayCommand ExportSceneToUnityProjectCommand { get; }
         public AsyncRelayCommand ExportSceneToUnityPackageCommand { get; }
+        public AsyncRelayCommand ExportObjectCommand { get; }
         public AsyncRelayCommand ExportSelectedPrefabToUnityProjectCommand { get; }
         public AsyncRelayCommand ExportSelectedPrefabToUnityPackageCommand { get; }
 

@@ -203,6 +203,12 @@ namespace AssetStudio
                     }
                 }
 
+                foreach (var texture in _sourceTextureMap.Values)
+                {
+                    if (texture.ExplicitlySelected && !TryRegisterTexture(texture.Name, out _))
+                        throw new InvalidDataException($"Cannot write selected glTF texture '{texture.Name}'.");
+                }
+
                 var (morphByPath, morphByNode) = BuildMorphLookup(imported.MorphList);
 
                 if (imported.MeshList != null)

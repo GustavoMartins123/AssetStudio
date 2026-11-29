@@ -108,10 +108,15 @@ The GUI-parity object exporters accept an exact serialized file and PathID.
 AssetStudio.CLI export-object <path> <mipmaps|exr|tiff|atlas|raw|dump|scene-glb|merge-glb|split-glb|prefab|unitypackage>
     --file <serialized file> --path-id <id> --output <directory>
     [--assemblies <Managed folder>] [--root <file> <id>] [--clip <file> <id>]
+    [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>]
 AssetStudio.CLI extract-bundle <bundle> --output <directory>
 ```
 
-The mipmap, HDR, atlas, raw, dump, scene, prefab and bundle modes call the same core exporters used by the GUI. Scene, prefab and Unity package modes require a selected `GameObject`. Repeated `--root` and `--clip` pairs add hierarchy roots and animation clips.
+The mipmap, HDR, atlas, raw, dump, scene, prefab and bundle modes call the same core exporters used by the GUI. Scene, prefab and Unity package modes require a selected `GameObject`. For `merge-glb` and `split-glb`, repeat `--root` and `--clip` to include additional roots and animation clips.
+
+All five hierarchy modes accept repeated `--material` and `--texture` pairs. Each output includes the selected assets, even when the hierarchy has no reference to them. Use `--dependency` to add a loaded serialized file to dependency resolution. Supply a folder as the input when the selection spans multiple bundles. The file name is the serialized name shown by `list`.
+
+In Avalonia, select assets in the asset list and choose **Export ? Export object with options...**. Choose the primary object, mode, additional assets and serialized dependencies. **File ? Extract bundle...** extracts the entries to the chosen directory.
 
 Bulk export defaults to `Texture2D`, `Texture2DArray`, `TextAsset` and `Mesh`. Use `--type all` for every type below. Type names are case-insensitive.
 

@@ -394,6 +394,7 @@ public partial class MainWindow : Window
         handlers.LoadFolderAsync = LoadFolderCommandHandlerAsync;
         handlers.LoadFolderEagerAsync = LoadFolderEagerCommandHandlerAsync;
         handlers.ExtractFileAsync = ExtractFileCommandHandlerAsync;
+        handlers.ExtractBundleAsync = ExtractBundleAsync;
         handlers.ExtractFolderAsync = ExtractFolderCommandHandlerAsync;
         handlers.OpenProjectManagerAsync = ReturnToProjectManagerCommandHandlerAsync;
 
@@ -411,6 +412,7 @@ public partial class MainWindow : Window
         handlers.ExportSelectedSubtreeGlbAsync = ExportSelectedSubtreeGlbWithLazySupportAsync;
         handlers.ExportSceneToUnityProjectAsync = ExportSceneToUnityProjectCommandHandlerAsync;
         handlers.ExportSceneToUnityPackageAsync = ExportSceneToUnityPackageCommandHandlerAsync;
+        handlers.ExportObjectAsync = ExportObjectAsync;
         handlers.ExportSelectedPrefabToUnityProjectAsync = () => ExportSelectedPrefabToUnityProjectCommandHandlerAsync(buildUnityPackage: false);
         handlers.ExportSelectedPrefabToUnityPackageAsync = () => ExportSelectedPrefabToUnityProjectCommandHandlerAsync(buildUnityPackage: true);
         handlers.OpenBuildDiffDialogAsync = OpenBuildDiffDialogCommandHandlerAsync;

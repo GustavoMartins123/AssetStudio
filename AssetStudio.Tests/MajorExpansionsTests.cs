@@ -746,13 +746,13 @@ public sealed class MajorExpansionsTests
             new Scene3DRenderItem
             {
                 Index = 3, Name = "SolidWall [BoxCollider]", Layer = 0, LayerName = "Default", IsActive = true,
-                IsCollider = true, ColliderKind = AssetStudio.Avalonia.Services.ColliderKind.Box, IsTrigger = false,
+                IsCollider = true, ColliderKind = AssetStudio.ColliderKind.Box, IsTrigger = false,
                 WorldMin = new NumVec3(-2f, -1f, 15f), WorldMax = new NumVec3(2f, 2f, 17f)
             },
             new Scene3DRenderItem
             {
                 Index = 4, Name = "WaterZone [SphereCollider]", Layer = 4, LayerName = "Water", IsActive = true,
-                IsCollider = true, ColliderKind = AssetStudio.Avalonia.Services.ColliderKind.Sphere, IsTrigger = true,
+                IsCollider = true, ColliderKind = AssetStudio.ColliderKind.Sphere, IsTrigger = true,
                 WorldMin = new NumVec3(-1f, -1f, 18f), WorldMax = new NumVec3(1f, 1f, 20f)
             }
         };
