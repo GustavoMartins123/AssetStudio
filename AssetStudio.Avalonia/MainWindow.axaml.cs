@@ -431,6 +431,13 @@ public partial class MainWindow : Window
         handlers.EditSelectedTexture2DCopyAsync = EditSelectedTexture2DCopyCommandHandlerAsync;
         handlers.EditSelectedMonoBehaviourCopyAsync = EditSelectedMonoBehaviourCopyCommandHandlerAsync;
         handlers.EditSelectedMeshCopyAsync = EditSelectedMeshCopyCommandHandlerAsync;
+        handlers.EditSelectedMaterialCopyAsync = EditSelectedMaterialCopyCommandHandlerAsync;
+        handlers.EditSelectedAudioClipCopyAsync = EditSelectedAudioClipCopyCommandHandlerAsync;
+        handlers.EditSelectedAnimationClipCopyAsync = EditSelectedAnimationClipCopyCommandHandlerAsync;
+        handlers.LoadExternalTypeTreeSchemaAsync = LoadExternalTypeTreeSchemaCommandHandlerAsync;
+        handlers.CreateModPatchPackageAsync = CreateModPatchPackageCommandHandlerAsync;
+        handlers.ApplyModPatchPackageAsync = ApplyModPatchPackageCommandHandlerAsync;
+        handlers.RestoreModPatchPackageAsync = RestoreModPatchPackageCommandHandlerAsync;
         InitializeScene3DAndLive2DPreviewHooks();
         WireSceneHierarchyViewModelHandlers();
 

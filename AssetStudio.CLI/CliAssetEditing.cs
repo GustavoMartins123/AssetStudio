@@ -14,7 +14,7 @@ internal static class CliAssetEditing
         "edit-texture <input> <path-id> <replacement-image> <new-output-directory> [--entry <serialized-entry>] [--mipmaps] [--streamed|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string EditMonoBehaviourUsage =
-        "edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--set ...] [--entry <serialized-entry>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--set ...] [--entry <serialized-entry>] [--type-tree <.tpk|.json|dir>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string EditMeshUsage =
         "edit-mesh <input> <path-id> <replacement-glb-or-gltf> <new-output-directory> [--mesh-index <n>] [--merge-meshes] [--entry <serialized-entry>] [--streamed|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
@@ -145,6 +145,7 @@ internal static class CliAssetEditing
             return CliRunner.InvalidArg(stderr, EditMonoBehaviourUsage);
 
         string? entry = null;
+        string? typeTreePath = null;
         var compression = UnityFsCompressionMode.Lz4HC;
         string? catalogPath = null;
         string? bundleName = null;
@@ -162,6 +163,10 @@ internal static class CliAssetEditing
             else if (args[i] == "--entry" && i + 1 < args.Length)
             {
                 entry = args[++i];
+            }
+            else if (args[i] == "--type-tree" && i + 1 < args.Length)
+            {
+                typeTreePath = args[++i];
             }
             else if (args[i] == "--compression" && i + 1 < args.Length)
             {
@@ -205,13 +210,31 @@ internal static class CliAssetEditing
                 CopyExactBackup(input, stagedBackup);
                 token.ThrowIfCancellationRequested();
 
+                TypeTree? externalTree = null;
+                if (!string.IsNullOrWhiteSpace(typeTreePath))
+                {
+                    using var probeManager = new AssetsManager();
+                    probeManager.LoadExternalTypeTreeSchema(Path.GetFullPath(typeTreePath));
+                    probeManager.LoadFiles(stagedBackup);
+                    foreach (var sf in probeManager.assetsFileList)
+                    {
+                        if (!string.IsNullOrWhiteSpace(entry) && !string.Equals(sf.fileName, entry, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (sf.ObjectInfoDic.TryGetValue(pathId, out var info) && info.serializedType?.m_Type?.m_Nodes.Count > 0)
+                        {
+                            externalTree = info.serializedType.m_Type;
+                            break;
+                        }
+                    }
+                }
+
                 if (!string.IsNullOrWhiteSpace(entry))
                 {
-                    MonoBehaviourFieldEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, patches, stagedEdited, compression);
+                    MonoBehaviourFieldEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, patches, stagedEdited, compression, externalTree);
                 }
                 else
                 {
-                    MonoBehaviourFieldEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, patches, stagedEdited);
+                    MonoBehaviourFieldEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, patches, stagedEdited, externalTree);
                 }
 
                 if (!string.IsNullOrWhiteSpace(catalogPath))

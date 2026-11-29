@@ -204,7 +204,12 @@ namespace AssetStudio
 
                 PPtr<Shader>? shader = null;
                 PPtr<Material>? parent = null;
-                string[] shaderKeywords = Array.Empty<string>();
+                string[] validKeywords = Array.Empty<string>();
+                string[] invalidKeywords = Array.Empty<string>();
+                uint lightmapFlags = 0;
+                bool enableInstancingVariants = false;
+                bool doubleSidedGI = false;
+                int customRenderQueue = 0;
                 UnityPropertySheet? savedProperties = null;
 
                 for (int i = 1; i < nodes.Count; i++)
@@ -222,7 +227,33 @@ namespace AssetStudio
                             {
                                 throw new InvalidDataException("Invalid Material.m_ShaderKeywords node.");
                             }
-                            shaderKeywords = SplitShaderKeywords(keywords);
+                            validKeywords = SplitShaderKeywords(keywords);
+                            break;
+                        case "m_ValidKeywords":
+                            validKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            break;
+                        case "m_InvalidKeywords":
+                            invalidKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            break;
+                        case "m_LightmapFlags":
+                            lightmapFlags = reader.ReadUInt32();
+                            if ((nodes[i].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                            i = nextSibling[i] - 1;
+                            break;
+                        case "m_EnableInstancingVariants":
+                            enableInstancingVariants = reader.ReadBoolean();
+                            if ((nodes[i].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                            i = nextSibling[i] - 1;
+                            break;
+                        case "m_DoubleSidedGI":
+                            doubleSidedGI = reader.ReadBoolean();
+                            if ((nodes[i].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                            i = nextSibling[i] - 1;
+                            break;
+                        case "m_CustomRenderQueue":
+                            customRenderQueue = reader.ReadInt32();
+                            if ((nodes[i].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                            i = nextSibling[i] - 1;
                             break;
                         case "m_SavedProperties":
                             savedProperties = ReadUnityPropertySheetStreaming(nodes, nextSibling, reader, ref i, reader.assetsFile);
@@ -240,7 +271,12 @@ namespace AssetStudio
 
                 m_Shader = shader ?? new PPtr<Shader>(0, 0, reader.assetsFile);
                 m_Parent = parent ?? new PPtr<Material>(0, 0, reader.assetsFile);
-                m_ValidKeywords = shaderKeywords;
+                m_ValidKeywords = validKeywords;
+                m_InvalidKeywords = invalidKeywords;
+                m_LightmapFlags = lightmapFlags;
+                m_EnableInstancingVariants = enableInstancingVariants;
+                m_DoubleSidedGI = doubleSidedGI;
+                m_CustomRenderQueue = customRenderQueue;
                 m_SavedProperties = savedProperties;
                 return true;
             }
@@ -248,6 +284,39 @@ namespace AssetStudio
             {
                 return false;
             }
+        }
+
+        private static string[] ReadStringVectorStreaming(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            if (childStart >= childEnd || nodes[childStart].m_Type != "Array")
+            {
+                throw new InvalidDataException("Invalid Material string vector node.");
+            }
+
+            bool arrayAlign = (nodes[childStart].m_MetaFlag & 0x4000) != 0;
+            int count = reader.ReadInt32();
+            reader.CheckArrayLength(count);
+            var result = count == 0 ? Array.Empty<string>() : new string[count];
+            for (int k = 0; k < count; k++)
+            {
+                result[k] = reader.ReadAlignedString();
+            }
+
+            if (arrayAlign || outerAlign)
+            {
+                reader.AlignStream();
+            }
+
+            return result;
         }
 
         private static string[] SplitShaderKeywords(string keywords) => keywords.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);

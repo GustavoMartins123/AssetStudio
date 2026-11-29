@@ -53,6 +53,13 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? EditSelectedTexture2DCopyAsync { get; set; }
         public Func<Task>? EditSelectedMonoBehaviourCopyAsync { get; set; }
         public Func<Task>? EditSelectedMeshCopyAsync { get; set; }
+        public Func<Task>? EditSelectedMaterialCopyAsync { get; set; }
+        public Func<Task>? EditSelectedAudioClipCopyAsync { get; set; }
+        public Func<Task>? EditSelectedAnimationClipCopyAsync { get; set; }
+        public Func<Task>? LoadExternalTypeTreeSchemaAsync { get; set; }
+        public Func<Task>? CreateModPatchPackageAsync { get; set; }
+        public Func<Task>? ApplyModPatchPackageAsync { get; set; }
+        public Func<Task>? RestoreModPatchPackageAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -171,6 +178,13 @@ namespace AssetStudio.Avalonia.ViewModels
             EditSelectedTexture2DCopyAsync = null;
             EditSelectedMonoBehaviourCopyAsync = null;
             EditSelectedMeshCopyAsync = null;
+            EditSelectedMaterialCopyAsync = null;
+            EditSelectedAudioClipCopyAsync = null;
+            EditSelectedAnimationClipCopyAsync = null;
+            LoadExternalTypeTreeSchemaAsync = null;
+            CreateModPatchPackageAsync = null;
+            ApplyModPatchPackageAsync = null;
+            RestoreModPatchPackageAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -356,6 +370,13 @@ namespace AssetStudio.Avalonia.ViewModels
             EditSelectedTexture2DCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedTexture2DCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             EditSelectedMonoBehaviourCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedMonoBehaviourCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             EditSelectedMeshCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedMeshCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            EditSelectedMaterialCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedMaterialCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            EditSelectedAudioClipCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedAudioClipCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            EditSelectedAnimationClipCopyCommand = new AsyncRelayCommand(ExecuteEditSelectedAnimationClipCopyAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            LoadExternalTypeTreeSchemaCommand = new AsyncRelayCommand(ExecuteLoadExternalTypeTreeSchemaAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            CreateModPatchPackageCommand = new AsyncRelayCommand(ExecuteCreateModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            ApplyModPatchPackageCommand = new AsyncRelayCommand(ExecuteApplyModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            RestoreModPatchPackageCommand = new AsyncRelayCommand(ExecuteRestoreModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -566,6 +587,13 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand EditSelectedTexture2DCopyCommand { get; }
         public AsyncRelayCommand EditSelectedMonoBehaviourCopyCommand { get; }
         public AsyncRelayCommand EditSelectedMeshCopyCommand { get; }
+        public AsyncRelayCommand EditSelectedMaterialCopyCommand { get; }
+        public AsyncRelayCommand EditSelectedAudioClipCopyCommand { get; }
+        public AsyncRelayCommand EditSelectedAnimationClipCopyCommand { get; }
+        public AsyncRelayCommand LoadExternalTypeTreeSchemaCommand { get; }
+        public AsyncRelayCommand CreateModPatchPackageCommand { get; }
+        public AsyncRelayCommand ApplyModPatchPackageCommand { get; }
+        public AsyncRelayCommand RestoreModPatchPackageCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1365,6 +1393,87 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 StatusText = $"Ready to reimport edited GLB/glTF mesh using: {files[0]}";
             }
+        }
+
+        private async Task ExecuteEditSelectedMaterialCopyAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.EditSelectedMaterialCopyAsync != null)
+            {
+                await CommandHandlers.EditSelectedMaterialCopyAsync();
+                return;
+            }
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Material Patch JSON"));
+            if (files.Count > 0) StatusText = $"Ready to create verified edited Material copy using: {files[0]}";
+        }
+
+        private async Task ExecuteEditSelectedAudioClipCopyAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.EditSelectedAudioClipCopyAsync != null)
+            {
+                await CommandHandlers.EditSelectedAudioClipCopyAsync();
+                return;
+            }
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement Audio (.wav / .fsb)"));
+            if (files.Count > 0) StatusText = $"Ready to replace AudioClip copy using: {files[0]}";
+        }
+
+        private async Task ExecuteEditSelectedAnimationClipCopyAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.EditSelectedAnimationClipCopyAsync != null)
+            {
+                await CommandHandlers.EditSelectedAnimationClipCopyAsync();
+                return;
+            }
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement AnimationClip (.anim)"));
+            if (files.Count > 0) StatusText = $"Ready to replace AnimationClip copy using: {files[0]}";
+        }
+
+        private async Task ExecuteLoadExternalTypeTreeSchemaAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.LoadExternalTypeTreeSchemaAsync != null)
+            {
+                await CommandHandlers.LoadExternalTypeTreeSchemaAsync();
+                return;
+            }
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select External TypeTree Schema (.tpk / .json)"));
+            if (files.Count > 0) StatusText = $"Ready to load external TypeTree schema: {files[0]}";
+        }
+
+        private async Task ExecuteCreateModPatchPackageAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.CreateModPatchPackageAsync != null)
+            {
+                await CommandHandlers.CreateModPatchPackageAsync();
+                return;
+            }
+            StatusText = "Ready to create non-destructive mod patch package.";
+        }
+
+        private async Task ExecuteApplyModPatchPackageAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.ApplyModPatchPackageAsync != null)
+            {
+                await CommandHandlers.ApplyModPatchPackageAsync();
+                return;
+            }
+            StatusText = "Ready to apply mod patch package.";
+        }
+
+        private async Task ExecuteRestoreModPatchPackageAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.RestoreModPatchPackageAsync != null)
+            {
+                await CommandHandlers.RestoreModPatchPackageAsync();
+                return;
+            }
+            StatusText = "Ready to restore mod patch backup.";
         }
 
         private async Task ExecuteOpenFullScene3DPreviewAsync()

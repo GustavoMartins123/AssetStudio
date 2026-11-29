@@ -102,6 +102,11 @@
                         <PathIcon Data="{StaticResource icon_settings}" Width="16" Height="16" />
                     </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="loadExternalTypeTreeSchemaMenuItem" Header="Load external TypeTree schema (.tpk / .json)..." Command="{Binding LoadExternalTypeTreeSchemaCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_settings}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
                 <MenuItem Header="Specify Unity version">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_settings}" Width="16" Height="16" />
@@ -288,6 +293,27 @@
                 <MenuItem x:Name="editMeshCopyMenuItem"
                           Header="Reimport .glb / .gltf into Selected Mesh Copy..."
                           Command="{Binding EditSelectedMeshCopyCommand}" />
+                <MenuItem x:Name="editMaterialCopyMenuItem"
+                          Header="Edit &amp; Repack Selected Material Properties..."
+                          Command="{Binding EditSelectedMaterialCopyCommand}" />
+                <MenuItem x:Name="editAudioClipCopyMenuItem"
+                          Header="Replace Selected AudioClip Copy (.wav / .fsb)..."
+                          Command="{Binding EditSelectedAudioClipCopyCommand}" />
+                <MenuItem x:Name="editAnimationClipCopyMenuItem"
+                          Header="Replace Selected AnimationClip Copy (.anim)..."
+                          Command="{Binding EditSelectedAnimationClipCopyCommand}" />
+                <Separator />
+                <MenuItem Header="Mod Patch Packages (Non-Destructive)">
+                    <MenuItem x:Name="createModPatchPackageMenuItem"
+                              Header="Create Mod Patch Package (.asmod) from Folder Diff..."
+                              Command="{Binding CreateModPatchPackageCommand}" />
+                    <MenuItem x:Name="applyModPatchPackageMenuItem"
+                              Header="Apply Mod Patch Package (with Backup)..."
+                              Command="{Binding ApplyModPatchPackageCommand}" />
+                    <MenuItem x:Name="restoreModPatchPackageMenuItem"
+                              Header="Restore Original Files from Restore Manifest..."
+                              Command="{Binding RestoreModPatchPackageCommand}" />
+                </MenuItem>
                 <Separator />
                 <MenuItem Header="Error log" Command="{Binding ExportErrorLogCommand}">
                     <MenuItem.Icon>
@@ -620,6 +646,9 @@
                                     <MenuItem x:Name="editTexture2DCopyContextMenuItem" Header="Edit &amp; Repack Texture2D Copy..." Command="{Binding EditSelectedTexture2DCopyCommand}" />
                                     <MenuItem x:Name="editMonoBehaviourCopyContextMenuItem" Header="Edit &amp; Repack MonoBehaviour Fields..." Command="{Binding EditSelectedMonoBehaviourCopyCommand}" />
                                     <MenuItem x:Name="editMeshCopyContextMenuItem" Header="Reimport .glb / .gltf into Mesh Copy..." Command="{Binding EditSelectedMeshCopyCommand}" />
+                                    <MenuItem x:Name="editMaterialCopyContextMenuItem" Header="Edit &amp; Repack Material Properties..." Command="{Binding EditSelectedMaterialCopyCommand}" />
+                                    <MenuItem x:Name="editAudioClipCopyContextMenuItem" Header="Replace AudioClip Copy (.wav / .fsb)..." Command="{Binding EditSelectedAudioClipCopyCommand}" />
+                                    <MenuItem x:Name="editAnimationClipCopyContextMenuItem" Header="Replace AnimationClip Copy (.anim)..." Command="{Binding EditSelectedAnimationClipCopyCommand}" />
                                     <MenuItem x:Name="goToSceneHierarchyMenuItem" Header="Go to scene hierarchy" Command="{Binding GoToSceneHierarchyCommand}" />
                                     <MenuItem x:Name="showOriginalFileMenuItem" Header="Show original file" Command="{Binding ShowOriginalFileCommand}" />
                                 </ContextMenu>

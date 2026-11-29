@@ -73,6 +73,53 @@ namespace AssetStudio.Avalonia.Services
         UnityFsCompressionMode CompressionMode,
         AddressablesCatalogUpdateResult? CatalogUpdate = null);
 
+    public sealed record MaterialEditCopyResult(
+        string EditedFilePath,
+        string BackupFilePath,
+        string OutputDirectory,
+        bool IsUnityFsBundle,
+        string? SerializedEntryName,
+        long PathId,
+        int PatchedPropertyCount,
+        UnityFsCompressionMode CompressionMode,
+        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+
+    public sealed record AudioClipEditCopyResult(
+        string EditedFilePath,
+        string BackupFilePath,
+        string? SidecarResourcePath,
+        string OutputDirectory,
+        bool IsUnityFsBundle,
+        string? SerializedEntryName,
+        long PathId,
+        int Channels,
+        int Frequency,
+        int BitsPerSample,
+        float LengthSeconds,
+        AudioCompressionFormat CompressionFormat,
+        bool IsStreamed,
+        UnityFsCompressionMode CompressionMode,
+        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+
+    public sealed record AnimationClipEditCopyResult(
+        string EditedFilePath,
+        string BackupFilePath,
+        string OutputDirectory,
+        bool IsUnityFsBundle,
+        string? SerializedEntryName,
+        long PathId,
+        string ClipName,
+        float SampleRate,
+        float DurationSeconds,
+        int CurveCount,
+        UnityFsCompressionMode CompressionMode,
+        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+
+    public sealed record ExternalTypeTreeLoadSummary(
+        string SourcePath,
+        int LoadedEntryCount,
+        int TotalExternalSchemaEntries);
+
     /// <summary>
     /// Pure (non-Avalonia) bridge service exposing core Live2D export and verified copy-editing
     /// workflows (TextAsset, Texture2D, MonoBehaviour, LZ4/LZ4HC UnityFS repacking, Addressables catalog CRC/size updates)
@@ -485,6 +532,413 @@ namespace AssetStudio.Avalonia.Services
                 IsStreamed: editResult.IsStreamed,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
                 CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+        }
+
+        public static MaterialEditCopyResult CreateVerifiedMaterialEditedCopy(
+            string sourceFilePath,
+            string? serializedEntryName,
+            long pathId,
+            MaterialEditSpec spec,
+            string destinationRootDirectory,
+            UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+            string? catalogPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
+            ArgumentNullException.ThrowIfNull(spec);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string fullSource = Path.GetFullPath(sourceFilePath);
+            string fullDestinationRoot = Path.GetFullPath(destinationRootDirectory);
+            if (!File.Exists(fullSource)) throw new FileNotFoundException($"Source file not found: '{fullSource}'.", fullSource);
+
+            Directory.CreateDirectory(fullDestinationRoot);
+            bool isBundle = ProbeIsUnityFsBundle(fullSource);
+            if (isBundle && string.IsNullOrWhiteSpace(serializedEntryName))
+                throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the Material.");
+
+            string sourceFileName = Path.GetFileName(fullSource);
+            string outputDir = AllocateUniqueEditDirectory(fullDestinationRoot, "edited_mat", sourceFileName, pathId);
+            string stagingDir = Path.Combine(fullDestinationRoot, $".assetstudio-edit-{Guid.NewGuid():N}");
+            string stagedEdited = Path.Combine(stagingDir, sourceFileName);
+            string stagedBackup = stagedEdited + ".bak";
+            Directory.CreateDirectory(stagingDir);
+
+            bool committed = false;
+            MaterialEditResult editResult;
+            AddressablesCatalogUpdateResult? catalogResult = null;
+            try
+            {
+                CopyExactBackup(fullSource, stagedBackup);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                editResult = isBundle
+                    ? MaterialEditor.WriteBundleEditedCopy(stagedBackup, serializedEntryName!, pathId, spec, stagedEdited, compression)
+                    : MaterialEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
+
+                if (isBundle && !string.IsNullOrWhiteSpace(catalogPath) && File.Exists(catalogPath))
+                {
+                    string stagedCatalog = Path.Combine(stagingDir, Path.GetFileName(Path.GetFullPath(catalogPath)));
+                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(catalogPath, stagedEdited, stagedCatalog);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.Move(stagingDir, outputDir);
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+                }
+            }
+
+            string finalEdited = Path.Combine(outputDir, sourceFileName);
+            return new MaterialEditCopyResult(
+                EditedFilePath: finalEdited,
+                BackupFilePath: finalEdited + ".bak",
+                OutputDirectory: outputDir,
+                IsUnityFsBundle: isBundle,
+                SerializedEntryName: isBundle ? serializedEntryName : null,
+                PathId: pathId,
+                PatchedPropertyCount: editResult.PatchedPropertyCount,
+                CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
+                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+        }
+
+        public static AudioClipEditCopyResult CreateVerifiedAudioClipEditedCopy(
+            string sourceFilePath,
+            string? serializedEntryName,
+            long pathId,
+            string replacementAudioPath,
+            string destinationRootDirectory,
+            bool? writeToStreamedResource = null,
+            UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+            string? catalogPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
+            if (string.IsNullOrWhiteSpace(replacementAudioPath))
+                throw new ArgumentException("Replacement audio file path is required.", nameof(replacementAudioPath));
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string fullSource = Path.GetFullPath(sourceFilePath);
+            string fullAudio = Path.GetFullPath(replacementAudioPath);
+            string fullDestinationRoot = Path.GetFullPath(destinationRootDirectory);
+            if (!File.Exists(fullSource)) throw new FileNotFoundException($"Source file not found: '{fullSource}'.", fullSource);
+            if (!File.Exists(fullAudio)) throw new FileNotFoundException($"Replacement audio file not found: '{fullAudio}'.", fullAudio);
+
+            Directory.CreateDirectory(fullDestinationRoot);
+            bool isBundle = ProbeIsUnityFsBundle(fullSource);
+            if (isBundle && string.IsNullOrWhiteSpace(serializedEntryName))
+                throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the AudioClip.");
+
+            byte[] audioBytes = File.ReadAllBytes(fullAudio);
+            bool isFsb5 = audioBytes.Length >= 4 && audioBytes[0] == 'F' && audioBytes[1] == 'S' && audioBytes[2] == 'B' && audioBytes[3] == '5';
+            var spec = isFsb5
+                ? AudioClipReplacementSpec.FromFsb5Bytes(audioBytes, writeToStreamedResource)
+                : AudioClipReplacementSpec.FromWavBytes(audioBytes, writeToStreamedResource);
+
+            string sourceFileName = Path.GetFileName(fullSource);
+            string outputDir = AllocateUniqueEditDirectory(fullDestinationRoot, "edited_audio", sourceFileName, pathId);
+            string stagingDir = Path.Combine(fullDestinationRoot, $".assetstudio-edit-{Guid.NewGuid():N}");
+            string stagedEdited = Path.Combine(stagingDir, sourceFileName);
+            string stagedBackup = stagedEdited + ".bak";
+            Directory.CreateDirectory(stagingDir);
+
+            bool committed = false;
+            AudioClipEditResult editResult;
+            AddressablesCatalogUpdateResult? catalogResult = null;
+            try
+            {
+                CopyExactBackup(fullSource, stagedBackup);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                editResult = isBundle
+                    ? AudioClipEditor.WriteBundleEditedCopy(stagedBackup, serializedEntryName!, pathId, spec, stagedEdited, compression)
+                    : AudioClipEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
+
+                if (isBundle && !string.IsNullOrWhiteSpace(catalogPath) && File.Exists(catalogPath))
+                {
+                    string stagedCatalog = Path.Combine(stagingDir, Path.GetFileName(Path.GetFullPath(catalogPath)));
+                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(catalogPath, stagedEdited, stagedCatalog);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.Move(stagingDir, outputDir);
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+                }
+            }
+
+            string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string? finalSidecar = !isBundle && !string.IsNullOrEmpty(editResult.SidecarResourcePath)
+                ? Path.Combine(outputDir, Path.GetFileName(editResult.SidecarResourcePath))
+                : editResult.SidecarResourcePath;
+
+            return new AudioClipEditCopyResult(
+                EditedFilePath: finalEdited,
+                BackupFilePath: finalEdited + ".bak",
+                SidecarResourcePath: finalSidecar,
+                OutputDirectory: outputDir,
+                IsUnityFsBundle: isBundle,
+                SerializedEntryName: isBundle ? serializedEntryName : null,
+                PathId: pathId,
+                Channels: editResult.Channels,
+                Frequency: editResult.Frequency,
+                BitsPerSample: editResult.BitsPerSample,
+                LengthSeconds: editResult.LengthSeconds,
+                CompressionFormat: editResult.CompressionFormat,
+                IsStreamed: editResult.IsStreamed,
+                CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
+                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+        }
+
+        public static AnimationClipEditCopyResult CreateVerifiedAnimationClipEditedCopy(
+            string sourceFilePath,
+            string? serializedEntryName,
+            long pathId,
+            string replacementAnimYamlPath,
+            string destinationRootDirectory,
+            UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+            string? catalogPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
+            if (string.IsNullOrWhiteSpace(replacementAnimYamlPath))
+                throw new ArgumentException("Replacement .anim YAML path is required.", nameof(replacementAnimYamlPath));
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string fullSource = Path.GetFullPath(sourceFilePath);
+            string fullAnim = Path.GetFullPath(replacementAnimYamlPath);
+            string fullDestinationRoot = Path.GetFullPath(destinationRootDirectory);
+            if (!File.Exists(fullSource)) throw new FileNotFoundException($"Source file not found: '{fullSource}'.", fullSource);
+            if (!File.Exists(fullAnim)) throw new FileNotFoundException($"Replacement .anim file not found: '{fullAnim}'.", fullAnim);
+
+            Directory.CreateDirectory(fullDestinationRoot);
+            bool isBundle = ProbeIsUnityFsBundle(fullSource);
+            if (isBundle && string.IsNullOrWhiteSpace(serializedEntryName))
+                throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the AnimationClip.");
+
+            var spec = AnimationClipReplacementSpec.FromUnityAnimFile(fullAnim);
+            string sourceFileName = Path.GetFileName(fullSource);
+            string outputDir = AllocateUniqueEditDirectory(fullDestinationRoot, "edited_anim", sourceFileName, pathId);
+            string stagingDir = Path.Combine(fullDestinationRoot, $".assetstudio-edit-{Guid.NewGuid():N}");
+            string stagedEdited = Path.Combine(stagingDir, sourceFileName);
+            string stagedBackup = stagedEdited + ".bak";
+            Directory.CreateDirectory(stagingDir);
+
+            bool committed = false;
+            AnimationClipEditResult editResult;
+            AddressablesCatalogUpdateResult? catalogResult = null;
+            try
+            {
+                CopyExactBackup(fullSource, stagedBackup);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                editResult = isBundle
+                    ? AnimationClipEditor.WriteBundleEditedCopy(stagedBackup, serializedEntryName!, pathId, spec, stagedEdited, compression)
+                    : AnimationClipEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
+
+                if (isBundle && !string.IsNullOrWhiteSpace(catalogPath) && File.Exists(catalogPath))
+                {
+                    string stagedCatalog = Path.Combine(stagingDir, Path.GetFileName(Path.GetFullPath(catalogPath)));
+                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(catalogPath, stagedEdited, stagedCatalog);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.Move(stagingDir, outputDir);
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+                }
+            }
+
+            string finalEdited = Path.Combine(outputDir, sourceFileName);
+            return new AnimationClipEditCopyResult(
+                EditedFilePath: finalEdited,
+                BackupFilePath: finalEdited + ".bak",
+                OutputDirectory: outputDir,
+                IsUnityFsBundle: isBundle,
+                SerializedEntryName: isBundle ? serializedEntryName : null,
+                PathId: pathId,
+                ClipName: editResult.ClipName,
+                SampleRate: editResult.SampleRate,
+                DurationSeconds: editResult.DurationSeconds,
+                CurveCount: editResult.CurveCount,
+                CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
+                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+        }
+
+        public static MaterialEditSpec ParseMaterialEditSpecFromJsonFile(string patchFilePath)
+        {
+            if (string.IsNullOrWhiteSpace(patchFilePath) || !File.Exists(patchFilePath))
+                throw new FileNotFoundException($"Material patch file not found: '{patchFilePath}'.", patchFilePath);
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(patchFilePath), new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip
+            });
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Material patch JSON root must be an object.");
+
+            Dictionary<string, Color>? colors = null;
+            Dictionary<string, float>? floats = null;
+            Dictionary<string, int>? ints = null;
+            List<MaterialTexturePatch>? textures = null;
+            List<string>? removeProps = null;
+            List<string>? addKeywords = null;
+            List<string>? removeKeywords = null;
+            (int FileId, long PathId)? shaderPPtr = null;
+            int? renderQueue = null;
+            bool? instancing = null;
+            bool? doubleSidedGi = null;
+
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                switch (prop.Name.ToLowerInvariant())
+                {
+                    case "colors":
+                        colors = new Dictionary<string, Color>(StringComparer.Ordinal);
+                        foreach (var c in prop.Value.EnumerateObject())
+                        {
+                            if (c.Value.ValueKind == JsonValueKind.Array)
+                            {
+                                var vals = c.Value.EnumerateArray().Select(e => e.GetSingle()).ToArray();
+                                if (vals.Length != 4) throw new InvalidDataException($"Color '{c.Name}' must have 4 components [r,g,b,a].");
+                                colors[c.Name] = new Color(vals[0], vals[1], vals[2], vals[3]);
+                            }
+                            else if (c.Value.ValueKind == JsonValueKind.Object)
+                            {
+                                colors[c.Name] = new Color(
+                                    c.Value.GetProperty("r").GetSingle(),
+                                    c.Value.GetProperty("g").GetSingle(),
+                                    c.Value.GetProperty("b").GetSingle(),
+                                    c.Value.GetProperty("a").GetSingle());
+                            }
+                            else throw new InvalidDataException($"Invalid color value for '{c.Name}'.");
+                        }
+                        break;
+                    case "floats":
+                        floats = new Dictionary<string, float>(StringComparer.Ordinal);
+                        foreach (var f in prop.Value.EnumerateObject())
+                            floats[f.Name] = f.Value.GetSingle();
+                        break;
+                    case "ints":
+                        ints = new Dictionary<string, int>(StringComparer.Ordinal);
+                        foreach (var iv in prop.Value.EnumerateObject())
+                            ints[iv.Name] = iv.Value.GetInt32();
+                        break;
+                    case "textures":
+                        textures = new List<MaterialTexturePatch>();
+                        foreach (var t in prop.Value.EnumerateObject())
+                        {
+                            var o = t.Value;
+                            int? fId = o.TryGetProperty("fileId", out var fe) ? fe.GetInt32() : null;
+                            long? pId = o.TryGetProperty("pathId", out var pe) ? pe.GetInt64() : null;
+                            Vector2? scale = o.TryGetProperty("scale", out var se) ? ParseJsonVec2(se) : null;
+                            Vector2? offset = o.TryGetProperty("offset", out var oe) ? ParseJsonVec2(oe) : null;
+                            textures.Add(new MaterialTexturePatch(t.Name, fId, pId, scale, offset));
+                        }
+                        break;
+                    case "removeproperties":
+                        removeProps = prop.Value.EnumerateArray().Select(e => e.GetString() ?? string.Empty).Where(s => s.Length > 0).ToList();
+                        break;
+                    case "addvalidkeywords":
+                        addKeywords = prop.Value.EnumerateArray().Select(e => e.GetString() ?? string.Empty).Where(s => s.Length > 0).ToList();
+                        break;
+                    case "removevalidkeywords":
+                        removeKeywords = prop.Value.EnumerateArray().Select(e => e.GetString() ?? string.Empty).Where(s => s.Length > 0).ToList();
+                        break;
+                    case "shader":
+                        shaderPPtr = (prop.Value.GetProperty("fileId").GetInt32(), prop.Value.GetProperty("pathId").GetInt64());
+                        break;
+                    case "customrenderqueue":
+                        renderQueue = prop.Value.GetInt32();
+                        break;
+                    case "enableinstancingvariants":
+                        instancing = prop.Value.GetBoolean();
+                        break;
+                    case "doublesidedgi":
+                        doubleSidedGi = prop.Value.GetBoolean();
+                        break;
+                }
+            }
+
+            return new MaterialEditSpec
+            {
+                Colors = colors,
+                Floats = floats,
+                Ints = ints,
+                Textures = textures,
+                RemoveProperties = removeProps,
+                ShaderPPtr = shaderPPtr,
+                CustomRenderQueue = renderQueue,
+                EnableInstancingVariants = instancing,
+                DoubleSidedGI = doubleSidedGi,
+                AddValidKeywords = addKeywords,
+                RemoveValidKeywords = removeKeywords
+            };
+        }
+
+        private static Vector2 ParseJsonVec2(JsonElement el)
+        {
+            if (el.ValueKind == JsonValueKind.Array)
+            {
+                var vals = el.EnumerateArray().Select(e => e.GetSingle()).ToArray();
+                if (vals.Length != 2) throw new InvalidDataException("Vector2 JSON array must have 2 elements.");
+                return new Vector2(vals[0], vals[1]);
+            }
+            return new Vector2(el.GetProperty("x").GetSingle(), el.GetProperty("y").GetSingle());
+        }
+
+        public static ModPatchManifest CreateModPatchPackageFromDiff(
+            string originalRootDirectory,
+            string modifiedRootDirectory,
+            ModPatchMetadata metadata,
+            string outputPackagePath,
+            bool asZipArchive = true)
+            => ModPatchPackage.CreatePackageFromDirectoryDiff(originalRootDirectory, modifiedRootDirectory, metadata, outputPackagePath, asZipArchive);
+
+        public static ModCompatibilityReport ValidateModPatchPackage(string packagePath, string targetGameRoot)
+            => ModPatchManager.ValidateCompatibility(packagePath, targetGameRoot);
+
+        public static ModApplyResult ApplyModPatchPackage(
+            string packagePath,
+            string targetGameRoot,
+            string backupRootDirectory,
+            bool allowOriginalHashMismatch = false)
+            => ModPatchManager.Apply(packagePath, targetGameRoot, backupRootDirectory, allowOriginalHashMismatch);
+
+        public static ModRestoreResult RestoreModPatchPackage(
+            string restoreManifestPath,
+            string targetGameRoot,
+            bool deleteBackupAfterRestore = false)
+            => ModPatchManager.Restore(restoreManifestPath, targetGameRoot, deleteBackupAfterRestore);
+
+        public static ExternalTypeTreeLoadSummary LoadExternalTypeTreeSchema(AssetsManager assetsManager, string schemaPath)
+        {
+            ArgumentNullException.ThrowIfNull(assetsManager);
+            if (string.IsNullOrWhiteSpace(schemaPath))
+                throw new ArgumentException("Schema path is required.", nameof(schemaPath));
+
+            string fullPath = Path.GetFullPath(schemaPath);
+            int loaded = assetsManager.LoadExternalTypeTreeSchema(fullPath);
+            return new ExternalTypeTreeLoadSummary(
+                SourcePath: fullPath,
+                LoadedEntryCount: loaded,
+                TotalExternalSchemaEntries: assetsManager.TypeTreeStore.ExternalSchemaEntryCount);
         }
 
         public static IReadOnlyList<MonoBehaviourFieldPatch> ParseMonoBehaviourPatchesFromFile(string patchFilePath)
