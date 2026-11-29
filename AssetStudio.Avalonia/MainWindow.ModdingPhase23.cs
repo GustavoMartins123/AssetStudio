@@ -1,6 +1,9 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
@@ -67,16 +70,63 @@ public partial class MainWindow
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
-        var patchFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
-            title: $"Select Material patch JSON for '{item.Name}' (PathID {item.PathID})",
-            allowMultiple: false,
-            fileTypeFilters: new[]
+        MaterialEditSpec? spec = null;
+        Material? resolvedMaterial = item.Asset as Material;
+        if (resolvedMaterial == null)
+        {
+            resolvedMaterial = await Task.Run(() => ResolveAssetForPreview(item)) as Material;
+        }
+
+        if (resolvedMaterial != null)
+        {
+            var availableTextures = CollectAvailableTextureChoicesForMaterial(
+                resolvedMaterial.assetsFile ?? item.SourceFile,
+                serializedEntryName);
+            var editorVm = new MaterialEditorViewModel(resolvedMaterial, availableTextures, item.Name);
+            var dialog = new MaterialEditorDialog(editorVm);
+
+            if (IsVisible)
             {
-                new FileTypeFilterSpec("Material Patch JSON", "*.json"),
-                new FileTypeFilterSpec("All Files", "*")
-            }));
-        if (patchFiles.Count == 0 || string.IsNullOrWhiteSpace(patchFiles[0]))
-            return;
+                await dialog.ShowDialog(this);
+            }
+            else
+            {
+                dialog.Show();
+                return;
+            }
+
+            if (editorVm.ConfirmedSpec == null)
+            {
+                return;
+            }
+
+            spec = editorVm.ConfirmedSpec;
+        }
+        else
+        {
+            var patchFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
+                title: $"Select Material patch JSON for '{item.Name}' (PathID {item.PathID})",
+                allowMultiple: false,
+                fileTypeFilters: new[]
+                {
+                    new FileTypeFilterSpec("Material Patch JSON", "*.json"),
+                    new FileTypeFilterSpec("All Files", "*")
+                }));
+            if (patchFiles.Count == 0 || string.IsNullOrWhiteSpace(patchFiles[0]))
+                return;
+
+            try
+            {
+                spec = GuiFeatureBridgeService.ParseMaterialEditSpecFromJsonFile(patchFiles[0]);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error parsing Material patch JSON", ex);
+                StatusStripUpdate($"Material patch parse failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Edit & Repack Material Properties Failed", ex.Message);
+                return;
+            }
+        }
 
         var outputRoot = await PickExportFolderDialogAsync("Select destination folder for verified Material edited copy (original file is never modified)");
         if (string.IsNullOrWhiteSpace(outputRoot))
@@ -87,7 +137,6 @@ public partial class MainWindow
 
         try
         {
-            var spec = GuiFeatureBridgeService.ParseMaterialEditSpecFromJsonFile(patchFiles[0]);
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMaterialEditedCopy(
@@ -131,6 +180,83 @@ public partial class MainWindow
             StatusStripUpdate($"Material edit failed: {ex.Message}");
             await ViewModel.DialogService.ShowErrorAsync("Edit & Repack Material Properties Failed", ex.Message);
         }
+    }
+
+    private IReadOnlyList<MaterialTextureChoice> CollectAvailableTextureChoicesForMaterial(
+        SerializedFile? sourceFile,
+        string? serializedEntryName,
+        int maxChoices = 2000)
+    {
+        var choices = new List<MaterialTextureChoice>();
+        var seen = new HashSet<(int FileId, long PathId)>();
+
+        void AddTextureChoice(string? rawName, int fileId, long pathId)
+        {
+            if (pathId == 0 || !seen.Add((fileId, pathId)))
+            {
+                return;
+            }
+
+            string displayName = !string.IsNullOrWhiteSpace(rawName)
+                ? rawName.Trim()
+                : string.Create(CultureInfo.InvariantCulture, $"Texture2D #{pathId}");
+            choices.Add(new MaterialTextureChoice(displayName, fileId, pathId));
+        }
+
+        void CollectFromSerializedFile(SerializedFile? file, string? fallbackFileName, int fileId)
+        {
+            if (file != null && file.Objects != null)
+            {
+                for (int i = 0; i < file.Objects.Count; i++)
+                {
+                    if (file.Objects[i] is Texture2D tex)
+                    {
+                        AddTextureChoice(tex.m_Name, fileId, tex.m_PathID);
+                    }
+                }
+            }
+
+            string? indexFileName = file?.fileName ?? fallbackFileName;
+            if (!string.IsNullOrWhiteSpace(indexFileName))
+            {
+                foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(indexFileName))
+                {
+                    if (handle.Type == ClassIDType.Texture2D)
+                    {
+                        AddTextureChoice(handle.Name, fileId, handle.PathID);
+                    }
+                }
+            }
+        }
+
+        CollectFromSerializedFile(sourceFile, serializedEntryName, fileId: 0);
+
+        if (sourceFile?.m_Externals != null)
+        {
+            for (int i = 0; i < sourceFile.m_Externals.Count; i++)
+            {
+                var ext = sourceFile.m_Externals[i];
+                if (assetsManager.TryFindSerializedFile(ext?.fileName, ext?.pathName, out var extFile) && extFile != null)
+                {
+                    CollectFromSerializedFile(extFile, extFile.fileName, fileId: i + 1);
+                }
+            }
+        }
+
+        choices.Sort(static (a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.DisplayName, b.DisplayName);
+            if (cmp != 0) return cmp;
+            cmp = a.FileId.CompareTo(b.FileId);
+            return cmp != 0 ? cmp : a.PathId.CompareTo(b.PathId);
+        });
+
+        if (choices.Count > maxChoices)
+        {
+            choices.RemoveRange(maxChoices, choices.Count - maxChoices);
+        }
+
+        return choices;
     }
 
     internal async Task EditSelectedAudioClipCopyCommandHandlerAsync()

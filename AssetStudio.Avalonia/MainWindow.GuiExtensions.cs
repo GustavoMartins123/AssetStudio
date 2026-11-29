@@ -1885,17 +1885,81 @@ public partial class MainWindow
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
-        var patchFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
-            title: $"Select field patch file (.json or field=value .txt) for MonoBehaviour '{item.Name}' (PathID {item.PathID})",
-            allowMultiple: false,
-            fileTypeFilters: new[]
-            {
-                new FileTypeFilterSpec("Patch Files (JSON / key=value)", "*.json", "*.txt", "*.cfg", "*.ini"),
-                new FileTypeFilterSpec("All Files", "*")
-            }));
-        if (patchFiles.Count == 0 || string.IsNullOrWhiteSpace(patchFiles[0]))
+        IReadOnlyList<MonoBehaviourFieldPatch>? patches = null;
+        MonoBehaviour? resolvedMb = item.Asset as MonoBehaviour;
+        if (resolvedMb == null)
         {
-            return;
+            resolvedMb = await Task.Run(() => ResolveAssetForPreview(item)) as MonoBehaviour;
+        }
+
+        if (resolvedMb != null)
+        {
+            var (typeTree, parsedValues) = await Task.Run(() => ResolveMonoBehaviourTypeTreeAndValuesForEditor(resolvedMb));
+            if (typeTree != null && parsedValues != null)
+            {
+                string scriptTitle = ResolveMonoBehaviourScriptTitle(resolvedMb, item, resolvedMb.assetsFile);
+                var editorVm = new ViewModels.MonoBehaviourEditorViewModel(
+                    item.Name,
+                    scriptTitle,
+                    item.PathID,
+                    typeTree,
+                    parsedValues);
+                var dialog = new MonoBehaviourEditorDialog(editorVm);
+
+                if (IsVisible)
+                {
+                    await dialog.ShowDialog(this);
+                }
+                else
+                {
+                    dialog.Show();
+                    return;
+                }
+
+                if (editorVm.ConfirmedPatches == null || editorVm.ConfirmedPatches.Count == 0)
+                {
+                    return;
+                }
+
+                patches = editorVm.ConfirmedPatches;
+            }
+            else if (typeTree == null)
+            {
+                const string missingTreeMsg =
+                    "This MonoBehaviour does not have an embedded TypeTree schema, so its fields cannot be opened in the visual editor.\n\n" +
+                    "Load a matching .tpk or .json schema via Modding -> Load External TypeTree Schema (.tpk / .json)... and try again.";
+                StatusStripUpdate("MonoBehaviour TypeTree schema missing.");
+                await ViewModel.DialogService.ShowMessageAsync("Edit & Repack MonoBehaviour Fields", missingTreeMsg);
+                return;
+            }
+        }
+
+        if (patches == null)
+        {
+            var patchFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
+                title: $"Select field patch file (.json or field=value .txt) for MonoBehaviour '{item.Name}' (PathID {item.PathID})",
+                allowMultiple: false,
+                fileTypeFilters: new[]
+                {
+                    new FileTypeFilterSpec("Patch Files (JSON / key=value)", "*.json", "*.txt", "*.cfg", "*.ini"),
+                    new FileTypeFilterSpec("All Files", "*")
+                }));
+            if (patchFiles.Count == 0 || string.IsNullOrWhiteSpace(patchFiles[0]))
+            {
+                return;
+            }
+
+            try
+            {
+                patches = GuiFeatureBridgeService.ParseMonoBehaviourPatchesFromFile(patchFiles[0]);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error parsing MonoBehaviour patch file", ex);
+                StatusStripUpdate($"MonoBehaviour patch parse failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Edit & Repack MonoBehaviour Fields Failed", ex.Message);
+                return;
+            }
         }
 
         var outputRoot = await PickExportFolderDialogAsync("Select destination folder for verified MonoBehaviour edited copy (original file is never modified)");
@@ -1909,7 +1973,6 @@ public partial class MainWindow
 
         try
         {
-            var patches = GuiFeatureBridgeService.ParseMonoBehaviourPatchesFromFile(patchFiles[0]);
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMonoBehaviourEditedCopy(
@@ -1955,6 +2018,45 @@ public partial class MainWindow
             Logger.Error("Error creating verified MonoBehaviour edited copy", ex);
             StatusStripUpdate($"MonoBehaviour field edit failed: {ex.Message}");
             await ViewModel.DialogService.ShowErrorAsync("Edit & Repack MonoBehaviour Fields Failed", ex.Message);
+        }
+    }
+
+    private (TypeTree? TypeTree, System.Collections.Specialized.OrderedDictionary? ParsedValues)
+        ResolveMonoBehaviourTypeTreeAndValuesForEditor(MonoBehaviour monoBehaviour)
+    {
+        TypeTree? typeTree = monoBehaviour.serializedType?.m_Type;
+        if (typeTree == null || typeTree.m_Nodes == null || typeTree.m_Nodes.Count == 0)
+        {
+            typeTree = null;
+            byte[]? typeHash = monoBehaviour.serializedType?.m_OldTypeHash ?? monoBehaviour.serializedType?.m_TypeTreeHash;
+            byte[]? scriptHash = monoBehaviour.serializedType?.m_ScriptID;
+            if (assetsManager.TypeTreeStore.TryGetForType(
+                (int)ClassIDType.MonoBehaviour,
+                monoBehaviour.version,
+                typeHash,
+                scriptHash,
+                out var externalTree)
+                && externalTree.m_Nodes != null
+                && externalTree.m_Nodes.Count > 0)
+            {
+                typeTree = externalTree;
+            }
+        }
+
+        if (typeTree == null)
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            var parsed = monoBehaviour.ToType(typeTree);
+            return (typeTree, parsed);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to parse MonoBehaviour PathID {monoBehaviour.m_PathID} for visual editor: {ex.Message}");
+            return (typeTree, null);
         }
     }
 
