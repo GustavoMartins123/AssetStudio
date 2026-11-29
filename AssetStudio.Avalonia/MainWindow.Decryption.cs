@@ -136,7 +136,9 @@ public partial class MainWindow : Window
             EncryptedFileCount: scanResult.EncryptedFileCount,
             CoveragePercent: scanResult.CoveragePercent,
             DetectedBarriers: scanResult.EncryptionBarriers,
-            CatalogHints: catalogHints);
+            CatalogHints: catalogHints,
+            KnownGameExecutablePath: ResolveKnownGameExecutablePathForDecryption(folderPath),
+            OnGameExecutableSelected: exe => PersistChosenGameExecutablePath(folderPath, exe));
 
         var dialogResult = await ViewModel.DialogService.ShowDecryptionKeyDialogAsync(context);
         if (IsWindowClosingOrClosed || _isReturningToProjectManager)
@@ -196,7 +198,9 @@ public partial class MainWindow : Window
                 EncryptedFileCount: encrypted,
                 CoveragePercent: ProjectScanResult.ComputeCoveragePercent(readable, encrypted),
                 DetectedBarriers: barriers,
-                CatalogHints: catalogHints);
+                CatalogHints: catalogHints,
+                KnownGameExecutablePath: ResolveKnownGameExecutablePathForDecryption(folder),
+                OnGameExecutableSelected: exe => PersistChosenGameExecutablePath(folder, exe));
 
             var dialogResult = await ViewModel.DialogService.ShowDecryptionKeyDialogAsync(context);
             if (dialogResult?.Action == DecryptionDialogAction.ApplyAndReanalyze)
@@ -296,7 +300,9 @@ public partial class MainWindow : Window
             EncryptedFileCount: _lastEncryptedFileCount,
             CoveragePercent: ProjectScanResult.ComputeCoveragePercent(_lastReadableAssetFileCount, _lastEncryptedFileCount),
             DetectedBarriers: barriers,
-            CatalogHints: catalogHints);
+            CatalogHints: catalogHints,
+            KnownGameExecutablePath: ResolveKnownGameExecutablePathForDecryption(currentRoot),
+            OnGameExecutableSelected: exe => PersistChosenGameExecutablePath(currentRoot, exe));
 
         var result = await ViewModel.DialogService.ShowDecryptionKeyDialogAsync(context);
         if (result == null || IsWindowClosingOrClosed || _isReturningToProjectManager)
@@ -428,6 +434,52 @@ public partial class MainWindow : Window
         }
 
         return null;
+    }
+
+    private string? ResolveKnownGameExecutablePathForDecryption(string? currentRoot)
+    {
+        try
+        {
+            var store = projectContext?.Store ?? ProjectManagerStore.Shared;
+            if (projectContext?.Project != null)
+            {
+                var fromProject = store.ResolveProjectExecutablePath(projectContext.Project, currentRoot);
+                if (!string.IsNullOrWhiteSpace(fromProject))
+                {
+                    return fromProject;
+                }
+            }
+
+            return store.ResolveProjectExecutablePathByRoot(currentRoot);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void PersistChosenGameExecutablePath(string? currentRoot, string executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var store = projectContext?.Store ?? ProjectManagerStore.Shared;
+            if (projectContext?.Project != null)
+            {
+                projectContext.Project.GameExecutablePath = Path.GetFullPath(executablePath);
+                store.SaveProjectExecutablePath(projectContext.Project.Id, projectContext.Project.GameExecutablePath);
+                return;
+            }
+
+            store.SaveProjectExecutablePathByRoot(currentRoot, executablePath);
+        }
+        catch
+        {
+        }
     }
 
     private async Task ReanalyzeWithCurrentDecryptionSettingsAsync(string? currentRoot)

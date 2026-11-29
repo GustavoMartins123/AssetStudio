@@ -73,6 +73,99 @@ namespace AssetStudio
             }
         }
 
+        public static GameCaptureTarget? FromExecutable(string? executablePath, IEnumerable<string>? candidateEncryptedFiles)
+        {
+            if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath) || candidateEncryptedFiles == null)
+            {
+                return null;
+            }
+
+            string fullExecutable;
+            try
+            {
+                fullExecutable = Path.GetFullPath(executablePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                return null;
+            }
+
+            foreach (string rawPath in candidateEncryptedFiles)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath) || !File.Exists(rawPath))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    GameCaptureTarget? target = Create(fullExecutable, Path.GetFullPath(rawPath));
+                    if (target != null)
+                    {
+                        return target;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                }
+            }
+
+            return null;
+        }
+
+        public static string? TryFindGameDirectoryFromPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return null;
+            }
+
+            try
+            {
+                string fullPath = Path.GetFullPath(path);
+                string? startDir = Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath);
+                if (string.IsNullOrWhiteSpace(startDir))
+                {
+                    return null;
+                }
+
+                string? dataDir = FindDataDirectory(startDir);
+                if (dataDir != null)
+                {
+                    return Path.GetDirectoryName(dataDir) ?? startDir;
+                }
+
+                return startDir;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                return null;
+            }
+        }
+
+        public static string? TryFindGameExecutableInDirectory(string? rootDirectory)
+        {
+            string? gameDirectory = TryFindGameDirectoryFromPath(rootDirectory);
+            if (string.IsNullOrWhiteSpace(gameDirectory) || !Directory.Exists(gameDirectory))
+            {
+                return null;
+            }
+
+            try
+            {
+                string? dataDir = Directory.EnumerateDirectories(gameDirectory)
+                    .FirstOrDefault(static dir => Path.GetFileName(dir).EndsWith("_Data", StringComparison.OrdinalIgnoreCase));
+                string stem = dataDir != null
+                    ? Path.GetFileName(dataDir)[..^5]
+                    : Path.GetFileName(gameDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                return FindGameExecutable(gameDirectory, stem);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                return null;
+            }
+        }
+
         private static GameCaptureTarget? Create(string executablePath, string encryptedFilePath)
         {
             string sourceDirectory = Path.GetDirectoryName(encryptedFilePath) ?? string.Empty;

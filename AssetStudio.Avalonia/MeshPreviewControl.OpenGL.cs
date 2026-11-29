@@ -44,21 +44,26 @@ layout(location = 10) in vec4 iPbrParams;
 layout(location = 11) in vec4 iEmissionAndMode;
 uniform mat4 viewMatrix;
 uniform mat4 projMatrix;
-out vec3 vViewPos;
-out vec3 vViewNormal;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
 out vec2 vTexCoord;
 out vec4 vTint;
 out vec4 vUvScaleOffset;
 out vec4 vPbrParams;
 out vec4 vEmissionAndMode;
+out float vDetSign;
 void main()
 {
 	mat4 modelMat = mat4(iModelCol0, iModelCol1, iModelCol2, iModelCol3);
-	vec4 mvPos = viewMatrix * modelMat * vec4(vertexPosition, 1.0);
-	gl_Position = projMatrix * mvPos;
-	vViewPos = mvPos.xyz;
-	vec3 vn = mat3(viewMatrix) * (mat3(modelMat) * normalDirection);
-	vViewNormal = length(vn) > 1e-5 ? normalize(vn) : vec3(0.0, 1.0, 0.0);
+	vec4 worldPos = modelMat * vec4(vertexPosition, 1.0);
+	gl_Position = projMatrix * viewMatrix * worldPos;
+	vWorldPos = worldPos.xyz;
+	mat3 m3 = mat3(modelMat);
+	float det = determinant(m3);
+	mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
+	vec3 wn = normalMat * normalDirection;
+	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
+	vDetSign = det < 0.0 ? -1.0 : 1.0;
 	vTexCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y);
 	vTint = iTint;
 	vUvScaleOffset = iUvScaleOffset;
@@ -67,16 +72,18 @@ void main()
 }";
 
         private const string fsSceneInstancedSource = @"
-in vec3 vViewPos;
-in vec3 vViewNormal;
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
 in vec2 vTexCoord;
 in vec4 vTint;
 in vec4 vUvScaleOffset;
 in vec4 vPbrParams;
 in vec4 vEmissionAndMode;
+in float vDetSign;
 uniform sampler2D uMainTex;
 uniform int uHasTexture;
 uniform int uAlphaTest;
+uniform vec3 uCameraPos;
 layout(location = 0) out vec4 outputColor;
 
 const float SCENE_PI = 3.14159265359;
@@ -144,15 +151,23 @@ void main()
 	}
 
 	float metallic = clamp(vPbrParams.x, 0.0, 1.0);
-	float roughness = clamp(vPbrParams.y, 0.08, 1.0);
+	float roughness = clamp(vPbrParams.y, 0.12, 1.0);
 	float alphaCutoff = clamp(vPbrParams.z, 0.02, 0.98);
 	int isUnlit = vPbrParams.w > 0.5 ? 1 : 0;
 	int alphaMode = int(vEmissionAndMode.w + 0.5);
 
 	float outAlpha = 1.0;
-	if (alphaMode == 1 || (uAlphaTest == 1 && alphaMode == 0))
+	if (alphaMode == 1)
 	{
 		if (alpha < alphaCutoff)
+		{
+			discard;
+		}
+		outAlpha = 1.0;
+	}
+	else if (uAlphaTest == 1 && alphaMode == 0)
+	{
+		if (alpha < max(alphaCutoff, 0.35))
 		{
 			discard;
 		}
@@ -161,7 +176,7 @@ void main()
 	else if (alphaMode == 2 || vTint.a < 0.99)
 	{
 		outAlpha = clamp(alpha, 0.0, 1.0);
-		if (outAlpha < 0.01) discard;
+		if (outAlpha < 0.02) discard;
 	}
 
 	vec3 emission = max(vEmissionAndMode.rgb, vec3(0.0));
@@ -173,25 +188,31 @@ void main()
 		return;
 	}
 
-	vec3 N = normalize(vViewNormal);
-	if (!gl_FrontFacing)
+	vec3 N = normalize(vWorldNormal);
+	float facingSign = (gl_FrontFacing ? 1.0 : -1.0) * vDetSign;
+	if (facingSign < 0.0)
+	{
 		N = -N;
-	vec3 V = length(vViewPos) > 1e-5 ? normalize(-vViewPos) : vec3(0.0, 0.0, 1.0);
+	}
+	vec3 toCam = uCameraPos - vWorldPos;
+	vec3 V = length(toCam) > 1e-5 ? normalize(toCam) : vec3(0.0, 0.0, 1.0);
 	vec3 f0 = mix(vec3(0.04), albedo, metallic);
 	vec3 kdBase = albedo * (1.0 - metallic);
 
-	vec3 direct = sceneEvalLight(N, V, normalize(vec3(0.55, 0.65, 0.72)), vec3(2.2, 2.15, 2.05), kdBase, f0, roughness)
-		+ sceneEvalLight(N, V, normalize(vec3(-0.65, 0.25, 0.55)), vec3(0.55, 0.62, 0.72), kdBase, f0, roughness)
-		+ sceneEvalLight(N, V, normalize(vec3(-0.35, 0.55, -0.75)), vec3(0.65, 0.70, 0.82), kdBase, f0, roughness);
+	// World-space daylight + sky fill + ground bounce so architecture has crisp readable faces
+	vec3 direct = sceneEvalLight(N, V, normalize(vec3(0.50, 0.78, 0.38)), vec3(2.25, 2.18, 2.05), kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, normalize(vec3(-0.62, 0.45, -0.58)), vec3(0.62, 0.72, 0.88), kdBase, f0, roughness)
+		+ sceneEvalLight(N, V, normalize(vec3(0.15, -0.85, -0.25)), vec3(0.26, 0.25, 0.24), kdBase, f0, roughness);
 
 	float ndotv = max(dot(N, V), 0.001);
 	float hemi = N.y * 0.5 + 0.5;
-	vec3 envDiff = mix(vec3(0.24, 0.24, 0.26), vec3(0.42, 0.48, 0.58), hemi);
+	vec3 envDiff = mix(vec3(0.20, 0.20, 0.22), vec3(0.42, 0.48, 0.58), hemi);
 	vec3 R = reflect(-V, N);
 	float reflHemi = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-	vec3 envSpec = mix(vec3(0.16, 0.17, 0.20), vec3(0.70, 0.78, 0.90), reflHemi) * mix(1.0, 0.35, roughness);
+	float smoothFactor = 1.0 - roughness;
+	vec3 envSpec = mix(vec3(0.10, 0.11, 0.13), vec3(0.52, 0.58, 0.68), reflHemi) * (smoothFactor * smoothFactor);
 	float fresnelPow = pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-	vec3 fIbl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * fresnelPow;
+	vec3 fIbl = f0 + (max(vec3(smoothFactor * 0.5), f0) - f0) * fresnelPow;
 	vec3 ambient = (vec3(1.0) - fIbl) * kdBase * envDiff + fIbl * envSpec;
 
 	vec3 hdr = ambient + direct + emission;
@@ -694,6 +715,7 @@ void main()
         private int uniformSceneInstancedMainTex;
         private int uniformSceneInstancedHasTexture;
         private int uniformSceneInstancedAlphaTest;
+        private int uniformSceneInstancedCameraPos;
 
         protected override void OnOpenGlInit(GlInterface gl)
         {
@@ -797,6 +819,7 @@ void main()
                 uniformSceneInstancedMainTex = GL.GetUniformLocation(pgmSceneInstancedID, "uMainTex");
                 uniformSceneInstancedHasTexture = GL.GetUniformLocation(pgmSceneInstancedID, "uHasTexture");
                 uniformSceneInstancedAlphaTest = GL.GetUniformLocation(pgmSceneInstancedID, "uAlphaTest");
+                uniformSceneInstancedCameraPos = GL.GetUniformLocation(pgmSceneInstancedID, "uCameraPos");
 
                 // Force clean viewport & GPU buffer/texture re-upload if the GL context was re-initialized while geometry is loaded.
                 lastWidth = 0;

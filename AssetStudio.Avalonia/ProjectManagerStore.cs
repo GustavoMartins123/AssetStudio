@@ -26,6 +26,7 @@ public sealed class ManagedProject
     public string LastLoadPath { get; set; } = string.Empty;
     public string LastExportPath { get; set; } = string.Empty;
     public string IconPath { get; set; } = string.Empty;
+    public string GameExecutablePath { get; set; } = string.Empty;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime? LastAccessedAtUtc { get; set; }
@@ -71,6 +72,7 @@ public sealed class ManagedProject
             LastLoadPath = LastLoadPath,
             LastExportPath = LastExportPath,
             IconPath = IconPath,
+            GameExecutablePath = GameExecutablePath,
             CreatedAtUtc = CreatedAtUtc,
             UpdatedAtUtc = UpdatedAtUtc,
             LastAccessedAtUtc = LastAccessedAtUtc,
@@ -228,6 +230,7 @@ public sealed class ProjectManagerStore
                 LastLoadPath TEXT,
                 LastExportPath TEXT,
                 IconPath TEXT,
+                GameExecutablePath TEXT NOT NULL DEFAULT '',
                 CreatedAtUtc TEXT NOT NULL,
                 UpdatedAtUtc TEXT NOT NULL,
                 LastAccessedAtUtc TEXT
@@ -274,6 +277,32 @@ public sealed class ProjectManagerStore
             CREATE INDEX IF NOT EXISTS idx_managed_projects_last_accessed ON ManagedProjects(LastAccessedAtUtc);
         ";
         cmd.ExecuteNonQuery();
+        EnsureManagedProjectsGameExecutableColumn(conn);
+    }
+
+    private static void EnsureManagedProjectsGameExecutableColumn(SqliteConnection conn)
+    {
+        using var pragmaCmd = conn.CreateCommand();
+        pragmaCmd.CommandText = "PRAGMA table_info(ManagedProjects);";
+        bool hasColumn = false;
+        using (var reader = pragmaCmd.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                if (reader.FieldCount > 1 && string.Equals(reader.GetString(1), "GameExecutablePath", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasColumn = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasColumn)
+        {
+            using var alterCmd = conn.CreateCommand();
+            alterCmd.CommandText = "ALTER TABLE ManagedProjects ADD COLUMN GameExecutablePath TEXT NOT NULL DEFAULT '';";
+            alterCmd.ExecuteNonQuery();
+        }
     }
 
     public IReadOnlyList<ManagedProject> GetProjects()
@@ -303,7 +332,8 @@ public sealed class ProjectManagerStore
                 s.ExportableAssetCount,
                 s.LastScanSignature,
                 s.LastScannedAtUtc,
-                a.Value
+                a.Value,
+                p.GameExecutablePath
             FROM ManagedProjects p
             LEFT JOIN ManagedProjectStats s ON s.ProjectId = p.Id
             LEFT JOIN ManagedProjectSettings a ON a.ProjectId = p.Id AND a.Key = 'project_analysis_json'
@@ -347,7 +377,8 @@ public sealed class ProjectManagerStore
                 s.ExportableAssetCount,
                 s.LastScanSignature,
                 s.LastScannedAtUtc,
-                a.Value
+                a.Value,
+                p.GameExecutablePath
             FROM ManagedProjects p
             LEFT JOIN ManagedProjectStats s ON s.ProjectId = p.Id
             LEFT JOIN ManagedProjectSettings a ON a.ProjectId = p.Id AND a.Key = 'project_analysis_json'
@@ -444,6 +475,22 @@ public sealed class ProjectManagerStore
         if (storedIcon != null)
         {
             project.IconPath = storedIcon.StoredPath;
+            if (string.IsNullOrWhiteSpace(project.GameExecutablePath)
+                && IsExistingExecutableFile(storedIcon.SourcePath))
+            {
+                project.GameExecutablePath = Path.GetFullPath(storedIcon.SourcePath);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(project.GameExecutablePath)
+            && !string.IsNullOrWhiteSpace(project.ProjectRoot)
+            && Directory.Exists(project.ProjectRoot))
+        {
+            var autoExe = FindExecutableNearProjectRoot(project.ProjectRoot, project.DisplayName);
+            if (!string.IsNullOrWhiteSpace(autoExe))
+            {
+                project.GameExecutablePath = autoExe;
+            }
         }
 
         using var conn = CreateConnection();
@@ -454,11 +501,11 @@ public sealed class ProjectManagerStore
             cmd.CommandText = @"
                 INSERT INTO ManagedProjects (
                     Id, Name, AutoDetectedName, UseAutoName, ProjectRoot, LastLoadPath, LastExportPath,
-                    IconPath, CreatedAtUtc, UpdatedAtUtc, LastAccessedAtUtc
+                    IconPath, GameExecutablePath, CreatedAtUtc, UpdatedAtUtc, LastAccessedAtUtc
                 )
                 VALUES (
                     @id, @name, @autoName, @useAutoName, @projectRoot, @lastLoadPath, @lastExportPath,
-                    @iconPath, @createdAt, @updatedAt, @lastAccessed
+                    @iconPath, @gameExecutablePath, @createdAt, @updatedAt, @lastAccessed
                 )
                 ON CONFLICT(Id) DO UPDATE SET
                     Name = excluded.Name,
@@ -468,6 +515,10 @@ public sealed class ProjectManagerStore
                     LastLoadPath = excluded.LastLoadPath,
                     LastExportPath = excluded.LastExportPath,
                     IconPath = excluded.IconPath,
+                    GameExecutablePath = CASE
+                        WHEN excluded.GameExecutablePath <> '' THEN excluded.GameExecutablePath
+                        ELSE ManagedProjects.GameExecutablePath
+                    END,
                     UpdatedAtUtc = excluded.UpdatedAtUtc,
                     LastAccessedAtUtc = excluded.LastAccessedAtUtc";
             AddProjectParameters(cmd, project);
@@ -847,6 +898,11 @@ public sealed class ProjectManagerStore
             ApplyStoredAnalysisMetadata(project, reader.GetString(20));
         }
 
+        if (reader.FieldCount > 21)
+        {
+            project.GameExecutablePath = GetNullableString(reader, 21);
+        }
+
         return project;
     }
 
@@ -937,6 +993,7 @@ public sealed class ProjectManagerStore
         cmd.Parameters.AddWithValue("@lastLoadPath", project.LastLoadPath ?? string.Empty);
         cmd.Parameters.AddWithValue("@lastExportPath", project.LastExportPath ?? string.Empty);
         cmd.Parameters.AddWithValue("@iconPath", project.IconPath ?? string.Empty);
+        cmd.Parameters.AddWithValue("@gameExecutablePath", project.GameExecutablePath ?? string.Empty);
         cmd.Parameters.AddWithValue("@createdAt", ToDb(project.CreatedAtUtc));
         cmd.Parameters.AddWithValue("@updatedAt", ToDb(project.UpdatedAtUtc));
         cmd.Parameters.AddWithValue("@lastAccessed", project.LastAccessedAtUtc.HasValue ? ToDb(project.LastAccessedAtUtc.Value) : DBNull.Value);
@@ -1176,6 +1233,218 @@ public sealed class ProjectManagerStore
         {
             return string.Empty;
         }
+    }
+
+    public string? ResolveProjectExecutablePath(ManagedProject? project, string? fallbackRoot = null)
+    {
+        if (project != null && IsExistingExecutableFile(project.GameExecutablePath))
+        {
+            return Path.GetFullPath(project.GameExecutablePath);
+        }
+
+        if (project != null && !string.IsNullOrWhiteSpace(project.Id))
+        {
+            var iconSource = GetProjectIconSourcePath(project.Id);
+            if (IsExistingExecutableFile(iconSource))
+            {
+                var fullIconExe = Path.GetFullPath(iconSource);
+                project.GameExecutablePath = fullIconExe;
+                SaveProjectExecutablePath(project.Id, fullIconExe);
+                return fullIconExe;
+            }
+        }
+
+        var detected = FindExecutableNearProjectRoot(project?.ProjectRoot, project?.DisplayName)
+            ?? FindExecutableNearProjectRoot(fallbackRoot, null);
+        if (!string.IsNullOrWhiteSpace(detected))
+        {
+            if (project != null && !string.IsNullOrWhiteSpace(project.Id))
+            {
+                project.GameExecutablePath = detected;
+                SaveProjectExecutablePath(project.Id, detected);
+            }
+            return detected;
+        }
+
+        return null;
+    }
+
+    public string? ResolveProjectExecutablePathByRoot(string? projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(projectRoot))
+        {
+            return null;
+        }
+
+        ManagedProject? matched = FindManagedProjectMatchingPath(projectRoot);
+        if (matched != null)
+        {
+            return ResolveProjectExecutablePath(matched, projectRoot);
+        }
+
+        return FindExecutableNearProjectRoot(projectRoot, null);
+    }
+
+    public void SaveProjectExecutablePath(string projectId, string executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) || !IsExistingExecutableFile(executablePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var fullExe = Path.GetFullPath(executablePath);
+            using var conn = CreateConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                UPDATE ManagedProjects
+                SET GameExecutablePath = @gameExecutablePath,
+                    UpdatedAtUtc = @updatedAt
+                WHERE Id = @id";
+            cmd.Parameters.AddWithValue("@gameExecutablePath", fullExe);
+            cmd.Parameters.AddWithValue("@updatedAt", ToDb(DateTime.UtcNow));
+            cmd.Parameters.AddWithValue("@id", projectId);
+            cmd.ExecuteNonQuery();
+        }
+        catch
+        {
+        }
+    }
+
+    public void SaveProjectExecutablePathByRoot(string? projectRoot, string executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(projectRoot) || !IsExistingExecutableFile(executablePath))
+        {
+            return;
+        }
+
+        var matched = FindManagedProjectMatchingPath(projectRoot);
+        if (matched != null)
+        {
+            matched.GameExecutablePath = Path.GetFullPath(executablePath);
+            SaveProjectExecutablePath(matched.Id, matched.GameExecutablePath);
+        }
+    }
+
+    private ManagedProject? FindManagedProjectMatchingPath(string path)
+    {
+        try
+        {
+            var normalizedTarget = NormalizeDirectoryPath(path);
+            if (string.IsNullOrWhiteSpace(normalizedTarget))
+            {
+                return null;
+            }
+
+            var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            ManagedProject? bestPrefixMatch = null;
+            int bestPrefixLength = -1;
+
+            foreach (var project in GetProjects())
+            {
+                foreach (var candidateRoot in new[] { project.ProjectRoot, project.LastLoadPath })
+                {
+                    var normalizedCandidate = NormalizeDirectoryPath(candidateRoot);
+                    if (string.IsNullOrWhiteSpace(normalizedCandidate))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(normalizedTarget, normalizedCandidate, comparison))
+                    {
+                        return project;
+                    }
+
+                    if ((normalizedTarget.StartsWith(normalizedCandidate + Path.DirectorySeparatorChar, comparison)
+                            || normalizedCandidate.StartsWith(normalizedTarget + Path.DirectorySeparatorChar, comparison))
+                        && normalizedCandidate.Length > bestPrefixLength)
+                    {
+                        bestPrefixLength = normalizedCandidate.Length;
+                        bestPrefixMatch = project;
+                    }
+                }
+            }
+
+            return bestPrefixMatch;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string NormalizeDirectoryPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var full = Path.GetFullPath(path);
+            if (File.Exists(full))
+            {
+                full = Path.GetDirectoryName(full) ?? full;
+            }
+            return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static bool IsExistingExecutableFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return true;
+    }
+
+    private static string? FindExecutableNearProjectRoot(string? rootPath, string? preferredName)
+    {
+        if (string.IsNullOrWhiteSpace(rootPath))
+        {
+            return null;
+        }
+
+        var candidateDirs = new List<string>(3);
+        var gameDir = GameCaptureTarget.TryFindGameDirectoryFromPath(rootPath);
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            candidateDirs.Add(gameDir);
+        }
+
+        var normalizedRoot = NormalizeDirectoryPath(rootPath);
+        if (!string.IsNullOrWhiteSpace(normalizedRoot)
+            && Directory.Exists(normalizedRoot)
+            && !candidateDirs.Contains(normalizedRoot, StringComparer.OrdinalIgnoreCase))
+        {
+            candidateDirs.Add(normalizedRoot);
+        }
+
+        foreach (var dir in candidateDirs)
+        {
+            var found = OperatingSystem.IsWindows()
+                ? TryFindProjectExecutable(dir, preferredName ?? Path.GetFileName(dir))
+                : GameCaptureTarget.TryFindGameExecutableInDirectory(dir);
+            if (IsExistingExecutableFile(found))
+            {
+                return Path.GetFullPath(found!);
+            }
+        }
+
+        return null;
     }
 
     private static void DeleteDecompressedCacheFolder(string projectRoot)

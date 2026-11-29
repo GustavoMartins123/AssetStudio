@@ -825,4 +825,99 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void Scene3D_FourComponentNormalsHandednessAndMaskMapRoughness_ResolveAccurately()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-4comp-rh");
+
+        // Unity 6 SNorm16x4 / Float16x4 style mesh with 4-float vertices AND 4-float normals!
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.assetsFile = sf;
+        mesh.version = new[] { 6000, 3, 18, 1 };
+        mesh.m_PathID = 500;
+        mesh.type = ClassIDType.Mesh;
+        mesh.m_Name = "FourCompNormalWall";
+        typeof(Mesh)
+            .GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.SetValue(mesh, true);
+        mesh.m_VertexCount = 3;
+        mesh.m_Vertices =
+        [
+            1f, 0f, 0f, 1f,
+            3f, 0f, 0f, 1f,
+            1f, 2f, 0f, 1f
+        ];
+        mesh.m_Normals =
+        [
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f
+        ];
+        mesh.m_Indices = [0, 1, 2];
+        mesh.m_SubMeshes = new[]
+        {
+            new SubMesh
+            {
+                firstByte = 0,
+                indexCount = 3,
+                topology = GfxPrimitiveType.Triangles
+            }
+        };
+
+        var payload = MeshPreviewControl.BuildUniqueMeshCpuPayloadForTests(new Scene3DUniqueMesh
+        {
+            MeshIndex = 0,
+            Name = mesh.m_Name,
+            SourceMesh = mesh
+        });
+
+        // 3 vertices * 8 floats (pos3 + norm3 + uv2)
+        Assert.Equal(24, payload.InterleavedPosNormUv.Length);
+        // Vertex 0: Unity (1,0,0) -> RH (-1,0,0), Normal (1,0,0) -> RH (-1,0,0)
+        Assert.Equal(-1f, payload.InterleavedPosNormUv[0], 4);
+        Assert.Equal(-1f, payload.InterleavedPosNormUv[3], 4);
+        Assert.Equal(0f, payload.InterleavedPosNormUv[4], 4);
+        Assert.Equal(0f, payload.InterleavedPosNormUv[5], 4);
+        // Vertex 1: Unity (3,0,0) -> RH (-3,0,0), Normal (0,1,0) -> RH (0,1,0) — must NOT be garbled by stride-3 offset!
+        Assert.Equal(-3f, payload.InterleavedPosNormUv[8], 4);
+        Assert.Equal(0f, payload.InterleavedPosNormUv[11], 4);
+        Assert.Equal(1f, payload.InterleavedPosNormUv[12], 4);
+        Assert.Equal(0f, payload.InterleavedPosNormUv[13], 4);
+        // Vertex 2: Unity (1,2,0) -> RH (-1,2,0), Normal (0,0,1) -> RH (0,0,1)
+        Assert.Equal(-1f, payload.InterleavedPosNormUv[16], 4);
+        Assert.Equal(2f, payload.InterleavedPosNormUv[17], 4);
+        Assert.Equal(0f, payload.InterleavedPosNormUv[19], 4);
+        Assert.Equal(0f, payload.InterleavedPosNormUv[20], 4);
+        Assert.Equal(1f, payload.InterleavedPosNormUv[21], 4);
+        // Triangle winding reversed (0, 2, 1) to match X-reflection into right-handed space
+        Assert.Equal(new[] { 0, 2, 1 }, payload.Indices);
+
+        // Verify left-handed -> right-handed matrix conjugation matches ModelConverter.cs (-tx, ty, tz)
+        var unityWorld = System.Numerics.Matrix4x4.CreateTranslation(12f, 5f, -8f);
+        var rhWorld = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(unityWorld);
+        Assert.Equal(-12f, rhWorld.M41, 4);
+        Assert.Equal(5f, rhWorld.M42, 4);
+        Assert.Equal(-8f, rhWorld.M43, 4);
+
+        // Verify Unity _MetallicGlossMap 1.0 multipliers never turn matte architecture into mirror chrome
+        var maskDrivenPbr = new MaterialPbrSurface
+        {
+            Metallic = 1.0f,
+            Roughness = 0.0f,
+            MetallicRoughnessOrMaskSlot = new MaterialPbrTextureSlot { PropertyName = "_MetallicGlossMap", HasAssignedTexture = true }
+        };
+        Scene3DSceneBuilder.ClampSceneInstancedPbrScalars(maskDrivenPbr, out float effMetallic, out float effRoughness);
+        Assert.True(effMetallic <= 0.25f, $"Expected clamped metallic <= 0.25, got {effMetallic}");
+        Assert.True(effRoughness >= 0.65f, $"Expected clamped roughness >= 0.65, got {effRoughness}");
+
+        // Verify foliage / shader cutout tags promote alpha cutout cleanly
+        Assert.Equal(
+            MaterialPbrAlphaMode.Mask,
+            Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), "mat_tree_billboard", "Custom/Lit"));
+        Assert.Equal(
+            MaterialPbrAlphaMode.Mask,
+            Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), "mat_wall", "Custom/Lit", shaderHasCutoutTag: true));
+    }
 }

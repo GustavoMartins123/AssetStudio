@@ -393,11 +393,153 @@ public partial class MainWindow
                             }
                         }
 
-                        // 2. Extract exact PBR material surface using Asset List's MaterialPbrApproximationResolver!
-                        var pbr = MaterialPbrApproximationResolver.Resolve(rootMat);
+                        // 2. Resolve Shader across variant chain (including lazy cross-bundle shaders!) and inspect SubShader tags/passes
+                        Shader? resolvedShader = null;
+                        string resolvedShaderName = string.Empty;
+                        for (int m = 0; m < variantChain.Count && string.IsNullOrEmpty(resolvedShaderName); m++)
+                        {
+                            var owner = variantChain[m];
+                            var shaderPtr = owner.m_Shader;
+                            if (shaderPtr == null || shaderPtr.IsNull) continue;
+                            if (shaderPtr.TryGet(out var loadedShader) && loadedShader != null)
+                            {
+                                resolvedShader = loadedShader;
+                                resolvedShaderName = !string.IsNullOrWhiteSpace(loadedShader.m_ParsedForm?.m_Name)
+                                    ? loadedShader.m_ParsedForm!.m_Name.Trim()
+                                    : (loadedShader.m_Name ?? string.Empty).Trim();
+                                break;
+                            }
+
+                            if (assetsManager.LazyLoading && shaderPtr.TryGetAssetsFile(out var shaderSf) && shaderSf != null)
+                            {
+                                var shHandle = assetsManager.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(shaderSf, shaderPtr.m_PathID));
+                                if (shHandle != null)
+                                {
+                                    if (ResolveSemanticRelationHandleForPreview(shHandle) is Shader lazyShader)
+                                    {
+                                        resolvedShader = lazyShader;
+                                        resolvedShaderName = !string.IsNullOrWhiteSpace(lazyShader.m_ParsedForm?.m_Name)
+                                            ? lazyShader.m_ParsedForm!.m_Name.Trim()
+                                            : (lazyShader.m_Name ?? shHandle.Name ?? string.Empty).Trim();
+                                        break;
+                                    }
+                                    if (!string.IsNullOrWhiteSpace(shHandle.Name))
+                                    {
+                                        resolvedShaderName = shHandle.Name.Trim();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        bool shaderHasCutoutTag = false;
+                        bool shaderHasTransparentTag = false;
+                        bool shaderForwardPassIsBlend = false;
+
+                        // Check variant chain keywords and custom cutout floats (generic Unity/URP/ShaderGraph conventions)
+                        for (int m = 0; m < variantChain.Count && !shaderHasCutoutTag; m++)
+                        {
+                            var vm = variantChain[m];
+                            if (vm.m_ValidKeywords != null)
+                            {
+                                for (int ki = 0; ki < vm.m_ValidKeywords.Length; ki++)
+                                {
+                                    var kw = vm.m_ValidKeywords[ki];
+                                    if (string.IsNullOrWhiteSpace(kw)) continue;
+                                    if (kw.Contains("ALPHATEST", StringComparison.OrdinalIgnoreCase)
+                                        || kw.Contains("ALPHACLIP", StringComparison.OrdinalIgnoreCase)
+                                        || kw.Contains("ALPHA_TEST", StringComparison.OrdinalIgnoreCase)
+                                        || kw.Contains("ALPHA_CLIP", StringComparison.OrdinalIgnoreCase)
+                                        || kw.Contains("CUTOUT", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        shaderHasCutoutTag = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            var vmFloats = vm.m_SavedProperties?.m_Floats;
+                            if (!shaderHasCutoutTag && vmFloats != null)
+                            {
+                                for (int fi = 0; fi < vmFloats.Length; fi++)
+                                {
+                                    var fk = vmFloats[fi].Key;
+                                    if (string.IsNullOrWhiteSpace(fk)) continue;
+                                    if ((string.Equals(fk, "_AlphaTest", StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(fk, "_AlphaClip", StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(fk, "_UseAlphaClip", StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(fk, "_EnableAlphaCutoff", StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(fk, "_AlphaClipping", StringComparison.OrdinalIgnoreCase))
+                                        && vmFloats[fi].Value >= 0.5f)
+                                    {
+                                        shaderHasCutoutTag = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        var parsedSubShaders = resolvedShader?.m_ParsedForm?.m_SubShaders;
+                        if (parsedSubShaders is { Length: > 0 } && parsedSubShaders[0] != null)
+                        {
+                            var sub0 = parsedSubShaders[0];
+                            if (sub0.m_Tags?.tags != null)
+                            {
+                                for (int ti = 0; ti < sub0.m_Tags.tags.Length; ti++)
+                                {
+                                    var kv = sub0.m_Tags.tags[ti];
+                                    if (string.Equals(kv.Key, "RenderType", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        if (string.Equals(kv.Value, "TransparentCutout", StringComparison.OrdinalIgnoreCase))
+                                            shaderHasCutoutTag = true;
+                                        else if (string.Equals(kv.Value, "Transparent", StringComparison.OrdinalIgnoreCase))
+                                            shaderHasTransparentTag = true;
+                                    }
+                                    else if (string.Equals(kv.Key, "Queue", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(kv.Value))
+                                    {
+                                        if (kv.Value.Contains("AlphaTest", StringComparison.OrdinalIgnoreCase))
+                                            shaderHasCutoutTag = true;
+                                        else if (kv.Value.Contains("Transparent", StringComparison.OrdinalIgnoreCase)
+                                            || kv.Value.Contains("Overlay", StringComparison.OrdinalIgnoreCase))
+                                            shaderHasTransparentTag = true;
+                                    }
+                                }
+                            }
+
+                            if (sub0.m_Passes != null)
+                            {
+                                for (int pi = 0; pi < sub0.m_Passes.Length; pi++)
+                                {
+                                    var pass = sub0.m_Passes[pi];
+                                    if (pass == null || pass.m_Type != PassType.Normal) continue;
+                                    var rt0 = pass.m_State?.rtBlend is { Length: > 0 } ? pass.m_State.rtBlend[0] : null;
+                                    if (rt0?.destBlend != null && string.IsNullOrEmpty(rt0.destBlend.name) && rt0.destBlend.val >= 0.5f)
+                                    {
+                                        shaderForwardPassIsBlend = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Extract exact PBR material surface using Asset List's MaterialPbrApproximationResolver!
+                        var pbr = MaterialPbrApproximationResolver.Resolve(
+                            rootMat,
+                            string.IsNullOrWhiteSpace(resolvedShaderName) ? null : resolvedShaderName);
                         var baseColor = pbr.BaseColor;
-                        bool preserveAlpha = pbr.AlphaMode != MaterialPbrAlphaMode.Opaque
-                            || ShouldPreserveMaterialTextureAlpha(rootMat, pbr.ShaderName);
+                        var alphaMode = Scene3DSceneBuilder.InferSceneAlphaMode(
+                            pbr,
+                            rootMat.m_Name,
+                            string.IsNullOrWhiteSpace(resolvedShaderName) ? pbr.ShaderName : resolvedShaderName,
+                            shaderHasCutoutTag: shaderHasCutoutTag,
+                            shaderHasTransparentTag: shaderHasTransparentTag,
+                            shaderForwardPassIsBlend: shaderForwardPassIsBlend);
+                        bool preserveAlpha = alphaMode != MaterialPbrAlphaMode.Opaque
+                            || ShouldPreserveMaterialTextureAlpha(rootMat, string.IsNullOrWhiteSpace(resolvedShaderName) ? pbr.ShaderName : resolvedShaderName);
+                        if (preserveAlpha && alphaMode == MaterialPbrAlphaMode.Opaque)
+                        {
+                            alphaMode = MaterialPbrAlphaMode.Mask;
+                        }
+                        Scene3DSceneBuilder.ClampSceneInstancedPbrScalars(pbr, out float effectiveMetallic, out float effectiveRoughness);
 
                         string texAssetId = string.Empty;
                         Texture2D? directTex = null;
@@ -539,10 +681,10 @@ public partial class MainWindow
                             PreserveAlpha: preserveAlpha,
                             MaterialName: rootMat.m_Name ?? string.Empty,
                             DirectTexture: directTex,
-                            Metallic: pbr.Metallic,
-                            Roughness: pbr.Roughness,
+                            Metallic: effectiveMetallic,
+                            Roughness: effectiveRoughness,
                             AlphaCutoff: pbr.AlphaCutoff,
-                            AlphaMode: (int)pbr.AlphaMode,
+                            AlphaMode: (int)alphaMode,
                             IsUnlit: pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit,
                             EmissionColor: pbr.EmissionColor);
                     }
@@ -557,16 +699,21 @@ public partial class MainWindow
 
                         Scene3DResolvedSurface? resolved = null;
 
-                        // Prefer resolving from the live Material when already loaded (gives full PBR + Material Variant properties!)
+                        // Always prefer the real Material object (in memory or materialized once per unique material)
+                        // so Material Variants (m_Parent), Shader tags, AlphaMode/Cutout, and PBR parameters resolve 100%!
                         var matHandle = ResolveMaterialHandleByAssetIdForPreview(matAssetId);
                         if (matHandle?.RealObject is Material inMemoryMat)
                         {
                             resolved = ResolveSurfaceFromLoadedMaterial(inMemoryMat);
                         }
+                        else if (matHandle != null && ResolveSemanticRelationHandleForPreview(matHandle) is Material loadedMat)
+                        {
+                            resolved = ResolveSurfaceFromLoadedMaterial(loadedMat);
+                        }
 
                         if (resolved == null && !string.IsNullOrWhiteSpace(cacheFolder) && !string.IsNullOrWhiteSpace(cacheSignature))
                         {
-                            // Follow ParentMaterialAssetId chain in SQLite MaterialCache (O(1) WAL lookup!)
+                            // Fallback when the Material's source bundle is missing or encrypted: follow SQLite MaterialCache chain.
                             var lookupId = matAssetId;
                             for (int hop = 0; hop < 4 && !string.IsNullOrWhiteSpace(lookupId); hop++)
                             {
@@ -593,7 +740,12 @@ public partial class MainWindow
                                         }
                                     }
 
-                                    bool preserveAlpha = ShouldPreserveMaterialTextureAlpha(null, cachedMat.ShaderName);
+                                    var inferredAlpha = Scene3DSceneBuilder.InferSceneAlphaMode(
+                                        new MaterialPbrSurface(),
+                                        cachedMat.MaterialName,
+                                        cachedMat.ShaderName);
+                                    bool preserveAlpha = inferredAlpha != MaterialPbrAlphaMode.Opaque
+                                        || ShouldPreserveMaterialTextureAlpha(null, cachedMat.ShaderName);
                                     var baseColor = new System.Numerics.Vector4(
                                         Math.Clamp(float.IsFinite(cachedMat.BaseColorR) ? cachedMat.BaseColorR : 1f, 0.05f, 1f),
                                         Math.Clamp(float.IsFinite(cachedMat.BaseColorG) ? cachedMat.BaseColorG : 1f, 0.05f, 1f),
@@ -606,18 +758,14 @@ public partial class MainWindow
                                         UvScaleOffset: uvScaleOffset,
                                         PreserveAlpha: preserveAlpha,
                                         MaterialName: cachedMat.MaterialName,
-                                        AlphaMode: preserveAlpha ? (int)MaterialPbrAlphaMode.Mask : (int)MaterialPbrAlphaMode.Opaque);
+                                        AlphaMode: preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
+                                            ? (int)MaterialPbrAlphaMode.Mask
+                                            : (int)inferredAlpha);
                                     break;
                                 }
 
                                 lookupId = cachedMat.ParentMaterialAssetId;
                             }
-                        }
-
-                        // Cold fallback: materialize the Material object (and its variant chain) just like GLB export does!
-                        if (resolved == null && matHandle != null && ResolveSemanticRelationHandleForPreview(matHandle) is Material loadedMat)
-                        {
-                            resolved = ResolveSurfaceFromLoadedMaterial(loadedMat);
                         }
 
                         surfaceByMatAssetId[matAssetId] = resolved;
@@ -806,16 +954,17 @@ public partial class MainWindow
                                     resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
                                     beforeLoadFile: RemovePendingFileFromProgressiveQueue,
                                     maxDepth: 4,
-                                    maxAdditionalFiles: 512,
+                                    maxAdditionalFiles: 2048,
                                     cancellationToken: token);
 
                                 if (assetsManager.LazyLoading)
                                 {
-                                    ReportPreviewLoading(32, $"Materializing meshes & colliders across {closure.AllLoadedFiles.Count} file(s)...");
+                                    ReportPreviewLoading(32, $"Materializing meshes, materials & shaders across {closure.AllLoadedFiles.Count} file(s)...");
                                     var previewTypes = new HashSet<ClassIDType>
                                     {
                                         ClassIDType.Mesh,
                                         ClassIDType.Material,
+                                        ClassIDType.Shader,
                                         ClassIDType.LODGroup,
                                         ClassIDType.BoxCollider,
                                         ClassIDType.SphereCollider,

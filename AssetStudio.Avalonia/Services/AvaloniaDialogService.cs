@@ -211,8 +211,10 @@ namespace AssetStudio.Avalonia.Services
                 return null;
             }
 
-            var vm = new ViewModels.DecryptionKeyDialogViewModel(context, this);
-            var dialog = new DecryptionKeyDialog(vm);
+            DecryptionKeyDialog? dialog = null;
+            var dialogScopedService = new AvaloniaDialogService(() => dialog ?? owner);
+            var vm = new ViewModels.DecryptionKeyDialogViewModel(context, dialogScopedService);
+            dialog = new DecryptionKeyDialog(vm);
             return await dialog.ShowDialog<ViewModels.DecryptionKeyDialogResult?>(owner);
         }
 

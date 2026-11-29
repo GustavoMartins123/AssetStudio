@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.CLI;
 using Xunit;
@@ -391,6 +392,115 @@ namespace AssetStudio.Tests
             {
                 RuntimeGameCaptureTests.TryDeleteDirectory(root);
             }
+        }
+
+        [Fact]
+        public async Task DecryptionKeyDialog_ReusesManagedProjectExecutableAndStartsPickerAtGameRoot()
+        {
+            string root = RuntimeGameCaptureTests.CreateTempDirectory();
+            try
+            {
+                string storeDir = Path.Combine(root, "Store");
+                string gameRoot = Path.Combine(root, "SampleGame");
+                string deepBundles = Path.Combine(gameRoot, "SampleGame_Data", "StreamingAssets", "aa", "StandaloneWindows64");
+                Directory.CreateDirectory(deepBundles);
+
+                string primaryExe = Path.Combine(gameRoot, "SampleGame.exe");
+                string altExe = Path.Combine(gameRoot, "SampleGameAlt.exe");
+                File.WriteAllBytes(primaryExe, new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+                File.WriteAllBytes(altExe, new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+
+                string encrypted = Path.Combine(deepBundles, "stage.bundle");
+                File.WriteAllBytes(encrypted, new byte[96]);
+
+                var store = new AssetStudio.Avalonia.ProjectManagerStore(storeDir);
+                var project = new AssetStudio.Avalonia.ManagedProject
+                {
+                    Name = "SampleGame",
+                    ProjectRoot = gameRoot
+                };
+                store.SaveProject(project);
+
+                // ProjectManagerStore automatically persists & resolves the game executable from ManagedProjects!
+                var loaded = store.GetProject(project.Id);
+                Assert.NotNull(loaded);
+                Assert.Equal(Path.GetFullPath(primaryExe), loaded!.GameExecutablePath);
+                Assert.Equal(Path.GetFullPath(primaryExe), store.ResolveProjectExecutablePathByRoot(deepBundles));
+
+                string? savedFromCallback = null;
+                var fakeDialogs = new CapturingPickerDialogService(altExe);
+                var barrier = new StreamEncryptionBarrier("EncryptedBundleContainer", encrypted, "Encrypted container", 0.9, "AA BB");
+                var vm = new DecryptionKeyDialogViewModel(
+                    new DecryptionDialogContext(
+                        IsInitialLoadPrompt: false,
+                        ProjectRoot: gameRoot,
+                        ReadableAssetFileCount: 10,
+                        EncryptedFileCount: 1,
+                        CoveragePercent: 90.9,
+                        DetectedBarriers: new[] { barrier },
+                        KnownGameExecutablePath: store.ResolveProjectExecutablePath(loaded, gameRoot),
+                        OnGameExecutableSelected: chosen =>
+                        {
+                            savedFromCallback = chosen;
+                            store.SaveProjectExecutablePath(project.Id, chosen);
+                        }),
+                    dialogService: fakeDialogs,
+                    userProfilesDirectoryOverride: root);
+
+                // Auto-resolved directly from ManagedProjects without forcing user to re-pick!
+                Assert.True(vm.HasCaptureTarget);
+                Assert.Contains("SampleGame", vm.CaptureGameSummaryText, StringComparison.Ordinal);
+
+                // Choosing another executable opens picker at game root (NOT deepBundles!) and persists back to ManagedProjects
+                await vm.ChooseCaptureExecutableCommand.ExecuteAsync(null);
+                Assert.NotNull(fakeDialogs.LastRequest);
+                Assert.Equal(Path.GetFullPath(gameRoot), Path.GetFullPath(fakeDialogs.LastRequest!.SuggestedStartDirectory!));
+                Assert.Equal(Path.GetFullPath(altExe), savedFromCallback);
+                Assert.Contains("SampleGameAlt", vm.CaptureGameSummaryText, StringComparison.Ordinal);
+                Assert.Contains("SampleGameAlt.exe", vm.CaptureStatusText, StringComparison.Ordinal);
+                Assert.Equal(Path.GetFullPath(altExe), store.GetProject(project.Id)!.GameExecutablePath);
+
+                // Invalid executable reports visible status directly inside the Capture card as well as ValidationError
+                vm.SetCaptureExecutable(Path.Combine(root, "does-not-exist.exe"));
+                Assert.True(vm.HasValidationError);
+                Assert.True(vm.HasCaptureStatusText);
+            }
+            finally
+            {
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+                RuntimeGameCaptureTests.TryDeleteDirectory(root);
+            }
+        }
+
+        private sealed class CapturingPickerDialogService : AssetStudio.Avalonia.Services.IDialogService
+        {
+            private readonly string _fileToReturn;
+
+            public CapturingPickerDialogService(string fileToReturn)
+            {
+                _fileToReturn = fileToReturn;
+            }
+
+            public AssetStudio.Avalonia.Services.FilePickerRequest? LastRequest { get; private set; }
+
+            public Task<IReadOnlyList<string>> PickOpenFilesAsync(AssetStudio.Avalonia.Services.FilePickerRequest request)
+            {
+                LastRequest = request;
+                return Task.FromResult<IReadOnlyList<string>>(new[] { _fileToReturn });
+            }
+
+            public Task<string?> PickOpenFolderAsync(AssetStudio.Avalonia.Services.FolderPickerRequest request) => Task.FromResult<string?>(null);
+            public Task<string?> PickSaveFileAsync(AssetStudio.Avalonia.Services.SaveFilePickerRequest request) => Task.FromResult<string?>(null);
+            public Task ShowMessageAsync(string title, string message) => Task.CompletedTask;
+            public Task ShowErrorAsync(string title, string message) => Task.CompletedTask;
+            public Task<bool> ConfirmAsync(string title, string message) => Task.FromResult(false);
+            public Task<AssetStudio.Avalonia.RiskyLoadChoice> ShowRiskyLoadDialogAsync(string title, string message) => Task.FromResult(AssetStudio.Avalonia.RiskyLoadChoice.Cancel);
+            public Task<bool> ShowExportOptionsAsync(AssetStudio.Avalonia.AvaloniaAppSettings settings) => Task.FromResult(false);
+            public Task<AssetStudio.Avalonia.Services.ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath) => Task.FromResult<AssetStudio.Avalonia.Services.ProjectManagerDialogResult?>(null);
+            public Task<bool> CopyTextToClipboardAsync(string text) => Task.FromResult(false);
+            public Task<bool> OpenPathInExplorerAsync(string path) => Task.FromResult(false);
+            public Task<bool> RevealFileInExplorerAsync(string filePath) => Task.FromResult(false);
+            public Task<bool> OpenUrlAsync(string url) => Task.FromResult(false);
         }
 
         [Fact]

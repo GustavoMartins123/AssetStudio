@@ -753,7 +753,9 @@ public static class Scene3DSceneBuilder
             }
 
             Transform? transform = ResolveTransform(go);
-            Matrix4x4 world = transform != null ? ResolveWorldMatrix(transform, worldMatrixCache, visitingScratch) : Matrix4x4.Identity;
+            Matrix4x4 world = transform != null
+                ? ConvertLeftHandedMatrixToRightHanded(ResolveWorldMatrix(transform, worldMatrixCache, visitingScratch))
+                : Matrix4x4.Identity;
             string path = transform != null ? ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject");
             bool effectiveActive = transform != null ? ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
@@ -1315,6 +1317,9 @@ public static class Scene3DSceneBuilder
             color = new System.Numerics.Vector4(1f, 1f, 1f, Math.Clamp(color.W, 0.2f, 1f));
         }
 
+        ClampSceneInstancedPbrScalars(pbr, out float metallic, out float roughness);
+        var alphaMode = InferSceneAlphaMode(pbr, mat.m_Name, pbr.ShaderName);
+
         string texId = mainTex?.assetsFile != null
             ? AssetHandle.BuildUniqueID(mainTex.assetsFile, mainTex.m_PathID)
             : string.Empty;
@@ -1323,15 +1328,126 @@ public static class Scene3DSceneBuilder
             BaseColor: color,
             TextureAssetId: texId,
             UvScaleOffset: uvScaleOffset,
-            PreserveAlpha: pbr.AlphaMode != MaterialPbrAlphaMode.Opaque,
+            PreserveAlpha: alphaMode != MaterialPbrAlphaMode.Opaque,
             MaterialName: mat.m_Name ?? string.Empty,
             DirectTexture: mainTex,
-            Metallic: pbr.Metallic,
-            Roughness: pbr.Roughness,
+            Metallic: metallic,
+            Roughness: roughness,
             AlphaCutoff: pbr.AlphaCutoff,
-            AlphaMode: (int)pbr.AlphaMode,
+            AlphaMode: (int)alphaMode,
             IsUnlit: pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit,
             EmissionColor: pbr.EmissionColor);
+    }
+
+    /// <summary>
+    /// Converts a Unity left-handed transform matrix into right-handed OpenGL space by conjugating
+    /// with the X-reflection matrix F = diag(-1, 1, 1, 1), matching ModelConverter.cs's exact
+    /// position (-X, Y, Z) and quaternion (qx, -qy, -qz, qw) conversion so signs and geometry are never mirrored.
+    /// </summary>
+    public static Matrix4x4 ConvertLeftHandedMatrixToRightHanded(Matrix4x4 m) => new(
+        m.M11, -m.M12, -m.M13, m.M14,
+        -m.M21, m.M22, m.M23, m.M24,
+        -m.M31, m.M32, m.M33, m.M34,
+        -m.M41, m.M42, m.M43, m.M44);
+
+    /// <summary>
+    /// Prevents Unity PBR map multipliers (e.g. _Metallic = 1.0 and _Smoothness = 1.0 when driven by a
+    /// _MetallicGlossMap or _MaskMap) from rendering matte architectural surfaces as mirror chrome in
+    /// the single-texture instanced scene shader.
+    /// </summary>
+    public static void ClampSceneInstancedPbrScalars(MaterialPbrSurface pbr, out float metallic, out float roughness)
+    {
+        ArgumentNullException.ThrowIfNull(pbr);
+        metallic = float.IsFinite(pbr.Metallic) ? Math.Clamp(pbr.Metallic, 0f, 1f) : 0f;
+        roughness = float.IsFinite(pbr.Roughness) ? Math.Clamp(pbr.Roughness, 0.08f, 1f) : 0.65f;
+
+        bool drivenByMaskMap = pbr.MetallicRoughnessOrMaskSlot != null;
+        if (drivenByMaskMap)
+        {
+            if (metallic >= 0.90f)
+            {
+                metallic = 0.15f;
+            }
+            else
+            {
+                metallic = Math.Min(metallic, 0.35f);
+            }
+
+            roughness = Math.Max(roughness, 0.68f);
+        }
+        else if (pbr.SubFamily != ShaderPreviewSubFamily.CustomWaterOrGlass)
+        {
+            roughness = Math.Max(roughness, 0.28f);
+        }
+    }
+
+    public static MaterialPbrAlphaMode InferSceneAlphaMode(
+        MaterialPbrSurface pbr,
+        string? materialName,
+        string? shaderName,
+        bool shaderHasCutoutTag = false,
+        bool shaderHasTransparentTag = false,
+        bool shaderForwardPassIsBlend = false)
+    {
+        if (pbr.AlphaMode != MaterialPbrAlphaMode.Opaque)
+        {
+            return pbr.AlphaMode;
+        }
+
+        if (shaderHasCutoutTag)
+        {
+            return MaterialPbrAlphaMode.Mask;
+        }
+
+        if (shaderHasTransparentTag || shaderForwardPassIsBlend)
+        {
+            return MaterialPbrAlphaMode.Blend;
+        }
+
+        if (pbr.SubFamily == ShaderPreviewSubFamily.CustomFoliage)
+        {
+            return MaterialPbrAlphaMode.Mask;
+        }
+
+        if (ContainsCutoutHint(shaderName) || ContainsCutoutHint(materialName))
+        {
+            return MaterialPbrAlphaMode.Mask;
+        }
+
+        if (ContainsTransparentHint(shaderName) || ContainsTransparentHint(materialName))
+        {
+            return MaterialPbrAlphaMode.Blend;
+        }
+
+        return MaterialPbrAlphaMode.Opaque;
+    }
+
+    private static bool ContainsCutoutHint(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return name.Contains("cutout", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("alphatest", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("alphaclip", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("foliage", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("leaf", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("leaves", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("tree", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("grass", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("bush", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("vegetation", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("billboard", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("fence", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("grate", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("chainlink", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("wire", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ContainsTransparentHint(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return name.Contains("decal", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("transparent", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("glass", StringComparison.OrdinalIgnoreCase);
     }
 
     public static System.Numerics.Vector4 ExtractUvScaleOffset(UnityTexEnv? env)
@@ -1475,7 +1591,8 @@ public static class Scene3DSceneBuilder
                 var sm = mesh.m_SubMeshes[s];
                 if (sm.localAABB != null)
                 {
-                    var c = new System.Numerics.Vector3(sm.localAABB.m_Center.X, sm.localAABB.m_Center.Y, sm.localAABB.m_Center.Z);
+                    // Mirror X into right-handed space to match BuildUniqueMeshCpuPayload (-x, y, z)
+                    var c = new System.Numerics.Vector3(-sm.localAABB.m_Center.X, sm.localAABB.m_Center.Y, sm.localAABB.m_Center.Z);
                     var e = new System.Numerics.Vector3(MathF.Abs(sm.localAABB.m_Extent.X), MathF.Abs(sm.localAABB.m_Extent.Y), MathF.Abs(sm.localAABB.m_Extent.Z));
                     if (e.LengthSquared() > 1e-8f)
                     {
@@ -1495,12 +1612,14 @@ public static class Scene3DSceneBuilder
             max = System.Numerics.Vector3.Zero;
             return;
         }
-        int count = Math.Min(mesh.m_VertexCount, verts.Length / 3);
+        int posStride = verts.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        int count = Math.Min(mesh.m_VertexCount, verts.Length / posStride);
         for (int i = 0; i < count; i++)
         {
-            float x = verts[i * 3 + 0];
-            float y = verts[i * 3 + 1];
-            float z = verts[i * 3 + 2];
+            int po = i * posStride;
+            float x = -verts[po + 0];
+            float y = verts[po + 1];
+            float z = verts[po + 2];
             if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z)) continue;
             if (x < min.X) min.X = x;
             if (y < min.Y) min.Y = y;
@@ -1522,7 +1641,7 @@ public static class Scene3DSceneBuilder
         max = new System.Numerics.Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
         for (int i = 0; i < points.Length; i++)
         {
-            var p = new System.Numerics.Vector3(points[i].X, points[i].Y, points[i].Z);
+            var p = new System.Numerics.Vector3(-points[i].X, points[i].Y, points[i].Z);
             min = System.Numerics.Vector3.Min(min, p);
             max = System.Numerics.Vector3.Max(max, p);
         }

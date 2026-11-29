@@ -18,7 +18,7 @@ namespace AssetStudio.Avalonia
         private const int InstanceFloatStride = 32; // 16 mat4 + 4 tint + 4 uvScaleOffset + 4 pbrParams + 4 emissionAndMode
         private const int InstanceByteStride = InstanceFloatStride * sizeof(float); // 128 bytes
 
-        private sealed class PreparedUniqueMeshCpu
+        internal sealed class PreparedUniqueMeshCpu
         {
             public float[] InterleavedPosNormUv = Array.Empty<float>(); // [px,py,pz, nx,ny,nz, u,v] * vCount
             public int[] Indices = Array.Empty<int>();
@@ -618,6 +618,10 @@ namespace AssetStudio.Avalonia
             var glProj = ToOpenTkMatrix(sysProj);
             GL.UniformMatrix4(uniformViewMatrixSceneInstanced, false, ref glView);
             GL.UniformMatrix4(uniformProjMatrixSceneInstanced, false, ref glProj);
+            if (uniformSceneInstancedCameraPos >= 0)
+            {
+                GL.Uniform3(uniformSceneInstancedCameraPos, activeCamPos.X, activeCamPos.Y, activeCamPos.Z);
+            }
             GL.ActiveTexture(TextureUnit.Texture0);
             GL.Uniform1(uniformSceneInstancedMainTex, 0);
 
@@ -727,6 +731,9 @@ namespace AssetStudio.Avalonia
             dst[offset + 31] = item.AlphaMode;
         }
 
+        internal static PreparedUniqueMeshCpu BuildUniqueMeshCpuPayloadForTests(Scene3DUniqueMesh unique)
+            => BuildUniqueMeshCpuPayload(unique);
+
         private static PreparedUniqueMeshCpu BuildUniqueMeshCpuPayload(Scene3DUniqueMesh unique)
         {
             if (unique.SourceMesh != null)
@@ -738,23 +745,64 @@ namespace AssetStudio.Avalonia
                     return new PreparedUniqueMeshCpu();
                 }
 
-                int vCount = Math.Min(mesh.m_VertexCount, mesh.m_Vertices.Length / 3);
-                bool hasNormals = mesh.m_Normals != null && mesh.m_Normals.Length >= vCount * 3;
+                // Reuse the exact 3/4-component vertex and normal stride rules from MeshPreviewControl.MeshProcessing
+                // and ModelConverter (Unity 6 SNorm16x4 / Float16x4 streams decode as 4-float elements!).
+                int posStride = mesh.m_Vertices.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+                int vCount = Math.Min(mesh.m_VertexCount, mesh.m_Vertices.Length / posStride);
+                if (vCount <= 0)
+                {
+                    return new PreparedUniqueMeshCpu();
+                }
+
+                int normStride = mesh.m_Normals != null && mesh.m_Normals.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+                bool hasNormals = mesh.m_Normals != null && mesh.m_Normals.Length >= vCount * normStride;
                 var uvData = BuildPreviewUvData(mesh.m_UV0, vCount);
                 bool hasUvs = uvData != null && uvData.Length >= vCount;
 
+                int validNormalCount = 0;
                 var verts = new float[vCount * SceneVertexFloatStride];
                 for (int v = 0; v < vCount; v++)
                 {
                     int o = v * SceneVertexFloatStride;
-                    verts[o + 0] = mesh.m_Vertices[v * 3 + 0];
-                    verts[o + 1] = mesh.m_Vertices[v * 3 + 1];
-                    verts[o + 2] = mesh.m_Vertices[v * 3 + 2];
+                    int po = v * posStride;
+                    float vx = mesh.m_Vertices[po + 0];
+                    float vy = mesh.m_Vertices[po + 1];
+                    float vz = mesh.m_Vertices[po + 2];
+                    // Convert Unity left-handed (+X right, +Y up, +Z forward) to right-handed OpenGL
+                    // matching ModelConverter.cs (-X, Y, Z) so signs, buildings, and text are never mirrored.
+                    verts[o + 0] = float.IsFinite(vx) ? -vx : 0f;
+                    verts[o + 1] = float.IsFinite(vy) ? vy : 0f;
+                    verts[o + 2] = float.IsFinite(vz) ? vz : 0f;
                     if (hasNormals)
                     {
-                        verts[o + 3] = mesh.m_Normals![v * 3 + 0];
-                        verts[o + 4] = mesh.m_Normals[v * 3 + 1];
-                        verts[o + 5] = mesh.m_Normals[v * 3 + 2];
+                        int no = v * normStride;
+                        float nx = mesh.m_Normals![no + 0];
+                        float ny = mesh.m_Normals[no + 1];
+                        float nz = mesh.m_Normals[no + 2];
+                        if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
+                        {
+                            float lenSq = nx * nx + ny * ny + nz * nz;
+                            if (lenSq > 1e-8f)
+                            {
+                                float invLen = 1f / MathF.Sqrt(lenSq);
+                                verts[o + 3] = -nx * invLen;
+                                verts[o + 4] = ny * invLen;
+                                verts[o + 5] = nz * invLen;
+                                validNormalCount++;
+                            }
+                            else
+                            {
+                                verts[o + 3] = 0f;
+                                verts[o + 4] = 1f;
+                                verts[o + 5] = 0f;
+                            }
+                        }
+                        else
+                        {
+                            verts[o + 3] = 0f;
+                            verts[o + 4] = 1f;
+                            verts[o + 5] = 0f;
+                        }
                     }
                     else
                     {
@@ -771,7 +819,7 @@ namespace AssetStudio.Avalonia
                 }
 
                 int[] indices = ExtractMeshSubMeshIndices(mesh, unique.FirstSubMesh, unique.SubMeshCount, vCount);
-                if (!hasNormals && indices.Length >= 3)
+                if ((!hasNormals || validNormalCount == 0) && indices.Length >= 3)
                 {
                     ComputeSmoothNormalsInPlace(verts, indices);
                 }
@@ -796,12 +844,12 @@ namespace AssetStudio.Avalonia
                 for (int v = 0; v < vCount; v++)
                 {
                     int o = v * SceneVertexFloatStride;
-                    verts[o + 0] = geom.Positions[v].X;
+                    verts[o + 0] = -geom.Positions[v].X;
                     verts[o + 1] = geom.Positions[v].Y;
                     verts[o + 2] = geom.Positions[v].Z;
                     if (v < geom.Normals.Length)
                     {
-                        verts[o + 3] = geom.Normals[v].X;
+                        verts[o + 3] = -geom.Normals[v].X;
                         verts[o + 4] = geom.Normals[v].Y;
                         verts[o + 5] = geom.Normals[v].Z;
                     }
@@ -821,9 +869,10 @@ namespace AssetStudio.Avalonia
                     int i2 = geom.TriangleIndices[i + 2];
                     if ((uint)i0 < (uint)vCount && (uint)i1 < (uint)vCount && (uint)i2 < (uint)vCount)
                     {
+                        // Reverse winding to match X-reflection into right-handed OpenGL space
                         validIndices.Add(i0);
-                        validIndices.Add(i1);
                         validIndices.Add(i2);
+                        validIndices.Add(i1);
                     }
                 }
 
@@ -844,13 +893,13 @@ namespace AssetStudio.Avalonia
 
             if (subMeshCount > 0 && mesh.m_SubMeshes != null && firstSubMesh < mesh.m_SubMeshes.Length)
             {
-                // Sum triangle offsets before firstSubMesh and copy ONLY [firstSubMesh .. firstSubMesh + subMeshCount)
+                // Sum exact submesh indexCounts matching Mesh.GetTriangles() / BuildSubMeshIndexCounts
                 int indexCursor = 0;
                 int endSub = Math.Min(mesh.m_SubMeshes.Length, firstSubMesh + subMeshCount);
                 var sliced = new List<int>();
                 for (int s = 0; s < endSub; s++)
                 {
-                    int count = (int)(mesh.m_SubMeshes[s].indexCount / 3) * 3;
+                    int count = (int)mesh.m_SubMeshes[s].indexCount;
                     if (s >= firstSubMesh)
                     {
                         int limit = Math.Min(src.Count, indexCursor + count);
@@ -861,9 +910,10 @@ namespace AssetStudio.Avalonia
                             uint i2 = src[i + 2];
                             if (i0 < (uint)vertexCount && i1 < (uint)vertexCount && i2 < (uint)vertexCount)
                             {
+                                // Reverse triangle winding (i0, i2, i1) to match X-reflection into right-handed space
                                 sliced.Add((int)i0);
-                                sliced.Add((int)i1);
                                 sliced.Add((int)i2);
+                                sliced.Add((int)i1);
                             }
                         }
                     }
@@ -881,8 +931,8 @@ namespace AssetStudio.Avalonia
                 if (i0 < (uint)vertexCount && i1 < (uint)vertexCount && i2 < (uint)vertexCount)
                 {
                     all.Add((int)i0);
-                    all.Add((int)i1);
                     all.Add((int)i2);
+                    all.Add((int)i1);
                 }
             }
             return all.ToArray();

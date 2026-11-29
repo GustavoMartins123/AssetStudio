@@ -31,7 +31,9 @@ namespace AssetStudio.Avalonia.ViewModels
         int EncryptedFileCount,
         double CoveragePercent,
         IReadOnlyList<StreamEncryptionBarrier> DetectedBarriers,
-        IReadOnlyList<DecryptionHintEntry>? CatalogHints = null);
+        IReadOnlyList<DecryptionHintEntry>? CatalogHints = null,
+        string? KnownGameExecutablePath = null,
+        Action<string>? OnGameExecutableSelected = null);
 
     public sealed class DecryptionBarrierSampleItem
     {
@@ -224,7 +226,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private VariantAdapterOptionViewModel? _selectedVariantAdapter;
         private string _variantAdaptersSummaryText = string.Empty;
         private bool _isRefreshingVariantAdapters;
+        private readonly List<string> _captureCandidateFiles = new();
         private string? _captureSourceFile;
+        private string? _selectedExecutablePath;
         private GameCaptureTarget? _captureTarget;
         private bool _isCapturing;
         private string _captureStatusText = string.Empty;
@@ -280,18 +284,23 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
-            _captureSourceFile = (_context.DetectedBarriers ?? Array.Empty<StreamEncryptionBarrier>())
-                .Select(static barrier => barrier.FilePath)
-                .FirstOrDefault(static path => !string.IsNullOrWhiteSpace(path) && File.Exists(path));
-            if (_captureSourceFile == null
-                && _context.EncryptedFileCount > 0
-                && !string.IsNullOrWhiteSpace(_context.ProjectRoot)
-                && Directory.Exists(_context.ProjectRoot))
+            CollectInitialCaptureCandidates();
+            _captureSourceFile = _captureCandidateFiles.FirstOrDefault();
+
+            if (!string.IsNullOrWhiteSpace(_context.KnownGameExecutablePath) && File.Exists(_context.KnownGameExecutablePath))
             {
-                _captureSourceFile = TryFindEncryptedSampleFileInDirectory(_context.ProjectRoot);
+                _selectedExecutablePath = Path.GetFullPath(_context.KnownGameExecutablePath);
+                _captureTarget = TryBuildCaptureTargetForExecutable(_selectedExecutablePath, out _);
             }
 
-            _captureTarget = _captureSourceFile == null ? null : GameCaptureTarget.TryResolve(_captureSourceFile);
+            if (_captureTarget == null && _captureSourceFile != null)
+            {
+                _captureTarget = GameCaptureTarget.TryResolve(_captureSourceFile);
+                if (_captureTarget != null)
+                {
+                    _selectedExecutablePath = _captureTarget.ExecutablePath;
+                }
+            }
 
             NewProfileCommand = new RelayCommand(ResetEditorForm);
             LoadSelectedProfileCommand = new RelayCommand(LoadSelectedProfileIntoEditor, () => SelectedProfile != null);
@@ -773,58 +782,235 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _captureProgressPercent, value);
         }
 
-        public void SetCaptureExecutable(string? executablePath)
+        private static readonly HashSet<string> SkippedSampleExtensions = new(StringComparer.OrdinalIgnoreCase)
         {
-            ClearFeedback();
-            var sampleFile = _captureSourceFile;
-            if (sampleFile == null && !string.IsNullOrWhiteSpace(executablePath) && File.Exists(executablePath))
+            ".exe", ".dll", ".pdb", ".so", ".dylib", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ico", ".webp", ".svg",
+            ".txt", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".log", ".meta", ".cs", ".h", ".cpp",
+            ".shader", ".hlsl", ".cginc", ".ttf", ".otf", ".wav", ".mp3", ".ogg", ".mp4", ".webm", ".db", ".db-wal", ".db-shm"
+        };
+
+        private void CollectInitialCaptureCandidates()
+        {
+            _captureCandidateFiles.Clear();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var blockAligned = new List<string>();
+            var others = new List<string>();
+
+            foreach (var barrier in _context.DetectedBarriers ?? Array.Empty<StreamEncryptionBarrier>())
             {
-                var exeDir = Path.GetDirectoryName(Path.GetFullPath(executablePath));
-                if (!string.IsNullOrWhiteSpace(exeDir) && Directory.Exists(exeDir))
+                if (UnityHeaderProbe.IsNonStreamDiagnosticHint(barrier.ProviderId))
                 {
-                    sampleFile = TryFindEncryptedSampleFileInDirectory(exeDir);
-                    if (sampleFile != null)
+                    continue;
+                }
+
+                var path = barrier.FilePath;
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || !seen.Add(path))
+                {
+                    continue;
+                }
+
+                var ext = Path.GetExtension(path);
+                if (string.Equals(ext, ".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (IsBlockAlignedSampleFile(path))
+                {
+                    blockAligned.Add(path);
+                }
+                else
+                {
+                    others.Add(path);
+                }
+            }
+
+            _captureCandidateFiles.AddRange(blockAligned);
+            _captureCandidateFiles.AddRange(others);
+
+            if (blockAligned.Count == 0
+                && _context.EncryptedFileCount > 0
+                && !string.IsNullOrWhiteSpace(_context.ProjectRoot)
+                && Directory.Exists(_context.ProjectRoot))
+            {
+                var found = TryFindEncryptedSampleFileInDirectory(_context.ProjectRoot);
+                if (!string.IsNullOrWhiteSpace(found) && seen.Add(found))
+                {
+                    _captureCandidateFiles.Insert(0, found);
+                }
+            }
+        }
+
+        private static bool IsBlockAlignedSampleFile(string path)
+        {
+            try
+            {
+                var length = new FileInfo(path).Length;
+                return length >= 64 && length % 16 == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private GameCaptureTarget? TryBuildCaptureTargetForExecutable(string? executablePath, out string failureReason)
+        {
+            failureReason = string.Empty;
+            if (string.IsNullOrWhiteSpace(executablePath))
+            {
+                failureReason = "No executable was selected.";
+                return null;
+            }
+
+            if (!File.Exists(executablePath))
+            {
+                failureReason = "The selected file cannot be used as the game executable for these encrypted files.";
+                return null;
+            }
+
+            var target = GameCaptureTarget.FromExecutable(executablePath, _captureCandidateFiles);
+            if (target != null)
+            {
+                return target;
+            }
+
+            var searchDirs = new List<string>(2);
+            if (!string.IsNullOrWhiteSpace(_context.ProjectRoot) && Directory.Exists(_context.ProjectRoot))
+            {
+                searchDirs.Add(_context.ProjectRoot);
+            }
+
+            var exeDir = Path.GetDirectoryName(Path.GetFullPath(executablePath));
+            if (!string.IsNullOrWhiteSpace(exeDir)
+                && Directory.Exists(exeDir)
+                && !searchDirs.Contains(exeDir, StringComparer.OrdinalIgnoreCase))
+            {
+                searchDirs.Add(exeDir);
+            }
+
+            foreach (var dir in searchDirs)
+            {
+                var discovered = TryFindEncryptedSampleFileInDirectory(dir);
+                if (!string.IsNullOrWhiteSpace(discovered))
+                {
+                    if (!_captureCandidateFiles.Contains(discovered, StringComparer.OrdinalIgnoreCase))
                     {
-                        _captureSourceFile = sampleFile;
+                        _captureCandidateFiles.Insert(0, discovered);
+                    }
+                    _captureSourceFile ??= discovered;
+                    target = GameCaptureTarget.FromExecutable(executablePath, discovered);
+                    if (target != null)
+                    {
+                        return target;
                     }
                 }
             }
 
-            GameCaptureTarget? target = sampleFile == null ? null : GameCaptureTarget.FromExecutable(executablePath, sampleFile);
+            failureReason = "The selected executable could not be paired with a 16-byte-aligned encrypted bundle (required for runtime key capture).";
+            return null;
+        }
+
+        public void SetCaptureExecutable(string? executablePath)
+        {
+            ClearFeedback();
+            GameCaptureTarget? target = TryBuildCaptureTargetForExecutable(executablePath, out var failureReason);
             if (target == null)
             {
-                ValidationError = executablePath == null
-                    ? "No executable was selected."
-                    : "The selected file cannot be used as the game executable for these encrypted files.";
+                ValidationError = failureReason;
+                CaptureStatusText = failureReason;
                 return;
             }
 
             _captureTarget = target;
+            _selectedExecutablePath = target.ExecutablePath;
+            CaptureStatusText = $"Selected executable: {target.ExecutablePath}";
+            _context.OnGameExecutableSelected?.Invoke(target.ExecutablePath);
             OnPropertyChanged(nameof(HasCaptureTarget));
             OnPropertyChanged(nameof(CaptureGameSummaryText));
             CaptureFromGameCommand.NotifyCanExecuteChanged();
         }
 
+        private string? ResolveExecutablePickerStartDirectory()
+        {
+            foreach (var candidateExe in new[] { _captureTarget?.ExecutablePath, _selectedExecutablePath, _context.KnownGameExecutablePath })
+            {
+                if (!string.IsNullOrWhiteSpace(candidateExe))
+                {
+                    var dir = Directory.Exists(candidateExe) ? candidateExe : Path.GetDirectoryName(candidateExe);
+                    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                    {
+                        return dir;
+                    }
+                }
+            }
+
+            var fromProjectRoot = GameCaptureTarget.TryFindGameDirectoryFromPath(_context.ProjectRoot);
+            if (!string.IsNullOrWhiteSpace(fromProjectRoot) && Directory.Exists(fromProjectRoot))
+            {
+                return fromProjectRoot;
+            }
+
+            var fromSample = GameCaptureTarget.TryFindGameDirectoryFromPath(_captureSourceFile);
+            if (!string.IsNullOrWhiteSpace(fromSample) && Directory.Exists(fromSample))
+            {
+                return fromSample;
+            }
+
+            return !string.IsNullOrWhiteSpace(_captureSourceFile) ? Path.GetDirectoryName(_captureSourceFile) : null;
+        }
+
         private static string? TryFindEncryptedSampleFileInDirectory(string rootDirectory)
         {
-            const int maxScannedFiles = 2048;
+            const int maxScannedFiles = 32_768;
             var scanned = 0;
+            var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var priorityDirs = new List<string>(4);
+
             try
             {
-                foreach (var file in Directory.EnumerateFiles(rootDirectory, "*", new EnumerationOptions
+                var fullRoot = Path.GetFullPath(rootDirectory);
+                foreach (var dir in Directory.EnumerateDirectories(fullRoot, "*_Data", SearchOption.TopDirectoryOnly))
                 {
-                    RecurseSubdirectories = true,
-                    IgnoreInaccessible = true
-                }))
+                    var sa = Path.Combine(dir, "StreamingAssets");
+                    if (Directory.Exists(sa)) priorityDirs.Add(sa);
+                    priorityDirs.Add(dir);
+                }
+
+                var directSa = Path.Combine(fullRoot, "StreamingAssets");
+                if (Directory.Exists(directSa)) priorityDirs.Add(directSa);
+                var directAa = Path.Combine(fullRoot, "aa");
+                if (Directory.Exists(directAa)) priorityDirs.Add(directAa);
+                priorityDirs.Add(fullRoot);
+
+                foreach (var searchRoot in priorityDirs)
                 {
-                    if (++scanned > maxScannedFiles)
+                    if (scanned >= maxScannedFiles || !Directory.Exists(searchRoot) || !visitedDirs.Add(searchRoot))
                     {
-                        break;
+                        continue;
                     }
 
-                    if (LooksLikeEncryptedBundleCandidate(file))
+                    foreach (var file in Directory.EnumerateFiles(searchRoot, "*", new EnumerationOptions
                     {
-                        return file;
+                        RecurseSubdirectories = true,
+                        IgnoreInaccessible = true
+                    }))
+                    {
+                        if (++scanned > maxScannedFiles)
+                        {
+                            break;
+                        }
+
+                        var ext = Path.GetExtension(file);
+                        if (!string.IsNullOrEmpty(ext) && SkippedSampleExtensions.Contains(ext))
+                        {
+                            continue;
+                        }
+
+                        if (LooksLikeEncryptedBundleCandidate(file))
+                        {
+                            return file;
+                        }
                     }
                 }
             }
@@ -880,10 +1066,21 @@ namespace AssetStudio.Avalonia.ViewModels
             IReadOnlyList<string> files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest(
                 title: "Choose the game executable",
                 allowMultiple: false,
-                suggestedStartDirectory: Path.GetDirectoryName(_captureSourceFile),
-                fileTypeFilters: OperatingSystem.IsWindows() ? new[] { new FileTypeFilterSpec("Game executable", new[] { "*.exe" }) } : null));
+                suggestedStartDirectory: ResolveExecutablePickerStartDirectory(),
+                fileTypeFilters: OperatingSystem.IsWindows()
+                    ? new[]
+                    {
+                        new FileTypeFilterSpec("Game executable", new[] { "*.exe" }),
+                        new FileTypeFilterSpec("All files", new[] { "*.*" })
+                    }
+                    : null));
             cancellationToken.ThrowIfCancellationRequested();
-            SetCaptureExecutable(files.Count > 0 ? files[0] : null);
+            if (files.Count == 0)
+            {
+                return;
+            }
+
+            SetCaptureExecutable(files[0]);
         }
 
         private async Task ExecuteCaptureFromGameAsync(CancellationToken cancellationToken)

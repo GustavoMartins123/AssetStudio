@@ -89,9 +89,9 @@ namespace AssetStudio.Avalonia
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 3;
+        internal const int Scene3DLayoutCacheFormatVersion = 4;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
-        private const int Scene3DLayoutMagic = 0x33443353; // "S3D3"
+        private const int Scene3DLayoutMagic = 0x34443353; // "S3D4"
 
         private const byte HierarchyNodeFlagInactive = 1 << 0;
         private const byte HierarchyNodeFlagHasRenderer = 1 << 1;
