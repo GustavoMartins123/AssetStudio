@@ -60,6 +60,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? CreateModPatchPackageAsync { get; set; }
         public Func<Task>? ApplyModPatchPackageAsync { get; set; }
         public Func<Task>? RestoreModPatchPackageAsync { get; set; }
+        public Func<Task>? OpenModdingHubAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -185,6 +186,7 @@ namespace AssetStudio.Avalonia.ViewModels
             CreateModPatchPackageAsync = null;
             ApplyModPatchPackageAsync = null;
             RestoreModPatchPackageAsync = null;
+            OpenModdingHubAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -377,6 +379,7 @@ namespace AssetStudio.Avalonia.ViewModels
             CreateModPatchPackageCommand = new AsyncRelayCommand(ExecuteCreateModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             ApplyModPatchPackageCommand = new AsyncRelayCommand(ExecuteApplyModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             RestoreModPatchPackageCommand = new AsyncRelayCommand(ExecuteRestoreModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenModdingHubCommand = new AsyncRelayCommand(ExecuteOpenModdingHubAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -594,6 +597,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand CreateModPatchPackageCommand { get; }
         public AsyncRelayCommand ApplyModPatchPackageCommand { get; }
         public AsyncRelayCommand RestoreModPatchPackageCommand { get; }
+        public AsyncRelayCommand OpenModdingHubCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1474,6 +1478,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
             StatusText = "Ready to restore mod patch backup.";
+        }
+
+        private async Task ExecuteOpenModdingHubAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.OpenModdingHubAsync != null)
+            {
+                await CommandHandlers.OpenModdingHubAsync();
+                return;
+            }
+            StatusText = "Ready to open Modding Hub & History.";
         }
 
         private async Task ExecuteOpenFullScene3DPreviewAsync()
@@ -2402,6 +2417,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenBuildDiffDialogCommand.NotifyCanExecuteChanged();
             OpenGlobalSearchDialogCommand.NotifyCanExecuteChanged();
             QuerySelectedAssetGraphUsageCommand.NotifyCanExecuteChanged();
+            OpenModdingHubCommand.NotifyCanExecuteChanged();
         }
 
         private sealed class NoOpDialogService : IDialogService

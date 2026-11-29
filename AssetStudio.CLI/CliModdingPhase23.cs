@@ -38,6 +38,76 @@ internal static class CliModdingPhase23
     internal const string ModConflictsUsage =
         "mod-conflicts <package1> <package2> [...] [--format text|json]";
 
+    internal const string ModHistoryUsage =
+        "mod-history [--verify] [--format text|json] [--import-backups <dir>]";
+
+    internal static string? PrepareDecryptionAndProbeReEncryptProfile(string inputPath, bool isBundle)
+    {
+        try
+        {
+            DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(inputPath));
+        }
+        catch
+        {
+        }
+
+        if (!isBundle)
+        {
+            return null;
+        }
+
+        try
+        {
+            return DecryptionHelper.TryFindMatchingProfile(inputPath, out var profile, out _)
+                ? profile?.Id
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static void TryRecordCliAssetEdit(
+        string assetType,
+        string? assetName,
+        long pathId,
+        string inputPath,
+        string outputFilePath,
+        string backupFilePath,
+        string outputDir,
+        bool catalogUpdated,
+        string? reEncryptedProfileId,
+        string summary)
+    {
+        try
+        {
+            string resolvedName = string.IsNullOrWhiteSpace(assetName)
+                ? $"{assetType} #{pathId.ToString(CultureInfo.InvariantCulture)}"
+                : assetName.Trim();
+
+            ModHistoryStore.Default.RecordAssetEdit(new ModAssetEditHistoryEntry
+            {
+                TimestampUtc = DateTimeOffset.UtcNow,
+                ProjectRoot = Path.GetDirectoryName(inputPath) ?? string.Empty,
+                AssetType = assetType,
+                AssetName = resolvedName,
+                PathId = pathId,
+                SourceFilePath = inputPath,
+                OutputFilePath = outputFilePath,
+                BackupFilePath = backupFilePath,
+                OutputDirectory = outputDir,
+                CatalogUpdated = catalogUpdated,
+                ReEncryptedProfileId = string.IsNullOrWhiteSpace(reEncryptedProfileId) ? null : reEncryptedProfileId,
+                Summary = summary
+            });
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to record CLI asset edit in history: {ex.Message}");
+        }
+    }
+
     internal static bool TryExtractTypeTreeOptions(
         string[] args,
         TextWriter stderr,
@@ -257,6 +327,8 @@ internal static class CliModdingPhase23
             string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
             PrepareOutputDirectoryParent(output, out string parent);
 
+            string? reEncryptedProfileId = PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
+
             string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
             string fileName = Path.GetFileName(input);
             string stagedEdited = Path.Combine(staging, fileName);
@@ -294,7 +366,24 @@ internal static class CliModdingPhase23
                 }
             }
 
-            stdout.WriteLine($"Edited Material PathID {pathId} ({editResult.PatchedPropertyCount} change(s)) -> {Path.Combine(output, fileName)}");
+            string finalEdited = Path.Combine(output, fileName);
+            TryRecordCliAssetEdit(
+                assetType: "Material",
+                assetName: null,
+                pathId: pathId,
+                inputPath: input,
+                outputFilePath: finalEdited,
+                backupFilePath: finalEdited + ".bak",
+                outputDir: output,
+                catalogUpdated: catalogResult != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.PatchedPropertyCount} property change(s)"));
+
+            stdout.WriteLine($"Edited Material PathID {pathId} ({editResult.PatchedPropertyCount} change(s)) -> {finalEdited}");
+            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            {
+                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+            }
             if (catalogResult != null)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
@@ -353,6 +442,8 @@ internal static class CliModdingPhase23
             string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
             PrepareOutputDirectoryParent(output, out string parent);
 
+            string? reEncryptedProfileId = PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
+
             byte[] audioBytes = File.ReadAllBytes(replacementPath);
             bool isFsb5 = audioBytes.Length >= 4 && audioBytes[0] == 'F' && audioBytes[1] == 'S' && audioBytes[2] == 'B' && audioBytes[3] == '5';
             var spec = isFsb5
@@ -396,7 +487,24 @@ internal static class CliModdingPhase23
                 }
             }
 
-            stdout.WriteLine($"Edited AudioClip PathID {pathId} ({editResult.Channels}ch, {editResult.Frequency} Hz, {editResult.LengthSeconds:F2}s, {editResult.CompressionFormat}, streamed={editResult.IsStreamed}) -> {Path.Combine(output, fileName)}");
+            string finalEdited = Path.Combine(output, fileName);
+            TryRecordCliAssetEdit(
+                assetType: "AudioClip",
+                assetName: null,
+                pathId: pathId,
+                inputPath: input,
+                outputFilePath: finalEdited,
+                backupFilePath: finalEdited + ".bak",
+                outputDir: output,
+                catalogUpdated: catalogResult != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.Channels}ch {editResult.Frequency} Hz {editResult.LengthSeconds:F2}s ({editResult.CompressionFormat})"));
+
+            stdout.WriteLine($"Edited AudioClip PathID {pathId} ({editResult.Channels}ch, {editResult.Frequency} Hz, {editResult.LengthSeconds:F2}s, {editResult.CompressionFormat}, streamed={editResult.IsStreamed}) -> {finalEdited}");
+            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            {
+                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+            }
             if (catalogResult != null)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
@@ -450,6 +558,8 @@ internal static class CliModdingPhase23
             string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
             PrepareOutputDirectoryParent(output, out string parent);
 
+            string? reEncryptedProfileId = PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
+
             var spec = AnimationClipReplacementSpec.FromUnityAnimFile(animYamlPath);
             string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
             string fileName = Path.GetFileName(input);
@@ -488,7 +598,24 @@ internal static class CliModdingPhase23
                 }
             }
 
-            stdout.WriteLine($"Edited AnimationClip PathID {pathId} ('{editResult.ClipName}', {editResult.CurveCount} curve(s), {editResult.SampleRate:F1} fps, {editResult.DurationSeconds:F3}s) -> {Path.Combine(output, fileName)}");
+            string finalEdited = Path.Combine(output, fileName);
+            TryRecordCliAssetEdit(
+                assetType: "AnimationClip",
+                assetName: editResult.ClipName,
+                pathId: pathId,
+                inputPath: input,
+                outputFilePath: finalEdited,
+                backupFilePath: finalEdited + ".bak",
+                outputDir: output,
+                catalogUpdated: catalogResult != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.CurveCount} curve(s), {editResult.SampleRate:F1} fps, {editResult.DurationSeconds:F3}s"));
+
+            stdout.WriteLine($"Edited AnimationClip PathID {pathId} ('{editResult.ClipName}', {editResult.CurveCount} curve(s), {editResult.SampleRate:F1} fps, {editResult.DurationSeconds:F3}s) -> {finalEdited}");
+            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            {
+                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+            }
             if (catalogResult != null)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
@@ -620,6 +747,14 @@ internal static class CliModdingPhase23
         {
             token.ThrowIfCancellationRequested();
             var result = ModPatchManager.Apply(packagePath, targetRoot, backupDir, allowMismatch);
+            try
+            {
+                ModHistoryStore.Default.RecordModInstall(result, packagePath);
+            }
+            catch (Exception historyEx)
+            {
+                Logger.Warning($"Failed to record CLI mod apply in history: {historyEx.Message}");
+            }
             stdout.WriteLine($"Applied mod '{result.Manifest.ModName}' ({result.Manifest.ModId} v{result.Manifest.ModVersion}): {result.Manifest.Entries.Count} file(s). Restore manifest: {result.RestoreManifestPath}");
             return CliRunner.ExitSuccess;
         }
@@ -648,12 +783,153 @@ internal static class CliModdingPhase23
         {
             token.ThrowIfCancellationRequested();
             var result = ModPatchManager.Restore(restoreManifestPath, targetRoot, deleteBackup);
+            try
+            {
+                ModHistoryStore.Default.MarkModRestored(restoreManifestPath);
+            }
+            catch (Exception historyEx)
+            {
+                Logger.Warning($"Failed to mark CLI mod restore in history: {historyEx.Message}");
+            }
             stdout.WriteLine($"Restored {result.RestoredFileCount} overridden file(s) and removed {result.RemovedAddedFileCount} added file(s) using {result.RestoreManifestPath}");
             return CliRunner.ExitSuccess;
         }
         catch (Exception ex)
         {
             stderr.WriteLine($"Mod restore failed: {ex.Message}");
+            return CliRunner.ExitRuntimeError;
+        }
+    }
+
+    internal static int RunModHistory(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken token)
+    {
+        bool verify = false;
+        bool json = false;
+        var importDirs = new List<string>();
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--verify")
+            {
+                verify = true;
+            }
+            else if (args[i] == "--format" && i + 1 < args.Length)
+            {
+                string fmt = args[++i];
+                if (string.Equals(fmt, "json", StringComparison.OrdinalIgnoreCase)) json = true;
+                else if (string.Equals(fmt, "text", StringComparison.OrdinalIgnoreCase)) json = false;
+                else return CliRunner.InvalidArg(stderr, ModHistoryUsage);
+            }
+            else if (args[i] == "--import-backups" && i + 1 < args.Length)
+            {
+                string dir = args[++i];
+                if (string.IsNullOrWhiteSpace(dir)) return CliRunner.InvalidArg(stderr, ModHistoryUsage);
+                importDirs.Add(dir);
+            }
+            else
+            {
+                return CliRunner.InvalidArg(stderr, ModHistoryUsage);
+            }
+        }
+
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var store = ModHistoryStore.Default;
+
+            int importedBackups = 0;
+            foreach (string dir in importDirs)
+            {
+                token.ThrowIfCancellationRequested();
+                importedBackups += store.ImportBackupsFromDirectory(dir);
+            }
+
+            var doc = store.LoadSnapshot();
+            var verifications = new Dictionary<string, ModInstallLiveVerification>(StringComparer.OrdinalIgnoreCase);
+            if (verify)
+            {
+                foreach (var install in doc.ModInstalls)
+                {
+                    token.ThrowIfCancellationRequested();
+                    verifications[install.Id] = store.VerifyInstallOnDisk(install);
+                }
+            }
+
+            if (json)
+            {
+                var payload = new
+                {
+                    schemaVersion = doc.SchemaVersion,
+                    storeFilePath = store.StoreFilePath,
+                    verified = verify,
+                    importedBackups,
+                    modInstalls = doc.ModInstalls.Select(install => new
+                    {
+                        entry = install,
+                        liveVerification = verifications.TryGetValue(install.Id, out var v) ? v : null
+                    }).ToArray(),
+                    assetEdits = doc.AssetEdits
+                };
+                stdout.WriteLine(JsonSerializer.Serialize(payload, CliRunner.JsonIndentedOptions));
+            }
+            else
+            {
+                stdout.WriteLine($"Mod History Ledger: {store.StoreFilePath}");
+                if (importDirs.Count > 0)
+                {
+                    stdout.WriteLine($"Imported backup manifests: {importedBackups}");
+                }
+                stdout.WriteLine($"Installed Mods ({doc.ModInstalls.Count}):");
+                if (doc.ModInstalls.Count == 0)
+                {
+                    stdout.WriteLine("  (none)");
+                }
+                else
+                {
+                    foreach (var install in doc.ModInstalls)
+                    {
+                        if (verifications.TryGetValue(install.Id, out var v))
+                        {
+                            stdout.WriteLine($"  [{v.LiveStatus}] {install.ModName} ({install.ModId} v{install.ModVersion}) | files={install.Files.Count} | canRestore={v.CanRestoreOneClick} | target={install.TargetGameRoot}");
+                            stdout.WriteLine($"      verification: {v.Detail}");
+                        }
+                        else
+                        {
+                            stdout.WriteLine($"  [{install.Status}] {install.ModName} ({install.ModId} v{install.ModVersion}) | files={install.Files.Count} | target={install.TargetGameRoot}");
+                        }
+                        stdout.WriteLine($"      manifest: {install.RestoreManifestPath}");
+                    }
+                }
+
+                stdout.WriteLine($"Verified Asset Edits ({doc.AssetEdits.Count}):");
+                if (doc.AssetEdits.Count == 0)
+                {
+                    stdout.WriteLine("  (none)");
+                }
+                else
+                {
+                    foreach (var edit in doc.AssetEdits)
+                    {
+                        string enc = string.IsNullOrWhiteSpace(edit.ReEncryptedProfileId) ? "Plain" : $"Re-encrypted:{edit.ReEncryptedProfileId}";
+                        stdout.WriteLine($"  [{edit.TimestampUtc:yyyy-MM-dd HH:mm:ss}Z] {edit.AssetType} '{edit.AssetName}' (#{edit.PathId}) [{enc}] -> {edit.OutputFilePath}");
+                        if (!string.IsNullOrWhiteSpace(edit.Summary))
+                        {
+                            stdout.WriteLine($"      {edit.Summary}");
+                        }
+                    }
+                }
+            }
+
+            return CliRunner.ExitSuccess;
+        }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Mod history command cancelled.");
+            return CliRunner.ExitCancelled;
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine($"Mod history failed: {ex.Message}");
             return CliRunner.ExitRuntimeError;
         }
     }

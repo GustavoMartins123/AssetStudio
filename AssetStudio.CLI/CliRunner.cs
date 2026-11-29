@@ -140,6 +140,9 @@ namespace AssetStudio.CLI
             if (string.Equals(command, "mod-conflicts", StringComparison.OrdinalIgnoreCase))
                 return CliModdingPhase23.RunModConflicts(subArgs, stdout, stderr, cancellationToken);
 
+            if (string.Equals(command, "mod-history", StringComparison.OrdinalIgnoreCase))
+                return CliModdingPhase23.RunModHistory(subArgs, stdout, stderr, cancellationToken);
+
             if (string.Equals(command, "update-catalog", StringComparison.OrdinalIgnoreCase))
                 return CliAssetEditing.RunUpdateCatalog(subArgs, stdout, stderr, cancellationToken);
 
@@ -1599,6 +1602,7 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModApplyUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModRestoreUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModConflictsUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModHistoryUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.UpdateCatalogUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");

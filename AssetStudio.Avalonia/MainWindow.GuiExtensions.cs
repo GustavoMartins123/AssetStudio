@@ -1570,6 +1570,7 @@ public partial class MainWindow
         try
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+            string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMeshEditedCopy(
                 sourcePath,
                 serializedEntryName,
@@ -1581,7 +1582,9 @@ public partial class MainWindow
                 writeToStreamedResS: null,
                 compression: UnityFsCompressionMode.Lz4HC,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None));
+                cancellationToken: CancellationToken.None,
+                projectRoot: projectRoot,
+                assetName: item.Name));
 
             string kind = result.IsUnityFsBundle
                 ? $"UnityFS bundle ({result.CompressionMode})"
@@ -1590,6 +1593,9 @@ public partial class MainWindow
 
             string sidecarLine = !string.IsNullOrWhiteSpace(result.SidecarResSPath)
                 ? $"\nStreamed .resS: {result.SidecarResSPath}"
+                : string.Empty;
+            string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
                 : string.Empty;
             string catalogLine = result.CatalogUpdate != null
                 ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
@@ -1600,6 +1606,7 @@ public partial class MainWindow
                 $"Edited file: {result.EditedFilePath}\n" +
                 $"Backup (.bak): {result.BackupFilePath}{sidecarLine}\n" +
                 $"PathID: {result.PathId} ({result.VertexCount:N0} vertices, {result.TriangleCount:N0} triangles, {result.SubMeshCount} submesh(es), {(result.IsStreamed ? "streamed .resS" : "inline")})" +
+                reEncryptLine +
                 catalogLine;
             await ViewModel.DialogService.ShowMessageAsync("Reimport .glb / .gltf into Mesh Copy", summary);
 
@@ -1710,6 +1717,7 @@ public partial class MainWindow
         try
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+            string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedTextAssetEditedCopy(
                 sourcePath,
                 serializedEntryName,
@@ -1718,13 +1726,18 @@ public partial class MainWindow
                 outputRoot,
                 CancellationToken.None,
                 compression: UnityFsCompressionMode.Lz4HC,
-                catalogPath: catalogPath));
+                catalogPath: catalogPath,
+                projectRoot: projectRoot,
+                assetName: item.Name));
 
             string kind = result.IsUnityFsBundle
                 ? $"UnityFS bundle ({result.CompressionMode})"
                 : "standalone serialized file";
             StatusStripUpdate($"Created verified {kind} copy: {result.EditedFilePath}");
 
+            string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
+                : string.Empty;
             string catalogLine = result.CatalogUpdate != null
                 ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
                 : "\nNote: No matching adjacent Addressables catalog was updated.";
@@ -1734,6 +1747,7 @@ public partial class MainWindow
                 $"Edited file: {result.EditedFilePath}\n" +
                 $"Backup (.bak): {result.BackupFilePath}\n" +
                 $"PathID: {result.PathId} ({result.ReplacementByteCount:N0} replacement bytes)" +
+                reEncryptLine +
                 catalogLine;
             await ViewModel.DialogService.ShowMessageAsync("Edit & Repack TextAsset Copy", summary);
 
@@ -1797,6 +1811,7 @@ public partial class MainWindow
         try
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+            string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedTexture2DEditedCopy(
                 sourcePath,
                 serializedEntryName,
@@ -1807,7 +1822,9 @@ public partial class MainWindow
                 writeToStreamedResS: null,
                 compression: UnityFsCompressionMode.Lz4HC,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None));
+                cancellationToken: CancellationToken.None,
+                projectRoot: projectRoot,
+                assetName: item.Name));
 
             string kind = result.IsUnityFsBundle
                 ? $"UnityFS bundle ({result.CompressionMode})"
@@ -1816,6 +1833,9 @@ public partial class MainWindow
 
             string sidecarLine = !string.IsNullOrWhiteSpace(result.SidecarResSPath)
                 ? $"\nStreamed .resS: {result.SidecarResSPath}"
+                : string.Empty;
+            string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
                 : string.Empty;
             string catalogLine = result.CatalogUpdate != null
                 ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
@@ -1826,6 +1846,7 @@ public partial class MainWindow
                 $"Edited file: {result.EditedFilePath}\n" +
                 $"Backup (.bak): {result.BackupFilePath}{sidecarLine}\n" +
                 $"PathID: {result.PathId} ({result.Width}x{result.Height}, {result.Format}, {result.MipCount} mip(s), {(result.IsStreamed ? "streamed .resS" : "inline")})" +
+                reEncryptLine +
                 catalogLine;
             await ViewModel.DialogService.ShowMessageAsync("Edit & Repack Texture2D Copy", summary);
 
@@ -1890,6 +1911,7 @@ public partial class MainWindow
         {
             var patches = GuiFeatureBridgeService.ParseMonoBehaviourPatchesFromFile(patchFiles[0]);
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+            string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMonoBehaviourEditedCopy(
                 sourcePath,
                 serializedEntryName,
@@ -1898,13 +1920,18 @@ public partial class MainWindow
                 outputRoot,
                 compression: UnityFsCompressionMode.Lz4HC,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None));
+                cancellationToken: CancellationToken.None,
+                projectRoot: projectRoot,
+                assetName: item.Name));
 
             string kind = result.IsUnityFsBundle
                 ? $"UnityFS bundle ({result.CompressionMode})"
                 : "standalone serialized file";
             StatusStripUpdate($"Created verified MonoBehaviour {kind} copy: {result.EditedFilePath}");
 
+            string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
+                : string.Empty;
             string catalogLine = result.CatalogUpdate != null
                 ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
                 : string.Empty;
@@ -1914,6 +1941,7 @@ public partial class MainWindow
                 $"Edited file: {result.EditedFilePath}\n" +
                 $"Backup (.bak): {result.BackupFilePath}\n" +
                 $"PathID: {result.PathId} ({result.PatchedFieldCount} field(s) patched)" +
+                reEncryptLine +
                 catalogLine;
             await ViewModel.DialogService.ShowMessageAsync("Edit & Repack MonoBehaviour Fields", summary);
 

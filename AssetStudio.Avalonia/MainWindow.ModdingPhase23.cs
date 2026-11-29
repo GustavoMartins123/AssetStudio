@@ -4,12 +4,47 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 
 namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
+    private string? ResolveCurrentProjectRootForHistory()
+    {
+        if (!string.IsNullOrWhiteSpace(ViewModel.ProjectSession.ProjectFolderPath))
+        {
+            return ViewModel.ProjectSession.ProjectFolderPath;
+        }
+
+        string cacheFolder = GetCurrentCacheFolderPath();
+        return string.IsNullOrWhiteSpace(cacheFolder) ? null : cacheFolder;
+    }
+
+    internal async Task OpenModdingHubCommandHandlerAsync()
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        string? projectRoot = ResolveCurrentProjectRootForHistory();
+        var vm = new ModdingHubViewModel(
+            historyStore: ModHistoryStore.Default,
+            currentProjectRoot: projectRoot);
+        var window = new ModdingHubWindow(vm);
+
+        if (IsVisible)
+        {
+            await window.ShowDialog(this);
+        }
+        else
+        {
+            window.Show();
+        }
+    }
+
     internal async Task EditSelectedMaterialCopyCommandHandlerAsync()
     {
         var item = ResolveSingleSelectedAsset(ClassIDType.Material);
@@ -54,6 +89,7 @@ public partial class MainWindow
         {
             var spec = GuiFeatureBridgeService.ParseMaterialEditSpecFromJsonFile(patchFiles[0]);
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+            string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMaterialEditedCopy(
                 sourcePath,
                 serializedEntryName,
@@ -62,11 +98,17 @@ public partial class MainWindow
                 outputRoot,
                 compression: UnityFsCompressionMode.Lz4HC,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None));
+                cancellationToken: CancellationToken.None,
+                historyStore: ModHistoryStore.Default,
+                projectRoot: projectRoot,
+                assetName: item.Name));
 
             string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
             StatusStripUpdate($"Created verified Material {kind} copy: {result.EditedFilePath}");
 
+            string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
+                : string.Empty;
             string catalogLine = result.CatalogUpdate != null
                 ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
                 : string.Empty;
@@ -77,6 +119,7 @@ public partial class MainWindow
                 $"Edited file: {result.EditedFilePath}\n" +
                 $"Backup (.bak): {result.BackupFilePath}\n" +
                 $"PathID: {result.PathId} ({result.PatchedPropertyCount} change(s))" +
+                reEncryptLine +
                 catalogLine);
 
             if (exportOptions.OpenAfterExport)
@@ -133,6 +176,7 @@ public partial class MainWindow
         try
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+            string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedAudioClipEditedCopy(
                 sourcePath,
                 serializedEntryName,
@@ -142,11 +186,17 @@ public partial class MainWindow
                 writeToStreamedResource: null,
                 compression: UnityFsCompressionMode.Lz4HC,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None));
+                cancellationToken: CancellationToken.None,
+                historyStore: ModHistoryStore.Default,
+                projectRoot: projectRoot,
+                assetName: item.Name));
 
             string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
             StatusStripUpdate($"Created verified AudioClip {kind} copy: {result.EditedFilePath}");
 
+            string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
+                : string.Empty;
             string catalogLine = result.CatalogUpdate != null
                 ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
                 : string.Empty;
@@ -157,6 +207,7 @@ public partial class MainWindow
                 $"Edited file: {result.EditedFilePath}\n" +
                 $"Backup (.bak): {result.BackupFilePath}\n" +
                 $"Audio: {result.Channels}ch, {result.Frequency} Hz, {result.LengthSeconds:F2}s ({result.CompressionFormat}, streamed={result.IsStreamed})" +
+                reEncryptLine +
                 catalogLine);
 
             if (exportOptions.OpenAfterExport)
@@ -213,6 +264,7 @@ public partial class MainWindow
         try
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
+            string? projectRoot = ResolveCurrentProjectRootForHistory();
             var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedAnimationClipEditedCopy(
                 sourcePath,
                 serializedEntryName,
@@ -221,11 +273,17 @@ public partial class MainWindow
                 outputRoot,
                 compression: UnityFsCompressionMode.Lz4HC,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None));
+                cancellationToken: CancellationToken.None,
+                historyStore: ModHistoryStore.Default,
+                projectRoot: projectRoot,
+                assetName: item.Name));
 
             string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
             StatusStripUpdate($"Created verified AnimationClip {kind} copy: {result.EditedFilePath}");
 
+            string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
+                : string.Empty;
             string catalogLine = result.CatalogUpdate != null
                 ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
                 : string.Empty;
@@ -236,6 +294,7 @@ public partial class MainWindow
                 $"Edited file: {result.EditedFilePath}\n" +
                 $"Backup (.bak): {result.BackupFilePath}\n" +
                 $"Clip: '{result.ClipName}' ({result.CurveCount} curve(s), {result.SampleRate:F1} fps, {result.DurationSeconds:F3}s)" +
+                reEncryptLine +
                 catalogLine);
 
             if (exportOptions.OpenAfterExport)

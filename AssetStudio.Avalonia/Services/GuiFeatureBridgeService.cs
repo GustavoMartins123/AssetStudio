@@ -29,7 +29,10 @@ namespace AssetStudio.Avalonia.Services
         long PathId,
         int ReplacementByteCount,
         UnityFsCompressionMode CompressionMode = UnityFsCompressionMode.None,
-        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+        AddressablesCatalogUpdateResult? CatalogUpdate = null)
+    {
+        public string? ReEncryptedProfileId { get; init; }
+    }
 
     public sealed record Texture2DEditCopyResult(
         string EditedFilePath,
@@ -45,7 +48,10 @@ namespace AssetStudio.Avalonia.Services
         int MipCount,
         bool IsStreamed,
         UnityFsCompressionMode CompressionMode,
-        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+        AddressablesCatalogUpdateResult? CatalogUpdate = null)
+    {
+        public string? ReEncryptedProfileId { get; init; }
+    }
 
     public sealed record MonoBehaviourEditCopyResult(
         string EditedFilePath,
@@ -56,7 +62,10 @@ namespace AssetStudio.Avalonia.Services
         long PathId,
         int PatchedFieldCount,
         UnityFsCompressionMode CompressionMode,
-        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+        AddressablesCatalogUpdateResult? CatalogUpdate = null)
+    {
+        public string? ReEncryptedProfileId { get; init; }
+    }
 
     public sealed record MeshEditCopyResult(
         string EditedFilePath,
@@ -71,7 +80,10 @@ namespace AssetStudio.Avalonia.Services
         int SubMeshCount,
         bool IsStreamed,
         UnityFsCompressionMode CompressionMode,
-        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+        AddressablesCatalogUpdateResult? CatalogUpdate = null)
+    {
+        public string? ReEncryptedProfileId { get; init; }
+    }
 
     public sealed record MaterialEditCopyResult(
         string EditedFilePath,
@@ -82,7 +94,10 @@ namespace AssetStudio.Avalonia.Services
         long PathId,
         int PatchedPropertyCount,
         UnityFsCompressionMode CompressionMode,
-        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+        AddressablesCatalogUpdateResult? CatalogUpdate = null)
+    {
+        public string? ReEncryptedProfileId { get; init; }
+    }
 
     public sealed record AudioClipEditCopyResult(
         string EditedFilePath,
@@ -99,7 +114,10 @@ namespace AssetStudio.Avalonia.Services
         AudioCompressionFormat CompressionFormat,
         bool IsStreamed,
         UnityFsCompressionMode CompressionMode,
-        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+        AddressablesCatalogUpdateResult? CatalogUpdate = null)
+    {
+        public string? ReEncryptedProfileId { get; init; }
+    }
 
     public sealed record AnimationClipEditCopyResult(
         string EditedFilePath,
@@ -113,7 +131,10 @@ namespace AssetStudio.Avalonia.Services
         float DurationSeconds,
         int CurveCount,
         UnityFsCompressionMode CompressionMode,
-        AddressablesCatalogUpdateResult? CatalogUpdate = null);
+        AddressablesCatalogUpdateResult? CatalogUpdate = null)
+    {
+        public string? ReEncryptedProfileId { get; init; }
+    }
 
     public sealed record ExternalTypeTreeLoadSummary(
         string SourcePath,
@@ -179,7 +200,10 @@ namespace AssetStudio.Avalonia.Services
             string destinationRootDirectory,
             CancellationToken cancellationToken = default,
             UnityFsCompressionMode compression = UnityFsCompressionMode.None,
-            string? catalogPath = null)
+            string? catalogPath = null,
+            ModHistoryStore? historyStore = null,
+            string? projectRoot = null,
+            string? assetName = null)
         {
             ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
             if (string.IsNullOrWhiteSpace(replacementFilePath))
@@ -203,6 +227,8 @@ namespace AssetStudio.Avalonia.Services
             {
                 throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the TextAsset.");
             }
+
+            string? reEncryptedProfileId = TryResolveReEncryptedProfileId(fullSource, isBundle);
 
             byte[] replacementBytes;
             using (var replacementStream = File.Open(fullReplacement, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -231,7 +257,11 @@ namespace AssetStudio.Avalonia.Services
 
                 if (isBundle)
                 {
-                    BundleTextAssetEditor.WriteRepackedCopy(stagedBackup, serializedEntryName!, pathId, replacementBytes, stagedEdited, compression);
+                    var repack = BundleTextAssetEditor.WriteRepackedCopy(stagedBackup, serializedEntryName!, pathId, replacementBytes, stagedEdited, compression);
+                    if (!string.IsNullOrWhiteSpace(repack.ReEncryptedProfileId))
+                    {
+                        reEncryptedProfileId = repack.ReEncryptedProfileId;
+                    }
                 }
                 else
                 {
@@ -257,16 +287,36 @@ namespace AssetStudio.Avalonia.Services
             }
 
             string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string finalBackup = finalEdited + ".bak";
+            var relocatedCatalog = RelocateCatalogResult(catalogResult, outputDir);
+
+            TryRecordAssetEdit(
+                historyStore,
+                projectRoot,
+                assetType: "TextAsset",
+                assetName: assetName,
+                pathId: pathId,
+                fullSource: fullSource,
+                finalEdited: finalEdited,
+                finalBackup: finalBackup,
+                outputDir: outputDir,
+                catalogUpdated: relocatedCatalog != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{replacementBytes.Length:N0} byte(s)"));
+
             return new TextAssetEditCopyResult(
                 EditedFilePath: finalEdited,
-                BackupFilePath: finalEdited + ".bak",
+                BackupFilePath: finalBackup,
                 OutputDirectory: outputDir,
                 IsUnityFsBundle: isBundle,
                 SerializedEntryName: isBundle ? serializedEntryName : null,
                 PathId: pathId,
                 ReplacementByteCount: replacementBytes.Length,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
-                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+                CatalogUpdate: relocatedCatalog)
+            {
+                ReEncryptedProfileId = reEncryptedProfileId
+            };
         }
 
         public static Texture2DEditCopyResult CreateVerifiedTexture2DEditedCopy(
@@ -279,7 +329,10 @@ namespace AssetStudio.Avalonia.Services
             bool? writeToStreamedResS = null,
             UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
             string? catalogPath = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ModHistoryStore? historyStore = null,
+            string? projectRoot = null,
+            string? assetName = null)
         {
             ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
             if (string.IsNullOrWhiteSpace(replacementImagePath))
@@ -299,6 +352,8 @@ namespace AssetStudio.Avalonia.Services
             {
                 throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the Texture2D.");
             }
+
+            string? reEncryptedProfileId = TryResolveReEncryptedProfileId(fullSource, isBundle);
 
             var spec = Texture2DImageLoader.LoadFromImageFile(replacementImagePath, generateMipmaps, writeToStreamedResS);
             string sourceFileName = Path.GetFileName(fullSource);
@@ -339,13 +394,29 @@ namespace AssetStudio.Avalonia.Services
             }
 
             string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string finalBackup = finalEdited + ".bak";
             string? finalSidecar = !isBundle && !string.IsNullOrEmpty(editResult.SidecarResSPath)
                 ? Path.Combine(outputDir, Path.GetFileName(editResult.SidecarResSPath))
                 : editResult.SidecarResSPath;
+            var relocatedCatalog = RelocateCatalogResult(catalogResult, outputDir);
+
+            TryRecordAssetEdit(
+                historyStore,
+                projectRoot,
+                assetType: "Texture2D",
+                assetName: assetName,
+                pathId: pathId,
+                fullSource: fullSource,
+                finalEdited: finalEdited,
+                finalBackup: finalBackup,
+                outputDir: outputDir,
+                catalogUpdated: relocatedCatalog != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.Width}x{editResult.Height} {editResult.Format}, {editResult.MipCount} mip(s)"));
 
             return new Texture2DEditCopyResult(
                 EditedFilePath: finalEdited,
-                BackupFilePath: finalEdited + ".bak",
+                BackupFilePath: finalBackup,
                 SidecarResSPath: finalSidecar,
                 OutputDirectory: outputDir,
                 IsUnityFsBundle: isBundle,
@@ -357,7 +428,10 @@ namespace AssetStudio.Avalonia.Services
                 MipCount: editResult.MipCount,
                 IsStreamed: editResult.IsStreamed,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
-                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+                CatalogUpdate: relocatedCatalog)
+            {
+                ReEncryptedProfileId = reEncryptedProfileId
+            };
         }
 
         public static MonoBehaviourEditCopyResult CreateVerifiedMonoBehaviourEditedCopy(
@@ -368,7 +442,10 @@ namespace AssetStudio.Avalonia.Services
             string destinationRootDirectory,
             UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
             string? catalogPath = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ModHistoryStore? historyStore = null,
+            string? projectRoot = null,
+            string? assetName = null)
         {
             ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
             if (patches == null || patches.Count == 0)
@@ -388,6 +465,8 @@ namespace AssetStudio.Avalonia.Services
             {
                 throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the MonoBehaviour.");
             }
+
+            string? reEncryptedProfileId = TryResolveReEncryptedProfileId(fullSource, isBundle);
 
             string sourceFileName = Path.GetFileName(fullSource);
             string outputDir = AllocateUniqueEditDirectory(fullDestinationRoot, "edited_mb", sourceFileName, pathId);
@@ -431,16 +510,36 @@ namespace AssetStudio.Avalonia.Services
             }
 
             string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string finalBackup = finalEdited + ".bak";
+            var relocatedCatalog = RelocateCatalogResult(catalogResult, outputDir);
+
+            TryRecordAssetEdit(
+                historyStore,
+                projectRoot,
+                assetType: "MonoBehaviour",
+                assetName: assetName,
+                pathId: pathId,
+                fullSource: fullSource,
+                finalEdited: finalEdited,
+                finalBackup: finalBackup,
+                outputDir: outputDir,
+                catalogUpdated: relocatedCatalog != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{patches.Count} field(s) patched"));
+
             return new MonoBehaviourEditCopyResult(
                 EditedFilePath: finalEdited,
-                BackupFilePath: finalEdited + ".bak",
+                BackupFilePath: finalBackup,
                 OutputDirectory: outputDir,
                 IsUnityFsBundle: isBundle,
                 SerializedEntryName: isBundle ? serializedEntryName : null,
                 PathId: pathId,
                 PatchedFieldCount: patches.Count,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
-                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+                CatalogUpdate: relocatedCatalog)
+            {
+                ReEncryptedProfileId = reEncryptedProfileId
+            };
         }
 
         public static MeshEditCopyResult CreateVerifiedMeshEditedCopy(
@@ -454,7 +553,10 @@ namespace AssetStudio.Avalonia.Services
             bool? writeToStreamedResS = null,
             UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
             string? catalogPath = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ModHistoryStore? historyStore = null,
+            string? projectRoot = null,
+            string? assetName = null)
         {
             ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
             if (string.IsNullOrWhiteSpace(replacementGltfOrGlbPath))
@@ -474,6 +576,8 @@ namespace AssetStudio.Avalonia.Services
             {
                 throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the Mesh.");
             }
+
+            string? reEncryptedProfileId = TryResolveReEncryptedProfileId(fullSource, isBundle);
 
             var spec = GltfMeshImporter.LoadFromFile(replacementGltfOrGlbPath, meshIndex, mergeAllMeshes, writeToStreamedResS);
             string sourceFileName = Path.GetFileName(fullSource);
@@ -514,13 +618,29 @@ namespace AssetStudio.Avalonia.Services
             }
 
             string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string finalBackup = finalEdited + ".bak";
             string? finalSidecar = !isBundle && !string.IsNullOrEmpty(editResult.SidecarResSPath)
                 ? Path.Combine(outputDir, Path.GetFileName(editResult.SidecarResSPath))
                 : editResult.SidecarResSPath;
+            var relocatedCatalog = RelocateCatalogResult(catalogResult, outputDir);
+
+            TryRecordAssetEdit(
+                historyStore,
+                projectRoot,
+                assetType: "Mesh",
+                assetName: assetName,
+                pathId: pathId,
+                fullSource: fullSource,
+                finalEdited: finalEdited,
+                finalBackup: finalBackup,
+                outputDir: outputDir,
+                catalogUpdated: relocatedCatalog != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.VertexCount:N0} verts, {editResult.TriangleCount:N0} tris, {editResult.SubMeshCount} submesh(es)"));
 
             return new MeshEditCopyResult(
                 EditedFilePath: finalEdited,
-                BackupFilePath: finalEdited + ".bak",
+                BackupFilePath: finalBackup,
                 SidecarResSPath: finalSidecar,
                 OutputDirectory: outputDir,
                 IsUnityFsBundle: isBundle,
@@ -531,7 +651,10 @@ namespace AssetStudio.Avalonia.Services
                 SubMeshCount: editResult.SubMeshCount,
                 IsStreamed: editResult.IsStreamed,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
-                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+                CatalogUpdate: relocatedCatalog)
+            {
+                ReEncryptedProfileId = reEncryptedProfileId
+            };
         }
 
         public static MaterialEditCopyResult CreateVerifiedMaterialEditedCopy(
@@ -542,7 +665,10 @@ namespace AssetStudio.Avalonia.Services
             string destinationRootDirectory,
             UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
             string? catalogPath = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ModHistoryStore? historyStore = null,
+            string? projectRoot = null,
+            string? assetName = null)
         {
             ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
             ArgumentNullException.ThrowIfNull(spec);
@@ -556,6 +682,8 @@ namespace AssetStudio.Avalonia.Services
             bool isBundle = ProbeIsUnityFsBundle(fullSource);
             if (isBundle && string.IsNullOrWhiteSpace(serializedEntryName))
                 throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the Material.");
+
+            string? reEncryptedProfileId = TryResolveReEncryptedProfileId(fullSource, isBundle);
 
             string sourceFileName = Path.GetFileName(fullSource);
             string outputDir = AllocateUniqueEditDirectory(fullDestinationRoot, "edited_mat", sourceFileName, pathId);
@@ -595,16 +723,36 @@ namespace AssetStudio.Avalonia.Services
             }
 
             string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string finalBackup = finalEdited + ".bak";
+            var relocatedCatalog = RelocateCatalogResult(catalogResult, outputDir);
+
+            TryRecordAssetEdit(
+                historyStore,
+                projectRoot,
+                assetType: "Material",
+                assetName: assetName,
+                pathId: pathId,
+                fullSource: fullSource,
+                finalEdited: finalEdited,
+                finalBackup: finalBackup,
+                outputDir: outputDir,
+                catalogUpdated: relocatedCatalog != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.PatchedPropertyCount} property change(s)"));
+
             return new MaterialEditCopyResult(
                 EditedFilePath: finalEdited,
-                BackupFilePath: finalEdited + ".bak",
+                BackupFilePath: finalBackup,
                 OutputDirectory: outputDir,
                 IsUnityFsBundle: isBundle,
                 SerializedEntryName: isBundle ? serializedEntryName : null,
                 PathId: pathId,
                 PatchedPropertyCount: editResult.PatchedPropertyCount,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
-                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+                CatalogUpdate: relocatedCatalog)
+            {
+                ReEncryptedProfileId = reEncryptedProfileId
+            };
         }
 
         public static AudioClipEditCopyResult CreateVerifiedAudioClipEditedCopy(
@@ -616,7 +764,10 @@ namespace AssetStudio.Avalonia.Services
             bool? writeToStreamedResource = null,
             UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
             string? catalogPath = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ModHistoryStore? historyStore = null,
+            string? projectRoot = null,
+            string? assetName = null)
         {
             ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
             if (string.IsNullOrWhiteSpace(replacementAudioPath))
@@ -633,6 +784,8 @@ namespace AssetStudio.Avalonia.Services
             bool isBundle = ProbeIsUnityFsBundle(fullSource);
             if (isBundle && string.IsNullOrWhiteSpace(serializedEntryName))
                 throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the AudioClip.");
+
+            string? reEncryptedProfileId = TryResolveReEncryptedProfileId(fullSource, isBundle);
 
             byte[] audioBytes = File.ReadAllBytes(fullAudio);
             bool isFsb5 = audioBytes.Length >= 4 && audioBytes[0] == 'F' && audioBytes[1] == 'S' && audioBytes[2] == 'B' && audioBytes[3] == '5';
@@ -678,13 +831,29 @@ namespace AssetStudio.Avalonia.Services
             }
 
             string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string finalBackup = finalEdited + ".bak";
             string? finalSidecar = !isBundle && !string.IsNullOrEmpty(editResult.SidecarResourcePath)
                 ? Path.Combine(outputDir, Path.GetFileName(editResult.SidecarResourcePath))
                 : editResult.SidecarResourcePath;
+            var relocatedCatalog = RelocateCatalogResult(catalogResult, outputDir);
+
+            TryRecordAssetEdit(
+                historyStore,
+                projectRoot,
+                assetType: "AudioClip",
+                assetName: assetName,
+                pathId: pathId,
+                fullSource: fullSource,
+                finalEdited: finalEdited,
+                finalBackup: finalBackup,
+                outputDir: outputDir,
+                catalogUpdated: relocatedCatalog != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.Channels}ch {editResult.Frequency} Hz {editResult.LengthSeconds:F2}s ({editResult.CompressionFormat})"));
 
             return new AudioClipEditCopyResult(
                 EditedFilePath: finalEdited,
-                BackupFilePath: finalEdited + ".bak",
+                BackupFilePath: finalBackup,
                 SidecarResourcePath: finalSidecar,
                 OutputDirectory: outputDir,
                 IsUnityFsBundle: isBundle,
@@ -697,7 +866,10 @@ namespace AssetStudio.Avalonia.Services
                 CompressionFormat: editResult.CompressionFormat,
                 IsStreamed: editResult.IsStreamed,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
-                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+                CatalogUpdate: relocatedCatalog)
+            {
+                ReEncryptedProfileId = reEncryptedProfileId
+            };
         }
 
         public static AnimationClipEditCopyResult CreateVerifiedAnimationClipEditedCopy(
@@ -708,7 +880,10 @@ namespace AssetStudio.Avalonia.Services
             string destinationRootDirectory,
             UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
             string? catalogPath = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ModHistoryStore? historyStore = null,
+            string? projectRoot = null,
+            string? assetName = null)
         {
             ValidateCommonPaths(sourceFilePath, destinationRootDirectory);
             if (string.IsNullOrWhiteSpace(replacementAnimYamlPath))
@@ -725,6 +900,8 @@ namespace AssetStudio.Avalonia.Services
             bool isBundle = ProbeIsUnityFsBundle(fullSource);
             if (isBundle && string.IsNullOrWhiteSpace(serializedEntryName))
                 throw new InvalidDataException("UnityFS bundle editing requires the serialized entry name containing the AnimationClip.");
+
+            string? reEncryptedProfileId = TryResolveReEncryptedProfileId(fullSource, isBundle);
 
             var spec = AnimationClipReplacementSpec.FromUnityAnimFile(fullAnim);
             string sourceFileName = Path.GetFileName(fullSource);
@@ -765,9 +942,26 @@ namespace AssetStudio.Avalonia.Services
             }
 
             string finalEdited = Path.Combine(outputDir, sourceFileName);
+            string finalBackup = finalEdited + ".bak";
+            var relocatedCatalog = RelocateCatalogResult(catalogResult, outputDir);
+
+            TryRecordAssetEdit(
+                historyStore,
+                projectRoot,
+                assetType: "AnimationClip",
+                assetName: string.IsNullOrWhiteSpace(assetName) ? editResult.ClipName : assetName,
+                pathId: pathId,
+                fullSource: fullSource,
+                finalEdited: finalEdited,
+                finalBackup: finalBackup,
+                outputDir: outputDir,
+                catalogUpdated: relocatedCatalog != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.CurveCount} curve(s), {editResult.SampleRate:F1} fps, {editResult.DurationSeconds:F3}s"));
+
             return new AnimationClipEditCopyResult(
                 EditedFilePath: finalEdited,
-                BackupFilePath: finalEdited + ".bak",
+                BackupFilePath: finalBackup,
                 OutputDirectory: outputDir,
                 IsUnityFsBundle: isBundle,
                 SerializedEntryName: isBundle ? serializedEntryName : null,
@@ -777,7 +971,10 @@ namespace AssetStudio.Avalonia.Services
                 DurationSeconds: editResult.DurationSeconds,
                 CurveCount: editResult.CurveCount,
                 CompressionMode: isBundle ? compression : UnityFsCompressionMode.None,
-                CatalogUpdate: RelocateCatalogResult(catalogResult, outputDir));
+                CatalogUpdate: relocatedCatalog)
+            {
+                ReEncryptedProfileId = reEncryptedProfileId
+            };
         }
 
         public static MaterialEditSpec ParseMaterialEditSpecFromJsonFile(string patchFilePath)
@@ -918,14 +1115,50 @@ namespace AssetStudio.Avalonia.Services
             string packagePath,
             string targetGameRoot,
             string backupRootDirectory,
-            bool allowOriginalHashMismatch = false)
-            => ModPatchManager.Apply(packagePath, targetGameRoot, backupRootDirectory, allowOriginalHashMismatch);
+            bool allowOriginalHashMismatch = false,
+            ModHistoryStore? historyStore = null)
+        {
+            var result = ModPatchManager.Apply(packagePath, targetGameRoot, backupRootDirectory, allowOriginalHashMismatch);
+            try
+            {
+                (historyStore ?? ModHistoryStore.Default).RecordModInstall(result, packagePath);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to record applied mod in history: {ex.Message}");
+            }
+            return result;
+        }
 
         public static ModRestoreResult RestoreModPatchPackage(
             string restoreManifestPath,
             string targetGameRoot,
-            bool deleteBackupAfterRestore = false)
-            => ModPatchManager.Restore(restoreManifestPath, targetGameRoot, deleteBackupAfterRestore);
+            bool deleteBackupAfterRestore = false,
+            ModHistoryStore? historyStore = null)
+        {
+            var result = ModPatchManager.Restore(restoreManifestPath, targetGameRoot, deleteBackupAfterRestore);
+            try
+            {
+                (historyStore ?? ModHistoryStore.Default).MarkModRestored(restoreManifestPath);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to mark mod restore in history: {ex.Message}");
+            }
+            return result;
+        }
+
+        public static ModHistoryDocument LoadModHistory(ModHistoryStore? store = null)
+            => (store ?? ModHistoryStore.Default).LoadSnapshot();
+
+        public static ModInstallLiveVerification VerifyModInstallOnDisk(ModInstallHistoryEntry entry, ModHistoryStore? store = null)
+            => (store ?? ModHistoryStore.Default).VerifyInstallOnDisk(entry);
+
+        public static int ImportModBackupsFromDirectory(string directory, ModHistoryStore? store = null)
+            => (store ?? ModHistoryStore.Default).ImportBackupsFromDirectory(directory);
+
+        public static IReadOnlyList<ModPackageConflict> DetectModPackageConflicts(IReadOnlyList<string> packagePaths)
+            => ModPatchManager.DetectPackageConflicts(packagePaths);
 
         public static ExternalTypeTreeLoadSummary LoadExternalTypeTreeSchema(AssetsManager assetsManager, string schemaPath)
         {
@@ -1026,7 +1259,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 sourceStream.ReadExactly(headerBytes);
             }
-            return UnityHeaderProbe.TryParseUnityBundleHeader(
+            if (UnityHeaderProbe.TryParseUnityBundleHeader(
                 headerBytes,
                 0,
                 sourceStream.Length,
@@ -1034,7 +1267,131 @@ namespace AssetStudio.Avalonia.Services
                 out _,
                 out _,
                 out _,
-                requireStrictValidation: true);
+                requireStrictValidation: true))
+            {
+                return true;
+            }
+
+            if (sourceStream.Length < 26)
+            {
+                return false;
+            }
+
+            try
+            {
+                sourceStream.Position = 0;
+                Stream? transformed = DecryptionHelper.CheckAndDecryptStream(sourceStream, fullSource, out _, out _);
+                if (transformed == null || ReferenceEquals(transformed, sourceStream))
+                {
+                    return false;
+                }
+
+                using (transformed)
+                {
+                    if (!transformed.CanSeek || transformed.Length < 20)
+                    {
+                        return false;
+                    }
+
+                    transformed.Position = 0;
+                    int decryptedProbeLen = (int)Math.Min(256, transformed.Length);
+                    byte[] decryptedHeader = new byte[decryptedProbeLen];
+                    int totalRead = 0;
+                    while (totalRead < decryptedProbeLen)
+                    {
+                        int n = transformed.Read(decryptedHeader, totalRead, decryptedProbeLen - totalRead);
+                        if (n <= 0)
+                        {
+                            break;
+                        }
+                        totalRead += n;
+                    }
+
+                    if (totalRead < 20)
+                    {
+                        return false;
+                    }
+
+                    return UnityHeaderProbe.TryParseUnityBundleHeader(
+                        decryptedHeader.AsSpan(0, totalRead),
+                        0,
+                        transformed.Length,
+                        out _,
+                        out _,
+                        out _,
+                        out _,
+                        requireStrictValidation: true);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string? TryResolveReEncryptedProfileId(string fullSource, bool isBundle)
+        {
+            if (!isBundle)
+            {
+                return null;
+            }
+
+            try
+            {
+                return DecryptionHelper.TryFindMatchingProfile(fullSource, out var profile, out _)
+                    ? profile?.Id
+                    : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void TryRecordAssetEdit(
+            ModHistoryStore? historyStore,
+            string? projectRoot,
+            string assetType,
+            string? assetName,
+            long pathId,
+            string fullSource,
+            string finalEdited,
+            string finalBackup,
+            string outputDir,
+            bool catalogUpdated,
+            string? reEncryptedProfileId,
+            string summary)
+        {
+            try
+            {
+                var store = historyStore ?? ModHistoryStore.Default;
+                string resolvedProjectRoot = string.IsNullOrWhiteSpace(projectRoot)
+                    ? (Path.GetDirectoryName(fullSource) ?? string.Empty)
+                    : Path.GetFullPath(projectRoot);
+                string resolvedAssetName = string.IsNullOrWhiteSpace(assetName)
+                    ? $"{assetType} #{pathId.ToString(CultureInfo.InvariantCulture)}"
+                    : assetName.Trim();
+
+                store.RecordAssetEdit(new ModAssetEditHistoryEntry
+                {
+                    TimestampUtc = DateTimeOffset.UtcNow,
+                    ProjectRoot = resolvedProjectRoot,
+                    AssetType = assetType,
+                    AssetName = resolvedAssetName,
+                    PathId = pathId,
+                    SourceFilePath = fullSource,
+                    OutputFilePath = finalEdited,
+                    BackupFilePath = finalBackup,
+                    OutputDirectory = outputDir,
+                    CatalogUpdated = catalogUpdated,
+                    ReEncryptedProfileId = string.IsNullOrWhiteSpace(reEncryptedProfileId) ? null : reEncryptedProfileId,
+                    Summary = summary
+                });
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to record verified asset edit in history: {ex.Message}");
+            }
         }
 
         private static void CopyExactBackup(string fullSource, string stagedBackup)

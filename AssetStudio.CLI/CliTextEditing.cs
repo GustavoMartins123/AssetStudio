@@ -55,6 +55,9 @@ internal static class CliTextEditing
             if (Directory.Exists(output) || File.Exists(output)) throw new IOException($"Destination already exists: '{output}'.");
             var parent = Path.GetDirectoryName(output);
             if (parent == null || !Directory.Exists(parent)) throw new DirectoryNotFoundException("Output parent directory must exist.");
+
+            string? reEncryptedProfileId = CliModdingPhase23.PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: entry != null);
+
             const int limit = 128 * 1024 * 1024;
             using var source = File.Open(input, FileMode.Open, FileAccess.Read, FileShare.Read);
             using var replacement = File.Open(args[2], FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -63,7 +66,8 @@ internal static class CliTextEditing
             replacement.ReadExactly(content);
 
             var staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            var edited = Path.Combine(staging, Path.GetFileName(input));
+            var fileName = Path.GetFileName(input);
+            var edited = Path.Combine(staging, fileName);
             var backup = edited + ".bak";
             Directory.CreateDirectory(staging);
             bool committed = false;
@@ -78,7 +82,11 @@ internal static class CliTextEditing
                 token.ThrowIfCancellationRequested();
                 if (entry != null)
                 {
-                    BundleTextAssetEditor.WriteRepackedCopy(backup, entry, pathId, content, edited, compression);
+                    var repack = BundleTextAssetEditor.WriteRepackedCopy(backup, entry, pathId, content, edited, compression);
+                    if (!string.IsNullOrWhiteSpace(repack.ReEncryptedProfileId))
+                    {
+                        reEncryptedProfileId = repack.ReEncryptedProfileId;
+                    }
                 }
                 else
                 {
@@ -107,7 +115,24 @@ internal static class CliTextEditing
                 }
             }
 
-            stdout.WriteLine($"Created {Path.Combine(output, Path.GetFileName(input))} and its .bak backup.");
+            string finalEdited = Path.Combine(output, fileName);
+            CliModdingPhase23.TryRecordCliAssetEdit(
+                assetType: "TextAsset",
+                assetName: null,
+                pathId: pathId,
+                inputPath: input,
+                outputFilePath: finalEdited,
+                backupFilePath: finalEdited + ".bak",
+                outputDir: output,
+                catalogUpdated: catalogResult != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{content.Length:N0} byte(s)"));
+
+            stdout.WriteLine($"Created {finalEdited} and its .bak backup.");
+            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            {
+                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+            }
             if (catalogResult != null)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");

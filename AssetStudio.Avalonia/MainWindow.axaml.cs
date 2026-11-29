@@ -438,6 +438,7 @@ public partial class MainWindow : Window
         handlers.CreateModPatchPackageAsync = CreateModPatchPackageCommandHandlerAsync;
         handlers.ApplyModPatchPackageAsync = ApplyModPatchPackageCommandHandlerAsync;
         handlers.RestoreModPatchPackageAsync = RestoreModPatchPackageCommandHandlerAsync;
+        handlers.OpenModdingHubAsync = OpenModdingHubCommandHandlerAsync;
         InitializeScene3DAndLive2DPreviewHooks();
         WireSceneHierarchyViewModelHandlers();
 

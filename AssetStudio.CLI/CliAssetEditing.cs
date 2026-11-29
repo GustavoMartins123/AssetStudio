@@ -79,6 +79,8 @@ internal static class CliAssetEditing
             string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
             PrepareOutputDirectoryParent(output, out string parent);
 
+            string? reEncryptedProfileId = CliModdingPhase23.PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
+
             var spec = Texture2DImageLoader.LoadFromImageFile(imagePath, generateMipmaps, writeToStreamed);
             string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
             string fileName = Path.GetFileName(input);
@@ -120,7 +122,24 @@ internal static class CliAssetEditing
                 }
             }
 
-            stdout.WriteLine($"Edited Texture2D PathID {pathId} ({editResult.Width}x{editResult.Height}, {editResult.Format}, mips={editResult.MipCount}, streamed={editResult.IsStreamed}) -> {Path.Combine(output, fileName)}");
+            string finalEdited = Path.Combine(output, fileName);
+            CliModdingPhase23.TryRecordCliAssetEdit(
+                assetType: "Texture2D",
+                assetName: null,
+                pathId: pathId,
+                inputPath: input,
+                outputFilePath: finalEdited,
+                backupFilePath: finalEdited + ".bak",
+                outputDir: output,
+                catalogUpdated: catalogResult != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.Width}x{editResult.Height} {editResult.Format}, {editResult.MipCount} mip(s)"));
+
+            stdout.WriteLine($"Edited Texture2D PathID {pathId} ({editResult.Width}x{editResult.Height}, {editResult.Format}, mips={editResult.MipCount}, streamed={editResult.IsStreamed}) -> {finalEdited}");
+            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            {
+                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+            }
             if (catalogResult != null)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
@@ -197,6 +216,8 @@ internal static class CliAssetEditing
             string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
             PrepareOutputDirectoryParent(output, out string parent);
 
+            string? reEncryptedProfileId = CliModdingPhase23.PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
+
             string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
             string fileName = Path.GetFileName(input);
             string stagedEdited = Path.Combine(staging, fileName);
@@ -259,7 +280,24 @@ internal static class CliAssetEditing
                 }
             }
 
-            stdout.WriteLine($"Edited MonoBehaviour PathID {pathId} ({patches.Count} field(s)) -> {Path.Combine(output, fileName)}");
+            string finalEdited = Path.Combine(output, fileName);
+            CliModdingPhase23.TryRecordCliAssetEdit(
+                assetType: "MonoBehaviour",
+                assetName: null,
+                pathId: pathId,
+                inputPath: input,
+                outputFilePath: finalEdited,
+                backupFilePath: finalEdited + ".bak",
+                outputDir: output,
+                catalogUpdated: catalogResult != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{patches.Count} field(s) patched"));
+
+            stdout.WriteLine($"Edited MonoBehaviour PathID {pathId} ({patches.Count} field(s)) -> {finalEdited}");
+            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            {
+                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+            }
             if (catalogResult != null)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
@@ -341,6 +379,8 @@ internal static class CliAssetEditing
             string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
             PrepareOutputDirectoryParent(output, out string parent);
 
+            string? reEncryptedProfileId = CliModdingPhase23.PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
+
             var spec = GltfMeshImporter.LoadFromFile(glbPath, meshIndex, mergeAllMeshes, writeToStreamed);
             string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
             string fileName = Path.GetFileName(input);
@@ -382,7 +422,24 @@ internal static class CliAssetEditing
                 }
             }
 
-            stdout.WriteLine($"Edited Mesh PathID {pathId} ({editResult.VertexCount} verts, {editResult.TriangleCount} tris, {editResult.SubMeshCount} submesh(es), streamed={editResult.IsStreamed}) -> {Path.Combine(output, fileName)}");
+            string finalEdited = Path.Combine(output, fileName);
+            CliModdingPhase23.TryRecordCliAssetEdit(
+                assetType: "Mesh",
+                assetName: null,
+                pathId: pathId,
+                inputPath: input,
+                outputFilePath: finalEdited,
+                backupFilePath: finalEdited + ".bak",
+                outputDir: output,
+                catalogUpdated: catalogResult != null,
+                reEncryptedProfileId: reEncryptedProfileId,
+                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.VertexCount:N0} verts, {editResult.TriangleCount:N0} tris, {editResult.SubMeshCount} submesh(es)"));
+
+            stdout.WriteLine($"Edited Mesh PathID {pathId} ({editResult.VertexCount} verts, {editResult.TriangleCount} tris, {editResult.SubMeshCount} submesh(es), streamed={editResult.IsStreamed}) -> {finalEdited}");
+            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            {
+                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+            }
             if (catalogResult != null)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
