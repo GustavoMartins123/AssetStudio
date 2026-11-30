@@ -1272,6 +1272,11 @@ public partial class MainWindow : Window
 
     private void PreviewAsset(AssetItem assetItem, AssetStudio.Object? resolvedAsset = null, bool assetResolutionAttempted = false)
     {
+        if (DeferUntilScene3DSessionResolved(() => PreviewAsset(assetItem, resolvedAsset, assetResolutionAttempted)))
+        {
+            return;
+        }
+
         _previewRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
         PreviewSession.ShaderPreview.Clear();

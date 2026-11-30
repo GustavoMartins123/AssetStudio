@@ -110,6 +110,8 @@ public partial class MainWindow
             return;
         }
 
+        RetargetOpenTransformEditor(hit.Item);
+
         var badge = ViewModel.Scene3DPreview.SelectedItemShadingModeBadge;
         var matPart = !string.IsNullOrWhiteSpace(hit.Item.MaterialName)
             ? $" | Material: {hit.Item.MaterialName}"

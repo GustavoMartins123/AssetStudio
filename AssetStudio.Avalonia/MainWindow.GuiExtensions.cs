@@ -28,12 +28,14 @@ public partial class MainWindow
 
     private void InitializeScene3DAndLive2DPreviewHooks()
     {
+        InitializeScene3DSessionEditHooks();
         ViewModel.Scene3DPreview.FiltersChanged += () => GLPreviewControl.SyncScene3DSettingsFromViewModel();
         ViewModel.Scene3DPreview.ResetCameraRequested += () => GLPreviewControl.ResetSceneFreeCamera();
         ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
             CloseAllDockedEditors(restoreLivePreview: true);
+            ResetScene3DSessionEdits();
             CancelPendingScene3DPreview();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;
@@ -92,6 +94,7 @@ public partial class MainWindow
     internal void ClearScene3DAndLive2DPreviewState()
     {
         CloseAllDockedEditors(restoreLivePreview: true);
+        ResetScene3DSessionEdits();
         CancelPendingScene3DPreview();
         if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
         {
@@ -115,6 +118,11 @@ public partial class MainWindow
     internal async Task PreviewSceneHierarchyNodeIn3DAsync(GameObjectNode? selectedNode, bool entireScene)
     {
         if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        if (!await ConfirmLeaveScene3DSessionAsync() || IsWindowClosingOrClosed)
         {
             return;
         }
@@ -184,6 +192,11 @@ public partial class MainWindow
         PreviewSession.ShaderPreview.Clear();
         ViewModel.Live2DPreview.IsActive = false;
         _live2DPreviewTimer?.Stop();
+        Stop2DAnimation();
+        HideAnimationPlayback();
+        GLPreviewControl.StopAnimation();
+        currentPreviewAnimationClip = null;
+        currentPreviewAvatar = null;
         TextPreviewBox.IsVisible = false;
         PreviewLabel.IsVisible = false;
         ImagePreviewBox.IsVisible = false;
@@ -1036,6 +1049,7 @@ public partial class MainWindow
             }
 
             Volatile.Write(ref previewFinishedLoading, true);
+            ResetScene3DSessionEdits();
             ViewModel.Scene3DPreview.LoadSnapshot(snapshot);
             if (useStreamingGpuUpload)
             {
@@ -1792,6 +1806,12 @@ public partial class MainWindow
                 return;
             }
 
+            if (!await ConfirmLeaveScene3DSessionAsync())
+            {
+                return;
+            }
+
+            ResetScene3DSessionEdits();
             ViewModel.Scene3DPreview.ClearScene();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;

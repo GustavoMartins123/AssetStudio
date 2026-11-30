@@ -415,6 +415,13 @@ public partial class MainWindow
         _dockedMaterialEditorSourcePath = sourcePath;
         _dockedMaterialEditorSerializedEntryName = serializedEntryName;
         _dockedMaterialEditorDisplayName = materialDisplayName;
+        AttachScene3DSessionToMaterialEditor(
+            editorVm,
+            item,
+            resolvedMaterial,
+            sourcePath,
+            serializedEntryName,
+            materialDisplayName);
 
         editorVm.LivePreviewChanged += OnDockedMaterialEditorLivePreviewChanged;
         editorVm.RequestClose += OnDockedMaterialEditorRequestClose;
@@ -459,11 +466,29 @@ public partial class MainWindow
 
         StatusStripUpdate($"Editing Material '{materialDisplayName}' (docked live preview).");
         StartMaterialEditorThumbnailHydrationAsync(editorVm, sourceFile, serializedEntryName);
-        NotifyDockedMaterialEditorLivePreviewChanged(editorVm);
+        if (_dockedMaterialSessionEdit != null)
+        {
+            bool previousSuppress = _suppressScene3DSessionCommit;
+            _suppressScene3DSessionCommit = true;
+            try
+            {
+                NotifyDockedMaterialEditorLivePreviewChanged(editorVm);
+            }
+            finally
+            {
+                _suppressScene3DSessionCommit = previousSuppress;
+            }
+        }
+        else
+        {
+            NotifyDockedMaterialEditorLivePreviewChanged(editorVm);
+        }
     }
 
     internal void CloseDockedMaterialEditor(bool restoreLivePreview = true)
     {
+        var sessionEdit = _dockedMaterialSessionEdit;
+        _dockedMaterialSessionEdit = null;
         if (_dockedMaterialEditorThumbCts != null)
         {
             try
@@ -498,6 +523,15 @@ public partial class MainWindow
             DockedMaterialEditorPanel.IsVisible = false;
         }
         UpdateDockedEditorHostVisibility();
+
+        if (sessionEdit != null)
+        {
+            if (!IsWindowClosingOrClosed)
+            {
+                SyncScene3DSessionMaterialRenderer(sessionEdit);
+            }
+            return;
+        }
 
         if (restoreLivePreview)
         {
@@ -556,7 +590,13 @@ public partial class MainWindow
 
     private void NotifyDockedMaterialEditorLivePreviewChanged(MaterialEditorViewModel vm)
     {
-        if (!vm.LivePreviewEnabled)
+        if (TryHandleScene3DSessionMaterialSuppressed())
+        {
+            return;
+        }
+
+        bool sceneSessionMode = _dockedMaterialSessionEdit != null && IsScene3DSessionEditingActive;
+        if (!vm.LivePreviewEnabled && !sceneSessionMode)
         {
             ClearDockedMaterialEditorLivePreview();
             return;
@@ -641,6 +681,11 @@ public partial class MainWindow
             maskTexture: maskTex,
             emissionMode: emissionMode,
             emissionTexture: emissionTex);
+
+        if (TryCommitScene3DSessionMaterial(vm, liveOverride))
+        {
+            return;
+        }
 
         // Unified live preview: one single API works identically across Full-Scene 3D, Material Sphere, Single Mesh, and ModelGroup!
         GLPreviewControl.ApplyScene3DLiveMaterialOverride(liveOverride);
@@ -993,6 +1038,7 @@ public partial class MainWindow
     {
         var spec = editorVm.ConfirmedSpec;
         var localTexEdits = editorVm.ConfirmedLocalTextureEdits;
+        var sessionEdit = _dockedMaterialSessionEdit;
         if (spec == null && localTexEdits.Count == 0)
         {
             CloseDockedMaterialEditor(restoreLivePreview: true);
@@ -1087,6 +1133,7 @@ public partial class MainWindow
                 }
 
                 CloseDockedMaterialEditor(restoreLivePreview: true);
+                ForgetScene3DSessionMaterial(sessionEdit);
 
                 int totalQueued = ModBatchQueueService.Default.Count;
                 int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;
@@ -1150,6 +1197,7 @@ public partial class MainWindow
                     assetName: materialDisplayName));
 
                 CloseDockedMaterialEditor(restoreLivePreview: true);
+                ForgetScene3DSessionMaterial(sessionEdit);
 
                 string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
                 StatusStripUpdate($"Created verified Material {kind} copy: {result.EditedFilePath}");
@@ -1225,6 +1273,7 @@ public partial class MainWindow
             });
 
             CloseDockedMaterialEditor(restoreLivePreview: true);
+            ForgetScene3DSessionMaterial(sessionEdit);
 
             StatusStripUpdate(
                 $"Created {batchResult.TotalFilesRepacked} verified edited file(s) ({batchResult.TotalOperationsApplied} operation(s)) in {batchResult.OutputRootDirectory}");

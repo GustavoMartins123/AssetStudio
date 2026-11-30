@@ -566,7 +566,6 @@ void main()
         private int[]? sceneGpuTextureIds;
         private bool[]? sceneGpuTextureHasAlpha;
         private MaterialLivePreviewOverride? activeSceneLiveMaterialOverride;
-        private Scene3DLiveTransformOverride? activeSceneLiveTransformOverride;
         private MaterialLiveTexturePayload? uploadedLiveBasePayload;
         private MaterialLiveTexturePayload? uploadedLiveNormalPayload;
         private MaterialLiveTexturePayload? uploadedLiveMaskPayload;
@@ -698,7 +697,14 @@ void main()
         {
             lock (scene3DUploadLock)
             {
-                activeSceneLiveTransformOverride = transformOverride;
+                if (transformOverride == null)
+                {
+                    activeSceneLiveTransformOverrides = Array.Empty<Scene3DLiveTransformOverride>();
+                }
+                else
+                {
+                    UpsertSceneLiveTransformOverrideLocked(transformOverride);
+                }
             }
 
             RequestNextFrameRendering();
@@ -992,6 +998,12 @@ void main()
                 ? new SceneOccluderArrayDictionary(sceneOccluderMeshes)
                 : null;
 
+            Scene3DLiveTransformOverride[] transformOverrides;
+            lock (scene3DUploadLock)
+            {
+                transformOverrides = activeSceneLiveTransformOverrides;
+            }
+
             return Scene3DRayPicker.PickClosestItem(
                 rayOrigin,
                 rayDir,
@@ -999,7 +1011,10 @@ void main()
                 visibilityFilter: item =>
                     (gpuMeshes == null || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
                     && (filters == null || Scene3DSceneBuilder.PassesFilter(item, filters)),
-                occluderMeshesByMeshIndex: occluders);
+                occluderMeshesByMeshIndex: occluders,
+                worldMatrixOverride: transformOverrides.Length > 0
+                    ? item => FindTransformOverrideForItem(item, transformOverrides)?.WorldMatrix
+                    : null);
         }
 
         private void ComputeUnifiedOrbitMatrices(
@@ -1106,7 +1121,7 @@ void main()
                 pendingScene3DTextureUploads.Clear();
                 pendingResetSceneTextures = true;
                 activeSceneLiveMaterialOverride = null;
-                activeSceneLiveTransformOverride = null;
+                ResetSessionOverridesLocked();
                 pendingLiveOverrideGpuSync = false;
             }
 
@@ -1210,7 +1225,7 @@ void main()
                 pendingResetSceneMeshes = true;
                 pendingResetSceneTextures = true;
                 activeSceneLiveMaterialOverride = null;
-                activeSceneLiveTransformOverride = null;
+                ResetSessionOverridesLocked();
                 pendingLiveOverrideGpuSync = false;
 
                 if (initialInlineMeshes != null && initialInlineMeshes.Count > 0)
@@ -1301,12 +1316,16 @@ void main()
                 if (!preserveCamera)
                 {
                     activeSceneLiveMaterialOverride = null;
-                    activeSceneLiveTransformOverride = null;
+                    ResetSessionOverridesLocked();
                     pendingLiveOverrideGpuSync = false;
                 }
-                else if (activeSceneLiveMaterialOverride != null)
+                else
                 {
-                    pendingLiveOverrideGpuSync = true;
+                    if (activeSceneLiveMaterialOverride != null)
+                    {
+                        pendingLiveOverrideGpuSync = true;
+                    }
+                    pendingSessionMaterialGpuSync = true;
                 }
 
                 if (initialMeshes.Count > 0)
@@ -1605,7 +1624,7 @@ void main()
                 pendingResetSceneTextures = false;
                 pendingScene3DTextureUploads.Clear();
                 activeSceneLiveMaterialOverride = null;
-                activeSceneLiveTransformOverride = null;
+                ResetSessionOverridesLocked();
                 pendingLiveOverrideGpuSync = false;
                 pendingCleanupScene3DGpuResources = true;
             }
@@ -1701,6 +1720,7 @@ void main()
                 sceneGpuTextureHasAlpha = null;
             }
             CleanupScene3DLiveOverrideTextures();
+            CleanupScene3DSessionMaterialTextures();
             uploadedSceneTextureLoadId = 0;
         }
 
@@ -1709,6 +1729,7 @@ void main()
             CleanupScene3DMeshResources();
             CleanupScene3DTextureResources();
             CleanupScene3DLiveOverrideTextures();
+            CleanupScene3DSessionMaterialTextures();
             if (sceneSelectionBoxVao != 0)
             {
                 GL.DeleteVertexArray(sceneSelectionBoxVao);
@@ -2233,13 +2254,15 @@ void main()
             int culledOcclusion = 0;
             int culledFilter = 0;
 
+            SyncSessionMaterialGpuTextures();
             MaterialLivePreviewOverride? liveOverride;
-            Scene3DLiveTransformOverride? transformOverride;
+            Scene3DLiveTransformOverride[] transformOverrides;
             lock (scene3DUploadLock)
             {
                 liveOverride = activeSceneLiveMaterialOverride;
-                transformOverride = activeSceneLiveTransformOverride;
+                transformOverrides = activeSceneLiveTransformOverrides;
             }
+            var sessionSlots = sessionMaterialSlotsFrame;
 
             for (int i = 0; i < items.Count; i++)
             {
@@ -2250,7 +2273,8 @@ void main()
                     continue;
                 }
 
-                bool hasTransformOverride = transformOverride != null && MatchesSceneItemTransformOverride(item, transformOverride);
+                var transformOverride = transformOverrides.Length > 0 ? FindTransformOverrideForItem(item, transformOverrides) : null;
+                bool hasTransformOverride = transformOverride != null;
                 System.Numerics.Vector3 effectiveMin = item.WorldMin;
                 System.Numerics.Vector3 effectiveMax = item.WorldMax;
                 bool effectiveIsActive = item.IsActive;
@@ -2304,7 +2328,8 @@ void main()
             for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
             {
                 var item = sceneFrustumVisibleScratch[i];
-                bool hasTransformOverride = transformOverride != null && MatchesSceneItemTransformOverride(item, transformOverride);
+                var transformOverride = transformOverrides.Length > 0 ? FindTransformOverrideForItem(item, transformOverrides) : null;
+                bool hasTransformOverride = transformOverride != null;
                 if (runOcclusion && !hasTransformOverride && sceneOcclusionCuller.IsOccluded(item, enableSmallFeatureCulling: true))
                 {
                     culledOcclusion++;
@@ -2314,9 +2339,28 @@ void main()
                 var effectiveWorldMatrix = hasTransformOverride ? transformOverride!.WorldMatrix : item.WorldMatrix;
                 bool effectiveIsActive = hasTransformOverride ? transformOverride!.IsActive : item.IsActive;
 
-                bool isLiveOverridden = !item.IsCollider
-                    && liveOverride != null
-                    && MaterialLivePreviewService.MatchesSceneItem(item, liveOverride);
+                var itemOverride = ResolveItemMaterialOverride(item, liveOverride, sessionSlots, out int sessionSlotIndex);
+                bool isLiveOverridden = itemOverride != null;
+                int baseSentinel = LiveOverrideBaseTexSentinel;
+                int normalSentinel = LiveOverrideNormalTexSentinel;
+                int maskSentinel = LiveOverrideMaskTexSentinel;
+                int emissionSentinel = LiveOverrideEmissionTexSentinel;
+                int overrideBaseTexId = liveOverrideBaseTexId;
+                int overrideNormalTexId = liveOverrideNormalTexId;
+                int overrideMaskTexId = liveOverrideMaskTexId;
+                int overrideEmissionTexId = liveOverrideEmissionTexId;
+                if (sessionSlotIndex >= 0)
+                {
+                    var slot = sessionSlots[sessionSlotIndex];
+                    baseSentinel = EncodeSessionSentinel(sessionSlotIndex, SessionChannelBase);
+                    normalSentinel = EncodeSessionSentinel(sessionSlotIndex, SessionChannelNormal);
+                    maskSentinel = EncodeSessionSentinel(sessionSlotIndex, SessionChannelMask);
+                    emissionSentinel = EncodeSessionSentinel(sessionSlotIndex, SessionChannelEmission);
+                    overrideBaseTexId = slot.BaseTexId;
+                    overrideNormalTexId = slot.NormalTexId;
+                    overrideMaskTexId = slot.MaskTexId;
+                    overrideEmissionTexId = slot.EmissionTexId;
+                }
 
                 int origTexIdx = ResolveUploadedTexIndex(gpuTextures, item.TextureIndex);
                 int origNormalIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.NormalTextureIndex) : -1;
@@ -2324,19 +2368,19 @@ void main()
                 int origEmissionIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.EmissionTextureIndex) : -1;
 
                 int effectiveTexIdx = isLiveOverridden
-                    ? ResolveLiveChannelTexIndex(liveOverride!.BaseColorTextureMode, LiveOverrideBaseTexSentinel, liveOverrideBaseTexId, origTexIdx)
+                    ? ResolveLiveChannelTexIndex(itemOverride!.BaseColorTextureMode, baseSentinel, overrideBaseTexId, origTexIdx)
                     : origTexIdx;
                 int effectiveNormalIdx = (usePbrShader && isLiveOverridden)
-                    ? ResolveLiveChannelTexIndex(liveOverride!.NormalTextureMode, LiveOverrideNormalTexSentinel, liveOverrideNormalTexId, origNormalIdx)
+                    ? ResolveLiveChannelTexIndex(itemOverride!.NormalTextureMode, normalSentinel, overrideNormalTexId, origNormalIdx)
                     : origNormalIdx;
                 int effectiveMaskIdx = (usePbrShader && isLiveOverridden)
-                    ? ResolveLiveChannelTexIndex(liveOverride!.MaskTextureMode, LiveOverrideMaskTexSentinel, liveOverrideMaskTexId, origMaskIdx)
+                    ? ResolveLiveChannelTexIndex(itemOverride!.MaskTextureMode, maskSentinel, overrideMaskTexId, origMaskIdx)
                     : origMaskIdx;
                 int effectiveEmissionIdx = (usePbrShader && isLiveOverridden)
-                    ? ResolveLiveChannelTexIndex(liveOverride!.EmissionTextureMode, LiveOverrideEmissionTexSentinel, liveOverrideEmissionTexId, origEmissionIdx)
+                    ? ResolveLiveChannelTexIndex(itemOverride!.EmissionTextureMode, emissionSentinel, overrideEmissionTexId, origEmissionIdx)
                     : origEmissionIdx;
 
-                float effectiveNormalScale = isLiveOverridden ? liveOverride!.NormalScale : item.NormalScale;
+                float effectiveNormalScale = isLiveOverridden ? itemOverride!.NormalScale : item.NormalScale;
                 int normalScaleQuantized = effectiveNormalIdx != -1
                     ? Math.Clamp((int)MathF.Round(effectiveNormalScale * 100f), 0, 400)
                     : 100;
@@ -2346,9 +2390,9 @@ void main()
                 {
                     if (isLiveOverridden)
                     {
-                        effectiveMaskPackingKind = liveOverride!.MaskPackingKind > 0
-                            ? liveOverride.MaskPackingKind
-                            : (liveOverride.MaskTextureMode == LiveTextureOverrideMode.Replace
+                        effectiveMaskPackingKind = itemOverride!.MaskPackingKind > 0
+                            ? itemOverride.MaskPackingKind
+                            : (itemOverride.MaskTextureMode == LiveTextureOverrideMode.Replace
                                 ? (item.MaskPackingKind > 0 ? item.MaskPackingKind : 1)
                                 : item.MaskPackingKind);
                     }
@@ -2358,11 +2402,11 @@ void main()
                     }
                 }
 
-                int effectiveAlphaMode = isLiveOverridden ? liveOverride!.AlphaMode : item.AlphaMode;
-                bool effectiveIsDoubleSided = isLiveOverridden ? liveOverride!.IsDoubleSided : item.IsDoubleSided;
-                bool effectiveIsToon = isLiveOverridden ? liveOverride!.IsToon : item.IsToon;
-                int effectiveShadingMode = isLiveOverridden ? (int)liveOverride!.ShadingMode : (int)item.ShadingMode;
-                float effectiveTintW = isLiveOverridden ? liveOverride!.Tint.W : item.Tint.W;
+                int effectiveAlphaMode = isLiveOverridden ? itemOverride!.AlphaMode : item.AlphaMode;
+                bool effectiveIsDoubleSided = isLiveOverridden ? itemOverride!.IsDoubleSided : item.IsDoubleSided;
+                bool effectiveIsToon = isLiveOverridden ? itemOverride!.IsToon : item.IsToon;
+                int effectiveShadingMode = isLiveOverridden ? (int)itemOverride!.ShadingMode : (int)item.ShadingMode;
+                float effectiveTintW = isLiveOverridden ? itemOverride!.Tint.W : item.Tint.W;
                 if (!isLiveOverridden && singleAssetTints != null && (uint)item.Index < (uint)singleAssetTints.Length)
                 {
                     effectiveTintW *= singleAssetTints[item.Index].W;
@@ -2384,6 +2428,8 @@ void main()
                 bool texHasAlpha = enableSceneTextures
                     && (effectiveTexIdx == LiveOverrideBaseTexSentinel
                         ? liveOverrideBaseHasAlpha
+                        : sessionSlotIndex >= 0 && effectiveTexIdx == baseSentinel
+                        ? sessionSlots[sessionSlotIndex].BaseHasAlpha
                         : (effectiveTexIdx >= 0
                             && gpuTexAlpha != null
                             && effectiveTexIdx < gpuTexAlpha.Length
@@ -2455,9 +2501,9 @@ void main()
             }
 
             int writeCursor = 0;
-            PackBucketsToSpans(sceneOpaqueCullableBuckets, sceneOpaqueCullableSpansScratch, snapshot, activeCamPos, liveOverride, transformOverride, singleAssetTints, ref writeCursor);
-            PackBucketsToSpans(sceneOpaqueDoubleSidedBuckets, sceneOpaqueDoubleSidedSpansScratch, snapshot, activeCamPos, liveOverride, transformOverride, singleAssetTints, ref writeCursor);
-            PackBucketsToSpans(sceneOverlayBuckets, sceneOverlaySpansScratch, snapshot, activeCamPos, liveOverride, transformOverride, singleAssetTints, ref writeCursor);
+            PackBucketsToSpans(sceneOpaqueCullableBuckets, sceneOpaqueCullableSpansScratch, snapshot, activeCamPos, liveOverride, transformOverrides, sessionSlots, singleAssetTints, ref writeCursor);
+            PackBucketsToSpans(sceneOpaqueDoubleSidedBuckets, sceneOpaqueDoubleSidedSpansScratch, snapshot, activeCamPos, liveOverride, transformOverrides, sessionSlots, singleAssetTints, ref writeCursor);
+            PackBucketsToSpans(sceneOverlayBuckets, sceneOverlaySpansScratch, snapshot, activeCamPos, liveOverride, transformOverrides, sessionSlots, singleAssetTints, ref writeCursor);
 
             // Sort opaque spans front-to-back to maximize GPU Early-Z rejection, overlays back-to-front for blending
             if (sceneOpaqueCullableSpansScratch.Count > 1)
@@ -2547,6 +2593,12 @@ void main()
                         baseTexId = liveOverrideBaseTexId;
                         alphaTest = (baseTexId != 0 && liveOverrideBaseHasAlpha) ? 1 : 0;
                     }
+                    else if (TryDecodeSessionSentinel(key.TexIndex, out int baseSlotIndex, out _))
+                    {
+                        var slot = (uint)baseSlotIndex < (uint)sessionSlots.Length ? sessionSlots[baseSlotIndex] : null;
+                        baseTexId = slot?.BaseTexId ?? 0;
+                        alphaTest = (baseTexId != 0 && slot!.BaseHasAlpha) ? 1 : 0;
+                    }
                     else
                     {
                         baseTexId = (key.TexIndex >= 0 && gpuTextures != null && key.TexIndex < gpuTextures.Length) ? gpuTextures[key.TexIndex] : 0;
@@ -2580,6 +2632,8 @@ void main()
                 int normalTexId = enableSceneTextures
                     ? (key.NormalTexIndex == LiveOverrideNormalTexSentinel
                         ? liveOverrideNormalTexId
+                        : key.NormalTexIndex <= SessionOverrideSentinelBase
+                        ? ResolveSessionSentinelTexId(sessionSlots, key.NormalTexIndex)
                         : ((key.NormalTexIndex >= 0 && gpuTextures != null && key.NormalTexIndex < gpuTextures.Length) ? gpuTextures[key.NormalTexIndex] : 0))
                     : 0;
                 int hasNormal = normalTexId != 0 ? 1 : 0;
@@ -2606,6 +2660,8 @@ void main()
                 int maskTexId = enableSceneTextures
                     ? (key.MaskTexIndex == LiveOverrideMaskTexSentinel
                         ? liveOverrideMaskTexId
+                        : key.MaskTexIndex <= SessionOverrideSentinelBase
+                        ? ResolveSessionSentinelTexId(sessionSlots, key.MaskTexIndex)
                         : ((key.MaskTexIndex >= 0 && gpuTextures != null && key.MaskTexIndex < gpuTextures.Length) ? gpuTextures[key.MaskTexIndex] : 0))
                     : 0;
                 int hasMask = maskTexId != 0 && key.MaskPackingKind > 0 ? 1 : 0;
@@ -2632,6 +2688,8 @@ void main()
                 int emissionTexId = enableSceneTextures
                     ? (key.EmissionTexIndex == LiveOverrideEmissionTexSentinel
                         ? liveOverrideEmissionTexId
+                        : key.EmissionTexIndex <= SessionOverrideSentinelBase
+                        ? ResolveSessionSentinelTexId(sessionSlots, key.EmissionTexIndex)
                         : ((key.EmissionTexIndex >= 0 && gpuTextures != null && key.EmissionTexIndex < gpuTextures.Length) ? gpuTextures[key.EmissionTexIndex] : 0))
                     : 0;
                 int hasEmission = emissionTexId != 0 ? 1 : 0;
@@ -2811,7 +2869,8 @@ void main()
             // 4) Selection highlight wireframe bounding box for currently picked 3D object
             if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
             {
-                RenderSelectedScene3DHighlight(items[scene3DSelectedItemIndex], snapshot, transformOverride, ref glView, ref glProj);
+                var selectedItem = items[scene3DSelectedItemIndex];
+                RenderSelectedScene3DHighlight(selectedItem, snapshot, transformOverrides.Length > 0 ? FindTransformOverrideForItem(selectedItem, transformOverrides) : null, ref glView, ref glProj);
             }
 
             // 5) Interactive 3D Transform gizmo (Translate XYZ arrows / Rotate XYZ rings / Scale XYZ handles)
@@ -2908,7 +2967,8 @@ void main()
             Scene3DPreviewSnapshot? snapshot,
             System.Numerics.Vector3 cameraPos,
             MaterialLivePreviewOverride? liveOverride,
-            Scene3DLiveTransformOverride? transformOverride,
+            Scene3DLiveTransformOverride[] transformOverrides,
+            SessionMaterialSlot[] sessionSlots,
             OpenTK.Mathematics.Vector4[]? singleAssetTints,
             ref int writeCursor)
         {
@@ -2922,8 +2982,10 @@ void main()
                 for (int k = 0; k < bucket.Count; k++)
                 {
                     var item = bucket[k];
+                    var transformOverride = transformOverrides.Length > 0 ? FindTransformOverrideForItem(item, transformOverrides) : null;
                     ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out var effectiveWorld, out var effectiveMin, out var effectiveMax, out var effectiveIsActive);
-                    WriteInstanceToBuffer(item, effectiveWorld, effectiveIsActive, liveOverride, singleAssetTints, sceneInstanceScratch, writeCursor * InstanceFloatStride);
+                    var itemOverride = ResolveItemMaterialOverride(item, liveOverride, sessionSlots, out _);
+                    WriteInstanceToBuffer(item, effectiveWorld, effectiveIsActive, itemOverride, singleAssetTints, sceneInstanceScratch, writeCursor * InstanceFloatStride);
                     writeCursor++;
 
                     var closest = System.Numerics.Vector3.Clamp(cameraPos, effectiveMin, effectiveMax);
@@ -2998,9 +3060,7 @@ void main()
             dst[offset + 8] = m.M31; dst[offset + 9] = m.M32; dst[offset + 10] = m.M33; dst[offset + 11] = m.M34;
             dst[offset + 12] = m.M41; dst[offset + 13] = m.M42; dst[offset + 14] = m.M43; dst[offset + 15] = m.M44;
 
-            bool useOverride = !item.IsCollider
-                && liveOverride != null
-                && MaterialLivePreviewService.MatchesSceneItem(item, liveOverride);
+            bool useOverride = !item.IsCollider && liveOverride != null;
 
             var t = useOverride ? liveOverride!.Tint : item.Tint;
             if (!useOverride && singleAssetTints != null && (uint)item.Index < (uint)singleAssetTints.Length)

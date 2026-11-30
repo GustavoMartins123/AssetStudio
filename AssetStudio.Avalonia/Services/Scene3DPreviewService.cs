@@ -3223,14 +3223,16 @@ public static class Scene3DRayPicker
 {
     private readonly struct AabbCandidate
     {
-        public AabbCandidate(Scene3DRenderItem item, float tAabb)
+        public AabbCandidate(Scene3DRenderItem item, float tAabb, Matrix4x4 world)
         {
             Item = item;
             TAabb = tAabb;
+            World = world;
         }
 
         public Scene3DRenderItem Item { get; }
         public float TAabb { get; }
+        public Matrix4x4 World { get; }
     }
 
     public static bool CreateCameraRayFromViewportPoint(
@@ -3285,7 +3287,8 @@ public static class Scene3DRayPicker
         System.Numerics.Vector3 rayDirection,
         Scene3DPreviewSnapshot snapshot,
         Func<Scene3DRenderItem, bool>? visibilityFilter = null,
-        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshesByMeshIndex = null)
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshesByMeshIndex = null,
+        Func<Scene3DRenderItem, Matrix4x4?>? worldMatrixOverride = null)
     {
         if (snapshot == null || snapshot.Items.Count == 0)
         {
@@ -3308,11 +3311,29 @@ public static class Scene3DRayPicker
             if (item == null) continue;
             if (visibilityFilter != null && !visibilityFilter(item)) continue;
 
-            if (TryIntersectRayAabb(rayOrigin, dir, item.WorldMin, item.WorldMax, out float tEnter, out float tExit))
+            var world = item.WorldMatrix;
+            var worldMin = item.WorldMin;
+            var worldMax = item.WorldMax;
+            if (worldMatrixOverride != null && worldMatrixOverride(item) is { } overriddenWorld)
+            {
+                if (Matrix4x4.Invert(item.WorldMatrix, out var invOriginal))
+                {
+                    Scene3DSceneBuilder.TransformAabb(item.WorldMin, item.WorldMax, invOriginal * overriddenWorld, out worldMin, out worldMax);
+                }
+                else
+                {
+                    var delta = overriddenWorld.Translation - item.WorldMatrix.Translation;
+                    worldMin += delta;
+                    worldMax += delta;
+                }
+                world = overriddenWorld;
+            }
+
+            if (TryIntersectRayAabb(rayOrigin, dir, worldMin, worldMax, out float tEnter, out float tExit))
             {
                 if (tExit < 0f) continue;
                 float tAabb = tEnter >= 0f ? tEnter : 0f;
-                candidates.Add(new AabbCandidate(item, tAabb));
+                candidates.Add(new AabbCandidate(item, tAabb, world));
             }
         }
 
@@ -3350,7 +3371,8 @@ public static class Scene3DRayPicker
                 }
             }
 
-            if (occMesh != null && Matrix4x4.Invert(item.WorldMatrix, out var invWorld))
+            var candidateWorld = candidate.World;
+            if (occMesh != null && Matrix4x4.Invert(candidateWorld, out var invWorld))
             {
                 var localOrigin = System.Numerics.Vector3.Transform(rayOrigin, invWorld);
                 var localDirUnnorm = System.Numerics.Vector3.TransformNormal(dir, invWorld);
@@ -3361,7 +3383,7 @@ public static class Scene3DRayPicker
                     if (TryIntersectOccluderMesh(localOrigin, localDir, occMesh, out float localT))
                     {
                         var localHit = localOrigin + localDir * localT;
-                        var worldHit = System.Numerics.Vector3.Transform(localHit, item.WorldMatrix);
+                        var worldHit = System.Numerics.Vector3.Transform(localHit, candidateWorld);
                         float worldDist = System.Numerics.Vector3.Dot(worldHit - rayOrigin, dir);
                         if (float.IsFinite(worldDist) && worldDist >= 0f && worldDist < bestDist)
                         {

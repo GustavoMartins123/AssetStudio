@@ -845,6 +845,8 @@ public partial class MainWindow
             return;
         }
 
+        int requestVersion = ++_scene3DTransformEditRequestVersion;
+
         StatusStripUpdate($"Resolving Transform for '{item.Name}'...");
 
         var goItem = await ResolveScene3DAssetItemAsync(
@@ -1052,7 +1054,7 @@ public partial class MainWindow
                 ParentWorldLH: anchoredParentWorldLH);
         });
 
-        if (IsWindowClosingOrClosed || resolvedTuple.GoPathId == 0)
+        if (IsWindowClosingOrClosed || resolvedTuple.GoPathId == 0 || requestVersion != _scene3DTransformEditRequestVersion)
         {
             return;
         }
@@ -1106,6 +1108,15 @@ public partial class MainWindow
         _dockedTransformEditorSourcePath = sourcePath;
         _dockedTransformEditorSerializedEntryName = serializedEntryName;
         _dockedTransformLivePreviewApplied = false;
+        AttachScene3DSessionToTransformEditor(
+            vm,
+            sourcePath,
+            serializedEntryName,
+            initialLocalPos,
+            initialLocalRot,
+            initialLocalScale,
+            initialIsActive,
+            initialLayer);
 
         vm.LivePreviewChanged += OnDockedTransformEditorLivePreviewChanged;
         vm.GizmoStateChanged += SyncDockedTransformGizmo;
@@ -1178,6 +1189,8 @@ public partial class MainWindow
 
     internal void CloseDockedTransformEditor(bool restoreLivePreview = true)
     {
+        var sessionEdit = _dockedTransformSessionEdit;
+        _dockedTransformSessionEdit = null;
         if (_dockedTransformEditorVm != null)
         {
             _dockedTransformEditorVm.LivePreviewChanged -= OnDockedTransformEditorLivePreviewChanged;
@@ -1206,6 +1219,15 @@ public partial class MainWindow
 
         UpdateDockedEditorHostVisibility();
 
+        if (sessionEdit != null)
+        {
+            if (!IsWindowClosingOrClosed)
+            {
+                SyncScene3DSessionTransformRenderer(sessionEdit);
+            }
+            return;
+        }
+
         if (shouldRestore && !IsWindowClosingOrClosed)
         {
             GLPreviewControl?.ClearScene3DLiveTransformOverrides();
@@ -1216,6 +1238,11 @@ public partial class MainWindow
     {
         var vm = _dockedTransformEditorVm;
         if (vm == null || IsWindowClosingOrClosed || GLPreviewControl == null)
+        {
+            return;
+        }
+
+        if (TryHandleScene3DSessionTransformLivePreview(vm))
         {
             return;
         }
@@ -1267,6 +1294,7 @@ public partial class MainWindow
     {
         var trSpec = vm.ConfirmedTransformSpec;
         var goSpec = vm.ConfirmedGameObjectSpec;
+        var sessionEdit = _dockedTransformSessionEdit;
         string? projectRoot = ResolveCurrentProjectRootForHistory();
         string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
 
@@ -1304,6 +1332,7 @@ public partial class MainWindow
             }
 
             CloseDockedTransformEditor(restoreLivePreview: true);
+            ForgetScene3DSessionTransform(sessionEdit);
 
             int totalQueued = ModBatchQueueService.Default.Count;
             int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;
@@ -1382,6 +1411,7 @@ public partial class MainWindow
             });
 
             CloseDockedTransformEditor(restoreLivePreview: true);
+            ForgetScene3DSessionTransform(sessionEdit);
 
             StatusStripUpdate($"Created verified Transform/GameObject edited copy ({batchResult.TotalOperationsApplied} edit(s)).");
 

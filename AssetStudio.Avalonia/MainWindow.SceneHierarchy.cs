@@ -1216,6 +1216,11 @@ public partial class MainWindow
 
     private void InspectSceneHierarchyNode(GameObjectNode node)
     {
+        if (DeferUntilScene3DSessionResolved(() => InspectSceneHierarchyNode(node)))
+        {
+            return;
+        }
+
         PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
         var token = PreviewSession.BeginGameObjectInspectorRequest(out var requestId);
         var scanResultSnapshot = currentScanResult;

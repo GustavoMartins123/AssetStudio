@@ -1212,6 +1212,7 @@
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
                                               Margin="0,0,8,0" />
+                                    <Button Content="{Binding Scene3DPreview.PendingEditsButtonText}" IsVisible="{Binding Scene3DPreview.HasPendingEdits}" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.QueueAllEditsCommand}" ToolTip.Tip="Send every edit made in this scene to the Batch Queue. Ctrl+Z undoes and Ctrl+Shift+Z redoes edits." Margin="0,0,4,0" />
                                     <Button Content="Reset Cam" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ResetCameraCommand}" Margin="0,0,4,0" />
                                     <Button Content="Close" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ExitSceneModeCommand}" />
                                 </WrapPanel>

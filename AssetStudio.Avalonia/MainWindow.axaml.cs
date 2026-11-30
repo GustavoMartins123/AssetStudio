@@ -2499,6 +2499,11 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (!await ConfirmLeaveScene3DSessionAsync())
+        {
+            return;
+        }
+
         _isReturningToProjectManager = true;
         var currentProjectId = projectContext?.Project.Id
             ?? ViewModel.ProjectSession.SelectedProjectRecord?.Id;
@@ -2762,8 +2767,29 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
+        if (!_scene3DCloseConfirmed && _scene3DSessionEdits.HasPendingEdits && IsVisible)
+        {
+            e.Cancel = true;
+            base.OnClosing(e);
+            _ = ConfirmScene3DSessionBeforeClosingAsync();
+            return;
+        }
+
         TeardownProjectSession();
         base.OnClosing(e);
+    }
+
+    private bool _scene3DCloseConfirmed;
+
+    private async Task ConfirmScene3DSessionBeforeClosingAsync()
+    {
+        if (!await ConfirmLeaveScene3DSessionAsync())
+        {
+            return;
+        }
+
+        _scene3DCloseConfirmed = true;
+        Close();
     }
 
 

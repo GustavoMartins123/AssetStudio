@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Input;
 using AssetStudio.Avalonia.Services;
 
@@ -72,6 +73,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private bool _useSceneLights = true;
     private string _lightingSummaryText = "Lighting: Studio";
     private Scene3DPreviewSnapshot? _currentSnapshot;
+    private int _pendingEditCount;
     private Scene3DRenderItem? _selectedItem;
     private string _selectedItemName = string.Empty;
     private string _selectedItemHierarchyPath = string.Empty;
@@ -87,11 +89,17 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ClearLayersCommand = new RelayCommand(() => SetAllLayersVisible(false));
         ExitSceneModeCommand = new RelayCommand(() =>
         {
-            ClearSelectionCore(raiseClearedEvent: true);
-            IsLoading = false;
-            IsSceneModeActive = false;
-            ExitSceneModeRequested?.Invoke();
+            if (LeaveSceneGuardAsync != null)
+            {
+                _ = ExitSceneModeWithGuardAsync();
+                return;
+            }
+
+            ExitSceneModeCore();
         });
+        QueueAllEditsCommand = new RelayCommand(
+            () => QueueAllEditsRequested?.Invoke(),
+            () => HasPendingEdits);
         CancelLoadingCommand = new RelayCommand(() =>
         {
             IsLoading = false;
@@ -188,6 +196,51 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? InspectDumpRequested;
     public event Action<Scene3DRenderItem>? InspectReferencesRequested;
     public event Action? SelectionCleared;
+    public event Action? QueueAllEditsRequested;
+
+    public Func<Task<bool>>? LeaveSceneGuardAsync { get; set; }
+
+    public RelayCommand QueueAllEditsCommand { get; }
+
+    public int PendingEditCount
+    {
+        get => _pendingEditCount;
+        set
+        {
+            int clamped = Math.Max(0, value);
+            if (SetProperty(ref _pendingEditCount, clamped))
+            {
+                OnPropertyChanged(nameof(HasPendingEdits));
+                OnPropertyChanged(nameof(PendingEditsButtonText));
+                QueueAllEditsCommand.NotifyCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool HasPendingEdits => _pendingEditCount > 0;
+
+    public string PendingEditsButtonText => _pendingEditCount == 1
+        ? "Queue 1 edit"
+        : string.Create(CultureInfo.InvariantCulture, $"Queue {_pendingEditCount} edits");
+
+    private async Task ExitSceneModeWithGuardAsync()
+    {
+        var guard = LeaveSceneGuardAsync;
+        if (guard != null && !await guard())
+        {
+            return;
+        }
+
+        ExitSceneModeCore();
+    }
+
+    private void ExitSceneModeCore()
+    {
+        ClearSelectionCore(raiseClearedEvent: true);
+        IsLoading = false;
+        IsSceneModeActive = false;
+        ExitSceneModeRequested?.Invoke();
+    }
 
     public BulkObservableCollection<SceneLayerFilterItem> LayerFilters { get; }
 
