@@ -1,0 +1,761 @@
+#nullable enable
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+
+namespace AssetStudio.Editing;
+
+public sealed class TransformEditSpec
+{
+    public Quaternion? LocalRotation { get; init; }
+    public Vector3? LocalPosition { get; init; }
+    public Vector3? LocalScale { get; init; }
+    public bool HasChanges => LocalRotation.HasValue || LocalPosition.HasValue || LocalScale.HasValue;
+}
+
+public sealed class GameObjectEditSpec
+{
+    public bool? IsActive { get; init; }
+    public int? Layer { get; init; }
+    public string? Name { get; init; }
+    public bool HasChanges => IsActive.HasValue || Layer.HasValue || Name != null;
+}
+
+public sealed record TransformEditResult(
+    string OutputFilePath,
+    long PathId,
+    UnityFsRepackResult? BundleRepackResult = null,
+    AddressablesCatalogUpdateResult? CatalogUpdate = null);
+
+public sealed record GameObjectEditResult(
+    string OutputFilePath,
+    long PathId,
+    UnityFsRepackResult? BundleRepackResult = null,
+    AddressablesCatalogUpdateResult? CatalogUpdate = null);
+
+/// <summary>
+/// Verified binary editor for Unity <see cref="Transform"/>, <see cref="RectTransform"/>, and
+/// <see cref="GameObject"/> assets across standalone SerializedFiles (formats 22/23) and UnityFS
+/// bundles (None/LZ4/LZ4HC, plaintext or reversible encrypted profiles), with optional Addressables
+/// catalog update and mandatory read-back verification.
+/// </summary>
+public static class TransformGameObjectEditor
+{
+    private const int MaxGameObjectNameByteLength = 65535;
+    private const float QuaternionZeroLengthSqThreshold = 1e-12f;
+
+    public static byte[] PatchTransformBytes(
+        byte[] originalObjectBytes,
+        SerializedFile sourceFile,
+        ObjectInfo objInfo,
+        TransformEditSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(originalObjectBytes);
+        ArgumentNullException.ThrowIfNull(sourceFile);
+        ArgumentNullException.ThrowIfNull(objInfo);
+        ValidateTransformSpec(spec);
+
+        if (objInfo.classID is not ((int)ClassIDType.Transform or (int)ClassIDType.RectTransform))
+        {
+            throw new InvalidDataException(
+                $"PathID {objInfo.m_PathID} has class {(ClassIDType)objInfo.classID}, expected Transform or RectTransform.");
+        }
+
+        bool isBigEndian = IsBigEndian(sourceFile);
+        int pptrSize = GetPPtrByteSize(sourceFile);
+        int offset = GetEditorExtensionPrefixByteSize(sourceFile, pptrSize);
+        offset += pptrSize; // Component.m_GameObject
+
+        const int transformCoreBytes = 16 + 12 + 12; // m_LocalRotation + m_LocalPosition + m_LocalScale
+        if (originalObjectBytes.Length < offset + transformCoreBytes)
+        {
+            throw new InvalidDataException(
+                $"Transform payload for PathID {objInfo.m_PathID} is too short ({originalObjectBytes.Length} bytes, need at least {offset + transformCoreBytes}).");
+        }
+
+        byte[] patched = (byte[])originalObjectBytes.Clone();
+
+        if (spec.LocalRotation.HasValue)
+        {
+            Quaternion normalized = NormalizeRotationIfNonZero(spec.LocalRotation.Value);
+            WriteSingle(patched.AsSpan(offset + 0, 4), normalized.X, isBigEndian);
+            WriteSingle(patched.AsSpan(offset + 4, 4), normalized.Y, isBigEndian);
+            WriteSingle(patched.AsSpan(offset + 8, 4), normalized.Z, isBigEndian);
+            WriteSingle(patched.AsSpan(offset + 12, 4), normalized.W, isBigEndian);
+        }
+
+        if (spec.LocalPosition.HasValue)
+        {
+            Vector3 pos = spec.LocalPosition.Value;
+            WriteSingle(patched.AsSpan(offset + 16, 4), pos.X, isBigEndian);
+            WriteSingle(patched.AsSpan(offset + 20, 4), pos.Y, isBigEndian);
+            WriteSingle(patched.AsSpan(offset + 24, 4), pos.Z, isBigEndian);
+        }
+
+        if (spec.LocalScale.HasValue)
+        {
+            Vector3 scale = spec.LocalScale.Value;
+            WriteSingle(patched.AsSpan(offset + 28, 4), scale.X, isBigEndian);
+            WriteSingle(patched.AsSpan(offset + 32, 4), scale.Y, isBigEndian);
+            WriteSingle(patched.AsSpan(offset + 36, 4), scale.Z, isBigEndian);
+        }
+
+        return patched;
+    }
+
+    public static byte[] PatchGameObjectBytes(
+        byte[] originalObjectBytes,
+        SerializedFile sourceFile,
+        ObjectInfo objInfo,
+        GameObjectEditSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(originalObjectBytes);
+        ArgumentNullException.ThrowIfNull(sourceFile);
+        ArgumentNullException.ThrowIfNull(objInfo);
+        ValidateGameObjectSpec(spec);
+
+        if (objInfo.classID != (int)ClassIDType.GameObject)
+        {
+            throw new InvalidDataException(
+                $"PathID {objInfo.m_PathID} has class {(ClassIDType)objInfo.classID}, expected GameObject.");
+        }
+
+        bool isBigEndian = IsBigEndian(sourceFile);
+        int pptrSize = GetPPtrByteSize(sourceFile);
+        int pos = GetEditorExtensionPrefixByteSize(sourceFile, pptrSize);
+
+        EnsureReadable(originalObjectBytes.Length, pos, 4, "GameObject m_Component count");
+        int componentCount = ReadInt32(originalObjectBytes.AsSpan(pos, 4), isBigEndian);
+        pos += 4;
+        if (componentCount < 0)
+        {
+            throw new InvalidDataException($"Invalid negative GameObject m_Component count ({componentCount}).");
+        }
+
+        int componentEntrySize = IsUnityBefore5_5(sourceFile.version) ? 4 + pptrSize : pptrSize;
+        long componentsByteLength = (long)componentCount * componentEntrySize;
+        if (componentsByteLength > originalObjectBytes.Length - pos)
+        {
+            throw new InvalidDataException(
+                $"GameObject m_Component array ({componentCount} entries, {componentsByteLength} bytes) exceeds payload length.");
+        }
+
+        pos += checked((int)componentsByteLength);
+        int layerOffset = pos;
+
+        EnsureReadable(originalObjectBytes.Length, pos, 4, "GameObject m_Layer");
+        int originalLayer = ReadInt32(originalObjectBytes.AsSpan(pos, 4), isBigEndian);
+        pos += 4;
+
+        int tuanjieStart = pos;
+        if (sourceFile.IsTuanjie)
+        {
+            EnsureReadable(originalObjectBytes.Length, pos, 1, "GameObject Tuanjie m_HasEditorInfo");
+            pos += 1;
+            int pad = (4 - (pos & 3)) & 3;
+            EnsureReadable(originalObjectBytes.Length, pos, pad, "GameObject Tuanjie alignment padding");
+            pos += pad;
+        }
+        int tuanjieLength = pos - tuanjieStart;
+
+        int nameStart = pos;
+        EnsureReadable(originalObjectBytes.Length, pos, 4, "GameObject m_Name length");
+        int origNameByteLen = ReadInt32(originalObjectBytes.AsSpan(pos, 4), isBigEndian);
+        pos += 4;
+        if (origNameByteLen < 0 || origNameByteLen > originalObjectBytes.Length - pos)
+        {
+            throw new InvalidDataException($"Invalid GameObject m_Name length ({origNameByteLen}).");
+        }
+        pos += origNameByteLen;
+        if (origNameByteLen > 0)
+        {
+            int namePad = (4 - (pos & 3)) & 3;
+            EnsureReadable(originalObjectBytes.Length, pos, namePad, "GameObject m_Name alignment padding");
+            pos += namePad;
+        }
+        int nameSectionEnd = pos;
+
+        EnsureReadable(originalObjectBytes.Length, pos, 2, "GameObject m_Tag");
+        ushort tag = ReadUInt16(originalObjectBytes.AsSpan(pos, 2), isBigEndian);
+        pos += 2;
+
+        EnsureReadable(originalObjectBytes.Length, pos, 1, "GameObject m_IsActive");
+        byte originalIsActive = originalObjectBytes[pos];
+        pos += 1;
+
+        int trailingStart = pos;
+        int trailingLength = originalObjectBytes.Length - trailingStart;
+
+        using var outMs = new MemoryStream(originalObjectBytes.Length + 64);
+
+        // Copy EditorExtension prefix + m_Component array verbatim.
+        outMs.Write(originalObjectBytes, 0, layerOffset);
+
+        // Write m_Layer.
+        int finalLayer = spec.Layer ?? originalLayer;
+        WriteInt32(outMs, finalLayer, isBigEndian);
+
+        // Preserve Tuanjie m_HasEditorInfo + alignment verbatim.
+        if (tuanjieLength > 0)
+        {
+            outMs.Write(originalObjectBytes, tuanjieStart, tuanjieLength);
+        }
+
+        // Write m_Name (aligned string) or preserve original section verbatim.
+        if (spec.Name != null)
+        {
+            byte[] newNameBytes = Encoding.UTF8.GetBytes(spec.Name);
+            WriteInt32(outMs, newNameBytes.Length, isBigEndian);
+            if (newNameBytes.Length > 0)
+            {
+                outMs.Write(newNameBytes);
+                while ((outMs.Position & 3) != 0)
+                {
+                    outMs.WriteByte(0);
+                }
+            }
+        }
+        else
+        {
+            outMs.Write(originalObjectBytes, nameStart, nameSectionEnd - nameStart);
+        }
+
+        // Preserve m_Tag verbatim.
+        WriteUInt16(outMs, tag, isBigEndian);
+
+        // Write m_IsActive.
+        byte finalIsActive = spec.IsActive.HasValue
+            ? (spec.IsActive.Value ? (byte)1 : (byte)0)
+            : originalIsActive;
+        outMs.WriteByte(finalIsActive);
+
+        // Preserve any trailing bytes verbatim.
+        if (trailingLength > 0)
+        {
+            outMs.Write(originalObjectBytes, trailingStart, trailingLength);
+        }
+
+        return outMs.ToArray();
+    }
+
+    public static TransformEditResult WriteStandaloneTransformEditedCopy(
+        string sourcePath,
+        long pathId,
+        TransformEditSpec spec,
+        string outputPath)
+    {
+        ValidateTransformSpec(spec);
+        ValidateStandalonePaths(ref sourcePath, ref outputPath);
+
+        byte[] original = ReadBoundedFile(sourcePath);
+        byte[] edited = PatchTransformSerializedFileBytes(original, pathId, spec);
+        TextAssetEditor.WriteNewFile(outputPath, edited);
+
+        return new TransformEditResult(outputPath, pathId);
+    }
+
+    public static TransformEditResult WriteBundleTransformEditedCopy(
+        string sourcePath,
+        string? serializedEntryName,
+        long pathId,
+        TransformEditSpec spec,
+        string outputPath,
+        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        string? catalogPath = null)
+    {
+        ValidateTransformSpec(spec);
+        ValidateBundlePaths(ref sourcePath, ref outputPath);
+
+        var repack = UnityFsBundleRepacker.RepackBundle(
+            sourcePath,
+            outputPath,
+            (bundle, payload) =>
+            {
+                var target = ResolveSerializedEntryNode(bundle, serializedEntryName);
+                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
+                byte[] editedSerialized = PatchTransformSerializedFileBytes(serializedBytes, pathId, spec);
+                return new[] { new UnityFsEntryMutation(target.path, editedSerialized) };
+            },
+            compression);
+
+        AddressablesCatalogUpdateResult? catalogUpdate = TryUpdateCatalogOrRollback(outputPath, catalogPath);
+        return new TransformEditResult(outputPath, pathId, repack, catalogUpdate);
+    }
+
+    public static GameObjectEditResult WriteStandaloneGameObjectEditedCopy(
+        string sourcePath,
+        long pathId,
+        GameObjectEditSpec spec,
+        string outputPath)
+    {
+        ValidateGameObjectSpec(spec);
+        ValidateStandalonePaths(ref sourcePath, ref outputPath);
+
+        byte[] original = ReadBoundedFile(sourcePath);
+        byte[] edited = PatchGameObjectSerializedFileBytes(original, pathId, spec);
+        TextAssetEditor.WriteNewFile(outputPath, edited);
+
+        return new GameObjectEditResult(outputPath, pathId);
+    }
+
+    public static GameObjectEditResult WriteBundleGameObjectEditedCopy(
+        string sourcePath,
+        string? serializedEntryName,
+        long pathId,
+        GameObjectEditSpec spec,
+        string outputPath,
+        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        string? catalogPath = null)
+    {
+        ValidateGameObjectSpec(spec);
+        ValidateBundlePaths(ref sourcePath, ref outputPath);
+
+        var repack = UnityFsBundleRepacker.RepackBundle(
+            sourcePath,
+            outputPath,
+            (bundle, payload) =>
+            {
+                var target = ResolveSerializedEntryNode(bundle, serializedEntryName);
+                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
+                byte[] editedSerialized = PatchGameObjectSerializedFileBytes(serializedBytes, pathId, spec);
+                return new[] { new UnityFsEntryMutation(target.path, editedSerialized) };
+            },
+            compression);
+
+        AddressablesCatalogUpdateResult? catalogUpdate = TryUpdateCatalogOrRollback(outputPath, catalogPath);
+        return new GameObjectEditResult(outputPath, pathId, repack, catalogUpdate);
+    }
+
+    internal static byte[] PatchTransformSerializedFileBytes(
+        byte[] originalSerializedBytes,
+        long pathId,
+        TransformEditSpec spec)
+    {
+        ValidateTransformSpec(spec);
+
+        return SerializedFileObjectPatcher.PatchSingleObject(
+            originalSerializedBytes,
+            pathId,
+            ClassIDType.UnknownType,
+            ctx =>
+            {
+                if (ctx.TargetInfo.classID is not ((int)ClassIDType.Transform or (int)ClassIDType.RectTransform))
+                {
+                    throw new InvalidDataException(
+                        $"PathID {pathId} has class {(ClassIDType)ctx.TargetInfo.classID}, expected Transform or RectTransform.");
+                }
+
+                byte[] objectBytes = ctx.FileBytes
+                    .AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize))
+                    .ToArray();
+                return PatchTransformBytes(objectBytes, ctx.SerializedFile, ctx.TargetInfo, spec);
+            },
+            verifyEditedObject: (verifiedCtx, _) => VerifyEditedTransform(verifiedCtx, spec));
+    }
+
+    internal static byte[] PatchGameObjectSerializedFileBytes(
+        byte[] originalSerializedBytes,
+        long pathId,
+        GameObjectEditSpec spec)
+    {
+        ValidateGameObjectSpec(spec);
+
+        return SerializedFileObjectPatcher.PatchSingleObject(
+            originalSerializedBytes,
+            pathId,
+            ClassIDType.GameObject,
+            ctx =>
+            {
+                byte[] objectBytes = ctx.FileBytes
+                    .AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize))
+                    .ToArray();
+                return PatchGameObjectBytes(objectBytes, ctx.SerializedFile, ctx.TargetInfo, spec);
+            },
+            verifyEditedObject: (verifiedCtx, _) => VerifyEditedGameObject(verifiedCtx, spec));
+    }
+
+    internal static void ValidateTransformSpec(TransformEditSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        if (!spec.HasChanges)
+        {
+            throw new ArgumentException("TransformEditSpec must specify at least one change.", nameof(spec));
+        }
+
+        if (spec.LocalRotation.HasValue)
+        {
+            var r = spec.LocalRotation.Value;
+            if (!float.IsFinite(r.X) || !float.IsFinite(r.Y) || !float.IsFinite(r.Z) || !float.IsFinite(r.W))
+            {
+                throw new ArgumentException("Transform LocalRotation components must be finite floats.", nameof(spec));
+            }
+        }
+
+        if (spec.LocalPosition.HasValue)
+        {
+            var p = spec.LocalPosition.Value;
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z))
+            {
+                throw new ArgumentException("Transform LocalPosition components must be finite floats.", nameof(spec));
+            }
+        }
+
+        if (spec.LocalScale.HasValue)
+        {
+            var s = spec.LocalScale.Value;
+            if (!float.IsFinite(s.X) || !float.IsFinite(s.Y) || !float.IsFinite(s.Z))
+            {
+                throw new ArgumentException("Transform LocalScale components must be finite floats.", nameof(spec));
+            }
+        }
+    }
+
+    internal static void ValidateGameObjectSpec(GameObjectEditSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        if (!spec.HasChanges)
+        {
+            throw new ArgumentException("GameObjectEditSpec must specify at least one change.", nameof(spec));
+        }
+
+        if (spec.Layer.HasValue && (spec.Layer.Value < 0 || spec.Layer.Value > 31))
+        {
+            throw new ArgumentOutOfRangeException(nameof(spec), spec.Layer.Value, "GameObject Layer must be in range [0, 31].");
+        }
+
+        if (spec.Name != null)
+        {
+            int utf8Len = Encoding.UTF8.GetByteCount(spec.Name);
+            if (utf8Len > MaxGameObjectNameByteLength)
+            {
+                throw new ArgumentException(
+                    $"GameObject Name UTF-8 byte length ({utf8Len}) exceeds limit ({MaxGameObjectNameByteLength}).",
+                    nameof(spec));
+            }
+        }
+    }
+
+    internal static Quaternion NormalizeRotationIfNonZero(Quaternion q)
+    {
+        float lenSq = q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W;
+        if (lenSq > QuaternionZeroLengthSqThreshold)
+        {
+            float invLen = 1.0f / MathF.Sqrt(lenSq);
+            return new Quaternion(q.X * invLen, q.Y * invLen, q.Z * invLen, q.W * invLen);
+        }
+        return q;
+    }
+
+    internal static string DescribeTransformSpec(TransformEditSpec spec)
+    {
+        var parts = new List<string>(3);
+        if (spec.LocalPosition.HasValue)
+        {
+            var p = spec.LocalPosition.Value;
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"pos=({p.X:0.###}, {p.Y:0.###}, {p.Z:0.###})"));
+        }
+        if (spec.LocalRotation.HasValue)
+        {
+            var r = NormalizeRotationIfNonZero(spec.LocalRotation.Value);
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"rot=({r.X:0.###}, {r.Y:0.###}, {r.Z:0.###}, {r.W:0.###})"));
+        }
+        if (spec.LocalScale.HasValue)
+        {
+            var s = spec.LocalScale.Value;
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"scale=({s.X:0.###}, {s.Y:0.###}, {s.Z:0.###})"));
+        }
+        return parts.Count > 0 ? string.Join(", ", parts) : "Transform";
+    }
+
+    internal static string DescribeGameObjectSpec(GameObjectEditSpec spec)
+    {
+        var parts = new List<string>(3);
+        if (spec.IsActive.HasValue)
+        {
+            parts.Add(spec.IsActive.Value ? "active=true" : "active=false");
+        }
+        if (spec.Layer.HasValue)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"layer={spec.Layer.Value}"));
+        }
+        if (spec.Name != null)
+        {
+            parts.Add($"name='{spec.Name}'");
+        }
+        return parts.Count > 0 ? string.Join(", ", parts) : "GameObject";
+    }
+
+    internal static void VerifyTransformMatchesSpec(Transform transform, TransformEditSpec spec, long pathId)
+    {
+        if (spec.LocalRotation.HasValue)
+        {
+            var expectedRot = NormalizeRotationIfNonZero(spec.LocalRotation.Value);
+            if (!QuaternionBitEqual(transform.m_LocalRotation, expectedRot))
+            {
+                throw new InvalidDataException($"Edited Transform PathID {pathId} m_LocalRotation failed read-back verification.");
+            }
+        }
+
+        if (spec.LocalPosition.HasValue && !Vector3BitEqual(transform.m_LocalPosition, spec.LocalPosition.Value))
+        {
+            throw new InvalidDataException($"Edited Transform PathID {pathId} m_LocalPosition failed read-back verification.");
+        }
+
+        if (spec.LocalScale.HasValue && !Vector3BitEqual(transform.m_LocalScale, spec.LocalScale.Value))
+        {
+            throw new InvalidDataException($"Edited Transform PathID {pathId} m_LocalScale failed read-back verification.");
+        }
+    }
+
+    internal static void VerifyGameObjectMatchesSpec(GameObject gameObject, GameObjectEditSpec spec, long pathId)
+    {
+        if (spec.IsActive.HasValue && gameObject.m_IsActive != spec.IsActive.Value)
+        {
+            throw new InvalidDataException($"Edited GameObject PathID {pathId} m_IsActive failed read-back verification.");
+        }
+
+        if (spec.Layer.HasValue && gameObject.m_Layer != spec.Layer.Value)
+        {
+            throw new InvalidDataException($"Edited GameObject PathID {pathId} m_Layer failed read-back verification.");
+        }
+
+        if (spec.Name != null && !string.Equals(gameObject.m_Name ?? string.Empty, spec.Name, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException($"Edited GameObject PathID {pathId} m_Name failed read-back verification.");
+        }
+    }
+
+    private static void VerifyEditedTransform(SerializedObjectContext ctx, TransformEditSpec spec)
+    {
+        using var ms = new MemoryStream(ctx.FileBytes, writable: false);
+        using var fr = FileReader.OpenPlain("transform_verify.assets", ms);
+        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+
+        var objReader = new ObjectReader(fr, ctx.SerializedFile, ctx.TargetInfo);
+        Transform parsed = ctx.TargetInfo.classID == (int)ClassIDType.RectTransform
+            ? new RectTransform(objReader)
+            : new Transform(objReader);
+
+        VerifyTransformMatchesSpec(parsed, spec, ctx.TargetInfo.m_PathID);
+        VerifyTypeTreeConsumptionIfPresent(ctx, fr);
+    }
+
+    private static void VerifyEditedGameObject(SerializedObjectContext ctx, GameObjectEditSpec spec)
+    {
+        using var ms = new MemoryStream(ctx.FileBytes, writable: false);
+        using var fr = FileReader.OpenPlain("gameobject_verify.assets", ms);
+        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+
+        var objReader = new ObjectReader(fr, ctx.SerializedFile, ctx.TargetInfo);
+        var parsed = new GameObject(objReader);
+
+        VerifyGameObjectMatchesSpec(parsed, spec, ctx.TargetInfo.m_PathID);
+        VerifyTypeTreeConsumptionIfPresent(ctx, fr);
+    }
+
+    private static void VerifyTypeTreeConsumptionIfPresent(SerializedObjectContext ctx, FileReader fr)
+    {
+        if (ctx.TargetInfo.serializedType?.m_Type is not { m_Nodes.Count: > 0 } typeTree)
+        {
+            return;
+        }
+
+        var ttReader = new ObjectReader(fr, ctx.SerializedFile, ctx.TargetInfo);
+        ttReader.Reset();
+        TypeTreeHelper.ReadType(typeTree, ttReader);
+        if (ttReader.Position - ctx.TargetInfo.byteStart != ctx.TargetInfo.byteSize)
+        {
+            throw new InvalidDataException(
+                $"Edited {(ClassIDType)ctx.TargetInfo.classID} PathID {ctx.TargetInfo.m_PathID} TypeTree consumed {ttReader.Position - ctx.TargetInfo.byteStart} of {ctx.TargetInfo.byteSize} bytes.");
+        }
+    }
+
+    private static BundleFile.Node ResolveSerializedEntryNode(BundleFile bundle, string? serializedEntryName)
+    {
+        if (string.IsNullOrWhiteSpace(serializedEntryName))
+        {
+            var serializedNodes = bundle.DirectoryNodes.Where(static n => (n.flags & 4) != 0).ToList();
+            if (serializedNodes.Count == 1)
+            {
+                return serializedNodes[0];
+            }
+
+            throw new InvalidDataException(
+                $"Bundle contains {serializedNodes.Count} serialized entries; specify an explicit serializedEntryName.");
+        }
+
+        string trimmed = serializedEntryName.Trim();
+        var target = bundle.DirectoryNodes.SingleOrDefault(n => string.Equals(n.path, trimmed, StringComparison.Ordinal))
+            ?? throw new InvalidDataException($"No UnityFS entry named '{trimmed}'.");
+        if ((target.flags & 4) == 0)
+        {
+            throw new InvalidDataException($"UnityFS entry '{trimmed}' is not marked as serialized.");
+        }
+        return target;
+    }
+
+    private static AddressablesCatalogUpdateResult? TryUpdateCatalogOrRollback(string outputBundlePath, string? catalogPath)
+    {
+        if (string.IsNullOrWhiteSpace(catalogPath))
+        {
+            return null;
+        }
+
+        string fullCatalog = Path.GetFullPath(catalogPath.Trim());
+        string outputDir = Path.GetDirectoryName(outputBundlePath)
+            ?? throw new ArgumentException($"Invalid output bundle path: '{outputBundlePath}'.", nameof(outputBundlePath));
+        string outputCatalogPath = Path.Combine(outputDir, Path.GetFileName(fullCatalog));
+
+        try
+        {
+            return AddressablesCatalogUpdater.UpdateCatalogForBundle(fullCatalog, outputBundlePath, outputCatalogPath);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(outputBundlePath))
+                {
+                    File.Delete(outputBundlePath);
+                }
+            }
+            catch
+            {
+            }
+            throw;
+        }
+    }
+
+    private static void ValidateStandalonePaths(ref string sourcePath, ref string outputPath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            throw new ArgumentException("Source path is required.", nameof(sourcePath));
+        }
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            throw new ArgumentException("Output path is required.", nameof(outputPath));
+        }
+
+        sourcePath = Path.GetFullPath(sourcePath);
+        outputPath = Path.GetFullPath(outputPath);
+        if (File.Exists(outputPath))
+        {
+            throw new IOException($"Output already exists: '{outputPath}'.");
+        }
+    }
+
+    private static void ValidateBundlePaths(ref string sourcePath, ref string outputPath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            throw new ArgumentException("Source bundle path is required.", nameof(sourcePath));
+        }
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            throw new ArgumentException("Output bundle path is required.", nameof(outputPath));
+        }
+
+        sourcePath = Path.GetFullPath(sourcePath);
+        outputPath = Path.GetFullPath(outputPath);
+    }
+
+    private static bool IsBigEndian(SerializedFile sourceFile) =>
+        sourceFile.header.m_Version >= SerializedFileFormatVersion.Unknown_9
+            ? sourceFile.header.m_Endianess != 0
+            : (sourceFile.reader?.Endian == EndianType.BigEndian);
+
+    private static int GetPPtrByteSize(SerializedFile sourceFile) =>
+        sourceFile.header.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+
+    private static int GetEditorExtensionPrefixByteSize(SerializedFile sourceFile, int pptrSize) =>
+        sourceFile.m_TargetPlatform == BuildTarget.NoTarget
+            ? 4 + pptrSize + pptrSize
+            : 0;
+
+    private static bool IsUnityBefore5_5(int[]? version) =>
+        version is { Length: >= 2 } && (version[0] < 5 || (version[0] == 5 && version[1] < 5));
+
+    private static void EnsureReadable(int length, int offset, int count, string fieldName)
+    {
+        if (offset < 0 || count < 0 || offset > length - count)
+        {
+            throw new InvalidDataException($"Unexpected end of object bytes while reading {fieldName} at offset {offset} (length {length}).");
+        }
+    }
+
+    private static int ReadInt32(ReadOnlySpan<byte> span, bool isBigEndian) =>
+        isBigEndian
+            ? BinaryPrimitives.ReadInt32BigEndian(span)
+            : BinaryPrimitives.ReadInt32LittleEndian(span);
+
+    private static ushort ReadUInt16(ReadOnlySpan<byte> span, bool isBigEndian) =>
+        isBigEndian
+            ? BinaryPrimitives.ReadUInt16BigEndian(span)
+            : BinaryPrimitives.ReadUInt16LittleEndian(span);
+
+    private static void WriteSingle(Span<byte> span, float value, bool isBigEndian)
+    {
+        if (isBigEndian)
+        {
+            BinaryPrimitives.WriteSingleBigEndian(span, value);
+        }
+        else
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(span, value);
+        }
+    }
+
+    private static void WriteInt32(Stream s, int value, bool isBigEndian)
+    {
+        Span<byte> buf = stackalloc byte[4];
+        if (isBigEndian)
+        {
+            BinaryPrimitives.WriteInt32BigEndian(buf, value);
+        }
+        else
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(buf, value);
+        }
+        s.Write(buf);
+    }
+
+    private static void WriteUInt16(Stream s, ushort value, bool isBigEndian)
+    {
+        Span<byte> buf = stackalloc byte[2];
+        if (isBigEndian)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(buf, value);
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(buf, value);
+        }
+        s.Write(buf);
+    }
+
+    private static bool FloatBitEqual(float a, float b) =>
+        BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b);
+
+    private static bool Vector3BitEqual(Vector3 a, Vector3 b) =>
+        FloatBitEqual(a.X, b.X) && FloatBitEqual(a.Y, b.Y) && FloatBitEqual(a.Z, b.Z);
+
+    private static bool QuaternionBitEqual(Quaternion a, Quaternion b) =>
+        FloatBitEqual(a.X, b.X) && FloatBitEqual(a.Y, b.Y) && FloatBitEqual(a.Z, b.Z) && FloatBitEqual(a.W, b.W);
+
+    private static byte[] ReadBoundedFile(string path)
+    {
+        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        {
+            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
+        }
+        byte[] bytes = new byte[checked((int)fs.Length)];
+        fs.ReadExactly(bytes);
+        return bytes;
+    }
+}

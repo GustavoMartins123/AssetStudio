@@ -1,0 +1,247 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+             x:Class="AssetStudio.Avalonia.Controls.SceneTransformEditorPanel"
+             x:CompileBindings="True"
+             x:DataType="vm:SceneTransformEditorViewModel">
+
+    <Grid RowDefinitions="Auto,*,Auto" Margin="10" RowSpacing="8">
+        <!-- Header -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,8">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding HeaderTitle}"
+                               FontSize="14"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding HeaderTitle}" />
+                    <TextBlock Text="{Binding HeaderSubtitle}"
+                               FontSize="11"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding HeaderSubtitle}" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <CheckBox Content="Live Preview"
+                              FontSize="11.5"
+                              IsChecked="{Binding LivePreviewEnabled, Mode=TwoWay}"
+                              ToolTip.Tip="Toggle live before/after transform and visibility preview in the 3D viewport"
+                              VerticalAlignment="Center" />
+                    <Button Content="×"
+                            Width="26"
+                            Height="26"
+                            Padding="0"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            HorizontalContentAlignment="Center"
+                            VerticalContentAlignment="Center"
+                            ToolTip.Tip="Close Transform Editor"
+                            Command="{Binding CancelCommand}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Body -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="8">
+                <!-- Pending Summary Chip -->
+                <Border Classes="badge-chip"
+                        Padding="8,4"
+                        HorizontalAlignment="Stretch">
+                    <TextBlock Text="{Binding SummaryText}"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding SummaryText}" />
+                </Border>
+
+                <!-- Visibility & Layer Card -->
+                <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10,8"
+                        IsEnabled="{Binding CanEditGameObject}">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="Visibility &amp; Layer"
+                                   FontSize="12"
+                                   FontWeight="SemiBold" />
+                        <Grid ColumnDefinitions="Auto,*,Auto,72" ColumnSpacing="8">
+                            <CheckBox Grid.Column="0"
+                                      Content="Active"
+                                      FontSize="12"
+                                      IsChecked="{Binding IsActive, Mode=TwoWay}"
+                                      VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="2"
+                                       Text="Layer"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                       VerticalAlignment="Center" />
+                            <TextBox Grid.Column="3"
+                                     FontFamily="{StaticResource AppMonoFontFamily}"
+                                     FontSize="11.5"
+                                     PlaceholderText="0-31"
+                                     Text="{Binding LayerText, Mode=TwoWay}" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Transform Card -->
+                <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10,8"
+                        IsEnabled="{Binding CanEditTransform}">
+                    <StackPanel Spacing="10">
+                        <!-- Position -->
+                        <StackPanel Spacing="4">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                <TextBlock Grid.Column="0"
+                                           Text="Position"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center" />
+                                <Button Grid.Column="1"
+                                        Content="Reset"
+                                        Classes="toolbar-btn"
+                                        Padding="6,2"
+                                        FontSize="10.5"
+                                        Command="{Binding ResetPositionCommand}" />
+                            </Grid>
+                            <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                                <Grid Grid.Column="0" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="X" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding PositionXText, Mode=TwoWay}" />
+                                </Grid>
+                                <Grid Grid.Column="1" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="Y" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding PositionYText, Mode=TwoWay}" />
+                                </Grid>
+                                <Grid Grid.Column="2" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="Z" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding PositionZText, Mode=TwoWay}" />
+                                </Grid>
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Rotation (deg) -->
+                        <StackPanel Spacing="4">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                <TextBlock Grid.Column="0"
+                                           Text="Rotation (deg)"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center" />
+                                <Button Grid.Column="1"
+                                        Content="Reset"
+                                        Classes="toolbar-btn"
+                                        Padding="6,2"
+                                        FontSize="10.5"
+                                        Command="{Binding ResetRotationCommand}" />
+                            </Grid>
+                            <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                                <Grid Grid.Column="0" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="X" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding RotationXText, Mode=TwoWay}" />
+                                </Grid>
+                                <Grid Grid.Column="1" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="Y" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding RotationYText, Mode=TwoWay}" />
+                                </Grid>
+                                <Grid Grid.Column="2" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="Z" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding RotationZText, Mode=TwoWay}" />
+                                </Grid>
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Scale -->
+                        <StackPanel Spacing="4">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                <TextBlock Grid.Column="0"
+                                           Text="Scale"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center" />
+                                <Button Grid.Column="1"
+                                        Content="Reset"
+                                        Classes="toolbar-btn"
+                                        Padding="6,2"
+                                        FontSize="10.5"
+                                        Command="{Binding ResetScaleCommand}" />
+                            </Grid>
+                            <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                                <Grid Grid.Column="0" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="X" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ScaleXText, Mode=TwoWay}" />
+                                </Grid>
+                                <Grid Grid.Column="1" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="Y" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ScaleYText, Mode=TwoWay}" />
+                                </Grid>
+                                <Grid Grid.Column="2" ColumnDefinitions="14,*" ColumnSpacing="4">
+                                    <TextBlock Grid.Column="0" Text="Z" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ScaleZText, Mode=TwoWay}" />
+                                </Grid>
+                            </Grid>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Validation Banner -->
+                <Border Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                        BorderBrush="{DynamicResource AppWarningAccentBrush}"
+                        BorderThickness="1"
+                        CornerRadius="4"
+                        Padding="8,6"
+                        IsVisible="{Binding HasValidationErrors}">
+                    <TextBlock Text="{Binding ValidationSummaryText}"
+                               FontSize="11"
+                               Foreground="{DynamicResource AppWarningAccentBrush}"
+                               TextWrapping="Wrap" />
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Footer -->
+        <StackPanel Grid.Row="2" Spacing="6">
+            <TextBlock Text="{Binding StatusText}"
+                       FontSize="11"
+                       TextTrimming="CharacterEllipsis"
+                       ToolTip.Tip="{Binding StatusText}"
+                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+            <WrapPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Reset All"
+                        Padding="8,5"
+                        FontSize="11.5"
+                        Margin="0,0,5,4"
+                        Command="{Binding ResetAllCommand}" />
+                <Button Content="Cancel"
+                        Padding="8,5"
+                        FontSize="11.5"
+                        Margin="0,0,5,4"
+                        Command="{Binding CancelCommand}" />
+                <Button Content="Add to Batch Queue"
+                        Padding="10,5"
+                        FontSize="11.5"
+                        Margin="0,0,5,4"
+                        IsEnabled="{Binding CanSave}"
+                        Command="{Binding QueueCommand}" />
+                <Button Content="Save Verified Copy..."
+                        Padding="12,5"
+                        FontSize="11.5"
+                        FontWeight="SemiBold"
+                        Margin="0,0,0,4"
+                        IsEnabled="{Binding CanSave}"
+                        Command="{Binding SaveCommand}" />
+            </WrapPanel>
+        </StackPanel>
+    </Grid>
+</UserControl>

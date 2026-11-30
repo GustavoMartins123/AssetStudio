@@ -45,6 +45,16 @@ public sealed record BatchAnimationClipEdit(
     long PathId,
     AnimationClipReplacementSpec Spec) : BatchEditOperation(SerializedEntryName, PathId);
 
+public sealed record BatchTransformEdit(
+    string? SerializedEntryName,
+    long PathId,
+    TransformEditSpec Spec) : BatchEditOperation(SerializedEntryName, PathId);
+
+public sealed record BatchGameObjectEdit(
+    string? SerializedEntryName,
+    long PathId,
+    GameObjectEditSpec Spec) : BatchEditOperation(SerializedEntryName, PathId);
+
 public sealed record BatchOperationSummary(
     string AssetType,
     string? SerializedEntryName,
@@ -591,6 +601,38 @@ public static class BatchAssetEditor
                     return edited;
                 }
 
+            case BatchTransformEdit transformOp:
+                {
+                    byte[] edited = TransformGameObjectEditor.PatchTransformSerializedFileBytes(
+                        currentSerializedBytes,
+                        transformOp.PathId,
+                        transformOp.Spec);
+
+                    summary = new BatchOperationSummary(
+                        "Transform",
+                        bundleEntryName,
+                        transformOp.PathId,
+                        TransformGameObjectEditor.DescribeTransformSpec(transformOp.Spec));
+                    verification = new VerificationTarget(bundleEntryName, transformOp);
+                    return edited;
+                }
+
+            case BatchGameObjectEdit gameObjectOp:
+                {
+                    byte[] edited = TransformGameObjectEditor.PatchGameObjectSerializedFileBytes(
+                        currentSerializedBytes,
+                        gameObjectOp.PathId,
+                        gameObjectOp.Spec);
+
+                    summary = new BatchOperationSummary(
+                        "GameObject",
+                        bundleEntryName,
+                        gameObjectOp.PathId,
+                        TransformGameObjectEditor.DescribeGameObjectSpec(gameObjectOp.Spec));
+                    verification = new VerificationTarget(bundleEntryName, gameObjectOp);
+                    return edited;
+                }
+
             default:
                 throw new NotSupportedException($"Unsupported batch edit operation type '{operation.GetType().Name}'.");
         }
@@ -741,6 +783,22 @@ public static class BatchAssetEditor
                         }
                         break;
                     }
+
+                case BatchTransformEdit transformOp:
+                    {
+                        var transform = sf.Objects.OfType<Transform>().SingleOrDefault(t => t.m_PathID == pathId)
+                            ?? throw new InvalidDataException($"Edited Transform PathID {pathId} not found during batch read-back verification.");
+                        TransformGameObjectEditor.VerifyTransformMatchesSpec(transform, transformOp.Spec, pathId);
+                        break;
+                    }
+
+                case BatchGameObjectEdit gameObjectOp:
+                    {
+                        var go = sf.Objects.OfType<GameObject>().SingleOrDefault(g => g.m_PathID == pathId)
+                            ?? throw new InvalidDataException($"Edited GameObject PathID {pathId} not found during batch read-back verification.");
+                        TransformGameObjectEditor.VerifyGameObjectMatchesSpec(go, gameObjectOp.Spec, pathId);
+                        break;
+                    }
             }
         }
     }
@@ -817,6 +875,22 @@ public static class BatchAssetEditor
                     {
                         throw new ArgumentException($"AnimationClip operation at index {i} has null spec.", nameof(operations));
                     }
+                    break;
+
+                case BatchTransformEdit transformOp:
+                    if (transformOp.Spec == null)
+                    {
+                        throw new ArgumentException($"Transform operation at index {i} has null spec.", nameof(operations));
+                    }
+                    TransformGameObjectEditor.ValidateTransformSpec(transformOp.Spec);
+                    break;
+
+                case BatchGameObjectEdit gameObjectOp:
+                    if (gameObjectOp.Spec == null)
+                    {
+                        throw new ArgumentException($"GameObject operation at index {i} has null spec.", nameof(operations));
+                    }
+                    TransformGameObjectEditor.ValidateGameObjectSpec(gameObjectOp.Spec);
                     break;
 
                 default:

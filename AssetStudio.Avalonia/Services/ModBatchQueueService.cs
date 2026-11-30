@@ -165,7 +165,9 @@ namespace AssetStudio.Avalonia.Services
                 AssetName = normalizedAssetName,
                 ProjectRoot = normalizedProject,
                 CatalogPath = normalizedCatalog,
-                Summary = string.IsNullOrWhiteSpace(item.Summary) ? normalizedAssetType : item.Summary.Trim()
+                Summary = string.IsNullOrWhiteSpace(item.Summary)
+                    ? DescribeOperationFallback(item.Operation, normalizedAssetType)
+                    : item.Summary.Trim()
             };
 
             lock (_sync)
@@ -313,7 +315,7 @@ namespace AssetStudio.Avalonia.Services
                     }
                 }
 
-                resolvedMetadata = modPackageMetadata ?? BuildDefaultModPackageMetadata(fullGameRoot, snapshot.Count);
+                resolvedMetadata = modPackageMetadata ?? BuildDefaultModPackageMetadata(fullGameRoot, snapshot);
                 resolvedPackagePath = string.IsNullOrWhiteSpace(modPackageOutputPath)
                     ? AllocateUniqueModPackagePath(fullOutputRoot, resolvedMetadata.Id)
                     : Path.GetFullPath(modPackageOutputPath.Trim());
@@ -615,7 +617,7 @@ namespace AssetStudio.Avalonia.Services
             return relative;
         }
 
-        private static ModPatchMetadata BuildDefaultModPackageMetadata(string fullGameRoot, int operationCount)
+        private static ModPatchMetadata BuildDefaultModPackageMetadata(string fullGameRoot, IReadOnlyList<ModBatchQueuedItem> snapshot)
         {
             string folderName = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullGameRoot));
             if (string.IsNullOrWhiteSpace(folderName))
@@ -629,11 +631,20 @@ namespace AssetStudio.Avalonia.Services
                 modId = "batch-mod";
             }
 
+            var typeBreakdown = snapshot
+                .GroupBy(static item => string.IsNullOrWhiteSpace(item.AssetType) ? InferAssetType(item.Operation) : item.AssetType.Trim(), StringComparer.OrdinalIgnoreCase)
+                .Select(static g => string.Create(CultureInfo.InvariantCulture, $"{g.Count()} {g.Key}"))
+                .ToArray();
+
+            string description = typeBreakdown.Length > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"Generated from {snapshot.Count} batch-queued edit(s) ({string.Join(", ", typeBreakdown)}).")
+                : string.Create(CultureInfo.InvariantCulture, $"Generated from {snapshot.Count} batch-queued edit(s).");
+
             return new ModPatchMetadata(
                 Id: $"{modId}-batch",
                 Name: $"{folderName} Batch Mod",
                 Version: "1.0.0",
-                Description: string.Create(CultureInfo.InvariantCulture, $"Generated from {operationCount} batch-queued edit(s)."));
+                Description: description);
         }
 
         private static string AllocateUniqueModPackagePath(string outputRoot, string modId)
@@ -673,7 +684,34 @@ namespace AssetStudio.Avalonia.Services
             BatchAudioClipEdit => "AudioClip",
             BatchAnimationClipEdit => "AnimationClip",
             BatchTextAssetEdit => "TextAsset",
+            BatchTransformEdit => "Transform",
+            BatchGameObjectEdit => "GameObject",
             _ => "Asset"
         };
+
+        private static string DescribeOperationFallback(BatchEditOperation operation, string assetType) => operation switch
+        {
+            BatchTransformEdit trOp => DescribeTransformOperation(trOp.Spec),
+            BatchGameObjectEdit goOp => DescribeGameObjectOperation(goOp.Spec),
+            _ => assetType
+        };
+
+        private static string DescribeTransformOperation(TransformEditSpec spec)
+        {
+            var parts = new List<string>(3);
+            if (spec.LocalPosition.HasValue) parts.Add("Position");
+            if (spec.LocalRotation.HasValue) parts.Add("Rotation");
+            if (spec.LocalScale.HasValue) parts.Add("Scale");
+            return parts.Count > 0 ? $"Transform ({string.Join(", ", parts)})" : "Transform";
+        }
+
+        private static string DescribeGameObjectOperation(GameObjectEditSpec spec)
+        {
+            var parts = new List<string>(3);
+            if (spec.IsActive.HasValue) parts.Add(spec.IsActive.Value ? "Active=true" : "Active=false");
+            if (spec.Layer.HasValue) parts.Add(string.Create(CultureInfo.InvariantCulture, $"Layer={spec.Layer.Value}"));
+            if (spec.Name != null) parts.Add($"Name='{spec.Name}'");
+            return parts.Count > 0 ? $"GameObject ({string.Join(", ", parts)})" : "GameObject";
+        }
     }
 }
