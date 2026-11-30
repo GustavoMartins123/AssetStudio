@@ -396,7 +396,7 @@ public partial class MainWindow
         string? serializedEntryName,
         string materialDisplayName)
     {
-        CloseDockedMaterialEditor(restoreLivePreview: true);
+        CloseAllDockedEditors(restoreLivePreview: true);
 
         var sourceFile = resolvedMaterial.assetsFile ?? item.SourceFile;
         var availableTextures = CollectAvailableTextureChoicesForMaterial(
@@ -425,9 +425,12 @@ public partial class MainWindow
         }
 
         bool keepActiveMesh3DPreview = !ViewModel.Scene3DPreview.IsSceneModeActive
-            && PreviewSession.ActiveKind == PreviewSurfaceKind.Mesh3D
             && GLPreviewControl != null
-            && GLPreviewControl.IsUnifiedAssetPreviewActive;
+            && GLPreviewControl.IsVisible
+            && (PreviewSession.ActiveKind is PreviewSurfaceKind.Mesh3D
+                or PreviewSurfaceKind.Avatar
+                or PreviewSurfaceKind.Animation3D
+                or PreviewSurfaceKind.Prefab);
 
         if (!ViewModel.Scene3DPreview.IsSceneModeActive
             && !keepActiveMesh3DPreview
@@ -443,6 +446,7 @@ public partial class MainWindow
         if (DockedMaterialEditorPanel != null)
         {
             DockedMaterialEditorPanel.DataContext = editorVm;
+            DockedMaterialEditorPanel.IsVisible = true;
         }
         if (DockedMaterialEditorSplitter != null)
         {
@@ -491,15 +495,9 @@ public partial class MainWindow
         if (DockedMaterialEditorPanel != null)
         {
             DockedMaterialEditorPanel.DataContext = null;
+            DockedMaterialEditorPanel.IsVisible = false;
         }
-        if (DockedMaterialEditorHost != null)
-        {
-            DockedMaterialEditorHost.IsVisible = false;
-        }
-        if (DockedMaterialEditorSplitter != null)
-        {
-            DockedMaterialEditorSplitter.IsVisible = false;
-        }
+        UpdateDockedEditorHostVisibility();
 
         if (restoreLivePreview)
         {
@@ -564,7 +562,7 @@ public partial class MainWindow
             return;
         }
 
-        if (GLPreviewControl == null || !GLPreviewControl.IsUnifiedSceneRendererActive)
+        if (GLPreviewControl == null || (!GLPreviewControl.IsUnifiedSceneRendererActive && !GLPreviewControl.IsVisible))
         {
             return;
         }
@@ -954,15 +952,7 @@ public partial class MainWindow
 
     private void ClearDockedMaterialEditorLivePreview()
     {
-        if (GLPreviewControl == null)
-        {
-            return;
-        }
-
-        if (GLPreviewControl.IsUnifiedSceneRendererActive)
-        {
-            GLPreviewControl.ClearScene3DLiveMaterialOverrides();
-        }
+        GLPreviewControl?.ClearScene3DLiveMaterialOverrides();
     }
 
     private void OnDockedMaterialEditorRequestClose(bool confirmed)

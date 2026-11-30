@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using AssetStudio.Editing;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -474,6 +475,284 @@ public static class UnifiedSingleAssetSceneBuilder
             BoundsMax = sceneMax,
             FocusBoundsMin = sceneMin,
             FocusBoundsMax = sceneMax,
+            RendererItemCount = items.Count
+        };
+    }
+
+    public static Scene3DPreviewSnapshot BuildFromReplacementSpec(
+        MeshReplacementSpec spec,
+        string title,
+        IReadOnlyList<Scene3DResolvedSurface>? subMeshSurfaces = null)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+
+        int vertexCount = Math.Max(0, spec.VertexCount);
+        int posCount = spec.Positions != null ? spec.Positions.Length / 3 : 0;
+        vertexCount = Math.Min(vertexCount, posCount);
+
+        var verts = new float[vertexCount * Scene3DMeshGeometryBuilder.VertexFloatStride];
+        bool hasNormals = spec.Normals != null && spec.Normals.Length >= vertexCount * 3;
+        bool hasUv0 = spec.UV0 != null && spec.UV0.Length >= vertexCount * 2;
+
+        for (int v = 0; v < vertexCount; v++)
+        {
+            int o = v * Scene3DMeshGeometryBuilder.VertexFloatStride;
+            int p = v * 3;
+            // Convert Unity left-handed geometry back to right-handed OpenGL preview space (-X, Y, Z)
+            verts[o + 0] = -spec.Positions![p + 0];
+            verts[o + 1] = spec.Positions[p + 1];
+            verts[o + 2] = spec.Positions[p + 2];
+
+            if (hasNormals)
+            {
+                float nx = -spec.Normals![p + 0];
+                float ny = spec.Normals[p + 1];
+                float nz = spec.Normals[p + 2];
+                float len = MathF.Sqrt(nx * nx + ny * ny + nz * nz);
+                if (len > 1e-6f)
+                {
+                    verts[o + 3] = nx / len;
+                    verts[o + 4] = ny / len;
+                    verts[o + 5] = nz / len;
+                }
+                else
+                {
+                    verts[o + 3] = 0f;
+                    verts[o + 4] = 1f;
+                    verts[o + 5] = 0f;
+                }
+            }
+            else
+            {
+                verts[o + 3] = 0f;
+                verts[o + 4] = 1f;
+                verts[o + 5] = 0f;
+            }
+
+            if (hasUv0)
+            {
+                int u = v * 2;
+                verts[o + 6] = spec.UV0![u + 0];
+                verts[o + 7] = 1f - spec.UV0[u + 1];
+            }
+        }
+
+        // Compute flat/smooth fallback normals if the replacement glTF omitted NORMAL
+        if (!hasNormals && spec.Indices != null && spec.Indices.Length >= 3)
+        {
+            for (int v = 0; v < vertexCount; v++)
+            {
+                int o = v * Scene3DMeshGeometryBuilder.VertexFloatStride;
+                verts[o + 3] = 0f;
+                verts[o + 4] = 0f;
+                verts[o + 5] = 0f;
+            }
+
+            for (int i = 0; i + 2 < spec.Indices.Length; i += 3)
+            {
+                int i0 = (int)spec.Indices[i];
+                int i1 = (int)spec.Indices[i + 2]; // flipped winding for RH
+                int i2 = (int)spec.Indices[i + 1];
+                if ((uint)i0 >= (uint)vertexCount || (uint)i1 >= (uint)vertexCount || (uint)i2 >= (uint)vertexCount)
+                {
+                    continue;
+                }
+
+                int o0 = i0 * Scene3DMeshGeometryBuilder.VertexFloatStride;
+                int o1 = i1 * Scene3DMeshGeometryBuilder.VertexFloatStride;
+                int o2 = i2 * Scene3DMeshGeometryBuilder.VertexFloatStride;
+
+                var p0 = new System.Numerics.Vector3(verts[o0], verts[o0 + 1], verts[o0 + 2]);
+                var p1 = new System.Numerics.Vector3(verts[o1], verts[o1 + 1], verts[o1 + 2]);
+                var p2 = new System.Numerics.Vector3(verts[o2], verts[o2 + 1], verts[o2 + 2]);
+                var n = System.Numerics.Vector3.Cross(p1 - p0, p2 - p0);
+                if (n.LengthSquared() > 1e-12f)
+                {
+                    n = System.Numerics.Vector3.Normalize(n);
+                    verts[o0 + 3] += n.X; verts[o0 + 4] += n.Y; verts[o0 + 5] += n.Z;
+                    verts[o1 + 3] += n.X; verts[o1 + 4] += n.Y; verts[o1 + 5] += n.Z;
+                    verts[o2 + 3] += n.X; verts[o2 + 4] += n.Y; verts[o2 + 5] += n.Z;
+                }
+            }
+
+            for (int v = 0; v < vertexCount; v++)
+            {
+                int o = v * Scene3DMeshGeometryBuilder.VertexFloatStride;
+                var n = new System.Numerics.Vector3(verts[o + 3], verts[o + 4], verts[o + 5]);
+                if (n.LengthSquared() > 1e-12f)
+                {
+                    n = System.Numerics.Vector3.Normalize(n);
+                    verts[o + 3] = n.X; verts[o + 4] = n.Y; verts[o + 5] = n.Z;
+                }
+                else
+                {
+                    verts[o + 3] = 0f; verts[o + 4] = 1f; verts[o + 5] = 0f;
+                }
+            }
+        }
+
+        ComputeBoundsFromInterleavedVertices(verts, out var localMin, out var localMax);
+
+        var subMeshes = spec.SubMeshes is { Length: > 0 }
+            ? spec.SubMeshes
+            : new[]
+            {
+                new SubMeshReplacementSpec(0, (uint)(spec.Indices?.Length ?? 0), 0, (uint)vertexCount, spec.LocalAabbCenter, spec.LocalAabbExtent)
+            };
+
+        var uniqueMeshes = new List<Scene3DUniqueMesh>(subMeshes.Length);
+        var uniqueTextures = new List<Scene3DTextureRef>(8);
+        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha), int>();
+        Dictionary<int, Texture2D>? directTextures = null;
+        var items = new List<Scene3DRenderItem>(subMeshes.Length);
+
+        int InternTex(string? assetId, bool preserveAlpha, Texture2D? directTex)
+        {
+            if (string.IsNullOrWhiteSpace(assetId))
+            {
+                return -1;
+            }
+            var key = (assetId!, preserveAlpha);
+            if (!textureKeyToIndex.TryGetValue(key, out int idx))
+            {
+                idx = uniqueTextures.Count;
+                uniqueTextures.Add(new Scene3DTextureRef(idx, assetId!, preserveAlpha));
+                textureKeyToIndex[key] = idx;
+            }
+            if (directTex != null)
+            {
+                directTextures ??= new Dictionary<int, Texture2D>();
+                directTextures.TryAdd(idx, directTex);
+            }
+            return idx;
+        }
+
+        var defaultSurface = new Scene3DResolvedSurface(
+            BaseColor: new System.Numerics.Vector4(0.76f, 0.86f, 0.96f, 1.0f),
+            TextureAssetId: string.Empty,
+            UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+            PreserveAlpha: false,
+            MaterialName: "Replacement Mesh",
+            ShadingMode: Scene3DShadingMode.PbrApproximation);
+
+        string safeTitle = string.IsNullOrWhiteSpace(title) ? "Replacement Mesh" : title;
+        uint[] rawIndices = spec.Indices ?? Array.Empty<uint>();
+
+        for (int s = 0; s < subMeshes.Length; s++)
+        {
+            var sm = subMeshes[s];
+            int first = (int)Math.Min(sm.FirstIndex, (uint)rawIndices.Length);
+            int count = (int)Math.Min(sm.IndexCount, (uint)(rawIndices.Length - first));
+            int triCount = count / 3;
+            if (triCount <= 0)
+            {
+                continue;
+            }
+
+            var subIndices = new int[triCount * 3];
+            int outIdx = 0;
+            for (int t = 0; t < triCount; t++)
+            {
+                int baseOff = first + t * 3;
+                int a = (int)rawIndices[baseOff];
+                int b = (int)rawIndices[baseOff + 2]; // reverse winding for RH X-flip
+                int c = (int)rawIndices[baseOff + 1];
+                if ((uint)a < (uint)vertexCount && (uint)b < (uint)vertexCount && (uint)c < (uint)vertexCount)
+                {
+                    subIndices[outIdx++] = a;
+                    subIndices[outIdx++] = b;
+                    subIndices[outIdx++] = c;
+                }
+            }
+
+            if (outIdx == 0)
+            {
+                continue;
+            }
+            if (outIdx < subIndices.Length)
+            {
+                Array.Resize(ref subIndices, outIdx);
+            }
+
+            int meshIdx = uniqueMeshes.Count;
+            uniqueMeshes.Add(new Scene3DUniqueMesh
+            {
+                MeshIndex = meshIdx,
+                Name = subMeshes.Length > 1 ? $"{safeTitle} [SubMesh {s}]" : safeTitle,
+                PreparedGeometry = new Scene3DMeshGeometryPayload
+                {
+                    InterleavedPosNormUv = verts,
+                    Indices = subIndices
+                },
+                LocalMin = localMin,
+                LocalMax = localMax
+            });
+
+            var surface = defaultSurface;
+            if (subMeshSurfaces is { Count: > 0 })
+            {
+                var candidate = subMeshSurfaces[Math.Clamp(s, 0, subMeshSurfaces.Count - 1)];
+                if (candidate != null)
+                {
+                    surface = candidate;
+                }
+            }
+
+            int texIdx = InternTex(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
+            int normalTexIdx = InternTex(surface.NormalTextureAssetId, true, surface.DirectNormalTexture);
+            int maskTexIdx = InternTex(surface.MaskTextureAssetId, true, surface.DirectMaskTexture);
+            int emissionTexIdx = InternTex(surface.EmissionTextureAssetId, false, surface.DirectEmissionTexture);
+
+            items.Add(new Scene3DRenderItem
+            {
+                Index = items.Count,
+                MeshIndex = meshIdx,
+                TextureIndex = texIdx,
+                NormalTextureIndex = normalTexIdx,
+                NormalScale = surface.NormalScale,
+                MaskTextureIndex = maskTexIdx,
+                MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
+                EmissionTextureIndex = emissionTexIdx,
+                Name = subMeshes.Length > 1 ? $"{safeTitle} [{s}]" : safeTitle,
+                HierarchyPath = safeTitle,
+                Layer = 0,
+                LayerName = "Default",
+                IsActive = true,
+                IsCollider = false,
+                PreserveAlpha = surface.PreserveAlpha,
+                Metallic = surface.Metallic,
+                Roughness = surface.Roughness,
+                AlphaCutoff = surface.AlphaCutoff,
+                AlphaMode = surface.AlphaMode,
+                IsUnlit = surface.IsUnlit,
+                IsDoubleSided = surface.IsDoubleSided,
+                IsToon = surface.IsToon,
+                ShadingMode = surface.ShadingMode,
+                EmissionColor = surface.EmissionColor,
+                MaterialName = surface.MaterialName,
+                ShaderName = surface.ShaderName,
+                MaterialSourceFileName = surface.MaterialSourceFileName,
+                MaterialPathId = surface.MaterialPathId,
+                WorldMatrix = Matrix4x4.Identity,
+                WorldMin = localMin,
+                WorldMax = localMax,
+                Tint = surface.BaseColor,
+                UvScaleOffset = surface.UvScaleOffset
+            });
+        }
+
+        return new Scene3DPreviewSnapshot
+        {
+            SceneTitle = safeTitle,
+            UniqueMeshes = uniqueMeshes,
+            UniqueTextures = uniqueTextures,
+            DirectTexturesByIndex = directTextures,
+            Items = items,
+            Layers = items.Count > 0 ? new SceneLayerSummary[] { new(0, "Default", items.Count) } : Array.Empty<SceneLayerSummary>(),
+            BoundsMin = localMin,
+            BoundsMax = localMax,
+            FocusBoundsMin = localMin,
+            FocusBoundsMax = localMax,
             RendererItemCount = items.Count
         };
     }

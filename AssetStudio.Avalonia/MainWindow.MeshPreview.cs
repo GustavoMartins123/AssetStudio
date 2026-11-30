@@ -402,6 +402,7 @@ public partial class MainWindow
                         if (GLPreviewControl != null)
                         {
                             currentPreviewMesh = m_Mesh;
+                            _lastPreviewMeshUnifiedSurfaces = subMeshSurfaces;
                             GLPreviewControl.LoadUnifiedAssetScene(pbrSnapshot, preserveCamera: true);
                             GLPreviewControl.IsVisible = true;
                             BuildMeshMaterialControlsFromUnifiedSurfaces(subMeshSurfaces);
@@ -497,10 +498,23 @@ public partial class MainWindow
                 }
 
                 var allSlotSpecs = new List<(string MaterialName, global::OpenTK.Mathematics.Vector4 BaseColor)>();
+                var allResolvedSurfaces = new List<Services.Scene3DResolvedSurface>();
                 var allSubMeshTextureIds = new List<string?>();
                 var allSubMeshPreserveAlpha = new List<bool>();
                 var allSubMeshEyeMaterialIds = new List<string?>();
                 var fallbackTexturesBySlot = new Dictionary<int, Texture2D>();
+
+                var cacheFolder = GetCurrentCacheFolderPath();
+                string? cacheSignature = currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder)
+                    ? _sqliteCache.GetFolderSignature(currentScanResult)
+                    : null;
+                var defaultSkinnedSurface = new Services.Scene3DResolvedSurface(
+                    BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
+                    TextureAssetId: string.Empty,
+                    UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                    PreserveAlpha: false,
+                    MaterialName: string.Empty,
+                    ShadingMode: Services.Scene3DShadingMode.BasicFallback);
 
                 for (var partIdx = 0; partIdx < partsSnapshot.Length; partIdx++)
                 {
@@ -540,26 +554,31 @@ public partial class MainWindow
                         {
                             if (bySubMesh.TryGetValue(s, out var resolved))
                             {
-                                var matName = !string.IsNullOrWhiteSpace(resolved.MaterialName)
-                                    ? resolved.MaterialName
-                                    : !string.IsNullOrWhiteSpace(resolved.MaterialAssetId)
-                                        ? GetPreviewHandleName(resolved.MaterialAssetId, "Material")
-                                        : "No Material";
+                                var pbrSurf = BuildUnifiedPbrSurfaceFromResolvedSlot(resolved, cacheFolder, cacheSignature, mesh.m_Name);
+                                allResolvedSurfaces.Add(pbrSurf);
+                                var matName = !string.IsNullOrWhiteSpace(pbrSurf.MaterialName)
+                                    ? pbrSurf.MaterialName
+                                    : !string.IsNullOrWhiteSpace(resolved.MaterialName)
+                                        ? resolved.MaterialName
+                                        : !string.IsNullOrWhiteSpace(resolved.MaterialAssetId)
+                                            ? GetPreviewHandleName(resolved.MaterialAssetId, "Material")
+                                            : "No Material";
                                 allSlotSpecs.Add((matName, new global::OpenTK.Mathematics.Vector4(
-                                    ClampPreviewColor(resolved.BaseColorR),
-                                    ClampPreviewColor(resolved.BaseColorG),
-                                    ClampPreviewColor(resolved.BaseColorB),
-                                    ClampPreviewColor(resolved.BaseColorA))));
-                                allSubMeshTextureIds.Add(string.IsNullOrWhiteSpace(resolved.MainTextureAssetId)
-                                    ? null
-                                    : resolved.MainTextureAssetId);
-                                allSubMeshPreserveAlpha.Add(ShouldPreserveResolvedSlotTextureAlphaForPreview(resolved, mesh.m_Name));
+                                    ClampPreviewColor(pbrSurf.BaseColor.X),
+                                    ClampPreviewColor(pbrSurf.BaseColor.Y),
+                                    ClampPreviewColor(pbrSurf.BaseColor.Z),
+                                    ClampPreviewColor(pbrSurf.BaseColor.W))));
+                                allSubMeshTextureIds.Add(string.IsNullOrWhiteSpace(pbrSurf.TextureAssetId)
+                                    ? (string.IsNullOrWhiteSpace(resolved.MainTextureAssetId) ? null : resolved.MainTextureAssetId)
+                                    : pbrSurf.TextureAssetId);
+                                allSubMeshPreserveAlpha.Add(pbrSurf.PreserveAlpha || ShouldPreserveResolvedSlotTextureAlphaForPreview(resolved, mesh.m_Name));
                                 allSubMeshEyeMaterialIds.Add(IsEyeIrisSlotName(resolved.MainTextureSlotName) && !string.IsNullOrWhiteSpace(resolved.MaterialAssetId)
                                     ? resolved.MaterialAssetId
                                     : null);
                             }
                             else
                             {
+                                allResolvedSurfaces.Add(defaultSkinnedSurface);
                                 allSlotSpecs.Add(("No Material", global::OpenTK.Mathematics.Vector4.One));
                                 allSubMeshTextureIds.Add(null);
                                 allSubMeshPreserveAlpha.Add(IsDecalMeshOrObjectName(mesh.m_Name));
@@ -592,14 +611,25 @@ public partial class MainWindow
                         for (var s = 0; s < slotCount; s++)
                         {
                             var mat = s < materials.Count ? materials[s] : null;
+                            var pbrSurf = mat != null
+                                ? ResolveUnifiedPbrSurfaceForMaterial(mat, cacheFolder, cacheSignature, mesh.m_Name)
+                                : defaultSkinnedSurface;
+                            allResolvedSurfaces.Add(pbrSurf);
+
                             var matName = string.IsNullOrEmpty(mat?.m_Name) ? "No Material" : mat!.m_Name;
                             allSlotSpecs.Add((matName, GetMeshMaterialBaseColor(mat)));
-                            var tex = mat != null ? FindTextureForMaterial(mat) : null;
-                            var texKey = tex != null ? GetPreviewObjectKey(tex) : null;
-                            var preserveAlpha = IsDecalMeshOrObjectName(mesh.m_Name) || ShouldPreserveMaterialTextureAlpha(mat);
+                            var tex = pbrSurf.DirectTexture ?? (mat != null ? FindTextureForMaterial(mat) : null);
+                            var texKey = !string.IsNullOrWhiteSpace(pbrSurf.TextureAssetId)
+                                ? pbrSurf.TextureAssetId
+                                : (tex != null ? GetPreviewObjectKey(tex) : null);
+                            var preserveAlpha = pbrSurf.PreserveAlpha || IsDecalMeshOrObjectName(mesh.m_Name) || ShouldPreserveMaterialTextureAlpha(mat);
                             if (tex != null && !string.IsNullOrWhiteSpace(texKey))
                             {
                                 fallbackTexturesBySlot[allSubMeshTextureIds.Count] = tex;
+                                allSubMeshTextureIds.Add(texKey);
+                            }
+                            else if (!string.IsNullOrWhiteSpace(texKey))
+                            {
                                 allSubMeshTextureIds.Add(texKey);
                             }
                             else
@@ -662,6 +692,76 @@ public partial class MainWindow
                     }
                 }
 
+                // Decode secondary PBR maps (Normal, Mask, Emission) per submesh for skinned Avatar / AnimationClip PBR shading
+                var secondaryMaps = new List<(int SlotIndex, byte[]? NormalRgba, int NormalW, int NormalH, byte[]? MaskRgba, int MaskW, int MaskH, byte[]? EmissionRgba, int EmissionW, int EmissionH)>();
+                var secondaryRgbaCache = new Dictionary<string, (byte[]? Rgba, int W, int H)>(StringComparer.Ordinal);
+
+                (byte[]? Rgba, int W, int H) DecodeSecondaryMap(string? assetId, Texture2D? directTex, bool preserveAlpha)
+                {
+                    if (string.IsNullOrWhiteSpace(assetId) && directTex == null)
+                    {
+                        return (null, 0, 0);
+                    }
+
+                    string key = !string.IsNullOrWhiteSpace(assetId)
+                        ? $"{assetId}:{(preserveAlpha ? 1 : 0)}"
+                        : $"direct:{GetPreviewObjectKey(directTex)}:{(preserveAlpha ? 1 : 0)}";
+                    if (secondaryRgbaCache.TryGetValue(key, out var cached))
+                    {
+                        return cached;
+                    }
+
+                    (byte[]? Rgba, int W, int H) decoded = (null, 0, 0);
+                    try
+                    {
+                        Texture2D? texObj = directTex;
+                        if (texObj == null && !string.IsNullOrWhiteSpace(assetId))
+                        {
+                            var h = assetsManager.ProjectIndex?.GetHandle(assetId);
+                            if (h != null)
+                            {
+                                texObj = (h.RealObject ?? ResolveSemanticRelationHandleForPreview(h)) as Texture2D;
+                            }
+                        }
+                        if (texObj != null)
+                        {
+                            using var previewImg = LoadTexturePreviewThumbnail(texObj, Math.Min(MaxCachedPreviewTextureDimension, 512));
+                            var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, preserveAlpha);
+                            if (rgba != null && tw > 0 && th > 0)
+                            {
+                                decoded = (rgba, tw, th);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    secondaryRgbaCache[key] = decoded;
+                    return decoded;
+                }
+
+                for (int slotIdx = 0; slotIdx < allResolvedSurfaces.Count; slotIdx++)
+                {
+                    if (expectedPreviewId != texturePreviewIdCounter)
+                    {
+                        return;
+                    }
+
+                    var surf = allResolvedSurfaces[slotIdx];
+                    var normal = DecodeSecondaryMap(surf.NormalTextureAssetId, surf.DirectNormalTexture, preserveAlpha: true);
+                    var mask = DecodeSecondaryMap(surf.MaskTextureAssetId, surf.DirectMaskTexture, preserveAlpha: true);
+                    var emission = DecodeSecondaryMap(surf.EmissionTextureAssetId, surf.DirectEmissionTexture, preserveAlpha: false);
+                    if (normal.Rgba != null || mask.Rgba != null || emission.Rgba != null)
+                    {
+                        secondaryMaps.Add((
+                            slotIdx,
+                            normal.Rgba, normal.W, normal.H,
+                            mask.Rgba, mask.W, mask.H,
+                            emission.Rgba, emission.W, emission.H));
+                    }
+                }
+
                 if (expectedPreviewId != texturePreviewIdCounter)
                 {
                     return;
@@ -696,7 +796,19 @@ public partial class MainWindow
                         GLPreviewControl.ApplyMeshTextures(expectedPrimaryMesh, uniqueTextures, uniqueWidths, uniqueHeights, subMeshToTextureIndex);
                     }
 
-                    if (allSlotSpecs.Count > 0 && (hasAnyTexture || hasAnyNamedMaterial))
+                    if (allResolvedSurfaces.Count > 0)
+                    {
+                        GLPreviewControl.ApplySkinnedMeshPbrMetadata(
+                            expectedPrimaryMesh,
+                            allResolvedSurfaces,
+                            secondaryMaps.Count > 0 ? secondaryMaps : null);
+                    }
+
+                    if (allResolvedSurfaces.Count > 0 && (hasAnyTexture || hasAnyNamedMaterial))
+                    {
+                        BuildMeshMaterialControlsFromUnifiedSurfaces(allResolvedSurfaces);
+                    }
+                    else if (allSlotSpecs.Count > 0 && (hasAnyTexture || hasAnyNamedMaterial))
                     {
                         BuildMeshMaterialControlsFromSlotSpecs(allSlotSpecs);
                     }

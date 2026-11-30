@@ -33,7 +33,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
-            CloseDockedMaterialEditor(restoreLivePreview: true);
+            CloseAllDockedEditors(restoreLivePreview: true);
             CancelPendingScene3DPreview();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;
@@ -91,7 +91,7 @@ public partial class MainWindow
 
     internal void ClearScene3DAndLive2DPreviewState()
     {
-        CloseDockedMaterialEditor(restoreLivePreview: true);
+        CloseAllDockedEditors(restoreLivePreview: true);
         CancelPendingScene3DPreview();
         if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
         {
@@ -1928,6 +1928,14 @@ public partial class MainWindow
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
+        if (IsVisible)
+        {
+            Mesh? resolvedMesh = item.Asset as Mesh
+                ?? await Task.Run(() => ResolveAssetForPreview(item)) as Mesh;
+            OpenDockedMeshEditor(item, resolvedMesh, sourcePath, serializedEntryName);
+            return;
+        }
+
         var replacementFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
             title: $"Select edited .glb / .gltf mesh for '{item.Name}' (PathID {item.PathID})",
             allowMultiple: false,
@@ -2254,6 +2262,14 @@ public partial class MainWindow
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
+        if (IsVisible)
+        {
+            Texture2D? resolvedTex = item.Asset as Texture2D
+                ?? await Task.Run(() => ResolveAssetForPreview(item)) as Texture2D;
+            OpenDockedTexture2DEditor(item, resolvedTex, sourcePath, serializedEntryName);
+            return;
+        }
+
         var replacementFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
             title: $"Select replacement image for Texture2D '{item.Name}' (PathID {item.PathID})",
             allowMultiple: false,
@@ -2411,6 +2427,19 @@ public partial class MainWindow
             if (typeTree != null && parsedValues != null)
             {
                 string scriptTitle = ResolveMonoBehaviourScriptTitle(resolvedMb, item, resolvedMb.assetsFile);
+                if (IsVisible)
+                {
+                    OpenDockedMonoBehaviourEditor(
+                        item,
+                        scriptTitle,
+                        typeTree,
+                        parsedValues,
+                        sourcePath,
+                        serializedEntryName,
+                        externalTypeTreeForBatch);
+                    return;
+                }
+
                 var editorVm = new ViewModels.MonoBehaviourEditorViewModel(
                     item.Name,
                     scriptTitle,
@@ -2418,40 +2447,8 @@ public partial class MainWindow
                     typeTree,
                     parsedValues);
                 var dialog = new MonoBehaviourEditorDialog(editorVm);
-
-                if (IsVisible)
-                {
-                    await dialog.ShowDialog(this);
-                }
-                else
-                {
-                    dialog.Show();
-                    return;
-                }
-
-                if (editorVm.Outcome == ViewModels.MonoBehaviourEditorDialogOutcome.Cancelled
-                    || editorVm.ConfirmedPatches == null
-                    || editorVm.ConfirmedPatches.Count == 0)
-                {
-                    return;
-                }
-
-                patches = editorVm.ConfirmedPatches;
-                if (editorVm.Outcome == ViewModels.MonoBehaviourEditorDialogOutcome.AddToBatchQueue)
-                {
-                    string mbSummary = string.Create(
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        $"{patches.Count} field patch(es)");
-                    await EnqueueBatchEditAndNotifyAsync(
-                        sourcePath,
-                        serializedEntryName,
-                        assetType: "MonoBehaviour",
-                        assetName: item.Name,
-                        pathId: item.PathID,
-                        summary: mbSummary,
-                        operation: new BatchMonoBehaviourEdit(serializedEntryName, item.PathID, patches, externalTypeTreeForBatch));
-                    return;
-                }
+                dialog.Show();
+                return;
             }
             else if (typeTree == null)
             {
