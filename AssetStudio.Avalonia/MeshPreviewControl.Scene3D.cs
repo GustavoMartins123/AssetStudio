@@ -13,6 +13,12 @@ namespace AssetStudio.Avalonia
     using Vector3 = OpenTK.Mathematics.Vector3;
     using Matrix4 = OpenTK.Mathematics.Matrix4;
 
+    public sealed record Scene3DLiveTransformOverride(
+        string SourceFileName,
+        long GameObjectPathId,
+        System.Numerics.Matrix4x4 WorldMatrix,
+        bool IsActive);
+
     public partial class MeshPreviewControl
     {
         private const int SceneVertexFloatStride = 8; // 3 pos + 3 normal + 2 uv
@@ -465,6 +471,36 @@ void main()
             public int VertexVbo;
             public int ElementEbo;
             public int IndexCount;
+            public int WireframeEbo { get; init; }
+            public int WireframeIndexCount { get; init; }
+        }
+
+        internal static int[] BuildTriangleEdgeLineIndices(int[]? triangleIndices)
+        {
+            if (triangleIndices == null || triangleIndices.Length < 3)
+            {
+                return Array.Empty<int>();
+            }
+
+            int triCount = triangleIndices.Length / 3;
+            var lineIndices = new int[triCount * 6];
+            int dst = 0;
+            int limit = triCount * 3;
+            for (int i = 0; i < limit; i += 3)
+            {
+                int a = triangleIndices[i];
+                int b = triangleIndices[i + 1];
+                int c = triangleIndices[i + 2];
+                lineIndices[dst] = a;
+                lineIndices[dst + 1] = b;
+                lineIndices[dst + 2] = b;
+                lineIndices[dst + 3] = c;
+                lineIndices[dst + 4] = c;
+                lineIndices[dst + 5] = a;
+                dst += 6;
+            }
+
+            return lineIndices;
         }
 
         private readonly struct PendingScene3DMeshUpload
@@ -530,6 +566,7 @@ void main()
         private int[]? sceneGpuTextureIds;
         private bool[]? sceneGpuTextureHasAlpha;
         private MaterialLivePreviewOverride? activeSceneLiveMaterialOverride;
+        private Scene3DLiveTransformOverride? activeSceneLiveTransformOverride;
         private MaterialLiveTexturePayload? uploadedLiveBasePayload;
         private MaterialLiveTexturePayload? uploadedLiveNormalPayload;
         private MaterialLiveTexturePayload? uploadedLiveMaskPayload;
@@ -656,6 +693,115 @@ void main()
 
         public void ClearScene3DLiveMaterialOverrides()
             => ApplyScene3DLiveMaterialOverride(null);
+
+        public void ApplyScene3DLiveTransformOverride(Scene3DLiveTransformOverride? transformOverride)
+        {
+            lock (scene3DUploadLock)
+            {
+                activeSceneLiveTransformOverride = transformOverride;
+            }
+
+            RequestNextFrameRendering();
+        }
+
+        public void ClearScene3DLiveTransformOverrides()
+            => ApplyScene3DLiveTransformOverride(null);
+
+        internal static bool MatchesSceneItemTransformOverride(
+            Scene3DRenderItem? item,
+            Scene3DLiveTransformOverride? transformOverride)
+        {
+            if (item == null || transformOverride == null || transformOverride.GameObjectPathId == 0)
+            {
+                return false;
+            }
+
+            if (item.GameObjectPathId != transformOverride.GameObjectPathId)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(transformOverride.SourceFileName)
+                || string.IsNullOrWhiteSpace(item.SourceFileName))
+            {
+                return true;
+            }
+
+            return string.Equals(
+                GetFileNameCrossPlatform(item.SourceFileName),
+                GetFileNameCrossPlatform(transformOverride.SourceFileName),
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static void ComputeEffectiveWorldBounds(
+            Scene3DRenderItem item,
+            Scene3DPreviewSnapshot? snapshot,
+            Scene3DLiveTransformOverride? transformOverride,
+            out System.Numerics.Matrix4x4 effectiveWorldMatrix,
+            out System.Numerics.Vector3 effectiveWorldMin,
+            out System.Numerics.Vector3 effectiveWorldMax,
+            out bool effectiveIsActive)
+        {
+            if (!MatchesSceneItemTransformOverride(item, transformOverride))
+            {
+                effectiveWorldMatrix = item.WorldMatrix;
+                effectiveWorldMin = item.WorldMin;
+                effectiveWorldMax = item.WorldMax;
+                effectiveIsActive = item.IsActive;
+                return;
+            }
+
+            effectiveWorldMatrix = transformOverride!.WorldMatrix;
+            effectiveIsActive = transformOverride.IsActive;
+
+            if (snapshot != null
+                && (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
+                && (snapshot.UniqueMeshes[item.MeshIndex].LocalMax - snapshot.UniqueMeshes[item.MeshIndex].LocalMin).LengthSquared() > 1e-10f)
+            {
+                var uMesh = snapshot.UniqueMeshes[item.MeshIndex];
+                Scene3DSceneBuilder.TransformAabb(uMesh.LocalMin, uMesh.LocalMax, effectiveWorldMatrix, out effectiveWorldMin, out effectiveWorldMax);
+                return;
+            }
+
+            if (System.Numerics.Matrix4x4.Invert(item.WorldMatrix, out var invOld))
+            {
+                var deltaMatrix = invOld * effectiveWorldMatrix;
+                Scene3DSceneBuilder.TransformAabb(item.WorldMin, item.WorldMax, deltaMatrix, out effectiveWorldMin, out effectiveWorldMax);
+                return;
+            }
+
+            var translationDelta = effectiveWorldMatrix.Translation - item.WorldMatrix.Translation;
+            effectiveWorldMin = item.WorldMin + translationDelta;
+            effectiveWorldMax = item.WorldMax + translationDelta;
+        }
+
+        private static bool PassesFilterWithOverride(Scene3DRenderItem item, Scene3DFilterOptions filters, bool effectiveIsActive)
+        {
+            if (!effectiveIsActive && !filters.ShowInactiveObjects) return false;
+            if (item.IsCollider)
+            {
+                if (!filters.ShowColliders) return false;
+                if (item.IsTrigger && !filters.ShowTriggers) return false;
+            }
+            else if (!filters.ShowRenderers)
+            {
+                return false;
+            }
+
+            if (filters.VisibleLayers != null && !filters.VisibleLayers.Contains(item.Layer))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static string GetFileNameCrossPlatform(string path)
+        {
+            var trimmed = path.Trim();
+            int lastSlash = trimmed.LastIndexOfAny(new[] { '/', '\\' });
+            return lastSlash >= 0 ? trimmed.Substring(lastSlash + 1) : trimmed;
+        }
 
         internal void SuspendScene3DForHiddenTab()
         {
@@ -960,6 +1106,7 @@ void main()
                 pendingScene3DTextureUploads.Clear();
                 pendingResetSceneTextures = true;
                 activeSceneLiveMaterialOverride = null;
+                activeSceneLiveTransformOverride = null;
                 pendingLiveOverrideGpuSync = false;
             }
 
@@ -1063,6 +1210,7 @@ void main()
                 pendingResetSceneMeshes = true;
                 pendingResetSceneTextures = true;
                 activeSceneLiveMaterialOverride = null;
+                activeSceneLiveTransformOverride = null;
                 pendingLiveOverrideGpuSync = false;
 
                 if (initialInlineMeshes != null && initialInlineMeshes.Count > 0)
@@ -1153,6 +1301,7 @@ void main()
                 if (!preserveCamera)
                 {
                     activeSceneLiveMaterialOverride = null;
+                    activeSceneLiveTransformOverride = null;
                     pendingLiveOverrideGpuSync = false;
                 }
                 else if (activeSceneLiveMaterialOverride != null)
@@ -1455,6 +1604,7 @@ void main()
                 pendingResetSceneTextures = false;
                 pendingScene3DTextureUploads.Clear();
                 activeSceneLiveMaterialOverride = null;
+                activeSceneLiveTransformOverride = null;
                 pendingLiveOverrideGpuSync = false;
                 pendingCleanupScene3DGpuResources = true;
             }
@@ -1500,6 +1650,7 @@ void main()
                     if (m.Vao != 0) GL.DeleteVertexArray(m.Vao);
                     if (m.VertexVbo != 0) GL.DeleteBuffer(m.VertexVbo);
                     if (m.ElementEbo != 0) GL.DeleteBuffer(m.ElementEbo);
+                    if (m.WireframeEbo != 0) GL.DeleteBuffer(m.WireframeEbo);
                 }
                 sceneUniqueGpuMeshes = null;
             }
@@ -1952,6 +2103,7 @@ void main()
                 if (existing.Vao != 0) GL.DeleteVertexArray(existing.Vao);
                 if (existing.VertexVbo != 0) GL.DeleteBuffer(existing.VertexVbo);
                 if (existing.ElementEbo != 0) GL.DeleteBuffer(existing.ElementEbo);
+                if (existing.WireframeEbo != 0) GL.DeleteBuffer(existing.WireframeEbo);
             }
 
             sceneOccluderMeshes![meshIndex] = occluderMesh;
@@ -1972,6 +2124,21 @@ void main()
             int ebo = GL.GenBuffer();
             GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
             GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(indices.Length * sizeof(int)), indices, BufferUsageHint.StaticDraw);
+
+            int wireframeEbo = 0;
+            int wireframeIndexCount = 0;
+            if (isGles && indices.Length >= 3)
+            {
+                var lineIndices = BuildTriangleEdgeLineIndices(indices);
+                if (lineIndices.Length >= 2)
+                {
+                    wireframeEbo = GL.GenBuffer();
+                    GL.BindBuffer(BufferTarget.ElementArrayBuffer, wireframeEbo);
+                    GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(lineIndices.Length * sizeof(int)), lineIndices, BufferUsageHint.StaticDraw);
+                    wireframeIndexCount = lineIndices.Length;
+                    GL.BindBuffer(BufferTarget.ElementArrayBuffer, ebo);
+                }
+            }
 
             // Enable per-instance attribute slots (4..11) on this VAO with divisor = 1
             GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
@@ -2000,7 +2167,9 @@ void main()
                 Vao = meshVao,
                 VertexVbo = vbo,
                 ElementEbo = ebo,
-                IndexCount = indices.Length
+                IndexCount = indices.Length,
+                WireframeEbo = wireframeEbo,
+                WireframeIndexCount = wireframeIndexCount
             };
         }
 
@@ -2062,6 +2231,14 @@ void main()
             int culledOcclusion = 0;
             int culledFilter = 0;
 
+            MaterialLivePreviewOverride? liveOverride;
+            Scene3DLiveTransformOverride? transformOverride;
+            lock (scene3DUploadLock)
+            {
+                liveOverride = activeSceneLiveMaterialOverride;
+                transformOverride = activeSceneLiveTransformOverride;
+            }
+
             for (int i = 0; i < items.Count; i++)
             {
                 var item = items[i];
@@ -2071,13 +2248,28 @@ void main()
                     continue;
                 }
 
-                if (filters != null && !Scene3DSceneBuilder.PassesFilter(item, filters))
+                bool hasTransformOverride = transformOverride != null && MatchesSceneItemTransformOverride(item, transformOverride);
+                System.Numerics.Vector3 effectiveMin = item.WorldMin;
+                System.Numerics.Vector3 effectiveMax = item.WorldMax;
+                bool effectiveIsActive = item.IsActive;
+                if (hasTransformOverride)
                 {
-                    culledFilter++;
-                    continue;
+                    ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out _, out effectiveMin, out effectiveMax, out effectiveIsActive);
                 }
 
-                if (frustum.HasValue && !frustum.Value.IntersectsAabb(item.WorldMin, item.WorldMax))
+                if (filters != null)
+                {
+                    bool passes = hasTransformOverride
+                        ? PassesFilterWithOverride(item, filters, effectiveIsActive)
+                        : Scene3DSceneBuilder.PassesFilter(item, filters);
+                    if (!passes)
+                    {
+                        culledFilter++;
+                        continue;
+                    }
+                }
+
+                if (frustum.HasValue && !frustum.Value.IntersectsAabb(effectiveMin, effectiveMax))
                 {
                     culledFrustum++;
                     continue;
@@ -2107,20 +2299,18 @@ void main()
                     _ => fallbackOriginalIdx
                 };
 
-            MaterialLivePreviewOverride? liveOverride;
-            lock (scene3DUploadLock)
-            {
-                liveOverride = activeSceneLiveMaterialOverride;
-            }
-
             for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
             {
                 var item = sceneFrustumVisibleScratch[i];
-                if (runOcclusion && sceneOcclusionCuller.IsOccluded(item, enableSmallFeatureCulling: true))
+                bool hasTransformOverride = transformOverride != null && MatchesSceneItemTransformOverride(item, transformOverride);
+                if (runOcclusion && !hasTransformOverride && sceneOcclusionCuller.IsOccluded(item, enableSmallFeatureCulling: true))
                 {
                     culledOcclusion++;
                     continue;
                 }
+
+                var effectiveWorldMatrix = hasTransformOverride ? transformOverride!.WorldMatrix : item.WorldMatrix;
+                bool effectiveIsActive = hasTransformOverride ? transformOverride!.IsActive : item.IsActive;
 
                 bool isLiveOverridden = !item.IsCollider
                     && liveOverride != null
@@ -2196,7 +2386,7 @@ void main()
                             && gpuTexAlpha != null
                             && effectiveTexIdx < gpuTexAlpha.Length
                             && gpuTexAlpha[effectiveTexIdx]));
-                bool isOverlay = item.IsCollider || !item.IsActive || effectiveAlphaMode == 2 || effectiveTintW < 0.95f;
+                bool isOverlay = item.IsCollider || !effectiveIsActive || effectiveAlphaMode == 2 || effectiveTintW < 0.95f;
 
                 Dictionary<SceneBatchKey, List<Scene3DRenderItem>> targetMap;
                 if (isOverlay)
@@ -2211,7 +2401,7 @@ void main()
                         && effectiveAlphaMode == 0
                         && !preserveAlpha
                         && !texHasAlpha
-                        && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(item.WorldMatrix) >= 0f;
+                        && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(effectiveWorldMatrix) >= 0f;
                     targetMap = canBackfaceCull ? sceneOpaqueCullableBuckets : sceneOpaqueDoubleSidedBuckets;
                     visibleOpaque++;
                 }
@@ -2258,9 +2448,9 @@ void main()
             }
 
             int writeCursor = 0;
-            PackBucketsToSpans(sceneOpaqueCullableBuckets, sceneOpaqueCullableSpansScratch, activeCamPos, liveOverride, singleAssetTints, ref writeCursor);
-            PackBucketsToSpans(sceneOpaqueDoubleSidedBuckets, sceneOpaqueDoubleSidedSpansScratch, activeCamPos, liveOverride, singleAssetTints, ref writeCursor);
-            PackBucketsToSpans(sceneOverlayBuckets, sceneOverlaySpansScratch, activeCamPos, liveOverride, singleAssetTints, ref writeCursor);
+            PackBucketsToSpans(sceneOpaqueCullableBuckets, sceneOpaqueCullableSpansScratch, snapshot, activeCamPos, liveOverride, transformOverride, singleAssetTints, ref writeCursor);
+            PackBucketsToSpans(sceneOpaqueDoubleSidedBuckets, sceneOpaqueDoubleSidedSpansScratch, snapshot, activeCamPos, liveOverride, transformOverride, singleAssetTints, ref writeCursor);
+            PackBucketsToSpans(sceneOverlayBuckets, sceneOverlaySpansScratch, snapshot, activeCamPos, liveOverride, transformOverride, singleAssetTints, ref writeCursor);
 
             // Sort opaque spans front-to-back to maximize GPU Early-Z rejection, overlays back-to-front for blending
             if (sceneOpaqueCullableSpansScratch.Count > 1)
@@ -2471,20 +2661,33 @@ void main()
                 }
             }
 
-            void DrawAllSceneSpans()
+            void DrawAllSceneSpans(bool drawLines = false, bool pushSolidDepthForWireOverlay = false)
             {
                 // 1) Solid single-sided positive-determinant opaque pass (front-to-back + hardware backface culling)
                 GL.DepthMask(true);
+                if (pushSolidDepthForWireOverlay)
+                {
+                    GL.Enable(EnableCap.PolygonOffsetFill);
+                    GL.PolygonOffset(1.0f, 1.0f);
+                }
+
                 if (sceneOpaqueCullableSpansScratch.Count > 0)
                 {
-                    GL.Enable(EnableCap.CullFace);
-                    GL.CullFace(CullFaceMode.Back);
-                    GL.FrontFace(FrontFaceDirection.Ccw);
+                    if (!drawLines)
+                    {
+                        GL.Enable(EnableCap.CullFace);
+                        GL.CullFace(CullFaceMode.Back);
+                        GL.FrontFace(FrontFaceDirection.Ccw);
+                    }
+                    else
+                    {
+                        GL.Disable(EnableCap.CullFace);
+                    }
                     for (int i = 0; i < sceneOpaqueCullableSpansScratch.Count; i++)
                     {
                         var span = sceneOpaqueCullableSpansScratch[i];
                         BindBatchMaterialState(span.Key);
-                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
+                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count, drawLines);
                     }
                 }
 
@@ -2496,66 +2699,112 @@ void main()
                     {
                         var span = sceneOpaqueDoubleSidedSpansScratch[i];
                         BindBatchMaterialState(span.Key);
-                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
+                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count, drawLines);
                     }
+                }
+
+                if (pushSolidDepthForWireOverlay)
+                {
+                    GL.Disable(EnableCap.PolygonOffsetFill);
                 }
 
                 // 3) Translucent colliders / inactive overlays pass
                 if (sceneOverlaySpansScratch.Count > 0)
                 {
                     GL.DepthMask(false);
-                    GL.Enable(EnableCap.PolygonOffsetFill);
-                    GL.PolygonOffset(-1.5f, -1.5f);
+                    if (!drawLines)
+                    {
+                        GL.Enable(EnableCap.PolygonOffsetFill);
+                        GL.PolygonOffset(pushSolidDepthForWireOverlay ? 0.5f : -1.5f, pushSolidDepthForWireOverlay ? 0.5f : -1.5f);
+                    }
                     for (int i = 0; i < sceneOverlaySpansScratch.Count; i++)
                     {
                         var span = sceneOverlaySpansScratch[i];
                         BindBatchMaterialState(span.Key);
-                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count);
+                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count, drawLines);
                     }
-                    GL.Disable(EnableCap.PolygonOffsetFill);
+                    if (!drawLines)
+                    {
+                        GL.Disable(EnableCap.PolygonOffsetFill);
+                    }
                     GL.DepthMask(true);
                 }
             }
 
-            bool wireframePolygonMode = primaryDisplayMode == Scene3DDisplayMode.Wireframe && !isGles;
-            bool overlayWireframePass = isUnifiedSingle && wireFrameMode == 2 && !isGles;
-            if (wireframePolygonMode)
-            {
-                GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Line);
-            }
+            bool isWireframeOnly = primaryDisplayMode == Scene3DDisplayMode.Wireframe;
+            bool isOverlayWireframe = isUnifiedSingle && wireFrameMode == 2 && !isWireframeOnly;
 
-            try
+            if (!isGles)
             {
-                DrawAllSceneSpans();
-
-                if (overlayWireframePass)
+                if (isWireframeOnly)
                 {
-                    if (usePbrShader && uniformScenePbrDisplayMode >= 0)
-                    {
-                        GL.Uniform1(uniformScenePbrDisplayMode, (int)Scene3DDisplayMode.Wireframe);
-                    }
-                    GL.Enable(EnableCap.PolygonOffsetLine);
-                    GL.PolygonOffset(-1.0f, -1.0f);
                     GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Line);
-                    DrawAllSceneSpans();
+                }
+
+                try
+                {
+                    DrawAllSceneSpans(drawLines: false, pushSolidDepthForWireOverlay: isOverlayWireframe);
+
+                    if (isOverlayWireframe)
+                    {
+                        if (usePbrShader && uniformScenePbrDisplayMode >= 0)
+                        {
+                            GL.Uniform1(uniformScenePbrDisplayMode, (int)Scene3DDisplayMode.Wireframe);
+                        }
+                        GL.Enable(EnableCap.PolygonOffsetLine);
+                        GL.PolygonOffset(-1.0f, -1.0f);
+                        GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Line);
+                        DrawAllSceneSpans(drawLines: false);
+                    }
+                }
+                finally
+                {
+                    if (isOverlayWireframe)
+                    {
+                        GL.Disable(EnableCap.PolygonOffsetLine);
+                        GL.Disable(EnableCap.PolygonOffsetFill);
+                    }
+                    if (isWireframeOnly || isOverlayWireframe)
+                    {
+                        GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Fill);
+                    }
                 }
             }
-            finally
+            else
             {
-                if (overlayWireframePass)
+                try
                 {
-                    GL.Disable(EnableCap.PolygonOffsetLine);
+                    if (isWireframeOnly)
+                    {
+                        DrawAllSceneSpans(drawLines: true);
+                    }
+                    else if (isOverlayWireframe)
+                    {
+                        DrawAllSceneSpans(drawLines: false, pushSolidDepthForWireOverlay: true);
+                        if (usePbrShader && uniformScenePbrDisplayMode >= 0)
+                        {
+                            GL.Uniform1(uniformScenePbrDisplayMode, (int)Scene3DDisplayMode.Wireframe);
+                        }
+                        DrawAllSceneSpans(drawLines: true);
+                    }
+                    else
+                    {
+                        DrawAllSceneSpans(drawLines: false);
+                    }
                 }
-                if (wireframePolygonMode || overlayWireframePass)
+                finally
                 {
-                    GL.PolygonMode(MaterialFace.FrontAndBack, PolygonMode.Fill);
+                    if (isOverlayWireframe)
+                    {
+                        GL.Disable(EnableCap.PolygonOffsetFill);
+                    }
                 }
             }
 
             // 4) Selection highlight wireframe bounding box for currently picked 3D object
             if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
             {
-                RenderSelectedScene3DHighlight(items[scene3DSelectedItemIndex], ref glView, ref glProj);
+                RenderSelectedScene3DHighlight(items[scene3DSelectedItemIndex], snapshot, transformOverride, ref glView, ref glProj);
             }
 
             GL.Disable(EnableCap.CullFace);
@@ -2567,15 +2816,19 @@ void main()
             GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
         }
 
-        private void RenderSelectedScene3DHighlight(Scene3DRenderItem selectedItem, ref Matrix4 glView, ref Matrix4 glProj)
+        private void RenderSelectedScene3DHighlight(
+            Scene3DRenderItem selectedItem,
+            Scene3DPreviewSnapshot? snapshot,
+            Scene3DLiveTransformOverride? transformOverride,
+            ref Matrix4 glView,
+            ref Matrix4 glProj)
         {
             if (pgmYellowID == 0)
             {
                 return;
             }
 
-            var min = selectedItem.WorldMin;
-            var max = selectedItem.WorldMax;
+            ComputeEffectiveWorldBounds(selectedItem, snapshot, transformOverride, out _, out var min, out var max, out _);
             var pad = System.Numerics.Vector3.Max(new System.Numerics.Vector3(0.01f), (max - min) * 0.01f);
             min -= pad;
             max += pad;
@@ -2639,8 +2892,10 @@ void main()
         private void PackBucketsToSpans(
             Dictionary<SceneBatchKey, List<Scene3DRenderItem>> buckets,
             List<SceneDrawSpan> dstSpans,
+            Scene3DPreviewSnapshot? snapshot,
             System.Numerics.Vector3 cameraPos,
             MaterialLivePreviewOverride? liveOverride,
+            Scene3DLiveTransformOverride? transformOverride,
             OpenTK.Mathematics.Vector4[]? singleAssetTints,
             ref int writeCursor)
         {
@@ -2654,10 +2909,11 @@ void main()
                 for (int k = 0; k < bucket.Count; k++)
                 {
                     var item = bucket[k];
-                    WriteInstanceToBuffer(item, liveOverride, singleAssetTints, sceneInstanceScratch, writeCursor * InstanceFloatStride);
+                    ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out var effectiveWorld, out var effectiveMin, out var effectiveMax, out var effectiveIsActive);
+                    WriteInstanceToBuffer(item, effectiveWorld, effectiveIsActive, liveOverride, singleAssetTints, sceneInstanceScratch, writeCursor * InstanceFloatStride);
                     writeCursor++;
 
-                    var closest = System.Numerics.Vector3.Clamp(cameraPos, item.WorldMin, item.WorldMax);
+                    var closest = System.Numerics.Vector3.Clamp(cameraPos, effectiveMin, effectiveMax);
                     float dSq = System.Numerics.Vector3.DistanceSquared(cameraPos, closest);
                     if (dSq < minDistSq) minDistSq = dSq;
                 }
@@ -2665,43 +2921,64 @@ void main()
             }
         }
 
-        private void DrawInstancedMeshSpan(SceneUniqueGpuMesh gpuMesh, int baseInstance, int instanceCount)
+        private void DrawInstancedMeshSpan(SceneUniqueGpuMesh gpuMesh, int baseInstance, int instanceCount, bool drawLines = false)
         {
             GL.BindVertexArray(gpuMesh.Vao);
-            if (supportsBaseInstanceDraw)
+            bool useWireframeLines = drawLines && gpuMesh.WireframeEbo != 0 && gpuMesh.WireframeIndexCount >= 2;
+            PrimitiveType primitiveType = useWireframeLines ? PrimitiveType.Lines : PrimitiveType.Triangles;
+            int drawCount = useWireframeLines ? gpuMesh.WireframeIndexCount : gpuMesh.IndexCount;
+
+            if (useWireframeLines)
             {
-                GL.DrawElementsInstancedBaseInstance(
-                    PrimitiveType.Triangles,
-                    gpuMesh.IndexCount,
-                    DrawElementsType.UnsignedInt,
-                    IntPtr.Zero,
-                    instanceCount,
-                    baseInstance);
-                return;
+                GL.BindBuffer(BufferTarget.ElementArrayBuffer, gpuMesh.WireframeEbo);
             }
 
-            GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
-            IntPtr baseByteOffset = (IntPtr)(baseInstance * InstanceByteStride);
-            GL.VertexAttribPointer(4, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 0);
-            GL.VertexAttribPointer(5, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 16);
-            GL.VertexAttribPointer(6, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 32);
-            GL.VertexAttribPointer(7, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 48);
-            GL.VertexAttribPointer(8, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 64);
-            GL.VertexAttribPointer(9, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 80);
-            GL.VertexAttribPointer(10, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 96);
-            GL.VertexAttribPointer(11, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 112);
+            try
+            {
+                if (supportsBaseInstanceDraw)
+                {
+                    GL.DrawElementsInstancedBaseInstance(
+                        primitiveType,
+                        drawCount,
+                        DrawElementsType.UnsignedInt,
+                        IntPtr.Zero,
+                        instanceCount,
+                        baseInstance);
+                    return;
+                }
 
-            GL.DrawElementsInstanced(PrimitiveType.Triangles, gpuMesh.IndexCount, DrawElementsType.UnsignedInt, IntPtr.Zero, instanceCount);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
+                IntPtr baseByteOffset = (IntPtr)(baseInstance * InstanceByteStride);
+                GL.VertexAttribPointer(4, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 0);
+                GL.VertexAttribPointer(5, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 16);
+                GL.VertexAttribPointer(6, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 32);
+                GL.VertexAttribPointer(7, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 48);
+                GL.VertexAttribPointer(8, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 64);
+                GL.VertexAttribPointer(9, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 80);
+                GL.VertexAttribPointer(10, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 96);
+                GL.VertexAttribPointer(11, 4, VertexAttribPointerType.Float, false, InstanceByteStride, baseByteOffset + 112);
+
+                GL.DrawElementsInstanced(primitiveType, drawCount, DrawElementsType.UnsignedInt, IntPtr.Zero, instanceCount);
+            }
+            finally
+            {
+                if (useWireframeLines)
+                {
+                    GL.BindBuffer(BufferTarget.ElementArrayBuffer, gpuMesh.ElementEbo);
+                }
+            }
         }
 
         private static void WriteInstanceToBuffer(
             Scene3DRenderItem item,
+            System.Numerics.Matrix4x4 effectiveWorldMatrix,
+            bool effectiveIsActive,
             MaterialLivePreviewOverride? liveOverride,
             OpenTK.Mathematics.Vector4[]? singleAssetTints,
             float[] dst,
             int offset)
         {
-            var m = item.WorldMatrix;
+            var m = effectiveWorldMatrix;
             // Row-vector System.Numerics.Matrix4x4 memory layout matches GLSL column-major mat4 directly
             dst[offset + 0] = m.M11; dst[offset + 1] = m.M12; dst[offset + 2] = m.M13; dst[offset + 3] = m.M14;
             dst[offset + 4] = m.M21; dst[offset + 5] = m.M22; dst[offset + 6] = m.M23; dst[offset + 7] = m.M24;
@@ -2721,6 +2998,10 @@ void main()
                     t.Y * tintOverride.Y,
                     t.Z * tintOverride.Z,
                     t.W * tintOverride.W);
+            }
+            if (!effectiveIsActive && item.IsActive)
+            {
+                t = new System.Numerics.Vector4(t.X, t.Y, t.Z, MathF.Min(t.W, 0.38f));
             }
             dst[offset + 16] = t.X;
             dst[offset + 17] = t.Y;

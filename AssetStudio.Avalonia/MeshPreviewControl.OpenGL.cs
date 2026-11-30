@@ -319,158 +319,126 @@ void main()
 	outputColor = vec4(texColor.rgb * materialTint.rgb * sqrt(lightColor), texColor.a * materialTint.a);
 }";
 
-        private const string vsPbrSource = @"
+        private const string vsSkinnedPbrSource = @"
 layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 normalDirection;
 layout(location = 3) in vec2 vertexTexCoord;
 uniform mat4 modelMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 projMatrix;
-out vec3 vViewPos;
-out vec3 vViewNormal;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
 out vec2 vTexCoord;
 void main()
 {
-	vec4 mvPos = viewMatrix * modelMatrix * vec4(vertexPosition, 1.0);
-	gl_Position = projMatrix * mvPos;
-	vViewPos = mvPos.xyz;
-	vec3 vn = mat3(viewMatrix) * mat3(modelMatrix) * normalDirection;
-	vViewNormal = length(vn) > 1e-5 ? normalize(vn) : vec3(0.0, 0.0, -1.0);
+	vec4 worldPos = modelMatrix * vec4(vertexPosition, 1.0);
+	gl_Position = projMatrix * viewMatrix * worldPos;
+	vWorldPos = worldPos.xyz;
+	mat3 m3 = mat3(modelMatrix);
+	float det = determinant(m3);
+	mat3 normalMat = abs(det) > 1e-8 ? transpose(inverse(m3)) : m3;
+	vec3 wn = normalMat * normalDirection;
+	vWorldNormal = length(wn) > 1e-5 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
 	vTexCoord = vec2(vertexTexCoord.x, 1.0 - vertexTexCoord.y);
 }";
 
-        private const string fsPbrSource = @"
-in vec3 vViewPos;
-in vec3 vViewNormal;
+        private const string fsSkinnedPbrSource = @"
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
 in vec2 vTexCoord;
-layout(location = 0) out vec4 outputColor;
-
-uniform sampler2D uBaseColorMap;
+uniform sampler2D uBaseMap;
 uniform sampler2D uNormalMap;
 uniform sampler2D uMaskMap;
-uniform sampler2D uOcclusionMap;
 uniform sampler2D uEmissionMap;
-
-uniform vec4 uBaseColorFactor;
+uniform vec4 uTint;
 uniform vec4 uUvScaleOffset;
-uniform vec3 uEmissionColor;
-uniform vec3 uSpecularColor;
-uniform vec2 uMetallicRemap;
-uniform vec2 uSmoothnessRemap;
-uniform vec2 uAoRemap;
-
 uniform float uMetallic;
 uniform float uRoughness;
-uniform float uSmoothness;
-uniform float uNormalScale;
-uniform float uOcclusionStrength;
 uniform float uAlphaCutoff;
-uniform float uClearCoat;
-uniform float uClearCoatRoughness;
-uniform float uTransmission;
-
-uniform int uAlphaMode;
-uniform int uWorkflowMode;
-uniform int uMaskPackingKind;
-uniform int uInvertRoughnessMap;
 uniform int uIsUnlit;
-uniform int uHasBaseColorMap;
-uniform int uHasNormalMap;
-uniform int uHasMaskMap;
-uniform int uHasOcclusionMap;
-uniform int uHasEmissionMap;
+uniform int uAlphaMode;
+uniform vec3 uEmissionColor;
+uniform int uHasTexture;
+uniform int uAlphaTest;
+uniform float uHasNormalMap;
+uniform float uNormalScale;
+uniform float uHasMaskMap;
+uniform int uMaskPackingKind;
+uniform float uHasEmissionMap;
+uniform float uIsDoubleSided;
+uniform float uIsToon;
+uniform vec3 uCameraPos;
+layout(location = 0) out vec4 outputColor;
 
-const float PI = 3.14159265359;
+const float SKINNED_PI = 3.14159265359;
 
-vec3 srgbToLinear(vec3 c)
+vec3 skinnedSrgbToLinear(vec3 c)
 {
 	return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
-vec3 linearToSrgb(vec3 c)
+vec3 skinnedLinearToSrgb(vec3 c)
 {
 	return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
 }
 
-vec3 acesToneMap(vec3 x)
+vec3 skinnedAcesToneMap(vec3 x)
 {
 	return clamp((x * (2.51 * x + 0.03)) / max(x * (2.43 * x + 0.59) + 0.14, vec3(1e-5)), 0.0, 1.0);
 }
 
-float distributionGgx(float ndoth, float roughness)
+vec3 skinnedPerturbNormal(vec3 N, vec3 worldPos, vec2 uv, vec3 mapN)
 {
-	float a = roughness * roughness;
-	float a2 = a * a;
-	float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-	return a2 / max(PI * denom * denom, 1e-6);
-}
-
-float geometrySchlickGgx(float ndotx, float k)
-{
-	return ndotx / max(ndotx * (1.0 - k) + k, 1e-5);
-}
-
-float geometrySmith(float ndotv, float ndotl, float roughness)
-{
-	float r = roughness + 1.0;
-	float k = (r * r) * 0.125;
-	return geometrySchlickGgx(ndotv, k) * geometrySchlickGgx(ndotl, k);
-}
-
-vec3 fresnelSchlick(float cosTheta, vec3 f0)
-{
-	return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
-}
-
-vec3 perturbNormal(vec3 N, vec3 viewPos, vec2 uv, vec3 mapN)
-{
-	vec3 dp1 = dFdx(viewPos);
-	vec3 dp2 = dFdy(viewPos);
+	vec3 dp1 = dFdx(worldPos);
+	vec3 dp2 = dFdy(worldPos);
 	vec2 duv1 = dFdx(uv);
 	vec2 duv2 = dFdy(uv);
 	vec3 dp2perp = cross(dp2, N);
 	vec3 dp1perp = cross(N, dp1);
 	vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
 	vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-	float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
+	float maxLenSq = max(dot(T, T), dot(B, B));
+	if (maxLenSq < 1e-10)
+	{
+		return N;
+	}
+	float invmax = inversesqrt(maxLenSq);
 	mat3 TBN = mat3(T * invmax, B * invmax, N);
 	vec3 perturbed = TBN * mapN;
 	return length(perturbed) > 1e-5 ? normalize(perturbed) : N;
 }
 
-vec3 evalDirectLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 kdBase, vec3 f0, float roughness, float clearCoat, float clearCoatRoughness, bool isToon)
+float skinnedDistGgx(float ndoth, float roughness)
+{
+	float a = roughness * roughness;
+	float a2 = a * a;
+	float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+	return a2 / max(SKINNED_PI * d * d, 1e-6);
+}
+
+float skinnedGeomSmith(float ndotv, float ndotl, float roughness)
+{
+	float r = roughness + 1.0;
+	float k = (r * r) * 0.125;
+	float gv = ndotv / max(ndotv * (1.0 - k) + k, 1e-5);
+	float gl = ndotl / max(ndotl * (1.0 - k) + k, 1e-5);
+	return gv * gl;
+}
+
+vec3 skinnedEvalLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 kdBase, vec3 f0, float roughness)
 {
 	float ndotl = max(dot(N, L), 0.0);
-	if (ndotl <= 1e-5)
-	{
-		return vec3(0.0);
-	}
+	if (ndotl <= 1e-5) return vec3(0.0);
 	float ndotv = max(dot(N, V), 0.001);
 	vec3 H = normalize(V + L);
 	float ndoth = max(dot(N, H), 0.0);
 	float vdoth = max(dot(V, H), 0.0);
-
-	float D = distributionGgx(ndoth, roughness);
-	float G = geometrySmith(ndotv, ndotl, roughness);
-	vec3 F = fresnelSchlick(vdoth, f0);
-
+	float D = skinnedDistGgx(ndoth, roughness);
+	float G = skinnedGeomSmith(ndotv, ndotl, roughness);
+	vec3 F = f0 + (1.0 - f0) * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
 	vec3 spec = (D * G * F) / max(4.0 * ndotv * ndotl, 0.0001);
-	float diffTerm = isToon
-		? mix(0.18, 1.0, smoothstep(0.12, 0.22, ndotl) * 0.65 + smoothstep(0.52, 0.62, ndotl) * 0.35)
-		: ndotl;
-	vec3 diff = (vec3(1.0) - F) * kdBase / PI;
-	vec3 contrib = diff * radiance * diffTerm + spec * radiance * ndotl;
-
-	if (clearCoat > 0.001)
-	{
-		float dCc = distributionGgx(ndoth, clearCoatRoughness);
-		float gCc = geometrySmith(ndotv, ndotl, clearCoatRoughness);
-		float fCc = 0.04 + 0.96 * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
-		float specCc = clearCoat * (dCc * gCc * fCc) / max(4.0 * ndotv * ndotl, 0.0001);
-		contrib = contrib * (1.0 - clearCoat * fCc) + radiance * (specCc * ndotl);
-	}
-
-	return contrib;
+	vec3 diff = (vec3(1.0) - F) * kdBase / SKINNED_PI;
+	return (diff + spec) * radiance * ndotl;
 }
 
 void main()
@@ -479,151 +447,151 @@ void main()
 		vTexCoord.x * uUvScaleOffset.x + uUvScaleOffset.z,
 		1.0 - ((1.0 - vTexCoord.y) * uUvScaleOffset.y + uUvScaleOffset.w));
 
-	vec3 albedo = srgbToLinear(uBaseColorFactor.rgb);
-	float alpha = uBaseColorFactor.a;
-	if (uHasBaseColorMap == 1)
+	vec3 albedo = skinnedSrgbToLinear(uTint.rgb);
+	float alpha = uTint.a;
+	if (uHasTexture == 1)
 	{
-		vec4 baseSample = texture(uBaseColorMap, uv);
-		albedo *= srgbToLinear(baseSample.rgb);
-		alpha *= baseSample.a;
+		vec4 texColor = texture(uBaseMap, uv);
+		albedo *= skinnedSrgbToLinear(texColor.rgb);
+		alpha *= texColor.a;
 	}
+
+	float metallic = clamp(uMetallic, 0.0, 1.0);
+	float roughness = clamp(uRoughness, 0.04, 1.0);
+	float alphaCutoff = clamp(uAlphaCutoff, 0.02, 0.98);
 
 	float outAlpha = 1.0;
 	if (uAlphaMode == 1)
 	{
-		if (alpha < uAlphaCutoff)
+		if (alpha < alphaCutoff)
 		{
 			discard;
 		}
 		outAlpha = 1.0;
 	}
-	else if (uAlphaMode == 2)
+	else if (uAlphaTest == 1 && uAlphaMode == 0)
+	{
+		if (alpha < max(alphaCutoff, 0.35))
+		{
+			discard;
+		}
+		outAlpha = 1.0;
+	}
+	else if (uAlphaMode == 2 || uTint.a < 0.99)
 	{
 		outAlpha = clamp(alpha, 0.0, 1.0);
+		if (outAlpha < 0.02) discard;
 	}
 
 	vec3 emission = max(uEmissionColor, vec3(0.0));
-	if (uHasEmissionMap == 1)
+	if (uHasEmissionMap > 0.5)
 	{
-		emission *= srgbToLinear(texture(uEmissionMap, uv).rgb);
+		vec3 emTex = skinnedSrgbToLinear(texture(uEmissionMap, uv).rgb);
+		vec3 emScale = (emission.r + emission.g + emission.b) > 1e-4 ? emission : vec3(1.0);
+		emission = emScale * emTex;
 	}
 
-	if (uIsUnlit == 1 || uWorkflowMode == 3)
+	if (uIsUnlit == 1)
 	{
-		vec3 unlitLinear = albedo + emission;
-		vec3 unlitMapped = (unlitLinear.r > 1.0 || unlitLinear.g > 1.0 || unlitLinear.b > 1.0)
-			? acesToneMap(unlitLinear)
-			: clamp(unlitLinear, 0.0, 1.0);
-		outputColor = vec4(linearToSrgb(unlitMapped), outAlpha);
+		vec3 unlit = albedo + emission;
+		vec3 mappedUnlit = (unlit.r > 1.0 || unlit.g > 1.0 || unlit.b > 1.0) ? skinnedAcesToneMap(unlit) : clamp(unlit, 0.0, 1.0);
+		outputColor = vec4(skinnedLinearToSrgb(mappedUnlit), outAlpha);
 		return;
 	}
 
-	vec3 N = normalize(vViewNormal);
-	if (!gl_FrontFacing)
+	vec3 toCam = uCameraPos - vWorldPos;
+	vec3 V = length(toCam) > 1e-5 ? normalize(toCam) : vec3(0.0, 0.0, -1.0);
+
+	vec3 N = normalize(vWorldNormal);
+	if (uIsDoubleSided > 0.5 && dot(N, V) < 0.0)
 	{
 		N = -N;
 	}
 
-	if (uHasNormalMap == 1)
+	if (uHasNormalMap > 0.5)
 	{
 		vec4 ns = texture(uNormalMap, uv);
 		vec2 nxy = (ns.rg * 2.0 - 1.0) * uNormalScale;
 		float nz = sqrt(max(0.001, 1.0 - min(0.999, dot(nxy, nxy))));
-		N = perturbNormal(N, vViewPos, uv, normalize(vec3(nxy, nz)));
+		N = skinnedPerturbNormal(N, vWorldPos, uv, normalize(vec3(nxy, nz)));
 	}
 
-	float metallic = uMetallic;
-	float roughness = clamp(uRoughness, 0.04, 1.0);
 	float ao = 1.0;
-	vec3 specTint = srgbToLinear(uSpecularColor);
-
-	if (uHasMaskMap == 1 && uMaskPackingKind != 0)
+	if (uHasMaskMap > 0.5)
 	{
-		vec4 m = texture(uMaskMap, uv);
+		vec4 mask = texture(uMaskMap, uv);
 		if (uMaskPackingKind == 1)
 		{
-			metallic = clamp(m.r, 0.0, 1.0);
-			roughness = clamp(1.0 - clamp(m.a * uSmoothness, 0.0, 1.0), 0.04, 1.0);
+			metallic = clamp(mask.r, 0.0, 1.0);
+			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
 		}
 		else if (uMaskPackingKind == 2)
 		{
-			metallic = clamp(mix(uMetallicRemap.x, uMetallicRemap.y, m.r), 0.0, 1.0);
-			ao = clamp(mix(uAoRemap.x, uAoRemap.y, m.g), 0.0, 1.0);
-			float smHdrp = clamp(mix(uSmoothnessRemap.x, uSmoothnessRemap.y, m.a), 0.0, 1.0);
-			roughness = clamp(1.0 - smHdrp, 0.04, 1.0);
+			metallic = clamp(mask.r, 0.0, 1.0);
+			ao = clamp(mask.g, 0.0, 1.0);
+			roughness = clamp(1.0 - mask.a, 0.04, 1.0);
 		}
 		else if (uMaskPackingKind == 3)
 		{
-			specTint = srgbToLinear(m.rgb) * specTint;
-			metallic = 0.0;
-			roughness = clamp(1.0 - clamp(m.a * uSmoothness, 0.0, 1.0), 0.04, 1.0);
+			roughness = clamp(mask.g, 0.04, 1.0);
+			metallic = clamp(mask.b, 0.0, 1.0);
 		}
 		else if (uMaskPackingKind == 4)
 		{
-			float rVal = uInvertRoughnessMap == 1 ? (1.0 - m.r) : m.r;
-			roughness = clamp(rVal, 0.04, 1.0);
-		}
-		else if (uMaskPackingKind == 5)
-		{
-			metallic = clamp(m.r, 0.0, 1.0);
+			ao = clamp(mask.g, 0.0, 1.0);
 		}
 	}
 
-	if (uHasOcclusionMap == 1)
-	{
-		ao *= texture(uOcclusionMap, uv).r;
-	}
-	ao = mix(1.0, clamp(ao, 0.0, 1.0), clamp(uOcclusionStrength, 0.0, 1.0));
+	vec3 keyDir = normalize(vec3(-0.42, 0.72, -0.55));
+	vec3 keyColor = vec3(2.35, 2.28, 2.15);
+	vec3 fillDir = normalize(vec3(0.65, 0.38, -0.45));
+	vec3 fillColor = vec3(0.68, 0.78, 0.94);
+	vec3 rimDir = normalize(vec3(0.25, 0.55, 0.78));
+	vec3 rimColor = vec3(0.55, 0.62, 0.75);
+	vec3 ambientBase = vec3(0.34, 0.36, 0.40);
 
-	vec3 f0;
-	vec3 kdBase;
-	if (uWorkflowMode == 2)
+	if (uIsToon > 0.5)
 	{
-		f0 = clamp(specTint, vec3(0.02), vec3(1.0));
-		float maxSpec = max(f0.r, max(f0.g, f0.b));
-		kdBase = albedo * (1.0 - maxSpec);
-	}
-	else
-	{
-		f0 = mix(vec3(0.04), albedo, metallic);
-		kdBase = albedo * (1.0 - metallic);
+		float ndotl = dot(N, keyDir);
+		float cel = smoothstep(0.02, 0.12, ndotl);
+		vec3 keyTint = clamp(keyColor * 0.52 + vec3(0.45), vec3(0.45), vec3(1.35));
+		vec3 shadowTint = clamp(ambientBase * 1.9 + fillColor * 0.25, vec3(0.42), vec3(0.88));
+		vec3 shadowAlbedo = albedo * shadowTint;
+		vec3 litColor = mix(shadowAlbedo, albedo * keyTint, cel);
+		float ndotvToon = max(dot(N, V), 0.0);
+		float rim = pow(clamp(1.0 - ndotvToon, 0.0, 1.0), 3.2) * smoothstep(0.0, 0.45, ndotl + 0.35) * 0.22;
+		vec3 toonHdr = litColor * ao + albedo * rim + emission;
+		outputColor = vec4(skinnedLinearToSrgb(skinnedAcesToneMap(toonHdr)), outAlpha);
+		return;
 	}
 
-	vec3 V = vec3(0.0, 0.0, -1.0);
-	bool isToon = (uWorkflowMode == 4);
-	float clearCoat = clamp(uClearCoat, 0.0, 1.0);
-	float clearCoatRoughness = clamp(uClearCoatRoughness, 0.04, 1.0);
+	vec3 f0 = mix(vec3(0.04), albedo, metallic);
+	vec3 kdBase = albedo * (1.0 - metallic);
 
-	vec3 direct = evalDirectLight(N, V, normalize(vec3(0.55, 0.65, -0.72)), vec3(2.8, 2.72, 2.55), kdBase, f0, roughness, clearCoat, clearCoatRoughness, isToon)
-		+ evalDirectLight(N, V, normalize(vec3(-0.65, -0.25, -0.55)), vec3(0.35, 0.42, 0.52), kdBase, f0, roughness, clearCoat, clearCoatRoughness, isToon)
-		+ evalDirectLight(N, V, normalize(vec3(-0.35, 0.55, 0.75)), vec3(0.70, 0.76, 0.90), kdBase, f0, roughness, clearCoat, clearCoatRoughness, isToon);
+	vec3 bounceDir = normalize(vec3(0.0, -1.0, 0.0));
+	vec3 bounceColor = ambientBase * 0.72;
+
+	vec3 direct = skinnedEvalLight(N, V, keyDir, keyColor, kdBase, f0, roughness)
+		+ skinnedEvalLight(N, V, fillDir, fillColor, kdBase, f0, roughness)
+		+ skinnedEvalLight(N, V, rimDir, rimColor, kdBase, f0, roughness)
+		+ skinnedEvalLight(N, V, bounceDir, bounceColor, kdBase, f0, roughness);
 
 	float ndotv = max(dot(N, V), 0.001);
 	float hemi = N.y * 0.5 + 0.5;
-	vec3 envDiff = mix(vec3(0.18, 0.16, 0.14), vec3(0.34, 0.42, 0.58), hemi);
+	vec3 envDiff = mix(ambientBase * 0.60, ambientBase * 1.28, hemi);
 	vec3 R = reflect(-V, N);
 	float reflHemi = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-	vec3 envSpec = mix(vec3(0.14, 0.15, 0.18), vec3(0.75, 0.84, 0.98), reflHemi) * mix(1.0, 0.35, roughness);
+	float smoothFactor = 1.0 - roughness;
+	vec3 envSpec = mix(ambientBase * 0.30, ambientBase * 1.55, reflHemi) * (smoothFactor * smoothFactor);
 	float fresnelPow = pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-	vec3 fIbl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * fresnelPow;
+	vec3 fIbl = f0 + (max(vec3(smoothFactor * 0.5), f0) - f0) * fresnelPow;
 	vec3 ambient = ((vec3(1.0) - fIbl) * kdBase * envDiff + fIbl * envSpec) * ao;
 
-	if (clearCoat > 0.001)
-	{
-		float fCc = 0.04 + 0.96 * fresnelPow;
-		vec3 ccEnv = mix(vec3(0.15), vec3(0.85, 0.92, 1.0), reflHemi) * mix(1.0, 0.3, clearCoatRoughness);
-		ambient += ccEnv * (clearCoat * fCc * ao);
-	}
-
-	if (uTransmission > 0.01)
-	{
-		vec3 transTint = mix(albedo, vec3(0.30, 0.45, 0.58), 0.35);
-		ambient = mix(ambient, transTint * envSpec + ambient * 0.5, uTransmission * 0.45);
-	}
-
 	vec3 hdr = ambient + direct + emission;
-	outputColor = vec4(linearToSrgb(acesToneMap(hdr)), outAlpha);
+	outputColor = vec4(skinnedLinearToSrgb(skinnedAcesToneMap(hdr)), outAlpha);
 }";
+
+        internal static string SkinnedPbrFragmentShaderSource => fsSkinnedPbrSource;
 
         private const int LocationPosition = 0;
         private const int LocationNormal = 1;
@@ -635,46 +603,37 @@ void main()
         private int pgmColorID;
         private int pgmBlackID;
         private int pgmTexID;
-        private int pgmPbrID;
+        private int pgmSkinnedPbrID;
         private int pgmGreenID;
         private int pgmYellowID;
         private int pgmRedID;
 
-        // PBR uniform locations
-        private int uniformModelMatrixPbr;
-        private int uniformViewMatrixPbr;
-        private int uniformProjMatrixPbr;
-        private int uniformPbrBaseColorMap;
-        private int uniformPbrNormalMap;
-        private int uniformPbrMaskMap;
-        private int uniformPbrOcclusionMap;
-        private int uniformPbrEmissionMap;
-        private int uniformPbrBaseColorFactor;
-        private int uniformPbrUvScaleOffset;
-        private int uniformPbrEmissionColor;
-        private int uniformPbrSpecularColor;
-        private int uniformPbrMetallicRemap;
-        private int uniformPbrSmoothnessRemap;
-        private int uniformPbrAoRemap;
-        private int uniformPbrMetallic;
-        private int uniformPbrRoughness;
-        private int uniformPbrSmoothness;
-        private int uniformPbrNormalScale;
-        private int uniformPbrOcclusionStrength;
-        private int uniformPbrAlphaCutoff;
-        private int uniformPbrClearCoat;
-        private int uniformPbrClearCoatRoughness;
-        private int uniformPbrTransmission;
-        private int uniformPbrAlphaMode;
-        private int uniformPbrWorkflowMode;
-        private int uniformPbrMaskPackingKind;
-        private int uniformPbrInvertRoughnessMap;
-        private int uniformPbrIsUnlit;
-        private int uniformPbrHasBaseColorMap;
-        private int uniformPbrHasNormalMap;
-        private int uniformPbrHasMaskMap;
-        private int uniformPbrHasOcclusionMap;
-        private int uniformPbrHasEmissionMap;
+        // Skinned PBR uniform locations (Avatar / AnimationClip)
+        private int uniformModelMatrixSkinnedPbr;
+        private int uniformViewMatrixSkinnedPbr;
+        private int uniformProjMatrixSkinnedPbr;
+        private int uniformSkinnedPbrCameraPos;
+        private int uniformSkinnedPbrBaseMap;
+        private int uniformSkinnedPbrNormalMap;
+        private int uniformSkinnedPbrMaskMap;
+        private int uniformSkinnedPbrEmissionMap;
+        private int uniformSkinnedPbrTint;
+        private int uniformSkinnedPbrUvScaleOffset;
+        private int uniformSkinnedPbrMetallic;
+        private int uniformSkinnedPbrRoughness;
+        private int uniformSkinnedPbrAlphaCutoff;
+        private int uniformSkinnedPbrIsUnlit;
+        private int uniformSkinnedPbrAlphaMode;
+        private int uniformSkinnedPbrEmissionColor;
+        private int uniformSkinnedPbrHasTexture;
+        private int uniformSkinnedPbrAlphaTest;
+        private int uniformSkinnedPbrHasNormalMap;
+        private int uniformSkinnedPbrNormalScale;
+        private int uniformSkinnedPbrHasMaskMap;
+        private int uniformSkinnedPbrMaskPackingKind;
+        private int uniformSkinnedPbrHasEmissionMap;
+        private int uniformSkinnedPbrIsDoubleSided;
+        private int uniformSkinnedPbrIsToon;
 
         // Uniform locations
         private int uniformModelMatrix;
@@ -762,45 +721,36 @@ void main()
 
                 try
                 {
-                    pgmPbrID = CreateShaderProgram(glslVersion, precision, vsPbrSource, fsPbrSource, nameof(pgmPbrID));
-                    uniformModelMatrixPbr = GL.GetUniformLocation(pgmPbrID, "modelMatrix");
-                    uniformViewMatrixPbr = GL.GetUniformLocation(pgmPbrID, "viewMatrix");
-                    uniformProjMatrixPbr = GL.GetUniformLocation(pgmPbrID, "projMatrix");
-                    uniformPbrBaseColorMap = GL.GetUniformLocation(pgmPbrID, "uBaseColorMap");
-                    uniformPbrNormalMap = GL.GetUniformLocation(pgmPbrID, "uNormalMap");
-                    uniformPbrMaskMap = GL.GetUniformLocation(pgmPbrID, "uMaskMap");
-                    uniformPbrOcclusionMap = GL.GetUniformLocation(pgmPbrID, "uOcclusionMap");
-                    uniformPbrEmissionMap = GL.GetUniformLocation(pgmPbrID, "uEmissionMap");
-                    uniformPbrBaseColorFactor = GL.GetUniformLocation(pgmPbrID, "uBaseColorFactor");
-                    uniformPbrUvScaleOffset = GL.GetUniformLocation(pgmPbrID, "uUvScaleOffset");
-                    uniformPbrEmissionColor = GL.GetUniformLocation(pgmPbrID, "uEmissionColor");
-                    uniformPbrSpecularColor = GL.GetUniformLocation(pgmPbrID, "uSpecularColor");
-                    uniformPbrMetallicRemap = GL.GetUniformLocation(pgmPbrID, "uMetallicRemap");
-                    uniformPbrSmoothnessRemap = GL.GetUniformLocation(pgmPbrID, "uSmoothnessRemap");
-                    uniformPbrAoRemap = GL.GetUniformLocation(pgmPbrID, "uAoRemap");
-                    uniformPbrMetallic = GL.GetUniformLocation(pgmPbrID, "uMetallic");
-                    uniformPbrRoughness = GL.GetUniformLocation(pgmPbrID, "uRoughness");
-                    uniformPbrSmoothness = GL.GetUniformLocation(pgmPbrID, "uSmoothness");
-                    uniformPbrNormalScale = GL.GetUniformLocation(pgmPbrID, "uNormalScale");
-                    uniformPbrOcclusionStrength = GL.GetUniformLocation(pgmPbrID, "uOcclusionStrength");
-                    uniformPbrAlphaCutoff = GL.GetUniformLocation(pgmPbrID, "uAlphaCutoff");
-                    uniformPbrClearCoat = GL.GetUniformLocation(pgmPbrID, "uClearCoat");
-                    uniformPbrClearCoatRoughness = GL.GetUniformLocation(pgmPbrID, "uClearCoatRoughness");
-                    uniformPbrTransmission = GL.GetUniformLocation(pgmPbrID, "uTransmission");
-                    uniformPbrAlphaMode = GL.GetUniformLocation(pgmPbrID, "uAlphaMode");
-                    uniformPbrWorkflowMode = GL.GetUniformLocation(pgmPbrID, "uWorkflowMode");
-                    uniformPbrMaskPackingKind = GL.GetUniformLocation(pgmPbrID, "uMaskPackingKind");
-                    uniformPbrInvertRoughnessMap = GL.GetUniformLocation(pgmPbrID, "uInvertRoughnessMap");
-                    uniformPbrIsUnlit = GL.GetUniformLocation(pgmPbrID, "uIsUnlit");
-                    uniformPbrHasBaseColorMap = GL.GetUniformLocation(pgmPbrID, "uHasBaseColorMap");
-                    uniformPbrHasNormalMap = GL.GetUniformLocation(pgmPbrID, "uHasNormalMap");
-                    uniformPbrHasMaskMap = GL.GetUniformLocation(pgmPbrID, "uHasMaskMap");
-                    uniformPbrHasOcclusionMap = GL.GetUniformLocation(pgmPbrID, "uHasOcclusionMap");
-                    uniformPbrHasEmissionMap = GL.GetUniformLocation(pgmPbrID, "uHasEmissionMap");
+                    pgmSkinnedPbrID = CreateShaderProgram(glslVersion, precision, vsSkinnedPbrSource, fsSkinnedPbrSource, nameof(pgmSkinnedPbrID));
+                    uniformModelMatrixSkinnedPbr = GL.GetUniformLocation(pgmSkinnedPbrID, "modelMatrix");
+                    uniformViewMatrixSkinnedPbr = GL.GetUniformLocation(pgmSkinnedPbrID, "viewMatrix");
+                    uniformProjMatrixSkinnedPbr = GL.GetUniformLocation(pgmSkinnedPbrID, "projMatrix");
+                    uniformSkinnedPbrCameraPos = GL.GetUniformLocation(pgmSkinnedPbrID, "uCameraPos");
+                    uniformSkinnedPbrBaseMap = GL.GetUniformLocation(pgmSkinnedPbrID, "uBaseMap");
+                    uniformSkinnedPbrNormalMap = GL.GetUniformLocation(pgmSkinnedPbrID, "uNormalMap");
+                    uniformSkinnedPbrMaskMap = GL.GetUniformLocation(pgmSkinnedPbrID, "uMaskMap");
+                    uniformSkinnedPbrEmissionMap = GL.GetUniformLocation(pgmSkinnedPbrID, "uEmissionMap");
+                    uniformSkinnedPbrTint = GL.GetUniformLocation(pgmSkinnedPbrID, "uTint");
+                    uniformSkinnedPbrUvScaleOffset = GL.GetUniformLocation(pgmSkinnedPbrID, "uUvScaleOffset");
+                    uniformSkinnedPbrMetallic = GL.GetUniformLocation(pgmSkinnedPbrID, "uMetallic");
+                    uniformSkinnedPbrRoughness = GL.GetUniformLocation(pgmSkinnedPbrID, "uRoughness");
+                    uniformSkinnedPbrAlphaCutoff = GL.GetUniformLocation(pgmSkinnedPbrID, "uAlphaCutoff");
+                    uniformSkinnedPbrIsUnlit = GL.GetUniformLocation(pgmSkinnedPbrID, "uIsUnlit");
+                    uniformSkinnedPbrAlphaMode = GL.GetUniformLocation(pgmSkinnedPbrID, "uAlphaMode");
+                    uniformSkinnedPbrEmissionColor = GL.GetUniformLocation(pgmSkinnedPbrID, "uEmissionColor");
+                    uniformSkinnedPbrHasTexture = GL.GetUniformLocation(pgmSkinnedPbrID, "uHasTexture");
+                    uniformSkinnedPbrAlphaTest = GL.GetUniformLocation(pgmSkinnedPbrID, "uAlphaTest");
+                    uniformSkinnedPbrHasNormalMap = GL.GetUniformLocation(pgmSkinnedPbrID, "uHasNormalMap");
+                    uniformSkinnedPbrNormalScale = GL.GetUniformLocation(pgmSkinnedPbrID, "uNormalScale");
+                    uniformSkinnedPbrHasMaskMap = GL.GetUniformLocation(pgmSkinnedPbrID, "uHasMaskMap");
+                    uniformSkinnedPbrMaskPackingKind = GL.GetUniformLocation(pgmSkinnedPbrID, "uMaskPackingKind");
+                    uniformSkinnedPbrHasEmissionMap = GL.GetUniformLocation(pgmSkinnedPbrID, "uHasEmissionMap");
+                    uniformSkinnedPbrIsDoubleSided = GL.GetUniformLocation(pgmSkinnedPbrID, "uIsDoubleSided");
+                    uniformSkinnedPbrIsToon = GL.GetUniformLocation(pgmSkinnedPbrID, "uIsToon");
                 }
                 catch
                 {
-                    pgmPbrID = 0;
+                    pgmSkinnedPbrID = 0;
                 }
 
                 pgmGreenID = CreateShaderProgram(glslVersion, precision, vsSkeletonSource, fsGreenSource, nameof(pgmGreenID));
@@ -854,6 +804,20 @@ void main()
                     }
                 }
 
+                var cachedSecondary = cachedSkinnedSecondaryMaps;
+                if (isAvatarMode && cachedSecondary != null && cachedSecondary.Count > 0)
+                {
+                    lock (textureLock)
+                    {
+                        if (!hasPendingSkinnedSecondaryMaps)
+                        {
+                            pendingSkinnedSecondaryMaps = cachedSecondary;
+                            hasPendingSkinnedSecondaryMaps = true;
+                            pendingClearSkinnedPbrTextures = false;
+                        }
+                    }
+                }
+
                 if (vertexData != null || hasPendingScene3DUpload || isScene3DMode)
                 {
                     if (isScene3DMode && sceneUniqueGpuMeshes == null && !hasPendingScene3DUpload && activeSceneSnapshot != null && activeSceneViewModel != null)
@@ -879,7 +843,7 @@ void main()
                 DeleteProgramIfCreated(ref pgmColorID);
                 DeleteProgramIfCreated(ref pgmBlackID);
                 DeleteProgramIfCreated(ref pgmTexID);
-                DeleteProgramIfCreated(ref pgmPbrID);
+                DeleteProgramIfCreated(ref pgmSkinnedPbrID);
                 DeleteProgramIfCreated(ref pgmGreenID);
                 DeleteProgramIfCreated(ref pgmYellowID);
                 CleanupScene3DGpuResources();
