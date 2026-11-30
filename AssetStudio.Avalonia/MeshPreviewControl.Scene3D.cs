@@ -20,6 +20,10 @@ namespace AssetStudio.Avalonia
         private const int InstanceFloatStride = 32; // 16 mat4 + 4 tint + 4 uvScaleOffset + 4 pbrParams + 4 emissionAndMode
         private const int InstanceByteStride = InstanceFloatStride * sizeof(float); // 128 bytes
         private const double Scene3DClickDragThresholdPx = 5.0;
+        private const int LiveOverrideBaseTexSentinel = -2;
+        private const int LiveOverrideNormalTexSentinel = -3;
+        private const int LiveOverrideMaskTexSentinel = -4;
+        private const int LiveOverrideEmissionTexSentinel = -5;
 
         private const string vsScenePbrInstancedSource = @"
 layout(location = 0) in vec3 vertexPosition;
@@ -521,6 +525,17 @@ void main()
         private readonly Scene3DOcclusionCuller sceneOcclusionCuller = new();
         private int[]? sceneGpuTextureIds;
         private bool[]? sceneGpuTextureHasAlpha;
+        private MaterialLivePreviewOverride? activeSceneLiveMaterialOverride;
+        private MaterialLiveTexturePayload? uploadedLiveBasePayload;
+        private MaterialLiveTexturePayload? uploadedLiveNormalPayload;
+        private MaterialLiveTexturePayload? uploadedLiveMaskPayload;
+        private MaterialLiveTexturePayload? uploadedLiveEmissionPayload;
+        private int liveOverrideBaseTexId;
+        private int liveOverrideNormalTexId;
+        private int liveOverrideMaskTexId;
+        private int liveOverrideEmissionTexId;
+        private bool liveOverrideBaseHasAlpha;
+        private bool pendingLiveOverrideGpuSync;
         private int sceneInstanceVbo;
         private int sceneInstanceVboCapacityInstances;
         private float[] sceneInstanceScratch = Array.Empty<float>();
@@ -621,6 +636,20 @@ void main()
                 RequestNextFrameRendering();
             }
         }
+
+        public void ApplyScene3DLiveMaterialOverride(MaterialLivePreviewOverride? liveOverride)
+        {
+            lock (scene3DUploadLock)
+            {
+                activeSceneLiveMaterialOverride = liveOverride;
+                pendingLiveOverrideGpuSync = true;
+            }
+
+            RequestNextFrameRendering();
+        }
+
+        public void ClearScene3DLiveMaterialOverrides()
+            => ApplyScene3DLiveMaterialOverride(null);
 
         internal void SuspendScene3DForHiddenTab()
         {
@@ -863,6 +892,8 @@ void main()
                 pendingResetSceneMeshes = false;
                 pendingScene3DTextureUploads.Clear();
                 pendingResetSceneTextures = true;
+                activeSceneLiveMaterialOverride = null;
+                pendingLiveOverrideGpuSync = false;
             }
 
             // Prepare ONLY unique meshes (deduplicated ~100-1,200 instead of 6,000+ instances!) on background thread
@@ -963,6 +994,8 @@ void main()
                 pendingScene3DTextureUploads.Clear();
                 pendingResetSceneMeshes = true;
                 pendingResetSceneTextures = true;
+                activeSceneLiveMaterialOverride = null;
+                pendingLiveOverrideGpuSync = false;
 
                 if (initialInlineMeshes != null && initialInlineMeshes.Count > 0)
                 {
@@ -1150,6 +1183,8 @@ void main()
                 pendingResetSceneMeshes = false;
                 pendingResetSceneTextures = false;
                 pendingScene3DTextureUploads.Clear();
+                activeSceneLiveMaterialOverride = null;
+                pendingLiveOverrideGpuSync = false;
                 pendingCleanupScene3DGpuResources = true;
             }
 
@@ -1208,6 +1243,26 @@ void main()
             sceneInstanceVboCapacityInstances = 0;
         }
 
+        private void CleanupScene3DLiveOverrideTextures()
+        {
+            DeleteTextureIfCreated(ref liveOverrideBaseTexId);
+            DeleteTextureIfCreated(ref liveOverrideNormalTexId);
+            DeleteTextureIfCreated(ref liveOverrideMaskTexId);
+            DeleteTextureIfCreated(ref liveOverrideEmissionTexId);
+            uploadedLiveBasePayload = null;
+            uploadedLiveNormalPayload = null;
+            uploadedLiveMaskPayload = null;
+            uploadedLiveEmissionPayload = null;
+            liveOverrideBaseHasAlpha = false;
+            lock (scene3DUploadLock)
+            {
+                if (activeSceneLiveMaterialOverride != null)
+                {
+                    pendingLiveOverrideGpuSync = true;
+                }
+            }
+        }
+
         private void CleanupScene3DTextureResources()
         {
             if (sceneGpuTextureIds != null)
@@ -1222,6 +1277,7 @@ void main()
                 sceneGpuTextureIds = null;
                 sceneGpuTextureHasAlpha = null;
             }
+            CleanupScene3DLiveOverrideTextures();
             uploadedSceneTextureLoadId = 0;
         }
 
@@ -1229,6 +1285,7 @@ void main()
         {
             CleanupScene3DMeshResources();
             CleanupScene3DTextureResources();
+            CleanupScene3DLiveOverrideTextures();
             if (sceneSelectionBoxVao != 0)
             {
                 GL.DeleteVertexArray(sceneSelectionBoxVao);
@@ -1495,6 +1552,107 @@ void main()
 
                 GL.BindTexture(TextureTarget.Texture2D, 0);
             }
+
+            SyncLiveOverrideGpuTextures();
+        }
+
+        private void SyncLiveOverrideGpuTextures()
+        {
+            MaterialLivePreviewOverride? liveOverride;
+            bool needsSync;
+            lock (scene3DUploadLock)
+            {
+                needsSync = pendingLiveOverrideGpuSync;
+                liveOverride = activeSceneLiveMaterialOverride;
+                pendingLiveOverrideGpuSync = false;
+            }
+
+            if (!needsSync)
+            {
+                return;
+            }
+
+            if (liveOverride == null)
+            {
+                CleanupScene3DLiveOverrideTextures();
+                return;
+            }
+
+            var desiredBase = liveOverride.BaseColorTextureMode == LiveTextureOverrideMode.Replace
+                ? liveOverride.BaseColorTexture
+                : null;
+            var desiredNormal = liveOverride.NormalTextureMode == LiveTextureOverrideMode.Replace
+                ? liveOverride.NormalTexture
+                : null;
+            var desiredMask = liveOverride.MaskTextureMode == LiveTextureOverrideMode.Replace
+                ? liveOverride.MaskTexture
+                : null;
+            var desiredEmission = liveOverride.EmissionTextureMode == LiveTextureOverrideMode.Replace
+                ? liveOverride.EmissionTexture
+                : null;
+
+            bool anyBound = false;
+            anyBound |= SyncSingleLiveOverrideTexture(desiredBase, ref uploadedLiveBasePayload, ref liveOverrideBaseTexId);
+            liveOverrideBaseHasAlpha = liveOverrideBaseTexId != 0 && uploadedLiveBasePayload is { HasAlpha: true };
+            anyBound |= SyncSingleLiveOverrideTexture(desiredNormal, ref uploadedLiveNormalPayload, ref liveOverrideNormalTexId);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredMask, ref uploadedLiveMaskPayload, ref liveOverrideMaskTexId);
+            anyBound |= SyncSingleLiveOverrideTexture(desiredEmission, ref uploadedLiveEmissionPayload, ref liveOverrideEmissionTexId);
+
+            if (anyBound)
+            {
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+            }
+        }
+
+        private static bool SyncSingleLiveOverrideTexture(
+            MaterialLiveTexturePayload? desired,
+            ref MaterialLiveTexturePayload? uploaded,
+            ref int glTexId)
+        {
+            if (ReferenceEquals(desired, uploaded))
+            {
+                return false;
+            }
+
+            DeleteTextureIfCreated(ref glTexId);
+            uploaded = desired;
+            if (desired == null || desired.RgbaBytes == null || desired.Width <= 0 || desired.Height <= 0)
+            {
+                uploaded = null;
+                return false;
+            }
+
+            int expectedBytes = checked(desired.Width * desired.Height * 4);
+            if (desired.RgbaBytes.Length < expectedBytes)
+            {
+                uploaded = null;
+                return false;
+            }
+
+            glTexId = UploadLiveOverrideSceneTexture(desired);
+            return glTexId != 0;
+        }
+
+        private static int UploadLiveOverrideSceneTexture(MaterialLiveTexturePayload payload)
+        {
+            int texId = GL.GenTexture();
+            GL.BindTexture(TextureTarget.Texture2D, texId);
+            GL.TexImage2D(
+                TextureTarget.Texture2D,
+                0,
+                PixelInternalFormat.Rgba,
+                payload.Width,
+                payload.Height,
+                0,
+                PixelFormat.Rgba,
+                PixelType.UnsignedByte,
+                payload.RgbaBytes);
+            GL.GenerateMipmap(GenerateMipmapTarget.Texture2D);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.LinearMipmapLinear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
+            GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.Repeat);
+            return texId;
         }
 
         private void EnsureSceneInstanceVboAllocated()
@@ -1652,6 +1810,20 @@ void main()
             static int ResolveUploadedTexIndex(int[]? textures, int idx)
                 => (textures != null && (uint)idx < (uint)textures.Length && textures[idx] != 0) ? idx : -1;
 
+            static int ResolveLiveChannelTexIndex(LiveTextureOverrideMode mode, int sentinel, int liveGlTexId, int fallbackOriginalIdx)
+                => mode switch
+                {
+                    LiveTextureOverrideMode.Clear => -1,
+                    LiveTextureOverrideMode.Replace => liveGlTexId != 0 ? sentinel : fallbackOriginalIdx,
+                    _ => fallbackOriginalIdx
+                };
+
+            MaterialLivePreviewOverride? liveOverride;
+            lock (scene3DUploadLock)
+            {
+                liveOverride = activeSceneLiveMaterialOverride;
+            }
+
             for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
             {
                 var item = sceneFrustumVisibleScratch[i];
@@ -1661,32 +1833,76 @@ void main()
                     continue;
                 }
 
-                int effectiveTexIdx = ResolveUploadedTexIndex(gpuTextures, item.TextureIndex);
-                int effectiveNormalIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.NormalTextureIndex) : -1;
-                int effectiveMaskIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.MaskTextureIndex) : -1;
-                int effectiveEmissionIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.EmissionTextureIndex) : -1;
-                int normalScaleQuantized = effectiveNormalIdx >= 0
-                    ? Math.Clamp((int)MathF.Round(item.NormalScale * 100f), 0, 400)
+                bool isLiveOverridden = !item.IsCollider
+                    && liveOverride != null
+                    && MaterialLivePreviewService.MatchesSceneItem(item, liveOverride);
+
+                int origTexIdx = ResolveUploadedTexIndex(gpuTextures, item.TextureIndex);
+                int origNormalIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.NormalTextureIndex) : -1;
+                int origMaskIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.MaskTextureIndex) : -1;
+                int origEmissionIdx = usePbrShader ? ResolveUploadedTexIndex(gpuTextures, item.EmissionTextureIndex) : -1;
+
+                int effectiveTexIdx = isLiveOverridden
+                    ? ResolveLiveChannelTexIndex(liveOverride!.BaseColorTextureMode, LiveOverrideBaseTexSentinel, liveOverrideBaseTexId, origTexIdx)
+                    : origTexIdx;
+                int effectiveNormalIdx = (usePbrShader && isLiveOverridden)
+                    ? ResolveLiveChannelTexIndex(liveOverride!.NormalTextureMode, LiveOverrideNormalTexSentinel, liveOverrideNormalTexId, origNormalIdx)
+                    : origNormalIdx;
+                int effectiveMaskIdx = (usePbrShader && isLiveOverridden)
+                    ? ResolveLiveChannelTexIndex(liveOverride!.MaskTextureMode, LiveOverrideMaskTexSentinel, liveOverrideMaskTexId, origMaskIdx)
+                    : origMaskIdx;
+                int effectiveEmissionIdx = (usePbrShader && isLiveOverridden)
+                    ? ResolveLiveChannelTexIndex(liveOverride!.EmissionTextureMode, LiveOverrideEmissionTexSentinel, liveOverrideEmissionTexId, origEmissionIdx)
+                    : origEmissionIdx;
+
+                float effectiveNormalScale = isLiveOverridden ? liveOverride!.NormalScale : item.NormalScale;
+                int normalScaleQuantized = effectiveNormalIdx != -1
+                    ? Math.Clamp((int)MathF.Round(effectiveNormalScale * 100f), 0, 400)
                     : 100;
+
+                int effectiveMaskPackingKind = 0;
+                if (effectiveMaskIdx != -1)
+                {
+                    if (isLiveOverridden)
+                    {
+                        effectiveMaskPackingKind = liveOverride!.MaskPackingKind > 0
+                            ? liveOverride.MaskPackingKind
+                            : (liveOverride.MaskTextureMode == LiveTextureOverrideMode.Replace
+                                ? (item.MaskPackingKind > 0 ? item.MaskPackingKind : 1)
+                                : item.MaskPackingKind);
+                    }
+                    else
+                    {
+                        effectiveMaskPackingKind = item.MaskPackingKind;
+                    }
+                }
+
+                int effectiveAlphaMode = isLiveOverridden ? liveOverride!.AlphaMode : item.AlphaMode;
+                bool effectiveIsDoubleSided = isLiveOverridden ? liveOverride!.IsDoubleSided : item.IsDoubleSided;
+                bool effectiveIsToon = isLiveOverridden ? liveOverride!.IsToon : item.IsToon;
+                int effectiveShadingMode = isLiveOverridden ? (int)liveOverride!.ShadingMode : (int)item.ShadingMode;
+                float effectiveTintW = isLiveOverridden ? liveOverride!.Tint.W : item.Tint.W;
 
                 var bucketKey = new SceneBatchKey(
                     MeshIndex: item.MeshIndex,
                     TexIndex: effectiveTexIdx,
                     NormalTexIndex: effectiveNormalIdx,
                     MaskTexIndex: effectiveMaskIdx,
-                    MaskPackingKind: effectiveMaskIdx >= 0 ? item.MaskPackingKind : 0,
+                    MaskPackingKind: effectiveMaskPackingKind,
                     EmissionTexIndex: effectiveEmissionIdx,
-                    AlphaMode: item.AlphaMode,
-                    IsDoubleSided: item.IsDoubleSided,
-                    IsToon: item.IsToon,
+                    AlphaMode: effectiveAlphaMode,
+                    IsDoubleSided: effectiveIsDoubleSided,
+                    IsToon: effectiveIsToon,
                     NormalScaleQuantized: normalScaleQuantized,
-                    ShadingMode: (int)item.ShadingMode);
+                    ShadingMode: effectiveShadingMode);
 
-                bool texHasAlpha = effectiveTexIdx >= 0
-                    && gpuTexAlpha != null
-                    && effectiveTexIdx < gpuTexAlpha.Length
-                    && gpuTexAlpha[effectiveTexIdx];
-                bool isOverlay = item.IsCollider || !item.IsActive || item.AlphaMode == 2 || item.Tint.W < 0.95f;
+                bool texHasAlpha = effectiveTexIdx == LiveOverrideBaseTexSentinel
+                    ? liveOverrideBaseHasAlpha
+                    : (effectiveTexIdx >= 0
+                        && gpuTexAlpha != null
+                        && effectiveTexIdx < gpuTexAlpha.Length
+                        && gpuTexAlpha[effectiveTexIdx]);
+                bool isOverlay = item.IsCollider || !item.IsActive || effectiveAlphaMode == 2 || effectiveTintW < 0.95f;
 
                 Dictionary<SceneBatchKey, List<Scene3DRenderItem>> targetMap;
                 if (isOverlay)
@@ -1696,9 +1912,10 @@ void main()
                 }
                 else
                 {
-                    bool canBackfaceCull = !item.IsDoubleSided
-                        && item.AlphaMode == 0
-                        && !item.PreserveAlpha
+                    bool preserveAlpha = isLiveOverridden ? effectiveAlphaMode != 0 : item.PreserveAlpha;
+                    bool canBackfaceCull = !effectiveIsDoubleSided
+                        && effectiveAlphaMode == 0
+                        && !preserveAlpha
                         && !texHasAlpha
                         && Scene3DOcclusionCuller.ComputeUpper3x3Determinant(item.WorldMatrix) >= 0f;
                     targetMap = canBackfaceCull ? sceneOpaqueCullableBuckets : sceneOpaqueDoubleSidedBuckets;
@@ -1744,9 +1961,9 @@ void main()
             }
 
             int writeCursor = 0;
-            PackBucketsToSpans(sceneOpaqueCullableBuckets, sceneOpaqueCullableSpansScratch, activeCamPos, ref writeCursor);
-            PackBucketsToSpans(sceneOpaqueDoubleSidedBuckets, sceneOpaqueDoubleSidedSpansScratch, activeCamPos, ref writeCursor);
-            PackBucketsToSpans(sceneOverlayBuckets, sceneOverlaySpansScratch, activeCamPos, ref writeCursor);
+            PackBucketsToSpans(sceneOpaqueCullableBuckets, sceneOpaqueCullableSpansScratch, activeCamPos, liveOverride, ref writeCursor);
+            PackBucketsToSpans(sceneOpaqueDoubleSidedBuckets, sceneOpaqueDoubleSidedSpansScratch, activeCamPos, liveOverride, ref writeCursor);
+            PackBucketsToSpans(sceneOverlayBuckets, sceneOverlaySpansScratch, activeCamPos, liveOverride, ref writeCursor);
 
             // Sort opaque spans front-to-back to maximize GPU Early-Z rejection, overlays back-to-front for blending
             if (sceneOpaqueCullableSpansScratch.Count > 1)
@@ -1824,9 +2041,19 @@ void main()
 
             void BindBatchMaterialState(in SceneBatchKey key)
             {
-                int baseTexId = (key.TexIndex >= 0 && gpuTextures != null && key.TexIndex < gpuTextures.Length) ? gpuTextures[key.TexIndex] : 0;
+                int baseTexId;
+                int alphaTest;
+                if (key.TexIndex == LiveOverrideBaseTexSentinel)
+                {
+                    baseTexId = liveOverrideBaseTexId;
+                    alphaTest = (baseTexId != 0 && liveOverrideBaseHasAlpha) ? 1 : 0;
+                }
+                else
+                {
+                    baseTexId = (key.TexIndex >= 0 && gpuTextures != null && key.TexIndex < gpuTextures.Length) ? gpuTextures[key.TexIndex] : 0;
+                    alphaTest = (baseTexId != 0 && gpuTexAlpha != null && key.TexIndex < gpuTexAlpha.Length && gpuTexAlpha[key.TexIndex]) ? 1 : 0;
+                }
                 int hasTex = baseTexId != 0 ? 1 : 0;
-                int alphaTest = (baseTexId != 0 && gpuTexAlpha != null && key.TexIndex < gpuTexAlpha.Length && gpuTexAlpha[key.TexIndex]) ? 1 : 0;
 
                 if (hasTex != boundHasTex)
                 {
@@ -1850,7 +2077,9 @@ void main()
                     return;
                 }
 
-                int normalTexId = (key.NormalTexIndex >= 0 && gpuTextures != null && key.NormalTexIndex < gpuTextures.Length) ? gpuTextures[key.NormalTexIndex] : 0;
+                int normalTexId = key.NormalTexIndex == LiveOverrideNormalTexSentinel
+                    ? liveOverrideNormalTexId
+                    : ((key.NormalTexIndex >= 0 && gpuTextures != null && key.NormalTexIndex < gpuTextures.Length) ? gpuTextures[key.NormalTexIndex] : 0);
                 int hasNormal = normalTexId != 0 ? 1 : 0;
                 if (hasNormal != boundHasNormal)
                 {
@@ -1872,7 +2101,9 @@ void main()
                     }
                 }
 
-                int maskTexId = (key.MaskTexIndex >= 0 && gpuTextures != null && key.MaskTexIndex < gpuTextures.Length) ? gpuTextures[key.MaskTexIndex] : 0;
+                int maskTexId = key.MaskTexIndex == LiveOverrideMaskTexSentinel
+                    ? liveOverrideMaskTexId
+                    : ((key.MaskTexIndex >= 0 && gpuTextures != null && key.MaskTexIndex < gpuTextures.Length) ? gpuTextures[key.MaskTexIndex] : 0);
                 int hasMask = maskTexId != 0 && key.MaskPackingKind > 0 ? 1 : 0;
                 if (hasMask != boundHasMask)
                 {
@@ -1894,7 +2125,9 @@ void main()
                     }
                 }
 
-                int emissionTexId = (key.EmissionTexIndex >= 0 && gpuTextures != null && key.EmissionTexIndex < gpuTextures.Length) ? gpuTextures[key.EmissionTexIndex] : 0;
+                int emissionTexId = key.EmissionTexIndex == LiveOverrideEmissionTexSentinel
+                    ? liveOverrideEmissionTexId
+                    : ((key.EmissionTexIndex >= 0 && gpuTextures != null && key.EmissionTexIndex < gpuTextures.Length) ? gpuTextures[key.EmissionTexIndex] : 0);
                 int hasEmission = emissionTexId != 0 ? 1 : 0;
                 if (hasEmission != boundHasEmission)
                 {
@@ -2076,6 +2309,7 @@ void main()
             Dictionary<SceneBatchKey, List<Scene3DRenderItem>> buckets,
             List<SceneDrawSpan> dstSpans,
             System.Numerics.Vector3 cameraPos,
+            MaterialLivePreviewOverride? liveOverride,
             ref int writeCursor)
         {
             dstSpans.Clear();
@@ -2088,7 +2322,7 @@ void main()
                 for (int k = 0; k < bucket.Count; k++)
                 {
                     var item = bucket[k];
-                    WriteInstanceToBuffer(item, sceneInstanceScratch, writeCursor * InstanceFloatStride);
+                    WriteInstanceToBuffer(item, liveOverride, sceneInstanceScratch, writeCursor * InstanceFloatStride);
                     writeCursor++;
 
                     var closest = System.Numerics.Vector3.Clamp(cameraPos, item.WorldMin, item.WorldMax);
@@ -2128,7 +2362,11 @@ void main()
             GL.DrawElementsInstanced(PrimitiveType.Triangles, gpuMesh.IndexCount, DrawElementsType.UnsignedInt, IntPtr.Zero, instanceCount);
         }
 
-        private static void WriteInstanceToBuffer(Scene3DRenderItem item, float[] dst, int offset)
+        private static void WriteInstanceToBuffer(
+            Scene3DRenderItem item,
+            MaterialLivePreviewOverride? liveOverride,
+            float[] dst,
+            int offset)
         {
             var m = item.WorldMatrix;
             // Row-vector System.Numerics.Matrix4x4 memory layout matches GLSL column-major mat4 directly
@@ -2137,28 +2375,32 @@ void main()
             dst[offset + 8] = m.M31; dst[offset + 9] = m.M32; dst[offset + 10] = m.M33; dst[offset + 11] = m.M34;
             dst[offset + 12] = m.M41; dst[offset + 13] = m.M42; dst[offset + 14] = m.M43; dst[offset + 15] = m.M44;
 
-            var t = item.Tint;
+            bool useOverride = !item.IsCollider
+                && liveOverride != null
+                && MaterialLivePreviewService.MatchesSceneItem(item, liveOverride);
+
+            var t = useOverride ? liveOverride!.Tint : item.Tint;
             dst[offset + 16] = t.X;
             dst[offset + 17] = t.Y;
             dst[offset + 18] = t.Z;
             dst[offset + 19] = t.W;
 
-            var uv = item.UvScaleOffset;
+            var uv = useOverride ? liveOverride!.UvScaleOffset : item.UvScaleOffset;
             dst[offset + 20] = uv.X;
             dst[offset + 21] = uv.Y;
             dst[offset + 22] = uv.Z;
             dst[offset + 23] = uv.W;
 
-            dst[offset + 24] = item.Metallic;
-            dst[offset + 25] = item.Roughness;
-            dst[offset + 26] = item.AlphaCutoff;
-            dst[offset + 27] = item.IsUnlit ? 1f : 0f;
+            dst[offset + 24] = useOverride ? liveOverride!.Metallic : item.Metallic;
+            dst[offset + 25] = useOverride ? liveOverride!.Roughness : item.Roughness;
+            dst[offset + 26] = useOverride ? liveOverride!.AlphaCutoff : item.AlphaCutoff;
+            dst[offset + 27] = (useOverride ? liveOverride!.IsUnlit : item.IsUnlit) ? 1f : 0f;
 
-            var em = item.EmissionColor;
+            var em = useOverride ? liveOverride!.EmissionColor : item.EmissionColor;
             dst[offset + 28] = em.X;
             dst[offset + 29] = em.Y;
             dst[offset + 30] = em.Z;
-            dst[offset + 31] = item.AlphaMode;
+            dst[offset + 31] = useOverride ? liveOverride!.AlphaMode : item.AlphaMode;
         }
 
         internal static PreparedUniqueMeshCpu BuildUniqueMeshCpuPayloadForTests(Scene3DUniqueMesh unique)

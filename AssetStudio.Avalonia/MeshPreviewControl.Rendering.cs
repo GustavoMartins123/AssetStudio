@@ -87,11 +87,23 @@ namespace AssetStudio.Avalonia
         private MaterialPbrSurface? activePbrSurface;
         private MaterialPbrPreviewPayload? pendingPbrPayload;
         private bool hasPendingPbrPayload;
+        private MaterialPbrPreviewPayload? originalMaterialPbrPayload;
+        private MaterialPbrPreviewPayload? pendingLivePbrOverridePayload;
+        private bool hasPendingLivePbrOverride;
+        private MaterialPbrTexturePayload? uploadedPbrBaseColorPayload;
+        private MaterialPbrTexturePayload? uploadedPbrNormalPayload;
+        private MaterialPbrTexturePayload? uploadedPbrMaskPayload;
+        private MaterialPbrTexturePayload? uploadedPbrOcclusionPayload;
+        private MaterialPbrTexturePayload? uploadedPbrEmissionPayload;
         private int pbrBaseColorTextureId;
         private int pbrNormalTextureId;
         private int pbrMaskTextureId;
         private int pbrOcclusionTextureId;
         private int pbrEmissionTextureId;
+
+        public bool IsMaterialPbrModeActive => materialPbrMode && !isScene3DMode;
+
+        public MaterialPbrPreviewPayload? GetOriginalMaterialPbrPayload() => originalMaterialPbrPayload;
 
         internal static bool HasTransparentPixels(byte[]? rgbaBytes)
         {
@@ -305,10 +317,13 @@ namespace AssetStudio.Avalonia
             ClearMeshPreviewSource();
             materialTintOverrides = null;
 
+            originalMaterialPbrPayload = payload;
             lock (textureLock)
             {
                 pendingPbrPayload = payload;
                 hasPendingPbrPayload = true;
+                pendingLivePbrOverridePayload = null;
+                hasPendingLivePbrOverride = false;
             }
 
             activePbrSurface = payload.Surface;
@@ -318,6 +333,39 @@ namespace AssetStudio.Avalonia
 
             vao = 0;
             RequestNextFrameRendering();
+        }
+
+        public void ApplySingleMaterialPbrLivePreview(MaterialPbrPreviewPayload? payload)
+        {
+            if (payload == null)
+            {
+                RestoreOriginalMaterialPbrPreview();
+                return;
+            }
+
+            if (!materialPbrMode || isScene3DMode)
+            {
+                return;
+            }
+
+            activePbrSurface = payload.Surface;
+            lock (textureLock)
+            {
+                pendingLivePbrOverridePayload = payload;
+                hasPendingLivePbrOverride = true;
+            }
+
+            RequestNextFrameRendering();
+        }
+
+        public void RestoreOriginalMaterialPbrPreview()
+        {
+            if (!materialPbrMode || isScene3DMode || originalMaterialPbrPayload == null)
+            {
+                return;
+            }
+
+            ApplySingleMaterialPbrLivePreview(originalMaterialPbrPayload);
         }
 
         protected override void OnOpenGlRender(GlInterface gl, int fb)
@@ -466,7 +514,9 @@ namespace AssetStudio.Avalonia
         {
             bool updateTex = false;
             bool updatePbr = false;
+            bool updateLivePbr = false;
             MaterialPbrPreviewPayload? pbrPayload = null;
+            MaterialPbrPreviewPayload? livePbrPayload = null;
             List<byte[]?>? subTexBytes = null;
             List<int>? subTexW = null;
             List<int>? subTexH = null;
@@ -481,28 +531,40 @@ namespace AssetStudio.Avalonia
                     hasPendingPbrPayload = false;
                     pendingPbrPayload = null;
                 }
-                else if (hasPendingSubMeshTextures)
+
+                if (hasPendingLivePbrOverride)
                 {
-                    updateTex = true;
-                    subTexBytes = pendingSubMeshTextures;
-                    subTexW = pendingSubMeshTexWidths;
-                    subTexH = pendingSubMeshTexHeights;
-                    subTexMap = pendingSubMeshTextureMap;
-                    hasPendingSubMeshTextures = false;
-                    pendingSubMeshTextures = null;
-                    pendingSubMeshTexWidths = null;
-                    pendingSubMeshTexHeights = null;
-                    pendingSubMeshTextureMap = null;
+                    updateLivePbr = true;
+                    livePbrPayload = pendingLivePbrOverridePayload;
+                    hasPendingLivePbrOverride = false;
+                    pendingLivePbrOverridePayload = null;
                 }
-                else if (hasPendingTexture)
+
+                if (!updatePbr && !updateLivePbr)
                 {
-                    updateTex = true;
-                    hasPendingTexture = false;
-                    subTexBytes = new List<byte[]?> { pendingTextureData };
-                    subTexW = new List<int> { pendingTextureWidth };
-                    subTexH = new List<int> { pendingTextureHeight };
-                    subTexMap = null;
-                    pendingTextureData = null;
+                    if (hasPendingSubMeshTextures)
+                    {
+                        updateTex = true;
+                        subTexBytes = pendingSubMeshTextures;
+                        subTexW = pendingSubMeshTexWidths;
+                        subTexH = pendingSubMeshTexHeights;
+                        subTexMap = pendingSubMeshTextureMap;
+                        hasPendingSubMeshTextures = false;
+                        pendingSubMeshTextures = null;
+                        pendingSubMeshTexWidths = null;
+                        pendingSubMeshTexHeights = null;
+                        pendingSubMeshTextureMap = null;
+                    }
+                    else if (hasPendingTexture)
+                    {
+                        updateTex = true;
+                        hasPendingTexture = false;
+                        subTexBytes = new List<byte[]?> { pendingTextureData };
+                        subTexW = new List<int> { pendingTextureWidth };
+                        subTexH = new List<int> { pendingTextureHeight };
+                        subTexMap = null;
+                        pendingTextureData = null;
+                    }
                 }
             }
 
@@ -514,9 +576,26 @@ namespace AssetStudio.Avalonia
                 pbrMaskTextureId = UploadPbrTexture(pbrPayload.MaskOrMetallicRoughness);
                 pbrOcclusionTextureId = UploadPbrTexture(pbrPayload.Occlusion);
                 pbrEmissionTextureId = UploadPbrTexture(pbrPayload.Emission);
+                uploadedPbrBaseColorPayload = pbrPayload.BaseColor;
+                uploadedPbrNormalPayload = pbrPayload.Normal;
+                uploadedPbrMaskPayload = pbrPayload.MaskOrMetallicRoughness;
+                uploadedPbrOcclusionPayload = pbrPayload.Occlusion;
+                uploadedPbrEmissionPayload = pbrPayload.Emission;
                 activePbrSurface = pbrPayload.Surface;
                 materialPbrMode = true;
                 vao = 0;
+
+                if (updateLivePbr && livePbrPayload != null)
+                {
+                    ApplyLivePbrTextureDelta(livePbrPayload);
+                }
+
+                return true;
+            }
+
+            if (updateLivePbr && livePbrPayload != null && materialPbrMode)
+            {
+                ApplyLivePbrTextureDelta(livePbrPayload);
                 return true;
             }
 
@@ -969,6 +1048,34 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        private void ApplyLivePbrTextureDelta(MaterialPbrPreviewPayload livePbrPayload)
+        {
+            SyncPbrTextureChannel(livePbrPayload.BaseColor, ref uploadedPbrBaseColorPayload, ref pbrBaseColorTextureId);
+            SyncPbrTextureChannel(livePbrPayload.Normal, ref uploadedPbrNormalPayload, ref pbrNormalTextureId);
+            SyncPbrTextureChannel(livePbrPayload.MaskOrMetallicRoughness, ref uploadedPbrMaskPayload, ref pbrMaskTextureId);
+            SyncPbrTextureChannel(livePbrPayload.Occlusion, ref uploadedPbrOcclusionPayload, ref pbrOcclusionTextureId);
+            SyncPbrTextureChannel(livePbrPayload.Emission, ref uploadedPbrEmissionPayload, ref pbrEmissionTextureId);
+            activePbrSurface = livePbrPayload.Surface;
+        }
+
+        private static void SyncPbrTextureChannel(
+            MaterialPbrTexturePayload? desired,
+            ref MaterialPbrTexturePayload? uploaded,
+            ref int glTextureId)
+        {
+            if (ReferenceEquals(desired, uploaded))
+            {
+                return;
+            }
+
+            DeleteTextureIfCreated(ref glTextureId);
+            uploaded = desired;
+            if (desired != null)
+            {
+                glTextureId = UploadPbrTexture(desired);
+            }
+        }
+
         private void ClearPendingTextureUploads()
         {
             lock (textureLock)
@@ -984,7 +1091,10 @@ namespace AssetStudio.Avalonia
                 hasPendingSubMeshTextures = false;
                 pendingPbrPayload = null;
                 hasPendingPbrPayload = false;
+                pendingLivePbrOverridePayload = null;
+                hasPendingLivePbrOverride = false;
             }
+            originalMaterialPbrPayload = null;
             materialPbrMode = false;
             activePbrSurface = null;
         }
@@ -1022,6 +1132,11 @@ namespace AssetStudio.Avalonia
             DeleteTextureIfCreated(ref pbrMaskTextureId);
             DeleteTextureIfCreated(ref pbrOcclusionTextureId);
             DeleteTextureIfCreated(ref pbrEmissionTextureId);
+            uploadedPbrBaseColorPayload = null;
+            uploadedPbrNormalPayload = null;
+            uploadedPbrMaskPayload = null;
+            uploadedPbrOcclusionPayload = null;
+            uploadedPbrEmissionPayload = null;
 
             previewSubMeshTextureMap = null;
             previewTextureHasAlpha = null;
