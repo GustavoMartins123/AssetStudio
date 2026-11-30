@@ -1,0 +1,273 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:AssetStudio.Avalonia.Controls"
+             xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+             x:Class="AssetStudio.Avalonia.Controls.Texture2DEditorPanel"
+             x:CompileBindings="True"
+             x:DataType="vm:Texture2DEditorViewModel">
+
+    <UserControl.Resources>
+        <DrawingBrush x:Key="ThumbnailCheckerboardBrush"
+                      TileMode="Tile"
+                      SourceRect="0,0,12,12"
+                      DestinationRect="0,0,12,12">
+            <DrawingBrush.Drawing>
+                <DrawingGroup>
+                    <GeometryDrawing Brush="#FF23262E" Geometry="M0,0 L12,0 L12,12 L0,12 Z" />
+                    <GeometryDrawing Brush="#FF2F3440" Geometry="M0,0 L6,0 L6,6 L0,6 Z M6,6 L12,6 L12,12 L6,12 Z" />
+                </DrawingGroup>
+            </DrawingBrush.Drawing>
+        </DrawingBrush>
+    </UserControl.Resources>
+
+    <Grid RowDefinitions="Auto,*,Auto" Margin="10" RowSpacing="8">
+        <!-- Header Banner -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,8">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding HeaderTitle}"
+                               FontSize="14"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding HeaderTitle}" />
+                    <TextBlock Text="{Binding HeaderSubtitle}"
+                               FontSize="11"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding HeaderSubtitle}" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <CheckBox Content="Live Preview"
+                              FontSize="11.5"
+                              IsChecked="{Binding LivePreviewEnabled, Mode=TwoWay}"
+                              ToolTip.Tip="Toggle before/after replacement image preview in the Texture viewport"
+                              VerticalAlignment="Center" />
+                    <Button Content="×"
+                            Width="26"
+                            Height="26"
+                            Padding="0"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            HorizontalContentAlignment="Center"
+                            VerticalContentAlignment="Center"
+                            IsVisible="{Binding IsDockedMode}"
+                            ToolTip.Tip="Close docked Texture2D Editor"
+                            Command="{Binding CancelCommand}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main Body -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="8">
+                <!-- Change Summary Chip -->
+                <Border Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="8,6">
+                    <Border Classes="badge-chip"
+                            Padding="7,3"
+                            HorizontalAlignment="Stretch">
+                        <TextBlock Text="{Binding SummaryText}"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis"
+                                   ToolTip.Tip="{Binding SummaryText}" />
+                    </Border>
+                </Border>
+
+                <!-- Side-by-side Original vs Replacement Comparison Card -->
+                <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="Before / After Comparison"
+                                   FontSize="12"
+                                   FontWeight="SemiBold" />
+
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                            <!-- Original Column -->
+                            <Border Grid.Column="0"
+                                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="5"
+                                    Padding="8">
+                                <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                    <TextBlock Text="Original"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               HorizontalAlignment="Center" />
+
+                                    <Border Width="112"
+                                            Height="112"
+                                            CornerRadius="4"
+                                            ClipToBounds="True"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            Background="{StaticResource ThumbnailCheckerboardBrush}">
+                                        <Grid>
+                                            <Image Source="{Binding OriginalThumbnailPngBytes, Converter={x:Static controls:MaterialEditorPanel.PngBytesToBitmapConverter}}"
+                                                   Stretch="Uniform"
+                                                   IsVisible="{Binding HasOriginalThumbnail}" />
+                                            <TextBlock Text="No preview"
+                                                       FontSize="10.5"
+                                                       Opacity="0.65"
+                                                       Foreground="#FFCCCCCC"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"
+                                                       IsVisible="{Binding !HasOriginalThumbnail}" />
+                                        </Grid>
+                                    </Border>
+
+                                    <StackPanel Spacing="1" HorizontalAlignment="Center">
+                                        <TextBlock Text="{Binding OriginalDimensionsText}"
+                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                   FontSize="11.5"
+                                                   FontWeight="SemiBold"
+                                                   HorizontalAlignment="Center" />
+                                        <TextBlock Text="{Binding OriginalFormatText}"
+                                                   FontSize="10.5"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   HorizontalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   MaxWidth="140"
+                                                   ToolTip.Tip="{Binding OriginalFormatText}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Replacement Column -->
+                            <Border Grid.Column="1"
+                                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="5"
+                                    Padding="8">
+                                <StackPanel Spacing="6" HorizontalAlignment="Center">
+                                    <TextBlock Text="Replacement"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               HorizontalAlignment="Center" />
+
+                                    <Border Width="112"
+                                            Height="112"
+                                            CornerRadius="4"
+                                            ClipToBounds="True"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            Background="{StaticResource ThumbnailCheckerboardBrush}">
+                                        <Grid>
+                                            <Image Source="{Binding ReplacementThumbnailPngBytes, Converter={x:Static controls:MaterialEditorPanel.PngBytesToBitmapConverter}}"
+                                                   Stretch="Uniform"
+                                                   IsVisible="{Binding HasReplacementThumbnail}" />
+                                            <TextBlock Text="Not selected"
+                                                       FontSize="10.5"
+                                                       Opacity="0.65"
+                                                       Foreground="#FFCCCCCC"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"
+                                                       IsVisible="{Binding !HasReplacementImage}" />
+                                            <TextBlock Text="Image"
+                                                       FontSize="10.5"
+                                                       Opacity="0.65"
+                                                       Foreground="#FFCCCCCC"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"
+                                                       IsVisible="{Binding HasReplacementImageWithoutThumbnail}" />
+                                        </Grid>
+                                    </Border>
+
+                                    <StackPanel Spacing="1" HorizontalAlignment="Center">
+                                        <TextBlock Text="{Binding ReplacementDimensionsText}"
+                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                   FontSize="11.5"
+                                                   FontWeight="SemiBold"
+                                                   HorizontalAlignment="Center" />
+                                        <TextBlock Text="{Binding ReplacementFileName}"
+                                                   FontSize="10.5"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   HorizontalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   MaxWidth="140"
+                                                   ToolTip.Tip="{Binding ReplacementFilePath}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Source Selection & Encoding Options -->
+                <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10">
+                    <StackPanel Spacing="8">
+                        <Button Content="Choose Replacement Image..."
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                Padding="12,7"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Click="OnChooseReplacementImageClicked" />
+
+                        <CheckBox Content="Generate Mipmaps"
+                                  FontSize="11.5"
+                                  IsChecked="{Binding GenerateMipmaps, Mode=TwoWay}"
+                                  ToolTip.Tip="Generate a full mipmap chain when encoding the replacement Texture2D" />
+
+                        <TextBlock Text="Supported formats: PNG, JPEG, BMP, WebP. Original game files are never modified."
+                                   FontSize="10.5"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Footer -->
+        <StackPanel Grid.Row="2" Spacing="6">
+            <TextBlock Text="{Binding StatusText}"
+                       FontSize="11"
+                       TextTrimming="CharacterEllipsis"
+                       ToolTip.Tip="{Binding StatusText}"
+                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+            <WrapPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Reset"
+                        Padding="8,5"
+                        FontSize="11.5"
+                        Margin="0,0,5,4"
+                        Command="{Binding ResetAllCommand}" />
+                <Button Content="Add to Batch Queue"
+                        Padding="10,5"
+                        FontSize="11.5"
+                        Margin="0,0,5,4"
+                        IsEnabled="{Binding CanSave}"
+                        Command="{Binding QueueCommand}" />
+                <Button Content="Save Verified Copy..."
+                        Padding="12,5"
+                        FontSize="11.5"
+                        FontWeight="SemiBold"
+                        Margin="0,0,5,4"
+                        IsEnabled="{Binding CanSave}"
+                        Command="{Binding SaveCommand}" />
+                <Button Content="Cancel"
+                        Padding="8,5"
+                        FontSize="11.5"
+                        Margin="0,0,0,4"
+                        Command="{Binding CancelCommand}" />
+            </WrapPanel>
+        </StackPanel>
+    </Grid>
+</UserControl>

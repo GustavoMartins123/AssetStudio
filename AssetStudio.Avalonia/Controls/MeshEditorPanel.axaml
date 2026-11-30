@@ -1,0 +1,208 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+             x:Class="AssetStudio.Avalonia.Controls.MeshEditorPanel"
+             x:CompileBindings="True"
+             x:DataType="vm:MeshEditorViewModel">
+
+    <Grid RowDefinitions="Auto,*,Auto" Margin="10" RowSpacing="8">
+        <!-- Header Banner -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,8">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding HeaderTitle}"
+                               FontSize="14"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding HeaderTitle}" />
+                    <TextBlock Text="{Binding HeaderSubtitle}"
+                               FontSize="11"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding HeaderSubtitle}" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <CheckBox Content="Live Preview"
+                              FontSize="11.5"
+                              IsChecked="{Binding LivePreviewEnabled, Mode=TwoWay}"
+                              ToolTip.Tip="Toggle before/after replacement mesh preview in the 3D viewport"
+                              VerticalAlignment="Center" />
+                    <Button Content="×"
+                            Width="26"
+                            Height="26"
+                            Padding="0"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            HorizontalContentAlignment="Center"
+                            VerticalContentAlignment="Center"
+                            IsVisible="{Binding IsDockedMode}"
+                            ToolTip.Tip="Close docked Mesh Editor"
+                            Command="{Binding CancelCommand}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main Body -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="8">
+                <!-- Change Summary Chip -->
+                <Border Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="8,6">
+                    <StackPanel Spacing="5">
+                        <Border Classes="badge-chip"
+                                Padding="7,3"
+                                HorizontalAlignment="Stretch">
+                            <TextBlock Text="{Binding SummaryText}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis"
+                                       ToolTip.Tip="{Binding SummaryText}" />
+                        </Border>
+
+                        <TextBlock Text="{Binding ValidationError}"
+                                   IsVisible="{Binding HasValidationError}"
+                                   Foreground="{DynamicResource AppWarningAccentBrush}"
+                                   FontSize="11"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Side-by-side Original vs Replacement Geometry Comparison Card -->
+                <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="Geometry Comparison"
+                                   FontSize="12"
+                                   FontWeight="SemiBold" />
+
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                            <!-- Original Geometry Column -->
+                            <Border Grid.Column="0"
+                                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="5"
+                                    Padding="9,8">
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="Original"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold" />
+
+                                    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="4">
+                                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Vertices" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding OriginalVertexCountText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" HorizontalAlignment="Right" />
+
+                                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Triangles" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding OriginalTriangleCountText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" HorizontalAlignment="Right" />
+
+                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Submeshes" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding OriginalSubMeshCountText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" HorizontalAlignment="Right" />
+
+                                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Source" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding AssetName}" FontSize="11" TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" ToolTip.Tip="{Binding AssetName}" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Replacement Geometry Column -->
+                            <Border Grid.Column="1"
+                                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="5"
+                                    Padding="9,8">
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="Replacement"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold" />
+
+                                    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="4">
+                                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Vertices" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding ReplacementVertexCountText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" HorizontalAlignment="Right" />
+
+                                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Triangles" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding ReplacementTriangleCountText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" HorizontalAlignment="Right" />
+
+                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Submeshes" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ReplacementSubMeshCountText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" FontWeight="SemiBold" HorizontalAlignment="Right" />
+
+                                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Source" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding ReplacementFileName}" FontSize="11" TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" ToolTip.Tip="{Binding ReplacementFilePath}" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Source Selection Card -->
+                <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="10">
+                    <StackPanel Spacing="8">
+                        <Button Content="Choose Replacement Mesh (.glb / .gltf)..."
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                Padding="12,7"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Click="OnChooseReplacementMeshClicked" />
+
+                        <TextBlock Text="Imports glTF 2.0 (.glb / .gltf) triangle meshes and converts coordinates automatically for Unity. Original game files are never modified."
+                                   FontSize="10.5"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Footer -->
+        <StackPanel Grid.Row="2" Spacing="6">
+            <TextBlock Text="{Binding StatusText}"
+                       FontSize="11"
+                       TextTrimming="CharacterEllipsis"
+                       ToolTip.Tip="{Binding StatusText}"
+                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+            <WrapPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Reset"
+                        Padding="8,5"
+                        FontSize="11.5"
+                        Margin="0,0,5,4"
+                        Command="{Binding ResetAllCommand}" />
+                <Button Content="Add to Batch Queue"
+                        Padding="10,5"
+                        FontSize="11.5"
+                        Margin="0,0,5,4"
+                        IsEnabled="{Binding CanSave}"
+                        Command="{Binding QueueCommand}" />
+                <Button Content="Save Verified Copy..."
+                        Padding="12,5"
+                        FontSize="11.5"
+                        FontWeight="SemiBold"
+                        Margin="0,0,5,4"
+                        IsEnabled="{Binding CanSave}"
+                        Command="{Binding SaveCommand}" />
+                <Button Content="Cancel"
+                        Padding="8,5"
+                        FontSize="11.5"
+                        Margin="0,0,0,4"
+                        Command="{Binding CancelCommand}" />
+            </WrapPanel>
+        </StackPanel>
+    </Grid>
+</UserControl>

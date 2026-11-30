@@ -344,6 +344,7 @@ namespace AssetStudio.Avalonia.ViewModels
     {
         public const int DefaultMaxExtractedFields = 5000;
 
+        private bool _isDockedMode;
         private string _searchText = string.Empty;
         private bool _showModifiedOnly;
         private int _pendingChangeCount;
@@ -408,6 +409,20 @@ namespace AssetStudio.Avalonia.ViewModels
         public string ScriptOrClassName { get; }
 
         public long PathId { get; }
+
+        public bool IsDockedMode
+        {
+            get => _isDockedMode;
+            set
+            {
+                if (SetProperty(ref _isDockedMode, value))
+                {
+                    OnPropertyChanged(nameof(IsDialogMode));
+                }
+            }
+        }
+
+        public bool IsDialogMode => !_isDockedMode;
 
         public int SkippedUnsupportedCount { get; }
 
