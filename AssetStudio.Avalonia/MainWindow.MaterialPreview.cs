@@ -9,9 +9,13 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
-    private void PreviewMaterial(AssetItem assetItem, Material m_Material)
+    private void PreviewMaterial(AssetItem assetItem, Material m_Material, bool forceInteractivePbrForLiveEdit = false)
     {
         HideAnimationPlayback();
+        if (forceInteractivePbrForLiveEdit && PreviewSession.ShaderPreview.IsActive)
+        {
+            PreviewSession.ShaderPreview.Clear();
+        }
         if (GLPreviewControl != null)
         {
             GLPreviewControl.StopAnimation();
@@ -87,7 +91,7 @@ public partial class MainWindow
                     EnqueueMaterialLazyBackfill(m_Material, previewData.PreviewTexture);
                 }
 
-                if (ShaderPreviewService.UsesShaderPreview(m_Material.version))
+                if (!forceInteractivePbrForLiveEdit && ShaderPreviewService.UsesShaderPreview(m_Material.version))
                 {
                     Dispatcher.UIThread.Post(() =>
                     {
@@ -302,7 +306,9 @@ public partial class MainWindow
             {
                 try
                 {
-                    if (currentId != texturePreviewIdCounter || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                    if (currentId != texturePreviewIdCounter
+                        || (!ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem)
+                            && !ReferenceEquals(_dockedMaterialEditorItem, assetItem)))
                     {
                         return;
                     }
@@ -316,6 +322,7 @@ public partial class MainWindow
                         GLPreviewControl.IsVisible = true;
                         HidePreviewGeometryControls();
                         GLPreviewControl.Focus();
+                        ReapplyDockedMaterialEditorLivePreviewIfActive(assetItem);
                     }
 
                     ImagePreviewBox.IsVisible = false;

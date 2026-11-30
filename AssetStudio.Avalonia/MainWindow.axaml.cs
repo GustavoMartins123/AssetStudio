@@ -2703,6 +2703,7 @@ public partial class MainWindow : Window
             animationClipTransformBindingsCache = null;
         }
 
+        CloseDockedMaterialEditor(restoreLivePreview: false);
         sceneTreeNodes.Clear();
         treeSearchResults.Clear();
         SceneTreeView.ItemsSource = null;

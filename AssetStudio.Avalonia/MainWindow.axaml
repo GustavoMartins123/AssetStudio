@@ -1632,6 +1632,22 @@
                                                TextTrimming="CharacterEllipsis"
                                                Text="{Binding PreviewSession.ShaderPreviewModeBadgeText}" />
                                 </Border>
+                                <Button x:Name="PreviewEditMaterialLiveButton"
+                                        Content="Edit Material (Live)"
+                                        Height="24"
+                                        Padding="10,2"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        CornerRadius="12"
+                                        Command="{Binding EditSelectedMaterialCopyCommand}"
+                                        ToolTip.Tip="Open docked Live Material Editor side-by-side with this preview">
+                                    <Button.IsVisible>
+                                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                            <Binding Path="PreviewSession.IsMaterialSurfaceVisible" />
+                                            <Binding Path="!Scene3DPreview.IsSceneModeActive" />
+                                        </MultiBinding>
+                                    </Button.IsVisible>
+                                </Button>
                             </StackPanel>
 
                             <!-- Model Controls Panel (hidden when Full-Scene 3D overlay is active so controls never overlap) -->

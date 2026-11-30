@@ -33,6 +33,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
+            CloseDockedMaterialEditor(restoreLivePreview: true);
             CancelPendingScene3DPreview();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;
@@ -90,6 +91,7 @@ public partial class MainWindow
 
     internal void ClearScene3DAndLive2DPreviewState()
     {
+        CloseDockedMaterialEditor(restoreLivePreview: true);
         CancelPendingScene3DPreview();
         if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
         {

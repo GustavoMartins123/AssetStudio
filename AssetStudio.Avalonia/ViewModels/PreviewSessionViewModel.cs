@@ -306,9 +306,12 @@ namespace AssetStudio.Avalonia.ViewModels
                     OnPropertyChanged(nameof(IsImageSurfaceVisible));
                     OnPropertyChanged(nameof(Is3DSurfaceVisible));
                     OnPropertyChanged(nameof(IsMediaSurfaceVisible));
+                    OnPropertyChanged(nameof(IsMaterialSurfaceVisible));
                 }
             }
         }
+
+        public bool IsMaterialSurfaceVisible => _activeKind == PreviewSurfaceKind.Material;
 
         public bool HasActivePreview => _activeKind != PreviewSurfaceKind.None;
 
