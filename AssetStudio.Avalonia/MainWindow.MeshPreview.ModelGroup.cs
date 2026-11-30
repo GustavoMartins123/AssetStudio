@@ -826,10 +826,28 @@ public partial class MainWindow
                     mesh.EnsureProcessed();
                 }
 
-                var uvs = meshes.Select(BuildMeshPreviewUvs).ToArray();
                 var quickInfoText = includeMeshInfo
                     ? FormatModelGroupPreviewSummary(candidate, meshes, localAssetItem, null) + Environment.NewLine + "Loading material details..."
                     : string.Empty;
+
+                var initialParts = new List<Services.UnifiedMeshPartInput>(meshes.Count);
+                for (int p = 0; p < meshes.Count; p++)
+                {
+                    var partTransform = p < transforms.Count ? transforms[p] : null;
+                    var partInfo = p < candidate.ModelGroupMeshInfos.Count ? candidate.ModelGroupMeshInfos[p] : null;
+                    initialParts.Add(new Services.UnifiedMeshPartInput
+                    {
+                        Mesh = meshes[p],
+                        WorldMatrix = Services.UnifiedSingleAssetSceneBuilder.ConvertUnityTransformArrayToRightHanded(partTransform),
+                        Name = !string.IsNullOrWhiteSpace(partInfo?.GameObjectName) ? partInfo!.GameObjectName : (meshes[p].m_Name ?? $"Part_{p}"),
+                        SourceFileName = meshes[p].assetsFile?.fileName ?? string.Empty,
+                        SubMeshSurfaces = Array.Empty<Services.Scene3DResolvedSurface>()
+                    });
+                }
+
+                var initialSnapshot = Services.UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(
+                    initialParts,
+                    candidate.ModelGroupName);
 
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -846,7 +864,7 @@ public partial class MainWindow
                         _activeMeshGeometryFromCache = false;
                         _activeMeshMaterialsLoading = true;
                         UpdatePreviewCacheBadge(fromCache: false, sourceKind: "model-group", materialsLoading: true);
-                        GLPreviewControl.SetMeshGroup(meshes, uvs, transforms);
+                        GLPreviewControl.LoadUnifiedAssetScene(initialSnapshot);
                         GLPreviewControl.IsVisible = true;
                         ShowPreviewGeometryControls(showBoneControls: false);
                         GLPreviewControl.Focus();
@@ -857,16 +875,20 @@ public partial class MainWindow
                         SetPreviewInfoOverlay(quickInfoText);
                     }
 
-                    StatusStripUpdate($"OpenGL Preview | Model group loaded ({meshes.Count:N0} parts) | Loading materials...");
+                    StatusStripUpdate($"OpenGL PBR Preview | Model group loaded ({meshes.Count:N0} parts) | Loading materials...");
                 });
 
-                // Resolve materials per part using v15 cache (with per-renderer disambiguation) and deduplicate textures across ALL parts.
-                var allSlotSpecs = new List<(string MaterialName, global::OpenTK.Mathematics.Vector4 BaseColor)>();
-                var allSubMeshTextureIds = new List<string?>();
-                var allSubMeshPreserveAlpha = new List<bool>();
-                var allSubMeshEyeMaterialIds = new List<string?>();
-                var fallbackTexturesBySlot = new Dictionary<int, Texture2D>();
+                var cacheFolder = GetCurrentCacheFolderPath();
+                var scanResult = currentScanResult;
+                string? cacheSignature = scanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && System.IO.Directory.Exists(cacheFolder)
+                    ? _sqliteCache.GetFolderSignature(scanResult)
+                    : null;
+
+                // Resolve full PBR materials per part (exact same unified resolver as Scene 3D & Single Mesh!)
+                var pbrParts = new List<Services.UnifiedMeshPartInput>(meshes.Count);
+                var allSurfaces = new List<Services.Scene3DResolvedSurface>();
                 var allMaterialNames = new List<string>();
+
                 for (var partIdx = 0; partIdx < meshes.Count; partIdx++)
                 {
                     if (meshPreviewId != texturePreviewIdCounter)
@@ -880,7 +902,9 @@ public partial class MainWindow
                         : null;
                     var partRendererId = partInfo?.RendererAssetId;
                     var partGameObjectName = partInfo?.GameObjectName;
+                    var partTransform = partIdx < transforms.Count ? transforms[partIdx] : null;
                     var resolvedPartSlots = TryLoadResolvedMeshMaterialsForPreview(mesh, partRendererId);
+                    var partSurfaces = new List<Services.Scene3DResolvedSurface>();
 
                     if (resolvedPartSlots.Count > 0)
                     {
@@ -903,32 +927,29 @@ public partial class MainWindow
                         {
                             if (bySubMesh.TryGetValue(s, out var resolved))
                             {
-                                var matName = !string.IsNullOrWhiteSpace(resolved.MaterialName)
-                                    ? resolved.MaterialName
-                                    : !string.IsNullOrWhiteSpace(resolved.MaterialAssetId)
-                                        ? GetPreviewHandleName(resolved.MaterialAssetId, "Material")
-                                        : "No Material";
-                                allSlotSpecs.Add((matName, new global::OpenTK.Mathematics.Vector4(
-                                    ClampPreviewColor(resolved.BaseColorR),
-                                    ClampPreviewColor(resolved.BaseColorG),
-                                    ClampPreviewColor(resolved.BaseColorB),
-                                    ClampPreviewColor(resolved.BaseColorA))));
-                                allSubMeshTextureIds.Add(string.IsNullOrWhiteSpace(resolved.MainTextureAssetId) ? null : resolved.MainTextureAssetId);
-                                allSubMeshPreserveAlpha.Add(ShouldPreserveResolvedSlotTextureAlphaForPreview(resolved, mesh.m_Name, partGameObjectName));
-                                allSubMeshEyeMaterialIds.Add(IsEyeIrisSlotName(resolved.MainTextureSlotName) && !string.IsNullOrWhiteSpace(resolved.MaterialAssetId)
-                                    ? resolved.MaterialAssetId
-                                    : null);
-                                if (!string.IsNullOrWhiteSpace(resolved.MaterialAssetId))
+                                var surf = BuildUnifiedPbrSurfaceFromResolvedSlot(
+                                    resolved,
+                                    cacheFolder,
+                                    cacheSignature,
+                                    partGameObjectName ?? mesh.m_Name);
+                                partSurfaces.Add(surf);
+                                allSurfaces.Add(surf);
+                                if (!string.IsNullOrWhiteSpace(surf.MaterialName))
                                 {
-                                    allMaterialNames.Add(matName);
+                                    allMaterialNames.Add(surf.MaterialName);
                                 }
                             }
                             else
                             {
-                                allSlotSpecs.Add(("No Material", global::OpenTK.Mathematics.Vector4.One));
-                                allSubMeshTextureIds.Add(null);
-                                allSubMeshPreserveAlpha.Add(IsDecalMeshOrObjectName(mesh.m_Name) || IsDecalMeshOrObjectName(partGameObjectName));
-                                allSubMeshEyeMaterialIds.Add(null);
+                                var fallbackSurf = new Services.Scene3DResolvedSurface(
+                                    BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
+                                    TextureAssetId: string.Empty,
+                                    UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                                    PreserveAlpha: false,
+                                    MaterialName: string.Empty,
+                                    ShadingMode: Services.Scene3DShadingMode.BasicFallback);
+                                partSurfaces.Add(fallbackSurf);
+                                allSurfaces.Add(fallbackSurf);
                             }
                         }
                     }
@@ -950,33 +971,43 @@ public partial class MainWindow
                         for (var s = 0; s < slotCount; s++)
                         {
                             var mat = s < materials.Count ? materials[s] : null;
-                            var matName = string.IsNullOrEmpty(mat?.m_Name) ? "No Material" : mat!.m_Name;
-                            allSlotSpecs.Add((matName, GetMeshMaterialBaseColor(mat)));
-                            var tex = mat != null ? FindTextureForMaterial(mat) : null;
-                            var texKey = tex != null ? GetPreviewObjectKey(tex) : null;
-                            var preserveAlpha = IsDecalMeshOrObjectName(mesh.m_Name)
-                                || IsDecalMeshOrObjectName(partGameObjectName)
-                                || ShouldPreserveMaterialTextureAlpha(mat);
-                            if (tex != null && !string.IsNullOrWhiteSpace(texKey))
+                            if (mat != null)
                             {
-                                fallbackTexturesBySlot[allSubMeshTextureIds.Count] = tex;
-                                allSubMeshTextureIds.Add(texKey);
+                                var surf = ResolveUnifiedPbrSurfaceForMaterial(
+                                    mat,
+                                    cacheFolder,
+                                    cacheSignature,
+                                    partGameObjectName ?? mesh.m_Name);
+                                partSurfaces.Add(surf);
+                                allSurfaces.Add(surf);
+                                if (!string.IsNullOrWhiteSpace(surf.MaterialName))
+                                {
+                                    allMaterialNames.Add(surf.MaterialName);
+                                }
                             }
                             else
                             {
-                                allSubMeshTextureIds.Add(null);
-                            }
-                            allSubMeshPreserveAlpha.Add(preserveAlpha);
-                            var eyeMatId = mat != null && IsEyeIrisSlotName(MaterialPreviewBuilder.SelectMainTextureSlotName(ResolveMaterialForPreview(mat) ?? mat))
-                                ? GetPreviewObjectKey(mat)
-                                : null;
-                            allSubMeshEyeMaterialIds.Add(eyeMatId);
-                            if (mat != null)
-                            {
-                                allMaterialNames.Add(matName);
+                                var fallbackSurf = new Services.Scene3DResolvedSurface(
+                                    BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
+                                    TextureAssetId: string.Empty,
+                                    UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                                    PreserveAlpha: false,
+                                    MaterialName: string.Empty,
+                                    ShadingMode: Services.Scene3DShadingMode.BasicFallback);
+                                partSurfaces.Add(fallbackSurf);
+                                allSurfaces.Add(fallbackSurf);
                             }
                         }
                     }
+
+                    pbrParts.Add(new Services.UnifiedMeshPartInput
+                    {
+                        Mesh = mesh,
+                        WorldMatrix = Services.UnifiedSingleAssetSceneBuilder.ConvertUnityTransformArrayToRightHanded(partTransform),
+                        Name = !string.IsNullOrWhiteSpace(partGameObjectName) ? partGameObjectName : (mesh.m_Name ?? $"Part_{partIdx}"),
+                        SourceFileName = mesh.assetsFile?.fileName ?? string.Empty,
+                        SubMeshSurfaces = partSurfaces
+                    });
                 }
 
                 if (meshPreviewId != texturePreviewIdCounter)
@@ -984,122 +1015,69 @@ public partial class MainWindow
                     return;
                 }
 
-                BuildDeduplicatedPreviewTexturesByAssetIds(
-                    allSubMeshTextureIds,
-                    () => meshPreviewId != texturePreviewIdCounter,
-                    out var uniqueTextures,
-                    out var uniqueWidths,
-                    out var uniqueHeights,
-                    out var subMeshToTextureIndex,
-                    out var loadedTextureFiles,
-                    allSubMeshPreserveAlpha,
-                    allSubMeshEyeMaterialIds);
+                var pbrSnapshot = Services.UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(
+                    pbrParts,
+                    candidate.ModelGroupName);
 
-                // Decode any non-indexed eager fallback textures that weren't in ProjectIndex.
-                if (fallbackTexturesBySlot.Count > 0)
+                SetActivePreviewDependencyFiles(meshes.Cast<AssetStudio.Object?>().ToArray());
+
+                var hasTextures = pbrSnapshot.UniqueTextureCount > 0;
+                var infoText = includeMeshInfo
+                    ? FormatModelGroupPreviewSummaryWithNames(candidate, meshes, localAssetItem, allMaterialNames)
+                    : string.Empty;
+                var loadedSnapshotReady = new System.Threading.ManualResetEventSlim(false);
+
+                Dispatcher.UIThread.Post(() =>
                 {
-                    foreach (var kvp in fallbackTexturesBySlot)
+                    try
                     {
                         if (meshPreviewId != texturePreviewIdCounter)
                         {
                             return;
                         }
 
-                        var mappedIdx = kvp.Key < subMeshToTextureIndex.Length ? subMeshToTextureIndex[kvp.Key] : -1;
-                        if (mappedIdx >= 0 && mappedIdx < uniqueTextures.Count && uniqueTextures[mappedIdx] == null)
+                        if (GLPreviewControl != null)
                         {
-                            try
-                            {
-                                var preserveAlpha = kvp.Key < allSubMeshPreserveAlpha.Count && allSubMeshPreserveAlpha[kvp.Key];
-                                var eyeMatId = kvp.Key < allSubMeshEyeMaterialIds.Count ? allSubMeshEyeMaterialIds[kvp.Key] : null;
-                                using var previewImg = LoadTexturePreviewThumbnail(kvp.Value, MaxCachedPreviewTextureDimension);
-                                var rgba = ConvertPreviewImageToRgbaBytes(
-                                    previewImg,
-                                    out var tw,
-                                    out var th,
-                                    preserveAlpha || !string.IsNullOrWhiteSpace(eyeMatId));
-                                if (rgba != null)
-                                {
-                                    if (!string.IsNullOrWhiteSpace(eyeMatId))
-                                    {
-                                        var seenEyeFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                                        var extraEyeFiles = new List<string>();
-                                        var eyeMatHandle = ResolveMaterialHandleByAssetIdForPreview(eyeMatId);
-                                        var eyeMat = eyeMatHandle != null ? ResolveSemanticRelationHandleForPreview(eyeMatHandle) as Material : null;
-                                        TryApplyMultiLayerEyeOverlaysForPreview(
-                                            eyeMat,
-                                            GetPreviewObjectKey(kvp.Value),
-                                            rgba,
-                                            tw,
-                                            th,
-                                            seenEyeFiles,
-                                            extraEyeFiles);
-                                        if (extraEyeFiles.Count > 0)
-                                        {
-                                            loadedTextureFiles.AddRange(extraEyeFiles);
-                                        }
-                                    }
-
-                                    uniqueTextures[mappedIdx] = rgba;
-                                    uniqueWidths[mappedIdx] = tw;
-                                    uniqueHeights[mappedIdx] = th;
-                                }
-                            }
-                            catch
-                            {
-                            }
+                            GLPreviewControl.LoadUnifiedAssetScene(pbrSnapshot, preserveCamera: true);
+                            GLPreviewControl.IsVisible = true;
+                            BuildMeshMaterialControlsFromUnifiedSurfaces(allSurfaces);
+                            ShowPreviewGeometryControls(showBoneControls: false);
+                            GLPreviewControl.Focus();
                         }
+
+                        if (includeMeshInfo)
+                        {
+                            SetPreviewInfoOverlay(infoText);
+                        }
+
+                        _activeMeshMaterialsLoading = false;
+                        PreviewSession.IsLoading = false;
+                        UpdatePreviewCacheBadge(
+                            fromCache: _activeMeshGeometryFromCache,
+                            sourceKind: _activeMeshBadgeSourceKind ?? "model-group",
+                            materialsLoading: false);
+
+                        StatusStripUpdate(hasTextures
+                            ? $"OpenGL PBR Preview | Model group: {candidate.ModelGroupName} | Parts: {meshes.Count:N0} | {pbrSnapshot.UniqueTextureCount} PBR texture(s)"
+                            : $"OpenGL PBR Preview | Model group: {candidate.ModelGroupName} | Parts: {meshes.Count:N0} | No textures found");
                     }
-                }
-
-                if (meshPreviewId != texturePreviewIdCounter)
-                {
-                    return;
-                }
-
-                SetActivePreviewDependencyFiles(meshes.Cast<AssetStudio.Object?>().ToArray());
-                if (loadedTextureFiles.Count > 0)
-                {
-                    AddActivePreviewDependencyFiles(loadedTextureFiles);
-                }
-
-                var hasTextures = uniqueTextures.Any(t => t != null);
-                var infoText = includeMeshInfo
-                    ? FormatModelGroupPreviewSummaryWithNames(candidate, meshes, localAssetItem, allMaterialNames)
-                    : string.Empty;
-
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (meshPreviewId != texturePreviewIdCounter)
+                    finally
                     {
-                        return;
+                        loadedSnapshotReady.Set();
                     }
-
-                    if (GLPreviewControl != null)
-                    {
-                        GLPreviewControl.ApplyMeshTextures(uniqueTextures, uniqueWidths, uniqueHeights, subMeshToTextureIndex);
-                        GLPreviewControl.IsVisible = true;
-                        BuildMeshMaterialControlsFromSlotSpecs(allSlotSpecs);
-                        ShowPreviewGeometryControls(showBoneControls: false);
-                        GLPreviewControl.Focus();
-                    }
-
-                    if (includeMeshInfo)
-                    {
-                        SetPreviewInfoOverlay(infoText);
-                    }
-
-                    _activeMeshMaterialsLoading = false;
-                    PreviewSession.IsLoading = false;
-                    UpdatePreviewCacheBadge(
-                        fromCache: _activeMeshGeometryFromCache,
-                        sourceKind: _activeMeshBadgeSourceKind ?? "model-group",
-                        materialsLoading: false);
-
-                    StatusStripUpdate(hasTextures
-                        ? $"OpenGL Preview | Model group: {candidate.ModelGroupName} | Parts: {meshes.Count:N0} | Textured"
-                        : $"OpenGL Preview | Model group: {candidate.ModelGroupName} | Parts: {meshes.Count:N0} | No textures found");
                 });
+
+                if (hasTextures)
+                {
+                    loadedSnapshotReady.Wait(TimeSpan.FromSeconds(5));
+                    if (meshPreviewId == texturePreviewIdCounter)
+                    {
+                        StreamSnapshotTexturesToGpu(
+                            pbrSnapshot,
+                            shouldCancel: () => IsWindowClosingOrClosed || meshPreviewId != texturePreviewIdCounter);
+                    }
+                }
+                loadedSnapshotReady.Dispose();
             }
             catch (Exception ex)
             {

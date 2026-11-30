@@ -1132,229 +1132,26 @@ public partial class MainWindow
                     streamedMeshCount = meshStats.StreamedMeshCount;
                 }
 
-                // Stage 2: Stream unique textures (Pass 1 = SQLite thumbnail cache, Pass 2 = 1 bundle at a time via ephemeral reader)
+                // Stage 2: Stream unique textures (shared zero-retention streamer for Scene 3D & Asset List Mesh/ModelGroup)
                 if (totalTextures == 0)
                 {
                     return;
                 }
 
-                var pendingBatch = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(24);
-                var coldMissesByDiskPath = new Dictionary<string, List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>>(StringComparer.OrdinalIgnoreCase);
-                var coldMissesNoDisk = new List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>();
-
-                void WaitForTextureBackpressure()
-                {
-                    int waits = 0;
-                    while (!token.IsCancellationRequested
-                        && GLPreviewControl.GetPendingScene3DTextureUploadCount() >= 24
-                        && waits++ < 250)
+                loadedTexCount = StreamSnapshotTexturesToGpu(
+                    snapshot,
+                    shouldCancel: () => token.IsCancellationRequested,
+                    onProgress: (done, total) =>
                     {
-                        Thread.Sleep(10);
-                    }
-                }
-
-                void FlushBatch(bool force)
-                {
-                    if (pendingBatch.Count == 0 || (!force && pendingBatch.Count < 16))
-                    {
-                        return;
-                    }
-
-                    WaitForTextureBackpressure();
-                    if (token.IsCancellationRequested) return;
-
-                    var batchCopy = pendingBatch.ToArray();
-                    pendingBatch.Clear();
-                    GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batchCopy);
-                    int snapshotLoaded = loadedTexCount;
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
+                        loadedTexCount = done;
+                        Dispatcher.UIThread.Post(() =>
                         {
-                            StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), {snapshot.UniqueMeshCount:N0} mesh(es), textures {snapshotLoaded:N0}/{totalTextures:N0}...");
-                        }
-                    }, DispatcherPriority.Background);
-                }
-
-                // Pass 2a: warm SQLite PreviewCacheEntries PNG thumbnail hits & already-in-memory Texture2D instances (0 bundle I/O!)
-                for (int i = 0; i < totalTextures; i++)
-                {
-                    if (token.IsCancellationRequested) return;
-                    var texRef = snapshot.UniqueTextures[i];
-                    if (string.IsNullOrWhiteSpace(texRef.AssetUniqueId)) continue;
-
-                    // Warm SQLite thumbnail cache hit
-                    if (assetsManager.LazyLoading)
-                    {
-                        try
-                        {
-                            using var cachedThumb = TryLoadCachedTexturePreviewThumbnailByAssetId(texRef.AssetUniqueId, MaxCachedPreviewTextureDimension);
-                            var rgba = ConvertPreviewImageToRgbaBytes(cachedThumb, out var tw, out var th, texRef.PreserveAlpha);
-                            if (rgba != null)
+                            if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
                             {
-                                pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
-                                loadedTexCount++;
-                                FlushBatch(force: false);
-                                continue;
+                                StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), {snapshot.UniqueMeshCount:N0} mesh(es), textures {done:N0}/{total:N0}...");
                             }
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    // Direct already-loaded Texture2D (Eager mode)
-                    if (snapshot.DirectTexturesByIndex != null
-                        && snapshot.DirectTexturesByIndex.TryGetValue(texRef.TextureIndex, out var directTex)
-                        && directTex != null)
-                    {
-                        try
-                        {
-                            using var previewImg = LoadTexturePreviewThumbnail(directTex, MaxCachedPreviewTextureDimension);
-                            var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, texRef.PreserveAlpha);
-                            if (rgba != null)
-                            {
-                                pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
-                                loadedTexCount++;
-                                FlushBatch(force: false);
-                                continue;
-                            }
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    // Queue cold miss grouped by physical bundle disk path (NEVER loads bundles into main assetsManager!)
-                    if (assetsManager.LazyLoading)
-                    {
-                        string? sfName = null;
-                        long pathId = 0;
-                        string? diskPath = null;
-
-                        var handle = assetsManager.ProjectIndex.GetHandle(texRef.AssetUniqueId);
-                        if (handle != null)
-                        {
-                            sfName = handle.SerializedFileName;
-                            pathId = handle.PathID;
-                            diskPath = ResolveLazyHandleSourcePath(handle)
-                                ?? (!string.IsNullOrWhiteSpace(sfName) ? ResolveSceneDependencyDiskPath(sfName) : null);
-                        }
-                        else if (TryParseSceneAssetUniqueId(texRef.AssetUniqueId, out var parsedSf, out var parsedPid))
-                        {
-                            sfName = parsedSf;
-                            pathId = parsedPid;
-                            diskPath = ResolveSceneDependencyDiskPath(parsedSf);
-                        }
-
-                        if (!string.IsNullOrWhiteSpace(sfName) && pathId != 0)
-                        {
-                            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
-                            {
-                                if (!coldMissesByDiskPath.TryGetValue(diskPath, out var list))
-                                {
-                                    list = new List<(int, string, long, bool)>(4);
-                                    coldMissesByDiskPath[diskPath] = list;
-                                }
-                                list.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
-                            }
-                            else
-                            {
-                                coldMissesNoDisk.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
-                            }
-                        }
-                    }
-                }
-
-                FlushBatch(force: true);
-
-                // Pass 2b: stream cold textures 1 physical bundle at a time using UnityFsBlockStream & dispose immediately!
-                foreach (var group in coldMissesByDiskPath)
-                {
-                    if (token.IsCancellationRequested) return;
-                    using var scope = Scene3DEphemeralBundleReader.Open(
-                        group.Key,
-                        projectRoot: assetsManager.ProjectRoot,
-                        specifyUnityVersion: assetsManager.SpecifyUnityVersion,
-                        externalTypeTreeStore: assetsManager.TypeTreeStore,
-                        serializedFilesOnly: false,
-                        lazyBlockDecompression: true);
-                    if (scope == null)
-                    {
-                        continue;
-                    }
-
-                    var items = group.Value;
-                    for (int i = 0; i < items.Count; i++)
-                    {
-                        if (token.IsCancellationRequested) return;
-                        var item = items[i];
-                        try
-                        {
-                            // cacheInSerializedFile: false -> Texture2D is GC-eligible immediately after thumbnail decode!
-                            var tex = scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false);
-                            if (tex != null)
-                            {
-                                using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
-                                var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
-                                if (rgba != null)
-                                {
-                                    pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));
-                                    loadedTexCount++;
-                                    FlushBatch(force: false);
-                                }
-                            }
-                        }
-                        catch
-                        {
-                        }
-                    }
-                    // scope.Dispose() frees UnityFsBlockStream + pooled buffers + file handles immediately!
-                }
-
-                // Fallback for non-disk in-memory files
-                for (int i = 0; i < coldMissesNoDisk.Count; i++)
-                {
-                    if (token.IsCancellationRequested) return;
-                    var item = coldMissesNoDisk[i];
-                    try
-                    {
-                        if (assetsManager.TryFindSerializedFile(item.SfName, null, out var sf) && sf != null)
-                        {
-                            Texture2D? tex = null;
-                            if (sf.TryGetObject(item.PathId, out var existing) && existing is Texture2D existingTex)
-                            {
-                                tex = existingTex;
-                            }
-                            else if (sf.reader != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(item.PathId, out var info))
-                            {
-                                using var localReader = sf.reader.Clone();
-                                tex = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Texture2D;
-                            }
-
-                            if (tex != null)
-                            {
-                                using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
-                                var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
-                                if (rgba != null)
-                                {
-                                    pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));
-                                    loadedTexCount++;
-                                    FlushBatch(force: false);
-                                }
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                FlushBatch(force: true);
-                if (assetsManager.LazyLoading)
-                {
-                    snapshot.ReleaseRetainedUnityAssets();
-                }
+                        }, DispatcherPriority.Background);
+                    });
             }, token);
 
             if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
@@ -1382,6 +1179,540 @@ public partial class MainWindow
                 ownedCts.Dispose();
             }
         }
+    }
+
+    /// <summary>
+    /// Shared zero-retention texture streamer for BOTH Full-Scene 3D and Asset List single-asset
+    /// (Mesh / ModelGroup) PBR previews. Streams Base, Normal, Mask, and Emission textures via
+    /// SQLite cache -> direct in-memory Texture2D -> ephemeral single-bundle decoding.
+    /// </summary>
+    internal int StreamSnapshotTexturesToGpu(
+        Scene3DPreviewSnapshot snapshot,
+        Func<bool> shouldCancel,
+        Action<int, int>? onProgress = null)
+    {
+        if (snapshot == null || snapshot.UniqueTextures.Count == 0 || GLPreviewControl == null)
+        {
+            return 0;
+        }
+
+        int totalTextures = snapshot.UniqueTextures.Count;
+        int loadedTexCount = 0;
+        var pendingBatch = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(24);
+        var coldMissesByDiskPath = new Dictionary<string, List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>>(StringComparer.OrdinalIgnoreCase);
+        var coldMissesNoDisk = new List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>();
+
+        void WaitForTextureBackpressure()
+        {
+            int waits = 0;
+            while (!shouldCancel()
+                && GLPreviewControl.GetPendingScene3DTextureUploadCount() >= 24
+                && waits++ < 250)
+            {
+                Thread.Sleep(10);
+            }
+        }
+
+        void FlushBatch(bool force)
+        {
+            if (pendingBatch.Count == 0 || (!force && pendingBatch.Count < 16))
+            {
+                return;
+            }
+
+            WaitForTextureBackpressure();
+            if (shouldCancel()) return;
+
+            var batchCopy = pendingBatch.ToArray();
+            pendingBatch.Clear();
+            GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batchCopy);
+            onProgress?.Invoke(loadedTexCount, totalTextures);
+        }
+
+        // Pass 1: warm SQLite thumbnail cache hits & direct already-loaded Texture2D objects
+        for (int i = 0; i < totalTextures; i++)
+        {
+            if (shouldCancel()) return loadedTexCount;
+            var texRef = snapshot.UniqueTextures[i];
+            if (string.IsNullOrWhiteSpace(texRef.AssetUniqueId)) continue;
+
+            if (assetsManager.LazyLoading)
+            {
+                try
+                {
+                    using var cachedThumb = TryLoadCachedTexturePreviewThumbnailByAssetId(texRef.AssetUniqueId, MaxCachedPreviewTextureDimension);
+                    var rgba = ConvertPreviewImageToRgbaBytes(cachedThumb, out var tw, out var th, texRef.PreserveAlpha);
+                    if (rgba != null)
+                    {
+                        pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
+                        loadedTexCount++;
+                        FlushBatch(force: false);
+                        continue;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (snapshot.DirectTexturesByIndex != null
+                && snapshot.DirectTexturesByIndex.TryGetValue(texRef.TextureIndex, out var directTex)
+                && directTex != null)
+            {
+                try
+                {
+                    using var previewImg = LoadTexturePreviewThumbnail(directTex, MaxCachedPreviewTextureDimension);
+                    var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, texRef.PreserveAlpha);
+                    if (rgba != null)
+                    {
+                        pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
+                        loadedTexCount++;
+                        FlushBatch(force: false);
+                        continue;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            string? sfName = null;
+            long pathId = 0;
+            string? diskPath = null;
+
+            var handle = assetsManager.ProjectIndex.GetHandle(texRef.AssetUniqueId);
+            if (handle != null)
+            {
+                sfName = handle.SerializedFileName;
+                pathId = handle.PathID;
+                diskPath = ResolveLazyHandleSourcePath(handle)
+                    ?? (!string.IsNullOrWhiteSpace(sfName) ? ResolveSceneDependencyDiskPath(sfName) : null);
+            }
+            else if (TryParseSceneAssetUniqueId(texRef.AssetUniqueId, out var parsedSf, out var parsedPid))
+            {
+                sfName = parsedSf;
+                pathId = parsedPid;
+                diskPath = ResolveSceneDependencyDiskPath(parsedSf);
+            }
+
+            if (!string.IsNullOrWhiteSpace(sfName) && pathId != 0)
+            {
+                if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                {
+                    if (!coldMissesByDiskPath.TryGetValue(diskPath, out var list))
+                    {
+                        list = new List<(int, string, long, bool)>(4);
+                        coldMissesByDiskPath[diskPath] = list;
+                    }
+                    list.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
+                }
+                else
+                {
+                    coldMissesNoDisk.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
+                }
+            }
+        }
+
+        FlushBatch(force: true);
+
+        // Pass 2: stream cold textures 1 physical bundle at a time using ephemeral reader (zero retention!)
+        foreach (var group in coldMissesByDiskPath)
+        {
+            if (shouldCancel()) return loadedTexCount;
+            using var scope = Scene3DEphemeralBundleReader.Open(
+                group.Key,
+                projectRoot: assetsManager.ProjectRoot,
+                specifyUnityVersion: assetsManager.SpecifyUnityVersion,
+                externalTypeTreeStore: assetsManager.TypeTreeStore,
+                serializedFilesOnly: false,
+                lazyBlockDecompression: true);
+            if (scope == null)
+            {
+                continue;
+            }
+
+            var items = group.Value;
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (shouldCancel()) return loadedTexCount;
+                var item = items[i];
+                try
+                {
+                    var tex = scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false);
+                    if (tex != null)
+                    {
+                        using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
+                        var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
+                        if (rgba != null)
+                        {
+                            pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));
+                            loadedTexCount++;
+                            FlushBatch(force: false);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        // Pass 3: fallback for non-disk in-memory files
+        for (int i = 0; i < coldMissesNoDisk.Count; i++)
+        {
+            if (shouldCancel()) return loadedTexCount;
+            var item = coldMissesNoDisk[i];
+            try
+            {
+                if (assetsManager.TryFindSerializedFile(item.SfName, null, out var sf) && sf != null)
+                {
+                    Texture2D? tex = null;
+                    if (sf.TryGetObject(item.PathId, out var existing) && existing is Texture2D existingTex)
+                    {
+                        tex = existingTex;
+                    }
+                    else if (sf.reader != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(item.PathId, out var info))
+                    {
+                        using var localReader = sf.reader.Clone();
+                        tex = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Texture2D;
+                    }
+
+                    if (tex != null)
+                    {
+                        using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
+                        var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
+                        if (rgba != null)
+                        {
+                            pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));
+                            loadedTexCount++;
+                            FlushBatch(force: false);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        FlushBatch(force: true);
+        if (assetsManager.LazyLoading)
+        {
+            snapshot.ReleaseRetainedUnityAssets();
+        }
+
+        return loadedTexCount;
+    }
+
+    /// <summary>
+    /// Shared unified PBR surface builder for single-asset Mesh / ModelGroup previews in the Asset List,
+    /// reusing the exact same MaterialPbrApproximationResolver + Material Variant + Normal/Mask/Emission
+    /// resolution pipeline as Full-Scene 3D.
+    /// </summary>
+    internal Scene3DResolvedSurface ResolveUnifiedPbrSurfaceForMaterial(
+        Material rootMat,
+        string? cacheFolder,
+        string? cacheSignature,
+        string? meshOrObjectNameHint = null)
+    {
+        var displayMat = ResolveMaterialForPreview(rootMat) ?? rootMat;
+        var pbr = MaterialPbrApproximationResolver.Resolve(displayMat);
+
+        var baseTexId = string.Empty;
+        Texture2D? directBaseTex = null;
+        var normalTexId = string.Empty;
+        Texture2D? directNormalTex = null;
+        var maskTexId = string.Empty;
+        Texture2D? directMaskTex = null;
+        int maskPackingKind = 0;
+        var emissionTexId = string.Empty;
+        Texture2D? directEmissionTex = null;
+
+        void TryResolveSlotTexture(
+            string? slotName,
+            ref string texId,
+            ref Texture2D? directTex)
+        {
+            if (string.IsNullOrWhiteSpace(slotName) || (!string.IsNullOrEmpty(texId) || directTex != null))
+            {
+                return;
+            }
+
+            var envs = displayMat.m_SavedProperties?.m_TexEnvs;
+            if (envs == null) return;
+            for (int i = 0; i < envs.Length; i++)
+            {
+                if (!string.Equals(envs[i].Key, slotName, StringComparison.OrdinalIgnoreCase)) continue;
+                var pptr = envs[i].Value?.m_Texture;
+                if (pptr == null || pptr.IsNull) continue;
+
+                var handle = FindTextureHandleForPPtr(displayMat, pptr);
+                if (handle != null && !string.IsNullOrWhiteSpace(handle.UniqueID))
+                {
+                    texId = handle.UniqueID;
+                    return;
+                }
+
+                var fallback = ResolveTexturePPtrForPreview(displayMat, pptr);
+                if (fallback != null)
+                {
+                    directTex = fallback;
+                    texId = GetPreviewObjectKey(fallback);
+                    return;
+                }
+            }
+        }
+
+        TryResolveSlotTexture(pbr.BaseColorSlot?.PropertyName, ref baseTexId, ref directBaseTex);
+        if (string.IsNullOrEmpty(baseTexId) && directBaseTex == null)
+        {
+            foreach (var pref in MaterialPreviewBuilder.PreferredTextureSlots)
+            {
+                TryResolveSlotTexture(pref, ref baseTexId, ref directBaseTex);
+                if (!string.IsNullOrEmpty(baseTexId) || directBaseTex != null) break;
+            }
+        }
+        if (string.IsNullOrEmpty(baseTexId) && directBaseTex == null)
+        {
+            var foundTex = FindTextureForMaterial(displayMat);
+            if (foundTex != null)
+            {
+                directBaseTex = foundTex;
+                baseTexId = GetPreviewObjectKey(foundTex);
+            }
+        }
+
+        TryResolveSlotTexture(pbr.NormalSlot?.PropertyName, ref normalTexId, ref directNormalTex);
+        if (string.IsNullOrEmpty(normalTexId) && directNormalTex == null)
+        {
+            foreach (var slot in Scene3DSceneBuilder.NormalTextureSlotOrder)
+            {
+                TryResolveSlotTexture(slot, ref normalTexId, ref directNormalTex);
+                if (!string.IsNullOrEmpty(normalTexId) || directNormalTex != null) break;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(pbr.MetallicRoughnessOrMaskSlot?.PropertyName))
+        {
+            TryResolveSlotTexture(pbr.MetallicRoughnessOrMaskSlot!.PropertyName, ref maskTexId, ref directMaskTex);
+            if (!string.IsNullOrEmpty(maskTexId) || directMaskTex != null)
+            {
+                maskPackingKind = Scene3DSceneBuilder.MapMaskPackingKind(pbr.MaskPacking, pbr.MetallicRoughnessOrMaskSlot!.PropertyName);
+            }
+        }
+        if (string.IsNullOrEmpty(maskTexId) && directMaskTex == null)
+        {
+            foreach (var slot in Scene3DSceneBuilder.HdrpMaskTextureSlotOrder)
+            {
+                TryResolveSlotTexture(slot, ref maskTexId, ref directMaskTex);
+                if (!string.IsNullOrEmpty(maskTexId) || directMaskTex != null) { maskPackingKind = 2; break; }
+            }
+        }
+        if (string.IsNullOrEmpty(maskTexId) && directMaskTex == null)
+        {
+            foreach (var slot in Scene3DSceneBuilder.GltfMetallicRoughnessSlotOrder)
+            {
+                TryResolveSlotTexture(slot, ref maskTexId, ref directMaskTex);
+                if (!string.IsNullOrEmpty(maskTexId) || directMaskTex != null) { maskPackingKind = 3; break; }
+            }
+        }
+        if (string.IsNullOrEmpty(maskTexId) && directMaskTex == null)
+        {
+            foreach (var slot in Scene3DSceneBuilder.UnityMetallicGlossSlotOrder)
+            {
+                TryResolveSlotTexture(slot, ref maskTexId, ref directMaskTex);
+                if (!string.IsNullOrEmpty(maskTexId) || directMaskTex != null) { maskPackingKind = 1; break; }
+            }
+        }
+        if (string.IsNullOrEmpty(maskTexId) && directMaskTex == null)
+        {
+            TryResolveSlotTexture(pbr.OcclusionSlot?.PropertyName, ref maskTexId, ref directMaskTex);
+            if (string.IsNullOrEmpty(maskTexId) && directMaskTex == null)
+            {
+                foreach (var slot in Scene3DSceneBuilder.OcclusionTextureSlotOrder)
+                {
+                    TryResolveSlotTexture(slot, ref maskTexId, ref directMaskTex);
+                    if (!string.IsNullOrEmpty(maskTexId) || directMaskTex != null) break;
+                }
+            }
+            if (!string.IsNullOrEmpty(maskTexId) || directMaskTex != null) maskPackingKind = 4;
+        }
+
+        TryResolveSlotTexture(pbr.EmissionSlot?.PropertyName, ref emissionTexId, ref directEmissionTex);
+        if (string.IsNullOrEmpty(emissionTexId) && directEmissionTex == null)
+        {
+            foreach (var slot in Scene3DSceneBuilder.EmissionTextureSlotOrder)
+            {
+                TryResolveSlotTexture(slot, ref emissionTexId, ref directEmissionTex);
+                if (!string.IsNullOrEmpty(emissionTexId) || directEmissionTex != null) break;
+            }
+        }
+
+        string matSfName = rootMat.assetsFile?.fileName ?? string.Empty;
+        string matAssetId = rootMat.assetsFile != null
+            ? AssetHandle.BuildUniqueID(rootMat.assetsFile, rootMat.m_PathID)
+            : string.Empty;
+        bool preserveAlpha = IsDecalMeshOrObjectName(meshOrObjectNameHint)
+            || ShouldPreserveMaterialTextureAlpha(displayMat);
+
+        var surface = UnifiedSingleAssetSceneBuilder.BuildResolvedSurfaceFromPbr(
+            pbr: pbr,
+            materialName: rootMat.m_Name ?? string.Empty,
+            materialSourceFileName: matSfName,
+            materialPathId: rootMat.m_PathID,
+            materialAssetId: matAssetId,
+            baseTexAssetId: baseTexId,
+            normalTexAssetId: normalTexId,
+            maskTexAssetId: maskTexId,
+            maskPackingKind: maskPackingKind,
+            emissionTexAssetId: emissionTexId,
+            preserveAlpha: preserveAlpha);
+
+        return surface with
+        {
+            DirectTexture = directBaseTex,
+            DirectNormalTexture = directNormalTex,
+            DirectMaskTexture = directMaskTex,
+            DirectEmissionTexture = directEmissionTex
+        };
+    }
+
+    internal Scene3DResolvedSurface BuildUnifiedPbrSurfaceFromResolvedSlot(
+        ResolvedMeshSubMeshMaterial slot,
+        string? cacheFolder,
+        string? cacheSignature,
+        string? meshOrObjectNameHint = null)
+    {
+        // Prefer full Material PBR resolution when available (ephemeral/cached handle) so Normal/Mask/Emission/Smoothness are 100%!
+        if (!string.IsNullOrWhiteSpace(slot.MaterialAssetId))
+        {
+            var matHandle = ResolveMaterialHandleByAssetIdForPreview(slot.MaterialAssetId);
+            if (matHandle?.RealObject is Material loadedInMem)
+            {
+                return ResolveUnifiedPbrSurfaceForMaterial(loadedInMem, cacheFolder, cacheSignature, meshOrObjectNameHint);
+            }
+
+            if (matHandle != null && ResolveSemanticRelationHandleForPreview(matHandle) is Material loadedMat)
+            {
+                return ResolveUnifiedPbrSurfaceForMaterial(loadedMat, cacheFolder, cacheSignature, meshOrObjectNameHint);
+            }
+        }
+
+        // Fast zero-bundle-I/O fallback from SQLite MaterialCache + MaterialTextures
+        Scene3DSceneBuilder.TrySplitAssetUniqueId(slot.MaterialAssetId, out var matSfName, out var matPathId);
+        string normalTexId = string.Empty;
+        string maskTexId = string.Empty;
+        int maskPackingKind = 0;
+        string emissionTexId = string.Empty;
+        string shaderName = string.Empty;
+        var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
+
+        if (!string.IsNullOrWhiteSpace(slot.MaterialAssetId)
+            && !string.IsNullOrWhiteSpace(cacheFolder)
+            && !string.IsNullOrWhiteSpace(cacheSignature))
+        {
+            var cachedMat = _sqliteCache.LoadMaterialCacheEntry(cacheFolder, cacheSignature, slot.MaterialAssetId);
+            if (cachedMat != null)
+            {
+                shaderName = cachedMat.ShaderName ?? string.Empty;
+            }
+
+            var texSlots = _sqliteCache.LoadMaterialTextureSlots(cacheFolder, cacheSignature, slot.MaterialAssetId);
+            for (int i = 0; i < texSlots.Count; i++)
+            {
+                var ts = texSlots[i];
+                if (string.IsNullOrWhiteSpace(ts.SlotName) || string.IsNullOrWhiteSpace(ts.TextureAssetId)) continue;
+                if (string.Equals(ts.SlotName, slot.MainTextureSlotName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ts.TextureAssetId, slot.MainTextureAssetId, StringComparison.Ordinal))
+                {
+                    float sx = float.IsFinite(ts.ScaleX) && MathF.Abs(ts.ScaleX) > 1e-5f ? ts.ScaleX : 1f;
+                    float sy = float.IsFinite(ts.ScaleY) && MathF.Abs(ts.ScaleY) > 1e-5f ? ts.ScaleY : 1f;
+                    float ox = float.IsFinite(ts.OffsetX) ? ts.OffsetX : 0f;
+                    float oy = float.IsFinite(ts.OffsetY) ? ts.OffsetY : 0f;
+                    uvScaleOffset = new System.Numerics.Vector4(sx, sy, ox, oy);
+                }
+                else if (string.IsNullOrEmpty(normalTexId) && Scene3DSceneBuilder.NormalTextureSlotOrder.Contains(ts.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    normalTexId = ts.TextureAssetId;
+                }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.HdrpMaskTextureSlotOrder.Contains(ts.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = ts.TextureAssetId;
+                    maskPackingKind = 2;
+                }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.GltfMetallicRoughnessSlotOrder.Contains(ts.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = ts.TextureAssetId;
+                    maskPackingKind = 3;
+                }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.UnityMetallicGlossSlotOrder.Contains(ts.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = ts.TextureAssetId;
+                    maskPackingKind = 1;
+                }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.OcclusionTextureSlotOrder.Contains(ts.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = ts.TextureAssetId;
+                    maskPackingKind = 4;
+                }
+                else if (string.IsNullOrEmpty(emissionTexId) && Scene3DSceneBuilder.EmissionTextureSlotOrder.Contains(ts.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    emissionTexId = ts.TextureAssetId;
+                }
+            }
+        }
+
+        string baseTexId = !string.IsNullOrWhiteSpace(slot.MainTextureAssetId)
+            && !MaterialPreviewBuilder.IsNonDiffuseTextureSlot(slot.MainTextureSlotName)
+            ? slot.MainTextureAssetId
+            : string.Empty;
+        string matName = !string.IsNullOrWhiteSpace(slot.MaterialName)
+            ? slot.MaterialName
+            : (!string.IsNullOrWhiteSpace(slot.MaterialAssetId) ? GetPreviewHandleName(slot.MaterialAssetId, "Material") : string.Empty);
+
+        var inferredAlpha = Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), matName, shaderName);
+        bool preserveAlpha = ShouldPreserveResolvedSlotTextureAlphaForPreview(slot, meshOrObjectNameHint)
+            || inferredAlpha != MaterialPbrAlphaMode.Opaque;
+        var effectiveAlpha = preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
+            ? MaterialPbrAlphaMode.Mask
+            : inferredAlpha;
+        bool isUnlit = !string.IsNullOrWhiteSpace(shaderName)
+            && shaderName.Contains("unlit", StringComparison.OrdinalIgnoreCase);
+        bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(null, matName, shaderName);
+        bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(null, effectiveAlpha, matName, shaderName);
+        var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
+            isUnlit,
+            isToon,
+            hasDiffuseTexture: !string.IsNullOrEmpty(baseTexId),
+            hasSecondaryPbrMaps: !string.IsNullOrEmpty(normalTexId) || !string.IsNullOrEmpty(maskTexId) || !string.IsNullOrEmpty(emissionTexId),
+            hasMaterialOrShaderIdentity: !string.IsNullOrWhiteSpace(shaderName) || !string.IsNullOrWhiteSpace(matName));
+
+        var baseColor = new System.Numerics.Vector4(
+            ClampPreviewColor(slot.BaseColorR),
+            ClampPreviewColor(slot.BaseColorG),
+            ClampPreviewColor(slot.BaseColorB),
+            ClampPreviewColor(slot.BaseColorA));
+
+        return new Scene3DResolvedSurface(
+            BaseColor: baseColor,
+            TextureAssetId: baseTexId,
+            UvScaleOffset: uvScaleOffset,
+            PreserveAlpha: preserveAlpha,
+            MaterialName: matName,
+            AlphaMode: (int)effectiveAlpha,
+            IsUnlit: isUnlit,
+            EmissionColor: !string.IsNullOrEmpty(emissionTexId) ? System.Numerics.Vector3.One : default,
+            NormalTextureAssetId: normalTexId,
+            MaskTextureAssetId: maskTexId,
+            MaskPackingKind: maskPackingKind,
+            EmissionTextureAssetId: emissionTexId,
+            IsDoubleSided: isDoubleSided,
+            IsToon: isToon,
+            ShadingMode: shadingMode,
+            ShaderName: shaderName,
+            MaterialAssetId: slot.MaterialAssetId ?? string.Empty,
+            MaterialSourceFileName: matSfName,
+            MaterialPathId: matPathId);
     }
 
     private static bool TryParseSceneAssetUniqueId(string uniqueId, out string serializedFileName, out long pathId)

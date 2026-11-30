@@ -291,7 +291,9 @@ public partial class MainWindow
                 normal: normalPayload,
                 maskOrMetallicRoughness: maskPayload,
                 occlusion: occlusionPayload,
-                emission: emissionPayload);
+                emission: emissionPayload,
+                materialSourceFileName: m_Material.assetsFile?.fileName ?? string.Empty,
+                materialPathId: m_Material.m_PathID);
 
             var pbrDiag = ShaderConversionClassifier.ClassifyPreviewFromSurface(
                 pbrSurface,

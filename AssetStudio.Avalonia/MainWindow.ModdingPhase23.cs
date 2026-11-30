@@ -30,7 +30,6 @@ public partial class MainWindow
     private string? _dockedMaterialEditorDisplayName;
     private CancellationTokenSource? _dockedMaterialEditorThumbCts;
     private readonly Dictionary<string, MaterialLiveTexturePayload?> _dockedLiveTexturePayloadCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<MaterialLiveTexturePayload, MaterialPbrTexturePayload> _dockedLivePbrTexturePayloadCache = new();
     private readonly HashSet<string> _dockedLiveTextureDecodeInFlight = new(StringComparer.OrdinalIgnoreCase);
     private string? ResolveCurrentProjectRootForHistory()
     {
@@ -196,9 +195,24 @@ public partial class MainWindow
     internal async Task EditSelectedMaterialCopyCommandHandlerAsync()
     {
         var item = ResolveSingleSelectedAsset(ClassIDType.Material);
+        if (item == null && SelectedMeshMaterialSlot is { } meshSlot
+            && (meshSlot.MaterialPathId != 0 || (!string.IsNullOrWhiteSpace(meshSlot.MaterialName) && !string.Equals(meshSlot.MaterialName, "No Material", StringComparison.Ordinal))))
+        {
+            StatusStripUpdate($"Resolving Material '{meshSlot.MaterialName}'...");
+            item = await ResolveScene3DAssetItemAsync(
+                meshSlot.MaterialSourceFileName,
+                meshSlot.MaterialPathId,
+                ClassIDType.Material,
+                meshSlot.MaterialName);
+            if (item == null && !string.IsNullOrWhiteSpace(meshSlot.MaterialName))
+            {
+                item = FindAssetItemByNameAndType(meshSlot.MaterialName, ClassIDType.Material, meshSlot.MaterialSourceFileName, null);
+            }
+        }
+
         if (item == null)
         {
-            const string msg = "Select a single Material in the Asset List to edit its properties or texture PPtrs into a verified copy.";
+            const string msg = "Select a Material in the Asset List (or a Mesh with an assigned Material) to edit its properties or textures.";
             StatusStripUpdate(msg);
             await ViewModel.DialogService.ShowMessageAsync("Edit & Repack Material Properties", msg);
             return;
@@ -410,7 +424,13 @@ public partial class MainWindow
             RightTabControl.SelectedIndex = 0;
         }
 
+        bool keepActiveMesh3DPreview = !ViewModel.Scene3DPreview.IsSceneModeActive
+            && PreviewSession.ActiveKind == PreviewSurfaceKind.Mesh3D
+            && GLPreviewControl != null
+            && GLPreviewControl.IsUnifiedAssetPreviewActive;
+
         if (!ViewModel.Scene3DPreview.IsSceneModeActive
+            && !keepActiveMesh3DPreview
             && (PreviewSession.ActiveKind != PreviewSurfaceKind.Material
                 || PreviewSession.ShaderPreview.IsActive
                 || GLPreviewControl == null
@@ -466,7 +486,6 @@ public partial class MainWindow
         _dockedMaterialEditorSerializedEntryName = null;
         _dockedMaterialEditorDisplayName = null;
         _dockedLiveTexturePayloadCache.Clear();
-        _dockedLivePbrTexturePayloadCache.Clear();
         _dockedLiveTextureDecodeInFlight.Clear();
 
         if (DockedMaterialEditorPanel != null)
@@ -545,14 +564,7 @@ public partial class MainWindow
             return;
         }
 
-        if (GLPreviewControl == null)
-        {
-            return;
-        }
-
-        bool isSceneMode = ViewModel.Scene3DPreview.IsSceneModeActive;
-        bool isSinglePbrMode = !isSceneMode && GLPreviewControl.IsMaterialPbrModeActive;
-        if (!isSceneMode && !isSinglePbrMode)
+        if (GLPreviewControl == null || !GLPreviewControl.IsUnifiedSceneRendererActive)
         {
             return;
         }
@@ -632,52 +644,8 @@ public partial class MainWindow
             emissionMode: emissionMode,
             emissionTexture: emissionTex);
 
-        if (isSceneMode)
-        {
-            GLPreviewControl.ApplyScene3DLiveMaterialOverride(liveOverride);
-            return;
-        }
-
-        // Single-Material OpenGL PBR sphere live update (reuses cached texture payloads so slider drags never re-upload GPU textures)
-        var originalPbr = GLPreviewControl.GetOriginalMaterialPbrPayload();
-        var singlePbrPayload = new MaterialPbrPreviewPayload(
-            liveOverride.Surface,
-            baseColor: ResolveSinglePbrChannelPayload(originalPbr?.BaseColor, baseMode, baseTex),
-            normal: ResolveSinglePbrChannelPayload(originalPbr?.Normal, normalMode, normalTex),
-            maskOrMetallicRoughness: ResolveSinglePbrChannelPayload(originalPbr?.MaskOrMetallicRoughness, maskMode, maskTex),
-            occlusion: originalPbr?.Occlusion,
-            emission: ResolveSinglePbrChannelPayload(originalPbr?.Emission, emissionMode, emissionTex));
-        GLPreviewControl.ApplySingleMaterialPbrLivePreview(singlePbrPayload);
-    }
-
-    private MaterialPbrTexturePayload? ResolveSinglePbrChannelPayload(
-        MaterialPbrTexturePayload? originalPayload,
-        LiveTextureOverrideMode mode,
-        MaterialLiveTexturePayload? liveReplacement)
-    {
-        return mode switch
-        {
-            LiveTextureOverrideMode.Clear => null,
-            LiveTextureOverrideMode.Replace when liveReplacement != null => GetOrCreateCachedPbrTexturePayload(liveReplacement),
-            _ => originalPayload
-        };
-    }
-
-    private MaterialPbrTexturePayload GetOrCreateCachedPbrTexturePayload(MaterialLiveTexturePayload livePayload)
-    {
-        if (_dockedLivePbrTexturePayloadCache.TryGetValue(livePayload, out var cached))
-        {
-            return cached;
-        }
-
-        if (_dockedLivePbrTexturePayloadCache.Count >= MaterialEditorMaxLiveTextureCacheEntries)
-        {
-            _dockedLivePbrTexturePayloadCache.Clear();
-        }
-
-        var created = new MaterialPbrTexturePayload(livePayload.Width, livePayload.Height, livePayload.RgbaBytes);
-        _dockedLivePbrTexturePayloadCache[livePayload] = created;
-        return created;
+        // Unified live preview: one single API works identically across Full-Scene 3D, Material Sphere, Single Mesh, and ModelGroup!
+        GLPreviewControl.ApplyScene3DLiveMaterialOverride(liveOverride);
     }
 
     private (LiveTextureOverrideMode Mode, MaterialLiveTexturePayload? Payload) ResolveLiveChannelTextureOverride(
@@ -979,7 +947,6 @@ public partial class MainWindow
         if (_dockedLiveTexturePayloadCache.Count >= MaterialEditorMaxLiveTextureCacheEntries)
         {
             _dockedLiveTexturePayloadCache.Clear();
-            _dockedLivePbrTexturePayloadCache.Clear();
         }
 
         _dockedLiveTexturePayloadCache[cacheKey] = payload;
@@ -992,13 +959,9 @@ public partial class MainWindow
             return;
         }
 
-        if (ViewModel.Scene3DPreview.IsSceneModeActive)
+        if (GLPreviewControl.IsUnifiedSceneRendererActive)
         {
             GLPreviewControl.ClearScene3DLiveMaterialOverrides();
-        }
-        else if (GLPreviewControl.IsMaterialPbrModeActive)
-        {
-            GLPreviewControl.RestoreOriginalMaterialPbrPreview();
         }
     }
 

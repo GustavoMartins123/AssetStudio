@@ -66,6 +66,38 @@ public partial class MainWindow
             return;
         }
 
+        // Single-Asset unified PBR preview (Mesh / ModelGroup / Material): select clicked submesh Material slot
+        if (!ViewModel.Scene3DPreview.IsSceneModeActive)
+        {
+            if (hit == null)
+            {
+                return;
+            }
+
+            if (MeshMaterialSelector != null && (uint)hit.Item.Index < (uint)meshMaterialPreviewSlots.Count)
+            {
+                var prevUpdating = updatingMeshMaterialControls;
+                updatingMeshMaterialControls = true;
+                try
+                {
+                    MeshMaterialSelector.SelectedIndex = hit.Item.Index;
+                    MeshPreview.SelectedMaterialSlot = meshMaterialPreviewSlots[hit.Item.Index];
+                }
+                finally
+                {
+                    updatingMeshMaterialControls = prevUpdating;
+                }
+                UpdateMeshMaterialControlValues();
+            }
+
+            var singleBadge = Scene3DPreviewViewModel.FormatShadingModeBadge(hit.Item.ShadingMode);
+            var singleMatPart = !string.IsNullOrWhiteSpace(hit.Item.MaterialName)
+                ? $" | Material: {hit.Item.MaterialName}"
+                : string.Empty;
+            StatusStripUpdate($"Selected part: {hit.Item.Name} [{singleBadge}]{singleMatPart}");
+            return;
+        }
+
         _scene3DInspectOverrideTarget = null;
         ViewModel.Scene3DPreview.SelectPickedItem(hit);
         if (hit == null)

@@ -1789,6 +1789,15 @@
                                                 <Button x:Name="MeshMaterialResetColorButton" Content="Reset Color" MinWidth="82" Height="24" Padding="8,2" FontSize="10" HorizontalContentAlignment="Center" Command="{Binding ResetMeshMaterialColorCommand}" />
                                             </Grid>
                                             <ComboBox x:Name="MeshMaterialSelector" MinHeight="28" MaxDropDownHeight="240" SelectionChanged="MeshMaterialSelector_SelectionChanged" />
+                                            <Button x:Name="MeshMaterialEditLiveButton"
+                                                    Content="Edit Material (Live)"
+                                                    HorizontalAlignment="Stretch"
+                                                    HorizontalContentAlignment="Center"
+                                                    Height="26"
+                                                    FontSize="10.5"
+                                                    FontWeight="SemiBold"
+                                                    Command="{Binding EditSelectedMaterialCopyCommand}"
+                                                    ToolTip.Tip="Open docked Live Material Editor for this submesh's Material directly on the 3D preview" />
                                             <Border x:Name="MeshMaterialColorSwatch" Height="16" CornerRadius="3" BorderBrush="#66ffffff" BorderThickness="1" />
 
                                             <Grid ColumnDefinitions="*,Auto">

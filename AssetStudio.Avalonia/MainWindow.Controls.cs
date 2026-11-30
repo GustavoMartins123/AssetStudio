@@ -16,6 +16,8 @@ public sealed class MeshMaterialPreviewSlot
 {
     public int SlotIndex { get; init; }
     public string MaterialName { get; init; } = string.Empty;
+    public string MaterialSourceFileName { get; init; } = string.Empty;
+    public long MaterialPathId { get; init; }
     public global::OpenTK.Mathematics.Vector4 BaseColor { get; init; } = global::OpenTK.Mathematics.Vector4.One;
     public global::OpenTK.Mathematics.Vector4 CurrentColor { get; set; } = global::OpenTK.Mathematics.Vector4.One;
 
@@ -1010,6 +1012,57 @@ public partial class MainWindow
                     MaterialName = string.IsNullOrEmpty(slot.MaterialName) ? "No Material" : slot.MaterialName,
                     BaseColor = slot.BaseColor,
                     CurrentColor = slot.BaseColor
+                });
+            }
+
+            if (MeshMaterialSelector != null)
+            {
+                MeshMaterialSelector.SelectedIndex = meshMaterialPreviewSlots.Count > 0 ? 0 : -1;
+            }
+        }
+        finally
+        {
+            updatingMeshMaterialControls = false;
+        }
+
+        MeshPreview.SetMaterialSlots(meshMaterialPreviewSlots.ToArray(), selectedIndex: 0);
+        UpdateMeshMaterialControlValues();
+        ApplyMeshMaterialOverrides();
+    }
+
+    private void BuildMeshMaterialControlsFromUnifiedSurfaces(
+        IReadOnlyList<Services.Scene3DResolvedSurface> surfaces)
+    {
+        updatingMeshMaterialControls = true;
+        try
+        {
+            if (MeshMaterialSelector != null)
+            {
+                MeshMaterialSelector.SelectedItem = null;
+                MeshMaterialSelector.SelectedIndex = -1;
+                if (MeshMaterialSelector.ItemsSource != meshMaterialPreviewSlots)
+                {
+                    MeshMaterialSelector.ItemsSource = meshMaterialPreviewSlots;
+                }
+            }
+
+            meshMaterialPreviewSlots.Clear();
+            for (int i = 0; i < surfaces.Count; i++)
+            {
+                var surface = surfaces[i];
+                var baseColor = new global::OpenTK.Mathematics.Vector4(
+                    ClampPreviewColor(surface.BaseColor.X),
+                    ClampPreviewColor(surface.BaseColor.Y),
+                    ClampPreviewColor(surface.BaseColor.Z),
+                    ClampPreviewColor(surface.BaseColor.W));
+                meshMaterialPreviewSlots.Add(new MeshMaterialPreviewSlot
+                {
+                    SlotIndex = i,
+                    MaterialName = string.IsNullOrWhiteSpace(surface.MaterialName) ? "No Material" : surface.MaterialName,
+                    MaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty,
+                    MaterialPathId = surface.MaterialPathId,
+                    BaseColor = baseColor,
+                    CurrentColor = baseColor
                 });
             }
 
