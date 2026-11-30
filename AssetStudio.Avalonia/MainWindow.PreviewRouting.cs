@@ -5,7 +5,11 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Numerics;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -780,25 +784,350 @@ public partial class MainWindow : Window
     }
 
     private void PreviewPrefabInstanceAsync(AssetItem assetItem, Object prefab, string fbxHeader)
+        => PreviewPrefabOrGameObject3DAsync(assetItem, directGameObject: null, prefabAsset: prefab, fbxHeader: fbxHeader);
+
+    private void PreviewGameObject3DAsync(AssetItem assetItem, GameObject gameObject, string fbxHeader)
+        => PreviewPrefabOrGameObject3DAsync(assetItem, directGameObject: gameObject, prefabAsset: null, fbxHeader: fbxHeader);
+
+    private void PreviewPrefabOrGameObject3DAsync(
+        AssetItem assetItem,
+        GameObject? directGameObject,
+        Object? prefabAsset,
+        string fbxHeader)
     {
+        bool isPrefab = prefabAsset != null;
+        string kindLabel = isPrefab ? "prefab" : "GameObject";
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         PreviewSession.ActivateSurface(
-            PreviewSurfaceKind.Prefab,
+            isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Mesh3D,
             assetItem,
             isLoading: true,
-            loadingStatusText: $"Loading prefab preview: {assetItem.Name}...");
-        PreviewSession.TextContent = "Loading prefab preview...";
+            loadingStatusText: $"Loading {kindLabel} 3D preview: {assetItem.Name}...");
+        PreviewSession.TextContent = $"Loading {kindLabel} preview...";
         TextPreviewBox.Text = PreviewSession.TextContent;
         TextPreviewBox.IsVisible = true;
         PreviewLabel.IsVisible = false;
-        StatusStripUpdate($"Loading prefab preview: {assetItem.Name}...");
+        StatusStripUpdate($"Loading {kindLabel} preview: {assetItem.Name}...");
+
+        bool includeInfo = ViewModel.Options.DisplayInfo;
 
         _ = Task.Run(() =>
         {
             try
             {
                 token.ThrowIfCancellationRequested();
-                var formatted = FormatPrefabCore(prefab, token);
+
+                GameObject? rootGo = directGameObject;
+                if (rootGo == null && prefabAsset != null)
+                {
+                    var dict = prefabAsset.ToType();
+                    if (dict != null && dict.Contains("m_RootGameObject"))
+                    {
+                        var resolvedRoot = ResolvePPtr(dict["m_RootGameObject"], prefabAsset.assetsFile);
+                        rootGo = resolvedRoot as GameObject;
+                        if (rootGo == null && dict["m_RootGameObject"] is OrderedDictionary rootDict
+                            && rootDict.Contains("m_FileID") && rootDict.Contains("m_PathID"))
+                        {
+                            int fileId = Convert.ToInt32(rootDict["m_FileID"], CultureInfo.InvariantCulture);
+                            long pathId = Convert.ToInt64(rootDict["m_PathID"], CultureInfo.InvariantCulture);
+                            if (pathId != 0 && prefabAsset.assetsFile != null)
+                            {
+                                string? targetSf = fileId == 0
+                                    ? prefabAsset.assetsFile.fileName
+                                    : (fileId > 0 && prefabAsset.assetsFile.m_Externals != null && fileId - 1 < prefabAsset.assetsFile.m_Externals.Count
+                                        ? prefabAsset.assetsFile.m_Externals[fileId - 1]?.fileName
+                                        : null);
+                                var goItem = ResolveScene3DAssetItem(targetSf, pathId, ClassIDType.GameObject, assetItem.Name);
+                                if (goItem != null)
+                                {
+                                    rootGo = goItem.Asset as GameObject ?? ResolveAssetForPreview(goItem) as GameObject;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (rootGo != null)
+                {
+                    token.ThrowIfCancellationRequested();
+                    EnsureLocalHierarchyObjectsLoadedForFile(rootGo.assetsFile);
+                    SceneGlbExportService.EnsureGameObjectComponentsLinked(rootGo);
+
+                    var gameObjects = new List<GameObject>();
+                    var visitedGos = new HashSet<GameObject>();
+                    var components = new List<Component>();
+                    var hierarchyObjects = new HashSet<Object>();
+                    TraverseGameObjectHierarchy(rootGo, gameObjects, visitedGos, components, hierarchyObjects, token);
+
+                    var worldMatrixCache = new Dictionary<Transform, System.Numerics.Matrix4x4>();
+                    var visitingScratch = new HashSet<Transform>();
+                    var rawParts = new List<(GameObject Go, Mesh Mesh, Renderer Renderer, System.Numerics.Matrix4x4 WorldMatrix, bool IsActive)>();
+
+                    bool IsActiveInSubtree(GameObject go)
+                    {
+                        if (!go.m_IsActive)
+                        {
+                            return false;
+                        }
+                        var cur = go.m_Transform;
+                        int guard = 0;
+                        while (cur != null && guard++ < 128)
+                        {
+                            if (cur.m_GameObject.TryGet(out var parentGo) && parentGo != null)
+                            {
+                                if (!parentGo.m_IsActive)
+                                {
+                                    return false;
+                                }
+                                if (ReferenceEquals(parentGo, rootGo))
+                                {
+                                    break;
+                                }
+                            }
+                            if (cur.m_Father == null || cur.m_Father.IsNull || !cur.m_Father.TryGet(out var parentTr) || parentTr == null)
+                            {
+                                break;
+                            }
+                            cur = parentTr;
+                        }
+                        return true;
+                    }
+
+                    Mesh? ResolveMeshPtrForPrefabPreview(AssetStudio.Object owner, PPtr<Mesh>? meshPtr)
+                    {
+                        if (meshPtr == null || meshPtr.IsNull)
+                        {
+                            return null;
+                        }
+                        if (meshPtr.TryGet(out var directMesh) && directMesh != null)
+                        {
+                            return directMesh;
+                        }
+                        if (owner.assetsFile == null)
+                        {
+                            return null;
+                        }
+                        string? sfName = meshPtr.m_FileID == 0
+                            ? owner.assetsFile.fileName
+                            : (meshPtr.m_FileID > 0 && owner.assetsFile.m_Externals != null && meshPtr.m_FileID - 1 < owner.assetsFile.m_Externals.Count
+                                ? owner.assetsFile.m_Externals[meshPtr.m_FileID - 1]?.fileName
+                                : null);
+                        var meshItem = ResolveScene3DAssetItem(sfName, meshPtr.m_PathID, ClassIDType.Mesh, null);
+                        return meshItem != null
+                            ? (meshItem.Asset as Mesh ?? ResolveAssetForPreview(meshItem) as Mesh)
+                            : null;
+                    }
+
+                    for (int g = 0; g < gameObjects.Count; g++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var go = gameObjects[g];
+                        SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+
+                        Mesh? partMesh = null;
+                        Renderer? partRenderer = null;
+
+                        if (go.m_SkinnedMeshRenderer != null)
+                        {
+                            partRenderer = go.m_SkinnedMeshRenderer;
+                            partMesh = ResolveMeshPtrForPrefabPreview(go.m_SkinnedMeshRenderer, go.m_SkinnedMeshRenderer.m_Mesh);
+                        }
+                        if (partMesh == null && go.m_MeshRenderer != null && go.m_MeshFilter != null)
+                        {
+                            partRenderer = go.m_MeshRenderer;
+                            partMesh = ResolveMeshPtrForPrefabPreview(go.m_MeshFilter, go.m_MeshFilter.m_Mesh);
+                        }
+                        if (partMesh == null || partRenderer == null)
+                        {
+                            continue;
+                        }
+
+                        partMesh.EnsureProcessed();
+                        if (partMesh.m_Vertices == null || partMesh.m_Vertices.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        System.Numerics.Matrix4x4 worldRh = go.m_Transform != null
+                            ? Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(
+                                Scene3DSceneBuilder.ResolveWorldMatrix(go.m_Transform, worldMatrixCache, visitingScratch))
+                            : System.Numerics.Matrix4x4.Identity;
+
+                        rawParts.Add((go, partMesh, partRenderer, worldRh, IsActiveInSubtree(go)));
+                    }
+
+                    if (rawParts.Count > 0)
+                    {
+                        bool anyActive = rawParts.Any(p => p.IsActive);
+                        var chosenParts = anyActive ? rawParts.Where(p => p.IsActive).ToList() : rawParts;
+
+                        var cacheFolder = GetCurrentCacheFolderPath();
+                        string? cacheSignature = currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder)
+                            ? _sqliteCache.GetFolderSignature(currentScanResult)
+                            : null;
+
+                        var unifiedParts = new List<UnifiedMeshPartInput>(chosenParts.Count);
+                        var allSurfaces = new List<Scene3DResolvedSurface>();
+                        var fallbackSurface = new Scene3DResolvedSurface(
+                            BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1f),
+                            TextureAssetId: string.Empty,
+                            UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                            PreserveAlpha: false,
+                            MaterialName: string.Empty,
+                            ShadingMode: Scene3DShadingMode.BasicFallback);
+
+                        foreach (var part in chosenParts)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            int subCount = Math.Max(1, part.Mesh.m_SubMeshes?.Length ?? 0);
+                            var partSurfaces = new List<Scene3DResolvedSurface>(subCount);
+
+                            var mats = part.Renderer.m_Materials;
+                            bool anyDirectMat = false;
+                            if (mats != null && mats.Length > 0)
+                            {
+                                for (int s = 0; s < subCount; s++)
+                                {
+                                    var matPtr = mats[Math.Clamp(s, 0, mats.Length - 1)];
+                                    Material? mat = null;
+                                    if (matPtr != null && !matPtr.IsNull)
+                                    {
+                                        if (!matPtr.TryGet(out mat) || mat == null)
+                                        {
+                                            var matHandle = FindMaterialHandleForPPtr(part.Renderer, matPtr);
+                                            if (matHandle != null)
+                                            {
+                                                mat = ResolveSemanticRelationHandleForPreview(matHandle) as Material;
+                                            }
+                                        }
+                                    }
+
+                                    if (mat != null)
+                                    {
+                                        anyDirectMat = true;
+                                        partSurfaces.Add(ResolveUnifiedPbrSurfaceForMaterial(mat, cacheFolder, cacheSignature, part.Go.m_Name ?? part.Mesh.m_Name));
+                                    }
+                                    else
+                                    {
+                                        partSurfaces.Add(fallbackSurface);
+                                    }
+                                }
+                            }
+
+                            if (!anyDirectMat)
+                            {
+                                partSurfaces.Clear();
+                                string? rendererId = part.Renderer.assetsFile != null
+                                    ? AssetHandle.BuildUniqueID(part.Renderer.assetsFile, part.Renderer.m_PathID)
+                                    : null;
+                                var resolvedSlots = TryLoadResolvedMeshMaterialsForPreview(part.Mesh, rendererId);
+                                if (resolvedSlots.Count > 0)
+                                {
+                                    var bySub = new Dictionary<int, ResolvedMeshSubMeshMaterial>(resolvedSlots.Count);
+                                    foreach (var slot in resolvedSlots)
+                                    {
+                                        if (slot.SubMeshIndex >= 0 && !bySub.ContainsKey(slot.SubMeshIndex))
+                                        {
+                                            bySub[slot.SubMeshIndex] = slot;
+                                        }
+                                    }
+                                    for (int s = 0; s < subCount; s++)
+                                    {
+                                        partSurfaces.Add(bySub.TryGetValue(s, out var resolved)
+                                            ? BuildUnifiedPbrSurfaceFromResolvedSlot(resolved, cacheFolder, cacheSignature, part.Go.m_Name ?? part.Mesh.m_Name)
+                                            : fallbackSurface);
+                                    }
+                                }
+                                else
+                                {
+                                    for (int s = 0; s < subCount; s++)
+                                    {
+                                        partSurfaces.Add(fallbackSurface);
+                                    }
+                                }
+                            }
+
+                            allSurfaces.AddRange(partSurfaces);
+                            unifiedParts.Add(new UnifiedMeshPartInput
+                            {
+                                Mesh = part.Mesh,
+                                WorldMatrix = part.WorldMatrix,
+                                Name = !string.IsNullOrWhiteSpace(part.Go.m_Name) ? part.Go.m_Name : (part.Mesh.m_Name ?? assetItem.Name),
+                                SourceFileName = part.Go.assetsFile?.fileName ?? string.Empty,
+                                GameObjectPathId = part.Go.m_PathID,
+                                SubMeshSurfaces = partSurfaces
+                            });
+                        }
+
+                        string title = !string.IsNullOrWhiteSpace(rootGo.m_Name) ? rootGo.m_Name : assetItem.Name;
+                        var snapshot = UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(unifiedParts, title);
+                        string overlayInfo = includeInfo
+                            ? (isPrefab && prefabAsset != null
+                                ? TruncatePreviewText(fbxHeader + FormatPrefabCore(prefabAsset, token))
+                                : BuildGameObject3DPreviewInfo(rootGo, gameObjects.Count, components.Count, unifiedParts.Count))
+                            : string.Empty;
+
+                        var loadedReady = new ManualResetEventSlim(false);
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            try
+                            {
+                                if (!IsPreviewRequestCurrent(requestId, previewVersion, token))
+                                {
+                                    return;
+                                }
+
+                                PreviewSession.ActivateSurface(
+                                    isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Mesh3D,
+                                    assetItem,
+                                    isLoading: false);
+                                PreviewSession.PreviewMetadataSummary = overlayInfo;
+                                TextPreviewBox.IsVisible = false;
+                                PreviewLabel.IsVisible = false;
+
+                                if (GLPreviewControl != null)
+                                {
+                                    currentPreviewMesh = unifiedParts[0].Mesh;
+                                    GLPreviewControl.LoadUnifiedAssetScene(snapshot);
+                                    GLPreviewControl.IsVisible = true;
+                                    BuildMeshMaterialControlsFromUnifiedSurfaces(allSurfaces);
+                                    ShowPreviewGeometryControls(showBoneControls: false);
+                                    GLPreviewControl.Focus();
+                                }
+
+                                if (includeInfo && !string.IsNullOrEmpty(overlayInfo))
+                                {
+                                    SetPreviewInfoOverlay(overlayInfo);
+                                }
+
+                                StatusStripUpdate(
+                                    $"OpenGL PBR Preview | {(isPrefab ? "Prefab" : "GameObject")}: {title} | Parts: {unifiedParts.Count} | {snapshot.UniqueTextureCount} PBR texture(s)");
+                            }
+                            finally
+                            {
+                                loadedReady.Set();
+                            }
+                        });
+
+                        if (snapshot.UniqueTextureCount > 0)
+                        {
+                            loadedReady.Wait(TimeSpan.FromSeconds(5));
+                            if (IsPreviewRequestCurrent(requestId, previewVersion, token))
+                            {
+                                StreamSnapshotTexturesToGpu(
+                                    snapshot,
+                                    shouldCancel: () => IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token));
+                            }
+                        }
+                        loadedReady.Dispose();
+                        return;
+                    }
+                }
+
+                // Fallback to structured text summary when Prefab / GameObject has 0 renderable meshes
+                string formatted = isPrefab && prefabAsset != null
+                    ? FormatPrefabCore(prefabAsset, token)
+                    : (directGameObject?.Dump() ?? "No Dump Available");
                 token.ThrowIfCancellationRequested();
                 var truncated = TruncatePreviewText(fbxHeader + formatted);
 
@@ -809,11 +1138,17 @@ public partial class MainWindow : Window
                         return;
                     }
 
-                    PreviewSession.ShowTextPreview(truncated, PreviewSurfaceKind.Prefab, assetItem, truncate: false);
+                    PreviewSession.ShowTextPreview(
+                        truncated,
+                        isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Text,
+                        assetItem,
+                        truncate: false);
                     TextPreviewBox.Text = truncated;
                     TextPreviewBox.IsVisible = true;
                     PreviewLabel.IsVisible = false;
-                    StatusStripUpdate($"Prefab preview loaded: {assetItem.Name}");
+                    StatusStripUpdate(isPrefab
+                        ? $"Prefab preview loaded (no 3D meshes): {assetItem.Name}"
+                        : $"GameObject dump loaded (no 3D meshes): {assetItem.Name}");
                 });
             }
             catch (OperationCanceledException)
@@ -821,8 +1156,8 @@ public partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                logger.Log(LoggerEvent.Error, $"Prefab preview failed for {assetItem.Name}: {ex}");
-                var errorText = TruncatePreviewText($"Failed to preview prefab {assetItem.Name}:{Environment.NewLine}{ex.Message}");
+                logger.Log(LoggerEvent.Error, $"{kindLabel} preview failed for {assetItem.Name}: {ex}");
+                var errorText = TruncatePreviewText($"Failed to preview {kindLabel} {assetItem.Name}:{Environment.NewLine}{ex.Message}");
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (!IsPreviewRequestCurrent(requestId, previewVersion, token))
@@ -830,14 +1165,31 @@ public partial class MainWindow : Window
                         return;
                     }
 
-                    PreviewSession.ShowTextPreview(errorText, PreviewSurfaceKind.Prefab, assetItem, truncate: false);
+                    PreviewSession.ShowTextPreview(
+                        errorText,
+                        isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Text,
+                        assetItem,
+                        truncate: false);
                     TextPreviewBox.Text = errorText;
                     TextPreviewBox.IsVisible = true;
                     PreviewLabel.IsVisible = false;
-                    StatusStripUpdate($"Prefab preview error: {ex.Message}");
+                    StatusStripUpdate($"{kindLabel} preview error: {ex.Message}");
                 });
             }
         }, token);
+    }
+
+    private static string BuildGameObject3DPreviewInfo(GameObject rootGo, int gameObjectCount, int componentCount, int rendererPartCount)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"GameObject: {rootGo.m_Name} (PathID: {rootGo.m_PathID})");
+        sb.AppendLine("==================================================");
+        sb.AppendLine($"Active: {rootGo.m_IsActive}");
+        sb.AppendLine($"Layer: {rootGo.m_Layer}");
+        sb.AppendLine($"Hierarchy GameObjects: {gameObjectCount}");
+        sb.AppendLine($"Attached Components: {componentCount}");
+        sb.AppendLine($"Renderable Mesh Parts: {rendererPartCount}");
+        return sb.ToString();
     }
 
     private void PreviewDefaultDumpAsync(AssetItem assetItem, Object asset, string fbxHeader)
@@ -1044,6 +1396,9 @@ public partial class MainWindow : Window
                     break;
                 case Mesh m_Mesh:
                     PreviewMesh(assetItem, m_Mesh);
+                    break;
+                case GameObject m_GameObject:
+                    PreviewGameObject3DAsync(assetItem, m_GameObject, fbxHeader);
                     break;
                 case Object obj when obj.type == ClassIDType.PrefabInstance:
                     PreviewPrefabInstanceAsync(assetItem, obj, fbxHeader);

@@ -134,6 +134,24 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 }
             },
             () => CanInspectSelectedMaterial);
+        EditSelectedTransformCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null && CanEditSelectedTransform)
+                {
+                    EditTransformRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanEditSelectedTransform);
+        ExportSelectedItemCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null && CanExportSelectedItem)
+                {
+                    ExportSelectedItemRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanExportSelectedItem);
         InspectSelectedDumpCommand = new RelayCommand(
             () =>
             {
@@ -165,6 +183,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? InspectMeshRequested;
     public event Action<Scene3DRenderItem>? InspectMaterialRequested;
     public event Action<Scene3DRenderItem>? EditMaterialRequested;
+    public event Action<Scene3DRenderItem>? EditTransformRequested;
+    public event Action<Scene3DRenderItem>? ExportSelectedItemRequested;
     public event Action<Scene3DRenderItem>? InspectDumpRequested;
     public event Action<Scene3DRenderItem>? InspectReferencesRequested;
     public event Action? SelectionCleared;
@@ -189,6 +209,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public RelayCommand InspectSelectedMeshCommand { get; }
     public RelayCommand InspectSelectedMaterialCommand { get; }
     public RelayCommand EditSelectedMaterialCommand { get; }
+    public RelayCommand EditSelectedTransformCommand { get; }
+    public RelayCommand ExportSelectedItemCommand { get; }
     public RelayCommand InspectSelectedDumpCommand { get; }
     public RelayCommand InspectSelectedReferencesCommand { get; }
     public RelayCommand ClearSelectionCommand { get; }
@@ -504,10 +526,14 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CanFocusSelectedInHierarchy));
                 OnPropertyChanged(nameof(CanInspectSelectedMesh));
                 OnPropertyChanged(nameof(CanInspectSelectedMaterial));
+                OnPropertyChanged(nameof(CanEditSelectedTransform));
+                OnPropertyChanged(nameof(CanExportSelectedItem));
                 FocusSelectedInHierarchyCommand.NotifyCanExecuteChanged();
                 InspectSelectedMeshCommand.NotifyCanExecuteChanged();
                 InspectSelectedMaterialCommand.NotifyCanExecuteChanged();
                 EditSelectedMaterialCommand.NotifyCanExecuteChanged();
+                EditSelectedTransformCommand.NotifyCanExecuteChanged();
+                ExportSelectedItemCommand.NotifyCanExecuteChanged();
                 InspectSelectedDumpCommand.NotifyCanExecuteChanged();
                 InspectSelectedReferencesCommand.NotifyCanExecuteChanged();
                 ClearSelectionCommand.NotifyCanExecuteChanged();
@@ -567,6 +593,14 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         && (_selectedItem.MaterialPathId != 0
             || !string.IsNullOrWhiteSpace(_selectedItem.MaterialName)
             || _selectedItemHasResolvedMaterialFallback);
+
+    public bool CanEditSelectedTransform =>
+        _selectedItem != null && _selectedItem.GameObjectPathId != 0;
+
+    public bool CanExportSelectedItem =>
+        _selectedItem != null
+        && !_selectedItem.IsCollider
+        && (_selectedItem.GameObjectPathId != 0 || _selectedItem.MeshPathId != 0);
 
     public void UpdateSelectedItemResolvedMaterial(Scene3DRenderItem targetItem, string? materialName, string? shaderName = null)
     {

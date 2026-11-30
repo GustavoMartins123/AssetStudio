@@ -32,6 +32,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectMeshRequested += OnScene3DInspectMeshRequested;
         ViewModel.Scene3DPreview.InspectMaterialRequested += OnScene3DInspectMaterialRequested;
         ViewModel.Scene3DPreview.EditMaterialRequested += OnScene3DEditMaterialRequested;
+        ViewModel.Scene3DPreview.ExportSelectedItemRequested += OnScene3DExportSelectedItemRequested;
         ViewModel.Scene3DPreview.InspectDumpRequested += OnScene3DInspectDumpRequested;
         ViewModel.Scene3DPreview.InspectReferencesRequested += OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared += OnScene3DSelectionCleared;
@@ -54,6 +55,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectMeshRequested -= OnScene3DInspectMeshRequested;
         ViewModel.Scene3DPreview.InspectMaterialRequested -= OnScene3DInspectMaterialRequested;
         ViewModel.Scene3DPreview.EditMaterialRequested -= OnScene3DEditMaterialRequested;
+        ViewModel.Scene3DPreview.ExportSelectedItemRequested -= OnScene3DExportSelectedItemRequested;
         ViewModel.Scene3DPreview.InspectDumpRequested -= OnScene3DInspectDumpRequested;
         ViewModel.Scene3DPreview.InspectReferencesRequested -= OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared -= OnScene3DSelectionCleared;
@@ -320,6 +322,169 @@ public partial class MainWindow
         }
 
         _ = EditScene3DMaterialAsync(item);
+    }
+
+    private void OnScene3DExportSelectedItemRequested(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
+        _ = ExportScene3DSelectedItemAsync(item);
+    }
+
+    private async Task ExportScene3DSelectedItemAsync(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null || ExportState.IsExporting)
+        {
+            return;
+        }
+
+        string safeBaseName = AssetExportHelper.FixFileName(
+            string.IsNullOrWhiteSpace(item.Name) ? $"SceneObject_{item.GameObjectPathId}" : item.Name);
+        if (string.IsNullOrWhiteSpace(safeBaseName))
+        {
+            safeBaseName = "SceneObject";
+        }
+
+        string ext = ModelExporter.GetModelFileExtension(exportOptions.ModelFormat);
+
+        var exportFile = await PickSaveModelDialogAsync("Export Selected 3D Object", safeBaseName + ext);
+        if (string.IsNullOrWhiteSpace(exportFile))
+        {
+            return;
+        }
+
+        var exportFolder = Path.GetDirectoryName(exportFile);
+        if (!string.IsNullOrEmpty(exportFolder))
+        {
+            SaveExportFolder(exportFolder);
+        }
+
+        string fileDisplayName = Path.GetFileName(exportFile);
+        ExportState.BeginExport(
+            ExportOperationMode.Animator,
+            100,
+            exportFolder,
+            $"Exporting '{item.Name}' -> {fileDisplayName}...");
+        StatusStripUpdate($"Resolving '{item.Name}' for export...");
+
+        bool success = false;
+        string actualExportFile = exportFile;
+        string? errorMessage = null;
+
+        try
+        {
+            GameObject? resolvedGo = null;
+            if (item.GameObjectPathId != 0 && !string.IsNullOrWhiteSpace(item.SourceFileName))
+            {
+                var goItem = await ResolveScene3DAssetItemAsync(
+                    item.SourceFileName,
+                    item.GameObjectPathId,
+                    ClassIDType.GameObject,
+                    item.Name);
+                if (goItem != null)
+                {
+                    resolvedGo = goItem.Asset as GameObject
+                        ?? await Task.Run(() => ResolveAssetForPreview(goItem)) as GameObject;
+                }
+            }
+
+            Mesh? fallbackMesh = null;
+            if (resolvedGo == null && item.MeshPathId != 0 && !string.IsNullOrWhiteSpace(item.MeshSourceFileName))
+            {
+                var meshItem = await ResolveScene3DAssetItemAsync(
+                    item.MeshSourceFileName,
+                    item.MeshPathId,
+                    ClassIDType.Mesh,
+                    item.Name);
+                if (meshItem != null)
+                {
+                    fallbackMesh = meshItem.Asset as Mesh
+                        ?? await Task.Run(() => ResolveAssetForPreview(meshItem)) as Mesh;
+                }
+            }
+
+            if (resolvedGo == null && fallbackMesh == null)
+            {
+                errorMessage = $"Could not locate GameObject or Mesh for '{item.Name}' to export.";
+            }
+            else
+            {
+                ExportState.ReportStageProgress(30, $"Converting '{item.Name}' to {Path.GetExtension(exportFile).ToUpperInvariant()}...");
+                await Task.Run(() =>
+                {
+                    using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                    using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+
+                    if (resolvedGo != null)
+                    {
+                        EnsureLocalHierarchyObjectsLoadedForFile(resolvedGo.assetsFile);
+                        SceneGlbExportService.EnsureGameObjectComponentsLinked(resolvedGo);
+                        var converter = CreateModelConverter(resolvedGo, clips: null);
+                        if (converter.MeshList.Count > 0)
+                        {
+                            ExportFbx(converter, exportFile);
+                            success = true;
+                            return;
+                        }
+                    }
+
+                    if (fallbackMesh == null && item.MeshPathId != 0 && !string.IsNullOrWhiteSpace(item.MeshSourceFileName))
+                    {
+                        var meshItem = ResolveScene3DAssetItem(
+                            item.MeshSourceFileName,
+                            item.MeshPathId,
+                            ClassIDType.Mesh,
+                            item.Name);
+                        if (meshItem != null)
+                        {
+                            fallbackMesh = meshItem.Asset as Mesh ?? ResolveAssetForPreview(meshItem) as Mesh;
+                        }
+                    }
+
+                    if (fallbackMesh != null)
+                    {
+                        success = ExportPreviewSingleMeshCore(
+                            fallbackMesh,
+                            avatar: null,
+                            clipArg: null,
+                            exportFile: exportFile,
+                            actualExportFile: out actualExportFile);
+                    }
+                    else
+                    {
+                        errorMessage = $"Selected object '{item.Name}' has no exportable mesh geometry.";
+                    }
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            Logger.Error($"Scene 3D selected object export failed for '{item.Name}'", ex);
+        }
+
+        if (success)
+        {
+            string exportedName = Path.GetFileName(actualExportFile);
+            string status = $"Finished exporting selected 3D object: {exportedName}";
+            ExportState.ReportStageProgress(100, status);
+            ExportState.Complete(1, statusText: status);
+            StatusStripUpdate(status);
+            if (exportOptions.OpenAfterExport && !string.IsNullOrEmpty(exportFolder))
+            {
+                OpenFolder(exportFolder);
+            }
+        }
+        else
+        {
+            string status = errorMessage ?? $"Could not export selected 3D object '{item.Name}'.";
+            ExportState.Fail(status);
+            StatusStripUpdate(status);
+            await ViewModel.DialogService.ShowErrorAsync("Export Selected 3D Object Failed", status);
+        }
     }
 
     private async Task EditScene3DMaterialAsync(Scene3DRenderItem item)

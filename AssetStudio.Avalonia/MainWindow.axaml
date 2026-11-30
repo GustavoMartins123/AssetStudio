@@ -1300,6 +1300,21 @@
                                             IsEnabled="{Binding Scene3DPreview.CanInspectSelectedMaterial}"
                                             ToolTip.Tip="Open Visual Material Editor (Save Copy or Add to Batch Queue) without closing the 3D scene"
                                             Command="{Binding Scene3DPreview.EditSelectedMaterialCommand}" />
+                                    <Button Content="Transform"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            FontWeight="SemiBold"
+                                            IsEnabled="{Binding Scene3DPreview.CanEditSelectedTransform}"
+                                            ToolTip.Tip="Edit Position, Rotation, Scale and Active state live in the 3D scene"
+                                            Command="{Binding Scene3DPreview.EditSelectedTransformCommand}" />
+                                    <Button Content="Export..."
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            IsEnabled="{Binding Scene3DPreview.CanExportSelectedItem}"
+                                            ToolTip.Tip="Export only the selected 3D object (.glb / .gltf / .fbx)"
+                                            Command="{Binding Scene3DPreview.ExportSelectedItemCommand}" />
                                     <Button Content="Dump"
                                             Height="22"
                                             Padding="7,1"
@@ -1648,6 +1663,54 @@
                                         </MultiBinding>
                                     </Button.IsVisible>
                                 </Button>
+                                <Button x:Name="PreviewEditTextureLiveButton"
+                                        Content="Edit Texture (Live)"
+                                        Height="24"
+                                        Padding="10,2"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        CornerRadius="12"
+                                        Command="{Binding EditSelectedTexture2DCopyCommand}"
+                                        ToolTip.Tip="Open docked Texture2D Editor side-by-side with live replacement preview">
+                                    <Button.IsVisible>
+                                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                            <Binding Path="PreviewSession.IsTextureSurfaceVisible" />
+                                            <Binding Path="!Scene3DPreview.IsSceneModeActive" />
+                                        </MultiBinding>
+                                    </Button.IsVisible>
+                                </Button>
+                                <Button x:Name="PreviewEditMeshLiveButton"
+                                        Content="Edit Mesh (Live)"
+                                        Height="24"
+                                        Padding="10,2"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        CornerRadius="12"
+                                        Command="{Binding EditSelectedMeshCopyCommand}"
+                                        ToolTip.Tip="Open docked Mesh Editor side-by-side with live .glb/.gltf replacement preview">
+                                    <Button.IsVisible>
+                                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                            <Binding Path="PreviewSession.IsMesh3DSurfaceVisible" />
+                                            <Binding Path="!Scene3DPreview.IsSceneModeActive" />
+                                        </MultiBinding>
+                                    </Button.IsVisible>
+                                </Button>
+                                <Button x:Name="PreviewEditMonoBehaviourLiveButton"
+                                        Content="Edit Fields"
+                                        Height="24"
+                                        Padding="10,2"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        CornerRadius="12"
+                                        Command="{Binding EditSelectedMonoBehaviourCopyCommand}"
+                                        ToolTip.Tip="Open docked MonoBehaviour Field Editor side-by-side">
+                                    <Button.IsVisible>
+                                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                            <Binding Path="PreviewSession.IsMonoBehaviourSurfaceVisible" />
+                                            <Binding Path="!Scene3DPreview.IsSceneModeActive" />
+                                        </MultiBinding>
+                                    </Button.IsVisible>
+                                </Button>
                             </StackPanel>
 
                             <!-- Model Controls Panel (hidden when Full-Scene 3D overlay is active so controls never overlap) -->
@@ -1768,25 +1831,25 @@
 
                                         <!-- Preview Geometry Controls -->
                                         <StackPanel x:Name="BoneSizeContainer" Spacing="6" IsVisible="{Binding MeshPreview.IsGeometryControlsVisible}">
-                                            <StackPanel x:Name="BoneSizeControls" Spacing="6" IsVisible="{Binding MeshPreview.IsBoneSizeVisible}">
+                                            <StackPanel x:Name="BoneSizeControls" Spacing="4" IsVisible="{Binding MeshPreview.IsBoneSizeVisible}">
                                                 <Grid ColumnDefinitions="*,Auto">
                                                     <TextBlock Text="Bone Size" Foreground="White" FontSize="10" VerticalAlignment="Center" />
                                                     <TextBlock x:Name="BoneSizeLabel" Grid.Column="1" Text="{Binding MeshPreview.FormattedBoneScaleText}" Foreground="#AAA" FontSize="10" VerticalAlignment="Center" />
                                                 </Grid>
-                                                <Slider x:Name="BoneSizeSlider" Minimum="0.1" Maximum="5.0" Value="{Binding MeshPreview.BoneScale, Mode=TwoWay}" Focusable="False" Height="28" Margin="8,0" ClipToBounds="False" ValueChanged="BoneSizeSlider_ValueChanged" />
+                                                <Slider x:Name="BoneSizeSlider" Minimum="0.1" Maximum="5.0" Value="{Binding MeshPreview.BoneScale, Mode=TwoWay}" Focusable="False" MinHeight="32" Margin="4,0" ValueChanged="BoneSizeSlider_ValueChanged" />
                                             </StackPanel>
 
                                             <Grid ColumnDefinitions="*,Auto" Margin="0,2,0,0">
                                                 <TextBlock Text="Mesh Vertices" Foreground="White" FontSize="10" VerticalAlignment="Center" />
                                                 <TextBlock x:Name="AvatarMeshDensityLabel" Grid.Column="1" Text="{Binding MeshPreview.FormattedMeshDensityText}" Foreground="#AAA" FontSize="10" VerticalAlignment="Center" />
                                             </Grid>
-                                            <Slider x:Name="AvatarMeshDensitySlider" Minimum="1" Maximum="100" Value="{Binding MeshPreview.MeshDensityPercent, Mode=TwoWay}" TickFrequency="1" Focusable="False" Height="28" Margin="8,0" ClipToBounds="False" ValueChanged="AvatarMeshDensitySlider_ValueChanged" />
+                                            <Slider x:Name="AvatarMeshDensitySlider" Minimum="1" Maximum="100" Value="{Binding MeshPreview.MeshDensityPercent, Mode=TwoWay}" TickFrequency="1" Focusable="False" MinHeight="32" Margin="4,0,4,2" ValueChanged="AvatarMeshDensitySlider_ValueChanged" />
                                         </StackPanel>
 
-                                        <StackPanel x:Name="MeshMaterialControlsContainer" Spacing="6" IsVisible="{Binding MeshPreview.HasMaterialSlots}">
-                                            <Grid ColumnDefinitions="*,Auto">
+                                        <StackPanel x:Name="MeshMaterialControlsContainer" Spacing="6" Margin="0,6,0,0" IsVisible="{Binding MeshPreview.HasMaterialSlots}">
+                                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                                                 <TextBlock Text="Material" Foreground="White" FontSize="10" VerticalAlignment="Center" />
-                                                <Button x:Name="MeshMaterialResetColorButton" Content="Reset Color" MinWidth="82" Height="24" Padding="8,2" FontSize="10" HorizontalContentAlignment="Center" Command="{Binding ResetMeshMaterialColorCommand}" />
+                                                <Button Grid.Column="1" x:Name="MeshMaterialResetColorButton" Content="Reset Color" MinWidth="82" Height="24" Padding="8,2" FontSize="10" HorizontalContentAlignment="Center" Command="{Binding ResetMeshMaterialColorCommand}" />
                                             </Grid>
                                             <ComboBox x:Name="MeshMaterialSelector" MinHeight="28" MaxDropDownHeight="240" SelectionChanged="MeshMaterialSelector_SelectionChanged" />
                                             <Button x:Name="MeshMaterialEditLiveButton"
@@ -1804,25 +1867,25 @@
                                                 <TextBlock Text="Alpha" Foreground="White" FontSize="10" VerticalAlignment="Center" />
                                                 <TextBlock x:Name="MeshMaterialAlphaLabel" Grid.Column="1" Text="100%" Foreground="#AAA" FontSize="10" VerticalAlignment="Center" />
                                             </Grid>
-                                            <Slider x:Name="MeshMaterialAlphaSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" Height="28" Margin="8,0" ClipToBounds="False" ValueChanged="MeshMaterialSlider_ValueChanged" />
+                                            <Slider x:Name="MeshMaterialAlphaSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" MinHeight="32" Margin="4,0" ValueChanged="MeshMaterialSlider_ValueChanged" />
 
                                             <Grid ColumnDefinitions="*,Auto">
                                                 <TextBlock Text="Red" Foreground="White" FontSize="10" VerticalAlignment="Center" />
                                                 <TextBlock x:Name="MeshMaterialRedLabel" Grid.Column="1" Text="100%" Foreground="#AAA" FontSize="10" VerticalAlignment="Center" />
                                             </Grid>
-                                            <Slider x:Name="MeshMaterialRedSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" Height="28" Margin="8,0" ClipToBounds="False" ValueChanged="MeshMaterialSlider_ValueChanged" />
+                                            <Slider x:Name="MeshMaterialRedSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" MinHeight="32" Margin="4,0" ValueChanged="MeshMaterialSlider_ValueChanged" />
 
                                             <Grid ColumnDefinitions="*,Auto">
                                                 <TextBlock Text="Green" Foreground="White" FontSize="10" VerticalAlignment="Center" />
                                                 <TextBlock x:Name="MeshMaterialGreenLabel" Grid.Column="1" Text="100%" Foreground="#AAA" FontSize="10" VerticalAlignment="Center" />
                                             </Grid>
-                                            <Slider x:Name="MeshMaterialGreenSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" Height="28" Margin="8,0" ClipToBounds="False" ValueChanged="MeshMaterialSlider_ValueChanged" />
+                                            <Slider x:Name="MeshMaterialGreenSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" MinHeight="32" Margin="4,0" ValueChanged="MeshMaterialSlider_ValueChanged" />
 
                                             <Grid ColumnDefinitions="*,Auto">
                                                 <TextBlock Text="Blue" Foreground="White" FontSize="10" VerticalAlignment="Center" />
                                                 <TextBlock x:Name="MeshMaterialBlueLabel" Grid.Column="1" Text="100%" Foreground="#AAA" FontSize="10" VerticalAlignment="Center" />
                                             </Grid>
-                                            <Slider x:Name="MeshMaterialBlueSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" Height="28" Margin="8,0" ClipToBounds="False" ValueChanged="MeshMaterialSlider_ValueChanged" />
+                                            <Slider x:Name="MeshMaterialBlueSlider" Minimum="0" Maximum="100" Value="100" TickFrequency="1" Focusable="False" MinHeight="32" Margin="4,0" ValueChanged="MeshMaterialSlider_ValueChanged" />
                                         </StackPanel>
                                     </StackPanel>
                                     </ScrollViewer>
