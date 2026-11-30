@@ -857,18 +857,10 @@ public partial class MainWindow
             return;
         }
 
-        if (goItem == null)
-        {
-            string msg = $"Could not locate GameObject '{item.Name}' (PathID {item.GameObjectPathId}) for Transform editing.";
-            StatusStripUpdate(msg);
-            await ViewModel.DialogService.ShowMessageAsync("Edit Transform & Visibility", msg);
-            return;
-        }
-
-        string? sourcePath = ResolveEditableSourceFilePath(goItem);
+        string? sourcePath = goItem != null ? ResolveEditableSourceFilePath(goItem) : null;
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
-            string? fallbackSfName = goItem.SourceFile?.fileName ?? goItem.Handle?.SerializedFileName ?? item.SourceFileName;
+            string? fallbackSfName = goItem?.SourceFile?.fileName ?? goItem?.Handle?.SerializedFileName ?? item.SourceFileName;
             if (!string.IsNullOrWhiteSpace(fallbackSfName))
             {
                 string? diskPath = ResolveSceneDependencyDiskPath(fallbackSfName);
@@ -881,80 +873,202 @@ public partial class MainWindow
 
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
-            const string msg = "Could not locate the source file on disk for the selected GameObject.";
+            string msg = goItem == null
+                ? $"Could not locate GameObject '{item.Name}' (PathID {item.GameObjectPathId}) or its scene file on disk for Transform editing."
+                : "Could not locate the source file on disk for the selected GameObject.";
             StatusStripUpdate(msg);
             await ViewModel.DialogService.ShowErrorAsync("Edit Transform & Visibility", msg);
             return;
         }
 
-        string? serializedEntryName = goItem.SourceFile?.fileName ?? goItem.Handle?.SerializedFileName ?? item.SourceFileName;
+        string? serializedEntryName = goItem?.SourceFile?.fileName ?? goItem?.Handle?.SerializedFileName ?? item.SourceFileName;
+        string? projectRootForReader = assetsManager.ProjectRoot ?? ResolveCurrentProjectRootForHistory();
+        string? specifyUnityVer = assetsManager.SpecifyUnityVersion;
+        var externalTypeTrees = assetsManager.TypeTreeStore;
 
         var resolvedTuple = await Task.Run(() =>
         {
-            var go = goItem.Asset as GameObject ?? ResolveAssetForPreview(goItem) as GameObject;
-            if (go == null)
-            {
-                return (Go: (GameObject?)null, Transform: (Transform?)null, ParentWorldLH: System.Numerics.Matrix4x4.Identity);
-            }
+            string objectNameResolved = item.Name;
+            long goPathIdResolved = item.GameObjectPathId;
+            long trPathIdResolved = 0L;
+            bool isActiveResolved = item.IsActive;
+            int layerResolved = item.Layer;
+            var initPosResolved = System.Numerics.Vector3.Zero;
+            var initRotResolved = System.Numerics.Quaternion.Identity;
+            var initScaleResolved = System.Numerics.Vector3.One;
+            bool hasRealTransform = false;
+            System.Numerics.Matrix4x4? resolvedParentWorldLH = null;
 
-            EnsureLocalHierarchyObjectsLoadedForFile(go.assetsFile);
-            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
-
-            Transform? tr = go.m_Transform;
-            if (tr == null && go.m_Components != null)
+            var go = goItem != null ? (goItem.Asset as GameObject ?? ResolveAssetForPreview(goItem) as GameObject) : null;
+            Transform? tr = null;
+            if (go != null)
             {
-                for (int c = 0; c < go.m_Components.Length; c++)
+                EnsureLocalHierarchyObjectsLoadedForFile(go.assetsFile);
+                SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+
+                goPathIdResolved = go.m_PathID;
+                if (!string.IsNullOrWhiteSpace(go.m_Name)) objectNameResolved = go.m_Name;
+                isActiveResolved = go.m_IsActive;
+                layerResolved = go.m_Layer;
+
+                tr = go.m_Transform;
+                if (tr == null && go.m_Components != null)
                 {
-                    if (go.m_Components[c].TryGet(out var comp) && comp is Transform foundTr)
+                    for (int c = 0; c < go.m_Components.Length; c++)
                     {
-                        tr = foundTr;
-                        break;
+                        if (go.m_Components[c].TryGet(out var comp) && comp is Transform foundTr)
+                        {
+                            tr = foundTr;
+                            break;
+                        }
+                    }
+                }
+
+                if (tr != null)
+                {
+                    trPathIdResolved = tr.m_PathID;
+                    initPosResolved = new System.Numerics.Vector3(tr.m_LocalPosition.X, tr.m_LocalPosition.Y, tr.m_LocalPosition.Z);
+                    initRotResolved = new System.Numerics.Quaternion(tr.m_LocalRotation.X, tr.m_LocalRotation.Y, tr.m_LocalRotation.Z, tr.m_LocalRotation.W);
+                    initScaleResolved = new System.Numerics.Vector3(tr.m_LocalScale.X, tr.m_LocalScale.Y, tr.m_LocalScale.Z);
+                    hasRealTransform = true;
+
+                    if (tr.m_Father != null && !tr.m_Father.IsNull && tr.m_Father.TryGet(out var parentTr) && parentTr != null)
+                    {
+                        var cache = new Dictionary<Transform, System.Numerics.Matrix4x4>();
+                        var visiting = new HashSet<Transform>();
+                        resolvedParentWorldLH = Scene3DSceneBuilder.ResolveWorldMatrix(parentTr, cache, visiting);
+                    }
+                    else if (tr.m_Father == null || tr.m_Father.IsNull)
+                    {
+                        resolvedParentWorldLH = System.Numerics.Matrix4x4.Identity;
                     }
                 }
             }
 
-            var parentWorldLH = System.Numerics.Matrix4x4.Identity;
-            if (tr != null && tr.m_Father != null && !tr.m_Father.IsNull && tr.m_Father.TryGet(out var parentTr) && parentTr != null)
+            // Streaming / lazy Scene 3D fallback: ephemerally read the target GameObject, its Transform, and its
+            // full m_Father ancestor chain directly from disk so TransformPathId and local/parent matrices are ALWAYS real!
+            bool needsEphemeralRead = !hasRealTransform
+                || trPathIdResolved == 0L
+                || !resolvedParentWorldLH.HasValue;
+            if (needsEphemeralRead && !string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
             {
-                var cache = new Dictionary<Transform, System.Numerics.Matrix4x4>();
-                var visiting = new HashSet<Transform>();
-                parentWorldLH = Scene3DSceneBuilder.ResolveWorldMatrix(parentTr, cache, visiting);
+                using var scope = Scene3DEphemeralBundleReader.Open(
+                    sourcePath,
+                    projectRoot: projectRootForReader,
+                    specifyUnityVersion: specifyUnityVer,
+                    externalTypeTreeStore: externalTypeTrees,
+                    serializedFilesOnly: true,
+                    lazyBlockDecompression: true);
+                if (scope != null)
+                {
+                    var ephGo = scope.MaterializeObject<GameObject>(serializedEntryName, item.GameObjectPathId, cacheInSerializedFile: true);
+                    if (ephGo != null)
+                    {
+                        goPathIdResolved = ephGo.m_PathID;
+                        if (!string.IsNullOrWhiteSpace(ephGo.m_Name)) objectNameResolved = ephGo.m_Name;
+                        isActiveResolved = ephGo.m_IsActive;
+                        layerResolved = ephGo.m_Layer;
+
+                        Transform? ephTr = null;
+                        if (ephGo.m_Components != null)
+                        {
+                            for (int c = 0; c < ephGo.m_Components.Length; c++)
+                            {
+                                var compPtr = ephGo.m_Components[c];
+                                if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0) continue;
+                                var compObj = scope.MaterializeObject(serializedEntryName, compPtr.m_PathID, cacheInSerializedFile: true);
+                                if (compObj is Transform foundEphTr)
+                                {
+                                    ephTr = foundEphTr;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (ephTr != null)
+                        {
+                            trPathIdResolved = ephTr.m_PathID;
+                            initPosResolved = new System.Numerics.Vector3(ephTr.m_LocalPosition.X, ephTr.m_LocalPosition.Y, ephTr.m_LocalPosition.Z);
+                            initRotResolved = new System.Numerics.Quaternion(ephTr.m_LocalRotation.X, ephTr.m_LocalRotation.Y, ephTr.m_LocalRotation.Z, ephTr.m_LocalRotation.W);
+                            initScaleResolved = new System.Numerics.Vector3(ephTr.m_LocalScale.X, ephTr.m_LocalScale.Y, ephTr.m_LocalScale.Z);
+                            hasRealTransform = true;
+
+                            // Walk ancestor m_Father transforms ephemerally
+                            var chain = new List<Transform>();
+                            var visitedIds = new HashSet<long> { ephTr.m_PathID };
+                            var fatherPtr = ephTr.m_Father;
+                            int guard = 0;
+                            while (fatherPtr != null && !fatherPtr.IsNull && fatherPtr.m_FileID == 0 && guard++ < 64 && visitedIds.Add(fatherPtr.m_PathID))
+                            {
+                                var parentTr = scope.MaterializeObject<Transform>(serializedEntryName, fatherPtr.m_PathID, cacheInSerializedFile: true);
+                                if (parentTr == null) break;
+                                chain.Add(parentTr);
+                                fatherPtr = parentTr.m_Father;
+                            }
+
+                            var accumParent = System.Numerics.Matrix4x4.Identity;
+                            for (int p = 0; p < chain.Count; p++)
+                            {
+                                var pt = chain[p];
+                                var localMat = Scene3DGizmoMath.BuildUnityLocalMatrixLH(
+                                    new System.Numerics.Vector3(pt.m_LocalPosition.X, pt.m_LocalPosition.Y, pt.m_LocalPosition.Z),
+                                    new System.Numerics.Quaternion(pt.m_LocalRotation.X, pt.m_LocalRotation.Y, pt.m_LocalRotation.Z, pt.m_LocalRotation.W),
+                                    new System.Numerics.Vector3(pt.m_LocalScale.X, pt.m_LocalScale.Y, pt.m_LocalScale.Z));
+                                accumParent *= localMat;
+                            }
+                            resolvedParentWorldLH = accumParent;
+                        }
+                    }
+                }
             }
 
-            return (Go: go, Transform: tr, ParentWorldLH: parentWorldLH);
+            if (!hasRealTransform)
+            {
+                Scene3DGizmoMath.TryDecomposeRightHandedToUnityLocalTrs(
+                    item.WorldMatrix,
+                    out initPosResolved,
+                    out initRotResolved,
+                    out initScaleResolved);
+            }
+
+            // Guarantee mathematical alignment with item.WorldMatrix so opening the Transform editor or dragging
+            // the 3D gizmo NEVER teleports the object from its true visible position in Scene 3D!
+            var anchoredParentWorldLH = Scene3DGizmoMath.AnchorParentWorldMatrixLH(
+                item.WorldMatrix,
+                initPosResolved,
+                initRotResolved,
+                initScaleResolved,
+                resolvedParentWorldLH);
+
+            return (
+                ObjectName: objectNameResolved,
+                GoPathId: goPathIdResolved,
+                TrPathId: trPathIdResolved,
+                InitPos: initPosResolved,
+                InitRot: initRotResolved,
+                InitScale: initScaleResolved,
+                IsActive: isActiveResolved,
+                Layer: layerResolved,
+                ParentWorldLH: anchoredParentWorldLH);
         });
 
-        if (IsWindowClosingOrClosed || resolvedTuple.Go == null)
+        if (IsWindowClosingOrClosed || resolvedTuple.GoPathId == 0)
         {
             return;
         }
 
-        var goObj = resolvedTuple.Go;
-        var trObj = resolvedTuple.Transform;
-
-        var initPos = trObj != null
-            ? new System.Numerics.Vector3(trObj.m_LocalPosition.X, trObj.m_LocalPosition.Y, trObj.m_LocalPosition.Z)
-            : System.Numerics.Vector3.Zero;
-        var initRot = trObj != null
-            ? new System.Numerics.Quaternion(trObj.m_LocalRotation.X, trObj.m_LocalRotation.Y, trObj.m_LocalRotation.Z, trObj.m_LocalRotation.W)
-            : System.Numerics.Quaternion.Identity;
-        var initScale = trObj != null
-            ? new System.Numerics.Vector3(trObj.m_LocalScale.X, trObj.m_LocalScale.Y, trObj.m_LocalScale.Z)
-            : System.Numerics.Vector3.One;
-
-        string objectName = !string.IsNullOrWhiteSpace(goObj.m_Name) ? goObj.m_Name : item.Name;
         string sfKey = !string.IsNullOrWhiteSpace(item.SourceFileName) ? item.SourceFileName : (serializedEntryName ?? string.Empty);
 
         OpenDockedTransformEditor(
-            objectName,
+            resolvedTuple.ObjectName,
             sfKey,
-            goObj.m_PathID,
-            trObj?.m_PathID ?? 0L,
-            initPos,
-            initRot,
-            initScale,
-            goObj.m_IsActive,
-            goObj.m_Layer,
+            resolvedTuple.GoPathId,
+            resolvedTuple.TrPathId,
+            resolvedTuple.InitPos,
+            resolvedTuple.InitRot,
+            resolvedTuple.InitScale,
+            resolvedTuple.IsActive,
+            resolvedTuple.Layer,
             resolvedTuple.ParentWorldLH,
             sourcePath,
             serializedEntryName);
@@ -994,7 +1108,14 @@ public partial class MainWindow
         _dockedTransformLivePreviewApplied = false;
 
         vm.LivePreviewChanged += OnDockedTransformEditorLivePreviewChanged;
+        vm.GizmoStateChanged += SyncDockedTransformGizmo;
         vm.RequestClose += OnDockedTransformEditorRequestClose;
+
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.Scene3DGizmoTransformUpdated += OnScene3DGizmoTransformUpdated;
+            GLPreviewControl.Scene3DGizmoModeShortcutRequested += OnScene3DGizmoModeShortcutRequested;
+        }
 
         if (DockedTransformEditorPanel != null)
         {
@@ -1003,7 +1124,56 @@ public partial class MainWindow
         }
 
         ShowDockedEditorHost();
-        StatusStripUpdate($"Editing Transform & Visibility for '{objectName}' (live in Scene 3D).");
+        SyncDockedTransformGizmo();
+        StatusStripUpdate($"Editing Transform & Visibility for '{objectName}' (drag XYZ gizmo in 3D or edit values).");
+    }
+
+    private void SyncDockedTransformGizmo()
+    {
+        var vm = _dockedTransformEditorVm;
+        if (vm == null || GLPreviewControl == null || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        if (!vm.CanEditTransform)
+        {
+            GLPreviewControl.DisableTransformGizmo();
+            return;
+        }
+
+        var worldRh = vm.ComputeLiveWorldMatrixRH();
+        GLPreviewControl.SetTransformGizmoState(
+            enabled: true,
+            mode: vm.GizmoMode,
+            space: vm.GizmoSpace,
+            liveWorldMatrixRH: worldRh,
+            parentWorldMatrixLH: vm.ParentWorldMatrixLH,
+            localPos: vm.CurrentLocalPosition,
+            localRot: vm.CurrentLocalRotation,
+            localScale: vm.CurrentLocalScale);
+    }
+
+    private void OnScene3DGizmoTransformUpdated(
+        System.Numerics.Vector3 localPos,
+        System.Numerics.Quaternion localRot,
+        System.Numerics.Vector3 localScale)
+    {
+        var vm = _dockedTransformEditorVm;
+        if (vm == null || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        vm.ApplyFromGizmo(localPos, localRot, localScale);
+    }
+
+    private void OnScene3DGizmoModeShortcutRequested(Scene3DGizmoMode mode)
+    {
+        if (_dockedTransformEditorVm != null && !IsWindowClosingOrClosed)
+        {
+            _dockedTransformEditorVm.GizmoMode = mode;
+        }
     }
 
     internal void CloseDockedTransformEditor(bool restoreLivePreview = true)
@@ -1011,8 +1181,16 @@ public partial class MainWindow
         if (_dockedTransformEditorVm != null)
         {
             _dockedTransformEditorVm.LivePreviewChanged -= OnDockedTransformEditorLivePreviewChanged;
+            _dockedTransformEditorVm.GizmoStateChanged -= SyncDockedTransformGizmo;
             _dockedTransformEditorVm.RequestClose -= OnDockedTransformEditorRequestClose;
             _dockedTransformEditorVm = null;
+        }
+
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.Scene3DGizmoTransformUpdated -= OnScene3DGizmoTransformUpdated;
+            GLPreviewControl.Scene3DGizmoModeShortcutRequested -= OnScene3DGizmoModeShortcutRequested;
+            GLPreviewControl.DisableTransformGizmo();
         }
 
         bool shouldRestore = restoreLivePreview && _dockedTransformLivePreviewApplied;
@@ -1049,6 +1227,7 @@ public partial class MainWindow
                 _dockedTransformLivePreviewApplied = false;
                 GLPreviewControl.ClearScene3DLiveTransformOverrides();
             }
+            SyncDockedTransformGizmo();
             return;
         }
 
@@ -1059,6 +1238,7 @@ public partial class MainWindow
             worldRh,
             vm.EffectiveLiveIsActive));
         _dockedTransformLivePreviewApplied = true;
+        SyncDockedTransformGizmo();
     }
 
     private void OnDockedTransformEditorRequestClose(bool confirmed)

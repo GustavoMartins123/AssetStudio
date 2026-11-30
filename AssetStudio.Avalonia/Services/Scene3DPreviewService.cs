@@ -438,6 +438,10 @@ public static class Scene3DMeshGeometryBuilder
         {
             ComputeSmoothNormalsInPlace(verts, indices);
         }
+        else if (hasNormals && validNormalCount > 0 && indices.Length >= 3)
+        {
+            EnsureTriangleWindingMatchesVertexNormals(verts, indices);
+        }
 
         var occluderMesh = Scene3DOccluderMesh.FromInterleavedPosNormUv(verts, indices, VertexFloatStride);
         return new Scene3DMeshGeometryPayload
@@ -596,6 +600,64 @@ public static class Scene3DMeshGeometryBuilder
             }
         }
         return all.ToArray();
+    }
+
+    private static void EnsureTriangleWindingMatchesVertexNormals(float[] interleaved, int[] indices)
+    {
+        int vertCount = interleaved.Length / VertexFloatStride;
+        int posCount = 0;
+        int negCount = 0;
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            int i0 = indices[i];
+            int i1 = indices[i + 1];
+            int i2 = indices[i + 2];
+            if ((uint)i0 >= (uint)vertCount || (uint)i1 >= (uint)vertCount || (uint)i2 >= (uint)vertCount)
+            {
+                continue;
+            }
+
+            int a = i0 * VertexFloatStride;
+            int b = i1 * VertexFloatStride;
+            int c = i2 * VertexFloatStride;
+
+            float e1x = interleaved[b] - interleaved[a];
+            float e1y = interleaved[b + 1] - interleaved[a + 1];
+            float e1z = interleaved[b + 2] - interleaved[a + 2];
+
+            float e2x = interleaved[c] - interleaved[a];
+            float e2y = interleaved[c + 1] - interleaved[a + 1];
+            float e2z = interleaved[c + 2] - interleaved[a + 2];
+
+            float cx = e1y * e2z - e1z * e2y;
+            float cy = e1z * e2x - e1x * e2z;
+            float cz = e1x * e2y - e1y * e2x;
+
+            float nx = interleaved[a + 3] + interleaved[b + 3] + interleaved[c + 3];
+            float ny = interleaved[a + 4] + interleaved[b + 4] + interleaved[c + 4];
+            float nz = interleaved[a + 5] + interleaved[b + 5] + interleaved[c + 5];
+
+            float dot = cx * nx + cy * ny + cz * nz;
+            if (dot > 1e-9f)
+            {
+                posCount++;
+            }
+            else if (dot < -1e-9f)
+            {
+                negCount++;
+            }
+        }
+
+        // Only flip when the mesh is overwhelmingly wound opposite to its own outward vertex normals
+        // (e.g. negative-scale baked meshes whose indices were not flipped), leaving normal meshes untouched.
+        if (negCount >= 4 && negCount > posCount * 2)
+        {
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                (indices[i + 1], indices[i + 2]) = (indices[i + 2], indices[i + 1]);
+            }
+        }
     }
 
     private static void ComputeSmoothNormalsInPlace(float[] interleaved, int[] indices)
@@ -2561,14 +2623,30 @@ public static class Scene3DSceneBuilder
         bool isToon = !isUnlit && InferIsToon(pbr, mat.m_Name, effectiveShaderName);
 
         Dictionary<string, float>? floatMap = null;
-        if (mat.m_SavedProperties?.m_Floats is { Length: > 0 } rawFloats)
+        var rawFloats = mat.m_SavedProperties?.m_Floats;
+        var rawInts = mat.m_SavedProperties?.m_Ints;
+        if ((rawFloats is { Length: > 0 }) || (rawInts is { Length: > 0 }))
         {
-            floatMap = new Dictionary<string, float>(rawFloats.Length, StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < rawFloats.Length; i++)
+            int cap = (rawFloats?.Length ?? 0) + (rawInts?.Length ?? 0);
+            floatMap = new Dictionary<string, float>(cap, StringComparer.OrdinalIgnoreCase);
+            if (rawFloats != null)
             {
-                if (!string.IsNullOrWhiteSpace(rawFloats[i].Key))
+                for (int i = 0; i < rawFloats.Length; i++)
                 {
-                    floatMap.TryAdd(rawFloats[i].Key, rawFloats[i].Value);
+                    if (!string.IsNullOrWhiteSpace(rawFloats[i].Key))
+                    {
+                        floatMap.TryAdd(rawFloats[i].Key, rawFloats[i].Value);
+                    }
+                }
+            }
+            if (rawInts != null)
+            {
+                for (int i = 0; i < rawInts.Length; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(rawInts[i].Key))
+                    {
+                        floatMap.TryAdd(rawInts[i].Key, rawInts[i].Value);
+                    }
                 }
             }
         }

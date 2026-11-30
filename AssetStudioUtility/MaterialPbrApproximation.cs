@@ -557,6 +557,7 @@ namespace AssetStudio
             var keywords = CollectEffectiveKeywords(material);
             var tags = CollectEffectiveTags(material);
             var renderQueue = ResolveEffectiveRenderQueue(material);
+            var shaderCullOff = ResolveShaderCullOffFromMaterial(material);
 
             return ResolveCore(
                 materialName: material.m_Name ?? string.Empty,
@@ -570,7 +571,8 @@ namespace AssetStudio
                 renderQueue: renderQueue,
                 isFromShaderDefaults: false,
                 declaredTexturePropertyCount: 0,
-                hasAnySurfaceDefaultProp: false);
+                hasAnySurfaceDefaultProp: false,
+                shaderCullOff: shaderCullOff);
         }
 
         /// <summary>
@@ -754,7 +756,8 @@ namespace AssetStudio
             int renderQueue,
             bool isFromShaderDefaults,
             int declaredTexturePropertyCount,
-            bool hasAnySurfaceDefaultProp)
+            bool hasAnySurfaceDefaultProp,
+            bool shaderCullOff = false)
         {
             var (subFamily, subLabel) = ClassifySubFamily(shaderName);
             var shaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName);
@@ -1212,9 +1215,11 @@ namespace AssetStudio
             }
 
             // Resolve DoubleSided
-            bool isDoubleSided = (floats.TryGetValue("_Cull", out var cullVal) && cullVal <= 0.5f)
+            bool isDoubleSided = shaderCullOff
+                || (floats.TryGetValue("_Cull", out var cullVal) && cullVal <= 0.5f)
                 || (floats.TryGetValue("_CullMode", out var cullMode) && cullMode <= 0.5f)
                 || (floats.TryGetValue("_CullModeForward", out var cullModeFwd) && cullModeFwd <= 0.5f)
+                || (floats.TryGetValue("_RenderFace", out var renderFaceVal) && renderFaceVal <= 0.5f)
                 || (floats.TryGetValue("_DoubleSidedEnable", out var dsVal) && dsVal >= 0.5f)
                 || keywords.Contains("_DOUBLESIDED_ON")
                 || subFamily == ShaderPreviewSubFamily.CustomFoliage;
@@ -1724,6 +1729,57 @@ namespace AssetStudio
                 HasAssignedTexture = true,
                 TextureName = textureName
             };
+        }
+
+        private static bool ResolveShaderCullOffFromMaterial(Material mat)
+        {
+            var visited = new HashSet<Material>();
+            Material? current = mat;
+            int depth = 0;
+            while (current != null && depth++ < 8 && visited.Add(current))
+            {
+                if (TryGetPPtrSafe(current.m_Shader, out var shader) && shader != null)
+                {
+                    var subShaders = shader.m_ParsedForm?.m_SubShaders;
+                    if (subShaders != null && subShaders.Length > 0 && subShaders[0]?.m_Passes is { Length: > 0 } passes)
+                    {
+                        SerializedPass? primaryPass = null;
+                        for (int i = 0; i < passes.Length; i++)
+                        {
+                            var pass = passes[i];
+                            if (pass?.m_State?.culling == null) continue;
+                            var passName = pass.m_Name ?? string.Empty;
+                            if (passName.Contains("Shadow", StringComparison.OrdinalIgnoreCase)
+                                || passName.Contains("Depth", StringComparison.OrdinalIgnoreCase)
+                                || passName.Contains("Meta", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                            primaryPass = pass;
+                            break;
+                        }
+                        primaryPass ??= passes[0];
+                        var culling = primaryPass?.m_State?.culling;
+                        // Only honor fixed ShaderLab `Cull Off` (culling.name empty and val == 0);
+                        // property-driven `Cull [_Cull]` is handled via material floats/ints.
+                        if (culling != null && string.IsNullOrEmpty(culling.name) && culling.val <= 0.5f)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                if (TryGetPPtrSafe(current.m_Parent, out var parent))
+                {
+                    current = parent;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return false;
         }
 
         private static string ResolveShaderNameFromMaterial(Material mat)

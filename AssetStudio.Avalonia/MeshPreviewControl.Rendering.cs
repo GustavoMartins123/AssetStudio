@@ -1453,16 +1453,10 @@ namespace AssetStudio.Avalonia
                 if (uniformSkinnedPbrIsDoubleSided >= 0) GL.Uniform1(uniformSkinnedPbrIsDoubleSided, isDoubleSided ? 1.0f : 0.0f);
                 if (uniformSkinnedPbrIsToon >= 0) GL.Uniform1(uniformSkinnedPbrIsToon, isToon ? 1.0f : 0.0f);
 
-                if (!isDoubleSided)
-                {
-                    GL.Enable(EnableCap.CullFace);
-                    GL.CullFace(CullFaceMode.Back);
-                    GL.FrontFace(FrontFaceDirection.Cw);
-                }
-                else
-                {
-                    GL.Disable(EnableCap.CullFace);
-                }
+                // Single-asset Avatar / AnimationClip previews keep backface culling off so thin cloth, hair,
+                // and mirrored bone parts never turn see-through or inside-out (matching CCW OpenGL winding).
+                GL.FrontFace(FrontFaceDirection.Ccw);
+                GL.Disable(EnableCap.CullFace);
 
                 GL.DrawElements(PrimitiveType.Triangles, indexCount, DrawElementsType.UnsignedInt, (IntPtr)(offsetElements * 4));
             }

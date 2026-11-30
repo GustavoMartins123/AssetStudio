@@ -3370,7 +3370,7 @@ namespace AssetStudio
                         framePath = partFrame.Path;
                     }
 
-                    ConvertModelGroupMeshPart(rendererMesh, framePath, fallbackMats, renderer);
+                    ConvertModelGroupMeshPart(rendererMesh, framePath, fallbackMats, renderer, synthesizeBindPoseSkeletonIfUnbound: true);
                     convertedMeshes.Add(rendererMesh);
                 }
             }
@@ -3406,7 +3406,7 @@ namespace AssetStudio
                             ? mesh.m_Name
                             : $"Part_{i}";
                     var partFrame = CreatePartFrameUnderRoot(partName, partTransform);
-                    ConvertModelGroupMeshPart(mesh, partFrame.Path, partMats, null);
+                    ConvertModelGroupMeshPart(mesh, partFrame.Path, partMats, null, synthesizeBindPoseSkeletonIfUnbound: true);
                     convertedMeshes.Add(mesh);
                 }
             }
@@ -3800,7 +3800,12 @@ namespace AssetStudio
             return frame;
         }
 
-        private void ConvertModelGroupMeshPart(Mesh mesh, string? framePath, IReadOnlyList<Material>? fallbackMaterials, Renderer? renderer)
+        private void ConvertModelGroupMeshPart(
+            Mesh mesh,
+            string? framePath,
+            IReadOnlyList<Material>? fallbackMaterials,
+            Renderer? renderer,
+            bool synthesizeBindPoseSkeletonIfUnbound = false)
         {
             if (mesh == null)
             {
@@ -4085,6 +4090,45 @@ namespace AssetStudio
                         iMesh.BoneList.Add(bone);
                     }
                 }
+                else if (boneType == 0 && synthesizeBindPoseSkeletonIfUnbound && HasAnyNonZeroSkinWeights(mesh))
+                {
+                    // Standalone skinned mesh exported without a companion SkinnedMeshRenderer or Avatar
+                    // (e.g. modular clothing/outfit mesh in a stripped bundle): synthesize bind-pose bone frames
+                    // directly from invert(m_BindPose[b]) so all bones and vertex skin weights survive FBX/GLB export!
+                    var boneCount = mesh.m_BindPose.Length;
+                    var skeletonContainer = RootFrame?.FindChild("BindPoseSkeleton", recursive: false);
+                    if (skeletonContainer == null)
+                    {
+                        skeletonContainer = CreateFrame("BindPoseSkeleton", Vector3.Zero, new Quaternion(0, 0, 0, 1), Vector3.One);
+                        RootFrame?.AddChild(skeletonContainer);
+                    }
+
+                    iMesh.BoneList = new List<ImportedBone>(boneCount);
+                    for (int b = 0; b < boneCount; b++)
+                    {
+                        var bp = mesh.m_BindPose[b];
+                        uint boneHash = (mesh.m_BoneNameHashes != null && b < mesh.m_BoneNameHashes.Length)
+                            ? mesh.m_BoneNameHashes[b]
+                            : 0u;
+                        string boneName = boneHash != 0u
+                            ? $"Bone_{b:D3}_{boneHash:X8}"
+                            : $"Bone_{b:D3}";
+
+                        var existingBone = skeletonContainer.FindChild(boneName, recursive: false);
+                        if (existingBone == null)
+                        {
+                            var (t, q, s) = ExtractUnityRestTrsFromBindPose(bp);
+                            existingBone = CreateFrame(boneName, t, q, s);
+                            skeletonContainer.AddChild(existingBone);
+                        }
+
+                        iMesh.BoneList.Add(new ImportedBone
+                        {
+                            Path = existingBone.Path,
+                            Matrix = convert * bp * convert
+                        });
+                    }
+                }
             }
 
             // BlendShapes / Morphs
@@ -4161,6 +4205,57 @@ namespace AssetStudio
             }
 
             MeshList.Add(iMesh);
+        }
+
+        private static bool HasAnyNonZeroSkinWeights(Mesh mesh)
+        {
+            if (mesh.m_Skin == null || mesh.m_Skin.Length == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < mesh.m_Skin.Length; i++)
+            {
+                var weights = mesh.m_Skin[i]?.weight;
+                if (weights == null) continue;
+                for (int k = 0; k < weights.Length; k++)
+                {
+                    if (weights[k] > 1e-6f)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static (Vector3 Translation, Quaternion Rotation, Vector3 Scale) ExtractUnityRestTrsFromBindPose(Matrix4x4 bp)
+        {
+            // Direct index mapping matches AssetStudio.Matrix4x4 storage (row 3 = translation) to System.Numerics row-vector layout.
+            var bindNumerics = new System.Numerics.Matrix4x4(
+                bp.M00, bp.M01, bp.M02, bp.M03,
+                bp.M10, bp.M11, bp.M12, bp.M13,
+                bp.M20, bp.M21, bp.M22, bp.M23,
+                bp.M30, bp.M31, bp.M32, bp.M33);
+
+            if (System.Numerics.Matrix4x4.Invert(bindNumerics, out var restWorld))
+            {
+                if (System.Numerics.Matrix4x4.Decompose(restWorld, out var s, out var q, out var t))
+                {
+                    return (
+                        new Vector3(float.IsFinite(t.X) ? t.X : 0f, float.IsFinite(t.Y) ? t.Y : 0f, float.IsFinite(t.Z) ? t.Z : 0f),
+                        new Quaternion(float.IsFinite(q.X) ? q.X : 0f, float.IsFinite(q.Y) ? q.Y : 0f, float.IsFinite(q.Z) ? q.Z : 0f, float.IsFinite(q.W) ? q.W : 1f),
+                        new Vector3(float.IsFinite(s.X) && MathF.Abs(s.X) > 1e-6f ? s.X : 1f, float.IsFinite(s.Y) && MathF.Abs(s.Y) > 1e-6f ? s.Y : 1f, float.IsFinite(s.Z) && MathF.Abs(s.Z) > 1e-6f ? s.Z : 1f));
+                }
+
+                return (
+                    new Vector3(float.IsFinite(restWorld.M41) ? restWorld.M41 : 0f, float.IsFinite(restWorld.M42) ? restWorld.M42 : 0f, float.IsFinite(restWorld.M43) ? restWorld.M43 : 0f),
+                    new Quaternion(0f, 0f, 0f, 1f),
+                    Vector3.One);
+            }
+
+            return (Vector3.Zero, new Quaternion(0f, 0f, 0f, 1f), Vector3.One);
         }
 
         private static Material? ResolvePartMaterial(Renderer? renderer, int slotIndex, IReadOnlyList<Material>? fallbackMaterials)

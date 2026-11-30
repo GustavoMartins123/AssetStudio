@@ -899,7 +899,7 @@ void main()
 
         private void OnScene3DPointerPressed(object? sender, PointerPressedEventArgs e)
         {
-            if (!IsUnifiedSceneRendererActive)
+            if (!IsUnifiedSceneRendererActive || IsTransformGizmoDragging)
             {
                 scene3DPointerDownLeft = false;
                 return;
@@ -1583,6 +1583,7 @@ void main()
         internal void ClearScene3DMode()
         {
             StopSceneFlyTimer();
+            DisableTransformGizmo();
             isScene3DMode = false;
             isUnifiedAssetPreviewMode = false;
             scene3DSuspendedByHiddenTab = false;
@@ -1720,6 +1721,7 @@ void main()
             }
             DeleteProgramIfCreated(ref pgmScenePbrInstancedID);
             scenePbrShaderCompileAttempted = false;
+            CleanupScene3DGizmoResources();
         }
 
         private void EnsureScene3DPbrShaderReady()
@@ -2397,7 +2399,12 @@ void main()
                 else
                 {
                     bool preserveAlpha = isLiveOverridden ? effectiveAlphaMode != 0 : item.PreserveAlpha;
-                    bool canBackfaceCull = !effectiveIsDoubleSided
+                    // Keep backface culling enabled only for full multi-object Scene 3D navigation.
+                    // Standalone Asset List Mesh/ModelGroup previews keep CullFace disabled (matching Blender
+                    // solid view and the original mesh previewer) so open shells, mirrored prefab meshes, and
+                    // custom Cull-Off VFX materials never render inside-out when previewed standalone.
+                    bool canBackfaceCull = !isUnifiedSingle
+                        && !effectiveIsDoubleSided
                         && effectiveAlphaMode == 0
                         && !preserveAlpha
                         && !texHasAlpha
@@ -2805,6 +2812,12 @@ void main()
             if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
             {
                 RenderSelectedScene3DHighlight(items[scene3DSelectedItemIndex], snapshot, transformOverride, ref glView, ref glProj);
+            }
+
+            // 5) Interactive 3D Transform gizmo (Translate XYZ arrows / Rotate XYZ rings / Scale XYZ handles)
+            if (IsTransformGizmoActive)
+            {
+                RenderScene3DTransformGizmo(ref glView, ref glProj, activeCamPos);
             }
 
             GL.Disable(EnableCap.CullFace);

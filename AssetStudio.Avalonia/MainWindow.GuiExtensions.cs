@@ -98,6 +98,10 @@ public partial class MainWindow
             ViewModel.Scene3DPreview.ClearScene();
             GLPreviewControl?.ClearScene3DMode();
         }
+        else if (GLPreviewControl?.IsUnifiedAssetPreviewActive == true)
+        {
+            GLPreviewControl.ClearScene3DMode();
+        }
         if (ViewModel.Live2DPreview.IsActive)
         {
             ViewModel.Live2DPreview.IsActive = false;

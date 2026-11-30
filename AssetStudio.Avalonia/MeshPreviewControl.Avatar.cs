@@ -1098,6 +1098,7 @@ namespace AssetStudio.Avalonia
 
         internal void ApplyPreparedAvatarPreview(PreparedAvatarPreviewGLData prepared)
         {
+            ClearScene3DMode();
             isAvatarMode = true;
             ClearMeshPreviewSource();
             StopAnimation();
@@ -1178,6 +1179,7 @@ namespace AssetStudio.Avalonia
         }
         public void SetAvatar(Mesh m_Mesh, Vector3[] bonePositions, int[] parentIndices, string[]? boneNames = null)
         {
+            ClearScene3DMode();
             isAvatarMode = true;
             ClearMeshPreviewSource();
             StopAnimation();
@@ -1220,6 +1222,7 @@ namespace AssetStudio.Avalonia
 
         public void SetAnimatedAvatar(Mesh m_Mesh, Vector3[][] frames, Matrix4[][] boneMatrices, int[] parentIndices, float fps, string[]? boneNames = null)
         {
+            ClearScene3DMode();
             isAvatarMode = true;
             ClearMeshPreviewSource();
             StopAnimation();

@@ -61,11 +61,14 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _layerText;
 
         private bool _livePreviewEnabled = true;
+        private Scene3DGizmoMode _gizmoMode = Scene3DGizmoMode.Translate;
+        private Scene3DGizmoSpace _gizmoSpace = Scene3DGizmoSpace.World;
         private int _pendingChangeCount;
         private bool _hasValidationErrors;
         private string _validationSummaryText = string.Empty;
         private string _summaryText = "No pending edits";
-        private string _statusText = "Edit transform or visibility values for live 3D preview.";
+        private string _statusText = "Drag the 3D gizmo axes or edit numeric values for live preview.";
+        private string _worldPositionReadout = string.Empty;
         private bool _suppressSync;
 
         private string? _positionError;
@@ -137,6 +140,11 @@ namespace AssetStudio.Avalonia.ViewModels
             ResetAllCommand = new RelayCommand(
                 ResetAll,
                 () => PendingChangeCount > 0 || HasValidationErrors);
+            SetTranslateModeCommand = new RelayCommand(() => GizmoMode = Scene3DGizmoMode.Translate);
+            SetRotateModeCommand = new RelayCommand(() => GizmoMode = Scene3DGizmoMode.Rotate);
+            SetScaleModeCommand = new RelayCommand(() => GizmoMode = Scene3DGizmoMode.Scale);
+            ToggleGizmoSpaceCommand = new RelayCommand(() =>
+                GizmoSpace = GizmoSpace == Scene3DGizmoSpace.World ? Scene3DGizmoSpace.Local : Scene3DGizmoSpace.World);
             SaveCommand = new RelayCommand(ExecuteSave, () => CanSave);
             QueueCommand = new RelayCommand(ExecuteQueue, () => CanSave);
             CancelCommand = new RelayCommand(ExecuteCancel);
@@ -145,6 +153,8 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public event Action? LivePreviewChanged;
+
+        public event Action? GizmoStateChanged;
 
         public event Action<bool>? RequestClose;
 
@@ -394,6 +404,125 @@ namespace AssetStudio.Avalonia.ViewModels
                     LivePreviewChanged?.Invoke();
                 }
             }
+        }
+
+        public Scene3DGizmoMode GizmoMode
+        {
+            get => _gizmoMode;
+            set
+            {
+                if (SetProperty(ref _gizmoMode, value))
+                {
+                    OnPropertyChanged(nameof(IsTranslateMode));
+                    OnPropertyChanged(nameof(IsRotateMode));
+                    OnPropertyChanged(nameof(IsScaleMode));
+                    GizmoStateChanged?.Invoke();
+                }
+            }
+        }
+
+        public bool IsTranslateMode => _gizmoMode == Scene3DGizmoMode.Translate;
+        public bool IsRotateMode => _gizmoMode == Scene3DGizmoMode.Rotate;
+        public bool IsScaleMode => _gizmoMode == Scene3DGizmoMode.Scale;
+
+        public Scene3DGizmoSpace GizmoSpace
+        {
+            get => _gizmoSpace;
+            set
+            {
+                if (SetProperty(ref _gizmoSpace, value))
+                {
+                    OnPropertyChanged(nameof(IsWorldSpace));
+                    OnPropertyChanged(nameof(IsLocalSpace));
+                    OnPropertyChanged(nameof(GizmoSpaceLabel));
+                    GizmoStateChanged?.Invoke();
+                }
+            }
+        }
+
+        public bool IsWorldSpace => _gizmoSpace == Scene3DGizmoSpace.World;
+        public bool IsLocalSpace => _gizmoSpace == Scene3DGizmoSpace.Local;
+        public string GizmoSpaceLabel => _gizmoSpace == Scene3DGizmoSpace.World ? "World" : "Local";
+
+        public string WorldPositionReadout
+        {
+            get => _worldPositionReadout;
+            private set => SetProperty(ref _worldPositionReadout, value);
+        }
+
+        public RelayCommand SetTranslateModeCommand { get; }
+        public RelayCommand SetRotateModeCommand { get; }
+        public RelayCommand SetScaleModeCommand { get; }
+        public RelayCommand ToggleGizmoSpaceCommand { get; }
+
+        public void ApplyFromGizmo(NumVector3 localPos, NumQuaternion localRot, NumVector3 localScale)
+        {
+            if (!CanEditTransform)
+            {
+                return;
+            }
+
+            var safePos = SanitizeVector3(localPos, CurrentLocalPosition);
+            var safeRot = NormalizeQuaternionSafe(localRot);
+            var safeScale = SanitizeVector3(localScale, CurrentLocalScale);
+            var euler = QuaternionToEulerDegrees(safeRot);
+
+            _suppressSync = true;
+            try
+            {
+                _positionX = safePos.X;
+                _positionY = safePos.Y;
+                _positionZ = safePos.Z;
+                _positionXText = FormatFloat(_positionX);
+                _positionYText = FormatFloat(_positionY);
+                _positionZText = FormatFloat(_positionZ);
+                _positionError = null;
+
+                _currentLocalRotation = safeRot;
+                _rotationX = euler.X;
+                _rotationY = euler.Y;
+                _rotationZ = euler.Z;
+                _rotationXText = FormatFloat(_rotationX);
+                _rotationYText = FormatFloat(_rotationY);
+                _rotationZText = FormatFloat(_rotationZ);
+                _isRotationDirty = !QuaternionsEquivalent(safeRot, _initialLocalRotation);
+                _rotationError = null;
+
+                _scaleX = safeScale.X;
+                _scaleY = safeScale.Y;
+                _scaleZ = safeScale.Z;
+                _scaleXText = FormatFloat(_scaleX);
+                _scaleYText = FormatFloat(_scaleY);
+                _scaleZText = FormatFloat(_scaleZ);
+                _scaleError = null;
+            }
+            finally
+            {
+                _suppressSync = false;
+            }
+
+            OnPropertyChanged(nameof(PositionX));
+            OnPropertyChanged(nameof(PositionY));
+            OnPropertyChanged(nameof(PositionZ));
+            OnPropertyChanged(nameof(PositionXText));
+            OnPropertyChanged(nameof(PositionYText));
+            OnPropertyChanged(nameof(PositionZText));
+            OnPropertyChanged(nameof(CurrentLocalPosition));
+            OnPropertyChanged(nameof(RotationX));
+            OnPropertyChanged(nameof(RotationY));
+            OnPropertyChanged(nameof(RotationZ));
+            OnPropertyChanged(nameof(RotationXText));
+            OnPropertyChanged(nameof(RotationYText));
+            OnPropertyChanged(nameof(RotationZText));
+            OnPropertyChanged(nameof(CurrentLocalRotation));
+            OnPropertyChanged(nameof(ScaleX));
+            OnPropertyChanged(nameof(ScaleY));
+            OnPropertyChanged(nameof(ScaleZ));
+            OnPropertyChanged(nameof(ScaleXText));
+            OnPropertyChanged(nameof(ScaleYText));
+            OnPropertyChanged(nameof(ScaleZText));
+            OnPropertyChanged(nameof(CurrentLocalScale));
+            RecalculateState(raiseLivePreview: true);
         }
 
         public int PendingChangeCount
@@ -1081,6 +1210,12 @@ namespace AssetStudio.Avalonia.ViewModels
             SaveCommand.NotifyCanExecuteChanged();
             QueueCommand.NotifyCanExecuteChanged();
 
+            var liveWorldLH = Scene3DGizmoMath.BuildUnityLocalMatrixLH(CurrentLocalPosition, CurrentLocalRotation, CurrentLocalScale) * _parentWorldMatrixLH;
+            var wp = liveWorldLH.Translation;
+            WorldPositionReadout = string.Create(
+                CultureInfo.InvariantCulture,
+                $"World: {FormatFloat(wp.X)}, {FormatFloat(wp.Y)}, {FormatFloat(wp.Z)}");
+
             if (raiseLivePreview && !HasValidationErrors)
             {
                 LivePreviewChanged?.Invoke();
@@ -1089,11 +1224,19 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private static bool TryParseFiniteFloat(string? text, out float value)
         {
-            if (!string.IsNullOrWhiteSpace(text)
-                && float.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
-                && float.IsFinite(value))
+            if (!string.IsNullOrWhiteSpace(text))
             {
-                return true;
+                var normalized = text.Trim();
+                // Support locale decimal comma (e.g. "1,5") seamlessly alongside invariant dot ("1.5")
+                if (normalized.Contains(',') && !normalized.Contains('.'))
+                {
+                    normalized = normalized.Replace(',', '.');
+                }
+                if (float.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+                    && float.IsFinite(value))
+                {
+                    return true;
+                }
             }
 
             value = 0f;

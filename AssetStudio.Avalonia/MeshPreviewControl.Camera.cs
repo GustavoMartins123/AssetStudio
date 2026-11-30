@@ -251,6 +251,16 @@ namespace AssetStudio.Avalonia
         {
             base.OnPointerPressed(e);
             mpos = e.GetPosition(this);
+            var props = e.GetCurrentPoint(this).Properties;
+            if (props.IsLeftButtonPressed && !props.IsRightButtonPressed && !props.IsMiddleButtonPressed
+                && TryBeginTransformGizmoDrag(mpos))
+            {
+                e.Pointer.Capture(this);
+                Focus();
+                e.Handled = true;
+                return;
+            }
+
             e.Pointer.Capture(this);
             Focus();
             e.Handled = true;
@@ -259,6 +269,7 @@ namespace AssetStudio.Avalonia
         protected override void OnPointerReleased(PointerReleasedEventArgs e)
         {
             base.OnPointerReleased(e);
+            EndTransformGizmoDrag();
             e.Pointer.Capture(null);
             e.Handled = true;
         }
@@ -269,6 +280,15 @@ namespace AssetStudio.Avalonia
             var prop = e.GetCurrentPoint(this).Properties;
             bool isLeft = prop.IsLeftButtonPressed;
             bool isRight = prop.IsRightButtonPressed;
+
+            if (IsTransformGizmoDragging)
+            {
+                var gizmoPos = e.GetPosition(this);
+                mpos = gizmoPos;
+                TryUpdateTransformGizmoPointer(gizmoPos, isLeft);
+                e.Handled = true;
+                return;
+            }
 
             if (isLeft || isRight)
             {
@@ -330,6 +350,10 @@ namespace AssetStudio.Avalonia
             else
             {
                 mpos = e.GetPosition(this);
+                if (IsTransformGizmoActive)
+                {
+                    TryUpdateTransformGizmoPointer(mpos, isLeftButtonPressed: false);
+                }
             }
 
             e.Handled = true;
@@ -446,6 +470,28 @@ namespace AssetStudio.Avalonia
         protected override void OnKeyDown(KeyEventArgs e)
         {
             var isCtrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
+            if (!isCtrl && IsTransformGizmoActive)
+            {
+                if (e.Key == Key.D1 || (!IsFreeCameraActive && e.Key == Key.W))
+                {
+                    Scene3DGizmoModeShortcutRequested?.Invoke(Services.Scene3DGizmoMode.Translate);
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.D2 || (!IsFreeCameraActive && e.Key == Key.E))
+                {
+                    Scene3DGizmoModeShortcutRequested?.Invoke(Services.Scene3DGizmoMode.Rotate);
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.D3 || (!IsFreeCameraActive && e.Key == Key.R))
+                {
+                    Scene3DGizmoModeShortcutRequested?.Invoke(Services.Scene3DGizmoMode.Scale);
+                    e.Handled = true;
+                    return;
+                }
+            }
+
             if (!isCtrl && IsUnifiedSceneRendererActive)
             {
                 if (e.Key is Key.R or Key.F)

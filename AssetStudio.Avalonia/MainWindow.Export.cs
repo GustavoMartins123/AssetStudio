@@ -3311,6 +3311,13 @@ public partial class MainWindow
                                 success = true;
                             }
                         }
+                        else
+                        {
+                            // Standalone Mesh without a ModelGroup or Scene Hierarchy GameObject (e.g. swappable outfit mesh):
+                            // export directly via the single-mesh FBX/GLB pipeline instead of failing with "No Model Group found".
+                            var fallbackAvatar = FindBestAvatarForMesh(mesh);
+                            success = ExportPreviewSingleMeshCore(mesh, fallbackAvatar, clipArg, exportFile, out _);
+                        }
                         break;
                     case Avatar avatar:
                         if (TryFindModelGroupForAvatar(avatar, out var avatarGroup, out var avatarGroupParts)
