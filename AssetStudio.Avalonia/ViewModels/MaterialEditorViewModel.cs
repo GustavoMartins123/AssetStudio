@@ -24,14 +24,57 @@ namespace AssetStudio.Avalonia.ViewModels
         public string ToArgbHex() =>
             string.Create(CultureInfo.InvariantCulture, $"#{A:X2}{R:X2}{G:X2}{B:X2}");
     }
-    public sealed record MaterialTextureChoice(string DisplayName, int FileId, long PathId)
+    public sealed record MaterialTextureChoice(
+        string DisplayName,
+        int FileId,
+        long PathId,
+        string? SourceFileLabel = null,
+        string? SourceDiskPath = null,
+        string? SerializedFileName = null,
+        string? DimensionsText = null,
+        byte[]? ThumbnailPngBytes = null)
     {
         public string IdSummary => string.Create(CultureInfo.InvariantCulture, $"FileID {FileId}, PathID {PathId}");
 
         public string FullLabel => string.Create(CultureInfo.InvariantCulture, $"{DisplayName} (FileID {FileId}, PathID {PathId})");
 
+        public bool HasSourceFileLabel => !string.IsNullOrWhiteSpace(SourceFileLabel);
+
+        public bool HasDimensionsText => !string.IsNullOrWhiteSpace(DimensionsText);
+
+        public bool HasThumbnail => ThumbnailPngBytes is { Length: > 0 };
+
+        public string CompactSubtitle
+        {
+            get
+            {
+                var parts = new List<string>(3);
+                if (!string.IsNullOrWhiteSpace(SourceFileLabel))
+                {
+                    parts.Add(SourceFileLabel.Trim());
+                }
+                if (!string.IsNullOrWhiteSpace(DimensionsText))
+                {
+                    parts.Add(DimensionsText.Trim());
+                }
+                parts.Add(IdSummary);
+                return string.Join(" · ", parts);
+            }
+        }
+
         public override string ToString() => FullLabel;
     }
+
+    public sealed record MaterialPendingLocalTextureEdit(
+        string SlotPropertyName,
+        int TargetFileId,
+        long TargetPathId,
+        string TargetTextureName,
+        string? TargetSerializedFileName,
+        string? TargetSourceDiskPath,
+        string LocalImageFilePath,
+        int ImageWidth,
+        int ImageHeight);
 
     public sealed record MaterialEditorTextureSnapshot(
         string PropertyName,
@@ -52,7 +95,8 @@ namespace AssetStudio.Avalonia.ViewModels
         long ShaderPathId,
         int CustomRenderQueue,
         bool EnableInstancingVariants,
-        bool DoubleSidedGI)
+        bool DoubleSidedGI,
+        string ShaderName = "")
     {
         public static MaterialEditorSnapshot FromMaterial(Material material, string? displayNameOverride = null)
         {
@@ -79,6 +123,21 @@ namespace AssetStudio.Avalonia.ViewModels
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
 
+            string shaderName = string.Empty;
+            try
+            {
+                if (material.m_Shader != null && material.m_Shader.TryGet(out var shader) && shader != null)
+                {
+                    shaderName = !string.IsNullOrWhiteSpace(shader.m_ParsedForm?.m_Name)
+                        ? shader.m_ParsedForm.m_Name
+                        : (shader.m_Name ?? string.Empty);
+                }
+            }
+            catch
+            {
+                shaderName = string.Empty;
+            }
+
             return new MaterialEditorSnapshot(
                 MaterialName: name,
                 PathId: material.m_PathID,
@@ -91,7 +150,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 ShaderPathId: material.m_Shader?.m_PathID ?? 0,
                 CustomRenderQueue: material.m_CustomRenderQueue,
                 EnableInstancingVariants: material.m_EnableInstancingVariants,
-                DoubleSidedGI: material.m_DoubleSidedGI);
+                DoubleSidedGI: material.m_DoubleSidedGI,
+                ShaderName: shaderName);
         }
     }
 
@@ -986,6 +1046,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
     public sealed class MaterialTextureRowViewModel : ViewModelBase
     {
+        private const int MaxVisiblePickerEntries = 200;
+
         private readonly int _originalFileId;
         private readonly long _originalPathId;
         private readonly Vector2 _originalScale;
@@ -1007,6 +1069,19 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _offsetYText;
         private MaterialTextureChoice? _selectedTextureChoice;
         private string _resolvedTextureName;
+        private byte[]? _hydratedThumbnailPng;
+        private string? _hydratedDimensionsText;
+        private string? _hydratedSourceFileLabel;
+
+        private string? _pendingLocalImagePath;
+        private byte[]? _localReplacementThumbnailPng;
+        private int _localReplacementWidth;
+        private int _localReplacementHeight;
+
+        private bool _isTexturePickerOpen;
+        private string _pickerSearchText = string.Empty;
+        private bool _isAdvancedPPtrExpanded;
+
         private bool _isRemoved;
         private string? _validationError;
         private bool _suppressSync;
@@ -1047,8 +1122,18 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _selectedTextureChoice = FindMatchingChoice(fileId, pathId);
             _resolvedTextureName = ComputeResolvedTextureName(fileId, pathId, _selectedTextureChoice);
+            _hydratedThumbnailPng = _selectedTextureChoice?.ThumbnailPngBytes;
+            _hydratedDimensionsText = _selectedTextureChoice?.DimensionsText;
+            _hydratedSourceFileLabel = _selectedTextureChoice?.SourceFileLabel;
 
-            ClearTextureCommand = new RelayCommand(ClearTexture, () => !_isRemoved && (_currentFileId != 0 || _currentPathId != 0));
+            FilteredPickerTextures = new ObservableCollection<MaterialTextureChoice>();
+            RebuildFilteredPickerTextures();
+
+            ClearTextureCommand = new RelayCommand(ClearTexture, () => !_isRemoved && (_currentFileId != 0 || _currentPathId != 0 || HasLocalReplacementImage));
+            ClearLocalReplacementImageCommand = new RelayCommand(ClearLocalReplacementImage, () => !_isRemoved && HasLocalReplacementImage);
+            ToggleTexturePickerCommand = new RelayCommand(ToggleTexturePicker, () => !_isRemoved && HasAvailableTextures);
+            SelectTextureChoiceCommand = new RelayCommand<MaterialTextureChoice>(SelectTextureChoice, c => !_isRemoved && c != null);
+            ToggleAdvancedPPtrCommand = new RelayCommand(() => IsAdvancedPPtrExpanded = !IsAdvancedPPtrExpanded);
             ResetCommand = new RelayCommand(ResetToOriginal, () => IsModified || HasValidationError || IsRemoved);
             ToggleRemoveCommand = new RelayCommand(ToggleRemove);
         }
@@ -1061,6 +1146,137 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool HasAvailableTextures => AvailableTextures.Count > 0;
 
+        public ObservableCollection<MaterialTextureChoice> FilteredPickerTextures { get; }
+
+        public bool HasNoFilteredPickerTextures => FilteredPickerTextures.Count == 0;
+
+        public int CurrentFileId => _currentFileId;
+
+        public long CurrentPathId => _currentPathId;
+
+        public Vector2 CurrentScale => new(_currentScaleX, _currentScaleY);
+
+        public Vector2 CurrentOffset => new(_currentOffsetX, _currentOffsetY);
+
+        public bool IsAssigned => !_isRemoved && (_currentFileId != 0 || _currentPathId != 0 || HasLocalReplacementImage);
+
+        public byte[]? ThumbnailPngBytes => _localReplacementThumbnailPng ?? _hydratedThumbnailPng ?? _selectedTextureChoice?.ThumbnailPngBytes;
+
+        public bool HasThumbnail => ThumbnailPngBytes is { Length: > 0 };
+
+        public string SourceFileDisplay => !string.IsNullOrWhiteSpace(_hydratedSourceFileLabel)
+            ? _hydratedSourceFileLabel!
+            : (_selectedTextureChoice?.SourceFileLabel ?? string.Empty);
+
+        public bool HasSourceFileDisplay => !string.IsNullOrWhiteSpace(SourceFileDisplay);
+
+        public string DimensionsDisplay
+        {
+            get
+            {
+                if (HasLocalReplacementImage && _localReplacementWidth > 0 && _localReplacementHeight > 0)
+                {
+                    return string.Create(CultureInfo.InvariantCulture, $"{_localReplacementWidth}×{_localReplacementHeight}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(_hydratedDimensionsText))
+                {
+                    return _hydratedDimensionsText!;
+                }
+
+                return _selectedTextureChoice?.DimensionsText ?? string.Empty;
+            }
+        }
+
+        public bool HasDimensionsDisplay => !string.IsNullOrWhiteSpace(DimensionsDisplay);
+
+        public string MetadataSummary
+        {
+            get
+            {
+                if (!IsAssigned)
+                {
+                    return "Empty texture slot";
+                }
+
+                var parts = new List<string>(3);
+                if (HasSourceFileDisplay)
+                {
+                    parts.Add(SourceFileDisplay);
+                }
+                if (HasDimensionsDisplay)
+                {
+                    parts.Add(DimensionsDisplay);
+                }
+                if (parts.Count == 0)
+                {
+                    parts.Add(string.Create(CultureInfo.InvariantCulture, $"FileID {_currentFileId} · PathID {_currentPathId}"));
+                }
+                return string.Join(" · ", parts);
+            }
+        }
+
+        public string? TargetSerializedFileName => _selectedTextureChoice?.SerializedFileName;
+
+        public string? TargetSourceDiskPath => _selectedTextureChoice?.SourceDiskPath;
+
+        public string? PendingLocalImagePath => _pendingLocalImagePath;
+
+        public bool HasLocalReplacementImage => !string.IsNullOrWhiteSpace(_pendingLocalImagePath);
+
+        public int LocalReplacementWidth => _localReplacementWidth;
+
+        public int LocalReplacementHeight => _localReplacementHeight;
+
+        public string LocalReplacementSummary
+        {
+            get
+            {
+                if (!HasLocalReplacementImage)
+                {
+                    return string.Empty;
+                }
+
+                string fileName = Path.GetFileName(_pendingLocalImagePath!) ?? _pendingLocalImagePath!;
+                return _localReplacementWidth > 0 && _localReplacementHeight > 0
+                    ? string.Create(CultureInfo.InvariantCulture, $"Local: {fileName} ({_localReplacementWidth}×{_localReplacementHeight})")
+                    : $"Local: {fileName}";
+            }
+        }
+
+        public bool CanReplaceLocalImage => !_isRemoved && _currentPathId != 0;
+
+        public bool IsTexturePickerOpen
+        {
+            get => _isTexturePickerOpen;
+            set
+            {
+                if (SetProperty(ref _isTexturePickerOpen, value) && value)
+                {
+                    RebuildFilteredPickerTextures();
+                }
+            }
+        }
+
+        public string PickerSearchText
+        {
+            get => _pickerSearchText;
+            set
+            {
+                string next = value ?? string.Empty;
+                if (SetProperty(ref _pickerSearchText, next))
+                {
+                    RebuildFilteredPickerTextures();
+                }
+            }
+        }
+
+        public bool IsAdvancedPPtrExpanded
+        {
+            get => _isAdvancedPPtrExpanded;
+            set => SetProperty(ref _isAdvancedPPtrExpanded, value);
+        }
+
         public bool IsRemoved
         {
             get => _isRemoved;
@@ -1071,12 +1287,14 @@ namespace AssetStudio.Avalonia.ViewModels
                     if (_isRemoved)
                     {
                         ValidationError = null;
+                        IsTexturePickerOpen = false;
                     }
                     else
                     {
                         RevalidateAll();
                     }
 
+                    NotifyMetadataAndAssignmentChanged();
                     NotifyStateChanged();
                 }
             }
@@ -1101,11 +1319,15 @@ namespace AssetStudio.Avalonia.ViewModels
                     _suppressSync = true;
                     try
                     {
+                        ClearLocalReplacementFieldsSilent();
                         _currentFileId = value.FileId;
                         _currentPathId = value.PathId;
                         _fileIdText = value.FileId.ToString(CultureInfo.InvariantCulture);
                         _pathIdText = value.PathId.ToString(CultureInfo.InvariantCulture);
                         _resolvedTextureName = ComputeResolvedTextureName(_currentFileId, _currentPathId, value);
+                        _hydratedThumbnailPng = value.ThumbnailPngBytes;
+                        _hydratedDimensionsText = value.DimensionsText;
+                        _hydratedSourceFileLabel = value.SourceFileLabel;
                         RevalidateAll();
                     }
                     finally
@@ -1116,6 +1338,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     OnPropertyChanged(nameof(FileIdText));
                     OnPropertyChanged(nameof(PathIdText));
                     OnPropertyChanged(nameof(ResolvedTextureName));
+                    NotifyLocalReplacementChanged();
+                    NotifyMetadataAndAssignmentChanged();
                     NotifyStateChanged();
                 }
             }
@@ -1138,8 +1362,15 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
+                int prevFileId = _currentFileId;
                 RevalidateAll();
+                if (_currentFileId != prevFileId)
+                {
+                    ClearLocalReplacementFieldsSilent();
+                }
                 SyncSelectionFromIds();
+                NotifyLocalReplacementChanged();
+                NotifyMetadataAndAssignmentChanged();
                 NotifyStateChanged();
             }
         }
@@ -1155,8 +1386,15 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
+                long prevPathId = _currentPathId;
                 RevalidateAll();
+                if (_currentPathId != prevPathId)
+                {
+                    ClearLocalReplacementFieldsSilent();
+                }
                 SyncSelectionFromIds();
+                NotifyLocalReplacementChanged();
+                NotifyMetadataAndAssignmentChanged();
                 NotifyStateChanged();
             }
         }
@@ -1173,6 +1411,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 RevalidateAll();
+                OnPropertyChanged(nameof(CurrentScale));
                 NotifyStateChanged();
             }
         }
@@ -1189,6 +1428,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 RevalidateAll();
+                OnPropertyChanged(nameof(CurrentScale));
                 NotifyStateChanged();
             }
         }
@@ -1205,6 +1445,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 RevalidateAll();
+                OnPropertyChanged(nameof(CurrentOffset));
                 NotifyStateChanged();
             }
         }
@@ -1221,6 +1462,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 RevalidateAll();
+                OnPropertyChanged(nameof(CurrentOffset));
                 NotifyStateChanged();
             }
         }
@@ -1253,7 +1495,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     return true;
                 }
 
-                return _currentFileId != _originalFileId
+                return HasLocalReplacementImage
+                    || _currentFileId != _originalFileId
                     || _currentPathId != _originalPathId
                     || !FloatBitEqual(_currentScaleX, _originalScale.X)
                     || !FloatBitEqual(_currentScaleY, _originalScale.Y)
@@ -1264,15 +1507,135 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string StatusBadgeText => _isRemoved
             ? (IsAdded ? "Discarded" : "Removed")
-            : (IsAdded ? "Added" : (IsModified ? "Modified" : string.Empty));
+            : (HasLocalReplacementImage ? "Local Image" : (IsAdded ? "Added" : (IsModified ? "Modified" : string.Empty)));
 
         public bool HasStatusBadge => !string.IsNullOrEmpty(StatusBadgeText);
 
         public RelayCommand ClearTextureCommand { get; }
 
+        public RelayCommand ClearLocalReplacementImageCommand { get; }
+
+        public RelayCommand ToggleTexturePickerCommand { get; }
+
+        public RelayCommand<MaterialTextureChoice> SelectTextureChoiceCommand { get; }
+
+        public RelayCommand ToggleAdvancedPPtrCommand { get; }
+
         public RelayCommand ResetCommand { get; }
 
         public RelayCommand ToggleRemoveCommand { get; }
+
+        public void SelectTextureChoice(MaterialTextureChoice? choice)
+        {
+            if (choice == null || _isRemoved)
+            {
+                return;
+            }
+
+            SelectedTextureChoice = choice;
+            IsTexturePickerOpen = false;
+        }
+
+        public void SetLocalReplacementImage(string filePath, byte[]? thumbnailPngBytes, int width, int height)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                throw new ArgumentException("Local image file path is required.", nameof(filePath));
+            }
+
+            _pendingLocalImagePath = filePath.Trim();
+            _localReplacementThumbnailPng = thumbnailPngBytes;
+            _localReplacementWidth = Math.Max(0, width);
+            _localReplacementHeight = Math.Max(0, height);
+
+            NotifyLocalReplacementChanged();
+            NotifyMetadataAndAssignmentChanged();
+            NotifyStateChanged();
+        }
+
+        public void ClearLocalReplacementImage()
+        {
+            if (!HasLocalReplacementImage)
+            {
+                return;
+            }
+
+            ClearLocalReplacementFieldsSilent();
+            NotifyLocalReplacementChanged();
+            NotifyMetadataAndAssignmentChanged();
+            NotifyStateChanged();
+        }
+
+        public void UpdateChoiceMetadata(
+            int fileId,
+            long pathId,
+            byte[]? thumbnailPngBytes,
+            string? dimensionsText,
+            string? sourceFileLabel)
+        {
+            var matchedInList = FindMatchingChoice(fileId, pathId);
+
+            if (_currentFileId == fileId && _currentPathId == pathId)
+            {
+                _suppressSync = true;
+                try
+                {
+                    if (matchedInList != null)
+                    {
+                        _selectedTextureChoice = matchedInList;
+                        _resolvedTextureName = ComputeResolvedTextureName(fileId, pathId, matchedInList);
+                    }
+
+                    if (thumbnailPngBytes is { Length: > 0 })
+                    {
+                        _hydratedThumbnailPng = thumbnailPngBytes;
+                    }
+                    else if (_hydratedThumbnailPng == null && matchedInList?.ThumbnailPngBytes is { Length: > 0 })
+                    {
+                        _hydratedThumbnailPng = matchedInList.ThumbnailPngBytes;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(dimensionsText))
+                    {
+                        _hydratedDimensionsText = dimensionsText.Trim();
+                    }
+                    else if (string.IsNullOrWhiteSpace(_hydratedDimensionsText) && !string.IsNullOrWhiteSpace(matchedInList?.DimensionsText))
+                    {
+                        _hydratedDimensionsText = matchedInList!.DimensionsText;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(sourceFileLabel))
+                    {
+                        _hydratedSourceFileLabel = sourceFileLabel.Trim();
+                    }
+                    else if (string.IsNullOrWhiteSpace(_hydratedSourceFileLabel) && !string.IsNullOrWhiteSpace(matchedInList?.SourceFileLabel))
+                    {
+                        _hydratedSourceFileLabel = matchedInList!.SourceFileLabel;
+                    }
+                }
+                finally
+                {
+                    _suppressSync = false;
+                }
+
+                OnPropertyChanged(nameof(SelectedTextureChoice));
+                OnPropertyChanged(nameof(ResolvedTextureName));
+                NotifyMetadataAndAssignmentChanged();
+            }
+
+            if (matchedInList != null)
+            {
+                for (int i = 0; i < FilteredPickerTextures.Count; i++)
+                {
+                    var item = FilteredPickerTextures[i];
+                    if (item.FileId == fileId && item.PathId == pathId)
+                    {
+                        FilteredPickerTextures[i] = matchedInList;
+                        break;
+                    }
+                }
+            }
+        }
 
         public MaterialTexturePatch? BuildPatchIfChanged()
         {
@@ -1317,6 +1680,7 @@ namespace AssetStudio.Avalonia.ViewModels
             try
             {
                 _isRemoved = false;
+                ClearLocalReplacementFieldsSilent();
                 if (patch.FileId.HasValue)
                 {
                     _currentFileId = patch.FileId.Value;
@@ -1344,6 +1708,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 _selectedTextureChoice = FindMatchingChoice(_currentFileId, _currentPathId);
                 _resolvedTextureName = ComputeResolvedTextureName(_currentFileId, _currentPathId, _selectedTextureChoice);
+                _hydratedThumbnailPng = _selectedTextureChoice?.ThumbnailPngBytes;
+                _hydratedDimensionsText = _selectedTextureChoice?.DimensionsText;
+                _hydratedSourceFileLabel = _selectedTextureChoice?.SourceFileLabel;
                 ValidationError = null;
             }
             finally
@@ -1358,8 +1725,12 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(ScaleYText));
             OnPropertyChanged(nameof(OffsetXText));
             OnPropertyChanged(nameof(OffsetYText));
+            OnPropertyChanged(nameof(CurrentScale));
+            OnPropertyChanged(nameof(CurrentOffset));
             OnPropertyChanged(nameof(SelectedTextureChoice));
             OnPropertyChanged(nameof(ResolvedTextureName));
+            NotifyLocalReplacementChanged();
+            NotifyMetadataAndAssignmentChanged();
             NotifyStateChanged();
         }
 
@@ -1368,12 +1739,16 @@ namespace AssetStudio.Avalonia.ViewModels
             _suppressSync = true;
             try
             {
+                ClearLocalReplacementFieldsSilent();
                 _currentFileId = 0;
                 _currentPathId = 0;
                 _fileIdText = "0";
                 _pathIdText = "0";
                 _selectedTextureChoice = FindMatchingChoice(0, 0);
                 _resolvedTextureName = ComputeResolvedTextureName(0, 0, _selectedTextureChoice);
+                _hydratedThumbnailPng = null;
+                _hydratedDimensionsText = null;
+                _hydratedSourceFileLabel = null;
                 RevalidateAll();
             }
             finally
@@ -1385,6 +1760,8 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(PathIdText));
             OnPropertyChanged(nameof(SelectedTextureChoice));
             OnPropertyChanged(nameof(ResolvedTextureName));
+            NotifyLocalReplacementChanged();
+            NotifyMetadataAndAssignmentChanged();
             NotifyStateChanged();
         }
 
@@ -1398,9 +1775,71 @@ namespace AssetStudio.Avalonia.ViewModels
                 Offset: _originalOffset));
         }
 
+        private void ToggleTexturePicker()
+        {
+            IsTexturePickerOpen = !IsTexturePickerOpen;
+        }
+
         private void ToggleRemove()
         {
             IsRemoved = !IsRemoved;
+        }
+
+        private void ClearLocalReplacementFieldsSilent()
+        {
+            _pendingLocalImagePath = null;
+            _localReplacementThumbnailPng = null;
+            _localReplacementWidth = 0;
+            _localReplacementHeight = 0;
+        }
+
+        private void RebuildFilteredPickerTextures()
+        {
+            FilteredPickerTextures.Clear();
+            string query = _pickerSearchText.Trim();
+            int added = 0;
+
+            for (int i = 0; i < AvailableTextures.Count && added < MaxVisiblePickerEntries; i++)
+            {
+                var choice = AvailableTextures[i];
+                if (query.Length > 0 && !MatchesPickerQuery(choice, query))
+                {
+                    continue;
+                }
+
+                FilteredPickerTextures.Add(choice);
+                added++;
+            }
+
+            OnPropertyChanged(nameof(HasNoFilteredPickerTextures));
+        }
+
+        private static bool MatchesPickerQuery(MaterialTextureChoice choice, string query)
+        {
+            if (choice.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(choice.SourceFileLabel)
+                && choice.SourceFileLabel.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(choice.SerializedFileName)
+                && choice.SerializedFileName.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (choice.PathId.ToString(CultureInfo.InvariantCulture).Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (choice.FileId.ToString(CultureInfo.InvariantCulture).Equals(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
         }
 
         private void SyncSelectionFromIds()
@@ -1414,11 +1853,17 @@ namespace AssetStudio.Avalonia.ViewModels
                     var matched = FindMatchingChoice(fId, pId);
                     _selectedTextureChoice = matched;
                     _resolvedTextureName = ComputeResolvedTextureName(fId, pId, matched);
+                    _hydratedThumbnailPng = matched?.ThumbnailPngBytes;
+                    _hydratedDimensionsText = matched?.DimensionsText;
+                    _hydratedSourceFileLabel = matched?.SourceFileLabel;
                 }
                 else
                 {
                     _selectedTextureChoice = null;
                     _resolvedTextureName = "(Invalid PPtr)";
+                    _hydratedThumbnailPng = null;
+                    _hydratedDimensionsText = null;
+                    _hydratedSourceFileLabel = null;
                 }
             }
             finally
@@ -1513,6 +1958,34 @@ namespace AssetStudio.Avalonia.ViewModels
             return string.Create(CultureInfo.InvariantCulture, $"Custom PPtr (FileID {fileId}, PathID {pathId})");
         }
 
+        private void NotifyLocalReplacementChanged()
+        {
+            OnPropertyChanged(nameof(PendingLocalImagePath));
+            OnPropertyChanged(nameof(HasLocalReplacementImage));
+            OnPropertyChanged(nameof(LocalReplacementWidth));
+            OnPropertyChanged(nameof(LocalReplacementHeight));
+            OnPropertyChanged(nameof(LocalReplacementSummary));
+            ClearLocalReplacementImageCommand.NotifyCanExecuteChanged();
+        }
+
+        private void NotifyMetadataAndAssignmentChanged()
+        {
+            OnPropertyChanged(nameof(CurrentFileId));
+            OnPropertyChanged(nameof(CurrentPathId));
+            OnPropertyChanged(nameof(IsAssigned));
+            OnPropertyChanged(nameof(CanReplaceLocalImage));
+            OnPropertyChanged(nameof(ThumbnailPngBytes));
+            OnPropertyChanged(nameof(HasThumbnail));
+            OnPropertyChanged(nameof(SourceFileDisplay));
+            OnPropertyChanged(nameof(HasSourceFileDisplay));
+            OnPropertyChanged(nameof(DimensionsDisplay));
+            OnPropertyChanged(nameof(HasDimensionsDisplay));
+            OnPropertyChanged(nameof(MetadataSummary));
+            OnPropertyChanged(nameof(TargetSerializedFileName));
+            OnPropertyChanged(nameof(TargetSourceDiskPath));
+            OnPropertyChanged(nameof(HasAvailableTextures));
+        }
+
         private void NotifyStateChanged()
         {
             OnPropertyChanged(nameof(IsEditable));
@@ -1521,6 +1994,9 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(StatusBadgeText));
             OnPropertyChanged(nameof(HasStatusBadge));
             ClearTextureCommand.NotifyCanExecuteChanged();
+            ClearLocalReplacementImageCommand.NotifyCanExecuteChanged();
+            ToggleTexturePickerCommand.NotifyCanExecuteChanged();
+            SelectTextureChoiceCommand.NotifyCanExecuteChanged();
             ResetCommand.NotifyCanExecuteChanged();
             _onChanged();
         }
@@ -1584,7 +2060,13 @@ namespace AssetStudio.Avalonia.ViewModels
     public sealed class MaterialEditorViewModel : ViewModelBase
     {
         private readonly MaterialEditorSnapshot _snapshot;
-        private readonly IReadOnlyList<MaterialTextureChoice> _availableTextures;
+        private readonly List<MaterialTextureChoice> _availableTextures;
+
+        private bool _isDockedMode;
+        private bool _livePreviewEnabled = true;
+        private bool _showEmptyTextureSlots = true;
+        private int _assignedTextureSlotCount;
+        private int _emptyTextureSlotCount;
 
         private string _searchText = string.Empty;
         private bool _showModifiedOnly;
@@ -1606,6 +2088,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private string? _renderStateValidationError;
 
         private int _pendingChangeCount;
+        private bool _hasMaterialPropertyChanges;
+        private bool _hasPendingLocalImageReplacements;
         private bool _hasValidationErrors;
         private string _validationSummaryText = string.Empty;
         private string _summaryText = "No pending changes — edit any property above.";
@@ -1625,7 +2109,9 @@ namespace AssetStudio.Avalonia.ViewModels
             IReadOnlyList<MaterialTextureChoice>? availableTextures = null)
         {
             _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
-            _availableTextures = availableTextures ?? Array.Empty<MaterialTextureChoice>();
+            _availableTextures = availableTextures != null
+                ? new List<MaterialTextureChoice>(availableTextures)
+                : new List<MaterialTextureChoice>();
 
             Colors = new ObservableCollection<MaterialColorRowViewModel>();
             FilteredColors = new ObservableCollection<MaterialColorRowViewModel>();
@@ -1654,22 +2140,114 @@ namespace AssetStudio.Avalonia.ViewModels
             SaveCommand = new RelayCommand(SaveAndClose, () => CanSave);
             CancelCommand = new RelayCommand(CancelAndClose);
 
-            PopulateFromSnapshot();
+            PopulateFromSnapshot(initializeFilterDefaults: true);
         }
 
         public event Action<bool>? RequestClose;
 
+        public event Action? LivePreviewChanged;
+
+        public MaterialEditorSnapshot Snapshot => _snapshot;
+
         public string MaterialName => _snapshot.MaterialName;
 
+        public string ShaderName => _snapshot.ShaderName;
+
+        public bool HasShaderName => !string.IsNullOrWhiteSpace(_snapshot.ShaderName);
+
         public long PathId => _snapshot.PathId;
+
+        public bool IsDockedMode
+        {
+            get => _isDockedMode;
+            set
+            {
+                if (SetProperty(ref _isDockedMode, value))
+                {
+                    OnPropertyChanged(nameof(IsDialogMode));
+                }
+            }
+        }
+
+        public bool IsDialogMode => !_isDockedMode;
+
+        public bool LivePreviewEnabled
+        {
+            get => _livePreviewEnabled;
+            set
+            {
+                if (SetProperty(ref _livePreviewEnabled, value))
+                {
+                    LivePreviewChanged?.Invoke();
+                }
+            }
+        }
+
+        public bool ShowEmptyTextureSlots
+        {
+            get => _showEmptyTextureSlots;
+            set
+            {
+                if (SetProperty(ref _showEmptyTextureSlots, value))
+                {
+                    RebuildFilteredCollections();
+                }
+            }
+        }
+
+        public int AssignedTextureSlotCount => _assignedTextureSlotCount;
+
+        public int EmptyTextureSlotCount => _emptyTextureSlotCount;
+
+        public bool HasEmptyTextureSlots => _emptyTextureSlotCount > 0;
+
+        public bool HasHiddenEmptyTextureSlots =>
+            !_showEmptyTextureSlots
+            && _emptyTextureSlotCount > 0
+            && string.IsNullOrWhiteSpace(_searchText)
+            && !_showModifiedOnly;
+
+        public string ShowEmptyTextureSlotsLabel =>
+            string.Create(CultureInfo.InvariantCulture, $"Show empty slots ({_emptyTextureSlotCount})");
+
+        public string TextureSlotFilterSummary
+        {
+            get
+            {
+                if (Textures.Count == 0)
+                {
+                    return "No texture slots on this material";
+                }
+
+                if (!string.IsNullOrWhiteSpace(_searchText) || _showModifiedOnly)
+                {
+                    return string.Create(CultureInfo.InvariantCulture, $"Showing {FilteredTextures.Count} of {Textures.Count} slots");
+                }
+
+                if (HasHiddenEmptyTextureSlots)
+                {
+                    return string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{_assignedTextureSlotCount} assigned · {_emptyTextureSlotCount} empty hidden");
+                }
+
+                return string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Showing all {Textures.Count} slots ({_assignedTextureSlotCount} assigned, {_emptyTextureSlotCount} empty)");
+            }
+        }
 
         public string DialogTitle => string.Create(CultureInfo.InvariantCulture, $"Visual Material Editor — {MaterialName} (PathID {PathId})");
 
         public string HeaderTitle => MaterialName;
 
-        public string HeaderSubtitle => string.Create(
-            CultureInfo.InvariantCulture,
-            $"PathID {PathId}  ·  {Colors.Count} color(s), {Scalars.Count} float/int(s), {Textures.Count} texture slot(s), {Keywords.Count} keyword(s)");
+        public string HeaderSubtitle => HasShaderName
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"{ShaderName}  ·  PathID {PathId}  ·  {Colors.Count}C / {Scalars.Count}S / {_assignedTextureSlotCount}/{Textures.Count}T")
+            : string.Create(
+                CultureInfo.InvariantCulture,
+                $"PathID {PathId}  ·  {Colors.Count} color(s), {Scalars.Count} float/int(s), {Textures.Count} texture slot(s), {Keywords.Count} keyword(s)");
 
         public string SafetyNoticeText => "Edits produce a verified copy + .bak — original files are never overwritten.";
 
@@ -1703,9 +2281,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string ScalarsTabHeader => string.Create(CultureInfo.InvariantCulture, $"Floats & Ints ({FilteredScalars.Count})");
 
-        public string TexturesTabHeader => string.Create(CultureInfo.InvariantCulture, $"Textures ({FilteredTextures.Count})");
+        public string TexturesTabHeader => Textures.Count > 0 && _assignedTextureSlotCount > 0 && _emptyTextureSlotCount > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"Textures ({_assignedTextureSlotCount}/{Textures.Count})")
+            : string.Create(CultureInfo.InvariantCulture, $"Textures ({FilteredTextures.Count})");
 
-        public string RenderStateTabHeader => string.Create(CultureInfo.InvariantCulture, $"Render State & Keywords ({FilteredKeywords.Count})");
+        public string RenderStateTabHeader => string.Create(CultureInfo.InvariantCulture, $"State ({FilteredKeywords.Count})");
 
         public string SearchText
         {
@@ -1887,6 +2467,12 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _pendingChangeCount, value);
         }
 
+        public bool HasPendingLocalImageReplacements
+        {
+            get => _hasPendingLocalImageReplacements;
+            private set => SetProperty(ref _hasPendingLocalImageReplacements, value);
+        }
+
         public bool HasValidationErrors
         {
             get => _hasValidationErrors;
@@ -1913,7 +2499,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool CanSave => PendingChangeCount > 0 && !HasValidationErrors;
 
+        public bool CanExportJson => _hasMaterialPropertyChanges && !HasValidationErrors;
+
         public MaterialEditSpec? ConfirmedSpec { get; private set; }
+
+        public IReadOnlyList<MaterialPendingLocalTextureEdit> ConfirmedLocalTextureEdits { get; private set; } =
+            Array.Empty<MaterialPendingLocalTextureEdit>();
 
         public MaterialEditorDialogOutcome Outcome { get; private set; } = MaterialEditorDialogOutcome.Cancelled;
 
@@ -1932,6 +2523,119 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand SaveCommand { get; }
 
         public RelayCommand CancelCommand { get; }
+
+        public IReadOnlyList<MaterialPendingLocalTextureEdit> GetPendingLocalTextureReplacements()
+        {
+            var list = new List<MaterialPendingLocalTextureEdit>();
+            foreach (var row in Textures)
+            {
+                if (row.IsRemoved || !row.HasLocalReplacementImage || row.HasValidationError)
+                {
+                    continue;
+                }
+
+                list.Add(new MaterialPendingLocalTextureEdit(
+                    SlotPropertyName: row.PropertyName,
+                    TargetFileId: row.CurrentFileId,
+                    TargetPathId: row.CurrentPathId,
+                    TargetTextureName: row.ResolvedTextureName,
+                    TargetSerializedFileName: row.TargetSerializedFileName,
+                    TargetSourceDiskPath: row.TargetSourceDiskPath,
+                    LocalImageFilePath: row.PendingLocalImagePath!,
+                    ImageWidth: row.LocalReplacementWidth,
+                    ImageHeight: row.LocalReplacementHeight));
+            }
+
+            return list;
+        }
+
+        public void ApplyHydratedTextureMetadata(
+            int fileId,
+            long pathId,
+            byte[]? thumbnailPngBytes,
+            string? dimensionsText,
+            string? sourceFileLabel,
+            string? displayName = null)
+        {
+            if (pathId == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < _availableTextures.Count; i++)
+            {
+                var existing = _availableTextures[i];
+                if (existing.FileId == fileId && existing.PathId == pathId)
+                {
+                    string nextDisplayName = !string.IsNullOrWhiteSpace(displayName)
+                        && (existing.DisplayName.StartsWith("Texture2D #", StringComparison.Ordinal)
+                            || existing.DisplayName.StartsWith("Custom PPtr", StringComparison.Ordinal))
+                        ? displayName.Trim()
+                        : existing.DisplayName;
+
+                    _availableTextures[i] = existing with
+                    {
+                        DisplayName = nextDisplayName,
+                        ThumbnailPngBytes = thumbnailPngBytes is { Length: > 0 } ? thumbnailPngBytes : existing.ThumbnailPngBytes,
+                        DimensionsText = !string.IsNullOrWhiteSpace(dimensionsText) ? dimensionsText.Trim() : existing.DimensionsText,
+                        SourceFileLabel = !string.IsNullOrWhiteSpace(sourceFileLabel) ? sourceFileLabel.Trim() : existing.SourceFileLabel
+                    };
+                    break;
+                }
+            }
+
+            foreach (var row in Textures)
+            {
+                row.UpdateChoiceMetadata(fileId, pathId, thumbnailPngBytes, dimensionsText, sourceFileLabel);
+            }
+        }
+
+        public (
+            Dictionary<string, UnityColor> Colors,
+            Dictionary<string, float> Floats,
+            Dictionary<string, UnityTexEnv> TexEnvs,
+            HashSet<string> Keywords,
+            int RenderQueue) BuildMergedLiveMaterialState(SerializedFile? sourceFile = null)
+        {
+            var colors = new Dictionary<string, UnityColor>(Colors.Count, StringComparer.Ordinal);
+            foreach (var row in Colors)
+            {
+                if (!row.IsRemoved)
+                {
+                    colors[row.PropertyName] = row.ToUnityColor();
+                }
+            }
+
+            var floats = new Dictionary<string, float>(Scalars.Count, StringComparer.Ordinal);
+            foreach (var row in Scalars)
+            {
+                if (!row.IsRemoved)
+                {
+                    floats[row.PropertyName] = row.IsInt ? row.CurrentIntValue : row.CurrentFloatValue;
+                }
+            }
+
+            var texEnvs = new Dictionary<string, UnityTexEnv>(Textures.Count, StringComparer.Ordinal);
+            foreach (var row in Textures)
+            {
+                if (!row.IsRemoved)
+                {
+                    var pptr = new PPtr<Texture>(row.CurrentFileId, row.CurrentPathId, sourceFile!);
+                    texEnvs[row.PropertyName] = new UnityTexEnv(pptr, row.CurrentScale, row.CurrentOffset);
+                }
+            }
+
+            var keywords = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var kw in Keywords)
+            {
+                if (kw.IsEnabled)
+                {
+                    keywords.Add(kw.Keyword);
+                }
+            }
+
+            return (colors, floats, texEnvs, keywords, _currentCustomRenderQueue);
+        }
 
         public MaterialEditSpec? BuildEditSpec()
         {
@@ -2416,11 +3120,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ResetAll()
         {
-            PopulateFromSnapshot();
+            PopulateFromSnapshot(initializeFilterDefaults: false);
             StatusText = "Reset all Material edits to original values.";
         }
 
-        private void PopulateFromSnapshot()
+        private void PopulateFromSnapshot(bool initializeFilterDefaults)
         {
             _suppressUpdates = true;
             try
@@ -2470,6 +3174,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 _currentShaderPathId = _snapshot.ShaderPathId;
                 _shaderPathIdText = _snapshot.ShaderPathId.ToString(CultureInfo.InvariantCulture);
                 RenderStateValidationError = null;
+
+                if (initializeFilterDefaults)
+                {
+                    _showEmptyTextureSlots = !Textures.Any(static t => t.IsAssigned);
+                }
             }
             finally
             {
@@ -2481,6 +3190,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(DoubleSidedGI));
             OnPropertyChanged(nameof(ShaderFileIdText));
             OnPropertyChanged(nameof(ShaderPathIdText));
+            OnPropertyChanged(nameof(ShowEmptyTextureSlots));
             OnPropertyChanged(nameof(HeaderSubtitle));
 
             RebuildFilteredCollections();
@@ -2627,7 +3337,41 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            UpdateTextureSlotCounts();
             RecalculateSummary();
+        }
+
+        private void UpdateTextureSlotCounts()
+        {
+            int assigned = 0;
+            int empty = 0;
+            foreach (var row in Textures)
+            {
+                if (row.IsAssigned)
+                {
+                    assigned++;
+                }
+                else
+                {
+                    empty++;
+                }
+            }
+
+            bool countsChanged = assigned != _assignedTextureSlotCount || empty != _emptyTextureSlotCount;
+            _assignedTextureSlotCount = assigned;
+            _emptyTextureSlotCount = empty;
+
+            OnPropertyChanged(nameof(AssignedTextureSlotCount));
+            OnPropertyChanged(nameof(EmptyTextureSlotCount));
+            OnPropertyChanged(nameof(HasEmptyTextureSlots));
+            OnPropertyChanged(nameof(HasHiddenEmptyTextureSlots));
+            OnPropertyChanged(nameof(ShowEmptyTextureSlotsLabel));
+            OnPropertyChanged(nameof(TextureSlotFilterSummary));
+            OnPropertyChanged(nameof(TexturesTabHeader));
+            if (countsChanged)
+            {
+                OnPropertyChanged(nameof(HeaderSubtitle));
+            }
         }
 
         private void ValidateRenderState()
@@ -2693,19 +3437,47 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             FilteredTextures.Clear();
+            var prioritizedTextures = new List<MaterialTextureRowViewModel>(Textures.Count);
+            var secondaryTextures = new List<MaterialTextureRowViewModel>(Textures.Count);
             foreach (var row in Textures)
             {
                 if (_showModifiedOnly && !row.IsModified)
                 {
                     continue;
                 }
-                if (q.Length > 0
-                    && !row.PropertyName.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    && !row.ResolvedTextureName.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    && !row.PathIdText.Contains(q, StringComparison.OrdinalIgnoreCase))
+
+                if (q.Length > 0)
+                {
+                    if (!row.PropertyName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.ResolvedTextureName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.SourceFileDisplay.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.PathIdText.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.LocalReplacementSummary.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+                else if (!_showModifiedOnly && !_showEmptyTextureSlots && !row.IsAssigned && !row.IsModified)
                 {
                     continue;
                 }
+
+                if (row.IsAssigned || row.IsModified)
+                {
+                    prioritizedTextures.Add(row);
+                }
+                else
+                {
+                    secondaryTextures.Add(row);
+                }
+            }
+
+            foreach (var row in prioritizedTextures)
+            {
+                FilteredTextures.Add(row);
+            }
+            foreach (var row in secondaryTextures)
+            {
                 FilteredTextures.Add(row);
             }
 
@@ -2723,6 +3495,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 FilteredKeywords.Add(row);
             }
 
+            UpdateTextureSlotCounts();
+
             OnPropertyChanged(nameof(HasNoFilteredColors));
             OnPropertyChanged(nameof(HasNoFilteredScalars));
             OnPropertyChanged(nameof(HasNoFilteredTextures));
@@ -2736,29 +3510,51 @@ namespace AssetStudio.Avalonia.ViewModels
         private void RecalculateSummary()
         {
             int changes = 0;
+            int materialChanges = 0;
+            int localImageChanges = 0;
             var errors = new List<string>();
 
             foreach (var row in Colors)
             {
-                if (row.IsModified) changes++;
+                if (row.IsModified)
+                {
+                    changes++;
+                    materialChanges++;
+                }
                 if (row.HasValidationError) errors.Add(row.ValidationError!);
             }
 
             foreach (var row in Scalars)
             {
-                if (row.IsModified) changes++;
+                if (row.IsModified)
+                {
+                    changes++;
+                    materialChanges++;
+                }
                 if (row.HasValidationError) errors.Add(row.ValidationError!);
             }
 
             foreach (var row in Textures)
             {
                 if (row.IsModified) changes++;
+                if (!row.IsRemoved && row.HasLocalReplacementImage)
+                {
+                    localImageChanges++;
+                }
+                if ((row.IsRemoved && !row.IsAdded) || row.BuildPatchIfChanged() != null)
+                {
+                    materialChanges++;
+                }
                 if (row.HasValidationError) errors.Add(row.ValidationError!);
             }
 
             foreach (var kw in Keywords)
             {
-                if (kw.IsModified) changes++;
+                if (kw.IsModified)
+                {
+                    changes++;
+                    materialChanges++;
+                }
             }
 
             if (HasRenderStateValidationError)
@@ -2767,12 +3563,14 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             else
             {
-                if (_currentCustomRenderQueue != _snapshot.CustomRenderQueue) changes++;
-                if (_enableInstancingVariants != _snapshot.EnableInstancingVariants) changes++;
-                if (_doubleSidedGI != _snapshot.DoubleSidedGI) changes++;
-                if (_currentShaderFileId != _snapshot.ShaderFileId || _currentShaderPathId != _snapshot.ShaderPathId) changes++;
+                if (_currentCustomRenderQueue != _snapshot.CustomRenderQueue) { changes++; materialChanges++; }
+                if (_enableInstancingVariants != _snapshot.EnableInstancingVariants) { changes++; materialChanges++; }
+                if (_doubleSidedGI != _snapshot.DoubleSidedGI) { changes++; materialChanges++; }
+                if (_currentShaderFileId != _snapshot.ShaderFileId || _currentShaderPathId != _snapshot.ShaderPathId) { changes++; materialChanges++; }
             }
 
+            _hasMaterialPropertyChanges = materialChanges > 0;
+            HasPendingLocalImageReplacements = localImageChanges > 0;
             PendingChangeCount = changes;
             HasValidationErrors = errors.Count > 0;
             ValidationSummaryText = errors.Count == 0
@@ -2789,6 +3587,18 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 SummaryText = "No pending changes — edit any property above.";
             }
+            else if (localImageChanges > 0 && materialChanges > 0)
+            {
+                SummaryText = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{changes} pending change(s) ({localImageChanges} local image replacement(s)) — original files untouched");
+            }
+            else if (localImageChanges > 0)
+            {
+                SummaryText = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{localImageChanges} local image replacement(s) staged — original files untouched");
+            }
             else
             {
                 SummaryText = string.Create(
@@ -2797,6 +3607,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             OnPropertyChanged(nameof(CanSave));
+            OnPropertyChanged(nameof(CanExportJson));
             QueueCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
             ResetAllCommand.NotifyCanExecuteChanged();
@@ -2804,30 +3615,49 @@ namespace AssetStudio.Avalonia.ViewModels
             AddScalarCommand.NotifyCanExecuteChanged();
             AddTextureSlotCommand.NotifyCanExecuteChanged();
             AddKeywordCommand.NotifyCanExecuteChanged();
+
+            if (!_suppressUpdates)
+            {
+                LivePreviewChanged?.Invoke();
+            }
         }
 
         private void QueueAndClose()
         {
+            if (!CanSave)
+            {
+                return;
+            }
+
             var spec = BuildEditSpec();
-            if (spec == null)
+            var localTexEdits = GetPendingLocalTextureReplacements();
+            if (spec == null && localTexEdits.Count == 0)
             {
                 return;
             }
 
             ConfirmedSpec = spec;
+            ConfirmedLocalTextureEdits = localTexEdits;
             Outcome = MaterialEditorDialogOutcome.AddToBatchQueue;
             RequestClose?.Invoke(true);
         }
 
         private void SaveAndClose()
         {
+            if (!CanSave)
+            {
+                return;
+            }
+
             var spec = BuildEditSpec();
-            if (spec == null)
+            var localTexEdits = GetPendingLocalTextureReplacements();
+            if (spec == null && localTexEdits.Count == 0)
             {
                 return;
             }
 
             ConfirmedSpec = spec;
+            ConfirmedLocalTextureEdits = localTexEdits;
             Outcome = MaterialEditorDialogOutcome.SaveImmediate;
             RequestClose?.Invoke(true);
         }
@@ -2835,6 +3665,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private void CancelAndClose()
         {
             ConfirmedSpec = null;
+            ConfirmedLocalTextureEdits = Array.Empty<MaterialPendingLocalTextureEdit>();
             Outcome = MaterialEditorDialogOutcome.Cancelled;
             RequestClose?.Invoke(false);
         }

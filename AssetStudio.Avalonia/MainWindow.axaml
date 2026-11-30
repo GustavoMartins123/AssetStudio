@@ -7,6 +7,7 @@
         xmlns:svc="using:AssetStudio.Avalonia.Services"
         xmlns:scripting="using:AssetStudio.Avalonia.Services.Scripting"
         xmlns:ffmpeg="using:AssetStudio.Avalonia.Controls"
+        xmlns:controls="using:AssetStudio.Avalonia.Controls"
         mc:Ignorable="d" d:DesignWidth="1264" d:DesignHeight="681"
         x:Class="AssetStudio.Avalonia.MainWindow"
         x:CompileBindings="True"
@@ -773,7 +774,8 @@
                             </Grid>
                         </Border>
 
-                        <Panel x:Name="PreviewContentHost" Grid.Row="1" Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}">
+                        <Grid x:Name="PreviewWorkspaceGrid" Grid.Row="1" ColumnDefinitions="*,Auto,Auto">
+                        <Panel x:Name="PreviewContentHost" Grid.Column="0" Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}">
                         <TextBox x:Name="TextPreviewBox" AcceptsReturn="True" TextWrapping="Wrap" IsReadOnly="True" IsVisible="False" />
                         <Border x:Name="TextAssetPreviewPanel" Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" IsVisible="{Binding PreviewSession.HasDialoguePreview}">
                             <Grid RowDefinitions="Auto,*">
@@ -1803,6 +1805,25 @@
                             </Border>
                         </Grid>
                         </Panel>
+                        <GridSplitter x:Name="DockedMaterialEditorSplitter"
+                                      Grid.Column="1"
+                                      Width="5"
+                                      Background="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                      ResizeDirection="Columns"
+                                      ResizeBehavior="PreviousAndNext"
+                                      IsVisible="False" />
+                        <Border x:Name="DockedMaterialEditorHost"
+                                Grid.Column="2"
+                                Width="470"
+                                MinWidth="360"
+                                MaxWidth="720"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1,0,0,0"
+                                Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}"
+                                IsVisible="False">
+                            <controls:MaterialEditorPanel x:Name="DockedMaterialEditorPanel" />
+                        </Border>
+                        </Grid>
                     </Grid>
                     <TextBox x:Name="DumpTextBox"
                              AcceptsReturn="True"

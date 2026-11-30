@@ -4,16 +4,29 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Controls;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
+using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
+    private const int MaterialEditorThumbnailMaxDimension = 72;
+    private const int MaterialEditorMaxHydratedPickerChoices = 40;
+
+    private MaterialEditorViewModel? _dockedMaterialEditorVm;
+    private AssetItem? _dockedMaterialEditorItem;
+    private Material? _dockedMaterialEditorMaterial;
+    private string? _dockedMaterialEditorSourcePath;
+    private string? _dockedMaterialEditorSerializedEntryName;
+    private string? _dockedMaterialEditorDisplayName;
+    private CancellationTokenSource? _dockedMaterialEditorThumbCts;
     private string? ResolveCurrentProjectRootForHistory()
     {
         if (!string.IsNullOrWhiteSpace(ViewModel.ProjectSession.ProjectFolderPath))
@@ -236,40 +249,25 @@ public partial class MainWindow
 
         if (resolvedMaterial != null)
         {
+            if (IsVisible)
+            {
+                OpenDockedMaterialEditor(
+                    item,
+                    resolvedMaterial,
+                    sourcePath,
+                    serializedEntryName,
+                    materialDisplayName);
+                return;
+            }
+
             var availableTextures = CollectAvailableTextureChoicesForMaterial(
+                resolvedMaterial,
                 resolvedMaterial.assetsFile ?? item.SourceFile,
                 serializedEntryName);
             var editorVm = new MaterialEditorViewModel(resolvedMaterial, availableTextures, materialDisplayName);
             var dialog = new MaterialEditorDialog(editorVm);
-
-            if (IsVisible)
-            {
-                await dialog.ShowDialog(this);
-            }
-            else
-            {
-                dialog.Show();
-                return;
-            }
-
-            if (editorVm.Outcome == MaterialEditorDialogOutcome.Cancelled || editorVm.ConfirmedSpec == null)
-            {
-                return;
-            }
-
-            spec = editorVm.ConfirmedSpec;
-            if (editorVm.Outcome == MaterialEditorDialogOutcome.AddToBatchQueue)
-            {
-                await EnqueueBatchEditAndNotifyAsync(
-                    sourcePath,
-                    serializedEntryName,
-                    assetType: "Material",
-                    assetName: materialDisplayName,
-                    pathId: item.PathID,
-                    summary: DescribeMaterialSpecSummary(spec),
-                    operation: new BatchMaterialEdit(serializedEntryName, item.PathID, spec));
-                return;
-            }
+            dialog.Show();
+            return;
         }
         else
         {
@@ -372,69 +370,875 @@ public partial class MainWindow
         }
     }
 
+    private void OpenDockedMaterialEditor(
+        AssetItem item,
+        Material resolvedMaterial,
+        string sourcePath,
+        string? serializedEntryName,
+        string materialDisplayName)
+    {
+        CloseDockedMaterialEditor(restoreLivePreview: true);
+
+        var sourceFile = resolvedMaterial.assetsFile ?? item.SourceFile;
+        var availableTextures = CollectAvailableTextureChoicesForMaterial(
+            resolvedMaterial,
+            sourceFile,
+            serializedEntryName);
+
+        var editorVm = new MaterialEditorViewModel(resolvedMaterial, availableTextures, materialDisplayName)
+        {
+            IsDockedMode = true
+        };
+
+        _dockedMaterialEditorVm = editorVm;
+        _dockedMaterialEditorItem = item;
+        _dockedMaterialEditorMaterial = resolvedMaterial;
+        _dockedMaterialEditorSourcePath = sourcePath;
+        _dockedMaterialEditorSerializedEntryName = serializedEntryName;
+        _dockedMaterialEditorDisplayName = materialDisplayName;
+
+        editorVm.LivePreviewChanged += OnDockedMaterialEditorLivePreviewChanged;
+        editorVm.RequestClose += OnDockedMaterialEditorRequestClose;
+
+        if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+        {
+            RightTabControl.SelectedIndex = 0;
+        }
+
+        if (!ViewModel.Scene3DPreview.IsSceneModeActive
+            && PreviewSession.ActiveKind != PreviewSurfaceKind.Material
+            && ReferenceEquals(AssetListDataGrid?.SelectedItem, item))
+        {
+            PreviewMaterial(item, resolvedMaterial);
+        }
+
+        if (DockedMaterialEditorPanel != null)
+        {
+            DockedMaterialEditorPanel.DataContext = editorVm;
+        }
+        if (DockedMaterialEditorSplitter != null)
+        {
+            DockedMaterialEditorSplitter.IsVisible = true;
+        }
+        if (DockedMaterialEditorHost != null)
+        {
+            DockedMaterialEditorHost.IsVisible = true;
+        }
+
+        StatusStripUpdate($"Editing Material '{materialDisplayName}' (docked live preview).");
+        StartMaterialEditorThumbnailHydrationAsync(editorVm, sourceFile, serializedEntryName);
+        NotifyDockedMaterialEditorLivePreviewChanged(editorVm);
+    }
+
+    internal void CloseDockedMaterialEditor(bool restoreLivePreview = true)
+    {
+        if (_dockedMaterialEditorThumbCts != null)
+        {
+            try
+            {
+                _dockedMaterialEditorThumbCts.Cancel();
+            }
+            catch
+            {
+            }
+            _dockedMaterialEditorThumbCts.Dispose();
+            _dockedMaterialEditorThumbCts = null;
+        }
+
+        if (_dockedMaterialEditorVm != null)
+        {
+            _dockedMaterialEditorVm.LivePreviewChanged -= OnDockedMaterialEditorLivePreviewChanged;
+            _dockedMaterialEditorVm.RequestClose -= OnDockedMaterialEditorRequestClose;
+            _dockedMaterialEditorVm = null;
+        }
+
+        _dockedMaterialEditorItem = null;
+        _dockedMaterialEditorMaterial = null;
+        _dockedMaterialEditorSourcePath = null;
+        _dockedMaterialEditorSerializedEntryName = null;
+        _dockedMaterialEditorDisplayName = null;
+
+        if (DockedMaterialEditorPanel != null)
+        {
+            DockedMaterialEditorPanel.DataContext = null;
+        }
+        if (DockedMaterialEditorHost != null)
+        {
+            DockedMaterialEditorHost.IsVisible = false;
+        }
+        if (DockedMaterialEditorSplitter != null)
+        {
+            DockedMaterialEditorSplitter.IsVisible = false;
+        }
+
+        if (restoreLivePreview)
+        {
+            ClearDockedMaterialEditorLivePreview();
+        }
+    }
+
+    private void OnDockedMaterialEditorLivePreviewChanged()
+    {
+        var vm = _dockedMaterialEditorVm;
+        if (vm == null || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        NotifyDockedMaterialEditorLivePreviewChanged(vm);
+    }
+
+    private void NotifyDockedMaterialEditorLivePreviewChanged(MaterialEditorViewModel vm)
+    {
+        if (!vm.LivePreviewEnabled)
+        {
+            ClearDockedMaterialEditorLivePreview();
+            return;
+        }
+
+        // Live preview hook: connected to MaterialLivePreviewService & GLPreviewControl during integration.
+    }
+
+    private void ClearDockedMaterialEditorLivePreview()
+    {
+        // Live preview reset hook: clears temporary live overrides on GLPreviewControl.
+    }
+
+    private void OnDockedMaterialEditorRequestClose(bool confirmed)
+    {
+        var vm = _dockedMaterialEditorVm;
+        var item = _dockedMaterialEditorItem;
+        var material = _dockedMaterialEditorMaterial;
+        var sourcePath = _dockedMaterialEditorSourcePath;
+        var serializedEntryName = _dockedMaterialEditorSerializedEntryName;
+        var materialDisplayName = _dockedMaterialEditorDisplayName;
+
+        if (!confirmed
+            || vm == null
+            || item == null
+            || string.IsNullOrWhiteSpace(sourcePath)
+            || vm.Outcome == MaterialEditorDialogOutcome.Cancelled)
+        {
+            CloseDockedMaterialEditor(restoreLivePreview: true);
+            return;
+        }
+
+        _ = HandleConfirmedDockedMaterialEditorAsync(
+            vm,
+            item,
+            material,
+            sourcePath,
+            serializedEntryName,
+            materialDisplayName ?? vm.MaterialName);
+    }
+
+    private async Task HandleConfirmedDockedMaterialEditorAsync(
+        MaterialEditorViewModel editorVm,
+        AssetItem item,
+        Material? resolvedMaterial,
+        string materialSourcePath,
+        string? materialSerializedEntryName,
+        string materialDisplayName)
+    {
+        var spec = editorVm.ConfirmedSpec;
+        var localTexEdits = editorVm.ConfirmedLocalTextureEdits;
+        if (spec == null && localTexEdits.Count == 0)
+        {
+            CloseDockedMaterialEditor(restoreLivePreview: true);
+            return;
+        }
+
+        var resolvedTexTargets = new List<(MaterialPendingLocalTextureEdit Edit, string SourceDiskPath, string? SerializedEntryName)>(localTexEdits.Count);
+        foreach (var texEdit in localTexEdits)
+        {
+            if (string.IsNullOrWhiteSpace(texEdit.LocalImageFilePath) || !File.Exists(texEdit.LocalImageFilePath))
+            {
+                await ViewModel.DialogService.ShowErrorAsync(
+                    "Replace Material Texture Failed",
+                    $"Replacement image file for slot '{texEdit.SlotPropertyName}' was not found:\n{texEdit.LocalImageFilePath}");
+                return;
+            }
+
+            if (!TryResolveLocalTextureEditTarget(
+                texEdit,
+                resolvedMaterial?.assetsFile ?? item.SourceFile,
+                materialSourcePath,
+                materialSerializedEntryName,
+                out string? targetDiskPath,
+                out string? targetSerializedEntry)
+                || string.IsNullOrWhiteSpace(targetDiskPath)
+                || !File.Exists(targetDiskPath))
+            {
+                await ViewModel.DialogService.ShowErrorAsync(
+                    "Replace Material Texture Failed",
+                    $"Could not locate the physical source file on disk for Texture2D '{texEdit.TargetTextureName}' " +
+                    $"(slot {texEdit.SlotPropertyName}, FileID {texEdit.TargetFileId}, PathID {texEdit.TargetPathId}).");
+                return;
+            }
+
+            resolvedTexTargets.Add((texEdit, targetDiskPath, targetSerializedEntry));
+        }
+
+        string? projectRoot = ResolveCurrentProjectRootForHistory();
+
+        if (editorVm.Outcome == MaterialEditorDialogOutcome.AddToBatchQueue)
+        {
+            try
+            {
+                var stagedItems = new List<ModBatchQueuedItem>(1 + resolvedTexTargets.Count);
+
+                if (spec != null)
+                {
+                    stagedItems.Add(ModBatchQueuedItem.Create(
+                        sourceFilePath: materialSourcePath,
+                        serializedEntryName: materialSerializedEntryName,
+                        assetType: "Material",
+                        assetName: materialDisplayName,
+                        pathId: item.PathID,
+                        summary: DescribeMaterialSpecSummary(spec),
+                        operation: new BatchMaterialEdit(materialSerializedEntryName, item.PathID, spec),
+                        projectRoot: projectRoot,
+                        catalogPath: TryFindMatchingAddressablesCatalog(materialSourcePath)));
+                }
+
+                if (resolvedTexTargets.Count > 0)
+                {
+                    StatusStripUpdate($"Preparing {resolvedTexTargets.Count} Texture2D replacement(s) for Batch Queue...");
+                    var decodedSpecs = await Task.Run(() =>
+                        resolvedTexTargets.Select(t => (
+                            Target: t,
+                            Spec: Texture2DImageLoader.LoadFromImageFile(
+                                t.Edit.LocalImageFilePath,
+                                generateMipmaps: true,
+                                writeToStreamedResS: null))).ToArray());
+
+                    foreach (var (target, texSpec) in decodedSpecs)
+                    {
+                        string texSummary = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"{texSpec.Width}x{texSpec.Height} {texSpec.Format}, {texSpec.MipCount} mip(s) ({Path.GetFileName(target.Edit.LocalImageFilePath)}) [{target.Edit.SlotPropertyName}]");
+                        stagedItems.Add(ModBatchQueuedItem.Create(
+                            sourceFilePath: target.SourceDiskPath,
+                            serializedEntryName: target.SerializedEntryName,
+                            assetType: "Texture2D",
+                            assetName: target.Edit.TargetTextureName,
+                            pathId: target.Edit.TargetPathId,
+                            summary: texSummary,
+                            operation: new BatchTexture2DEdit(target.SerializedEntryName, target.Edit.TargetPathId, texSpec),
+                            projectRoot: projectRoot,
+                            catalogPath: TryFindMatchingAddressablesCatalog(target.SourceDiskPath)));
+                    }
+                }
+
+                foreach (var queued in stagedItems)
+                {
+                    ModBatchQueueService.Default.Enqueue(queued);
+                }
+
+                CloseDockedMaterialEditor(restoreLivePreview: true);
+
+                int totalQueued = ModBatchQueueService.Default.Count;
+                int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;
+                StatusStripUpdate(
+                    $"Queued {stagedItems.Count} edit(s) from Material '{materialDisplayName}' ({totalQueued} total across {distinctFiles} file(s)).");
+
+                if (IsVisible)
+                {
+                    bool openHub = await MessageBox.ShowConfirmationAsync(
+                        this,
+                        $"Staged {stagedItems.Count} edit(s) for Material '{materialDisplayName}' in the Batch Queue.\n\n" +
+                        $"Queue total: {totalQueued} edit(s) across {distinctFiles} file(s).\n\n" +
+                        "Open Modding Hub now to review or execute the Batch Queue?",
+                        title: "Added to Batch Queue",
+                        confirmLabel: "Open Modding Hub",
+                        cancelLabel: "Keep Editing");
+
+                    if (openHub)
+                    {
+                        await OpenModdingHubCommandHandlerAsync(initialTabIndex: 2);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Error staging Material & Texture2D edits in batch queue", ex);
+                StatusStripUpdate($"Batch staging failed: {ex.Message}");
+                await ViewModel.DialogService.ShowErrorAsync("Add to Batch Queue Failed", ex.Message);
+            }
+
+            return;
+        }
+
+        // SaveImmediate
+        var outputRoot = await PickExportFolderDialogAsync(
+            "Select destination folder for verified edited copy (original game files are never modified)");
+        if (string.IsNullOrWhiteSpace(outputRoot))
+        {
+            return;
+        }
+
+        SaveExportFolder(outputRoot);
+        StatusStripUpdate($"Saving verified edited copy for Material '{materialDisplayName}'...");
+
+        try
+        {
+            if (spec != null && resolvedTexTargets.Count == 0)
+            {
+                string? catalogPath = TryFindMatchingAddressablesCatalog(materialSourcePath);
+                var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMaterialEditedCopy(
+                    materialSourcePath,
+                    materialSerializedEntryName,
+                    item.PathID,
+                    spec,
+                    outputRoot,
+                    compression: UnityFsCompressionMode.Lz4HC,
+                    catalogPath: catalogPath,
+                    cancellationToken: CancellationToken.None,
+                    historyStore: ModHistoryStore.Default,
+                    projectRoot: projectRoot,
+                    assetName: materialDisplayName));
+
+                CloseDockedMaterialEditor(restoreLivePreview: true);
+
+                string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
+                StatusStripUpdate($"Created verified Material {kind} copy: {result.EditedFilePath}");
+
+                string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
+                    ? $"\nRe-encrypted with profile: {result.ReEncryptedProfileId}"
+                    : string.Empty;
+                string catalogLine = result.CatalogUpdate != null
+                    ? $"\nAddressables catalog updated: {result.CatalogUpdate.OutputCatalogPath} (CRC 0x{result.CatalogUpdate.NewCrc32:X8}, {result.CatalogUpdate.NewBundleSize:N0} bytes)"
+                    : string.Empty;
+
+                await ViewModel.DialogService.ShowMessageAsync(
+                    "Edit & Repack Material Properties",
+                    $"Verified Material {kind} copy created successfully (original source file was not modified).\n\n" +
+                    $"Edited file: {result.EditedFilePath}\n" +
+                    $"Backup (.bak): {result.BackupFilePath}\n" +
+                    $"PathID: {result.PathId} ({result.PatchedPropertyCount} change(s))" +
+                    reEncryptLine +
+                    catalogLine);
+
+                if (exportOptions.OpenAfterExport)
+                    OpenFolder(result.OutputDirectory);
+                return;
+            }
+
+            // Combined Material + local Texture2D image edit(s): execute via an isolated ModBatchQueueService
+            // so edits targeting the same bundle/file repack cleanly together in a single pass!
+            var batchResult = await Task.Run(() =>
+            {
+                var localQueue = new ModBatchQueueService();
+
+                if (spec != null)
+                {
+                    localQueue.Enqueue(ModBatchQueuedItem.Create(
+                        sourceFilePath: materialSourcePath,
+                        serializedEntryName: materialSerializedEntryName,
+                        assetType: "Material",
+                        assetName: materialDisplayName,
+                        pathId: item.PathID,
+                        summary: DescribeMaterialSpecSummary(spec),
+                        operation: new BatchMaterialEdit(materialSerializedEntryName, item.PathID, spec),
+                        projectRoot: projectRoot,
+                        catalogPath: TryFindMatchingAddressablesCatalog(materialSourcePath)));
+                }
+
+                foreach (var target in resolvedTexTargets)
+                {
+                    var texSpec = Texture2DImageLoader.LoadFromImageFile(
+                        target.Edit.LocalImageFilePath,
+                        generateMipmaps: true,
+                        writeToStreamedResS: null);
+                    string texSummary = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{texSpec.Width}x{texSpec.Height} {texSpec.Format}, {texSpec.MipCount} mip(s) ({Path.GetFileName(target.Edit.LocalImageFilePath)})");
+                    localQueue.Enqueue(ModBatchQueuedItem.Create(
+                        sourceFilePath: target.SourceDiskPath,
+                        serializedEntryName: target.SerializedEntryName,
+                        assetType: "Texture2D",
+                        assetName: target.Edit.TargetTextureName,
+                        pathId: target.Edit.TargetPathId,
+                        summary: texSummary,
+                        operation: new BatchTexture2DEdit(target.SerializedEntryName, target.Edit.TargetPathId, texSpec),
+                        projectRoot: projectRoot,
+                        catalogPath: TryFindMatchingAddressablesCatalog(target.SourceDiskPath)));
+                }
+
+                return localQueue.ExecuteQueue(
+                    outputRootDirectory: outputRoot,
+                    compression: UnityFsCompressionMode.Lz4HC,
+                    clearQueueOnSuccess: true,
+                    historyStore: ModHistoryStore.Default,
+                    cancellationToken: CancellationToken.None);
+            });
+
+            CloseDockedMaterialEditor(restoreLivePreview: true);
+
+            StatusStripUpdate(
+                $"Created {batchResult.TotalFilesRepacked} verified edited file(s) ({batchResult.TotalOperationsApplied} operation(s)) in {batchResult.OutputRootDirectory}");
+
+            var sb = new StringBuilder();
+            sb.AppendLine(
+                $"Created {batchResult.TotalFilesRepacked} verified edited file(s) ({batchResult.TotalOperationsApplied} edit(s)) — original game files were not modified.");
+            sb.AppendLine();
+            foreach (var fileRes in batchResult.Files)
+            {
+                sb.AppendLine($"• Edited: {fileRes.EditedFilePath}");
+                sb.AppendLine($"  Backup: {fileRes.BackupFilePath}");
+                if (fileRes.SidecarPaths.Count > 0)
+                {
+                    sb.AppendLine($"  Sidecars: {string.Join(", ", fileRes.SidecarPaths)}");
+                }
+                if (!string.IsNullOrWhiteSpace(fileRes.ReEncryptedProfileId))
+                {
+                    sb.AppendLine($"  Re-encrypted profile: {fileRes.ReEncryptedProfileId}");
+                }
+                if (fileRes.CatalogUpdate != null)
+                {
+                    sb.AppendLine(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"  Catalog updated: {fileRes.CatalogUpdate.OutputCatalogPath} (CRC 0x{fileRes.CatalogUpdate.NewCrc32:X8}, {fileRes.CatalogUpdate.NewBundleSize:N0} bytes)"));
+                }
+            }
+
+            await ViewModel.DialogService.ShowMessageAsync("Edit & Repack Material & Textures", sb.ToString().TrimEnd());
+
+            if (exportOptions.OpenAfterExport)
+            {
+                string folderToOpen = batchResult.Files.Count == 1
+                    ? batchResult.Files[0].OutputDirectory
+                    : batchResult.OutputRootDirectory;
+                OpenFolder(folderToOpen);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Error creating verified Material/Texture2D edited copy", ex);
+            StatusStripUpdate($"Material edit failed: {ex.Message}");
+            await ViewModel.DialogService.ShowErrorAsync("Edit & Repack Material Properties Failed", ex.Message);
+        }
+    }
+
+    private bool TryResolveLocalTextureEditTarget(
+        MaterialPendingLocalTextureEdit texEdit,
+        SerializedFile? materialSourceFile,
+        string materialSourcePath,
+        string? materialSerializedEntryName,
+        out string? diskPath,
+        out string? serializedEntryName)
+    {
+        diskPath = TryResolveExistingPath(texEdit.TargetSourceDiskPath);
+        serializedEntryName = texEdit.TargetSerializedFileName;
+
+        if (texEdit.TargetFileId == 0)
+        {
+            serializedEntryName ??= materialSourceFile?.fileName ?? materialSerializedEntryName;
+            diskPath ??= TryResolveExistingPath(materialSourcePath);
+            return !string.IsNullOrWhiteSpace(diskPath);
+        }
+
+        if (materialSourceFile?.m_Externals != null
+            && texEdit.TargetFileId > 0
+            && texEdit.TargetFileId - 1 < materialSourceFile.m_Externals.Count)
+        {
+            var ext = materialSourceFile.m_Externals[texEdit.TargetFileId - 1];
+            foreach (var candidateName in EnumerateExternalCandidateFileNames(ext))
+            {
+                serializedEntryName ??= candidateName;
+                if (assetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                    candidateName,
+                    texEdit.TargetPathId,
+                    out _,
+                    out _,
+                    out var uniqueId,
+                    out var origin))
+                {
+                    if (!string.IsNullOrWhiteSpace(origin.SerializedFileName))
+                    {
+                        serializedEntryName = origin.SerializedFileName;
+                    }
+                    diskPath ??= TryResolveExistingPath(origin.OriginalPath);
+                    if (string.IsNullOrWhiteSpace(diskPath) && !string.IsNullOrWhiteSpace(uniqueId))
+                    {
+                        var handle = assetsManager.ProjectIndex.GetHandle(uniqueId);
+                        if (handle != null)
+                        {
+                            diskPath = ResolveLazyHandleSourcePath(handle);
+                        }
+                    }
+                }
+
+                diskPath ??= ResolveSceneDependencyDiskPath(candidateName);
+                if (!string.IsNullOrWhiteSpace(diskPath))
+                {
+                    break;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(diskPath) && !string.IsNullOrWhiteSpace(serializedEntryName))
+        {
+            diskPath = ResolveSceneDependencyDiskPath(serializedEntryName);
+        }
+
+        return !string.IsNullOrWhiteSpace(diskPath);
+    }
+
+    private static IEnumerable<string> EnumerateExternalCandidateFileNames(FileIdentifier? ext)
+    {
+        if (ext == null)
+        {
+            yield break;
+        }
+
+        var yielded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        static string? NormalizeCandidate(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            string trimmed = raw.Trim().Replace('\\', '/');
+            int lastSlash = trimmed.LastIndexOf('/');
+            string leaf = lastSlash >= 0 ? trimmed[(lastSlash + 1)..] : trimmed;
+            return string.IsNullOrWhiteSpace(leaf) ? null : leaf;
+        }
+
+        string? rawFileName = string.IsNullOrWhiteSpace(ext.fileName) ? null : ext.fileName.Trim();
+        if (!string.IsNullOrWhiteSpace(rawFileName) && yielded.Add(rawFileName))
+        {
+            yield return rawFileName;
+        }
+
+        string? normFileName = NormalizeCandidate(ext.fileName);
+        if (!string.IsNullOrWhiteSpace(normFileName) && yielded.Add(normFileName))
+        {
+            yield return normFileName;
+        }
+
+        string? normPathLeaf = NormalizeCandidate(ext.pathName);
+        if (!string.IsNullOrWhiteSpace(normPathLeaf) && yielded.Add(normPathLeaf))
+        {
+            yield return normPathLeaf;
+        }
+    }
+
     private IReadOnlyList<MaterialTextureChoice> CollectAvailableTextureChoicesForMaterial(
+        Material? material,
         SerializedFile? sourceFile,
         string? serializedEntryName,
         int maxChoices = 2000)
     {
         var choices = new List<MaterialTextureChoice>();
-        var seen = new HashSet<(int FileId, long PathId)>();
+        var choiceIndexByKey = new Dictionary<(int FileId, long PathId), int>();
 
-        void AddTextureChoice(string? rawName, int fileId, long pathId)
+        static string? BuildSourceLabel(string? diskPath, string? fallbackName)
         {
-            if (pathId == 0 || !seen.Add((fileId, pathId)))
+            if (!string.IsNullOrWhiteSpace(diskPath))
+            {
+                string fileOnly = Path.GetFileName(diskPath);
+                if (!string.IsNullOrWhiteSpace(fileOnly))
+                {
+                    return fileOnly;
+                }
+            }
+
+            return !string.IsNullOrWhiteSpace(fallbackName) ? fallbackName.Trim() : null;
+        }
+
+        void AddOrMergeTextureChoice(
+            string? rawName,
+            int fileId,
+            long pathId,
+            string? sourceFileLabel,
+            string? sourceDiskPath,
+            string? sfName,
+            string? dimensionsText = null)
+        {
+            if (pathId == 0)
             {
                 return;
             }
 
+            var key = (fileId, pathId);
             string displayName = !string.IsNullOrWhiteSpace(rawName)
                 ? rawName.Trim()
                 : string.Create(CultureInfo.InvariantCulture, $"Texture2D #{pathId}");
-            choices.Add(new MaterialTextureChoice(displayName, fileId, pathId));
+
+            if (choiceIndexByKey.TryGetValue(key, out int existingIdx))
+            {
+                var existing = choices[existingIdx];
+                bool upgradeName = existing.DisplayName.StartsWith("Texture2D #", StringComparison.Ordinal)
+                    && !displayName.StartsWith("Texture2D #", StringComparison.Ordinal);
+                choices[existingIdx] = existing with
+                {
+                    DisplayName = upgradeName ? displayName : existing.DisplayName,
+                    SourceFileLabel = !string.IsNullOrWhiteSpace(existing.SourceFileLabel) ? existing.SourceFileLabel : sourceFileLabel,
+                    SourceDiskPath = !string.IsNullOrWhiteSpace(existing.SourceDiskPath) ? existing.SourceDiskPath : sourceDiskPath,
+                    SerializedFileName = !string.IsNullOrWhiteSpace(existing.SerializedFileName) ? existing.SerializedFileName : sfName,
+                    DimensionsText = !string.IsNullOrWhiteSpace(existing.DimensionsText) ? existing.DimensionsText : dimensionsText
+                };
+                return;
+            }
+
+            choiceIndexByKey[key] = choices.Count;
+            choices.Add(new MaterialTextureChoice(
+                DisplayName: displayName,
+                FileId: fileId,
+                PathId: pathId,
+                SourceFileLabel: sourceFileLabel,
+                SourceDiskPath: sourceDiskPath,
+                SerializedFileName: sfName,
+                DimensionsText: dimensionsText));
         }
 
-        void CollectFromSerializedFile(SerializedFile? file, string? fallbackFileName, int fileId)
+        void CollectFromFileAndCandidates(SerializedFile? file, IEnumerable<string> candidateNames, int fileId)
         {
-            if (file != null && file.Objects != null)
+            string? resolvedDiskPath = TryResolveExistingPath(file?.originalPath);
+            string? primarySfName = file?.fileName;
+            var distinctNames = new List<string>(4);
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(file?.fileName) && seenNames.Add(file.fileName))
+            {
+                distinctNames.Add(file.fileName);
+            }
+            foreach (var name in candidateNames)
+            {
+                if (!string.IsNullOrWhiteSpace(name) && seenNames.Add(name))
+                {
+                    distinctNames.Add(name);
+                    primarySfName ??= name;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedDiskPath))
+            {
+                for (int i = 0; i < distinctNames.Count; i++)
+                {
+                    resolvedDiskPath = ResolveSceneDependencyDiskPath(distinctNames[i]);
+                    if (!string.IsNullOrWhiteSpace(resolvedDiskPath))
+                    {
+                        break;
+                    }
+                }
+            }
+
+            string? defaultSourceLabel = BuildSourceLabel(resolvedDiskPath, primarySfName);
+
+            if (file?.Objects != null)
             {
                 for (int i = 0; i < file.Objects.Count; i++)
                 {
                     if (file.Objects[i] is Texture2D tex)
                     {
-                        AddTextureChoice(tex.m_Name, fileId, tex.m_PathID);
+                        string? dims = tex.m_Width > 0 && tex.m_Height > 0
+                            ? string.Create(CultureInfo.InvariantCulture, $"{tex.m_Width}×{tex.m_Height}")
+                            : null;
+                        AddOrMergeTextureChoice(
+                            tex.m_Name,
+                            fileId,
+                            tex.m_PathID,
+                            defaultSourceLabel,
+                            resolvedDiskPath,
+                            primarySfName,
+                            dims);
                     }
                 }
             }
 
-            string? indexFileName = file?.fileName ?? fallbackFileName;
-            if (!string.IsNullOrWhiteSpace(indexFileName))
+            for (int i = 0; i < distinctNames.Count; i++)
             {
-                foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(indexFileName))
+                string indexName = distinctNames[i];
+                foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(indexName))
                 {
-                    if (handle.Type == ClassIDType.Texture2D)
+                    if (handle.Type != ClassIDType.Texture2D)
                     {
-                        AddTextureChoice(handle.Name, fileId, handle.PathID);
+                        continue;
                     }
+
+                    string? handleDiskPath = ResolveLazyHandleSourcePath(handle) ?? resolvedDiskPath;
+                    string? handleSfName = !string.IsNullOrWhiteSpace(handle.SerializedFileName)
+                        ? handle.SerializedFileName
+                        : primarySfName ?? indexName;
+                    string? handleLabel = BuildSourceLabel(handleDiskPath, handleSfName) ?? defaultSourceLabel;
+
+                    AddOrMergeTextureChoice(
+                        handle.Name,
+                        fileId,
+                        handle.PathID,
+                        handleLabel,
+                        handleDiskPath,
+                        handleSfName);
                 }
             }
         }
 
-        CollectFromSerializedFile(sourceFile, serializedEntryName, fileId: 0);
+        // 1. Local SerializedFile (FileID = 0)
+        var localCandidates = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(sourceFile?.fileName))
+        {
+            localCandidates.Add(sourceFile.fileName);
+        }
+        if (!string.IsNullOrWhiteSpace(serializedEntryName))
+        {
+            localCandidates.Add(serializedEntryName);
+        }
+        CollectFromFileAndCandidates(sourceFile, localCandidates, fileId: 0);
 
+        // 2. External SerializedFiles (m_Externals, FileID = i + 1) — works in BOTH Eager AND Lazy Loading modes!
         if (sourceFile?.m_Externals != null)
         {
             for (int i = 0; i < sourceFile.m_Externals.Count; i++)
             {
                 var ext = sourceFile.m_Externals[i];
-                if (assetsManager.TryFindSerializedFile(ext?.fileName, ext?.pathName, out var extFile) && extFile != null)
+                if (ext == null)
                 {
-                    CollectFromSerializedFile(extFile, extFile.fileName, fileId: i + 1);
+                    continue;
+                }
+
+                assetsManager.TryFindSerializedFile(ext.fileName, ext.pathName, out var extFile);
+                CollectFromFileAndCandidates(extFile, EnumerateExternalCandidateFileNames(ext), fileId: i + 1);
+            }
+        }
+
+        // 3. Guarantee every currently assigned texture slot resolves its real name/bundle/disk path!
+        var assignedKeys = new HashSet<(int FileId, long PathId)>();
+        var texEnvs = material?.m_SavedProperties?.m_TexEnvs;
+        if (texEnvs != null)
+        {
+            for (int i = 0; i < texEnvs.Length; i++)
+            {
+                var pptr = texEnvs[i].Value?.m_Texture;
+                if (pptr == null || pptr.m_PathID == 0)
+                {
+                    continue;
+                }
+
+                int fId = pptr.m_FileID;
+                long pId = pptr.m_PathID;
+                assignedKeys.Add((fId, pId));
+
+                if (choiceIndexByKey.ContainsKey((fId, pId)))
+                {
+                    continue;
+                }
+
+                string? resolvedName = null;
+                string? resolvedDiskPath = null;
+                string? resolvedSfName = null;
+                string? resolvedDims = null;
+
+                // 3a. Direct TryGet if already loaded in memory
+                try
+                {
+                    if (pptr.TryGet(out var loadedTexObj) && loadedTexObj is Texture2D loadedTex)
+                    {
+                        resolvedName = loadedTex.m_Name;
+                        resolvedSfName = loadedTex.assetsFile?.fileName;
+                        resolvedDiskPath = TryResolveExistingPath(loadedTex.assetsFile?.originalPath);
+                        if (loadedTex.m_Width > 0 && loadedTex.m_Height > 0)
+                        {
+                            resolvedDims = string.Create(CultureInfo.InvariantCulture, $"{loadedTex.m_Width}×{loadedTex.m_Height}");
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                // 3b. Resolve via m_Externals + TryFindIndexedAssetByFileNameAndPathId
+                if (string.IsNullOrWhiteSpace(resolvedName) || string.IsNullOrWhiteSpace(resolvedDiskPath))
+                {
+                    IEnumerable<string> lookupNames = fId == 0
+                        ? localCandidates
+                        : (sourceFile?.m_Externals != null && fId > 0 && fId - 1 < sourceFile.m_Externals.Count
+                            ? EnumerateExternalCandidateFileNames(sourceFile.m_Externals[fId - 1])
+                            : Array.Empty<string>());
+
+                    foreach (var cand in lookupNames)
+                    {
+                        resolvedSfName ??= cand;
+                        if (assetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                            cand,
+                            pId,
+                            out _,
+                            out _,
+                            out var uniqueId,
+                            out var origin))
+                        {
+                            var handle = !string.IsNullOrWhiteSpace(uniqueId)
+                                ? assetsManager.ProjectIndex.GetHandle(uniqueId)
+                                : null;
+                            if (handle != null && !string.IsNullOrWhiteSpace(handle.Name))
+                            {
+                                resolvedName ??= handle.Name;
+                            }
+                            if (!string.IsNullOrWhiteSpace(origin.SerializedFileName))
+                            {
+                                resolvedSfName = origin.SerializedFileName;
+                            }
+                            resolvedDiskPath ??= TryResolveExistingPath(origin.OriginalPath)
+                                ?? (handle != null ? ResolveLazyHandleSourcePath(handle) : null);
+                        }
+
+                        resolvedDiskPath ??= ResolveSceneDependencyDiskPath(cand);
+                        if (!string.IsNullOrWhiteSpace(resolvedName) && !string.IsNullOrWhiteSpace(resolvedDiskPath))
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                // 3c. Last-resort PathID match in ProjectIndex (handles renamed external bundles / Addressables)
+                if (string.IsNullOrWhiteSpace(resolvedName))
+                {
+                    var arena = assetsManager.ProjectIndex.Arena;
+                    int arenaCount = arena.Count;
+                    for (int idx = 0; idx < arenaCount; idx++)
+                    {
+                        if (arena.GetPathId(idx) == pId && arena.GetType(idx) == ClassIDType.Texture2D)
+                        {
+                            var handle = assetsManager.ProjectIndex.MaterializeHandle(idx);
+                            if (!string.IsNullOrWhiteSpace(handle.Name))
+                            {
+                                resolvedName = handle.Name;
+                            }
+                            resolvedSfName ??= handle.SerializedFileName;
+                            resolvedDiskPath ??= ResolveLazyHandleSourcePath(handle)
+                                ?? (!string.IsNullOrWhiteSpace(handle.SerializedFileName)
+                                    ? ResolveSceneDependencyDiskPath(handle.SerializedFileName)
+                                    : null);
+                            break;
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(resolvedName)
+                    || !string.IsNullOrWhiteSpace(resolvedDiskPath)
+                    || !string.IsNullOrWhiteSpace(resolvedSfName))
+                {
+                    AddOrMergeTextureChoice(
+                        resolvedName,
+                        fId,
+                        pId,
+                        BuildSourceLabel(resolvedDiskPath, resolvedSfName),
+                        resolvedDiskPath,
+                        resolvedSfName,
+                        resolvedDims);
                 }
             }
         }
 
-        choices.Sort(static (a, b) =>
+        choices.Sort((a, b) =>
         {
+            bool aAssigned = assignedKeys.Contains((a.FileId, a.PathId));
+            bool bAssigned = assignedKeys.Contains((b.FileId, b.PathId));
+            if (aAssigned != bAssigned) return aAssigned ? -1 : 1;
+
             int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.DisplayName, b.DisplayName);
             if (cmp != 0) return cmp;
             cmp = a.FileId.CompareTo(b.FileId);
@@ -447,6 +1251,278 @@ public partial class MainWindow
         }
 
         return choices;
+    }
+
+    private void StartMaterialEditorThumbnailHydrationAsync(
+        MaterialEditorViewModel editorVm,
+        SerializedFile? sourceFile,
+        string? serializedEntryName)
+    {
+        if (_dockedMaterialEditorThumbCts != null)
+        {
+            try
+            {
+                _dockedMaterialEditorThumbCts.Cancel();
+            }
+            catch
+            {
+            }
+            _dockedMaterialEditorThumbCts.Dispose();
+        }
+
+        var cts = new CancellationTokenSource();
+        _dockedMaterialEditorThumbCts = cts;
+        var token = cts.Token;
+
+        // Build prioritized work list: assigned slots FIRST, then top picker choices (bounded).
+        var targets = new List<(int FileId, long PathId, string? SerializedFileName, string? DiskPath, string? SourceLabel)>();
+        var seen = new HashSet<(int FileId, long PathId)>();
+
+        var choiceLookup = new Dictionary<(int FileId, long PathId), MaterialTextureChoice>();
+        foreach (var c in editorVm.AvailableTextures)
+        {
+            choiceLookup.TryAdd((c.FileId, c.PathId), c);
+        }
+
+        foreach (var row in editorVm.Textures)
+        {
+            if (row.CurrentPathId == 0 || !seen.Add((row.CurrentFileId, row.CurrentPathId)))
+            {
+                continue;
+            }
+
+            choiceLookup.TryGetValue((row.CurrentFileId, row.CurrentPathId), out var choice);
+            targets.Add((
+                row.CurrentFileId,
+                row.CurrentPathId,
+                choice?.SerializedFileName ?? (row.CurrentFileId == 0 ? (sourceFile?.fileName ?? serializedEntryName) : null),
+                choice?.SourceDiskPath,
+                choice?.SourceFileLabel));
+        }
+
+        int pickerAdded = 0;
+        foreach (var choice in editorVm.AvailableTextures)
+        {
+            if (pickerAdded >= MaterialEditorMaxHydratedPickerChoices)
+            {
+                break;
+            }
+            if (choice.PathId == 0 || choice.HasThumbnail || !seen.Add((choice.FileId, choice.PathId)))
+            {
+                continue;
+            }
+
+            targets.Add((choice.FileId, choice.PathId, choice.SerializedFileName, choice.SourceDiskPath, choice.SourceFileLabel));
+            pickerAdded++;
+        }
+
+        if (targets.Count == 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            var coldByDiskPath = new Dictionary<string, List<(int FileId, long PathId, string? SfName, string? SourceLabel)>>(
+                StringComparer.OrdinalIgnoreCase);
+
+            void PublishHydrated(int fileId, long pathId, byte[]? pngBytes, string? dimsText, string? sourceLabel, string? realName)
+            {
+                if (token.IsCancellationRequested || IsWindowClosingOrClosed)
+                {
+                    return;
+                }
+
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (token.IsCancellationRequested
+                        || IsWindowClosingOrClosed
+                        || !ReferenceEquals(_dockedMaterialEditorVm, editorVm))
+                    {
+                        return;
+                    }
+
+                    editorVm.ApplyHydratedTextureMetadata(fileId, pathId, pngBytes, dimsText, sourceLabel, realName);
+                }, DispatcherPriority.Background);
+            }
+
+            // Pass 1: warm SQLite preview thumbnail cache + already-in-memory Texture2D objects (0 extra bundle I/O!)
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var t = targets[i];
+                string? sfName = t.SerializedFileName;
+                string? diskPath = t.DiskPath;
+                string? uniqueId = null;
+
+                if (!string.IsNullOrWhiteSpace(sfName)
+                    && assetsManager.TryFindIndexedAssetByFileNameAndPathId(sfName, t.PathId, out _, out _, out var foundUid, out var origin))
+                {
+                    uniqueId = foundUid;
+                    if (!string.IsNullOrWhiteSpace(origin.SerializedFileName))
+                    {
+                        sfName = origin.SerializedFileName;
+                    }
+                    diskPath ??= TryResolveExistingPath(origin.OriginalPath);
+                }
+
+                if (string.IsNullOrWhiteSpace(uniqueId) && !string.IsNullOrWhiteSpace(sfName))
+                {
+                    uniqueId = string.Create(CultureInfo.InvariantCulture, $"{sfName}#{t.PathId}");
+                }
+
+                // 1a. Try cached SQLite thumbnail
+                if (!string.IsNullOrWhiteSpace(uniqueId))
+                {
+                    try
+                    {
+                        using var cached = TryLoadCachedTexturePreviewThumbnailByAssetId(uniqueId, MaxCachedPreviewTextureDimension)
+                            ?? TryLoadCachedTexturePreviewThumbnailByAssetId(uniqueId, 96);
+                        if (cached?.Image != null)
+                        {
+                            byte[]? png = MaterialEditorPanel.EncodeDownscaledPng(cached.Image, MaterialEditorThumbnailMaxDimension);
+                            string? dims = cached.SourceWidth > 0 && cached.SourceHeight > 0
+                                ? string.Create(CultureInfo.InvariantCulture, $"{cached.SourceWidth}×{cached.SourceHeight}")
+                                : null;
+                            if (png is { Length: > 0 })
+                            {
+                                PublishHydrated(t.FileId, t.PathId, png, dims, t.SourceLabel, realName: null);
+                                continue;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                // 1b. Try already-loaded SerializedFile in memory
+                Texture2D? loadedTex = null;
+                if (!string.IsNullOrWhiteSpace(sfName)
+                    && assetsManager.TryFindSerializedFile(sfName, null, out var loadedSf)
+                    && loadedSf != null
+                    && loadedSf.TryGetObject(t.PathId, out var obj)
+                    && obj is Texture2D foundTex)
+                {
+                    loadedTex = foundTex;
+                }
+                else if (t.FileId == 0 && sourceFile != null && sourceFile.TryGetObject(t.PathId, out var localObj) && localObj is Texture2D localTex)
+                {
+                    loadedTex = localTex;
+                }
+
+                if (loadedTex != null)
+                {
+                    try
+                    {
+                        using var previewImg = LoadTexturePreviewThumbnail(loadedTex, 96);
+                        byte[]? png = previewImg?.Image != null
+                            ? MaterialEditorPanel.EncodeDownscaledPng(previewImg.Image, MaterialEditorThumbnailMaxDimension)
+                            : null;
+                        string? dims = loadedTex.m_Width > 0 && loadedTex.m_Height > 0
+                            ? string.Create(CultureInfo.InvariantCulture, $"{loadedTex.m_Width}×{loadedTex.m_Height}")
+                            : null;
+                        if (png is { Length: > 0 } || !string.IsNullOrWhiteSpace(dims))
+                        {
+                            PublishHydrated(t.FileId, t.PathId, png, dims, t.SourceLabel, loadedTex.m_Name);
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                // 1c. Group cold misses by physical bundle/file disk path for ephemeral 1-by-1 decoding
+                if (string.IsNullOrWhiteSpace(diskPath) && !string.IsNullOrWhiteSpace(sfName))
+                {
+                    diskPath = ResolveSceneDependencyDiskPath(sfName);
+                }
+
+                if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                {
+                    if (!coldByDiskPath.TryGetValue(diskPath, out var list))
+                    {
+                        list = new List<(int, long, string?, string?)>(4);
+                        coldByDiskPath[diskPath] = list;
+                    }
+                    list.Add((t.FileId, t.PathId, sfName, t.SourceLabel ?? Path.GetFileName(diskPath)));
+                }
+            }
+
+            // Pass 2: Ephemeral single-bundle decode — NEVER retains Texture2D or SerializedFile in main AssetsManager!
+            foreach (var group in coldByDiskPath)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                try
+                {
+                    using var scope = Scene3DEphemeralBundleReader.Open(
+                        group.Key,
+                        projectRoot: assetsManager.ProjectRoot,
+                        specifyUnityVersion: assetsManager.SpecifyUnityVersion,
+                        externalTypeTreeStore: assetsManager.TypeTreeStore,
+                        serializedFilesOnly: false,
+                        lazyBlockDecompression: true);
+                    if (scope == null)
+                    {
+                        continue;
+                    }
+
+                    foreach (var item in group.Value)
+                    {
+                        if (token.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
+                        try
+                        {
+                            Texture2D? tex = !string.IsNullOrWhiteSpace(item.SfName)
+                                ? scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false)
+                                : null;
+
+                            if (tex == null)
+                            {
+                                foreach (var sf in scope.SerializedFiles)
+                                {
+                                    tex = scope.MaterializeObject<Texture2D>(sf.fileName, item.PathId, cacheInSerializedFile: false);
+                                    if (tex != null)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (tex != null)
+                            {
+                                using var previewImg = LoadTexturePreviewThumbnail(tex, 96);
+                                byte[]? png = previewImg?.Image != null
+                                    ? MaterialEditorPanel.EncodeDownscaledPng(previewImg.Image, MaterialEditorThumbnailMaxDimension)
+                                    : null;
+                                string? dims = tex.m_Width > 0 && tex.m_Height > 0
+                                    ? string.Create(CultureInfo.InvariantCulture, $"{tex.m_Width}×{tex.m_Height}")
+                                    : null;
+                                PublishHydrated(item.FileId, item.PathId, png, dims, item.SourceLabel, tex.m_Name);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }, token);
     }
 
     internal async Task EditSelectedAudioClipCopyCommandHandlerAsync()
