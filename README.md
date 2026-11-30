@@ -3,7 +3,7 @@
 AssetStudio is a cross-platform (Windows x64 and Linux x64) desktop and command-line tool for exploring, inspecting, and exporting Unity assets and AssetBundles — featuring a persistent SQLite project index, lazy/low-memory loading, semantic asset references and global search, integrated 3D/shader/media previews, glTF/GLB/FBX/Unity export, and a headless CLI for batch automation.
 
 - **Downloads:** prebuilt self-contained packages are published on [GitHub Releases](https://github.com/GustavoMartins123/AssetStudio/releases) (Windows x64 `.zip`; Linux x64 `.AppImage`, `.deb`, `.tar.gz`; plus `AssetStudio.CLI` archives for Windows/Linux x64 and portable macOS/ARM64 targets with `SHA256SUMS.txt`).
-- **Availability:** see [`SUPPORTED_FEATURES.md`](SUPPORTED_FEATURES.md) for a plain-language list separating features in the latest release (`v0.23.0`) from features currently on `main` or under study.
+- **Availability:** see [`SUPPORTED_FEATURES.md`](SUPPORTED_FEATURES.md) for a plain-language list separating features in the latest release (`v0.23.1`) from features currently on `main` or under study.
 
 ### Documentation
 
@@ -38,8 +38,8 @@ This fork is an independent community maintenance effort. It is not an official 
   * **TextAsset**: text viewer plus detection, preview, export for common embedded video/audio/image/font/binary formats, and verified copy editing with UnityFS LZ4/LZ4HC repacking & Addressables catalog updates (GUI & CLI).
   * **Shader & Material**: ShaderLab export (with DXBC disassembly on Windows), Direct3D 11 Built-in shader preview, unified cross-platform OpenGL Cook-Torrance GGX PBR preview for URP/HDRP/Toon/Shader Graph/custom materials with explicit shading-mode indicators, and a docked **Live Material Editor** (before/after viewport preview, visual texture browser with lazy external thumbnails, local PNG/JPG replacement, colors/floats/ints, shader/render-state/keywords) writing verified copies or staging to the Batch Queue.
   * **MovieTexture & VideoClip**: video playback preview and export.
-  * **MonoBehaviour, Transform & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, docked **MonoBehaviour Field Editor** and **Scene 3D Transform & Visibility Editor** (Position/Rotation/Scale/Active/Layer with live 3D feedback), and export to `json` or Unity YAML/prefabs/packages.
-* Safe Modding Workflow (`v0.22.0`–`v0.23.0`):
+  * **MonoBehaviour, Transform & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, docked **MonoBehaviour Field Editor** and **Scene 3D Transform & Visibility Editor** (Position/Rotation/Scale/Active/Layer with live 3D feedback and interactive X/Y/Z viewport gizmos for Move, Rotate, and Scale), and export to `json` or Unity YAML/prefabs/packages.
+* Safe Modding Workflow (`v0.22.0`–`v0.23.1`):
   * **GUI Batch Queue & Modding Hub** (`Modding → Modding Hub & History...`, `Ctrl+Shift+M`): docked side-panel editors with live before/after viewport preview for `Material`, `Texture2D`, `Mesh`, `MonoBehaviour`, and `Transform`/`GameObject`, an **Add to Batch Queue** workflow across all editors to stage multiple edits into one single repack/re-encryption pass or generate `.asmod` packages directly, plus centralized history tracking with live on-disk SHA-256 verification, conflict detection, backup import, and 1-click restore to original files.
   * **Multi-Asset Batch Editing & Reversible Re-encryption**: patch multiple assets (including `Transform` and `GameObject` visibility/layer) across the same UnityFS bundle in a single repack pass (`BatchAssetEditor` / GUI Batch Queue / CLI `edit-batch`), and seamlessly edit & re-encrypt encrypted bundles matched by a reversible `DecryptionProfile` with full read-back verification.
 * Cross-Platform Support (Windows & Linux):
