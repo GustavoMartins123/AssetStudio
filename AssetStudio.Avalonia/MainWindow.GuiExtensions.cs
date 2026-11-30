@@ -625,6 +625,23 @@ public partial class MainWindow
                             }
                         }
 
+                        string rootMatSfName = rootMat.assetsFile?.fileName ?? string.Empty;
+                        string rootMatAssetId = rootMat.assetsFile != null
+                            ? AssetHandle.BuildUniqueID(rootMat.assetsFile, rootMat.m_PathID)
+                            : string.Empty;
+                        string effectiveShaderName = !string.IsNullOrWhiteSpace(resolvedShaderName)
+                            ? resolvedShaderName
+                            : (!string.IsNullOrWhiteSpace(pbr.ShaderName) ? pbr.ShaderName : string.Empty);
+                        bool isUnlit = pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit;
+                        bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(pbr, rootMat.m_Name ?? string.Empty, effectiveShaderName);
+                        bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(pbr, alphaMode, rootMat.m_Name ?? string.Empty, effectiveShaderName);
+                        var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
+                            isUnlit: isUnlit,
+                            isToon: isToon,
+                            hasDiffuseTexture: !string.IsNullOrEmpty(texAssetId) || directTex != null,
+                            hasSecondaryPbrMaps: false,
+                            hasMaterialOrShaderIdentity: !string.IsNullOrWhiteSpace(effectiveShaderName) || !string.IsNullOrWhiteSpace(rootMat.m_Name));
+
                         return new Scene3DResolvedSurface(
                             BaseColor: baseColor,
                             TextureAssetId: texAssetId,
@@ -636,8 +653,16 @@ public partial class MainWindow
                             Roughness: effectiveRoughness,
                             AlphaCutoff: pbr.AlphaCutoff,
                             AlphaMode: (int)alphaMode,
-                            IsUnlit: pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit,
-                            EmissionColor: pbr.EmissionColor);
+                            IsUnlit: isUnlit,
+                            EmissionColor: pbr.EmissionColor,
+                            NormalScale: float.IsFinite(pbr.NormalScale) ? Math.Clamp(pbr.NormalScale, 0f, 4f) : 1f,
+                            IsDoubleSided: isDoubleSided,
+                            IsToon: isToon,
+                            ShadingMode: shadingMode,
+                            ShaderName: effectiveShaderName,
+                            MaterialAssetId: rootMatAssetId,
+                            MaterialSourceFileName: rootMatSfName,
+                            MaterialPathId: rootMat.m_PathID);
                     }
 
                     Scene3DResolvedSurface? ResolveSurfaceByMaterialAssetId(string matAssetId)
@@ -703,15 +728,36 @@ public partial class MainWindow
                                         Math.Clamp(float.IsFinite(cachedMat.BaseColorB) ? cachedMat.BaseColorB : 1f, 0.05f, 1f),
                                         Math.Clamp(float.IsFinite(cachedMat.BaseColorA) ? cachedMat.BaseColorA : 1f, 0.20f, 1f));
 
+                                    Scene3DSceneBuilder.TrySplitAssetUniqueId(matAssetId, out var cachedMatSfName, out var cachedMatPathId);
+                                    bool isUnlitCached = !string.IsNullOrWhiteSpace(cachedMat.ShaderName)
+                                        && cachedMat.ShaderName.Contains("unlit", StringComparison.OrdinalIgnoreCase);
+                                    bool isToonCached = !isUnlitCached && Scene3DSceneBuilder.InferIsToon(null, cachedMat.MaterialName, cachedMat.ShaderName);
+                                    var effectiveAlphaCached = preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
+                                        ? MaterialPbrAlphaMode.Mask
+                                        : inferredAlpha;
+                                    bool isDoubleSidedCached = Scene3DSceneBuilder.InferIsDoubleSided(null, effectiveAlphaCached, cachedMat.MaterialName, cachedMat.ShaderName);
+                                    var shadingModeCached = Scene3DSceneBuilder.ClassifyShadingMode(
+                                        isUnlitCached,
+                                        isToonCached,
+                                        hasDiffuseTexture: true,
+                                        hasSecondaryPbrMaps: false,
+                                        hasMaterialOrShaderIdentity: !string.IsNullOrWhiteSpace(cachedMat.ShaderName) || !string.IsNullOrWhiteSpace(cachedMat.MaterialName));
+
                                     resolved = new Scene3DResolvedSurface(
                                         BaseColor: baseColor,
                                         TextureAssetId: cachedMat.MainTextureAssetId,
                                         UvScaleOffset: uvScaleOffset,
                                         PreserveAlpha: preserveAlpha,
                                         MaterialName: cachedMat.MaterialName,
-                                        AlphaMode: preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
-                                            ? (int)MaterialPbrAlphaMode.Mask
-                                            : (int)inferredAlpha);
+                                        AlphaMode: (int)effectiveAlphaCached,
+                                        IsUnlit: isUnlitCached,
+                                        IsDoubleSided: isDoubleSidedCached,
+                                        IsToon: isToonCached,
+                                        ShadingMode: shadingModeCached,
+                                        ShaderName: cachedMat.ShaderName ?? string.Empty,
+                                        MaterialAssetId: matAssetId,
+                                        MaterialSourceFileName: cachedMatSfName,
+                                        MaterialPathId: cachedMatPathId);
                                     break;
                                 }
 
@@ -810,12 +856,16 @@ public partial class MainWindow
                                         Math.Clamp(float.IsFinite(chosen.BaseColorB) ? chosen.BaseColorB : 1f, 0.05f, 1f),
                                         Math.Clamp(float.IsFinite(chosen.BaseColorA) ? chosen.BaseColorA : 1f, 0.20f, 1f));
                                     bool preserveAlpha = ShouldPreserveResolvedSlotTextureAlphaForPreview(chosen, mesh.m_Name);
+                                    Scene3DSceneBuilder.TrySplitAssetUniqueId(chosen.MaterialAssetId, out var chosenMatSfName, out var chosenMatPathId);
                                     return new Scene3DResolvedSurface(
                                         BaseColor: baseColor,
                                         TextureAssetId: chosen.MainTextureAssetId,
                                         UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                                         PreserveAlpha: preserveAlpha,
-                                        MaterialName: chosen.MaterialName);
+                                        MaterialName: chosen.MaterialName,
+                                        MaterialAssetId: chosen.MaterialAssetId ?? string.Empty,
+                                        MaterialSourceFileName: chosenMatSfName,
+                                        MaterialPathId: chosenMatPathId);
                                 }
 
                                 if (!string.IsNullOrWhiteSpace(chosen.MaterialAssetId))

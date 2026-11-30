@@ -1362,43 +1362,7 @@ public static class Scene3DSceneBuilder
             int layer = Math.Clamp(entry.Layer, 0, 31);
             layerCounts[layer]++;
 
-            bool cachedDoubleSided = entry.AlphaMode == (int)MaterialPbrAlphaMode.Mask || entry.PreserveAlpha;
-            var cachedShadingMode = InferCachedItemShadingMode(entry);
-
-            items.Add(new Scene3DRenderItem
-            {
-                Index = items.Count,
-                MeshIndex = mappedIdx,
-                TextureIndex = entry.TextureIndex,
-                Name = entry.Name,
-                HierarchyPath = entry.HierarchyPath,
-                Layer = layer,
-                LayerName = GetUnityLayerName(layer),
-                IsActive = entry.IsActive,
-                IsCollider = entry.IsCollider,
-                ColliderKind = entry.ColliderKind,
-                IsTrigger = entry.IsTrigger,
-                PreserveAlpha = entry.PreserveAlpha,
-                Metallic = entry.Metallic,
-                Roughness = entry.Roughness,
-                AlphaCutoff = entry.AlphaCutoff,
-                AlphaMode = entry.AlphaMode,
-                IsUnlit = entry.IsUnlit,
-                IsDoubleSided = cachedDoubleSided,
-                ShadingMode = cachedShadingMode,
-                EmissionColor = entry.EmissionColor,
-                MeshSourceFileName = uMesh.MeshSourceFileName,
-                MeshPathId = uMesh.MeshPathId,
-                SourceMesh = null,
-                ColliderGeometry = uMesh.ColliderGeometry,
-                WorldMatrix = entry.WorldMatrix,
-                WorldMin = entry.WorldMin,
-                WorldMax = entry.WorldMax,
-                Tint = entry.Tint,
-                UvScaleOffset = entry.UvScaleOffset,
-                GameObjectPathId = entry.GameObjectPathId,
-                SourceFileName = entry.SourceFileName
-            });
+            items.Add(CreateRenderItemFromCachedEntry(items.Count, mappedIdx, layer, entry, uMesh, sourceMesh: null));
 
             if (entry.IsCollider) colliderCount++;
             else rendererCount++;
@@ -1427,6 +1391,7 @@ public static class Scene3DSceneBuilder
             UniqueTextures = uniqueTextures,
             Items = items,
             Layers = layers,
+            SceneLights = layout.SceneLights ?? Array.Empty<Scene3DLightInfo>(),
             BoundsMin = layout.BoundsMin,
             BoundsMax = layout.BoundsMax,
             FocusBoundsMin = layout.FocusBoundsMin,
@@ -1435,6 +1400,100 @@ public static class Scene3DSceneBuilder
             ColliderItemCount = colliderCount,
             SkippedLodRendererCount = layout.SkippedLodRendererCount,
             SkippedAuxiliaryRendererCount = layout.SkippedAuxiliaryRendererCount
+        };
+    }
+
+    internal static bool TrySplitAssetUniqueId(string? uniqueId, out string fileName, out long pathId)
+    {
+        fileName = string.Empty;
+        pathId = 0;
+        if (string.IsNullOrWhiteSpace(uniqueId))
+        {
+            return false;
+        }
+
+        int hashIdx = uniqueId.LastIndexOf('#');
+        if (hashIdx <= 0 || hashIdx >= uniqueId.Length - 1)
+        {
+            return false;
+        }
+
+        if (!long.TryParse(uniqueId.AsSpan(hashIdx + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out pathId) || pathId == 0)
+        {
+            pathId = 0;
+            return false;
+        }
+
+        fileName = uniqueId[..hashIdx].Trim();
+        return !string.IsNullOrWhiteSpace(fileName);
+    }
+
+    private static Scene3DRenderItem CreateRenderItemFromCachedEntry(
+        int index,
+        int mappedMeshIndex,
+        int layer,
+        CachedScene3DInstanceEntry entry,
+        Scene3DUniqueMesh uMesh,
+        Mesh? sourceMesh)
+    {
+        bool hasStoredRichMaterial = entry.MaterialPathId != 0
+            || !string.IsNullOrWhiteSpace(entry.MaterialName)
+            || !string.IsNullOrWhiteSpace(entry.ShaderName)
+            || entry.NormalTextureIndex >= 0
+            || entry.MaskTextureIndex >= 0
+            || entry.EmissionTextureIndex >= 0
+            || entry.IsDoubleSided
+            || entry.IsToon;
+
+        bool isDoubleSided = entry.IsDoubleSided
+            || (!hasStoredRichMaterial && (entry.AlphaMode == (int)MaterialPbrAlphaMode.Mask || entry.PreserveAlpha));
+        var shadingMode = hasStoredRichMaterial
+            ? entry.ShadingMode
+            : InferCachedItemShadingMode(entry);
+
+        return new Scene3DRenderItem
+        {
+            Index = index,
+            MeshIndex = mappedMeshIndex,
+            TextureIndex = entry.TextureIndex,
+            NormalTextureIndex = entry.NormalTextureIndex,
+            NormalScale = float.IsFinite(entry.NormalScale) ? Math.Clamp(entry.NormalScale, 0f, 4f) : 1f,
+            MaskTextureIndex = entry.MaskTextureIndex,
+            MaskPackingKind = entry.MaskTextureIndex >= 0 ? entry.MaskPackingKind : 0,
+            EmissionTextureIndex = entry.EmissionTextureIndex,
+            Name = entry.Name,
+            HierarchyPath = entry.HierarchyPath,
+            Layer = layer,
+            LayerName = GetUnityLayerName(layer),
+            IsActive = entry.IsActive,
+            IsCollider = entry.IsCollider,
+            ColliderKind = entry.ColliderKind,
+            IsTrigger = entry.IsTrigger,
+            PreserveAlpha = entry.PreserveAlpha,
+            Metallic = entry.Metallic,
+            Roughness = entry.Roughness,
+            AlphaCutoff = entry.AlphaCutoff,
+            AlphaMode = entry.AlphaMode,
+            IsUnlit = entry.IsUnlit,
+            IsDoubleSided = isDoubleSided,
+            IsToon = entry.IsToon,
+            ShadingMode = shadingMode,
+            EmissionColor = entry.EmissionColor,
+            MaterialName = entry.MaterialName ?? string.Empty,
+            ShaderName = entry.ShaderName ?? string.Empty,
+            MaterialSourceFileName = entry.MaterialSourceFileName ?? string.Empty,
+            MaterialPathId = entry.MaterialPathId,
+            MeshSourceFileName = uMesh.MeshSourceFileName,
+            MeshPathId = uMesh.MeshPathId,
+            SourceMesh = sourceMesh,
+            ColliderGeometry = uMesh.ColliderGeometry,
+            WorldMatrix = entry.WorldMatrix,
+            WorldMin = entry.WorldMin,
+            WorldMax = entry.WorldMax,
+            Tint = entry.Tint,
+            UvScaleOffset = entry.UvScaleOffset,
+            GameObjectPathId = entry.GameObjectPathId,
+            SourceFileName = entry.SourceFileName
         };
     }
 
@@ -1548,43 +1607,7 @@ public static class Scene3DSceneBuilder
             int layer = Math.Clamp(entry.Layer, 0, 31);
             layerCounts[layer]++;
 
-            bool cachedDoubleSided = entry.AlphaMode == (int)MaterialPbrAlphaMode.Mask || entry.PreserveAlpha;
-            var cachedShadingMode = InferCachedItemShadingMode(entry);
-
-            items.Add(new Scene3DRenderItem
-            {
-                Index = items.Count,
-                MeshIndex = mappedIdx,
-                TextureIndex = entry.TextureIndex,
-                Name = entry.Name,
-                HierarchyPath = entry.HierarchyPath,
-                Layer = layer,
-                LayerName = GetUnityLayerName(layer),
-                IsActive = entry.IsActive,
-                IsCollider = entry.IsCollider,
-                ColliderKind = entry.ColliderKind,
-                IsTrigger = entry.IsTrigger,
-                PreserveAlpha = entry.PreserveAlpha,
-                Metallic = entry.Metallic,
-                Roughness = entry.Roughness,
-                AlphaCutoff = entry.AlphaCutoff,
-                AlphaMode = entry.AlphaMode,
-                IsUnlit = entry.IsUnlit,
-                IsDoubleSided = cachedDoubleSided,
-                ShadingMode = cachedShadingMode,
-                EmissionColor = entry.EmissionColor,
-                MeshSourceFileName = uMesh.MeshSourceFileName,
-                MeshPathId = uMesh.MeshPathId,
-                SourceMesh = uMesh.SourceMesh,
-                ColliderGeometry = uMesh.ColliderGeometry,
-                WorldMatrix = entry.WorldMatrix,
-                WorldMin = entry.WorldMin,
-                WorldMax = entry.WorldMax,
-                Tint = entry.Tint,
-                UvScaleOffset = entry.UvScaleOffset,
-                GameObjectPathId = entry.GameObjectPathId,
-                SourceFileName = entry.SourceFileName
-            });
+            items.Add(CreateRenderItemFromCachedEntry(items.Count, mappedIdx, layer, entry, uMesh, sourceMesh: uMesh.SourceMesh));
 
             if (entry.IsCollider) colliderCount++;
             else rendererCount++;
@@ -1613,6 +1636,7 @@ public static class Scene3DSceneBuilder
             UniqueTextures = uniqueTextures,
             Items = items,
             Layers = layers,
+            SceneLights = layout.SceneLights ?? Array.Empty<Scene3DLightInfo>(),
             BoundsMin = layout.BoundsMin,
             BoundsMax = layout.BoundsMax,
             FocusBoundsMin = layout.FocusBoundsMin,

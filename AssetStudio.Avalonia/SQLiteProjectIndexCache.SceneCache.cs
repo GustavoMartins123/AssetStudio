@@ -48,6 +48,11 @@ namespace AssetStudio.Avalonia
     {
         public int MeshIndex { get; init; }
         public int TextureIndex { get; init; } = -1;
+        public int NormalTextureIndex { get; init; } = -1;
+        public float NormalScale { get; init; } = 1f;
+        public int MaskTextureIndex { get; init; } = -1;
+        public int MaskPackingKind { get; init; }
+        public int EmissionTextureIndex { get; init; } = -1;
         public string Name { get; init; } = string.Empty;
         public string HierarchyPath { get; init; } = string.Empty;
         public int Layer { get; init; }
@@ -60,7 +65,14 @@ namespace AssetStudio.Avalonia
         public float AlphaCutoff { get; init; } = 0.5f;
         public int AlphaMode { get; init; }
         public bool IsUnlit { get; init; }
+        public bool IsDoubleSided { get; init; }
+        public bool IsToon { get; init; }
+        public Scene3DShadingMode ShadingMode { get; init; } = Scene3DShadingMode.PbrApproximation;
         public System.Numerics.Vector3 EmissionColor { get; init; }
+        public string MaterialName { get; init; } = string.Empty;
+        public string ShaderName { get; init; } = string.Empty;
+        public string MaterialSourceFileName { get; init; } = string.Empty;
+        public long MaterialPathId { get; init; }
         public ColliderKind? ColliderKind { get; init; }
         public System.Numerics.Matrix4x4 WorldMatrix { get; init; }
         public System.Numerics.Vector3 WorldMin { get; init; }
@@ -84,14 +96,15 @@ namespace AssetStudio.Avalonia
         public IReadOnlyList<CachedScene3DUniqueMeshEntry> UniqueMeshes { get; init; } = Array.Empty<CachedScene3DUniqueMeshEntry>();
         public IReadOnlyList<CachedScene3DTextureEntry> UniqueTextures { get; init; } = Array.Empty<CachedScene3DTextureEntry>();
         public IReadOnlyList<CachedScene3DInstanceEntry> Items { get; init; } = Array.Empty<CachedScene3DInstanceEntry>();
+        public IReadOnlyList<Scene3DLightInfo> SceneLights { get; init; } = Array.Empty<Scene3DLightInfo>();
     }
 
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 4;
+        internal const int Scene3DLayoutCacheFormatVersion = 5;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
-        private const int Scene3DLayoutMagic = 0x34443353; // "S3D4"
+        private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
         private const byte HierarchyNodeFlagInactive = 1 << 0;
         private const byte HierarchyNodeFlagHasRenderer = 1 << 1;
@@ -103,6 +116,8 @@ namespace AssetStudio.Avalonia
         private const byte Scene3DItemFlagHasColliderKind = 1 << 3;
         private const byte Scene3DItemFlagPreserveAlpha = 1 << 4;
         private const byte Scene3DItemFlagIsUnlit = 1 << 5;
+        private const byte Scene3DItemFlagIsDoubleSided = 1 << 6;
+        private const byte Scene3DItemFlagIsToon = 1 << 7;
 
         public static string BuildSceneCacheKey(LazySceneDescriptor descriptor)
         {
@@ -620,31 +635,42 @@ namespace AssetStudio.Avalonia
         {
             var fileNameToIndex = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
             var fileNames = new List<string>();
+            var materialNameToIndex = new Dictionary<string, short>(StringComparer.Ordinal);
+            var materialNames = new List<string>();
+            var shaderNameToIndex = new Dictionary<string, short>(StringComparer.Ordinal);
+            var shaderNames = new List<string>();
 
-            short InternFileName(string? name)
+            static short InternString(
+                string? value,
+                Dictionary<string, short> map,
+                List<string> table)
             {
-                if (string.IsNullOrEmpty(name))
+                if (string.IsNullOrEmpty(value))
                 {
                     return -1;
                 }
 
-                if (fileNameToIndex.TryGetValue(name, out var existing))
+                if (map.TryGetValue(value, out var existing))
                 {
                     return existing;
                 }
 
-                if (fileNames.Count >= short.MaxValue)
+                if (table.Count >= short.MaxValue)
                 {
                     return -1;
                 }
 
-                var idx = (short)fileNames.Count;
-                fileNames.Add(name);
-                fileNameToIndex[name] = idx;
+                var idx = (short)table.Count;
+                table.Add(value);
+                map[value] = idx;
                 return idx;
             }
 
-            // Pre-populate string table so we can write it once in the header
+            short InternFileName(string? name) => InternString(name, fileNameToIndex, fileNames);
+            short InternMaterialName(string? name) => InternString(name, materialNameToIndex, materialNames);
+            short InternShaderName(string? name) => InternString(name, shaderNameToIndex, shaderNames);
+
+            // Pre-populate string tables so we can write them once in the header
             for (int u = 0; u < snapshot.UniqueMeshes.Count; u++)
             {
                 var um = snapshot.UniqueMeshes[u];
@@ -656,10 +682,14 @@ namespace AssetStudio.Avalonia
 
             for (int i = 0; i < snapshot.Items.Count; i++)
             {
-                InternFileName(snapshot.Items[i].SourceFileName);
+                var item = snapshot.Items[i];
+                InternFileName(item.SourceFileName);
+                InternFileName(item.MaterialSourceFileName);
+                InternMaterialName(item.MaterialName);
+                InternShaderName(item.ShaderName);
             }
 
-            using var ms = new MemoryStream(Math.Max(1024, snapshot.Items.Count * 144 + snapshot.UniqueMeshes.Count * 64));
+            using var ms = new MemoryStream(Math.Max(1024, snapshot.Items.Count * 192 + snapshot.UniqueMeshes.Count * 64));
             using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
                 bw.Write(Scene3DLayoutMagic);
@@ -676,6 +706,18 @@ namespace AssetStudio.Avalonia
                 for (int i = 0; i < fileNames.Count; i++)
                 {
                     bw.Write(fileNames[i]);
+                }
+
+                bw.Write(materialNames.Count);
+                for (int i = 0; i < materialNames.Count; i++)
+                {
+                    bw.Write(materialNames[i]);
+                }
+
+                bw.Write(shaderNames.Count);
+                for (int i = 0; i < shaderNames.Count; i++)
+                {
+                    bw.Write(shaderNames[i]);
                 }
 
                 bw.Write(snapshot.UniqueMeshes.Count);
@@ -742,7 +784,13 @@ namespace AssetStudio.Avalonia
                     var item = snapshot.Items[i];
                     bw.Write(item.MeshIndex);
                     bw.Write(item.TextureIndex);
+                    bw.Write(item.NormalTextureIndex);
+                    bw.Write(item.NormalScale);
+                    bw.Write(item.MaskTextureIndex);
+                    bw.Write((byte)Math.Clamp(item.MaskPackingKind, 0, 255));
+                    bw.Write(item.EmissionTextureIndex);
                     bw.Write(item.Name ?? string.Empty);
+                    bw.Write(item.HierarchyPath ?? string.Empty);
                     bw.Write((byte)Math.Clamp(item.Layer, 0, 31));
 
                     byte itemFlags = 0;
@@ -752,8 +800,11 @@ namespace AssetStudio.Avalonia
                     if (item.ColliderKind.HasValue) itemFlags |= Scene3DItemFlagHasColliderKind;
                     if (item.PreserveAlpha) itemFlags |= Scene3DItemFlagPreserveAlpha;
                     if (item.IsUnlit) itemFlags |= Scene3DItemFlagIsUnlit;
+                    if (item.IsDoubleSided) itemFlags |= Scene3DItemFlagIsDoubleSided;
+                    if (item.IsToon) itemFlags |= Scene3DItemFlagIsToon;
                     bw.Write(itemFlags);
                     bw.Write((byte)Math.Clamp(item.AlphaMode, 0, 2));
+                    bw.Write((byte)Math.Clamp((int)item.ShadingMode, 0, 3));
                     if (item.ColliderKind.HasValue)
                     {
                         bw.Write((byte)item.ColliderKind.Value);
@@ -770,6 +821,24 @@ namespace AssetStudio.Avalonia
                     WriteVec3(bw, item.EmissionColor);
                     bw.Write(item.GameObjectPathId);
                     bw.Write(InternFileName(item.SourceFileName));
+                    bw.Write(InternMaterialName(item.MaterialName));
+                    bw.Write(InternShaderName(item.ShaderName));
+                    bw.Write(InternFileName(item.MaterialSourceFileName));
+                    bw.Write(item.MaterialPathId);
+                }
+
+                var lights = snapshot.SceneLights ?? Array.Empty<Scene3DLightInfo>();
+                bw.Write(lights.Count);
+                for (int i = 0; i < lights.Count; i++)
+                {
+                    var l = lights[i];
+                    bw.Write(l.Name ?? string.Empty);
+                    bw.Write((byte)l.Kind);
+                    WriteVec3(bw, l.DirectionOrPositionRH);
+                    WriteVec3(bw, l.ColorRgb);
+                    bw.Write(l.Intensity);
+                    bw.Write(l.Range);
+                    bw.Write(l.IsEnabled);
                 }
             }
 
@@ -804,6 +873,20 @@ namespace AssetStudio.Avalonia
             for (int i = 0; i < fileNameCount; i++)
             {
                 fileNames[i] = br.ReadString();
+            }
+
+            int materialNameCount = br.ReadInt32();
+            var materialNames = materialNameCount > 0 ? new string[materialNameCount] : Array.Empty<string>();
+            for (int i = 0; i < materialNameCount; i++)
+            {
+                materialNames[i] = br.ReadString();
+            }
+
+            int shaderNameCount = br.ReadInt32();
+            var shaderNames = shaderNameCount > 0 ? new string[shaderNameCount] : Array.Empty<string>();
+            for (int i = 0; i < shaderNameCount; i++)
+            {
+                shaderNames[i] = br.ReadString();
             }
 
             int uniqueCount = br.ReadInt32();
@@ -912,10 +995,17 @@ namespace AssetStudio.Avalonia
             {
                 int meshIdx = br.ReadInt32();
                 int texIdx = br.ReadInt32();
+                int normalTexIdx = br.ReadInt32();
+                float normalScale = br.ReadSingle();
+                int maskTexIdx = br.ReadInt32();
+                int maskPackingKind = br.ReadByte();
+                int emissionTexIdx = br.ReadInt32();
                 string name = br.ReadString();
+                string hierarchyPath = br.ReadString();
                 int layer = br.ReadByte();
                 byte flags = br.ReadByte();
                 int alphaMode = br.ReadByte();
+                var shadingMode = (Scene3DShadingMode)Math.Clamp(br.ReadByte(), (byte)0, (byte)3);
                 ColliderKind? colKind = (flags & Scene3DItemFlagHasColliderKind) != 0
                     ? (ColliderKind)br.ReadByte()
                     : null;
@@ -930,23 +1020,40 @@ namespace AssetStudio.Avalonia
                 var emissionColor = ReadVec3(br);
                 long goPathId = br.ReadInt64();
                 short sfIdx = br.ReadInt16();
+                short matNameIdx = br.ReadInt16();
+                short shaderNameIdx = br.ReadInt16();
+                short matSfIdx = br.ReadInt16();
+                long matPathId = br.ReadInt64();
 
                 items.Add(new CachedScene3DInstanceEntry
                 {
                     MeshIndex = meshIdx,
                     TextureIndex = texIdx,
+                    NormalTextureIndex = normalTexIdx,
+                    NormalScale = float.IsFinite(normalScale) ? normalScale : 1f,
+                    MaskTextureIndex = maskTexIdx,
+                    MaskPackingKind = maskPackingKind,
+                    EmissionTextureIndex = emissionTexIdx,
                     Name = name,
+                    HierarchyPath = hierarchyPath,
                     Layer = layer,
                     IsActive = (flags & Scene3DItemFlagActive) != 0,
                     IsCollider = (flags & Scene3DItemFlagCollider) != 0,
                     IsTrigger = (flags & Scene3DItemFlagTrigger) != 0,
                     PreserveAlpha = (flags & Scene3DItemFlagPreserveAlpha) != 0,
                     IsUnlit = (flags & Scene3DItemFlagIsUnlit) != 0,
+                    IsDoubleSided = (flags & Scene3DItemFlagIsDoubleSided) != 0,
+                    IsToon = (flags & Scene3DItemFlagIsToon) != 0,
+                    ShadingMode = shadingMode,
                     AlphaMode = alphaMode,
                     Metallic = metallic,
                     Roughness = roughness,
                     AlphaCutoff = alphaCutoff,
                     EmissionColor = emissionColor,
+                    MaterialName = (matNameIdx >= 0 && matNameIdx < materialNames.Length) ? materialNames[matNameIdx] : string.Empty,
+                    ShaderName = (shaderNameIdx >= 0 && shaderNameIdx < shaderNames.Length) ? shaderNames[shaderNameIdx] : string.Empty,
+                    MaterialSourceFileName = (matSfIdx >= 0 && matSfIdx < fileNames.Length) ? fileNames[matSfIdx] : string.Empty,
+                    MaterialPathId = matPathId,
                     ColliderKind = colKind,
                     WorldMatrix = worldMatrix,
                     WorldMin = worldMin,
@@ -956,6 +1063,25 @@ namespace AssetStudio.Avalonia
                     GameObjectPathId = goPathId,
                     SourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty
                 });
+            }
+
+            int lightCount = br.ReadInt32();
+            var sceneLights = lightCount > 0 && lightCount <= 4096
+                ? new List<Scene3DLightInfo>(lightCount)
+                : new List<Scene3DLightInfo>();
+            if (lightCount > 0 && lightCount <= 4096)
+            {
+                for (int i = 0; i < lightCount; i++)
+                {
+                    string lightName = br.ReadString();
+                    var kind = (LightType)br.ReadByte();
+                    var dirOrPos = ReadVec3(br);
+                    var colorRgb = ReadVec3(br);
+                    float intensity = br.ReadSingle();
+                    float range = br.ReadSingle();
+                    bool isEnabled = br.ReadBoolean();
+                    sceneLights.Add(new Scene3DLightInfo(lightName, kind, dirOrPos, colorRgb, intensity, range, isEnabled));
+                }
             }
 
             return new CachedScene3DLayoutData
@@ -970,7 +1096,8 @@ namespace AssetStudio.Avalonia
                 SkippedAuxiliaryRendererCount = skippedAux,
                 UniqueMeshes = uniqueMeshes,
                 UniqueTextures = uniqueTextures,
-                Items = items
+                Items = items,
+                SceneLights = sceneLights
             };
         }
 

@@ -490,6 +490,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         LightingSummaryText = string.IsNullOrWhiteSpace(summaryText) ? "Lighting: Studio" : summaryText.Trim();
     }
 
+    private bool _selectedItemHasResolvedMaterialFallback;
+
     public Scene3DRenderItem? SelectedItem
     {
         get => _selectedItem;
@@ -497,6 +499,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         {
             if (SetProperty(ref _selectedItem, value))
             {
+                _selectedItemHasResolvedMaterialFallback = false;
                 OnPropertyChanged(nameof(HasSelectedItem));
                 OnPropertyChanged(nameof(CanFocusSelectedInHierarchy));
                 OnPropertyChanged(nameof(CanInspectSelectedMesh));
@@ -559,7 +562,45 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         _selectedItem != null && !_selectedItem.IsCollider && (_selectedItem.MeshPathId != 0 || !string.IsNullOrWhiteSpace(_selectedItem.MeshSourceFileName));
 
     public bool CanInspectSelectedMaterial =>
-        _selectedItem != null && !_selectedItem.IsCollider && (_selectedItem.MaterialPathId != 0 || !string.IsNullOrWhiteSpace(_selectedItem.MaterialName));
+        _selectedItem != null
+        && !_selectedItem.IsCollider
+        && (_selectedItem.MaterialPathId != 0
+            || !string.IsNullOrWhiteSpace(_selectedItem.MaterialName)
+            || _selectedItemHasResolvedMaterialFallback);
+
+    public void UpdateSelectedItemResolvedMaterial(Scene3DRenderItem targetItem, string? materialName, string? shaderName = null)
+    {
+        if (targetItem == null || !ReferenceEquals(_selectedItem, targetItem) || targetItem.IsCollider)
+        {
+            return;
+        }
+
+        bool hasResolved = !string.IsNullOrWhiteSpace(materialName) || !string.IsNullOrWhiteSpace(shaderName);
+        if (hasResolved && !_selectedItemHasResolvedMaterialFallback)
+        {
+            _selectedItemHasResolvedMaterialFallback = true;
+            OnPropertyChanged(nameof(CanInspectSelectedMaterial));
+            InspectSelectedMaterialCommand.NotifyCanExecuteChanged();
+            EditSelectedMaterialCommand.NotifyCanExecuteChanged();
+        }
+
+        if (!string.IsNullOrWhiteSpace(materialName) && !string.IsNullOrWhiteSpace(shaderName))
+        {
+            SelectedItemMaterialSummary = $"{materialName} ({shaderName})";
+        }
+        else if (!string.IsNullOrWhiteSpace(materialName))
+        {
+            SelectedItemMaterialSummary = materialName;
+        }
+        else if (!string.IsNullOrWhiteSpace(shaderName))
+        {
+            SelectedItemMaterialSummary = shaderName;
+        }
+        else
+        {
+            SelectedItemMaterialSummary = "Unassigned Material";
+        }
+    }
 
     public void SelectPickedItem(Scene3DPickHit? hit)
         => SelectItem(hit?.Item);

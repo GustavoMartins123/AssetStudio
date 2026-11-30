@@ -624,12 +624,23 @@ public sealed class Scene3DPickingAndPbrTests
                         Index = 0,
                         MeshIndex = 0,
                         TextureIndex = 0,
+                        NormalTextureIndex = 0,
+                        NormalScale = 1.4f,
+                        MaskTextureIndex = 0,
+                        MaskPackingKind = 2,
+                        EmissionTextureIndex = 0,
                         Name = "CutoutLeaf",
+                        HierarchyPath = "Root/Props/CutoutLeaf",
                         IsActive = true,
                         PreserveAlpha = true,
                         AlphaMode = (int)MaterialPbrAlphaMode.Mask,
                         IsDoubleSided = true,
-                        ShadingMode = Scene3DShadingMode.PbrApproximation,
+                        IsToon = true,
+                        ShadingMode = Scene3DShadingMode.ToonApproximation,
+                        MaterialName = "Mat_Foliage",
+                        ShaderName = "Universal Render Pipeline/Lit",
+                        MaterialSourceFileName = "CAB-materials",
+                        MaterialPathId = 777001L,
                         WorldMatrix = System.Numerics.Matrix4x4.Identity,
                         WorldMin = new System.Numerics.Vector3(-1f, -1f, -1f),
                         WorldMax = new System.Numerics.Vector3(1f, 1f, 1f),
@@ -645,6 +656,10 @@ public sealed class Scene3DPickingAndPbrTests
                         IsActive = true,
                         IsUnlit = true,
                         ShadingMode = Scene3DShadingMode.Unlit,
+                        MaterialName = "Mat_Sign",
+                        ShaderName = "Unlit/Texture",
+                        MaterialSourceFileName = "CAB-materials",
+                        MaterialPathId = 777002L,
                         WorldMatrix = System.Numerics.Matrix4x4.CreateTranslation(5f, 0f, 0f),
                         WorldMin = new System.Numerics.Vector3(4f, -1f, -1f),
                         WorldMax = new System.Numerics.Vector3(6f, 1f, 1f),
@@ -666,6 +681,17 @@ public sealed class Scene3DPickingAndPbrTests
                         SourceFileName = "CAB-level0"
                     }
                 ],
+                SceneLights =
+                [
+                    new Scene3DLightInfo(
+                        "SunLight",
+                        LightType.Directional,
+                        new System.Numerics.Vector3(0.4f, -0.8f, 0.3f),
+                        new System.Numerics.Vector3(1f, 0.95f, 0.85f),
+                        1.25f,
+                        0f,
+                        true)
+                ],
                 BoundsMin = new System.Numerics.Vector3(-1f, -1f, -1f),
                 BoundsMax = new System.Numerics.Vector3(11f, 1f, 1f),
                 FocusBoundsMin = new System.Numerics.Vector3(-1f, -1f, -1f),
@@ -680,20 +706,38 @@ public sealed class Scene3DPickingAndPbrTests
 
             var hydrated = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(loaded!);
             Assert.Equal(3, hydrated.Items.Count);
-            Assert.Equal(1, hydrated.PbrItemCount);
+            Assert.Equal(1, hydrated.ToonItemCount);
             Assert.Equal(1, hydrated.UnlitItemCount);
             Assert.Equal(1, hydrated.FallbackItemCount);
 
             Assert.True(hydrated.Items[0].IsDoubleSided);
-            Assert.Equal(Scene3DShadingMode.PbrApproximation, hydrated.Items[0].ShadingMode);
+            Assert.True(hydrated.Items[0].IsToon);
+            Assert.Equal(Scene3DShadingMode.ToonApproximation, hydrated.Items[0].ShadingMode);
+            Assert.Equal("Mat_Foliage", hydrated.Items[0].MaterialName);
+            Assert.Equal("Universal Render Pipeline/Lit", hydrated.Items[0].ShaderName);
+            Assert.Equal("CAB-materials", hydrated.Items[0].MaterialSourceFileName);
+            Assert.Equal(777001L, hydrated.Items[0].MaterialPathId);
+            Assert.Equal("Root/Props/CutoutLeaf", hydrated.Items[0].HierarchyPath);
+            Assert.Equal(0, hydrated.Items[0].NormalTextureIndex);
+            Assert.Equal(1.4f, hydrated.Items[0].NormalScale, 3);
+            Assert.Equal(0, hydrated.Items[0].MaskTextureIndex);
+            Assert.Equal(2, hydrated.Items[0].MaskPackingKind);
+            Assert.Equal(0, hydrated.Items[0].EmissionTextureIndex);
             Assert.Equal("CAB-meshes", hydrated.Items[0].MeshSourceFileName);
             Assert.Equal(9001L, hydrated.Items[0].MeshPathId);
             Assert.Equal(1001L, hydrated.Items[0].GameObjectPathId);
 
             Assert.True(hydrated.Items[1].IsUnlit);
             Assert.Equal(Scene3DShadingMode.Unlit, hydrated.Items[1].ShadingMode);
+            Assert.Equal("Mat_Sign", hydrated.Items[1].MaterialName);
+            Assert.Equal(777002L, hydrated.Items[1].MaterialPathId);
 
             Assert.Equal(Scene3DShadingMode.BasicFallback, hydrated.Items[2].ShadingMode);
+
+            Assert.Single(hydrated.SceneLights);
+            Assert.Equal("SunLight", hydrated.SceneLights[0].Name);
+            Assert.Equal(LightType.Directional, hydrated.SceneLights[0].Kind);
+            Assert.Equal(1.25f, hydrated.SceneLights[0].Intensity, 3);
         }
         finally
         {

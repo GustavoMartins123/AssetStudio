@@ -81,6 +81,39 @@ public partial class MainWindow
         StatusStripUpdate(string.Create(
             CultureInfo.InvariantCulture,
             $"Selected 3D object: {hit.Item.Name} [{badge}]{matPart} ({hit.Distance:F1}m)"));
+
+        if (!hit.Item.IsCollider
+            && hit.Item.MaterialPathId == 0
+            && string.IsNullOrWhiteSpace(hit.Item.MaterialName)
+            && (hit.Item.GameObjectPathId != 0 || hit.Item.MeshPathId != 0))
+        {
+            _ = HydratePickedScene3DItemMaterialSummaryAsync(hit.Item);
+        }
+    }
+
+    private async Task HydratePickedScene3DItemMaterialSummaryAsync(Scene3DRenderItem item)
+    {
+        try
+        {
+            var resolved = await ResolveScene3DMaterialAssetItemAsync(item);
+            if (IsWindowClosingOrClosed || resolved == null)
+            {
+                return;
+            }
+
+            string? shaderName = null;
+            if (resolved.Asset is Material mat && mat.m_Shader != null && mat.m_Shader.TryGet(out var sh) && sh != null)
+            {
+                shaderName = !string.IsNullOrWhiteSpace(sh.m_ParsedForm?.m_Name)
+                    ? sh.m_ParsedForm!.m_Name
+                    : sh.m_Name;
+            }
+
+            ViewModel.Scene3DPreview.UpdateSelectedItemResolvedMaterial(item, resolved.Name, shaderName);
+        }
+        catch
+        {
+        }
     }
 
     private void OnScene3DSelectionCleared()
@@ -200,6 +233,16 @@ public partial class MainWindow
             return;
         }
 
+        _ = InspectScene3DMaterialAsync(item);
+    }
+
+    private async Task InspectScene3DMaterialAsync(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
         var reference = BuildAssetReferenceForScene3DTarget(
             item.MaterialSourceFileName,
             item.MaterialPathId,
@@ -209,11 +252,32 @@ public partial class MainWindow
             "Scene3D Pick");
         if (reference == null)
         {
+            var resolvedMat = await ResolveScene3DMaterialAssetItemAsync(item);
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+
+            if (resolvedMat != null)
+            {
+                string sfName = resolvedMat.SourceFile?.fileName ?? resolvedMat.Handle?.SerializedFileName ?? string.Empty;
+                reference = BuildAssetReferenceForScene3DTarget(
+                    sfName,
+                    resolvedMat.PathID,
+                    ClassIDType.Material,
+                    "Material",
+                    resolvedMat.Name,
+                    "Scene3D Pick");
+            }
+        }
+
+        if (reference == null)
+        {
             StatusStripUpdate($"Material asset reference is unavailable for '{item.Name}'.");
             return;
         }
 
-        _ = NavigateToReferencedAssetCommandHandlerAsync(reference);
+        await NavigateToReferencedAssetCommandHandlerAsync(reference);
     }
 
     private void OnScene3DEditMaterialRequested(Scene3DRenderItem item)
@@ -352,6 +416,129 @@ public partial class MainWindow
             if (resolved != null)
             {
                 return resolved;
+            }
+        }
+
+        // Cross-system fallback A: reuse GameObject -> Renderer -> m_Materials resolution!
+        if (item.GameObjectPathId != 0 && !string.IsNullOrWhiteSpace(item.SourceFileName))
+        {
+            var goItem = await ResolveScene3DAssetItemAsync(
+                item.SourceFileName,
+                item.GameObjectPathId,
+                ClassIDType.GameObject,
+                item.Name);
+            if (goItem != null)
+            {
+                var go = goItem.Asset as GameObject
+                    ?? await Task.Run(() => ResolveAssetForPreview(goItem)) as GameObject;
+                if (go != null)
+                {
+                    SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+                    Renderer? renderer = go.m_MeshRenderer ?? (Renderer?)go.m_SkinnedMeshRenderer;
+                    if (renderer == null && go.m_Components != null)
+                    {
+                        for (int c = 0; c < go.m_Components.Length; c++)
+                        {
+                            if (go.m_Components[c].TryGet(out var comp) && comp is Renderer foundRenderer)
+                            {
+                                renderer = foundRenderer;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (renderer?.m_Materials != null)
+                    {
+                        for (int m = 0; m < renderer.m_Materials.Length; m++)
+                        {
+                            var matPtr = renderer.m_Materials[m];
+                            if (matPtr == null || matPtr.IsNull)
+                            {
+                                continue;
+                            }
+
+                            if (matPtr.TryGet(out var loadedMat) && loadedMat != null)
+                            {
+                                return CreateAssetItemFromLoadedObject(loadedMat, loadedMat.m_Name ?? matName);
+                            }
+
+                            var matHandle = FindMaterialHandleForPPtr(renderer, matPtr);
+                            if (matHandle != null)
+                            {
+                                return WrapHandleAsAssetItem(matHandle, matHandle.Name);
+                            }
+
+                            if (matPtr.m_FileID == 0 && renderer.assetsFile != null)
+                            {
+                                resolved = await ResolveScene3DAssetItemAsync(
+                                    renderer.assetsFile.fileName,
+                                    matPtr.m_PathID,
+                                    ClassIDType.Material,
+                                    matName);
+                                if (resolved != null)
+                                {
+                                    return resolved;
+                                }
+                            }
+                            else if (matPtr.m_FileID > 0
+                                && renderer.assetsFile?.m_Externals != null
+                                && matPtr.m_FileID - 1 < renderer.assetsFile.m_Externals.Count)
+                            {
+                                var ext = renderer.assetsFile.m_Externals[matPtr.m_FileID - 1];
+                                string? extFileName = !string.IsNullOrWhiteSpace(ext?.fileName)
+                                    ? ext!.fileName
+                                    : (!string.IsNullOrWhiteSpace(ext?.pathName) ? Path.GetFileName(ext!.pathName) : null);
+                                if (!string.IsNullOrWhiteSpace(extFileName))
+                                {
+                                    resolved = await ResolveScene3DAssetItemAsync(
+                                        extFileName,
+                                        matPtr.m_PathID,
+                                        ClassIDType.Material,
+                                        matName);
+                                    if (resolved != null)
+                                    {
+                                        return resolved;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-system fallback B: reuse SQLite MeshMaterialResolvedCache for this mesh!
+        if (item.MeshPathId != 0 && !string.IsNullOrWhiteSpace(item.MeshSourceFileName))
+        {
+            var meshItem = await ResolveScene3DAssetItemAsync(
+                item.MeshSourceFileName,
+                item.MeshPathId,
+                ClassIDType.Mesh,
+                item.Name);
+            if (meshItem != null)
+            {
+                var mesh = meshItem.Asset as Mesh
+                    ?? await Task.Run(() => ResolveAssetForPreview(meshItem)) as Mesh;
+                if (mesh != null)
+                {
+                    var resolvedSlots = TryLoadResolvedMeshMaterialsForPreview(mesh, null);
+                    for (int s = 0; s < resolvedSlots.Count; s++)
+                    {
+                        var slot = resolvedSlots[s];
+                        if (Scene3DSceneBuilder.TrySplitAssetUniqueId(slot.MaterialAssetId, out var slotMatSf, out var slotMatPid))
+                        {
+                            resolved = await ResolveScene3DAssetItemAsync(
+                                slotMatSf,
+                                slotMatPid,
+                                ClassIDType.Material,
+                                slot.MaterialName);
+                            if (resolved != null)
+                            {
+                                return resolved;
+                            }
+                        }
+                    }
+                }
             }
         }
 
