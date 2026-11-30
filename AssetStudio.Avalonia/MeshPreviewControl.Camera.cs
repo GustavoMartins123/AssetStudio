@@ -41,6 +41,12 @@ namespace AssetStudio.Avalonia
                 }
 
                 viewPreset = value;
+                if (isUnifiedAssetPreviewMode)
+                {
+                    ApplyUnifiedOrbitViewPreset(value);
+                    return;
+                }
+
                 initialViewMatrix = ResolveViewPresetMatrix();
                 viewMatrixData = initialViewMatrix;
                 modelMatrixData = initialModelMatrix;
@@ -50,6 +56,12 @@ namespace AssetStudio.Avalonia
 
         public void FocusSubMesh(int subMeshIndex)
         {
+            if (isUnifiedAssetPreviewMode)
+            {
+                FocusUnifiedSubMesh(subMeshIndex);
+                return;
+            }
+
             if (subMeshIndex < 0 || isAvatarMode)
             {
                 return;
@@ -66,6 +78,12 @@ namespace AssetStudio.Avalonia
 
         public void ResetView()
         {
+            if (isUnifiedAssetPreviewMode)
+            {
+                ResetUnifiedOrbitView();
+                return;
+            }
+
             viewMatrixData = initialViewMatrix;
             modelMatrixData = initialModelMatrix;
             InvalidatePreviewCamera();
@@ -73,24 +91,48 @@ namespace AssetStudio.Avalonia
 
         public void RotateLeft90()
         {
+            if (isUnifiedAssetPreviewMode)
+            {
+                RotateUnifiedOrbit((float)(Math.PI / 2), 0f);
+                return;
+            }
+
             viewMatrixData *= Matrix4.CreateRotationY((float)(Math.PI / 2));
             InvalidatePreviewCamera();
         }
 
         public void RotateRight90()
         {
+            if (isUnifiedAssetPreviewMode)
+            {
+                RotateUnifiedOrbit((float)(-Math.PI / 2), 0f);
+                return;
+            }
+
             viewMatrixData *= Matrix4.CreateRotationY((float)(-Math.PI / 2));
             InvalidatePreviewCamera();
         }
 
         public void RotateUp90()
         {
+            if (isUnifiedAssetPreviewMode)
+            {
+                RotateUnifiedOrbit(0f, (float)(Math.PI / 2));
+                return;
+            }
+
             viewMatrixData *= Matrix4.CreateRotationX((float)(Math.PI / 2));
             InvalidatePreviewCamera();
         }
 
         public void RotateDown90()
         {
+            if (isUnifiedAssetPreviewMode)
+            {
+                RotateUnifiedOrbit(0f, (float)(-Math.PI / 2));
+                return;
+            }
+
             viewMatrixData *= Matrix4.CreateRotationX((float)(-Math.PI / 2));
             InvalidatePreviewCamera();
         }
@@ -235,7 +277,7 @@ namespace AssetStudio.Avalonia
                 float dy = (float)(mpos.Y - curPos.Y);
                 mpos = curPos;
 
-                if (isScene3DMode)
+                if (IsUnifiedSceneRendererActive)
                 {
                     if (IsFreeCameraActive)
                     {
@@ -256,7 +298,9 @@ namespace AssetStudio.Avalonia
                         }
                         else if (isRight)
                         {
-                            float panScale = Math.Max(0.05f, sceneOrbitDistance * 0.002f);
+                            float panScale = isUnifiedAssetPreviewMode
+                                ? MathF.Max(unifiedOrbitBaseRadius * 0.001f, sceneOrbitDistance * 0.002f)
+                                : Math.Max(0.05f, sceneOrbitDistance * 0.002f);
                             var fwd = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(MathF.Sin(sceneOrbitYaw), 0f, MathF.Cos(sceneOrbitYaw)));
                             var right = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(System.Numerics.Vector3.UnitY, fwd));
                             sceneOrbitTarget += right * (dx * panScale) + System.Numerics.Vector3.UnitY * (-dy * panScale);
@@ -295,7 +339,7 @@ namespace AssetStudio.Avalonia
         {
             base.OnPointerWheelChanged(e);
             float delta = (float)e.Delta.Y;
-            if (isScene3DMode)
+            if (IsUnifiedSceneRendererActive)
             {
                 if (IsFreeCameraActive)
                 {
@@ -309,7 +353,9 @@ namespace AssetStudio.Avalonia
                 else
                 {
                     float factor = delta > 0 ? 0.86f : 1.16f;
-                    sceneOrbitDistance = Math.Clamp(sceneOrbitDistance * factor, 0.5f, 5000f);
+                    sceneOrbitDistance = isUnifiedAssetPreviewMode
+                        ? Math.Clamp(sceneOrbitDistance * factor, MathF.Max(0.05f, unifiedOrbitBaseRadius * 0.25f), MathF.Max(500f, unifiedOrbitBaseRadius * 80f))
+                        : Math.Clamp(sceneOrbitDistance * factor, 0.5f, 5000f);
                 }
                 RequestNextFrameRendering();
                 e.Handled = true;
@@ -400,11 +446,18 @@ namespace AssetStudio.Avalonia
         protected override void OnKeyDown(KeyEventArgs e)
         {
             var isCtrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
-            if (!isCtrl && isScene3DMode)
+            if (!isCtrl && IsUnifiedSceneRendererActive)
             {
                 if (e.Key is Key.R or Key.F)
                 {
-                    ResetSceneFreeCamera();
+                    if (isUnifiedAssetPreviewMode)
+                    {
+                        ResetUnifiedOrbitView();
+                    }
+                    else
+                    {
+                        ResetSceneFreeCamera();
+                    }
                     e.Handled = true;
                     return;
                 }
@@ -475,7 +528,7 @@ namespace AssetStudio.Avalonia
                 }
                 else if (e.Key == Key.S)
                 {
-                    if (HasLoadedTextures)
+                    if (HasLoadedTextures || isUnifiedAssetPreviewMode)
                     {
                         useTextures = !useTextures;
                     }

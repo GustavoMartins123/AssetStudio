@@ -52,7 +52,9 @@ namespace AssetStudio.Avalonia
             MaterialPbrTexturePayload? normal = null,
             MaterialPbrTexturePayload? maskOrMetallicRoughness = null,
             MaterialPbrTexturePayload? occlusion = null,
-            MaterialPbrTexturePayload? emission = null)
+            MaterialPbrTexturePayload? emission = null,
+            string materialSourceFileName = "",
+            long materialPathId = 0)
         {
             Surface = surface ?? throw new ArgumentNullException(nameof(surface));
             BaseColor = baseColor;
@@ -60,6 +62,8 @@ namespace AssetStudio.Avalonia
             MaskOrMetallicRoughness = maskOrMetallicRoughness;
             Occlusion = occlusion;
             Emission = emission;
+            MaterialSourceFileName = materialSourceFileName ?? string.Empty;
+            MaterialPathId = materialPathId;
         }
 
         public MaterialPbrSurface Surface { get; }
@@ -68,6 +72,8 @@ namespace AssetStudio.Avalonia
         public MaterialPbrTexturePayload? MaskOrMetallicRoughness { get; }
         public MaterialPbrTexturePayload? Occlusion { get; }
         public MaterialPbrTexturePayload? Emission { get; }
+        public string MaterialSourceFileName { get; }
+        public long MaterialPathId { get; }
     }
 
     public partial class MeshPreviewControl
@@ -100,8 +106,16 @@ namespace AssetStudio.Avalonia
         private int pbrMaskTextureId;
         private int pbrOcclusionTextureId;
         private int pbrEmissionTextureId;
+        private MaterialPbrTexturePayload? cachedLivePbrBaseSource;
+        private MaterialLiveTexturePayload? cachedLivePbrBaseConverted;
+        private MaterialPbrTexturePayload? cachedLivePbrNormalSource;
+        private MaterialLiveTexturePayload? cachedLivePbrNormalConverted;
+        private MaterialPbrTexturePayload? cachedLivePbrMaskSource;
+        private MaterialLiveTexturePayload? cachedLivePbrMaskConverted;
+        private MaterialPbrTexturePayload? cachedLivePbrEmissionSource;
+        private MaterialLiveTexturePayload? cachedLivePbrEmissionConverted;
 
-        public bool IsMaterialPbrModeActive => materialPbrMode && !isScene3DMode;
+        public bool IsMaterialPbrModeActive => isUnifiedAssetPreviewMode;
 
         public MaterialPbrPreviewPayload? GetOriginalMaterialPbrPayload() => originalMaterialPbrPayload;
 
@@ -194,6 +208,7 @@ namespace AssetStudio.Avalonia
             {
                 if (IsMaterialShaderPreview)
                 {
+                    ClearScene3DMode();
                     ++meshLoadCounter;
                     ClearAvatarPreviewState();
                     ClearMeshPreviewSource();
@@ -281,6 +296,7 @@ namespace AssetStudio.Avalonia
 
         public void SetMaterialTexture(SKBitmap image)
         {
+            ClearScene3DMode();
             ++meshLoadCounter;
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
@@ -312,27 +328,51 @@ namespace AssetStudio.Avalonia
         {
             if (payload == null) throw new ArgumentNullException(nameof(payload));
 
-            ++meshLoadCounter;
-            ClearAvatarPreviewState();
-            ClearMeshPreviewSource();
-            materialTintOverrides = null;
+            var effectiveMask = payload.MaskOrMetallicRoughness ?? payload.Occlusion;
+            bool hasBaseTex = payload.BaseColor != null && payload.BaseColor.Width > 0 && payload.BaseColor.Height > 0 && payload.BaseColor.RgbaBytes is { Length: > 0 };
+            bool hasNormalTex = payload.Normal != null && payload.Normal.Width > 0 && payload.Normal.Height > 0 && payload.Normal.RgbaBytes is { Length: > 0 };
+            bool hasMaskTex = effectiveMask != null && effectiveMask.Width > 0 && effectiveMask.Height > 0 && effectiveMask.RgbaBytes is { Length: > 0 };
+            bool hasEmissionTex = payload.Emission != null && payload.Emission.Width > 0 && payload.Emission.Height > 0 && payload.Emission.RgbaBytes is { Length: > 0 };
+            var inferredAlphaMode = Scene3DSceneBuilder.InferSceneAlphaMode(payload.Surface, payload.Surface.MaterialName, payload.Surface.ShaderName);
+            bool baseHasAlpha = hasBaseTex && inferredAlphaMode != MaterialPbrAlphaMode.Opaque && HasTransparentPixels(payload.BaseColor!.RgbaBytes);
 
-            originalMaterialPbrPayload = payload;
-            lock (textureLock)
+            var snapshot = UnifiedSingleAssetSceneBuilder.BuildMaterialSphereSnapshot(
+                surface: payload.Surface,
+                materialSourceFileName: payload.MaterialSourceFileName,
+                materialPathId: payload.MaterialPathId,
+                hasBaseColorTexture: hasBaseTex,
+                hasNormalTexture: hasNormalTex,
+                hasMaskTexture: hasMaskTex,
+                hasEmissionTexture: hasEmissionTex,
+                baseColorHasAlpha: baseHasAlpha);
+
+            var initialTextures = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(4);
+            int texIdx = 0;
+            if (hasBaseTex)
             {
-                pendingPbrPayload = payload;
-                hasPendingPbrPayload = true;
-                pendingLivePbrOverridePayload = null;
-                hasPendingLivePbrOverride = false;
+                bool preserveBaseAlpha = snapshot.UniqueTextures[texIdx].PreserveAlpha;
+                initialTextures.Add((texIdx++, payload.BaseColor!.RgbaBytes, payload.BaseColor.Width, payload.BaseColor.Height, preserveBaseAlpha));
+            }
+            if (hasNormalTex)
+            {
+                initialTextures.Add((texIdx++, payload.Normal!.RgbaBytes, payload.Normal.Width, payload.Normal.Height, true));
+            }
+            if (hasMaskTex)
+            {
+                initialTextures.Add((texIdx++, effectiveMask!.RgbaBytes, effectiveMask.Width, effectiveMask.Height, true));
+            }
+            if (hasEmissionTex)
+            {
+                initialTextures.Add((texIdx++, payload.Emission!.RgbaBytes, payload.Emission.Width, payload.Emission.Height, false));
             }
 
+            LoadUnifiedAssetScene(snapshot, initialTextures, preserveCamera: false);
+
+            originalMaterialPbrPayload = payload;
             activePbrSurface = payload.Surface;
             materialPbrMode = true;
             previewMaterialMode = true;
-            GenerateSphere(48, 48);
-
-            vao = 0;
-            RequestNextFrameRendering();
+            ClearCachedSingleLivePbrTextures();
         }
 
         public void ApplySingleMaterialPbrLivePreview(MaterialPbrPreviewPayload? payload)
@@ -343,29 +383,147 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
-            if (!materialPbrMode || isScene3DMode)
+            if (!isUnifiedAssetPreviewMode)
             {
                 return;
             }
 
-            activePbrSurface = payload.Surface;
-            lock (textureLock)
-            {
-                pendingLivePbrOverridePayload = payload;
-                hasPendingLivePbrOverride = true;
-            }
+            var orig = originalMaterialPbrPayload;
+            var firstItem = activeSceneSnapshot?.Items is { Count: > 0 } items ? items[0] : null;
+            string sourceFileName = !string.IsNullOrWhiteSpace(payload.MaterialSourceFileName)
+                ? payload.MaterialSourceFileName
+                : (!string.IsNullOrWhiteSpace(orig?.MaterialSourceFileName)
+                    ? orig.MaterialSourceFileName
+                    : (firstItem?.MaterialSourceFileName ?? string.Empty));
+            long pathId = payload.MaterialPathId != 0
+                ? payload.MaterialPathId
+                : (orig != null && orig.MaterialPathId != 0
+                    ? orig.MaterialPathId
+                    : (firstItem?.MaterialPathId ?? 0));
+            string materialName = !string.IsNullOrWhiteSpace(firstItem?.MaterialName)
+                ? firstItem.MaterialName
+                : (!string.IsNullOrWhiteSpace(payload.Surface.MaterialName) ? payload.Surface.MaterialName : "Material");
 
-            RequestNextFrameRendering();
+            var effectiveMask = payload.MaskOrMetallicRoughness ?? payload.Occlusion;
+            var origMask = orig?.MaskOrMetallicRoughness ?? orig?.Occlusion;
+
+            var (baseMode, baseLiveTex) = ResolveSingleLivePbrChannel(
+                payload.BaseColor, orig?.BaseColor, ref cachedLivePbrBaseSource, ref cachedLivePbrBaseConverted);
+            var (normalMode, normalLiveTex) = ResolveSingleLivePbrChannel(
+                payload.Normal, orig?.Normal, ref cachedLivePbrNormalSource, ref cachedLivePbrNormalConverted);
+            var (maskMode, maskLiveTex) = ResolveSingleLivePbrChannel(
+                effectiveMask, origMask, ref cachedLivePbrMaskSource, ref cachedLivePbrMaskConverted);
+            var (emissionMode, emissionLiveTex) = ResolveSingleLivePbrChannel(
+                payload.Emission, orig?.Emission, ref cachedLivePbrEmissionSource, ref cachedLivePbrEmissionConverted);
+
+            bool hasEffectiveBase = baseMode == LiveTextureOverrideMode.Replace
+                || (baseMode == LiveTextureOverrideMode.KeepOriginal && orig?.BaseColor != null);
+            bool hasEffectiveNormal = normalMode == LiveTextureOverrideMode.Replace
+                || (normalMode == LiveTextureOverrideMode.KeepOriginal && orig?.Normal != null);
+            bool hasEffectiveMask = maskMode == LiveTextureOverrideMode.Replace
+                || (maskMode == LiveTextureOverrideMode.KeepOriginal && origMask != null);
+            bool hasEffectiveEmission = emissionMode == LiveTextureOverrideMode.Replace
+                || (emissionMode == LiveTextureOverrideMode.KeepOriginal && orig?.Emission != null);
+
+            var resolved = UnifiedSingleAssetSceneBuilder.BuildResolvedSurfaceFromPbr(
+                pbr: payload.Surface,
+                materialName: materialName,
+                materialSourceFileName: sourceFileName,
+                materialPathId: pathId,
+                baseTexAssetId: hasEffectiveBase ? "live:base" : string.Empty,
+                normalTexAssetId: hasEffectiveNormal ? "live:normal" : string.Empty,
+                maskTexAssetId: hasEffectiveMask ? "live:mask" : string.Empty,
+                emissionTexAssetId: hasEffectiveEmission ? "live:emission" : string.Empty);
+
+            var liveOverride = new MaterialLivePreviewOverride
+            {
+                MaterialSourceFileName = sourceFileName,
+                MaterialPathId = pathId,
+                MaterialName = materialName,
+                Surface = payload.Surface,
+                Tint = resolved.BaseColor,
+                UvScaleOffset = resolved.UvScaleOffset,
+                Metallic = resolved.Metallic,
+                Roughness = resolved.Roughness,
+                AlphaCutoff = resolved.AlphaCutoff,
+                AlphaMode = resolved.AlphaMode,
+                IsUnlit = resolved.IsUnlit,
+                IsDoubleSided = resolved.IsDoubleSided,
+                IsToon = resolved.IsToon,
+                NormalScale = resolved.NormalScale,
+                MaskPackingKind = resolved.MaskPackingKind,
+                ShadingMode = resolved.ShadingMode,
+                EmissionColor = resolved.EmissionColor,
+                BaseColorTextureMode = baseMode,
+                BaseColorTexture = baseLiveTex,
+                NormalTextureMode = normalMode,
+                NormalTexture = normalLiveTex,
+                MaskTextureMode = maskMode,
+                MaskTexture = maskLiveTex,
+                EmissionTextureMode = emissionMode,
+                EmissionTexture = emissionLiveTex
+            };
+
+            activePbrSurface = payload.Surface;
+            ApplyScene3DLiveMaterialOverride(liveOverride);
         }
 
         public void RestoreOriginalMaterialPbrPreview()
         {
-            if (!materialPbrMode || isScene3DMode || originalMaterialPbrPayload == null)
+            if (!isUnifiedAssetPreviewMode)
             {
                 return;
             }
 
-            ApplySingleMaterialPbrLivePreview(originalMaterialPbrPayload);
+            if (originalMaterialPbrPayload != null)
+            {
+                activePbrSurface = originalMaterialPbrPayload.Surface;
+            }
+            ClearCachedSingleLivePbrTextures();
+            ClearScene3DLiveMaterialOverrides();
+        }
+
+        private static (LiveTextureOverrideMode Mode, MaterialLiveTexturePayload? Texture) ResolveSingleLivePbrChannel(
+            MaterialPbrTexturePayload? desired,
+            MaterialPbrTexturePayload? original,
+            ref MaterialPbrTexturePayload? cachedSrc,
+            ref MaterialLiveTexturePayload? cachedDst)
+        {
+            if (ReferenceEquals(desired, original))
+            {
+                return (LiveTextureOverrideMode.KeepOriginal, null);
+            }
+
+            if (desired == null || desired.RgbaBytes == null || desired.Width <= 0 || desired.Height <= 0)
+            {
+                cachedSrc = null;
+                cachedDst = null;
+                return (LiveTextureOverrideMode.Clear, null);
+            }
+
+            if (!ReferenceEquals(desired, cachedSrc) || cachedDst == null)
+            {
+                cachedSrc = desired;
+                cachedDst = new MaterialLiveTexturePayload(
+                    desired.Width,
+                    desired.Height,
+                    desired.RgbaBytes,
+                    HasTransparentPixels(desired.RgbaBytes));
+            }
+
+            return (LiveTextureOverrideMode.Replace, cachedDst);
+        }
+
+        private void ClearCachedSingleLivePbrTextures()
+        {
+            cachedLivePbrBaseSource = null;
+            cachedLivePbrBaseConverted = null;
+            cachedLivePbrNormalSource = null;
+            cachedLivePbrNormalConverted = null;
+            cachedLivePbrMaskSource = null;
+            cachedLivePbrMaskConverted = null;
+            cachedLivePbrEmissionSource = null;
+            cachedLivePbrEmissionConverted = null;
         }
 
         protected override void OnOpenGlRender(GlInterface gl, int fb)
@@ -379,7 +537,7 @@ namespace AssetStudio.Avalonia
                 }
                 TryCleanupPendingScene3DGpuResources();
                 var indices = indiceData;
-                bool hasScene3DGeometry = isScene3DMode && (sceneUniqueGpuMeshes != null || hasPendingScene3DUpload || hasPendingScene3DMeshBatches);
+                bool hasScene3DGeometry = IsUnifiedSceneRendererActive && (sceneUniqueGpuMeshes != null || hasPendingScene3DUpload || hasPendingScene3DMeshBatches);
                 bool hasMeshGeometry = vertexData != null && vertexData.Length > 0 && indices != null && indices.Length > 0;
                 bool hasSkeletonGeometry = isAvatarMode && (boneLinesVertexCount > 0 || jointPointsVertexCount > 0 || pendingSkeletonVertices != null);
                 if (!hasScene3DGeometry && !hasMeshGeometry && !hasSkeletonGeometry)
@@ -1097,6 +1255,7 @@ namespace AssetStudio.Avalonia
             originalMaterialPbrPayload = null;
             materialPbrMode = false;
             activePbrSurface = null;
+            ClearCachedSingleLivePbrTextures();
         }
 
         private bool HasPreviewTexture()
@@ -1104,7 +1263,8 @@ namespace AssetStudio.Avalonia
             return previewTextureId != 0
                 || previewTextureIds?.Any(id => id != 0) == true
                 || pbrBaseColorTextureId != 0
-                || materialPbrMode;
+                || materialPbrMode
+                || (isUnifiedAssetPreviewMode && sceneGpuTextureIds?.Any(id => id != 0) == true);
         }
 
         private void DeletePreviewTextures()
