@@ -12,7 +12,10 @@ namespace AssetStudio
     public enum ShaderPreviewTextureDimension { Texture2D = 2, Texture3D = 3, Cube = 4, Texture2DArray = 5 }
     public sealed record ShaderPreviewTextureBinding(string Name, int Slot, int SamplerSlot, ShaderPreviewTextureDimension Dimension);
     public sealed record ShaderPreviewStructuredBufferBinding(string Name, int Slot);
-    public sealed record ShaderPreviewSamplerBinding(int Slot, int Filter, int Wrap);
+    public sealed record ShaderPreviewSamplerBinding(int Slot, int Filter, int Wrap)
+    {
+        public bool Comparison { get; init; }
+    }
     public enum ShaderPreviewProgramKind { Pixel, Vertex, Geometry, Hull, Domain, Compute }
     public sealed record ShaderPreviewStage(byte[] Bytecode, ShaderPreviewBuffer[] Buffers, ShaderPreviewTextureBinding[] Textures)
     {

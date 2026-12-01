@@ -207,12 +207,14 @@ public partial class MainWindow
     private bool TryGetScene3DShaderMaterialKey(Scene3DRenderItem item, out int key)
     {
         key = 0;
-        if (item.MaterialPathId == 0)
+        if (item.MaterialPathId == 0 && item.GameObjectPathId == 0)
         {
             return false;
         }
 
-        var editKey = Scene3DEditKey.Create(item.MaterialSourceFileName, item.MaterialPathId);
+        var editKey = item.MaterialPathId != 0
+            ? Scene3DEditKey.Create(item.MaterialSourceFileName, item.MaterialPathId)
+            : Scene3DEditKey.Create($"renderer:{item.SourceFileName}:{item.MeshIndex}", item.GameObjectPathId);
         if (!_scene3DShaderMaterialKeys.TryGetValue(editKey, out key))
         {
             key = _scene3DShaderMaterialKeys.Count + 1;
@@ -238,7 +240,7 @@ public partial class MainWindow
                 if (TryGetScene3DShaderMaterialKey(item, out int materialKey) && !_scene3DShaderMaterialStates.ContainsKey(materialKey))
                 {
                     _scene3DShaderMaterialStates[materialKey] = Scene3DShaderAssetState.Pending;
-                    var state = await PrepareScene3DShaderMaterialAsync(worker, item, materialKey);
+                    var state = await PrepareScene3DShaderMaterialAsync(worker, request.Snapshot, item, materialKey);
                     if (generation != _scene3DShaderGeneration)
                     {
                         return;
@@ -273,27 +275,88 @@ public partial class MainWindow
         }
     }
 
-    private async Task<Scene3DShaderAssetState> PrepareScene3DShaderMaterialAsync(Scene3DShaderViewWorker worker, Scene3DRenderItem item, int materialKey)
+    private async Task<Material?> ResolveScene3DShaderMaterialAsync(Scene3DPreviewSnapshot snapshot, Scene3DRenderItem item)
+    {
+        if (item.MaterialPathId != 0)
+        {
+            var materialItem = await ResolveScene3DAssetItemAsync(item.MaterialSourceFileName, item.MaterialPathId, ClassIDType.Material, item.MaterialName);
+            return materialItem == null ? null : materialItem.Asset as Material ?? ResolveAssetForPreview(materialItem) as Material;
+        }
+
+        var goItem = await ResolveScene3DAssetItemAsync(item.SourceFileName, item.GameObjectPathId, ClassIDType.GameObject, item.Name);
+        var go = goItem == null ? null : goItem.Asset as GameObject ?? ResolveAssetForPreview(goItem) as GameObject;
+        if (go == null)
+        {
+            return null;
+        }
+
+        int slot = (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count ? Math.Max(0, snapshot.UniqueMeshes[item.MeshIndex].FirstSubMesh) : 0;
+        return await Task.Run(() =>
+        {
+            EnsureLocalHierarchyObjectsLoadedForFile(go.assetsFile);
+            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+            Renderer? renderer = (Renderer?)go.m_MeshRenderer ?? go.m_SkinnedMeshRenderer;
+            var materials = renderer?.m_Materials;
+            if (materials == null || materials.Length == 0)
+            {
+                return null;
+            }
+
+            var reference = materials[Math.Min(slot, materials.Length - 1)];
+            if (reference == null || reference.IsNull)
+            {
+                return null;
+            }
+
+            if (!reference.TryGet(out var material))
+            {
+                EnsureIndexedExternalSourcesLoaded(go.assetsFile);
+                reference.ResetCache();
+                reference.TryGet(out material);
+            }
+
+            return material;
+        });
+    }
+
+    private async Task<Scene3DShaderAssetState> PrepareScene3DShaderMaterialAsync(Scene3DShaderViewWorker worker, Scene3DPreviewSnapshot snapshot, Scene3DRenderItem item, int materialKey)
     {
         try
         {
-            var materialItem = await ResolveScene3DAssetItemAsync(item.MaterialSourceFileName, item.MaterialPathId, ClassIDType.Material, item.MaterialName);
-            if (materialItem == null)
+            var material = await ResolveScene3DShaderMaterialAsync(snapshot, item);
+            if (material == null)
             {
+                Logger.Warning($"Real shader view: material of '{item.Name}' could not be loaded.");
                 return Scene3DShaderAssetState.Unsupported;
             }
 
             var scene = await Task.Run(() =>
             {
-                var material = materialItem.Asset as Material ?? ResolveAssetForPreview(materialItem) as Material;
-                if (material == null || material.m_Shader == null || !material.m_Shader.TryGet(out var shader)
-                    || !ShaderPreviewService.UsesShaderPreview(shader.version))
+                if (material.m_Shader == null || !material.m_Shader.TryGet(out var shader))
                 {
+                    EnsureIndexedExternalSourcesLoaded(material.assetsFile);
+                    material.m_Shader?.ResetCache();
+                    if (material.m_Shader == null || !material.m_Shader.TryGet(out shader))
+                    {
+                        Logger.Warning($"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
+                        return null;
+                    }
+                }
+
+                if (!ShaderPreviewService.UsesShaderPreview(shader.version))
+                {
+                    Logger.Warning($"Real shader view: Unity {string.Join(".", shader.version)} shaders are not supported yet.");
                     return null;
                 }
 
-                var prepared = PrepareShaderScene(shader, material, CancellationToken.None);
-                return D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out _) ? prepared : null;
+                var prepared = PrepareScene3DShaderScene(shader, material);
+                if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
+                {
+                    Logger.Warning($"Real shader view: '{prepared.ShaderName}' on '{material.m_Name}' stays approximate because {reason}.");
+                    return null;
+                }
+
+                return prepared;
             });
             if (scene == null)
             {
@@ -359,6 +422,18 @@ public partial class MainWindow
             Logger.Warning($"Real shader mesh unavailable for '{item.Name}': {ex.Message}");
             return Scene3DShaderAssetState.Unsupported;
         }
+    }
+
+    private ShaderPreviewScene PrepareScene3DShaderScene(Shader shader, Material material)
+    {
+        if (!ShaderPreviewService.HasUniversalSubShader(shader))
+        {
+            return PrepareShaderScene(shader, material, CancellationToken.None);
+        }
+
+        using var evictionSuspension = assetsManager.LruCache.SuspendEviction();
+        return ShaderPreviewService.PrepareUniversal(shader, material, EnsureIndexedExternalSourcesLoaded,
+            ResolveSemanticRelationHandleForPreview, CancellationToken.None, sceneCameraTextures: true);
     }
 
     private void UpdateScene3DShaderStatus(int renderedCount)

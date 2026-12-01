@@ -37,11 +37,12 @@ void main()
 {
     vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     float depth = texture(uDepth, uv).r;
-    if (depth >= 1.0)
+    vec4 color = texture(uColor, uv);
+    if (depth >= 1.0 && color.a <= 0.002)
     {
         discard;
     }
-    fragColor = vec4(texture(uColor, uv).rgb, 1.0);
+    fragColor = vec4(color.rgb, 1.0);
     gl_FragDepth = depth;
 }";
 

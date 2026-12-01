@@ -403,6 +403,14 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         }
     }
 
+    internal void Destroy(nint resource)
+    {
+        if (resource != 0 && _resources.Remove(resource))
+        {
+            Release(resource);
+        }
+    }
+
     internal byte[] ReadPixels(nint source, nint staging, int format, int size) => ReadPixels(source, staging, format, size, size);
 
     internal byte[] ReadPixels(nint source, nint staging, int format, int width, int height)

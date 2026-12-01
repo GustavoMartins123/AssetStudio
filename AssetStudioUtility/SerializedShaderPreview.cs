@@ -38,17 +38,17 @@ namespace AssetStudio
             {
                 if (property.m_Type == SerializedPropertyType.Texture)
                 {
-                    _textureDefaults.Add(property.m_Name, property.m_DefTexture.m_DefaultName);
+                    _textureDefaults[property.m_Name] = property.m_DefTexture.m_DefaultName;
                 }
                 else
                 {
                     float[] value = property.m_DefValue;
-                    _values.Add(property.m_Name, property.m_Type switch
+                    _values[property.m_Name] = property.m_Type switch
                     {
                         SerializedPropertyType.Color or SerializedPropertyType.Vector => new NumericsVector4(value[0], value[1], value[2], value[3]),
                         SerializedPropertyType.Float or SerializedPropertyType.Range or SerializedPropertyType.Int => new NumericsVector4(value[0], 0, 0, 0),
                         _ => throw new NotSupportedException($"Unsupported type '{property.m_Type}' for shader property '{property.m_Name}'.")
-                    });
+                    };
                 }
                 foreach (string raw in property.m_Attributes)
                 {
@@ -86,6 +86,7 @@ namespace AssetStudio
             IReadOnlyList<ShaderPreviewTextureBinding> Textures, IReadOnlyList<ShaderPreviewStructuredBufferBinding> StructuredBuffers)
         {
             internal static readonly EmbeddedBindings Empty = new([], [], [], []);
+            internal IReadOnlyList<ShaderPreviewSamplerBinding> InlineSamplers { get; init; } = [];
         }
 
         private sealed record Pass(string PassName, string Mode, SerializedPass Source, IReadOnlyDictionary<int, string> Names,
@@ -129,7 +130,7 @@ namespace AssetStudio
 
             Variant[] Variants(SerializedProgram program, ShaderPreviewProgramKind kind)
             {
-                if (_shader.version[0] != 7000)
+                if (program.m_PlayerSubPrograms is not { Length: > 0 })
                     return program.m_SubPrograms.Where(sub => IsDirect3D11Stage(sub.m_GpuProgramType, kind))
                         .Select(sub => new Variant(sub.m_BlobIndex, sub.m_GpuProgramType, sub.m_ShaderHardwareTier,
                             sub.m_KeywordIndices.Select(index => ReadNameIndex(names, index)).ToArray(),
@@ -361,7 +362,8 @@ namespace AssetStudio
                 .Select(binding => ReadTextureBinding(NameOf(binding.m_NameIndex), binding.m_Index, binding.m_SamplerIndex, binding.m_Dim))
                 .Concat(embedded.Textures).Distinct().ToArray();
             var samplers = Parameters(sub?.m_Samplers, p => p.m_Samplers)
-                .Select(binding => ReadInlineSampler(binding.sampler, binding.bindPoint)).Distinct().ToArray();
+                .Select(binding => ReadInlineSampler(binding.sampler, binding.bindPoint))
+                .Concat(embedded.InlineSamplers).Distinct().ToArray();
             return new ShaderPreviewStage(bytecode.ToArray(), buffers.ToArray(), textures)
             {
                 StructuredBuffers = Parameters(sub?.m_BufferParams, p => p.m_BufferParams)
@@ -392,6 +394,13 @@ namespace AssetStudio
         private static EmbeddedBindings ReadPlayerBindings(BinaryReader reader)
         {
             int version = reader.ReadInt32();
+            if (version == 202012090)
+            {
+                var table = ReadBindingTable(reader);
+                if (reader.BaseStream.Position != reader.BaseStream.Length)
+                    throw new InvalidDataException("Unexpected data after player shader bindings.");
+                return table;
+            }
             if (version != 202609280)
                 throw new NotSupportedException($"Unsupported player shader parameter format {version}.");
             RequireEmpty("ungrouped constants");
@@ -466,6 +475,16 @@ namespace AssetStudio
         {
             // The extended program stores the rest of each layout and the per-program bindings after DXBC.
             ReadProgramChannels(reader);
+            var table = ReadBindingTable(reader);
+            if (reader.BaseStream.Position != reader.BaseStream.Length)
+            {
+                throw new InvalidDataException("The shader program contains extra binding data.");
+            }
+            return table;
+        }
+
+        private static EmbeddedBindings ReadBindingTable(BinaryReader reader)
+        {
             int groupCount = ReadCount(reader, 64);
             var layouts = new List<ConstantBufferLayout>(groupCount);
             for (int i = 0; i < groupCount; i++)
@@ -492,6 +511,7 @@ namespace AssetStudio
             var buffers = new List<(string Name, int Slot)>();
             var textures = new List<ShaderPreviewTextureBinding>();
             var structuredBuffers = new List<ShaderPreviewStructuredBufferBinding>();
+            var inlineSamplers = new List<ShaderPreviewSamplerBinding>();
             for (int i = 0; i < resourceCount; i++)
             {
                 string name = ReadString(reader);
@@ -507,18 +527,17 @@ namespace AssetStudio
                     case 1 when extra == 0:
                         buffers.Add((name, slot));
                         break;
-                    case 2 when extra == 0 && slot is >= 0 and < 128:
+                    case 2 when slot is >= 0 and < 128:
                         structuredBuffers.Add(new ShaderPreviewStructuredBufferBinding(name, slot));
+                        break;
+                    case 4 when name.Length == 0:
+                        inlineSamplers.Add(ReadInlineSampler((uint)extra, slot));
                         break;
                     default:
                         throw new NotSupportedException($"Unsupported embedded shader resource '{name}' (type {kind}, slot {slot}).");
                 }
             }
-            if (reader.BaseStream.Position != reader.BaseStream.Length)
-            {
-                throw new InvalidDataException("The shader program contains extra binding data.");
-            }
-            return new EmbeddedBindings(layouts, buffers, textures, structuredBuffers);
+            return new EmbeddedBindings(layouts, buffers, textures, structuredBuffers) { InlineSamplers = inlineSamplers };
         }
 
         private static ShaderPreviewTextureBinding ReadTextureBinding(string name, int slot, int sampler, int dimension)

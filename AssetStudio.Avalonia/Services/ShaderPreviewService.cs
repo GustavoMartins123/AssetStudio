@@ -90,6 +90,8 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewStereoLayout? StereoLayout { get; init; }
     internal TerrainPreviewMesh? TerrainMesh { get; init; }
     internal string? SampleFontName { get; init; }
+    internal bool UniversalPipeline { get; init; }
+    internal int RenderQueue { get; init; } = 2000;
 }
 
 internal sealed record ShaderPreviewTexture(
@@ -104,7 +106,7 @@ internal readonly record struct ShaderPreviewCamera(float Yaw, float Pitch, floa
     internal const float FieldOfView = 35 * MathF.PI / 180;
 }
 
-internal static class ShaderPreviewService
+internal static partial class ShaderPreviewService
 {
     internal const int RenderSize = 384;
     internal const int MaxDrawTargetSize = 2048;
@@ -232,8 +234,16 @@ internal static class ShaderPreviewService
             reader.Name == "Hidden/Internal-DeferredShading" ? BuiltInLightingPass.DeferredLighting : BuiltInLightingPass.None;
         var subShader = reader.SubShaders.FirstOrDefault(sub => IsBuiltIn(sub) &&
             (shadowFilter == null || sub.Tags.GetValueOrDefault("ShadowmapFilter") == shadowFilter) &&
-            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11))
-            ?? throw new NotSupportedException($"'{reader.Name}' has no D3D11 SubShader for the Built-in preview scene.");
+            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11));
+        if (subShader == null)
+        {
+            if (serialized && reader.SubShaders.Any(IsUniversal))
+            {
+                return PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures: false);
+            }
+
+            throw new NotSupportedException($"'{reader.Name}' has no D3D11 SubShader for the Built-in preview scene.");
+        }
         var geometry = lightingPass != BuiltInLightingPass.None ? ShaderPreviewGeometry.ScreenQuad :
             subShader.Tags.GetValueOrDefault("PreviewType", "sphere").ToLowerInvariant() switch
         {
@@ -952,7 +962,10 @@ internal static class ShaderPreviewService
             Dimension: ShaderPreviewTextureDimension.Texture3D);
     }
 
-    internal static ShaderPreviewTexture ReadTexture(Texture asset, ShaderPreviewTextureDimension dimension)
+    internal static ShaderPreviewTexture ReadTexture(Texture asset, ShaderPreviewTextureDimension dimension) =>
+        ReadTexture(asset, dimension, linearColorSpace: false);
+
+    internal static ShaderPreviewTexture ReadTexture(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace)
     {
         Texture2D texture = (asset, dimension) switch
         {
@@ -1028,6 +1041,18 @@ internal static class ShaderPreviewService
                 (data[i], data[i + 1], data[i + 2], data[i + 3]) = (data[i + 1], data[i + 2], data[i + 3], data[i]);
             }
         }
+        if (linearColorSpace && texture.m_ColorSpace == 1)
+        {
+            format = format switch
+            {
+                71 => 72,
+                77 => 78,
+                98 => 99,
+                28 => 29,
+                87 => 91,
+                _ => format
+            };
+        }
         return new ShaderPreviewTexture(width, height, mips, format, bytesPerBlock, blockCompressed, data,
             settings.m_FilterMode, settings.m_WrapMode, settings.m_Aniso, settings.m_MipBias, faces, Dimension: dimension);
     }
@@ -1072,6 +1097,12 @@ internal static class ShaderPreviewService
 
         NumericsMatrix4x4 ResolveMatrix(string name, int arraySize, int element)
         {
+            if (scene.UniversalPipeline)
+            {
+                return arraySize == 1 && draw.Matrices?.TryGetValue(name, out var universalMatrix) == true
+                    ? universalMatrix
+                    : ResolveUniversalMatrix(name, arraySize, view, projection);
+            }
             if (arraySize != 1)
             {
                 if (name == "unity_WorldToShadow" && arraySize == 4 && scene.LightingPass == BuiltInLightingPass.CollectShadows)
@@ -1141,6 +1172,21 @@ internal static class ShaderPreviewService
             if (draw.TryGetVector(name, arraySize, element, out var perDraw))
             {
                 return perDraw;
+            }
+            if (scene.UniversalPipeline)
+            {
+                if (arraySize != 1)
+                {
+                    return NumericsVector4.Zero;
+                }
+                if (scene.Values.TryGetValue(name, out var universalProperty))
+                {
+                    return universalProperty;
+                }
+                if (ResolveUniversalVector(name, scene, light, size, time) is { } universal)
+                {
+                    return universal;
+                }
             }
             if (TryVertexLight(name, arraySize, element, scene.Lights, view, out var vertexLight) ||
                 TryTerrainImposterLight(name, arraySize, element, scene.Lights, out vertexLight))
@@ -1285,6 +1331,7 @@ internal static class ShaderPreviewService
                 "unity_SpecCube0_ProbePosition" or "unity_SpecCube1_ProbePosition" => NumericsVector4.Zero,
                 "unity_SpecCube0_BoxMin" or "unity_SpecCube1_BoxMin" => new NumericsVector4(-1, -1, -1, 1),
                 "unity_SpecCube0_BoxMax" or "unity_SpecCube1_BoxMax" => new NumericsVector4(1, 1, 1, 1),
+                _ when scene.UniversalPipeline => NumericsVector4.Zero,
                 _ => throw MissingValue(name)
             };
         }

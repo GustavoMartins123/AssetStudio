@@ -35,6 +35,7 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
     private static readonly uint[] ParticleIndices = BuildParticleIndices();
 
     private readonly ShaderPreviewScene _scene;
+    private readonly int _frameFormat;
     private readonly D3D11PreviewDevice _device;
     private readonly BuiltInLightingPreview? _lighting;
     private readonly StereoCameraPreview? _stereo;
@@ -60,7 +61,7 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
     private readonly Dictionary<ShaderPreviewBuffer, nint> _constantBuffers = new();
     private readonly Dictionary<ShaderPreviewComputeKernel, nint> _computeShaders = new();
     private readonly Dictionary<ShaderPreviewComputeBuffer, (nint ShaderView, nint UnorderedView)> _computeBuffers = new();
-    private readonly Dictionary<(int Filter, int Wrap), nint> _inlineSamplers = new();
+    private readonly Dictionary<(int Filter, int Wrap, bool Comparison), nint> _inlineSamplers = new();
     private readonly Dictionary<(ShaderPreviewGeometry Geometry, NumericsVector4? Color), (nint Vertices, nint Indices, int Count)> _drawMeshes = new();
     private nint _billboardVertices;
     private nint _grabSampler;
@@ -79,6 +80,7 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
         }
 
         _scene = scene;
+        _frameFormat = scene.UniversalPipeline ? 29 : Rgba8;
         _device = new D3D11PreviewDevice();
         try
         {
@@ -100,13 +102,13 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
             const uint sampleCount = 4;
             if (_multisampled)
             {
-                _device.RequireMultisampling(Rgba8, sampleCount);
+                _device.RequireMultisampling(_frameFormat, sampleCount);
                 _device.RequireMultisampling(depthStencilFormat, sampleCount);
             }
             var frame = new TextureDesc
             {
                 Width = FrameSize, Height = FrameSize, MipLevels = 1, ArraySize = 1,
-                Format = Rgba8, SampleCount = _multisampled ? sampleCount : 1, BindFlags = BindRenderTarget
+                Format = _frameFormat, SampleCount = _multisampled ? sampleCount : 1, BindFlags = BindRenderTarget
             };
             if (!depthBlit)
             {
@@ -132,13 +134,13 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
                     input.SampleCount == 1 ? CreateSampler(_device, filterMode: 0, wrapMode: 1, anisotropy: 1, bias: 0) : 0);
                 _depthInputState = CreateDepth(_device, new ShaderPreviewState { ZTest = ShaderPreviewDepth.GEqual });
             }
-            frame.Format = Rgba8;
+            frame.Format = _frameFormat;
             frame.SampleCount = 1;
             frame.BindFlags = BindShaderResource;
             _colorCopy = frame;
             frame.BindFlags = 0;
             _resolved = _multisampled ? _device.CreateTexture(frame) : _target;
-            frame.Format = depthBlit ? R32Float : Rgba8;
+            frame.Format = depthBlit ? R32Float : _frameFormat;
             frame.Usage = 3; // staging
             frame.CpuAccess = 0x20000; // read
             _staging = _device.CreateTexture(frame);
@@ -289,7 +291,7 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
                     copy = (texture, _device.CreateShaderView(texture));
                     _grabs.Add(grab.TextureName, copy);
                 }
-                _device.CopyColor(_target, copy.Texture, Rgba8, _multisampled);
+                _device.CopyColor(_target, copy.Texture, _frameFormat, _multisampled);
                 capturedNames.Add(grab.TextureName);
                 if (_grabSampler == 0)
                 {
@@ -355,11 +357,11 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
         _device.ClearBindings();
         if (_multisampled)
         {
-            _device.CopyColor(_target, _resolved, Rgba8, multisampled: true);
+            _device.CopyColor(_target, _resolved, _frameFormat, multisampled: true);
         }
         token.ThrowIfCancellationRequested();
         var pixels = _scene.DepthBlitSamples != 0 ? ReadDepthImage(renderCamera.Distance) :
-            _device.ReadPixels(_resolved, _staging, Rgba8, FrameSize);
+            _device.ReadPixels(_resolved, _staging, _frameFormat, FrameSize);
         // The preview is already composited over its scene background.
         for (int alpha = 3; alpha < pixels.Length; alpha += 4)
         {
@@ -598,6 +600,10 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
                     ExposureHistogramPreview.BufferName when _scene.ImageEffect == ImageEffectPass.ExposureHistogram => _exposureHistogramView,
                     _ => 0
                 };
+                if (view == 0 && resource == null && _scene.UniversalPipeline && slots.Add(binding.Slot))
+                {
+                    continue;
+                }
                 if (view == 0 || (resource == null && binding.Slot != 0) || !slots.Add(binding.Slot))
                 {
                     throw new NotSupportedException($"Unsupported structured buffer '{binding.Name}'.");
@@ -667,14 +673,14 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
             }
             foreach (var binding in stage.InlineSamplers)
             {
-                if (!samplers.TryAdd(binding.Slot, (binding.Filter, binding.Wrap, 1, 0, false)))
+                if (!samplers.TryAdd(binding.Slot, (binding.Filter, binding.Wrap, 1, 0, binding.Comparison)))
                 {
                     throw new InvalidDataException($"Conflicting inline sampler at s{binding.Slot}.");
                 }
-                var settings = (binding.Filter, binding.Wrap);
+                var settings = (binding.Filter, binding.Wrap, binding.Comparison);
                 if (!_inlineSamplers.TryGetValue(settings, out nint sampler))
                 {
-                    sampler = CreateSampler(_device, binding.Filter, binding.Wrap, anisotropy: 1, bias: 0);
+                    sampler = CreateSampler(_device, binding.Filter, binding.Wrap, anisotropy: 1, bias: 0, comparison: binding.Comparison);
                     _inlineSamplers.Add(settings, sampler);
                 }
                 _device.SetSampler(sampler, binding.Slot, kind);
@@ -1229,7 +1235,7 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
                     })),
                     declareSampler => Array.Exists(stage.Textures, texture => texture.SamplerSlot == slot && flags ==
                         (_lighting?.Textures.TryGetValue(texture.Name, out var lightingTexture) == true && lightingTexture.Comparison ? 1u : 0u))
-                        || flags == 0 && Array.Exists(stage.InlineSamplers, sampler => sampler.Slot == slot),
+                        || Array.Exists(stage.InlineSamplers, sampler => sampler.Slot == slot && flags == (sampler.Comparison ? 1u : 0u)),
                     _ => ReadUInt(program, offset + 12) is var count && count is > 0 and <= 4096 &&
                          Array.Exists(stage.Buffers, buffer => buffer.Slot == slot && ((buffer.Size + 15) & ~15) >= count * 16)
                 };

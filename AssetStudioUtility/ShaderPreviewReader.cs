@@ -23,7 +23,7 @@ namespace AssetStudio
         public static bool SupportsVersion(int[] version) => version is [5, 3, ..] || SupportsSerializedVersion(version);
 
         private static bool SupportsSerializedVersion(int[] version) =>
-            version is [2017, 4, ..] or [2018, 2, ..] or [2019, 3, ..] or [2020, 3, ..] or [7000, 0, 0, ..];
+            version is [2017, 4, ..] or [2018, 2, ..] or [2019, 3, ..] or [2020, 3, ..] or [6000, 3, ..] or [7000, 0, 0, ..];
 
         public static ShaderPreviewReader Read(Shader shader)
         {
@@ -106,12 +106,12 @@ namespace AssetStudio
 
         internal static ShaderPreviewSamplerBinding ReadInlineSampler(uint encoded, int slot)
         {
-            // Point and Linear with Clamp on all three axes.
-            if (encoded is not (0x54 or 0x55) || slot is < 0 or >= 16)
+            // Point and Linear with Clamp on all three axes, optionally as a depth comparison sampler.
+            if ((encoded & ~0x100u) is not (0x54 or 0x55) || slot is < 0 or >= 16)
             {
                 throw new NotSupportedException($"Unsupported inline sampler 0x{encoded:X} at slot {slot}.");
             }
-            return new ShaderPreviewSamplerBinding(slot, Filter: (int)(encoded & 1), Wrap: 1);
+            return new ShaderPreviewSamplerBinding(slot, Filter: (int)(encoded & 1), Wrap: 1) { Comparison = (encoded & 0x100) != 0 };
         }
 
         protected static T[] MatchVariants<T>(IReadOnlyList<T> programs, Func<T, string[]> keywords,
