@@ -1234,7 +1234,7 @@ namespace AssetStudio
             return sb.ToString();
         }
 
-        private static bool CheckGpuProgramUsable(ShaderCompilerPlatform platform, ShaderGpuProgramType programType)
+        internal static bool CheckGpuProgramUsable(ShaderCompilerPlatform platform, ShaderGpuProgramType programType)
         {
             switch (platform)
             {
@@ -1275,6 +1275,21 @@ namespace AssetStudio
                         || programType == ShaderGpuProgramType.DX11HullSM50
                         || programType == ShaderGpuProgramType.DX11DomainSM50
                         || programType == ShaderGpuProgramType.RayTracing;
+                case ShaderCompilerPlatform.D3D12:
+                    return programType is ShaderGpuProgramType.DX12VertexSM40
+                        or ShaderGpuProgramType.DX12VertexSM50
+                        or ShaderGpuProgramType.DX12VertexSM60
+                        or ShaderGpuProgramType.DX12PixelSM40
+                        or ShaderGpuProgramType.DX12PixelSM50
+                        or ShaderGpuProgramType.DX12PixelSM60
+                        or ShaderGpuProgramType.DX12GeometrySM40
+                        or ShaderGpuProgramType.DX12GeometrySM50
+                        or ShaderGpuProgramType.DX12GeometrySM60
+                        or ShaderGpuProgramType.DX12HullSM50
+                        or ShaderGpuProgramType.DX12HullSM60
+                        or ShaderGpuProgramType.DX12DomainSM50
+                        or ShaderGpuProgramType.DX12DomainSM60
+                        or ShaderGpuProgramType.RayTracing;
                 case ShaderCompilerPlatform.GLES20:
                     return programType == ShaderGpuProgramType.GLES;
                 case ShaderCompilerPlatform.NaCl: //Obsolete
@@ -1359,6 +1374,8 @@ namespace AssetStudio
                     return "ps5";
                 case ShaderCompilerPlatform.PS5NGGC:
                     return "ps5_nggc";
+                case ShaderCompilerPlatform.D3D12:
+                    return "d3d12";
                 default:
                     return "unknown";
             }
@@ -1471,6 +1488,7 @@ namespace AssetStudio
     public class ShaderSubProgram
     {
         private int m_Version;
+        internal int Version => m_Version;
         public ShaderGpuProgramType m_ProgramType;
         public string[] m_Keywords;
         public string[]? m_LocalKeywords;
@@ -1628,23 +1646,33 @@ namespace AssetStudio
                     case ShaderGpuProgramType.DX11GeometrySM50:
                     case ShaderGpuProgramType.DX11HullSM50:
                     case ShaderGpuProgramType.DX11DomainSM50:
+                    case ShaderGpuProgramType.DX12VertexSM40:
+                    case ShaderGpuProgramType.DX12VertexSM50:
+                    case ShaderGpuProgramType.DX12VertexSM60:
+                    case ShaderGpuProgramType.DX12PixelSM40:
+                    case ShaderGpuProgramType.DX12PixelSM50:
+                    case ShaderGpuProgramType.DX12PixelSM60:
+                    case ShaderGpuProgramType.DX12GeometrySM40:
+                    case ShaderGpuProgramType.DX12GeometrySM50:
+                    case ShaderGpuProgramType.DX12GeometrySM60:
+                    case ShaderGpuProgramType.DX12HullSM50:
+                    case ShaderGpuProgramType.DX12HullSM60:
+                    case ShaderGpuProgramType.DX12DomainSM50:
+                    case ShaderGpuProgramType.DX12DomainSM60:
                         {
                             // Unity 7000.0.0a22 player program serialization.
                             if (m_Version == 202609280)
                             {
-                                var assembly = DxbcDisassembler.Disassemble(DxbcDisassembler.GetBytecode(m_ProgramCode));
+                                var bytecode = DxbcDisassembler.GetBytecode(m_ProgramCode);
+                                if (MultiIrShaderExtractor.DetectDxContainerFormat(bytecode) == ShaderIrFormat.Dxil)
+                                {
+                                    sb.Append("// shader disassembly not supported on DXIL");
+                                    break;
+                                }
+                                var assembly = DxbcDisassembler.Disassemble(bytecode);
                                 sb.Append(assembly.Replace("\\", "\\\\").Replace("\"", "\\\""));
                                 break;
                             }
-                            /*int start = 6;
-                            if (m_Version == 201509030) // 5.3
-                            {
-                                start = 5;
-                            }
-                            var buff = new byte[m_ProgramCode.Length - start];
-                            Buffer.BlockCopy(m_ProgramCode, start, buff, 0, buff.Length);
-                            var shaderBytecode = new ShaderBytecode(buff);
-                            sb.Append(shaderBytecode.Disassemble());*/
                             sb.Append("// shader disassembly not supported on DXBC");
                             break;
                         }
