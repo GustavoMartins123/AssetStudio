@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using AssetStudio.Avalonia.Services;
 using Xunit;
 using NMatrix = System.Numerics.Matrix4x4;
@@ -80,6 +82,139 @@ public sealed class Scene3DShaderViewTests
     public void SceneIndices_KeepTheSceneWindingThatDirect3DTreatsAsFront()
     {
         Assert.Equal(new uint[] { 0, 2, 1, 3, 4, 5 }, D3D11ShaderPreviewRenderer.ConvertSceneIndices(new[] { 0, 2, 1, 3, 4, 5, 6 }));
+    }
+
+    [Fact]
+    public void BuildSceneMeshVertices_PreservesTangentsVertexColorsAndSecondaryUvs()
+    {
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.m_Name = "AttrMesh";
+        mesh.m_VertexCount = 3;
+        mesh.m_Vertices = new[] { 1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f, 9f };
+        mesh.m_Normals = new[] { 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f };
+        mesh.m_Tangents = new[] { 0f, 0f, 1f, -1f, 0f, 1f, 0f, 1f, 1f, 0f, 0f, -1f };
+        mesh.m_Colors = new[] { 0.25f, 0.5f, 0.75f, 0.9f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0.5f };
+        mesh.m_UV0 = new[] { 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f };
+        mesh.m_UV1 = new[] { 0.7f, 0.8f, 0.9f, 1.0f, 0.2f, 0.3f };
+        mesh.m_Indices = new List<uint> { 0, 1, 2 };
+        var subMesh = (SubMesh)RuntimeHelpers.GetUninitializedObject(typeof(SubMesh));
+        subMesh.indexCount = 3;
+        subMesh.vertexCount = 3;
+        mesh.m_SubMeshes = new[] { subMesh };
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
+        typeof(Mesh).GetField("m_ProcessLock", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, new object());
+
+        var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh);
+
+        Assert.Equal(3, vertices.Length);
+        Assert.Equal(3, indices.Length);
+        Assert.Equal(new NVector4(1f, 2f, 3f, 1f), vertices[0].Position);
+        Assert.Equal(new NVector4(0f, 0f, 1f, -1f), vertices[0].Tangent);
+        Assert.Equal(new NVector4(0.25f, 0.5f, 0.75f, 0.9f), vertices[0].Color);
+        Assert.Equal(0.1f, vertices[0].Uv.X, 4);
+        Assert.Equal(0.2f, vertices[0].Uv.Y, 4);
+        Assert.Equal(0.7f, vertices[0].Uv1.X, 4);
+        Assert.Equal(0.8f, vertices[0].Uv1.Y, 4);
+    }
+
+    [Fact]
+    public void BuildSceneMeshVertices_RemapsAttributesWhenMultiSubMeshSliceIsCompacted()
+    {
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.m_VertexCount = 6;
+        mesh.m_Vertices = new float[]
+        {
+            0f, 0f, 0f,  1f, 0f, 0f,  0f, 1f, 0f,
+            10f, 2f, 3f, 11f, 2f, 3f, 10f, 3f, 3f
+        };
+        mesh.m_Normals = new float[]
+        {
+            0f, 0f, 1f,  0f, 0f, 1f,  0f, 0f, 1f,
+            0f, 0f, 1f,  0f, 0f, 1f,  0f, 0f, 1f
+        };
+        mesh.m_Tangents = new float[]
+        {
+            1f, 0f, 0f, 1f,  1f, 0f, 0f, 1f,  1f, 0f, 0f, 1f,
+            0f, 1f, 0f, -1f, 0f, 1f, 0f, -1f, 0f, 1f, 0f, -1f
+        };
+        mesh.m_Colors = new float[]
+        {
+            0.1f, 0.1f, 0.1f, 1f,  0.1f, 0.1f, 0.1f, 1f,  0.1f, 0.1f, 0.1f, 1f,
+            0.9f, 0.4f, 0.2f, 0.8f, 0.9f, 0.4f, 0.2f, 0.8f, 0.9f, 0.4f, 0.2f, 0.8f
+        };
+        mesh.m_UV0 = new float[]
+        {
+            0f, 0f, 0f, 0f, 0f, 0f,
+            0.25f, 0.75f, 0.5f, 0.75f, 0.25f, 0.95f
+        };
+        mesh.m_UV1 = new float[]
+        {
+            0f, 0f, 0f, 0f, 0f, 0f,
+            0.6f, 0.9f, 0.7f, 0.9f, 0.6f, 1.0f
+        };
+        mesh.m_Indices = new List<uint> { 0, 1, 2, 3, 4, 5 };
+        var sub0 = (SubMesh)RuntimeHelpers.GetUninitializedObject(typeof(SubMesh));
+        sub0.indexCount = 3;
+        sub0.vertexCount = 3;
+        var sub1 = (SubMesh)RuntimeHelpers.GetUninitializedObject(typeof(SubMesh));
+        sub1.indexCount = 3;
+        sub1.vertexCount = 3;
+        mesh.m_SubMeshes = new[] { sub0, sub1 };
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
+        typeof(Mesh).GetField("m_ProcessLock", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, new object());
+
+        var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh, firstSubMesh: 1, subMeshCount: 1);
+
+        Assert.Equal(3, vertices.Length);
+        Assert.Equal(3, indices.Length);
+        Assert.Equal(new NVector4(10f, 2f, 3f, 1f), vertices[0].Position);
+        Assert.Equal(new NVector4(0f, 1f, 0f, -1f), vertices[0].Tangent);
+        Assert.Equal(new NVector4(0.9f, 0.4f, 0.2f, 0.8f), vertices[0].Color);
+        Assert.Equal(0.6f, vertices[0].Uv1.X, 4);
+        Assert.Equal(0.9f, vertices[0].Uv1.Y, 4);
+    }
+
+    [Fact]
+    public void TransparentOverlayBlend_UsesPremultipliedAndAdditiveAlphaAndPromotesUnblendedPixels()
+    {
+        var alphaState = new ShaderPreviewState
+        {
+            Blend = true,
+            Source = ShaderPreviewBlend.SrcAlpha,
+            Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
+            SourceAlpha = ShaderPreviewBlend.SrcAlpha,
+            DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha
+        };
+        var adjustedAlpha = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(alphaState);
+        Assert.Equal(ShaderPreviewBlend.One, adjustedAlpha.SourceAlpha);
+        Assert.Equal(ShaderPreviewBlend.OneMinusSrcAlpha, adjustedAlpha.DestinationAlpha);
+
+        var additiveState = new ShaderPreviewState
+        {
+            Blend = true,
+            Source = ShaderPreviewBlend.SrcAlpha,
+            Destination = ShaderPreviewBlend.One,
+            SourceAlpha = ShaderPreviewBlend.SrcAlpha,
+            DestinationAlpha = ShaderPreviewBlend.One
+        };
+        var adjustedAdditive = D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(additiveState);
+        Assert.Equal(ShaderPreviewBlend.Zero, adjustedAdditive.SourceAlpha);
+        Assert.Equal(ShaderPreviewBlend.One, adjustedAdditive.DestinationAlpha);
+
+        var unblendedState = new ShaderPreviewState { Blend = false };
+        Assert.Equal(unblendedState, D3D11ShaderPreviewRenderer.AdjustTransparentOverlayBlend(unblendedState));
+
+        byte[] rgba =
+        {
+            10, 40, 80, 0,   // drawn pixel with depth < 1 and zero alpha -> promote to 255
+            20, 30, 40, 120, // already has alpha -> preserve
+            50, 60, 70, 0    // background depth == 1 -> leave untouched
+        };
+        float[] depth = { 0.4f, 0.5f, 1.0f };
+        D3D11ShaderPreviewRenderer.PromoteUnblendedTransparentAlpha(rgba, depth);
+        Assert.Equal(255, rgba[3]);
+        Assert.Equal(120, rgba[7]);
+        Assert.Equal(0, rgba[11]);
     }
 
     [Fact]

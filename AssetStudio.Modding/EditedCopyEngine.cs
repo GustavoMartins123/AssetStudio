@@ -179,7 +179,8 @@ public static class EditedCopyEngine
                     return BatchAssetEditor.WriteStandaloneBatchEditedCopy(stage.FullSource, operations, stage.StagedEdited);
                 }
 
-                var result = BatchAssetEditor.WriteBundleBatchEditedCopy(stage.StagedBackup, operations, stage.StagedEdited, stage.Compression);
+                // Pass fullSource so name/path/Block512Catalog decryption profiles match the original bundle path instead of the staged .bak copy.
+                var result = BatchAssetEditor.WriteBundleBatchEditedCopy(stage.FullSource, operations, stage.StagedEdited, stage.Compression);
                 if (!string.IsNullOrWhiteSpace(result.BundleRepackResult?.ReEncryptedProfileId))
                 {
                     stage.ReEncryptedProfileId = result.BundleRepackResult!.ReEncryptedProfileId;

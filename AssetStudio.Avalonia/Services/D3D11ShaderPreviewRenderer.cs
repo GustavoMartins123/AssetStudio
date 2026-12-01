@@ -1446,7 +1446,7 @@ internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
         offset <= data.Length - 4 ? BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]) : throw new EndOfStreamException("Truncated DXBC data.");
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct Vertex(NumericsVector4 Position, NumericsVector4 Normal, NumericsVector4 Tangent,
+    internal readonly record struct Vertex(NumericsVector4 Position, NumericsVector4 Normal, NumericsVector4 Tangent,
         NumericsVector4 Color, NumericsVector4 Uv, NumericsVector4 Uv1 = default, NumericsVector4 Uv2 = default,
         NumericsVector4 Uv3 = default);
 

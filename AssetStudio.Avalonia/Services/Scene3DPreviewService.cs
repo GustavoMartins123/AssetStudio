@@ -53,7 +53,18 @@ public static class Scene3DMeshGeometryBuilder
         float[]? positionOverride,
         float[]? normalOverride,
         bool deformedFrame)
+        => BuildFromMesh(mesh, firstSubMesh, subMeshCount, positionOverride, normalOverride, deformedFrame, out _);
+
+    internal static Scene3DMeshGeometryPayload BuildFromMesh(
+        Mesh? mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        float[]? positionOverride,
+        float[]? normalOverride,
+        bool deformedFrame,
+        out int[]? sourceVertexIndices)
     {
+        sourceVertexIndices = null;
         if (mesh == null)
         {
             return Scene3DMeshGeometryPayload.Empty;
@@ -162,7 +173,7 @@ public static class Scene3DMeshGeometryBuilder
         // This dramatically cuts VRAM and CPU staging size for static-batched Unity levels.
         if (subMeshCount > 0 && mesh.m_SubMeshes is { Length: > 1 } && indices.Length < vCount * 3)
         {
-            CompactInterleavedSubMesh(ref verts, indices);
+            sourceVertexIndices = CompactInterleavedSubMesh(ref verts, indices);
         }
 
         if ((!hasNormals || validNormalCount == 0) && indices.Length >= 3)
@@ -248,12 +259,12 @@ public static class Scene3DMeshGeometryBuilder
         };
     }
 
-    private static void CompactInterleavedSubMesh(ref float[] verts, int[] indices)
+    private static int[]? CompactInterleavedSubMesh(ref float[] verts, int[] indices)
     {
         int srcVertexCount = verts.Length / VertexFloatStride;
         if (srcVertexCount <= 0)
         {
-            return;
+            return null;
         }
 
         var remap = new int[srcVertexCount];
@@ -272,14 +283,16 @@ public static class Scene3DMeshGeometryBuilder
         // Only compact when it actually saves meaningful memory (at least 25% reduction).
         if (usedCount <= 0 || usedCount * 4 >= srcVertexCount * 3)
         {
-            return;
+            return null;
         }
 
         var compact = new float[usedCount * VertexFloatStride];
+        var sourceVertices = new int[usedCount];
         for (int s = 0; s < srcVertexCount; s++)
         {
             int dst = remap[s];
             if (dst < 0) continue;
+            sourceVertices[dst] = s;
             Array.Copy(verts, s * VertexFloatStride, compact, dst * VertexFloatStride, VertexFloatStride);
         }
 
@@ -289,6 +302,7 @@ public static class Scene3DMeshGeometryBuilder
         }
 
         verts = compact;
+        return sourceVertices;
     }
 
     private static int[] ExtractMeshSubMeshIndices(Mesh mesh, int firstSubMesh, int subMeshCount, int vertexCount)

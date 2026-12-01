@@ -16,7 +16,14 @@ public sealed record Scene3DAnimationChoice(string Name, int Index)
     public override string ToString() => Name;
 }
 
-public sealed record Scene3DAnimatedMeshFrame(int[] Indices, float[] Vertices);
+public sealed record Scene3DAnimatedMeshFrame(
+    int[] Indices,
+    float[] Vertices,
+    Mesh? SourceMesh = null,
+    int FirstSubMesh = 0,
+    int SubMeshCount = 0,
+    float[]? UnityPositions = null,
+    float[]? UnityNormals = null);
 
 public sealed record Scene3DAnimationFrame(
     IReadOnlyList<Scene3DLiveTransformOverride> Transforms,
@@ -582,7 +589,7 @@ internal sealed class Scene3DAnimationPlayback
     private readonly AnimationTrackSet _tracks;
     private readonly bool[] _animated;
     private readonly List<(int Node, string SourceFileName, long GameObjectPathId, bool IsActive)> _rigidTargets;
-    private readonly List<(Scene3DSkinBinding Binding, List<(int MeshIndex, int FirstSubMesh, int SubMeshCount, int[] Indices)> Slices)> _skins;
+    private readonly List<(Scene3DSkinBinding Binding, List<(int ItemIndex, int FirstSubMesh, int SubMeshCount, int[] Indices)> Slices)> _skins;
     private readonly Matrix4x4[] _world;
 
     private Scene3DAnimationPlayback(
@@ -661,6 +668,7 @@ internal sealed class Scene3DAnimationPlayback
                 continue;
             }
 
+            bool skinnedAnimated = false;
             if (go.m_SkinnedMeshRenderer is { } skinned && skinned.m_Mesh != null && skinned.m_Mesh.TryGet(out var skinnedMesh))
             {
                 var binding = Scene3DSkinBinding.Create(rig, node, skinned, skinnedMesh, restWorld[node]);
@@ -669,7 +677,7 @@ internal sealed class Scene3DAnimationPlayback
                     var slices = new List<(int, int, int, int[])>();
                     foreach (var item in items)
                     {
-                        if ((uint)item.MeshIndex >= (uint)snapshot.UniqueMeshes.Count || slices.Any(s => s.Item1 == item.MeshIndex))
+                        if ((uint)item.MeshIndex >= (uint)snapshot.UniqueMeshes.Count || slices.Any(s => s.Item1 == item.Index))
                         {
                             continue;
                         }
@@ -678,20 +686,19 @@ internal sealed class Scene3DAnimationPlayback
                         var rest = Scene3DMeshGeometryBuilder.BuildFromMesh(skinnedMesh, unique.FirstSubMesh, unique.SubMeshCount);
                         if (rest.IsValid)
                         {
-                            slices.Add((item.MeshIndex, unique.FirstSubMesh, unique.SubMeshCount, rest.Indices));
+                            slices.Add((item.Index, unique.FirstSubMesh, unique.SubMeshCount, rest.Indices));
                         }
                     }
 
                     if (slices.Count > 0)
                     {
                         skins.Add((binding, slices));
+                        skinnedAnimated = true;
                     }
                 }
-
-                continue;
             }
 
-            if (animated[node])
+            if (!skinnedAnimated && animated[node])
             {
                 rigid.Add((node, go.assetsFile?.fileName ?? items[0].SourceFileName, go.m_PathID, items[0].IsActive));
             }
@@ -735,12 +742,12 @@ internal sealed class Scene3DAnimationPlayback
         foreach (var (binding, slices) in _skins)
         {
             var (positions, normals) = binding.Skin(_world);
-            foreach (var (meshIndex, first, count, indices) in slices)
+            foreach (var (itemIndex, first, count, indices) in slices)
             {
                 var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(binding.Mesh, first, count, positions, normals, deformedFrame: true);
                 if (payload.InterleavedPosNormUv.Length > 0)
                 {
-                    meshes[meshIndex] = new Scene3DAnimatedMeshFrame(indices, payload.InterleavedPosNormUv);
+                    meshes[itemIndex] = new Scene3DAnimatedMeshFrame(indices, payload.InterleavedPosNormUv, binding.Mesh, first, count, positions, normals);
                 }
             }
         }

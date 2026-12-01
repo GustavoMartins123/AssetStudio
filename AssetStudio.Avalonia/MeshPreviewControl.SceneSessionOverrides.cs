@@ -18,6 +18,7 @@ namespace AssetStudio.Avalonia
         private Scene3DLiveTransformOverride[] activeSceneLiveTransformOverrides = Array.Empty<Scene3DLiveTransformOverride>();
         private readonly Dictionary<Scene3DEditKey, MaterialLivePreviewOverride> desiredSessionMaterialOverrides = new();
         private bool pendingSessionMaterialGpuSync;
+        private int sessionOverridesVersion;
         private readonly List<SessionMaterialSlot> sessionMaterialSlots = new();
         private SessionMaterialSlot[] sessionMaterialSlotsFrame = Array.Empty<SessionMaterialSlot>();
 
@@ -115,6 +116,7 @@ namespace AssetStudio.Avalonia
             {
                 desiredSessionMaterialOverrides[CreateSessionMaterialKey(liveOverride)] = liveOverride;
                 pendingSessionMaterialGpuSync = true;
+                sessionOverridesVersion++;
             }
 
             RequestNextFrameRendering();
@@ -129,6 +131,7 @@ namespace AssetStudio.Avalonia
                 if (removed)
                 {
                     pendingSessionMaterialGpuSync = true;
+                    sessionOverridesVersion++;
                 }
             }
 
@@ -146,6 +149,10 @@ namespace AssetStudio.Avalonia
                 changed = desiredSessionMaterialOverrides.Count > 0;
                 desiredSessionMaterialOverrides.Clear();
                 pendingSessionMaterialGpuSync = true;
+                if (changed)
+                {
+                    sessionOverridesVersion++;
+                }
             }
 
             if (changed)
@@ -163,6 +170,7 @@ namespace AssetStudio.Avalonia
             pendingSessionTextureGpuSync = true;
             desiredSessionMeshOverrides.Clear();
             pendingSessionMeshGpuSync = true;
+            sessionOverridesVersion++;
             ResetSceneAnimationLocked();
             pendingScene3DShaderFrame = null;
         }
@@ -215,6 +223,7 @@ namespace AssetStudio.Avalonia
             {
                 desiredSessionTextureOverrides[key] = new SessionTextureRequest(textureIndices, payload);
                 pendingSessionTextureGpuSync = true;
+                sessionOverridesVersion++;
             }
 
             RequestNextFrameRendering();
@@ -227,6 +236,10 @@ namespace AssetStudio.Avalonia
             {
                 removed = desiredSessionTextureOverrides.Remove(key);
                 pendingSessionTextureGpuSync |= removed;
+                if (removed)
+                {
+                    sessionOverridesVersion++;
+                }
             }
 
             if (removed)
@@ -242,6 +255,7 @@ namespace AssetStudio.Avalonia
             {
                 desiredSessionMeshOverrides[key] = payloadsByMeshIndex;
                 pendingSessionMeshGpuSync = true;
+                sessionOverridesVersion++;
             }
 
             RequestNextFrameRendering();
@@ -254,6 +268,10 @@ namespace AssetStudio.Avalonia
             {
                 removed = desiredSessionMeshOverrides.Remove(key);
                 pendingSessionMeshGpuSync |= removed;
+                if (removed)
+                {
+                    sessionOverridesVersion++;
+                }
             }
 
             if (removed)
@@ -266,6 +284,10 @@ namespace AssetStudio.Avalonia
         {
             lock (scene3DUploadLock)
             {
+                if (desiredSessionTextureOverrides.Count > 0 || desiredSessionMeshOverrides.Count > 0)
+                {
+                    sessionOverridesVersion++;
+                }
                 desiredSessionTextureOverrides.Clear();
                 pendingSessionTextureGpuSync = true;
                 desiredSessionMeshOverrides.Clear();
@@ -273,6 +295,54 @@ namespace AssetStudio.Avalonia
             }
 
             RequestNextFrameRendering();
+        }
+
+        private void SnapshotSceneShaderSessionOverridesLocked(
+            out int version,
+            out MaterialLivePreviewOverride? liveMaterial,
+            out HashSet<Scene3DEditKey>? materialKeys,
+            out HashSet<int>? textureIndices,
+            out Dictionary<int, Scene3DMeshGeometryPayload>? meshOverrides)
+        {
+            version = sessionOverridesVersion;
+            liveMaterial = activeSceneLiveMaterialOverride;
+            materialKeys = desiredSessionMaterialOverrides.Count > 0
+                ? new HashSet<Scene3DEditKey>(desiredSessionMaterialOverrides.Keys)
+                : null;
+            if (desiredSessionTextureOverrides.Count > 0)
+            {
+                textureIndices = new HashSet<int>();
+                foreach (var req in desiredSessionTextureOverrides.Values)
+                {
+                    foreach (int idx in req.TextureIndices)
+                    {
+                        textureIndices.Add(idx);
+                    }
+                }
+            }
+            else
+            {
+                textureIndices = null;
+            }
+
+            if (desiredSessionMeshOverrides.Count > 0)
+            {
+                meshOverrides = new Dictionary<int, Scene3DMeshGeometryPayload>();
+                foreach (var map in desiredSessionMeshOverrides.Values)
+                {
+                    foreach (var (meshIdx, payload) in map)
+                    {
+                        if (payload != null && payload.IsValid)
+                        {
+                            meshOverrides[meshIdx] = payload;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                meshOverrides = null;
+            }
         }
 
         private void SyncSessionTextureGpuOverrides()

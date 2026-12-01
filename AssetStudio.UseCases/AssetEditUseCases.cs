@@ -181,7 +181,7 @@ public static class AssetEditUseCases
             {
                 if (stage.IsBundle)
                 {
-                    var repack = BundleTextAssetEditor.WriteRepackedCopy(stage.StagedBackup, stage.SerializedEntryName, plan.Target.PathId, replacementBytes, stage.StagedEdited, stage.Compression);
+                    var repack = BundleTextAssetEditor.WriteRepackedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, replacementBytes, stage.StagedEdited, stage.Compression);
                     if (!string.IsNullOrWhiteSpace(repack.ReEncryptedProfileId))
                     {
                         stage.ReEncryptedProfileId = repack.ReEncryptedProfileId;
@@ -230,7 +230,7 @@ public static class AssetEditUseCases
         var outcome = EditedCopyEngine.Execute(
             plan,
             stage => stage.IsBundle
-                ? Texture2DEditor.WriteBundleEditedCopy(stage.StagedBackup, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
+                ? Texture2DEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
                 : Texture2DEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
             cancellationToken);
 
@@ -278,12 +278,12 @@ public static class AssetEditUseCases
                 var tree = externalTypeTree;
                 if (tree == null && !string.IsNullOrWhiteSpace(externalTypeTreeSchemaPath))
                 {
-                    tree = TypeTreeSchemaUseCases.ResolveObjectTypeTree(stage.StagedBackup, externalTypeTreeSchemaPath, plan.Target.SerializedEntryName, plan.Target.PathId);
+                    tree = TypeTreeSchemaUseCases.ResolveObjectTypeTree(stage.IsBundle ? stage.FullSource : stage.StagedBackup, externalTypeTreeSchemaPath, plan.Target.SerializedEntryName, plan.Target.PathId);
                 }
 
                 if (stage.IsBundle)
                 {
-                    MonoBehaviourFieldEditor.WriteBundleEditedCopy(stage.StagedBackup, stage.SerializedEntryName, plan.Target.PathId, patches, stage.StagedEdited, stage.Compression, tree);
+                    MonoBehaviourFieldEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, patches, stage.StagedEdited, stage.Compression, tree);
                 }
                 else
                 {
@@ -329,7 +329,7 @@ public static class AssetEditUseCases
         var outcome = EditedCopyEngine.Execute(
             plan,
             stage => stage.IsBundle
-                ? MeshEditor.WriteBundleEditedCopy(stage.StagedBackup, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
+                ? MeshEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
                 : MeshEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
             cancellationToken);
 
@@ -363,7 +363,7 @@ public static class AssetEditUseCases
         var outcome = EditedCopyEngine.Execute(
             plan,
             stage => stage.IsBundle
-                ? MaterialEditor.WriteBundleEditedCopy(stage.StagedBackup, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
+                ? MaterialEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
                 : MaterialEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
             cancellationToken);
 
@@ -412,7 +412,7 @@ public static class AssetEditUseCases
         var outcome = EditedCopyEngine.Execute(
             plan,
             stage => stage.IsBundle
-                ? AudioClipEditor.WriteBundleEditedCopy(stage.StagedBackup, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
+                ? AudioClipEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
                 : AudioClipEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
             cancellationToken);
 
@@ -462,7 +462,7 @@ public static class AssetEditUseCases
         var outcome = EditedCopyEngine.Execute(
             plan,
             stage => stage.IsBundle
-                ? AnimationClipEditor.WriteBundleEditedCopy(stage.StagedBackup, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
+                ? AnimationClipEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
                 : AnimationClipEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
             cancellationToken);
 

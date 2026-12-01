@@ -2209,7 +2209,7 @@ void main()
             SyncSessionTextureGpuOverrides();
             SyncSessionMeshGpuOverrides();
             SyncSceneAnimationMeshGpu();
-            var gpuMeshes = ApplySceneAnimationMeshes(ApplySessionMeshOverrides(sceneUniqueGpuMeshes));
+            var gpuMeshes = ApplySceneAnimationMeshes(ApplySessionMeshOverrides(sceneUniqueGpuMeshes), out var animatedItemMeshIndices);
             var snapshot = activeSceneSnapshot;
             var vm = activeSceneViewModel;
             bool isUnifiedSingle = isUnifiedAssetPreviewMode && !isScene3DMode;
@@ -2246,7 +2246,8 @@ void main()
             ViewFrustum? frustum = (!isUnifiedSingle && vm!.EnableFrustumCulling)
                 ? ViewFrustum.FromViewProjection(sysViewProj)
                 : null;
-            var sceneShaderHandled = isUnifiedSingle ? null : CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos);
+            var sceneShaderFrame = isUnifiedSingle ? null : CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos);
+            var sceneShaderHandled = sceneShaderFrame?.RenderedItemIndices;
 
             foreach (var list in sceneOpaqueCullableBuckets.Values) list.Clear();
             foreach (var list in sceneOpaqueDoubleSidedBuckets.Values) list.Clear();
@@ -2348,7 +2349,11 @@ void main()
                 var item = sceneFrustumVisibleScratch[i];
                 var transformOverride = transformOverrides.Length > 0 ? FindTransformOverrideForItem(item, transformOverrides) : null;
                 bool hasTransformOverride = transformOverride != null;
-                if (runOcclusion && !hasTransformOverride && sceneOcclusionCuller.IsOccluded(item, enableSmallFeatureCulling: true))
+                int effectiveMeshIdx = animatedItemMeshIndices != null && animatedItemMeshIndices.TryGetValue(item.Index, out int animMeshIdx)
+                    ? animMeshIdx
+                    : item.MeshIndex;
+                bool hasAnimatedMesh = effectiveMeshIdx != item.MeshIndex;
+                if (runOcclusion && !hasTransformOverride && !hasAnimatedMesh && sceneOcclusionCuller.IsOccluded(item, enableSmallFeatureCulling: true))
                 {
                     culledOcclusion++;
                     continue;
@@ -2431,7 +2436,7 @@ void main()
                 }
 
                 var bucketKey = new SceneBatchKey(
-                    MeshIndex: item.MeshIndex,
+                    MeshIndex: effectiveMeshIdx,
                     TexIndex: effectiveTexIdx,
                     NormalTexIndex: effectiveNormalIdx,
                     MaskTexIndex: effectiveMaskIdx,
@@ -2506,11 +2511,16 @@ void main()
                 }, DispatcherPriority.Background);
             }
 
-            if (visibleTotal == 0)
+            if (visibleTotal == 0 && sceneShaderFrame == null)
             {
                 return;
             }
 
+            var glView = ToOpenTkMatrix(sysView);
+            var glProj = ToOpenTkMatrix(sysProj);
+
+            if (visibleTotal > 0)
+            {
             // Pack ALL visible instance matrices + tints + UV scale/offset into a single contiguous buffer -> 1 GPU upload!
             int requiredFloats = visibleTotal * InstanceFloatStride;
             if (sceneInstanceScratch.Length < requiredFloats)
@@ -2549,8 +2559,6 @@ void main()
 
             GL.UseProgram(activeProgram);
 
-            var glView = ToOpenTkMatrix(sysView);
-            var glProj = ToOpenTkMatrix(sysProj);
             Scene3DDisplayMode primaryDisplayMode = isUnifiedSingle && wireFrameMode == 1
                 ? Scene3DDisplayMode.Wireframe
                 : _scene3DDisplayMode;
@@ -2882,6 +2890,12 @@ void main()
                         GL.Disable(EnableCap.PolygonOffsetFill);
                     }
                 }
+            }
+            }
+
+            if (!isUnifiedSingle && sceneShaderFrame != null)
+            {
+                CompositeScene3DShaderTransparentFrame(sceneShaderFrame);
             }
 
             // 4) Selection highlight wireframe bounding box for currently picked 3D object

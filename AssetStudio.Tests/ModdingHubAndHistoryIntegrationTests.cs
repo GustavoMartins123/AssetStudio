@@ -334,6 +334,91 @@ public sealed class ModdingHubAndHistoryIntegrationTests
     }
 
     [Fact]
+    public void FileNamePatternEncryptedBundle_SucceedsInSingleAndBatchEdits()
+    {
+        using var temp = new TempDir("as-enc-pattern-");
+        var store = new ModHistoryStore(Path.Combine(temp.Path, "pattern-history.json"));
+
+        // Matches only *.bundle (must NOT match the staged .bak copy).
+        var profile = new DecryptionProfile
+        {
+            Id = "test-pattern-aes256-cbc-" + Guid.NewGuid().ToString("N")[..8],
+            Enabled = true,
+            Algorithm = "aes-cbc",
+            KeyHex = "102132435465768798A9BACBDCEDFE0F102132435465768798A9BACBDCEDFE0F",
+            IvHex = "0102030405060708090A0B0C0D0E0F10",
+            Padding = "pkcs7",
+            FileNamePattern = "*.bundle",
+            ValidateUnityHeader = true
+        };
+
+        byte[] plainBundleBytes = File.ReadAllBytes(FixtureBundlePath);
+        string encryptedSource = Path.Combine(temp.Path, "pattern_fixture.bundle");
+        Assert.True(
+            SymmetricBundleEncryptor.TryEncrypt(
+                plainBundleBytes,
+                profile,
+                encryptedSource,
+                ReadOnlySpan<byte>.Empty,
+                out byte[] encryptedBytes,
+                out string? encErr),
+            encErr);
+        File.WriteAllBytes(encryptedSource, encryptedBytes);
+
+        string replacementPath = Path.Combine(temp.Path, "pattern_replacement.txt");
+        const string singlePayload = "Single edit matched original bundle name";
+        const string batchPayload = "Batch edit matched original bundle name";
+        File.WriteAllText(replacementPath, singlePayload, new UTF8Encoding(false));
+
+        DecryptionHelper.RegisterProfile(profile);
+        try
+        {
+            var singleResult = AssetEditUseCases.CreateVerifiedTextAssetEditedCopy(
+                encryptedSource,
+                Fixture60003Entry,
+                Fixture60003TextAssetPathId,
+                replacementPath,
+                Path.Combine(temp.Path, "single_out"),
+                compression: UnityFsCompressionMode.Lz4HC,
+                historyStore: store,
+                projectRoot: temp.Path,
+                assetName: "pattern_single");
+
+            Assert.Equal(profile.Id, singleResult.ReEncryptedProfileId);
+            Assert.True(File.Exists(singleResult.EditedFilePath));
+
+            var batchOut = Path.Combine(temp.Path, "batch_out");
+            var batchResult = AssetEditUseCases.EditBatch(
+                new EditedCopyTarget
+                {
+                    SourceFilePath = encryptedSource,
+                    ExactOutputDirectory = batchOut,
+                    TreatAsBundle = true,
+                    Compression = UnityFsCompressionMode.Lz4HC,
+                    HistoryStore = store,
+                    ProjectRoot = temp.Path
+                },
+                new BatchEditOperation[]
+                {
+                    new BatchTextAssetEdit(Fixture60003Entry, Fixture60003TextAssetPathId, Encoding.UTF8.GetBytes(batchPayload))
+                });
+
+            Assert.Equal(profile.Id, batchResult.ReEncryptedProfileId);
+            Assert.True(File.Exists(batchResult.EditedFilePath));
+
+            using var am = new AssetsManager();
+            am.LoadFiles(batchResult.EditedFilePath);
+            var sf = Assert.Single(am.assetsFileList);
+            var editedText = sf.Objects.OfType<TextAsset>().Single(t => t.m_PathID == Fixture60003TextAssetPathId);
+            Assert.Equal(batchPayload, Encoding.UTF8.GetString(editedText.m_Script));
+        }
+        finally
+        {
+            DecryptionHelper.RemoveProfile(profile.Id);
+        }
+    }
+
+    [Fact]
     public void Cli_ModHistoryVerifyJson_AndEncryptedEdit_TrackFullLifecycleWithIsolatedDataDir()
     {
         using var temp = new TempDir("as-cli-modhist-");

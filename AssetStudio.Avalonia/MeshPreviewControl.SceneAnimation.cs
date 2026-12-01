@@ -10,6 +10,7 @@ namespace AssetStudio.Avalonia
     {
         private Scene3DLiveTransformOverride[] activeSceneAnimationTransformOverrides = Array.Empty<Scene3DLiveTransformOverride>();
         private IReadOnlyDictionary<int, Scene3DAnimatedMeshFrame> desiredSceneAnimationMeshes = new Dictionary<int, Scene3DAnimatedMeshFrame>();
+        private int sceneAnimationMeshVersion;
         private bool pendingSceneAnimationMeshSync;
         private readonly Dictionary<int, SceneAnimationMeshSlot> sceneAnimationMeshSlots = new();
 
@@ -33,6 +34,10 @@ namespace AssetStudio.Avalonia
                 activeSceneAnimationTransformOverrides = frame.Transforms.Count == 0
                     ? Array.Empty<Scene3DLiveTransformOverride>()
                     : new List<Scene3DLiveTransformOverride>(frame.Transforms).ToArray();
+                if (frame.Meshes.Count > 0 || desiredSceneAnimationMeshes.Count > 0)
+                {
+                    sceneAnimationMeshVersion++;
+                }
                 desiredSceneAnimationMeshes = frame.Meshes;
                 pendingSceneAnimationMeshSync = true;
             }
@@ -45,11 +50,21 @@ namespace AssetStudio.Avalonia
             lock (scene3DUploadLock)
             {
                 activeSceneAnimationTransformOverrides = Array.Empty<Scene3DLiveTransformOverride>();
+                if (desiredSceneAnimationMeshes.Count > 0)
+                {
+                    sceneAnimationMeshVersion++;
+                }
                 desiredSceneAnimationMeshes = new Dictionary<int, Scene3DAnimatedMeshFrame>();
                 pendingSceneAnimationMeshSync = true;
             }
 
             RequestNextFrameRendering();
+        }
+
+        private void SnapshotSceneAnimationMeshesLocked(out int version, out IReadOnlyDictionary<int, Scene3DAnimatedMeshFrame> meshes)
+        {
+            version = sceneAnimationMeshVersion;
+            meshes = desiredSceneAnimationMeshes;
         }
 
         private Scene3DLiveTransformOverride[] EffectiveSceneTransformOverridesLocked()
@@ -75,6 +90,10 @@ namespace AssetStudio.Avalonia
         private void ResetSceneAnimationLocked()
         {
             activeSceneAnimationTransformOverrides = Array.Empty<Scene3DLiveTransformOverride>();
+            if (desiredSceneAnimationMeshes.Count > 0)
+            {
+                sceneAnimationMeshVersion++;
+            }
             desiredSceneAnimationMeshes = new Dictionary<int, Scene3DAnimatedMeshFrame>();
             pendingSceneAnimationMeshSync = true;
         }
@@ -101,27 +120,27 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
-            foreach (var meshIndex in new List<int>(sceneAnimationMeshSlots.Keys))
+            foreach (var itemIndex in new List<int>(sceneAnimationMeshSlots.Keys))
             {
-                var slot = sceneAnimationMeshSlots[meshIndex];
-                if (!desired.TryGetValue(meshIndex, out var frame) || !ReferenceEquals(frame.Indices, slot.Frame.Indices)
+                var slot = sceneAnimationMeshSlots[itemIndex];
+                if (!desired.TryGetValue(itemIndex, out var frame) || !ReferenceEquals(frame.Indices, slot.Frame.Indices)
                     || frame.Vertices.Length != slot.Frame.Vertices.Length)
                 {
                     DeleteSceneGpuMesh(slot.Mesh);
-                    sceneAnimationMeshSlots.Remove(meshIndex);
+                    sceneAnimationMeshSlots.Remove(itemIndex);
                 }
             }
 
-            foreach (var (meshIndex, frame) in desired)
+            foreach (var (itemIndex, frame) in desired)
             {
                 if (frame.Vertices.Length < SceneVertexFloatStride * 3 || frame.Indices.Length < 3)
                 {
                     continue;
                 }
 
-                if (!sceneAnimationMeshSlots.TryGetValue(meshIndex, out var slot))
+                if (!sceneAnimationMeshSlots.TryGetValue(itemIndex, out var slot))
                 {
-                    sceneAnimationMeshSlots[meshIndex] = new SceneAnimationMeshSlot(CreateSceneGpuMesh(frame.Vertices, frame.Indices), frame);
+                    sceneAnimationMeshSlots[itemIndex] = new SceneAnimationMeshSlot(CreateSceneGpuMesh(frame.Vertices, frame.Indices), frame);
                     continue;
                 }
 
@@ -137,20 +156,23 @@ namespace AssetStudio.Avalonia
             GL.BindVertexArray(0);
         }
 
-        private SceneUniqueGpuMesh[]? ApplySceneAnimationMeshes(SceneUniqueGpuMesh[]? gpuMeshes)
+        private SceneUniqueGpuMesh[]? ApplySceneAnimationMeshes(SceneUniqueGpuMesh[]? gpuMeshes, out Dictionary<int, int>? animatedItemMeshIndices)
         {
             if (sceneAnimationMeshSlots.Count == 0 || gpuMeshes == null)
             {
+                animatedItemMeshIndices = null;
                 return gpuMeshes;
             }
 
-            var effective = (SceneUniqueGpuMesh[])gpuMeshes.Clone();
-            foreach (var (meshIndex, slot) in sceneAnimationMeshSlots)
+            var effective = new SceneUniqueGpuMesh[gpuMeshes.Length + sceneAnimationMeshSlots.Count];
+            Array.Copy(gpuMeshes, effective, gpuMeshes.Length);
+            animatedItemMeshIndices = new Dictionary<int, int>(sceneAnimationMeshSlots.Count);
+            int nextIndex = gpuMeshes.Length;
+            foreach (var (itemIndex, slot) in sceneAnimationMeshSlots)
             {
-                if ((uint)meshIndex < (uint)effective.Length && effective[meshIndex] != null)
-                {
-                    effective[meshIndex] = slot.Mesh;
-                }
+                effective[nextIndex] = slot.Mesh;
+                animatedItemMeshIndices[itemIndex] = nextIndex;
+                nextIndex++;
             }
 
             return effective;

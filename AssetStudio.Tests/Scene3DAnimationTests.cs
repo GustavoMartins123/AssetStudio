@@ -98,6 +98,90 @@ public sealed class Scene3DAnimationTests
     }
 
     [Fact]
+    public void Playback_MovesSkinnedRendererRigidlyWhenOnlyRendererTransformAnimates()
+    {
+        var sf = CreateSerializedFile("anim_skin_rigid.assets");
+        var rootGo = CreateGameObject(sf, 10, "Character", out var rootTr, null);
+        CreateGameObject(sf, 20, "StaticBone", out var boneTr, rootTr);
+        var bodyGo = CreateGameObject(sf, 30, "Body", out _, rootTr);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        var renderer = (SkinnedMeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SkinnedMeshRenderer));
+        renderer.assetsFile = sf;
+        renderer.m_PathID = 501;
+        renderer.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, sf);
+        renderer.m_Bones = new[] { new PPtr<Transform>(0, boneTr.m_PathID, sf) };
+        bodyGo.m_SkinnedMeshRenderer = renderer;
+
+        // Animate only the SkinnedMeshRenderer's own node (bone stays static).
+        var clip = CreateClip(sf, 903, "SlideBody", CreatePositionCurve("Body", (0f, new Vector3(0, 0, 0)), (1f, new Vector3(4, 0, 0))));
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            UniqueMeshes = new[] { new Scene3DUniqueMesh { MeshIndex = 0, Name = "Body" } },
+            Items = new[] { CreateItem(0, bodyGo, meshIndex: 0) }
+        };
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(rootTr), clip, null, snapshot, out string reason);
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+
+        var frame = playback!.Evaluate(0.5f);
+        Assert.Empty(frame.Meshes);
+        var moved = Assert.Single(frame.Transforms);
+        Assert.Equal(30, moved.GameObjectPathId);
+        Assert.Equal(-2f, moved.WorldMatrix.Translation.X, 4);
+    }
+
+    [Fact]
+    public void Playback_IsolatesSkinnedDeformationByItemIndexWhenInstancesShareMesh()
+    {
+        var sf = CreateSerializedFile("anim_skin_shared.assets");
+        var charA = CreateGameObject(sf, 10, "CharA", out var rootA, null);
+        CreateGameObject(sf, 20, "Hips", out var hipsA, rootA);
+        var bodyA = CreateGameObject(sf, 30, "Body", out _, rootA);
+
+        var charB = CreateGameObject(sf, 110, "CharB", out var rootB, null);
+        CreateGameObject(sf, 120, "Hips", out var hipsB, rootB);
+        var bodyB = CreateGameObject(sf, 130, "Body", out _, rootB);
+
+        var sharedMesh = CreateSkinnedTriangle(sf, 500);
+        var rendererA = (SkinnedMeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SkinnedMeshRenderer));
+        rendererA.assetsFile = sf;
+        rendererA.m_PathID = 501;
+        rendererA.m_Mesh = new PPtr<Mesh>(0, sharedMesh.m_PathID, sf);
+        rendererA.m_Bones = new[] { new PPtr<Transform>(0, hipsA.m_PathID, sf) };
+        bodyA.m_SkinnedMeshRenderer = rendererA;
+
+        var rendererB = (SkinnedMeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SkinnedMeshRenderer));
+        rendererB.assetsFile = sf;
+        rendererB.m_PathID = 502;
+        rendererB.m_Mesh = new PPtr<Mesh>(0, sharedMesh.m_PathID, sf);
+        rendererB.m_Bones = new[] { new PPtr<Transform>(0, hipsB.m_PathID, sf) };
+        bodyB.m_SkinnedMeshRenderer = rendererB;
+
+        var clip = CreateClip(sf, 904, "LiftA", CreatePositionCurve("Hips", (0f, new Vector3(0, 0, 0)), (1f, new Vector3(0, 3, 0))));
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            UniqueMeshes = new[] { new Scene3DUniqueMesh { MeshIndex = 0, Name = "SharedBody" } },
+            Items = new[]
+            {
+                CreateItem(0, bodyA, meshIndex: 0),
+                CreateItem(1, bodyB, meshIndex: 0)
+            }
+        };
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(rootA), clip, null, snapshot, out string reason);
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+
+        var frame = playback!.Evaluate(1f);
+        var entry = Assert.Single(frame.Meshes);
+        Assert.Equal(0, entry.Key);
+        Assert.False(frame.Meshes.ContainsKey(1));
+        Assert.Same(sharedMesh, entry.Value.SourceMesh);
+        Assert.NotNull(entry.Value.UnityPositions);
+    }
+
+    [Fact]
     public void TrackSet_SamplesBetweenKeysAndHoldsEnds()
     {
         var tracks = new AnimationTrackSet();
