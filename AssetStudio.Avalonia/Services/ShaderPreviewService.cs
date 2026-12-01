@@ -105,7 +105,10 @@ internal sealed record ShaderPreviewScene(
 internal sealed record ShaderPreviewTexture(
     int Width, int Height, int MipCount, PreviewTextureFormat Format, int BytesPerBlock, bool BlockCompressed, byte[] Pixels,
     int Filter, int Wrap, int Anisotropy, float MipBias, int ArraySize = 1, bool Comparison = false, int VolumeDepth = 0,
-    ShaderPreviewTextureDimension Dimension = ShaderPreviewTextureDimension.Texture2D, bool Srgb = false);
+    ShaderPreviewTextureDimension Dimension = ShaderPreviewTextureDimension.Texture2D, bool Srgb = false)
+{
+    internal string? AssetCacheKey { get; init; }
+}
 
 internal readonly record struct ShaderPreviewCamera(float Yaw, float Pitch, float Distance, System.Numerics.Vector2 Pan = default)
 {
@@ -137,7 +140,7 @@ internal static partial class ShaderPreviewService
         {
             throw new InvalidDataException($"The material has an empty {typeof(T).Name} reference.");
         }
-        if (!reference.TryGetAssetsFile(out var target) && source.assetsManager.LazyLoading)
+        if (!reference.TryGetAssetsFile(out var target) && source.assetsManager?.LazyLoading == true)
         {
             loadExternalSources(source, token);
             reference.ResetCache();
@@ -151,7 +154,7 @@ internal static partial class ShaderPreviewService
         {
             return typed;
         }
-        var handle = source.assetsManager.ProjectIndex.GetHandle(target, reference.m_PathID);
+        var handle = source.assetsManager?.ProjectIndex.GetHandle(target, reference.m_PathID);
         if (handle != null && resolveAsset(handle) is T resolved)
         {
             return resolved;
@@ -163,7 +166,9 @@ internal static partial class ShaderPreviewService
         Material? material = null,
         IReadOnlyList<ShaderPreviewLight>? lights = null,
         RenderPipelineRegistry? pipelineRegistry = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool sceneCameraTextures = false,
+        ShaderPreviewSceneCache? cache = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         return PrepareCore(shader: null, reader, material,
@@ -171,13 +176,16 @@ internal static partial class ShaderPreviewService
             static _ => null,
             cancellationToken,
             lights,
-            pipelineRegistry);
+            pipelineRegistry,
+            sceneCameraTextures,
+            cache ?? ShaderPreviewSceneCache.Shared);
     }
 
     internal static ShaderPreviewScene Prepare(Shader shader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
-        RenderPipelineRegistry? pipelineRegistry = null)
+        RenderPipelineRegistry? pipelineRegistry = null, bool sceneCameraTextures = false,
+        ShaderPreviewSceneCache? cache = null)
     {
         ArgumentNullException.ThrowIfNull(shader);
         cancellationToken.ThrowIfCancellationRequested();
@@ -199,14 +207,43 @@ internal static partial class ShaderPreviewService
                 throw new InvalidOperationException("The selected material does not reference this shader.");
             }
         }
-        var reader = ShaderPreviewReader.Read(shader);
-        return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken, lights, pipelineRegistry);
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry, sceneCameraTextures, effectiveCache);
+    }
+
+    internal static ShaderPreviewScene PrepareForScene3D(Shader shader, Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null, ShaderPreviewSceneCache? cache = null)
+    {
+        ArgumentNullException.ThrowIfNull(shader);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (material != null)
+        {
+            var reference = material.m_Shader;
+            if (reference.IsNull || reference.m_PathID != shader.m_PathID)
+            {
+                throw new InvalidOperationException("The selected material does not reference this shader.");
+            }
+            if (reference.TryGetAssetsFile(out var file) &&
+                AssetHandle.BuildUniqueID(file, reference.m_PathID) != AssetHandle.BuildUniqueID(shader.assetsFile, shader.m_PathID))
+            {
+                throw new InvalidOperationException("The selected material does not reference this shader.");
+            }
+        }
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache);
     }
 
     private static ShaderPreviewScene PrepareCore(Shader? shader, ShaderPreviewReader reader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights,
-        RenderPipelineRegistry? pipelineRegistry)
+        RenderPipelineRegistry? pipelineRegistry, bool sceneCameraTextures, ShaderPreviewSceneCache cache)
     {
         cancellationToken.ThrowIfCancellationRequested();
         bool unity2019_3 = shader?.version is [2019, 3, ..];
@@ -310,9 +347,10 @@ internal static partial class ShaderPreviewService
                 geometry = ShaderPreviewGeometry.Terrain;
             }
         }
-        var passes = ExpandPasses(shader, reader, subShader, pipelineProvider, (owner, reference) => Resolve(owner.assetsFile, reference), cancellationToken)
-            .Select(item => (item.Reader, item.Sub, Pass: item.Reader is LegacyShaderPreview legacy ?
-                Unity53ShaderPasses.ReadLightMode(legacy, item.Pass) : item.Pass))
+        var passes = ExpandPasses(shader, reader, subShader, pipelineProvider, (owner, reference) => Resolve(owner.assetsFile, reference), cache, cancellationToken)
+            .Select(item => (item.Reader, item.Sub, Pass: item.Reader is LegacyShaderPreview legacy
+                ? WithReaderLock(legacy, () => Unity53ShaderPasses.ReadLightMode(legacy, item.Pass))
+                : item.Pass))
             .ToArray();
         var allPassDefinitions = passes.Select(item => item.Pass).ToArray();
         var materialKeywords = new HashSet<string>(material?.m_ValidKeywords ?? [], StringComparer.Ordinal);
@@ -340,7 +378,7 @@ internal static partial class ShaderPreviewService
             enabled.Add("UNITY_HDR_ON");
         }
         var known = new HashSet<string>(passes.Where(item => item.Pass.Type == PassType.Normal && item.Pass.HasDirect3D11)
-            .SelectMany(item => item.Reader.GetKeywords(item.Pass)), StringComparer.Ordinal);
+            .SelectMany(item => WithReaderLock(item.Reader, () => item.Reader.GetKeywords(item.Pass).ToArray())), StringComparer.Ordinal);
         // Unity's keyword list belongs to the material. A program observes only the keywords its shader declares.
         string[] unusedKeywords = materialKeywords.Except(known, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         string[] missingKeywords = unusedKeywords.Where(reader.PropertyKeywords.Contains).ToArray();
@@ -350,6 +388,7 @@ internal static partial class ShaderPreviewService
         }
 
         var operations = new List<ShaderPreviewOperation>();
+        List<string>? srpPassErrors = null;
         for (int passIndex = 0; passIndex < passes.Length; passIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -363,7 +402,9 @@ internal static partial class ShaderPreviewService
                 operations.Add(new ShaderPreviewGrab(definition.Name, definition.CaptureOnce));
                 continue;
             }
-            if (!pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count))
+            bool isColorPass = WithReaderLock(owner, () =>
+                pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count));
+            if (!isColorPass)
             {
                 continue;
             }
@@ -373,8 +414,8 @@ internal static partial class ShaderPreviewService
                 var passKeywords = serialized && isBuiltInPipeline
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
-                var pass = RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                    owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching);
+                var pass = WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                    owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching));
                 if (additive)
                 {
                     for (int i = 1; i < lights.Count; i++)
@@ -394,12 +435,21 @@ internal static partial class ShaderPreviewService
             }
             catch (Exception error) when (error is NotSupportedException or InvalidDataException)
             {
+                if (!isBuiltInPipeline)
+                {
+                    srpPassErrors ??= [];
+                    srpPassErrors.Add($"{owner.Name} · {definition.DisplayName}. {error.Message}");
+                    continue;
+                }
                 throw new NotSupportedException($"{owner.Name} · {definition.DisplayName}. {error.Message}", error);
             }
         }
         if (!operations.OfType<ShaderPreviewDraw>().Any())
         {
-            throw new NotSupportedException($"'{reader.Name}' has no D3D11 pass for the {pipelineProvider.DisplayName} preview scene.");
+            string message = srpPassErrors is { Count: > 0 }
+                ? $"'{reader.Name}' has no usable {pipelineProvider.DisplayName} pass. {string.Join(" ", srpPassErrors)}"
+                : $"'{reader.Name}' has no D3D11 pass for the {pipelineProvider.DisplayName} preview scene.";
+            throw new NotSupportedException(message);
         }
 
         if (textShader && material == null)
@@ -543,8 +593,8 @@ internal static partial class ShaderPreviewService
         {
             var noise = NoisePreview.Read(shader, Resolve<Texture>, cancellationToken);
             noiseSettings = noise.Settings;
-            textures.Add(NoisePreview.GrainTexture, ReadTexture(noise.Grain, ShaderPreviewTextureDimension.Texture2D));
-            textures.Add(NoisePreview.ScratchTexture, ReadTexture(noise.Scratch, ShaderPreviewTextureDimension.Texture2D));
+            textures.Add(NoisePreview.GrainTexture, ReadTexture(noise.Grain, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: false, cache: cache));
+            textures.Add(NoisePreview.ScratchTexture, ReadTexture(noise.Scratch, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: false, cache: cache));
         }
         var captures = new HashSet<string>(StringComparer.Ordinal);
         var renderedTargets = new HashSet<ShaderPreviewRenderTarget>();
@@ -774,20 +824,40 @@ internal static partial class ShaderPreviewService
                 }
                 return;
             }
-            ShaderPreviewTexture texture;
-            if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
+            bool hasBoundMaterialTexture = material != null && textureSlots.TryGetValue(name, out var boundSlot) && !boundSlot.m_Texture.IsNull;
+            if (sceneCameraTextures && !isBuiltInPipeline && image && !hasBoundMaterialTexture &&
+                (IsCameraDepthInput(name) || IsCameraColorInput(name, textureSlots, reader) || name == "_ColorPyramidTexture"))
             {
-                var asset = Resolve(material.assetsFile, slot.m_Texture);
-                if (shader?.version is [7000, 0, ..] && reader.Name == "GUI/Text Shader" && image && name == "_MainTex" &&
-                    asset is Texture2D { m_Width: 0, m_Height: 0, m_TextureFormat: TextureFormat.Alpha8, image_data.Size: 0 } atlas)
+                cameraTextures.Add(name);
+                return;
+            }
+            ShaderPreviewTexture? texture = null;
+            if (hasBoundMaterialTexture && material != null && textureSlots.TryGetValue(name, out var slot))
+            {
+                try
                 {
-                    var font = DynamicFontMaterialPreview.FindOwner(material, atlas, resolveAsset, cancellationToken);
-                    texture = DynamicFontMaterialPreview.CreateSample(font);
-                    sampleFontName = font.m_Name;
-                    geometry = ShaderPreviewGeometry.Plane;
+                    var asset = Resolve(material.assetsFile, slot.m_Texture);
+                    if (shader?.version is [7000, 0, ..] && reader.Name == "GUI/Text Shader" && image && name == "_MainTex" &&
+                        asset is Texture2D { m_Width: 0, m_Height: 0, m_TextureFormat: TextureFormat.Alpha8, image_data.Size: 0 } atlas)
+                    {
+                        var font = DynamicFontMaterialPreview.FindOwner(material, atlas, resolveAsset, cancellationToken);
+                        texture = DynamicFontMaterialPreview.CreateSample(font);
+                        sampleFontName = font.m_Name;
+                        geometry = ShaderPreviewGeometry.Plane;
+                    }
+                    else
+                    {
+                        texture = ReadTexture(asset, dimension, linearColorSpace: detectedPipelineKind != RenderPipelineKind.BuiltIn, cache: cache);
+                    }
                 }
-                else
-                    texture = ReadTexture(asset, dimension, linearColorSpace: detectedPipelineKind != RenderPipelineKind.BuiltIn);
+                catch (Exception ex) when (sceneCameraTextures && pipelineProvider.AllowSoftUniformFallbacks && ex is NotSupportedException or InvalidDataException)
+                {
+                    Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                }
+            }
+            if (texture != null)
+            {
+                // Resolved from material slot.
             }
             else if (cameraPreview?.CreateSceneTexture(name, dimension) is { } sceneTexture)
             {
@@ -822,7 +892,7 @@ internal static partial class ShaderPreviewService
             else if (image && imageEffect == ImageEffectPass.Bokeh && name == ImageEffectPreview.BokehAperture)
             {
                 texture = material != null && textureSlots.TryGetValue(ImageEffectPreview.MainTexture, out var aperture) && !aperture.m_Texture.IsNull
-                    ? ReadTexture(Resolve(material.assetsFile, aperture.m_Texture), dimension)
+                    ? ReadTexture(Resolve(material.assetsFile, aperture.m_Texture), dimension, linearColorSpace: false, cache: cache)
                     : ImageEffectPreview.CreateBokehAperture();
             }
             else if (pipelineProvider.AllowSoftUniformFallbacks)
@@ -837,6 +907,18 @@ internal static partial class ShaderPreviewService
         }
     }
 
+    private static T WithReaderLock<T>(ShaderPreviewReader reader, Func<T> func)
+    {
+        if (reader is LegacyShaderPreview)
+        {
+            lock (reader)
+            {
+                return func();
+            }
+        }
+        return func();
+    }
+
     private static bool IsMode(ShaderPreviewPassDefinition pass, string mode) =>
         pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
 
@@ -848,7 +930,7 @@ internal static partial class ShaderPreviewService
 
     private static IEnumerable<(ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)> ExpandPasses(
         Shader? shader, ShaderPreviewReader reader, ShaderPreviewSubShader subShader, IRenderPipelineProvider pipelineProvider,
-        Func<Shader, PPtr<Shader>, Shader> resolve, CancellationToken token)
+        Func<Shader, PPtr<Shader>, Shader> resolve, ShaderPreviewSceneCache cache, CancellationToken token)
     {
         var dependencies = new Dictionary<string, ShaderPreviewReader>(StringComparer.Ordinal);
         foreach (var pass in subShader.Passes)
@@ -873,7 +955,7 @@ internal static partial class ShaderPreviewService
             string passName = pass.Name[(separator + 1)..];
             if (!dependencies.TryGetValue(shaderName, out var referenced))
             {
-                referenced = ShaderPreviewReader.Read(ResolveUsePassShader(shader, shaderName, resolve, token));
+                referenced = cache.GetOrAddReader(ResolveUsePassShader(shader, shaderName, resolve, token));
                 dependencies.Add(shaderName, referenced);
             }
             var sourceSub = referenced.SubShaders.FirstOrDefault(sub => pipelineProvider.CanHandle(referenced, sub) &&
@@ -980,9 +1062,23 @@ internal static partial class ShaderPreviewService
     }
 
     internal static ShaderPreviewTexture ReadTexture(Texture asset, ShaderPreviewTextureDimension dimension) =>
-        ReadTexture(asset, dimension, linearColorSpace: false);
+        ReadTexture(asset, dimension, linearColorSpace: false, cache: null);
 
-    internal static ShaderPreviewTexture ReadTexture(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace)
+    internal static ShaderPreviewTexture ReadTexture(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace) =>
+        ReadTexture(asset, dimension, linearColorSpace, cache: null);
+
+    internal static ShaderPreviewTexture ReadTexture(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace, ShaderPreviewSceneCache? cache) =>
+        (cache ?? ShaderPreviewSceneCache.Shared).GetOrAddTexture(asset, dimension, linearColorSpace);
+
+    internal static void ValidateTextureDimension(Texture asset, ShaderPreviewTextureDimension dimension)
+    {
+        if ((asset, dimension) is not ((Texture2D, ShaderPreviewTextureDimension.Texture2D) or (Cubemap, ShaderPreviewTextureDimension.Cube)))
+        {
+            throw new NotSupportedException($"Texture '{asset.m_Name}' does not match the required {dimension} resource.");
+        }
+    }
+
+    internal static ShaderPreviewTexture ReadTextureUncached(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace, string? assetCacheKey)
     {
         Texture2D texture = (asset, dimension) switch
         {
@@ -1062,7 +1158,10 @@ internal static partial class ShaderPreviewService
             PreviewTextureFormat.Bc1Unorm or PreviewTextureFormat.Bc3Unorm or PreviewTextureFormat.Bc7Unorm or
             PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
         return new ShaderPreviewTexture(width, height, mips, format, bytesPerBlock, blockCompressed, data,
-            settings.m_FilterMode, settings.m_WrapMode, settings.m_Aniso, settings.m_MipBias, faces, Dimension: dimension, Srgb: srgb);
+            settings.m_FilterMode, settings.m_WrapMode, settings.m_Aniso, settings.m_MipBias, faces, Dimension: dimension, Srgb: srgb)
+        {
+            AssetCacheKey = assetCacheKey
+        };
     }
 
     private static byte[] UnpackCrunchedMips(string name, byte[] data, int width, int height, int mips, int bytesPerBlock)
@@ -1266,8 +1365,8 @@ internal static partial class ShaderPreviewService
                     return new NumericsVector4(1f / RenderSize, 1f / RenderSize, RenderSize, RenderSize);
                 }
                 var resources = scene.CameraTextures.Contains(textureName) || ImageEffectPreview.ProvidesTexture(scene.ImageEffect, textureName)
-                    ? cameraTextures! : scene.Textures;
-                if (resources.TryGetValue(textureName, out var texture))
+                    ? cameraTextures : scene.Textures;
+                if (resources != null && resources.TryGetValue(textureName, out var texture))
                 {
                     return new NumericsVector4(1f / texture.Width, 1f / texture.Height, texture.Width, texture.Height);
                 }

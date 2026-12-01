@@ -1,8 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
@@ -276,20 +278,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
     internal sealed class SceneRenderer : IDisposable
     {
-        private const int TargetProbeSize = 128;
-        private readonly D3D11PreviewDevice _device;
+        private readonly IShaderPreviewDevice _device;
         private readonly Dictionary<int, SceneMaterial> _materials = new();
         private readonly Dictionary<int, (GpuBufferHandle Vertices, GpuBufferHandle Indices, int Count)> _meshes = new();
         private readonly Dictionary<LegacyShaderPreviewPass, SceneGpuPass> _passes = new();
+        private readonly Dictionary<PipelineCacheKey, GpuGraphicsPipelineHandle> _pipelines = new();
         private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _transparentPipelines = new();
         private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _depthOnlyPipelines = new();
         private readonly Dictionary<ShaderPreviewBuffer, GpuBufferHandle> _constantBuffers = new();
         private readonly Dictionary<(int Filter, int Wrap, bool Comparison), GpuSamplerHandle> _inlineSamplers = new();
         private readonly Dictionary<string, GpuBufferHandle> _namedStructuredBuffers = new(StringComparer.Ordinal);
+        private readonly Dictionary<ShaderPreviewTexture, ShaderPreviewRenderer.GpuTexture> _texturesByReference = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<SharedTextureKey, ShaderPreviewRenderer.GpuTexture> _sharedTextures = new();
         private readonly List<GpuTextureHandle> _targetTextures = new();
         private readonly List<GpuSamplerHandle> _targetSamplers = new();
         private int _targetWidth, _targetHeight;
         private bool _linearTargets, _linearMaterials;
+        private bool _disposed;
         private GpuTextureHandle _target, _depthTexture, _transparentDepthTexture;
         private ShaderPreviewRenderer.GpuTexture _opaqueCopy, _depthCopy;
         private GpuBufferHandle _fallbackStructuredBuffer;
@@ -298,6 +303,94 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuGraphicsPipelineHandle Pipeline,
             PreviewVertexAttribute[] VertexAttributes,
             ShaderPreviewParameter? UnusedVertexParameter);
+
+        private readonly record struct BytecodeDigest(int Length, ulong H0, ulong H1, ulong H2, ulong H3)
+        {
+            public static BytecodeDigest Compute(byte[]? bytecode)
+            {
+                if (bytecode == null || bytecode.Length == 0)
+                {
+                    return default;
+                }
+
+                Span<byte> digest = stackalloc byte[32];
+                SHA256.TryHashData(bytecode, digest, out _);
+                return new BytecodeDigest(
+                    bytecode.Length,
+                    BinaryPrimitives.ReadUInt64LittleEndian(digest[0..8]),
+                    BinaryPrimitives.ReadUInt64LittleEndian(digest[8..16]),
+                    BinaryPrimitives.ReadUInt64LittleEndian(digest[16..24]),
+                    BinaryPrimitives.ReadUInt64LittleEndian(digest[24..32]));
+            }
+        }
+
+        private readonly record struct PipelineCacheKey(
+            ShaderPreviewState State,
+            BytecodeDigest Vertex,
+            BytecodeDigest Fragment,
+            bool DepthOnly);
+
+        private readonly record struct SharedTextureKey(
+            string? AssetCacheKey,
+            int Width,
+            int Height,
+            int MipCount,
+            PreviewTextureFormat Format,
+            int BytesPerBlock,
+            bool BlockCompressed,
+            int Filter,
+            int Wrap,
+            int Anisotropy,
+            int MipBiasBits,
+            int ArraySize,
+            bool Comparison,
+            int VolumeDepth,
+            ShaderPreviewTextureDimension Dimension,
+            bool Srgb,
+            int PixelByteLength,
+            ulong ContentHash0,
+            ulong ContentHash1,
+            ulong ContentHash2,
+            ulong ContentHash3)
+        {
+            public static SharedTextureKey Create(ShaderPreviewTexture texture)
+            {
+                string? assetCacheKey = string.IsNullOrEmpty(texture.AssetCacheKey) ? null : texture.AssetCacheKey;
+                ulong h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+                if (assetCacheKey == null)
+                {
+                    Span<byte> digest = stackalloc byte[32];
+                    SHA256.TryHashData(texture.Pixels, digest, out _);
+                    h0 = BinaryPrimitives.ReadUInt64LittleEndian(digest[0..8]);
+                    h1 = BinaryPrimitives.ReadUInt64LittleEndian(digest[8..16]);
+                    h2 = BinaryPrimitives.ReadUInt64LittleEndian(digest[16..24]);
+                    h3 = BinaryPrimitives.ReadUInt64LittleEndian(digest[24..32]);
+                }
+
+                return new SharedTextureKey(
+                    AssetCacheKey: assetCacheKey,
+                    Width: texture.Width,
+                    Height: texture.Height,
+                    MipCount: texture.MipCount,
+                    Format: texture.Format,
+                    BytesPerBlock: texture.BytesPerBlock,
+                    BlockCompressed: texture.BlockCompressed,
+                    Filter: texture.Filter,
+                    Wrap: texture.Wrap,
+                    Anisotropy: texture.Anisotropy,
+                    MipBiasBits: BitConverter.SingleToInt32Bits(texture.MipBias),
+                    ArraySize: texture.ArraySize,
+                    Comparison: texture.Comparison,
+                    VolumeDepth: texture.VolumeDepth,
+                    Dimension: texture.Dimension,
+                    Srgb: texture.Srgb,
+                    PixelByteLength: texture.Pixels.Length,
+                    ContentHash0: h0,
+                    ContentHash1: h1,
+                    ContentHash2: h2,
+                    ContentHash3: h3);
+            }
+        }
 
         private sealed class SceneMaterial
         {
@@ -315,16 +408,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         public SceneRenderer()
+            : this(ShaderPreviewRendererFactory.Default.CreateDevice())
         {
-            if (!OperatingSystem.IsWindows())
-            {
-                throw new PlatformNotSupportedException("Scene shader rendering requires Direct3D 11 on Windows.");
-            }
-
-            _device = new D3D11PreviewDevice();
         }
 
+        public SceneRenderer(IShaderPreviewDevice device)
+        {
+            ArgumentNullException.ThrowIfNull(device);
+            _device = device;
+        }
+
+        public string BackendName => _device.BackendName;
+
+        public ShaderPreviewBackendKind BackendKind => _device.BackendKind;
+
         public int MaterialCount => _materials.Count;
+
+        public int MeshCount => _meshes.Count;
+
+        public int CachedTextureCount => _sharedTextures.Count;
+
+        public int CachedPipelineCount => _pipelines.Count;
 
         public bool HasMaterial(int key) => _materials.ContainsKey(key);
 
@@ -332,28 +436,79 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         public void AddMaterial(int key, ShaderPreviewScene scene)
         {
-            if (!SupportsSceneRendering(scene, out string reason))
+            ArgumentNullException.ThrowIfNull(scene);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            bool isSrp = scene.UniversalPipeline || scene.PipelineKind != RenderPipelineKind.BuiltIn;
+            if ((scene.CameraTextures.Count != 0 && !isSrp) || scene.ImageEffect != null || scene.StereoLayout != null
+                || scene.DepthBlitSamples != 0 || scene.TerrainMesh != null || scene.NoiseSettings != null
+                || scene.LightingPass != BuiltInLightingPass.None)
             {
-                throw new NotSupportedException(reason);
+                throw new NotSupportedException("the shader needs camera or post-processing inputs");
+            }
+
+            if (scene.Geometry is not (ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane))
+            {
+                throw new NotSupportedException($"the shader draws {scene.Geometry} geometry");
             }
 
             var draws = scene.Operations.OfType<ShaderPreviewDraw>().ToArray();
-            bool isSrp = scene.UniversalPipeline || scene.PipelineKind != RenderPipelineKind.BuiltIn;
+            if (draws.Length == 0)
+            {
+                throw new NotSupportedException("the shader has no forward pass");
+            }
+            if (draws.Length != scene.Operations.Count)
+            {
+                throw new NotSupportedException("the shader uses grab, compute or copy passes");
+            }
+
             bool transparent = isSrp ? scene.RenderQueue > 2500 : draws.Any(static d => d.Pass.State.Blend);
             var material = new SceneMaterial(scene, draws, transparent);
-            var probeMatrices = BuildObjectMatrices(NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity);
-            var probeValues = BuildFrameValues(scene, TargetProbeSize, TargetProbeSize, NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 100f));
-            foreach (var draw in draws)
+
+            using (_device.EnterContextScope())
             {
-                var gpu = GetPass(draw.Pass);
-                var probe = draw with { Matrices = probeMatrices, Values = MergeValues(draw.Values, probeValues) };
-                foreach (var stage in new[] { draw.Pass.Vertex, draw.Pass.Fragment })
+                foreach (var draw in draws)
                 {
-                    foreach (var buffer in stage.Buffers)
+                    if (draw.Output != null || draw.Inputs?.Count > 0 || draw.ComputeBuffers?.Count > 0 || draw.Geometry != null
+                        || draw.Viewport != null || draw.ProceduralVertexCount != 0 || draw.Billboard != null
+                        || draw.PointPass != ShaderPreviewPointPass.None || draw.SkyboxSide >= 0
+                        || draw.Pass.Geometry != null || draw.Pass.Hull != null || draw.Pass.Domain != null)
                     {
-                        ShaderPreviewService.BindConstants(scene, probe, buffer, NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity,
-                            NumericsVector3.Zero, TargetProbeSize, NoCapturedTextures, 0f, 0f, null, null, null, null,
-                            ReferenceEquals(stage, draw.Pass.Vertex) ? gpu.UnusedVertexParameter : null);
+                        throw new NotSupportedException($"pass '{draw.Pass.PassName}' needs a special preview setup");
+                    }
+
+                    GetPass(draw.Pass);
+                    foreach (var stage in draw.Pass.Stages)
+                    {
+                        if (stage.StructuredBuffers.Length != 0 && !isSrp)
+                        {
+                            throw new NotSupportedException($"pass '{draw.Pass.PassName}' reads structured buffers");
+                        }
+
+                        foreach (var binding in stage.Textures)
+                        {
+                            string name = draw.TextureSource(binding.Name);
+                            if (scene.CameraTextures.Contains(name))
+                            {
+                                if (!isSrp)
+                                {
+                                    throw new NotSupportedException($"texture '{binding.Name}' is provided by the camera");
+                                }
+                                continue;
+                            }
+
+                            if (material.Textures.ContainsKey(name))
+                            {
+                                continue;
+                            }
+
+                            if (!scene.Textures.TryGetValue(name, out var texture))
+                            {
+                                throw new InvalidDataException($"Texture '{binding.Name}' is unavailable in the scene.");
+                            }
+
+                            material.Textures.Add(name, GetOrUploadSharedTexture(texture, name));
+                        }
                     }
                 }
             }
@@ -364,6 +519,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         public void AddMesh(int key, float[] interleavedRightHanded, int[] indicesRightHanded)
         {
+            ArgumentNullException.ThrowIfNull(interleavedRightHanded);
+            ArgumentNullException.ThrowIfNull(indicesRightHanded);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
             int vertexCount = interleavedRightHanded.Length / 8;
             var vertices = new ShaderPreviewRenderer.Vertex[vertexCount];
             for (int v = 0; v < vertexCount; v++)
@@ -384,29 +543,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         public void AddMesh(int key, ShaderPreviewRenderer.Vertex[] vertices, uint[] indices)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (vertices.Length == 0 || indices.Length < 3)
             {
                 throw new InvalidDataException("The scene mesh has no triangles.");
             }
 
-            if (_meshes.TryGetValue(key, out var previous))
+            using (_device.EnterContextScope())
             {
-                _device.DestroyBuffer(previous.Vertices);
-                _device.DestroyBuffer(previous.Indices);
-            }
+                if (_meshes.TryGetValue(key, out var previous))
+                {
+                    ReleaseBuffer(previous.Vertices);
+                    ReleaseBuffer(previous.Indices);
+                }
 
-            _meshes[key] = (
-                _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex),
-                _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index),
-                indices.Length);
+                _meshes[key] = (
+                    _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex),
+                    _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index),
+                    indices.Length);
+            }
         }
 
         public void RemoveMesh(int key)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_meshes.Remove(key, out var previous))
             {
-                _device.DestroyBuffer(previous.Vertices);
-                _device.DestroyBuffer(previous.Indices);
+                using (_device.EnterContextScope())
+                {
+                    ReleaseBuffer(previous.Vertices);
+                    ReleaseBuffer(previous.Indices);
+                }
             }
         }
 
@@ -420,137 +587,143 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float time,
             CancellationToken token)
         {
-            width = Math.Clamp(width, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
-            height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
-            EnsureTargets(width, height);
-            _device.ClearBindings();
-            _device.ClearColor(_target, new NumericsVector4(0.20f, 0.22f, 0.26f, 0f));
-            _device.ClearDepth(_depthTexture, 1f);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            token.ThrowIfCancellationRequested();
 
-            var visible = draws.Where(d => _materials.ContainsKey(d.MaterialKey) && _meshes.ContainsKey(d.MeshKey)).ToList();
-            var opaque = visible.Where(d => !_materials[d.MaterialKey].Transparent).OrderBy(d => d.MaterialKey).ThenBy(d => d.ViewDepth).ToList();
-            var transparent = visible.Where(d => _materials[d.MaterialKey].Transparent)
-                .OrderBy(d => _materials[d.MaterialKey].Scene.RenderQueue).ThenByDescending(d => d.ViewDepth).ToList();
-            var frameValues = new Dictionary<SceneMaterial, Dictionary<string, NumericsVector4>>();
-            var rendered = new HashSet<int>();
-            DrawList(opaque, transparentPass: false, out _, out _, out _);
-
-            _device.ClearBindings();
-            if (transparent.Count == 0)
+            using (_device.EnterContextScope())
             {
-                var colors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
-                var depthBytes = _device.ReadPixels(_depthTexture, width, height, PreviewTextureFormat.Depth32Float);
-                return new Scene3DShaderFrame(width, height, colors, MemoryMarshal.Cast<byte, float>(depthBytes).ToArray(), rendered);
-            }
-
-            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-            _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
-            var opaqueColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
-            var opaqueDepthBytes = _device.ReadPixels(_depthTexture, width, height, PreviewTextureFormat.Depth32Float);
-            var opaqueDepth = MemoryMarshal.Cast<byte, float>(opaqueDepthBytes).ToArray();
-
-            // Render transparent materials into a separate premultiplied overlay so OpenGL can composite
-            // them after approximate opaque geometry with exact depth testing and alpha/additive blending.
-            _device.ClearBindings();
-            _device.ClearColor(_target, NumericsVector4.Zero);
-            DrawList(transparent, transparentPass: true, out var drawnTransparents, out bool drewUnblendedTransparent, out bool drewAdditiveTransparent);
-
-            byte[]? transparentColors = null;
-            float[]? transparentDepth = null;
-            if (drawnTransparents.Count > 0)
-            {
+                width = Math.Clamp(width, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
+                height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
+                EnsureTargets(width, height);
                 _device.ClearBindings();
-                _device.ClearDepth(_transparentDepthTexture, 1f);
-                DrawTransparentDepthOnly(drawnTransparents);
+                _device.ClearColor(_target, new NumericsVector4(0.20f, 0.22f, 0.26f, 0f));
+                _device.ClearDepth(_depthTexture, 1f);
+
+                var visible = draws.Where(d => _materials.ContainsKey(d.MaterialKey) && _meshes.ContainsKey(d.MeshKey)).ToList();
+                var opaque = visible.Where(d => !_materials[d.MaterialKey].Transparent).OrderBy(d => d.MaterialKey).ThenBy(d => d.ViewDepth).ToList();
+                var transparent = visible.Where(d => _materials[d.MaterialKey].Transparent)
+                    .OrderBy(d => _materials[d.MaterialKey].Scene.RenderQueue).ThenByDescending(d => d.ViewDepth).ToList();
+                var frameValues = new Dictionary<SceneMaterial, Dictionary<string, NumericsVector4>>();
+                var rendered = new HashSet<int>();
+                DrawList(opaque, transparentPass: false, out _, out _, out _);
+
                 _device.ClearBindings();
-                transparentColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
-                var transparentDepthBytes = _device.ReadPixels(_transparentDepthTexture, width, height, PreviewTextureFormat.Depth32Float);
-                transparentDepth = MemoryMarshal.Cast<byte, float>(transparentDepthBytes).ToArray();
-                if (drewUnblendedTransparent && !drewAdditiveTransparent)
+                if (transparent.Count == 0)
                 {
-                    PromoteUnblendedTransparentAlpha(transparentColors, transparentDepth);
+                    var colors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                    var depthBytes = _device.ReadPixels(_depthTexture, width, height, PreviewTextureFormat.Depth32Float);
+                    return new Scene3DShaderFrame(width, height, colors, MemoryMarshal.Cast<byte, float>(depthBytes).ToArray(), rendered);
                 }
-            }
 
-            return new Scene3DShaderFrame(width, height, opaqueColors, opaqueDepth, rendered, transparentColors, transparentDepth);
+                _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                var opaqueColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                var opaqueDepthBytes = _device.ReadPixels(_depthTexture, width, height, PreviewTextureFormat.Depth32Float);
+                var opaqueDepth = MemoryMarshal.Cast<byte, float>(opaqueDepthBytes).ToArray();
 
-            void DrawList(
-                List<Scene3DShaderDraw> list,
-                bool transparentPass,
-                out List<(Scene3DShaderDraw Item, SceneMaterial Material, ShaderPreviewDraw Operation, Dictionary<string, NumericsMatrix4x4> Matrices)> drawnOperations,
-                out bool drewUnblended,
-                out bool drewAdditive)
-            {
-                drawnOperations = new List<(Scene3DShaderDraw, SceneMaterial, ShaderPreviewDraw, Dictionary<string, NumericsMatrix4x4>)>();
-                drewUnblended = false;
-                drewAdditive = false;
-                foreach (var item in list)
+                // Render transparent materials into a separate premultiplied overlay so OpenGL can composite
+                // them after approximate opaque geometry with exact depth testing and alpha/additive blending.
+                _device.ClearBindings();
+                _device.ClearColor(_target, NumericsVector4.Zero);
+                DrawList(transparent, transparentPass: true, out var drawnTransparents, out bool drewUnblendedTransparent, out bool drewAdditiveTransparent);
+
+                byte[]? transparentColors = null;
+                float[]? transparentDepth = null;
+                if (drawnTransparents.Count > 0)
                 {
-                    token.ThrowIfCancellationRequested();
-                    var material = _materials[item.MaterialKey];
-                    if (!frameValues.TryGetValue(material, out var values))
+                    _device.ClearBindings();
+                    _device.ClearDepth(_transparentDepthTexture, 1f);
+                    DrawTransparentDepthOnly(drawnTransparents);
+                    _device.ClearBindings();
+                    transparentColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                    var transparentDepthBytes = _device.ReadPixels(_transparentDepthTexture, width, height, PreviewTextureFormat.Depth32Float);
+                    transparentDepth = MemoryMarshal.Cast<byte, float>(transparentDepthBytes).ToArray();
+                    if (drewUnblendedTransparent && !drewAdditiveTransparent)
                     {
-                        values = BuildFrameValues(material.Scene, width, height, projection);
-                        frameValues.Add(material, values);
+                        PromoteUnblendedTransparentAlpha(transparentColors, transparentDepth);
                     }
+                }
 
-                    var mesh = _meshes[item.MeshKey];
-                    var matrices = BuildObjectMatrices(item.WorldUnity, view, projection);
-                    bool drawn = false;
-                    foreach (var operation in material.Draws)
+                return new Scene3DShaderFrame(width, height, opaqueColors, opaqueDepth, rendered, transparentColors, transparentDepth);
+
+                void DrawList(
+                    List<Scene3DShaderDraw> list,
+                    bool transparentPass,
+                    out List<(Scene3DShaderDraw Item, SceneMaterial Material, ShaderPreviewDraw Operation, Dictionary<string, NumericsMatrix4x4> Matrices)> drawnOperations,
+                    out bool drewUnblended,
+                    out bool drewAdditive)
+                {
+                    drawnOperations = new List<(Scene3DShaderDraw, SceneMaterial, ShaderPreviewDraw, Dictionary<string, NumericsMatrix4x4>)>();
+                    drewUnblended = false;
+                    drewAdditive = false;
+                    foreach (var item in list)
                     {
-                        try
+                        token.ThrowIfCancellationRequested();
+                        var material = _materials[item.MaterialKey];
+                        if (!frameValues.TryGetValue(material, out var values))
                         {
-                            var boundDraw = operation with { Matrices = matrices, Values = MergeValues(operation.Values, values) };
-                            DrawObject(material, boundDraw, mesh, view, projection, eye, width, height, time, transparentPass);
-                            drawn = true;
-                            if (transparentPass)
+                            values = BuildFrameValues(material.Scene, width, height, projection);
+                            frameValues.Add(material, values);
+                        }
+
+                        var mesh = _meshes[item.MeshKey];
+                        var matrices = BuildObjectMatrices(item.WorldUnity, view, projection);
+                        bool drawn = false;
+                        foreach (var operation in material.Draws)
+                        {
+                            try
                             {
-                                drawnOperations.Add((item, material, boundDraw, matrices));
-                                if (!operation.Pass.State.Blend)
+                                var boundDraw = operation with { Matrices = matrices, Values = MergeValues(operation.Values, values) };
+                                DrawObject(material, boundDraw, mesh, view, projection, eye, width, height, time, transparentPass);
+                                drawn = true;
+                                if (transparentPass)
                                 {
-                                    drewUnblended = true;
-                                }
-                                else if (operation.Pass.State.Destination == ShaderPreviewBlend.One && operation.Pass.State.Operation == ShaderPreviewBlendOp.Add)
-                                {
-                                    drewAdditive = true;
+                                    drawnOperations.Add((item, material, boundDraw, matrices));
+                                    if (!operation.Pass.State.Blend)
+                                    {
+                                        drewUnblended = true;
+                                    }
+                                    else if (operation.Pass.State.Destination == ShaderPreviewBlend.One && operation.Pass.State.Operation == ShaderPreviewBlendOp.Add)
+                                    {
+                                        drewAdditive = true;
+                                    }
                                 }
                             }
+                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                            {
+                                Logger.Warning($"Scene shader pass '{operation.Pass.PassName}' was skipped: {ex.Message}");
+                            }
                         }
-                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
-                        {
-                            Logger.Warning($"Scene shader pass '{operation.Pass.PassName}' was skipped: {ex.Message}");
-                        }
-                    }
 
-                    if (drawn)
-                    {
-                        rendered.Add(item.ItemIndex);
+                        if (drawn)
+                        {
+                            rendered.Add(item.ItemIndex);
+                        }
                     }
                 }
-            }
 
-            void DrawTransparentDepthOnly(List<(Scene3DShaderDraw Item, SceneMaterial Material, ShaderPreviewDraw Operation, Dictionary<string, NumericsMatrix4x4> Matrices)> drawnOperations)
-            {
-                foreach (var (item, material, operation, _) in drawnOperations)
+                void DrawTransparentDepthOnly(List<(Scene3DShaderDraw Item, SceneMaterial Material, ShaderPreviewDraw Operation, Dictionary<string, NumericsMatrix4x4> Matrices)> drawnOperations)
                 {
-                    token.ThrowIfCancellationRequested();
-                    var pass = operation.Pass;
-                    var gpu = GetPass(pass);
-                    var depthPipeline = GetDepthOnlyPipeline(pass, gpu);
-                    var mesh = _meshes[item.MeshKey];
-                    _device.ClearBindings();
-                    _device.SetRenderPass(new PreviewRenderPassDesc(
-                        ColorTarget: default,
-                        DepthTarget: _transparentDepthTexture,
-                        Pipeline: depthPipeline,
-                        ViewportX: 0,
-                        ViewportY: 0,
-                        ViewportWidth: width,
-                        ViewportHeight: height));
-                    _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
-                    BindStage(material, pass.Vertex, operation, ShaderPreviewProgramKind.Vertex, gpu.UnusedVertexParameter, view, projection, eye, width, time);
-                    _device.DrawIndexed(mesh.Count);
+                    foreach (var (item, material, operation, _) in drawnOperations)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var pass = operation.Pass;
+                        var gpu = GetPass(pass);
+                        var depthPipeline = GetDepthOnlyPipeline(pass, gpu);
+                        var mesh = _meshes[item.MeshKey];
+                        _device.ClearBindings();
+                        _device.SetRenderPass(new PreviewRenderPassDesc(
+                            ColorTarget: default,
+                            DepthTarget: _transparentDepthTexture,
+                            Pipeline: depthPipeline,
+                            ViewportX: 0,
+                            ViewportY: 0,
+                            ViewportWidth: width,
+                            ViewportHeight: height));
+                        _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+                        BindStage(material, pass.Vertex, operation, ShaderPreviewProgramKind.Vertex, gpu.UnusedVertexParameter, view, projection, eye, width, time);
+                        _device.DrawIndexed(mesh.Count);
+                    }
                 }
             }
         }
@@ -646,12 +819,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var adjusted = AdjustTransparentOverlayBlend(pass.State);
             var pipeline = adjusted == pass.State
                 ? gpu.Pipeline
-                : _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
-                    Vertex: pass.Vertex,
-                    Fragment: pass.Fragment,
-                    State: adjusted,
-                    VertexAttributes: gpu.VertexAttributes,
-                    VertexStride: ShaderPreviewRenderer.VertexStride));
+                : GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, adjusted, gpu.VertexAttributes, depthOnly: false);
             _transparentPipelines.Add(pass, pipeline);
             return pipeline;
         }
@@ -672,13 +840,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 OffsetFactor = pass.State.OffsetFactor,
                 OffsetUnits = pass.State.OffsetUnits
             };
-            var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
-                Vertex: pass.Vertex,
-                Fragment: null,
-                State: depthState,
-                VertexAttributes: gpu.VertexAttributes,
-                VertexStride: ShaderPreviewRenderer.VertexStride,
-                DepthOnly: true));
+            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, fragment: null, depthState, gpu.VertexAttributes, depthOnly: true);
             _depthOnlyPipelines.Add(pass, pipeline);
             return pipeline;
         }
@@ -741,7 +903,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         throw new InvalidDataException($"Texture '{binding.Name}' is unavailable in the scene.");
                     }
 
-                    gpu = ShaderPreviewRenderer.UploadTexture(_device, texture, name);
+                    gpu = GetOrUploadSharedTexture(texture, name);
                     material.Textures.Add(name, gpu);
                 }
 
@@ -763,6 +925,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 _device.SetSampler(kind, binding.Slot, sampler);
             }
+        }
+
+        private ShaderPreviewRenderer.GpuTexture GetOrUploadSharedTexture(ShaderPreviewTexture texture, string name)
+        {
+            if (_texturesByReference.TryGetValue(texture, out var cachedByRef))
+            {
+                return cachedByRef;
+            }
+
+            var key = SharedTextureKey.Create(texture);
+            if (!_sharedTextures.TryGetValue(key, out var gpu))
+            {
+                gpu = ShaderPreviewRenderer.UploadTexture(_device, texture, name);
+                _sharedTextures.Add(key, gpu);
+            }
+
+            _texturesByReference[texture] = gpu;
+            return gpu;
         }
 
         private GpuBufferHandle GetOrCreateNamedStructuredBuffer(string name, ShaderPreviewStructuredBufferData data)
@@ -802,15 +982,38 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var attributes = ShaderPreviewRenderer.ExtractVertexAttributes(pass.Vertex.Bytecode, usesSecondaryUv: true, uiElements: false);
-            var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
-                Vertex: pass.Vertex,
-                Fragment: pass.Fragment,
-                State: pass.State,
-                VertexAttributes: attributes,
-                VertexStride: ShaderPreviewRenderer.VertexStride));
+            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, pass.State, attributes, depthOnly: false);
             gpu = new SceneGpuPass(pipeline, attributes, ShaderPreviewRenderer.FindUnusedVertexTransform(pass));
             _passes.Add(pass, gpu);
             return gpu;
+        }
+
+        private GpuGraphicsPipelineHandle GetOrCreateGraphicsPipeline(
+            ShaderPreviewStage vertex,
+            ShaderPreviewStage? fragment,
+            ShaderPreviewState state,
+            PreviewVertexAttribute[] attributes,
+            bool depthOnly)
+        {
+            var key = new PipelineCacheKey(
+                state,
+                BytecodeDigest.Compute(vertex.Bytecode),
+                depthOnly ? default : BytecodeDigest.Compute(fragment?.Bytecode),
+                depthOnly);
+            if (_pipelines.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
+            var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: vertex,
+                Fragment: depthOnly ? null : fragment,
+                State: state,
+                VertexAttributes: attributes,
+                VertexStride: ShaderPreviewRenderer.VertexStride,
+                DepthOnly: depthOnly));
+            _pipelines.Add(key, pipeline);
+            return pipeline;
         }
 
         private void EnsureTargets(int width, int height)
@@ -822,11 +1025,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             foreach (var texture in _targetTextures)
             {
-                _device.DestroyTexture(texture);
+                ReleaseTexture(texture);
             }
             foreach (var sampler in _targetSamplers)
             {
-                _device.DestroySampler(sampler);
+                ReleaseSampler(sampler);
             }
 
             _targetTextures.Clear();
@@ -880,6 +1083,82 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        public void Dispose() => _device.Dispose();
+        private void ReleaseBuffer(GpuBufferHandle handle)
+        {
+            if (handle.IsValid && _device is D3D11PreviewDevice d3d11)
+            {
+                d3d11.DestroyBuffer(handle);
+            }
+        }
+
+        private void ReleaseTexture(GpuTextureHandle handle)
+        {
+            if (handle.IsValid && _device is D3D11PreviewDevice d3d11)
+            {
+                d3d11.DestroyTexture(handle);
+            }
+        }
+
+        private void ReleaseSampler(GpuSamplerHandle handle)
+        {
+            if (handle.IsValid && _device is D3D11PreviewDevice d3d11)
+            {
+                d3d11.DestroySampler(handle);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            try
+            {
+                if (_device is D3D11PreviewDevice)
+                {
+                    using (_device.EnterContextScope())
+                    {
+                        foreach (var gpu in _sharedTextures.Values)
+                        {
+                            ReleaseTexture(gpu.Image);
+                            ReleaseSampler(gpu.Sampler);
+                        }
+                        foreach (var mesh in _meshes.Values)
+                        {
+                            ReleaseBuffer(mesh.Vertices);
+                            ReleaseBuffer(mesh.Indices);
+                        }
+                        foreach (var texture in _targetTextures)
+                        {
+                            ReleaseTexture(texture);
+                        }
+                        foreach (var sampler in _targetSamplers)
+                        {
+                            ReleaseSampler(sampler);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _sharedTextures.Clear();
+                _texturesByReference.Clear();
+                _materials.Clear();
+                _meshes.Clear();
+                _passes.Clear();
+                _pipelines.Clear();
+                _transparentPipelines.Clear();
+                _depthOnlyPipelines.Clear();
+                _constantBuffers.Clear();
+                _inlineSamplers.Clear();
+                _namedStructuredBuffers.Clear();
+                _targetTextures.Clear();
+                _targetSamplers.Clear();
+                _device.Dispose();
+            }
+        }
     }
 }

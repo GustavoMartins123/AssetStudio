@@ -43,15 +43,43 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     public IShaderPreviewRenderer Create(ShaderPreviewScene scene)
     {
         ArgumentNullException.ThrowIfNull(scene);
+        return new ShaderPreviewRenderer(scene, CreateDevice());
+    }
 
+    internal IShaderPreviewDevice CreateDevice()
+    {
         if (!TrySelectBackend(out var selected, out string? failureReason))
         {
             throw new PlatformNotSupportedException(failureReason ??
                 "No supported native shader preview backend is available on this host.");
         }
 
-        IShaderPreviewDevice device = selected.CreateDevice();
-        return new ShaderPreviewRenderer(scene, device);
+        return selected.CreateDevice();
+    }
+
+    internal IShaderPreviewDevice? TryCreateDevice() =>
+        TryCreateDevice(out var device, out _) ? device : null;
+
+    internal bool TryCreateDevice(out IShaderPreviewDevice? device, out string? failureReason)
+    {
+        if (!TrySelectBackend(out var selected, out failureReason))
+        {
+            device = null;
+            return false;
+        }
+
+        try
+        {
+            device = selected.CreateDevice();
+            failureReason = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException or InvalidOperationException or DllNotFoundException)
+        {
+            device = null;
+            failureReason = ex.Message;
+            return false;
+        }
     }
 
     private bool TrySelectBackend(out ShaderPreviewBackendRegistration selected) =>

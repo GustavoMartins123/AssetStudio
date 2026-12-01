@@ -1,74 +1,515 @@
 #nullable enable
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia.Services;
 
+/// <summary>
+/// Single-threaded GPU worker for Scene 3D shader rendering that preserves
+/// <see cref="IShaderPreviewDevice"/> thread affinity while separating work into:
+/// (1) a budgeted asset-upload lane (draining up to ~10ms per burst between frames) and
+/// (2) a latest-wins coalesced render slot where newer frames supersede pending older ones.
+/// </summary>
 internal sealed class Scene3DShaderViewWorker : IDisposable
 {
-    private readonly BlockingCollection<Action> _queue = new();
+    internal const double DefaultUploadBudgetMs = 10.0;
+
+    private readonly object _sync = new();
+    private readonly Queue<UploadWorkItem> _uploadQueue = new();
+    private readonly Func<D3D11ShaderPreviewRenderer.SceneRenderer> _rendererFactory;
+    private readonly double _uploadBudgetMs;
     private readonly Thread _thread;
+    private readonly TaskCompletionSource _exitCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     private D3D11ShaderPreviewRenderer.SceneRenderer? _renderer;
+    private RenderWorkItem? _pendingRender;
+    private CancellationTokenSource? _activeRenderCts;
+    private long _workEpoch;
+    private bool _disposed;
 
     public Scene3DShaderViewWorker()
+        : this(static () => new D3D11ShaderPreviewRenderer.SceneRenderer(), DefaultUploadBudgetMs)
     {
+    }
+
+    internal Scene3DShaderViewWorker(
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer> rendererFactory,
+        double uploadBudgetMs = DefaultUploadBudgetMs)
+    {
+        ArgumentNullException.ThrowIfNull(rendererFactory);
+        if (!double.IsFinite(uploadBudgetMs) || uploadBudgetMs < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(uploadBudgetMs), uploadBudgetMs, "Upload budget must be non-negative.");
+        }
+
+        _rendererFactory = rendererFactory;
+        _uploadBudgetMs = uploadBudgetMs;
         _thread = new Thread(Run) { IsBackground = true, Name = "Scene 3D shader view" };
         _thread.Start();
     }
 
-    public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work)
+    public int PendingUploadCount
     {
-        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        try
+        get
         {
-            _queue.Add(() =>
+            lock (_sync)
             {
-                try
-                {
-                    _renderer ??= new D3D11ShaderPreviewRenderer.SceneRenderer();
-                    completion.SetResult(work(_renderer));
-                }
-                catch (Exception ex)
-                {
-                    completion.SetException(ex);
-                }
-            });
+                return _uploadQueue.Count;
+            }
         }
-        catch (InvalidOperationException)
+    }
+
+    public bool HasPendingRender
+    {
+        get
         {
-            completion.SetCanceled();
+            lock (_sync)
+            {
+                return _pendingRender != null;
+            }
+        }
+    }
+
+    internal Task Completion => _exitCompletion.Task;
+
+    public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work) =>
+        EnqueueUploadAsync(work, CancellationToken.None);
+
+    public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work, CancellationToken cancellationToken) =>
+        EnqueueUploadAsync(work, cancellationToken);
+
+    public Task<T> EnqueueUploadAsync<T>(
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<T>(cancellationToken);
         }
 
-        return completion.Task;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return Task.FromCanceled<T>(cancellationToken.CanBeCanceled ? cancellationToken : new CancellationToken(canceled: true));
+            }
+
+            var item = new UploadWorkItem<T>(work, cancellationToken, _workEpoch);
+            _uploadQueue.Enqueue(item);
+            Monitor.Pulse(_sync);
+            return item.Task;
+        }
+    }
+
+    public Task EnqueueUploadAsync(
+        Action<D3D11ShaderPreviewRenderer.SceneRenderer> work,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        return EnqueueUploadAsync(renderer =>
+        {
+            work(renderer);
+            return true;
+        }, cancellationToken);
+    }
+
+    public Task<T> ScheduleRender<T>(
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<T>(cancellationToken);
+        }
+
+        RenderWorkItem? superseded;
+        RenderWorkItem<T> next;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return Task.FromCanceled<T>(cancellationToken.CanBeCanceled ? cancellationToken : new CancellationToken(canceled: true));
+            }
+
+            superseded = _pendingRender;
+            next = new RenderWorkItem<T>(work, cancellationToken, _workEpoch);
+            _pendingRender = next;
+            Monitor.Pulse(_sync);
+        }
+
+        superseded?.Cancel();
+        return next.Task;
+    }
+
+    public void ClearPendingWork()
+    {
+        List<UploadWorkItem>? canceledUploads = null;
+        RenderWorkItem? canceledRender;
+
+        lock (_sync)
+        {
+            _workEpoch++;
+
+            if (_uploadQueue.Count > 0)
+            {
+                canceledUploads = new List<UploadWorkItem>(_uploadQueue.Count);
+                while (_uploadQueue.Count > 0)
+                {
+                    canceledUploads.Add(_uploadQueue.Dequeue());
+                }
+            }
+
+            canceledRender = _pendingRender;
+            _pendingRender = null;
+
+            CancelActiveRenderLocked();
+        }
+
+        CancelItems(canceledUploads, canceledRender);
+    }
+
+    public void Dispose()
+    {
+        List<UploadWorkItem>? canceledUploads = null;
+        RenderWorkItem? canceledRender;
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _workEpoch++;
+
+            if (_uploadQueue.Count > 0)
+            {
+                canceledUploads = new List<UploadWorkItem>(_uploadQueue.Count);
+                while (_uploadQueue.Count > 0)
+                {
+                    canceledUploads.Add(_uploadQueue.Dequeue());
+                }
+            }
+
+            canceledRender = _pendingRender;
+            _pendingRender = null;
+
+            CancelActiveRenderLocked();
+            Monitor.PulseAll(_sync);
+        }
+
+        CancelItems(canceledUploads, canceledRender);
+
+        if (Thread.CurrentThread != _thread && _thread.IsAlive)
+        {
+            _thread.Join(TimeSpan.FromMilliseconds(100));
+        }
     }
 
     private void Run()
     {
         try
         {
-            foreach (var action in _queue.GetConsumingEnumerable())
+            while (true)
             {
-                action();
+                RenderWorkItem? renderItem = null;
+                UploadWorkItem? uploadItem = null;
+
+                lock (_sync)
+                {
+                    while (!_disposed && _pendingRender == null && _uploadQueue.Count == 0)
+                    {
+                        Monitor.Wait(_sync);
+                    }
+
+                    if (_disposed)
+                    {
+                        break;
+                    }
+
+                    if (_pendingRender != null)
+                    {
+                        renderItem = _pendingRender;
+                        _pendingRender = null;
+                    }
+                    else if (_uploadQueue.Count > 0)
+                    {
+                        uploadItem = _uploadQueue.Dequeue();
+                    }
+                }
+
+                if (renderItem != null)
+                {
+                    ExecuteRender(renderItem);
+
+                    // Drain one bounded burst of queued uploads between frames so streaming
+                    // materials and meshes make steady progress without stalling interactive renders.
+                    DrainUploadBurst(firstItem: null);
+                }
+                else if (uploadItem != null)
+                {
+                    DrainUploadBurst(firstItem: uploadItem);
+                }
             }
         }
         finally
         {
-            _renderer?.Dispose();
-            _renderer = null;
-            _queue.Dispose();
+            try
+            {
+                _renderer?.Dispose();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _renderer = null;
+                CancelRemainingItemsOnExit();
+                _exitCompletion.TrySetResult();
+            }
         }
     }
 
-    public void Dispose()
+    private void DrainUploadBurst(UploadWorkItem? firstItem)
     {
+        long burstStart = Stopwatch.GetTimestamp();
+        UploadWorkItem? current = firstItem;
+
+        while (true)
+        {
+            if (current == null)
+            {
+                lock (_sync)
+                {
+                    if (_disposed || _uploadQueue.Count == 0)
+                    {
+                        return;
+                    }
+
+                    if (_pendingRender != null && ElapsedMilliseconds(burstStart) >= _uploadBudgetMs)
+                    {
+                        return;
+                    }
+
+                    current = _uploadQueue.Dequeue();
+                }
+            }
+
+            ExecuteUpload(current);
+            current = null;
+        }
+    }
+
+    private void ExecuteUpload(UploadWorkItem item)
+    {
+        bool canceled;
+        lock (_sync)
+        {
+            canceled = _disposed || item.Epoch != _workEpoch || item.CallerToken.IsCancellationRequested;
+        }
+
+        if (canceled)
+        {
+            item.Cancel();
+            return;
+        }
+
         try
         {
-            _queue.CompleteAdding();
+            var renderer = GetOrCreateRenderer();
+            item.Execute(renderer);
+        }
+        catch (OperationCanceledException)
+        {
+            item.Cancel();
+        }
+        catch (Exception ex)
+        {
+            item.Fail(ex);
+        }
+    }
+
+    private void ExecuteRender(RenderWorkItem item)
+    {
+        CancellationTokenSource? renderCts;
+        lock (_sync)
+        {
+            if (_disposed || item.Epoch != _workEpoch || item.CallerToken.IsCancellationRequested)
+            {
+                item.Cancel();
+                return;
+            }
+
+            renderCts = item.CallerToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(item.CallerToken)
+                : new CancellationTokenSource();
+            _activeRenderCts = renderCts;
+        }
+
+        try
+        {
+            var renderer = GetOrCreateRenderer();
+            item.Execute(renderer, renderCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            item.Cancel();
+        }
+        catch (Exception ex)
+        {
+            item.Fail(ex);
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (ReferenceEquals(_activeRenderCts, renderCts))
+                {
+                    _activeRenderCts = null;
+                }
+            }
+
+            renderCts.Dispose();
+        }
+    }
+
+    private D3D11ShaderPreviewRenderer.SceneRenderer GetOrCreateRenderer() =>
+        _renderer ??= _rendererFactory();
+
+    private void CancelActiveRenderLocked()
+    {
+        if (_activeRenderCts == null)
+        {
+            return;
+        }
+
+        try
+        {
+            _activeRenderCts.Cancel();
         }
         catch (ObjectDisposedException)
         {
         }
+    }
+
+    private void CancelRemainingItemsOnExit()
+    {
+        List<UploadWorkItem>? canceledUploads = null;
+        RenderWorkItem? canceledRender;
+
+        lock (_sync)
+        {
+            if (_uploadQueue.Count > 0)
+            {
+                canceledUploads = new List<UploadWorkItem>(_uploadQueue.Count);
+                while (_uploadQueue.Count > 0)
+                {
+                    canceledUploads.Add(_uploadQueue.Dequeue());
+                }
+            }
+
+            canceledRender = _pendingRender;
+            _pendingRender = null;
+        }
+
+        CancelItems(canceledUploads, canceledRender);
+    }
+
+    private static void CancelItems(List<UploadWorkItem>? uploads, RenderWorkItem? render)
+    {
+        if (uploads != null)
+        {
+            for (int i = 0; i < uploads.Count; i++)
+            {
+                uploads[i].Cancel();
+            }
+        }
+
+        render?.Cancel();
+    }
+
+    private static double ElapsedMilliseconds(long startTimestamp) =>
+        (Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency;
+
+    private abstract class UploadWorkItem(CancellationToken callerToken, long epoch)
+    {
+        public CancellationToken CallerToken { get; } = callerToken;
+        public long Epoch { get; } = epoch;
+
+        public abstract void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer);
+        public abstract void Cancel();
+        public abstract void Fail(Exception ex);
+    }
+
+    private sealed class UploadWorkItem<T>(
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
+        CancellationToken callerToken,
+        long epoch)
+        : UploadWorkItem(callerToken, epoch)
+    {
+        private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<T> Task => _completion.Task;
+
+        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer) =>
+            _completion.TrySetResult(work(renderer));
+
+        public override void Cancel()
+        {
+            if (CallerToken.IsCancellationRequested)
+            {
+                _completion.TrySetCanceled(CallerToken);
+            }
+            else
+            {
+                _completion.TrySetCanceled();
+            }
+        }
+
+        public override void Fail(Exception ex) => _completion.TrySetException(ex);
+    }
+
+    private abstract class RenderWorkItem(CancellationToken callerToken, long epoch)
+    {
+        public CancellationToken CallerToken { get; } = callerToken;
+        public long Epoch { get; } = epoch;
+
+        public abstract void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token);
+        public abstract void Cancel();
+        public abstract void Fail(Exception ex);
+    }
+
+    private sealed class RenderWorkItem<T>(
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, T> work,
+        CancellationToken callerToken,
+        long epoch)
+        : RenderWorkItem(callerToken, epoch)
+    {
+        private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<T> Task => _completion.Task;
+
+        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token) =>
+            _completion.TrySetResult(work(renderer, token));
+
+        public override void Cancel()
+        {
+            if (CallerToken.IsCancellationRequested)
+            {
+                _completion.TrySetCanceled(CallerToken);
+            }
+            else
+            {
+                _completion.TrySetCanceled();
+            }
+        }
+
+        public override void Fail(Exception ex) => _completion.TrySetException(ex);
     }
 }

@@ -38,7 +38,7 @@ internal static partial class ShaderPreviewService
         try
         {
             return ShaderPreviewReader.SupportsVersion(shader.version)
-                && ShaderPreviewReader.Read(shader).SubShaders.Any(IsUniversal);
+                && ShaderPreviewSceneCache.Shared.GetOrAddReader(shader).SubShaders.Any(IsUniversal);
         }
         catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
         {
@@ -48,10 +48,11 @@ internal static partial class ShaderPreviewService
 
     internal static ShaderPreviewScene PrepareUniversal(Shader shader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
-        CancellationToken cancellationToken, bool sceneCameraTextures)
+        CancellationToken cancellationToken, bool sceneCameraTextures, ShaderPreviewSceneCache? cache = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var reader = ShaderPreviewReader.Read(shader);
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
         if (reader is LegacyShaderPreview)
         {
             throw new NotSupportedException($"'{reader.Name}' is not a Scriptable Render Pipeline shader.");
@@ -147,7 +148,7 @@ internal static partial class ShaderPreviewService
                     continue;
                 }
 
-                textures.Add(name, CreateUniversalTexture(name, binding.Dimension, material, textureSlots, reader, loadExternalSources, resolveAsset, cancellationToken));
+                textures.Add(name, CreateUniversalTexture(name, binding.Dimension, material, textureSlots, reader, loadExternalSources, resolveAsset, effectiveCache, cancellationToken));
             }
         }
 
@@ -245,14 +246,14 @@ internal static partial class ShaderPreviewService
     private static ShaderPreviewTexture CreateUniversalTexture(string name, ShaderPreviewTextureDimension dimension, Material? material,
         IReadOnlyDictionary<string, UnityTexEnv> textureSlots, ShaderPreviewReader reader,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
-        CancellationToken cancellationToken)
+        ShaderPreviewSceneCache cache, CancellationToken cancellationToken)
     {
         if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
         {
             try
             {
                 var asset = ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
-                return ReadTexture(asset, dimension, linearColorSpace: true);
+                return ReadTexture(asset, dimension, linearColorSpace: true, cache: cache);
             }
             catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
             {
