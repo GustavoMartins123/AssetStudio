@@ -352,7 +352,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3 End-to-End Validation: Real Unity Fixtures & ShaderPreviewViewModel
+    // End-to-End Validation: Real Unity Fixtures & ShaderPreviewViewModel
     // -------------------------------------------------------------------------
 
     [Theory]
@@ -618,7 +618,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3 End-to-End Feature Matrix: GrabPass, MSAA, MRT, LayerArray GS,
+    // End-to-End Feature Matrix: GrabPass, MSAA, MRT, LayerArray GS,
     // Compute Parity (GL 4.3+ vs CPU Interpreter), Bokeh Append+GS, ShadowCompare
     // -------------------------------------------------------------------------
 

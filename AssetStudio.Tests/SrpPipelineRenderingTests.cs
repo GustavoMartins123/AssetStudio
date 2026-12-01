@@ -23,6 +23,34 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
+    private static readonly Lazy<bool> D3D11Supported = new(D3D11PreviewDevice.IsSupportedOnCurrentHost);
+    private static readonly Lazy<bool> OpenGlSupported = new(static () =>
+        (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) && OpenGlOffscreenContext.IsAvailable(out _));
+
+    private bool IsLivePreviewAvailable()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (D3D11Supported.Value)
+            {
+                return true;
+            }
+            _output.WriteLine("Skipping live SRP rendering test on Windows: Direct3D 11 hardware device is unavailable.");
+            return false;
+        }
+
+        if (OpenGlSupported.Value)
+        {
+            return true;
+        }
+
+        _output.WriteLine("Skipping live SRP rendering test: no supported OpenGL offscreen context is available.");
+        return false;
+    }
+
+    private static IShaderPreviewDevice CreateLivePreviewDevice() =>
+        OperatingSystem.IsWindows() ? new D3D11PreviewDevice() : new OpenGlPreviewDevice();
+
     // -------------------------------------------------------------------------
     // Architecture, Contract, Detection & Profile Tests
     // -------------------------------------------------------------------------
@@ -159,14 +187,66 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.NotNull(desired);
     }
 
+    [Fact]
+    public void SrpDxbc_ChecksumMatchesRealUnityFixtureDxbcPrograms()
+    {
+        (string Root, string Relative)[] fixtures =
+        [
+            ("Unity", "6000.3/fixture/StandaloneWindows64/lz4/fixture"),
+            ("Unity", "6000.5/fixture/StandaloneWindows64/lz4/fixture"),
+            ("Unity", "6000.5/player-mono/sharedassets0.assets"),
+            ("Unity", "7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture"),
+            ("Tuanjie", "2022.3.62t19/lz4/fixture")
+        ];
+
+        int verifiedLess56 = 0;
+        int verifiedGe56 = 0;
+        foreach (var (root, relative) in fixtures)
+        {
+            string path = Path.Combine(
+                SyntheticSerializedFile.LocateRepositoryRoot(),
+                "AssetStudio.Tests",
+                "Fixtures",
+                root,
+                relative.Replace('/', Path.DirectorySeparatorChar));
+            Assert.True(File.Exists(path), $"Fixture missing: {root}/{relative}");
+
+            using var manager = new AssetsManager { LazyLoading = true };
+            manager.LoadFiles(path);
+
+            foreach (var handle in manager.ProjectIndex.GetHandles().Where(h => h.Type == ClassIDType.Shader))
+            {
+                var shader = Assert.IsType<Shader>(manager.ResolveHandle(handle));
+                foreach (var program in MultiIrShaderExtractor.ExtractForBackend(shader, TargetGraphicsBackend.Direct3D11))
+                {
+                    foreach (var stage in new[] { program.Vertex, program.Fragment, program.Geometry, program.Hull, program.Domain, program.Compute })
+                    {
+                        if (stage == null || stage.Format != ShaderIrFormat.Dxbc)
+                        {
+                            continue;
+                        }
+                        VerifyDxbcChecksum(stage.Payload, $"{root}/{relative}/{shader.m_Name}/{stage.Stage}");
+                        if ((stage.Payload.Length - 20) % 64 >= 56) verifiedGe56++;
+                        else verifiedLess56++;
+                    }
+                }
+            }
+        }
+
+        _output.WriteLine($"Verified real Unity/Tuanjie DXBC MD5 checksums: rem<56={verifiedLess56}, rem>=56={verifiedGe56}");
+        Assert.True(verifiedLess56 > 0, "Expected at least one real DXBC blob with payload remainder < 56.");
+        Assert.True(verifiedGe56 > 0, "Expected at least one real DXBC blob with payload remainder >= 56.");
+    }
+
     // -------------------------------------------------------------------------
-    // Live Linux OpenGL Rendering Tests — URP / Forward+ / MRT / Custom SRP / HDRP
+    // Live Cross-Platform Rendering Tests (Windows D3D11 / Linux & macOS OpenGL)
+    // URP / Forward+ / MRT / Custom SRP / HDRP
     // -------------------------------------------------------------------------
 
     [Fact]
     public void UrpForward_SrpBatcherMainLightWhiteSsaoAndExtendedVertexInputs_RendersLitSphereOnOpenGl()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
@@ -204,19 +284,19 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.True(scene.Textures.TryGetValue("_ScreenSpaceOcclusionTexture", out var ssao));
         Assert.Equal([255, 255, 255, 255], ssao.Pixels[..4]);
 
-        using var device = new OpenGlPreviewDevice();
+        using var device = CreateLivePreviewDevice();
         using var renderer = new ShaderPreviewRenderer(scene, device);
         var frame1 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
         var frame2 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
         Assert.Equal(frame1.RgbaPixels, frame2.RgbaPixels);
-        AssertNonBlankLitSphere(frame1, expectedDominantChannel: 2 /* blue-cyan */, label: "URP UniversalForward Lit");
+        AssertNonBlankLitSphere(frame1, expectedDominantChannel: 2 /* blue-cyan */, label: $"URP UniversalForward Lit ({device.BackendName})");
     }
 
     [Fact]
     public void UrpSrpDefaultUnlit_AndForwardPlusClusterBuffers_RendersCleanlyOnOpenGl()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
@@ -267,23 +347,26 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.True(scene.StructuredBuffers.ContainsKey("urp_ZBinBuffer"));
         Assert.True(scene.StructuredBuffers.ContainsKey("urp_TileBuffer"));
 
-        using var device = new OpenGlPreviewDevice();
+        using var device = CreateLivePreviewDevice();
         using var renderer = new ShaderPreviewRenderer(scene, device);
         var frame = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
-        AssertNonBlankLitSphere(frame, expectedDominantChannel: 0 /* warm orange-red */, label: "URP Forward+ SRPDefaultUnlit");
+        AssertNonBlankLitSphere(frame, expectedDominantChannel: 0 /* warm orange-red */, label: $"URP Forward+ SRPDefaultUnlit ({device.BackendName})");
 
-        // Also validate URP Forward+ StructuredBuffers on OpenGL 4.1 TBO fallback and headless software llvmpipe.
-        using var gl41Device = new OpenGlPreviewDevice(forceSoftware: true, forceGl41Profile: true);
-        using var gl41Renderer = new ShaderPreviewRenderer(scene, gl41Device);
-        var gl41Frame = gl41Renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
-        AssertNonBlankLitSphere(gl41Frame, expectedDominantChannel: 0 /* warm orange-red */, label: "URP Forward+ OpenGL 4.1 Software TBO");
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            // Also validate URP Forward+ StructuredBuffers on OpenGL 4.1 TBO fallback and headless software llvmpipe.
+            using var gl41Device = new OpenGlPreviewDevice(forceSoftware: true, forceGl41Profile: true);
+            using var gl41Renderer = new ShaderPreviewRenderer(scene, gl41Device);
+            var gl41Frame = gl41Renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
+            AssertNonBlankLitSphere(gl41Frame, expectedDominantChannel: 0 /* warm orange-red */, label: "URP Forward+ OpenGL 4.1 Software TBO");
+        }
     }
 
     [Fact]
     public void UrpDeferredGBufferMrt_FourTargetsAndDeferredResolve_RendersLitSphereOnOpenGl()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
@@ -324,23 +407,26 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.Equal(3, draws[0].AdditionalOutputs!.Count); // RT0 + 3 additional = 4 GBuffer MRT targets
         Assert.Equal("URP Deferred Resolve", draws[1].Pass.PassName);
 
-        using var device = new OpenGlPreviewDevice();
+        using var device = CreateLivePreviewDevice();
         using var renderer = new ShaderPreviewRenderer(scene, device);
         var frame = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
-        AssertNonBlankLitSphere(frame, expectedDominantChannel: 1 /* green */, label: "URP Deferred UniversalGBuffer + Resolve");
+        AssertNonBlankLitSphere(frame, expectedDominantChannel: 1 /* green */, label: $"URP Deferred UniversalGBuffer + Resolve ({device.BackendName})");
 
-        // Also verify MRT Deferred GBuffer + Resolve on headless Mesa software renderer.
-        using var swDevice = new OpenGlPreviewDevice(forceSoftware: true);
-        using var swRenderer = new ShaderPreviewRenderer(scene, swDevice);
-        var swFrame = swRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
-        AssertNonBlankLitSphere(swFrame, expectedDominantChannel: 1 /* green */, label: "URP Deferred UniversalGBuffer Software");
+        if (OperatingSystem.IsLinux())
+        {
+            // Also verify MRT Deferred GBuffer + Resolve on headless Mesa software renderer.
+            using var swDevice = new OpenGlPreviewDevice(forceSoftware: true);
+            using var swRenderer = new ShaderPreviewRenderer(scene, swDevice);
+            var swFrame = swRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
+            AssertNonBlankLitSphere(swFrame, expectedDominantChannel: 1 /* green */, label: "URP Deferred UniversalGBuffer Software");
+        }
     }
 
     [Fact]
     public void RendererMrtSixTargets_PerTargetSeparateBlendAndUnboundStructuredBuffer_RendersOnOpenGl()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
@@ -383,23 +469,23 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             PipelineProvider = UrpRenderPipelineProvider.Instance
         };
 
-        using var device = new OpenGlPreviewDevice();
+        using var device = CreateLivePreviewDevice();
         using var renderer = new ShaderPreviewRenderer(scene, device);
         var frame = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
-        AssertNonBlankLitSphere(frame, expectedDominantChannel: 0 /* magenta-red RT0 */, label: "MRT 6-target + rtSeparateBlend + unbound SB");
+        AssertNonBlankLitSphere(frame, expectedDominantChannel: 0 /* magenta-red RT0 */, label: $"MRT 6-target + rtSeparateBlend + unbound SB ({device.BackendName})");
     }
 
     [Fact]
     public void OpenGlPerTargetBlend_PartialOverridesResetBaselineAndMrtPadsExtraSvTargets()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
 
         // 1) Verify partial ColorTargetBlends resets unspecified RT2+ state to global state baseline (no stale ColorMask=0 leak).
-        using (var device = new OpenGlPreviewDevice())
+        using (var device = CreateLivePreviewDevice())
         using (device.EnterContextScope())
         {
             const int size = 32;
@@ -509,17 +595,17 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.Equal(5, mrtRecorder.FirstPassPipelineColorTargets);
         Assert.Equal(5, mrtRecorder.FirstPassBoundColorTargets);
 
-        // Also execute live on OpenGL to verify FBO completeness and resolved lit output.
-        using var glDevice = new OpenGlPreviewDevice();
-        using var glRenderer = new ShaderPreviewRenderer(scene, glDevice);
-        var resolvedFrame = glRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
-        AssertNonBlankLitSphere(resolvedFrame, expectedDominantChannel: 1 /* green */, label: "URP 5-SV_Target GBuffer Scratch Padding");
+        // Also execute live on the host backend to verify MRT completeness and resolved lit output.
+        using var liveDevice = CreateLivePreviewDevice();
+        using var liveRenderer = new ShaderPreviewRenderer(scene, liveDevice);
+        var resolvedFrame = liveRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
+        AssertNonBlankLitSphere(resolvedFrame, expectedDominantChannel: 1 /* green */, label: $"URP 5-SV_Target GBuffer Scratch Padding ({liveDevice.BackendName})");
     }
 
     [Fact]
     public void CustomSrpFallbackProvider_JsonProfileAndSoftUnknownUniforms_RendersDeterministicallyOnOpenGl()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
@@ -584,19 +670,19 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.Equal(RenderPipelineKind.CustomSrp, scene.PipelineKind);
         Assert.Equal("Acme Custom SRP", scene.PipelineProvider!.DisplayName);
 
-        using var device = new OpenGlPreviewDevice();
+        using var device = CreateLivePreviewDevice();
         using var renderer = new ShaderPreviewRenderer(scene, device);
         var frame1 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
         var frame2 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
         Assert.Equal(frame1.RgbaPixels, frame2.RgbaPixels);
-        AssertNonBlankLitSphere(frame1, expectedDominantChannel: 0 /* gold-yellow */, label: "Custom SRP JSON Profile + Soft Unknown Uniforms");
+        AssertNonBlankLitSphere(frame1, expectedDominantChannel: 0 /* gold-yellow */, label: $"Custom SRP JSON Profile + Soft Unknown Uniforms ({device.BackendName})");
     }
 
     [Fact]
     public void HdrpBestEffortFallback_UnitExposureTextureAndCameraRelativeGlobals_RendersNonBlackOnOpenGl()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
@@ -639,15 +725,15 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.True(scene.Textures.TryGetValue("_ExposureTexture", out var exposureTex));
         Assert.Equal(PreviewTextureFormat.Rgba32Float, exposureTex.Format);
 
-        using var device = new OpenGlPreviewDevice();
+        using var device = CreateLivePreviewDevice();
         using var renderer = new ShaderPreviewRenderer(scene, device);
         var frame = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
-        AssertNonBlankLitSphere(frame, expectedDominantChannel: 2 /* purple-blue */, label: "HDRP Best-Effort Exposure Fallback");
+        AssertNonBlankLitSphere(frame, expectedDominantChannel: 2 /* purple-blue */, label: $"HDRP Best-Effort Exposure Fallback ({device.BackendName})");
     }
 
     // -------------------------------------------------------------------------
-    // Real Multi-Version Unity & Tuanjie Fixture Live Linux OpenGL Rendering
+    // Real Multi-Version Unity & Tuanjie Fixture Live Cross-Platform Rendering
     // -------------------------------------------------------------------------
 
     [Theory]
@@ -658,7 +744,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     public void RealMultiVersionFixtures_Unity6000_3_6000_5_AndTuanjie2022_3_RenderLiveOnOpenGl(
         string corpusRoot, string relativePath, int expectedShaderCount)
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!IsLivePreviewAvailable())
         {
             return;
         }
@@ -690,7 +776,14 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
                 shader, null, (_, _) => throw new InvalidDataException(),
                 manager.ResolveHandle, CancellationToken.None);
 
-            using var device = new OpenGlPreviewDevice();
+            // Verify our synthetic DXBC MD5 checksum routine produces byte-identical digests for real Unity DXBC blobs.
+            foreach (var op in scene.Operations.OfType<ShaderPreviewDraw>())
+            {
+                VerifyDxbcChecksum(op.Pass.Vertex.Bytecode, $"{scene.ShaderName}/VS");
+                VerifyDxbcChecksum(op.Pass.Fragment.Bytecode, $"{scene.ShaderName}/PS");
+            }
+
+            using var device = CreateLivePreviewDevice();
             using var renderer = new ShaderPreviewRenderer(scene, device);
             var frame1 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
             var frame2 = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
@@ -709,7 +802,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             byte bgR = frame1.RgbaPixels[0];
             byte bgG = frame1.RgbaPixels[1];
             byte bgB = frame1.RgbaPixels[2];
-            _output.WriteLine($"[{corpusRoot}/{relativePath}] {scene.ShaderName} ({scene.PipelineKind}, {scene.Geometry}): center=({r},{g},{b}) corner=({bgR},{bgG},{bgB})");
+            _output.WriteLine($"[{corpusRoot}/{relativePath}] {scene.ShaderName} ({scene.PipelineKind}, {scene.Geometry}, {device.BackendName}): center=({r},{g},{b}) corner=({bgR},{bgG},{bgB})");
 
             // Skybox or sphere must produce non-uniform pixels across the frame (not a solid blank clear).
             bool hasNonBackgroundPixel = false;
@@ -740,7 +833,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
                 matShader, mat, (_, _) => throw new InvalidDataException(),
                 manager.ResolveHandle, CancellationToken.None);
 
-            using var matDevice = new OpenGlPreviewDevice();
+            using var matDevice = CreateLivePreviewDevice();
             using var matRenderer = new ShaderPreviewRenderer(matScene, matDevice);
             var matFrame = matRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
@@ -750,8 +843,21 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
                        Math.Abs(matFrame.RgbaPixels[center + 1] - matFrame.RgbaPixels[1]) +
                        Math.Abs(matFrame.RgbaPixels[center + 2] - matFrame.RgbaPixels[2]);
             Assert.True(diff > 15, $"Material 'fixture_mat' in {corpusRoot}/{relativePath} rendered blank at center.");
-            _output.WriteLine($"[{corpusRoot}/{relativePath}] Material fixture_mat ({matScene.ShaderName}): center=({matFrame.RgbaPixels[center]},{matFrame.RgbaPixels[center + 1]},{matFrame.RgbaPixels[center + 2]})");
+            _output.WriteLine($"[{corpusRoot}/{relativePath}] Material fixture_mat ({matScene.ShaderName}, {matDevice.BackendName}): center=({matFrame.RgbaPixels[center]},{matFrame.RgbaPixels[center + 1]},{matFrame.RgbaPixels[center + 2]})");
         }
+    }
+
+    private static void VerifyDxbcChecksum(byte[] bytecode, string label)
+    {
+        if (bytecode.Length < 32 || !bytecode.AsSpan(0, 4).SequenceEqual("DXBC"u8))
+        {
+            return;
+        }
+        Span<byte> computed = stackalloc byte[16];
+        SrpDxbc.ComputeDxbcChecksum(bytecode, computed);
+        Assert.True(computed.SequenceEqual(bytecode.AsSpan(4, 16)),
+            $"DXBC MD5 checksum mismatch for real Unity fixture blob {label} (len={bytecode.Length}, payloadRem={(bytecode.Length - 20) % 64}). " +
+            $"Expected={Convert.ToHexString(bytecode.AsSpan(4, 16))}, Computed={Convert.ToHexString(computed)}.");
     }
 
     // -------------------------------------------------------------------------
@@ -1315,8 +1421,12 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
                 chunks[i].Payload.CopyTo(result.AsSpan(cursor + 8));
                 cursor += 8 + chunks[i].Payload.Length;
             }
+            ComputeDxbcChecksum(result, result.AsSpan(4, 16));
             return result;
         }
+
+        public static void ComputeDxbcChecksum(ReadOnlySpan<byte> dxbc, Span<byte> digestOut) =>
+            UrpRenderPipelineProvider.ComputeDxbcChecksum(dxbc, digestOut);
 
         public static byte[] BuildFullscreenPassVs()
         {

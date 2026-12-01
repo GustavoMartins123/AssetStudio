@@ -22,6 +22,32 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
 {
     private readonly ITestOutputHelper _output = output;
 
+    private static readonly Lazy<(bool Available, string? Reason)> DefaultVulkanAvailability = new(static () =>
+    {
+        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: false);
+        return (available, reason);
+    });
+
+    private static readonly Lazy<(bool Available, string? Reason)> SoftwareVulkanAvailability = new(static () =>
+    {
+        bool available = VulkanPreviewDevice.IsAvailable(out string? reason, forceSoftware: true);
+        return (available, reason);
+    });
+
+    private bool TryEnsureVulkanAvailable(bool forceSoftware)
+    {
+        var (available, reason) = forceSoftware
+            ? SoftwareVulkanAvailability.Value
+            : DefaultVulkanAvailability.Value;
+        if (available)
+        {
+            return true;
+        }
+
+        _output.WriteLine($"Skipping Vulkan test (forceSoftware={forceSoftware}): {reason}");
+        return false;
+    }
+
     // -------------------------------------------------------------------------
     // Architecture Hygiene, ABI & Context Lifecycle Tests
     // -------------------------------------------------------------------------
@@ -73,7 +99,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public async Task VulkanContext_CreatesHeadlessDeviceAndShaderModuleAcrossThreads(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -111,18 +137,28 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [Fact]
     public void VulkanContext_SoftwareEnvVarForcesSoftwareDevice()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware: false))
         {
             return;
         }
 
+        bool hasSoftwareDevice = SoftwareVulkanAvailability.Value.Available;
         string? previous = Environment.GetEnvironmentVariable(VulkanContext.ForceSoftwareEnvVar);
         try
         {
             Environment.SetEnvironmentVariable(VulkanContext.ForceSoftwareEnvVar, "1");
-            using var ctx = VulkanContext.Create();
-            Assert.True(ctx.Capabilities.IsSoftwareRenderer,
-                $"Expected {VulkanContext.ForceSoftwareEnvVar}=1 to select software Vulkan device.");
+            if (hasSoftwareDevice)
+            {
+                using var ctx = VulkanContext.Create();
+                Assert.True(ctx.Capabilities.IsSoftwareRenderer,
+                    $"Expected {VulkanContext.ForceSoftwareEnvVar}=1 to select software Vulkan device.");
+            }
+            else
+            {
+                var ex = Assert.Throws<PlatformNotSupportedException>(() => VulkanContext.Create());
+                Assert.Contains("software", ex.Message, StringComparison.OrdinalIgnoreCase);
+                _output.WriteLine($"Verified {VulkanContext.ForceSoftwareEnvVar}=1 rejected non-software GPU: {ex.Message}");
+            }
         }
         finally
         {
@@ -133,7 +169,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [Fact]
     public void ShaderPreviewRendererFactory_RegistersVulkanAndHonorsOverride()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware: false))
         {
             return;
         }
@@ -159,7 +195,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_ZeroConversionSpirV_UboAndSeparateImageSamplerQuad(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -251,7 +287,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_CombinedImageSamplerAndA8UnormSwizzle(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -316,7 +352,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_AlphaBlendAndDepthTest(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -419,7 +455,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_GrabPassCheckerboardClear(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -454,7 +490,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_MrtTwoTargetRenderPass(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -506,7 +542,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_Msaa4xRenderAndResolve(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -568,7 +604,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_NativeComputeDispatch_RwTexture2DAndSsbo(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -631,7 +667,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_AllTextureFormatsDimensionsAndCopies(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -737,7 +773,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_DepthOnlyPassAndMsaaCrossFormatResolve(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -795,7 +831,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_BufferGrowthRejectsNonSpirVAndDisposesIdempotently(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
@@ -850,7 +886,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
     [InlineData(true)]
     public void VulkanPreviewDevice_RealUnity6000_5_AndroidSpirV_ExecutesWithZeroConversion(bool forceSoftware)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!TryEnsureVulkanAvailable(forceSoftware))
         {
             return;
         }
