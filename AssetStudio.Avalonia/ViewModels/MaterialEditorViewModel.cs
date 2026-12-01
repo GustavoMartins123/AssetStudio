@@ -2952,7 +2952,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ApplySpecFromJsonFile(string jsonPath)
         {
-            var spec = GuiFeatureBridgeService.ParseMaterialEditSpecFromJsonFile(jsonPath);
+            var spec = EditPatchFiles.ParseMaterialEditSpecFromJsonFile(jsonPath);
             ApplySpec(spec);
             StatusText = $"Imported Material patch JSON: {Path.GetFileName(jsonPath)} ({PendingChangeCount} pending change(s)).";
         }

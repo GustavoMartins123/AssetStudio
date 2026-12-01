@@ -4,7 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using AssetStudio;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using Xunit;
 
 namespace AssetStudio.Tests

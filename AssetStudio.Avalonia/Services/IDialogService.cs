@@ -112,7 +112,7 @@ namespace AssetStudio.Avalonia.Services
             string? projectId = null,
             string? projectName = null,
             ManagedProject? project = null,
-            AvaloniaAppSettings? settings = null,
+            AppSettings? settings = null,
             bool openedWithoutProject = false)
         {
             ProjectPath = projectPath ?? project?.ProjectRoot;
@@ -131,7 +131,7 @@ namespace AssetStudio.Avalonia.Services
 
         public ManagedProject? Project { get; init; }
 
-        public AvaloniaAppSettings? Settings { get; init; }
+        public AppSettings? Settings { get; init; }
 
         public bool OpenedWithoutProject { get; init; }
     }
@@ -152,7 +152,7 @@ namespace AssetStudio.Avalonia.Services
 
         Task<RiskyLoadChoice> ShowRiskyLoadDialogAsync(string title, string message);
 
-        Task<bool> ShowExportOptionsAsync(AvaloniaAppSettings settings);
+        Task<bool> ShowExportOptionsAsync(AppSettings settings);
 
         Task<ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath);
 

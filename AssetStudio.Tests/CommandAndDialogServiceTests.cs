@@ -315,7 +315,7 @@ namespace AssetStudio.Tests
             vm.ShowErrorMessageChanged += v => lastShowError = v;
             vm.SpecifyUnityVersionChanged += v => lastUnityVersion = v;
 
-            // Verify defaults match AvaloniaAppSettings
+            // Verify defaults match AppSettings
             Assert.False(vm.DisplayAll);
             Assert.True(vm.EnablePreview);
             Assert.True(vm.DisplayInfo);
@@ -406,7 +406,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void WindowOptionsViewModel_LoadFromSettingsAndApplyToSettings_RoundTripsAvaloniaAppSettingsFidelity()
         {
-            var sourceSettings = new AvaloniaAppSettings
+            var sourceSettings = new AppSettings
             {
                 DisplayAll = true,
                 EnablePreview = false,
@@ -429,7 +429,7 @@ namespace AssetStudio.Tests
             Assert.Equal(AppThemePreference.Dark, vm.SelectedTheme);
             Assert.True(vm.IsThemeDark);
 
-            var targetSettings = new AvaloniaAppSettings();
+            var targetSettings = new AppSettings();
             vm.ApplyToSettings(targetSettings);
 
             Assert.Equal(sourceSettings.DisplayAll, targetSettings.DisplayAll);
@@ -522,7 +522,7 @@ namespace AssetStudio.Tests
             Assert.Equal(RiskyLoadChoice.LazyLoad, await service.ShowRiskyLoadDialogAsync("Large project", "Use Safe/Lazy Mode?"));
             Assert.Equal(MemoryPressureResult.StopAndKeep, await service.ShowMemoryPressureDialogAsync("Memory pressure", "92% used"));
 
-            var appSettings = new AvaloniaAppSettings();
+            var appSettings = new AppSettings();
             Assert.True(await service.ShowExportOptionsAsync(appSettings));
 
             var pmResult = await service.ShowProjectManagerAsync(tempRoot);
@@ -610,7 +610,7 @@ namespace AssetStudio.Tests
                 return Task.FromResult(MemoryPressureResult);
             }
 
-            public Task<bool> ShowExportOptionsAsync(AvaloniaAppSettings settings)
+            public Task<bool> ShowExportOptionsAsync(AppSettings settings)
             {
                 return Task.FromResult(ExportOptionsResult);
             }

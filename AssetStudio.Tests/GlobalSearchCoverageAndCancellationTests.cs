@@ -5,7 +5,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.ViewModels;
 using Xunit;
 

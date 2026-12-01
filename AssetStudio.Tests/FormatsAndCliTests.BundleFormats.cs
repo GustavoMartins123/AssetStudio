@@ -144,7 +144,7 @@ namespace AssetStudio.Tests
                 File.WriteAllBytes(bundlePath, segments.SelectMany(s => s).ToArray());
 
                 var outDir = Path.Combine(tempDir, "out");
-                var extracted = AssetStudio.Avalonia.Services.AssetExportService.ExtractSingleFile(bundlePath, outDir);
+                var extracted = AssetStudio.Modding.AssetExportService.ExtractSingleFile(bundlePath, outDir);
                 Assert.Equal(3, extracted);
 
                 var unpacked = Path.Combine(outDir, "packed.bundle_unpacked");

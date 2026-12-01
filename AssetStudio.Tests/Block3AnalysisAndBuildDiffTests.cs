@@ -10,8 +10,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Analysis;
+using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
@@ -516,7 +516,7 @@ namespace AssetStudio.Tests
                 Assert.Contains("folder changed since last index", latestFallback.DiagnosticNote, StringComparison.OrdinalIgnoreCase);
 
                 // Incomplete indexing status must refuse partial asset snapshots
-                cache.SaveIndexingProgress(projectDir, sig1, scan1, new AssetStudio.Avalonia.Services.IndexingProgressUpdate
+                cache.SaveIndexingProgress(projectDir, sig1, scan1, new AssetStudio.Indexing.IndexingProgressUpdate
                 {
                     Status = "running",
                     TotalFiles = 10,
@@ -909,9 +909,9 @@ namespace AssetStudio.Tests
             var repoRoot = LocateRepositoryRoot();
             var pureCsFiles = new[]
             {
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "ProjectAnalysis", "BuildDiffService.cs"),
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "ProjectAnalysis", "GlobalProjectQueryService.cs"),
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "SQLiteProjectIndexCache.AnalysisQueries.cs"),
+                Path.Combine(repoRoot, "AssetStudio.Analysis", "BuildDiffService.cs"),
+                Path.Combine(repoRoot, "AssetStudio.Analysis", "GlobalProjectQueryService.cs"),
+                Path.Combine(repoRoot, "AssetStudio.Indexing", "SQLiteProjectIndexCache.AnalysisQueries.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "ViewModels", "BuildDiffDialogViewModel.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "ViewModels", "GlobalSearchDialogViewModel.cs")
             };

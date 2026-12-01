@@ -1031,7 +1031,7 @@ public partial class MainWindow
     }
 
     private void BuildMeshMaterialControlsFromUnifiedSurfaces(
-        IReadOnlyList<Services.Scene3DResolvedSurface> surfaces)
+        IReadOnlyList<AssetStudio.Models.Scene3DResolvedSurface> surfaces)
     {
         updatingMeshMaterialControls = true;
         try

@@ -598,7 +598,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 .Where(static r => r.LastVerification != null)
                 .ToDictionary(static r => r.InstallId, static r => r.LastVerification!, StringComparer.OrdinalIgnoreCase);
 
-            var snapshot = GuiFeatureBridgeService.LoadModHistory(_store);
+            var snapshot = ModPackageUseCases.LoadModHistory(_store);
 
             _allModInstalls.Clear();
             foreach (var entry in snapshot.ModInstalls)
@@ -658,7 +658,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     var list = new List<(ModInstallRowViewModel Row, ModInstallLiveVerification Verification)>(snapshot.Length);
                     foreach (var row in snapshot)
                     {
-                        var verification = GuiFeatureBridgeService.VerifyModInstallOnDisk(row.Entry, _store);
+                        var verification = ModPackageUseCases.VerifyModInstallOnDisk(row.Entry, _store);
                         list.Add((row, verification));
                     }
                     return list;
@@ -736,7 +736,7 @@ namespace AssetStudio.Avalonia.ViewModels
             try
             {
                 var compatibility = await Task.Run(() =>
-                    GuiFeatureBridgeService.ValidateModPatchPackage(packagePath, targetGameRoot));
+                    ModPackageUseCases.ValidateModPatchPackage(packagePath, targetGameRoot));
 
                 if (compatibility.IsAlreadyApplied)
                 {
@@ -788,7 +788,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 StatusText = $"Applying mod '{compatibility.ModName}' with verified backup...";
                 var result = await Task.Run(() =>
-                    GuiFeatureBridgeService.ApplyModPatchPackage(
+                    ModPackageUseCases.ApplyModPatchPackage(
                         packagePath,
                         targetGameRoot,
                         backupRoot,
@@ -801,7 +801,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     string.Equals(r.InstallId, result.Manifest.InstallId, StringComparison.OrdinalIgnoreCase));
                 if (appliedRow != null)
                 {
-                    var live = await Task.Run(() => GuiFeatureBridgeService.VerifyModInstallOnDisk(appliedRow.Entry, _store));
+                    var live = await Task.Run(() => ModPackageUseCases.VerifyModInstallOnDisk(appliedRow.Entry, _store));
                     appliedRow.ApplyVerification(live);
                     SelectedModInstall = FilteredModInstalls.FirstOrDefault(r =>
                         string.Equals(r.InstallId, appliedRow.InstallId, StringComparison.OrdinalIgnoreCase)) ?? SelectedModInstall;
@@ -856,7 +856,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 string installId = row.InstallId;
                 var result = await Task.Run(() =>
-                    GuiFeatureBridgeService.RestoreModPatchPackage(
+                    ModPackageUseCases.RestoreModPatchPackage(
                         row.RestoreManifestPath,
                         row.TargetGameRoot,
                         deleteBackupAfterRestore: false,
@@ -868,7 +868,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     string.Equals(r.InstallId, installId, StringComparison.OrdinalIgnoreCase));
                 if (restoredRow != null)
                 {
-                    var live = await Task.Run(() => GuiFeatureBridgeService.VerifyModInstallOnDisk(restoredRow.Entry, _store));
+                    var live = await Task.Run(() => ModPackageUseCases.VerifyModInstallOnDisk(restoredRow.Entry, _store));
                     restoredRow.ApplyVerification(live);
                     SelectedModInstall = FilteredModInstalls.FirstOrDefault(r =>
                         string.Equals(r.InstallId, installId, StringComparison.OrdinalIgnoreCase)) ?? SelectedModInstall;
@@ -938,7 +938,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 var metadata = new ModPatchMetadata(modId, modBaseName, "1.0.0");
 
                 var manifest = await Task.Run(() =>
-                    GuiFeatureBridgeService.CreateModPatchPackageFromDiff(
+                    ModPackageUseCases.CreateModPatchPackageFromDiff(
                         originalDir,
                         modifiedDir,
                         metadata,
@@ -986,7 +986,7 @@ namespace AssetStudio.Avalonia.ViewModels
             StatusText = $"Checking {packages.Count} mod package(s) for overlapping files...";
             try
             {
-                var conflicts = await Task.Run(() => GuiFeatureBridgeService.DetectModPackageConflicts(packages));
+                var conflicts = await Task.Run(() => ModPackageUseCases.DetectModPackageConflicts(packages));
                 if (conflicts.Count == 0)
                 {
                     StatusText = $"No conflicts detected across {packages.Count} mod package(s).";
@@ -1039,14 +1039,14 @@ namespace AssetStudio.Avalonia.ViewModels
             StatusText = $"Scanning '{folder}' for mod backup manifests...";
             try
             {
-                int imported = await Task.Run(() => GuiFeatureBridgeService.ImportModBackupsFromDirectory(folder, _store));
+                int imported = await Task.Run(() => ModPackageUseCases.ImportModBackupsFromDirectory(folder, _store));
                 ReloadFromStore(SelectedModInstall?.InstallId, SelectedAssetEdit?.Id);
 
                 if (_allModInstalls.Count > 0 && imported > 0)
                 {
                     var snapshot = _allModInstalls.ToArray();
                     var verifications = await Task.Run(() =>
-                        snapshot.Select(r => (Row: r, Verification: GuiFeatureBridgeService.VerifyModInstallOnDisk(r.Entry, _store))).ToList());
+                        snapshot.Select(r => (Row: r, Verification: ModPackageUseCases.VerifyModInstallOnDisk(r.Entry, _store))).ToList());
                     foreach (var (row, verification) in verifications)
                     {
                         row.ApplyVerification(verification);

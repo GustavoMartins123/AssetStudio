@@ -331,7 +331,7 @@ namespace AssetStudio.Tests
         {
             using var vm = new MainWindowViewModel();
 
-            var settings = new AvaloniaAppSettings
+            var settings = new AppSettings
             {
                 DisplayAll = true,
                 EnablePreview = false,
@@ -383,7 +383,7 @@ namespace AssetStudio.Tests
             Assert.False(vm.Options.IsThemeDark);
 
             // Round-trip back to settings
-            var saved = new AvaloniaAppSettings();
+            var saved = new AppSettings();
             vm.Options.ApplyToSettings(saved);
             Assert.Equal(vm.Options.DisplayAll, saved.DisplayAll);
             Assert.Equal(vm.Options.EnablePreview, saved.EnablePreview);
@@ -595,7 +595,7 @@ namespace AssetStudio.Tests
             public Task<MemoryPressureResult> ShowMemoryPressureDialogAsync(string title, string message)
                 => Task.FromResult(MemoryPressureResult);
 
-            public Task<bool> ShowExportOptionsAsync(AvaloniaAppSettings settings)
+            public Task<bool> ShowExportOptionsAsync(AppSettings settings)
             {
                 ShowExportOptionsCalls++;
                 return Task.FromResult(ExportOptionsResult);

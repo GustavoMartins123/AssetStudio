@@ -672,11 +672,11 @@ namespace AssetStudio.Tests
             copied.CopyFrom(cloned);
             Assert.True(copied.CombineMeshes);
 
-            // JSON round-trip on AvaloniaAppSettings
-            var settings = new AvaloniaAppSettings { CombineMeshes = true };
+            // JSON round-trip on AppSettings
+            var settings = new AppSettings { CombineMeshes = true };
             Assert.True(settings.ExportOptions.CombineMeshes);
             var json = JsonSerializer.Serialize(settings);
-            var deserialized = JsonSerializer.Deserialize<AvaloniaAppSettings>(json);
+            var deserialized = JsonSerializer.Deserialize<AppSettings>(json);
             Assert.NotNull(deserialized);
             Assert.True(deserialized!.CombineMeshes);
             Assert.True(deserialized.ExportOptions.CombineMeshes);
@@ -693,7 +693,7 @@ namespace AssetStudio.Tests
 
                 var project = new ManagedProject { Name = "CombineTestProject", ProjectRoot = tempRoot };
                 store.SaveProject(project);
-                var projectSettings = new AvaloniaAppSettings();
+                var projectSettings = new AppSettings();
                 projectSettings.ExportOptions.CombineMeshes = true;
                 store.SaveProjectSettings(project.Id, projectSettings);
 

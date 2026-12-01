@@ -351,7 +351,7 @@ public partial class MainWindow
         }
 
         EnsureLocalHierarchyObjectsLoadedForFile(sourceFile);
-        var localRelations = Services.SemanticGraphService.BuildAssetReferenceIndexForFile(sourceFile).SemanticRelations;
+        var localRelations = AssetStudio.Modding.SemanticGraphService.BuildAssetReferenceIndexForFile(sourceFile).SemanticRelations;
         if (localRelations.ModelGroups.Count == 0 || localRelations.ModelGroupMeshes.Count == 0)
         {
             return;
@@ -841,7 +841,7 @@ public partial class MainWindow
                         WorldMatrix = Services.UnifiedSingleAssetSceneBuilder.ConvertUnityTransformArrayToRightHanded(partTransform),
                         Name = !string.IsNullOrWhiteSpace(partInfo?.GameObjectName) ? partInfo!.GameObjectName : (meshes[p].m_Name ?? $"Part_{p}"),
                         SourceFileName = meshes[p].assetsFile?.fileName ?? string.Empty,
-                        SubMeshSurfaces = Array.Empty<Services.Scene3DResolvedSurface>()
+                        SubMeshSurfaces = Array.Empty<AssetStudio.Models.Scene3DResolvedSurface>()
                     });
                 }
 
@@ -886,7 +886,7 @@ public partial class MainWindow
 
                 // Resolve full PBR materials per part (exact same unified resolver as Scene 3D & Single Mesh!)
                 var pbrParts = new List<Services.UnifiedMeshPartInput>(meshes.Count);
-                var allSurfaces = new List<Services.Scene3DResolvedSurface>();
+                var allSurfaces = new List<AssetStudio.Models.Scene3DResolvedSurface>();
                 var allMaterialNames = new List<string>();
 
                 for (var partIdx = 0; partIdx < meshes.Count; partIdx++)
@@ -904,7 +904,7 @@ public partial class MainWindow
                     var partGameObjectName = partInfo?.GameObjectName;
                     var partTransform = partIdx < transforms.Count ? transforms[partIdx] : null;
                     var resolvedPartSlots = TryLoadResolvedMeshMaterialsForPreview(mesh, partRendererId);
-                    var partSurfaces = new List<Services.Scene3DResolvedSurface>();
+                    var partSurfaces = new List<AssetStudio.Models.Scene3DResolvedSurface>();
 
                     if (resolvedPartSlots.Count > 0)
                     {
@@ -941,13 +941,13 @@ public partial class MainWindow
                             }
                             else
                             {
-                                var fallbackSurf = new Services.Scene3DResolvedSurface(
+                                var fallbackSurf = new AssetStudio.Models.Scene3DResolvedSurface(
                                     BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
                                     TextureAssetId: string.Empty,
                                     UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                                     PreserveAlpha: false,
                                     MaterialName: string.Empty,
-                                    ShadingMode: Services.Scene3DShadingMode.BasicFallback);
+                                    ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback);
                                 partSurfaces.Add(fallbackSurf);
                                 allSurfaces.Add(fallbackSurf);
                             }
@@ -987,13 +987,13 @@ public partial class MainWindow
                             }
                             else
                             {
-                                var fallbackSurf = new Services.Scene3DResolvedSurface(
+                                var fallbackSurf = new AssetStudio.Models.Scene3DResolvedSurface(
                                     BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
                                     TextureAssetId: string.Empty,
                                     UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                                     PreserveAlpha: false,
                                     MaterialName: string.Empty,
-                                    ShadingMode: Services.Scene3DShadingMode.BasicFallback);
+                                    ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback);
                                 partSurfaces.Add(fallbackSurf);
                                 allSurfaces.Add(fallbackSurf);
                             }
@@ -1639,7 +1639,7 @@ public partial class MainWindow
         var paths = new string?[smr.m_Bones.Length];
         for (var i = 0; i < smr.m_Bones.Length; i++)
         {
-            var tf = Services.SemanticGraphService.ResolveTransformBackground(smr.assetsFile, smr.m_Bones[i]);
+            var tf = AssetStudio.Modding.SemanticGraphService.ResolveTransformBackground(smr.assetsFile, smr.m_Bones[i]);
             if (tf != null)
             {
                 paths[i] = BuildTransformPathFromLoadedHierarchy(smr.assetsFile, tf);
@@ -1674,7 +1674,7 @@ public partial class MainWindow
         }
 
         var sourceFile = go.assetsFile;
-        var tf = Services.SemanticGraphService.ResolveTransformForGameObjectBackground(sourceFile, go);
+        var tf = AssetStudio.Modding.SemanticGraphService.ResolveTransformForGameObjectBackground(sourceFile, go);
         if (tf == null)
         {
             return;
@@ -1692,14 +1692,14 @@ public partial class MainWindow
             }
 
             var currentSource = current.assetsFile ?? sourceFile;
-            var currentGo = Services.SemanticGraphService.ResolveGameObjectBackground(currentSource, current.m_GameObject);
+            var currentGo = AssetStudio.Modding.SemanticGraphService.ResolveGameObjectBackground(currentSource, current.m_GameObject);
             chain.Add((current, currentGo?.m_Name ?? string.Empty));
             if (current.m_Father == null || current.m_Father.IsNull)
             {
                 break;
             }
 
-            current = Services.SemanticGraphService.ResolveTransformBackground(currentSource, current.m_Father);
+            current = AssetStudio.Modding.SemanticGraphService.ResolveTransformBackground(currentSource, current.m_Father);
         }
 
         if (chain.Count == 0)
@@ -1765,7 +1765,7 @@ public partial class MainWindow
             }
 
             var currentSource = current.assetsFile ?? sourceFile;
-            var go = Services.SemanticGraphService.ResolveGameObjectBackground(currentSource, current.m_GameObject);
+            var go = AssetStudio.Modding.SemanticGraphService.ResolveGameObjectBackground(currentSource, current.m_GameObject);
             if (!string.IsNullOrWhiteSpace(go?.m_Name))
             {
                 segments.Add(go!.m_Name);
@@ -1776,7 +1776,7 @@ public partial class MainWindow
                 break;
             }
 
-            current = Services.SemanticGraphService.ResolveTransformBackground(currentSource, current.m_Father);
+            current = AssetStudio.Modding.SemanticGraphService.ResolveTransformBackground(currentSource, current.m_Father);
         }
 
         if (segments.Count == 0)
@@ -1869,7 +1869,7 @@ public partial class MainWindow
                     continue;
                 }
 
-                var animatorGo = Services.SemanticGraphService.ResolveGameObjectBackground(file, animator.m_GameObject);
+                var animatorGo = AssetStudio.Modding.SemanticGraphService.ResolveGameObjectBackground(file, animator.m_GameObject);
                 if (animatorGo == null)
                 {
                     continue;
@@ -1888,7 +1888,7 @@ public partial class MainWindow
 
                 foreach (var smr in fileSmrs)
                 {
-                    var smrGo = Services.SemanticGraphService.ResolveGameObjectBackground(file, smr.m_GameObject);
+                    var smrGo = AssetStudio.Modding.SemanticGraphService.ResolveGameObjectBackground(file, smr.m_GameObject);
                     if (smrGo == null || !IsSameOrDescendantGameObject(file, smrGo, animatorGo))
                     {
                         continue;
@@ -1921,7 +1921,7 @@ public partial class MainWindow
                 {
                     foreach (var mr in fileMrs)
                     {
-                        var mrGo = Services.SemanticGraphService.ResolveGameObjectBackground(file, mr.m_GameObject);
+                        var mrGo = AssetStudio.Modding.SemanticGraphService.ResolveGameObjectBackground(file, mr.m_GameObject);
                         if (mrGo == null || !IsSameOrDescendantGameObject(file, mrGo, animatorGo))
                         {
                             continue;

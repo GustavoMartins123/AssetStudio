@@ -6,7 +6,7 @@ using System.Reflection;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
@@ -92,7 +92,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void ExportOptionsViewModel_LoadModifySave_AppliesAllOptionsToSettingsAndEmitsCloseTrue()
         {
-            var settings = new AvaloniaAppSettings
+            var settings = new AppSettings
             {
                 ExportOptions = new ExportOptionsState
                 {

@@ -1395,7 +1395,7 @@ public partial class MainWindow
                     continue;
                 }
 
-                var go = Services.SemanticGraphService.ResolveGameObjectBackground(sourceFile, mr.m_GameObject);
+                var go = AssetStudio.Modding.SemanticGraphService.ResolveGameObjectBackground(sourceFile, mr.m_GameObject);
                 if (go?.m_Components == null)
                 {
                     continue;

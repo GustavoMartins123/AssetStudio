@@ -41,73 +41,6 @@ internal static class CliModdingPhase23
     internal const string ModHistoryUsage =
         "mod-history [--verify] [--format text|json] [--import-backups <dir>]";
 
-    internal static string? PrepareDecryptionAndProbeReEncryptProfile(string inputPath, bool isBundle)
-    {
-        try
-        {
-            DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(inputPath));
-        }
-        catch
-        {
-        }
-
-        if (!isBundle)
-        {
-            return null;
-        }
-
-        try
-        {
-            return DecryptionHelper.TryFindMatchingProfile(inputPath, out var profile, out _)
-                ? profile?.Id
-                : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    internal static void TryRecordCliAssetEdit(
-        string assetType,
-        string? assetName,
-        long pathId,
-        string inputPath,
-        string outputFilePath,
-        string backupFilePath,
-        string outputDir,
-        bool catalogUpdated,
-        string? reEncryptedProfileId,
-        string summary)
-    {
-        try
-        {
-            string resolvedName = string.IsNullOrWhiteSpace(assetName)
-                ? $"{assetType} #{pathId.ToString(CultureInfo.InvariantCulture)}"
-                : assetName.Trim();
-
-            ModHistoryStore.Default.RecordAssetEdit(new ModAssetEditHistoryEntry
-            {
-                TimestampUtc = DateTimeOffset.UtcNow,
-                ProjectRoot = Path.GetDirectoryName(inputPath) ?? string.Empty,
-                AssetType = assetType,
-                AssetName = resolvedName,
-                PathId = pathId,
-                SourceFilePath = inputPath,
-                OutputFilePath = outputFilePath,
-                BackupFilePath = backupFilePath,
-                OutputDirectory = outputDir,
-                CatalogUpdated = catalogUpdated,
-                ReEncryptedProfileId = string.IsNullOrWhiteSpace(reEncryptedProfileId) ? null : reEncryptedProfileId,
-                Summary = summary
-            });
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"Failed to record CLI asset edit in history: {ex.Message}");
-        }
-    }
-
     internal static bool TryExtractTypeTreeOptions(
         string[] args,
         TextWriter stderr,
@@ -183,27 +116,27 @@ internal static class CliModdingPhase23
             }
             else if (arg == "--color" && i + 1 < args.Length)
             {
-                if (!TryParseKeyValue(args[++i], out string prop, out string val) || !TryParseColor(val, out var color))
+                if (!EditPatchFiles.TryParseKeyValue(args[++i], out string prop, out string val) || !EditPatchFiles.TryParseColor(val, out var color))
                     return CliRunner.InvalidArg(stderr, EditMaterialUsage);
                 colors[prop] = color;
             }
             else if (arg == "--float" && i + 1 < args.Length)
             {
-                if (!TryParseKeyValue(args[++i], out string prop, out string val)
+                if (!EditPatchFiles.TryParseKeyValue(args[++i], out string prop, out string val)
                     || !float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float f))
                     return CliRunner.InvalidArg(stderr, EditMaterialUsage);
                 floats[prop] = f;
             }
             else if (arg == "--int" && i + 1 < args.Length)
             {
-                if (!TryParseKeyValue(args[++i], out string prop, out string val)
+                if (!EditPatchFiles.TryParseKeyValue(args[++i], out string prop, out string val)
                     || !int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out int iv))
                     return CliRunner.InvalidArg(stderr, EditMaterialUsage);
                 ints[prop] = iv;
             }
             else if (arg == "--texture" && i + 1 < args.Length)
             {
-                if (!TryParseKeyValue(args[++i], out string prop, out string val) || !TryParseTexturePatch(prop, val, out var texPatch))
+                if (!EditPatchFiles.TryParseKeyValue(args[++i], out string prop, out string val) || !EditPatchFiles.TryParseTexturePatch(prop, val, out var texPatch))
                     return CliRunner.InvalidArg(stderr, EditMaterialUsage);
                 textures.Add(texPatch);
             }
@@ -213,7 +146,7 @@ internal static class CliModdingPhase23
             }
             else if (arg == "--shader" && i + 1 < args.Length)
             {
-                if (!TryParsePPtr(args[++i], out int fId, out long pId))
+                if (!EditPatchFiles.TryParsePPtr(args[++i], out int fId, out long pId))
                     return CliRunner.InvalidArg(stderr, EditMaterialUsage);
                 shaderPPtr = (fId, pId);
             }
@@ -269,46 +202,7 @@ internal static class CliModdingPhase23
         try
         {
             token.ThrowIfCancellationRequested();
-            if (!string.IsNullOrWhiteSpace(patchJsonPath))
-            {
-                var fromJson = ParseMaterialEditSpecFromJsonFile(patchJsonPath);
-                if (fromJson.Colors != null)
-                {
-                    foreach (var kv in fromJson.Colors)
-                        colors.TryAdd(kv.Key, kv.Value);
-                }
-                if (fromJson.Floats != null)
-                {
-                    foreach (var kv in fromJson.Floats)
-                        floats.TryAdd(kv.Key, kv.Value);
-                }
-                if (fromJson.Ints != null)
-                {
-                    foreach (var kv in fromJson.Ints)
-                        ints.TryAdd(kv.Key, kv.Value);
-                }
-                if (fromJson.Textures != null)
-                {
-                    var cliTexProps = new HashSet<string>(textures.Select(t => t.PropertyName), StringComparer.Ordinal);
-                    foreach (var t in fromJson.Textures)
-                    {
-                        if (!cliTexProps.Contains(t.PropertyName))
-                            textures.Add(t);
-                    }
-                }
-                if (fromJson.RemoveProperties != null)
-                    removeProps.AddRange(fromJson.RemoveProperties);
-                if (fromJson.AddValidKeywords != null)
-                    addKeywords.AddRange(fromJson.AddValidKeywords);
-                if (fromJson.RemoveValidKeywords != null)
-                    removeKeywords.AddRange(fromJson.RemoveValidKeywords);
-                shaderPPtr ??= fromJson.ShaderPPtr;
-                renderQueue ??= fromJson.CustomRenderQueue;
-                instancing ??= fromJson.EnableInstancingVariants;
-                doubleSidedGi ??= fromJson.DoubleSidedGI;
-            }
-
-            var spec = new MaterialEditSpec
+            var cliSpec = new MaterialEditSpec
             {
                 Colors = colors.Count > 0 ? colors : null,
                 Floats = floats.Count > 0 ? floats : null,
@@ -322,69 +216,21 @@ internal static class CliModdingPhase23
                 AddValidKeywords = addKeywords.Count > 0 ? addKeywords : null,
                 RemoveValidKeywords = removeKeywords.Count > 0 ? removeKeywords : null
             };
+            var spec = string.IsNullOrWhiteSpace(patchJsonPath)
+                ? cliSpec
+                : EditPatchFiles.MergeMaterialSpecs(EditPatchFiles.ParseMaterialEditSpecFromJsonFile(patchJsonPath), cliSpec);
 
-            string input = Path.GetFullPath(args[0]);
-            string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
-            PrepareOutputDirectoryParent(output, out string parent);
+            var result = AssetEditUseCases.EditMaterial(
+                CliEditTarget.Create(args[0], args[2], entry, pathId, compression, catalogPath, bundleName),
+                spec,
+                token);
 
-            string? reEncryptedProfileId = PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
-
-            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            string fileName = Path.GetFileName(input);
-            string stagedEdited = Path.Combine(staging, fileName);
-            string stagedBackup = stagedEdited + ".bak";
-            Directory.CreateDirectory(staging);
-
-            bool committed = false;
-            MaterialEditResult editResult;
-            AddressablesCatalogUpdateResult? catalogResult = null;
-            try
+            stdout.WriteLine($"Edited Material PathID {pathId} ({result.PatchedPropertyCount} change(s)) -> {result.EditedFilePath}");
+            if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
             {
-                CopyExactBackup(input, stagedBackup);
-                token.ThrowIfCancellationRequested();
-
-                editResult = !string.IsNullOrWhiteSpace(entry)
-                    ? MaterialEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, spec, stagedEdited, compression)
-                    : MaterialEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
-
-                if (!string.IsNullOrWhiteSpace(catalogPath))
-                {
-                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
-                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
-                        catalogPath, stagedEdited, stagedCatalog, bundleNameMatch: bundleName);
-                }
-
-                token.ThrowIfCancellationRequested();
-                Directory.Move(staging, output);
-                committed = true;
+                stdout.WriteLine($"Re-encrypted with profile: {result.ReEncryptedProfileId}");
             }
-            finally
-            {
-                if (!committed)
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-                }
-            }
-
-            string finalEdited = Path.Combine(output, fileName);
-            TryRecordCliAssetEdit(
-                assetType: "Material",
-                assetName: null,
-                pathId: pathId,
-                inputPath: input,
-                outputFilePath: finalEdited,
-                backupFilePath: finalEdited + ".bak",
-                outputDir: output,
-                catalogUpdated: catalogResult != null,
-                reEncryptedProfileId: reEncryptedProfileId,
-                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.PatchedPropertyCount} property change(s)"));
-
-            stdout.WriteLine($"Edited Material PathID {pathId} ({editResult.PatchedPropertyCount} change(s)) -> {finalEdited}");
-            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
-            {
-                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
-            }
-            if (catalogResult != null)
+            if (result.CatalogUpdate is { } catalogResult)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
             }
@@ -437,75 +283,18 @@ internal static class CliModdingPhase23
         try
         {
             token.ThrowIfCancellationRequested();
-            string input = Path.GetFullPath(args[0]);
-            string replacementPath = Path.GetFullPath(args[2]);
-            string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
-            PrepareOutputDirectoryParent(output, out string parent);
+            var result = AssetEditUseCases.EditAudioClip(
+                CliEditTarget.Create(args[0], args[3], entry, pathId, compression, catalogPath, bundleName),
+                Path.GetFullPath(args[2]),
+                writeToStreamed,
+                token);
 
-            string? reEncryptedProfileId = PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
-
-            byte[] audioBytes = File.ReadAllBytes(replacementPath);
-            bool isFsb5 = audioBytes.Length >= 4 && audioBytes[0] == 'F' && audioBytes[1] == 'S' && audioBytes[2] == 'B' && audioBytes[3] == '5';
-            var spec = isFsb5
-                ? AudioClipReplacementSpec.FromFsb5Bytes(audioBytes, writeToStreamed)
-                : AudioClipReplacementSpec.FromWavBytes(audioBytes, writeToStreamed);
-
-            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            string fileName = Path.GetFileName(input);
-            string stagedEdited = Path.Combine(staging, fileName);
-            string stagedBackup = stagedEdited + ".bak";
-            Directory.CreateDirectory(staging);
-
-            bool committed = false;
-            AudioClipEditResult editResult;
-            AddressablesCatalogUpdateResult? catalogResult = null;
-            try
+            stdout.WriteLine($"Edited AudioClip PathID {pathId} ({result.Channels}ch, {result.Frequency} Hz, {result.LengthSeconds:F2}s, {result.CompressionFormat}, streamed={result.IsStreamed}) -> {result.EditedFilePath}");
+            if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
             {
-                CopyExactBackup(input, stagedBackup);
-                token.ThrowIfCancellationRequested();
-
-                editResult = !string.IsNullOrWhiteSpace(entry)
-                    ? AudioClipEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, spec, stagedEdited, compression)
-                    : AudioClipEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
-
-                if (!string.IsNullOrWhiteSpace(catalogPath))
-                {
-                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
-                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
-                        catalogPath, stagedEdited, stagedCatalog, bundleNameMatch: bundleName);
-                }
-
-                token.ThrowIfCancellationRequested();
-                Directory.Move(staging, output);
-                committed = true;
+                stdout.WriteLine($"Re-encrypted with profile: {result.ReEncryptedProfileId}");
             }
-            finally
-            {
-                if (!committed)
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-                }
-            }
-
-            string finalEdited = Path.Combine(output, fileName);
-            TryRecordCliAssetEdit(
-                assetType: "AudioClip",
-                assetName: null,
-                pathId: pathId,
-                inputPath: input,
-                outputFilePath: finalEdited,
-                backupFilePath: finalEdited + ".bak",
-                outputDir: output,
-                catalogUpdated: catalogResult != null,
-                reEncryptedProfileId: reEncryptedProfileId,
-                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.Channels}ch {editResult.Frequency} Hz {editResult.LengthSeconds:F2}s ({editResult.CompressionFormat})"));
-
-            stdout.WriteLine($"Edited AudioClip PathID {pathId} ({editResult.Channels}ch, {editResult.Frequency} Hz, {editResult.LengthSeconds:F2}s, {editResult.CompressionFormat}, streamed={editResult.IsStreamed}) -> {finalEdited}");
-            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
-            {
-                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
-            }
-            if (catalogResult != null)
+            if (result.CatalogUpdate is { } catalogResult)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
             }
@@ -553,70 +342,17 @@ internal static class CliModdingPhase23
         try
         {
             token.ThrowIfCancellationRequested();
-            string input = Path.GetFullPath(args[0]);
-            string animYamlPath = Path.GetFullPath(args[2]);
-            string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
-            PrepareOutputDirectoryParent(output, out string parent);
+            var result = AssetEditUseCases.EditAnimationClip(
+                CliEditTarget.Create(args[0], args[3], entry, pathId, compression, catalogPath, bundleName),
+                Path.GetFullPath(args[2]),
+                token);
 
-            string? reEncryptedProfileId = PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
-
-            var spec = AnimationClipReplacementSpec.FromUnityAnimFile(animYamlPath);
-            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            string fileName = Path.GetFileName(input);
-            string stagedEdited = Path.Combine(staging, fileName);
-            string stagedBackup = stagedEdited + ".bak";
-            Directory.CreateDirectory(staging);
-
-            bool committed = false;
-            AnimationClipEditResult editResult;
-            AddressablesCatalogUpdateResult? catalogResult = null;
-            try
+            stdout.WriteLine($"Edited AnimationClip PathID {pathId} ('{result.ClipName}', {result.CurveCount} curve(s), {result.SampleRate:F1} fps, {result.DurationSeconds:F3}s) -> {result.EditedFilePath}");
+            if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
             {
-                CopyExactBackup(input, stagedBackup);
-                token.ThrowIfCancellationRequested();
-
-                editResult = !string.IsNullOrWhiteSpace(entry)
-                    ? AnimationClipEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, spec, stagedEdited, compression)
-                    : AnimationClipEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
-
-                if (!string.IsNullOrWhiteSpace(catalogPath))
-                {
-                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
-                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
-                        catalogPath, stagedEdited, stagedCatalog, bundleNameMatch: bundleName);
-                }
-
-                token.ThrowIfCancellationRequested();
-                Directory.Move(staging, output);
-                committed = true;
+                stdout.WriteLine($"Re-encrypted with profile: {result.ReEncryptedProfileId}");
             }
-            finally
-            {
-                if (!committed)
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-                }
-            }
-
-            string finalEdited = Path.Combine(output, fileName);
-            TryRecordCliAssetEdit(
-                assetType: "AnimationClip",
-                assetName: editResult.ClipName,
-                pathId: pathId,
-                inputPath: input,
-                outputFilePath: finalEdited,
-                backupFilePath: finalEdited + ".bak",
-                outputDir: output,
-                catalogUpdated: catalogResult != null,
-                reEncryptedProfileId: reEncryptedProfileId,
-                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.CurveCount} curve(s), {editResult.SampleRate:F1} fps, {editResult.DurationSeconds:F3}s"));
-
-            stdout.WriteLine($"Edited AnimationClip PathID {pathId} ('{editResult.ClipName}', {editResult.CurveCount} curve(s), {editResult.SampleRate:F1} fps, {editResult.DurationSeconds:F3}s) -> {finalEdited}");
-            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
-            {
-                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
-            }
-            if (catalogResult != null)
+            if (result.CatalogUpdate is { } catalogResult)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
             }
@@ -667,7 +403,7 @@ internal static class CliModdingPhase23
         {
             token.ThrowIfCancellationRequested();
             var metadata = new ModPatchMetadata(id, name, version, author, description);
-            var manifest = ModPatchPackage.CreatePackageFromDirectoryDiff(originalRoot, modifiedRoot, metadata, outputPath, asZip);
+            var manifest = ModPackageUseCases.CreateModPatchPackageFromDiff(originalRoot, modifiedRoot, metadata, outputPath, asZip);
             stdout.WriteLine($"Created mod patch package '{manifest.Name}' ({manifest.Id} v{manifest.Version}): {manifest.Entries.Count} file(s) -> {Path.GetFullPath(outputPath)}");
             return CliRunner.ExitSuccess;
         }
@@ -701,7 +437,7 @@ internal static class CliModdingPhase23
         try
         {
             token.ThrowIfCancellationRequested();
-            var report = ModPatchManager.ValidateCompatibility(packagePath, targetRoot);
+            var report = ModPackageUseCases.ValidateModPatchPackage(packagePath, targetRoot);
             if (json)
             {
                 stdout.WriteLine(JsonSerializer.Serialize(report, CliRunner.JsonIndentedOptions));
@@ -746,15 +482,7 @@ internal static class CliModdingPhase23
         try
         {
             token.ThrowIfCancellationRequested();
-            var result = ModPatchManager.Apply(packagePath, targetRoot, backupDir, allowMismatch);
-            try
-            {
-                ModHistoryStore.Default.RecordModInstall(result, packagePath);
-            }
-            catch (Exception historyEx)
-            {
-                Logger.Warning($"Failed to record CLI mod apply in history: {historyEx.Message}");
-            }
+            var result = ModPackageUseCases.ApplyModPatchPackage(packagePath, targetRoot, backupDir, allowMismatch);
             stdout.WriteLine($"Applied mod '{result.Manifest.ModName}' ({result.Manifest.ModId} v{result.Manifest.ModVersion}): {result.Manifest.Entries.Count} file(s). Restore manifest: {result.RestoreManifestPath}");
             return CliRunner.ExitSuccess;
         }
@@ -782,15 +510,7 @@ internal static class CliModdingPhase23
         try
         {
             token.ThrowIfCancellationRequested();
-            var result = ModPatchManager.Restore(restoreManifestPath, targetRoot, deleteBackup);
-            try
-            {
-                ModHistoryStore.Default.MarkModRestored(restoreManifestPath);
-            }
-            catch (Exception historyEx)
-            {
-                Logger.Warning($"Failed to mark CLI mod restore in history: {historyEx.Message}");
-            }
+            var result = ModPackageUseCases.RestoreModPatchPackage(restoreManifestPath, targetRoot, deleteBackup);
             stdout.WriteLine($"Restored {result.RestoredFileCount} overridden file(s) and removed {result.RemovedAddedFileCount} added file(s) using {result.RestoreManifestPath}");
             return CliRunner.ExitSuccess;
         }
@@ -959,7 +679,7 @@ internal static class CliModdingPhase23
         try
         {
             token.ThrowIfCancellationRequested();
-            var conflicts = ModPatchManager.DetectPackageConflicts(packages);
+            var conflicts = ModPackageUseCases.DetectModPackageConflicts(packages);
             if (json)
             {
                 stdout.WriteLine(JsonSerializer.Serialize(conflicts, CliRunner.JsonIndentedOptions));
@@ -984,247 +704,5 @@ internal static class CliModdingPhase23
             stderr.WriteLine($"Mod conflicts check failed: {ex.Message}");
             return CliRunner.ExitRuntimeError;
         }
-    }
-
-    internal static MaterialEditSpec ParseMaterialEditSpecFromJsonFile(string jsonPath)
-    {
-        if (!File.Exists(jsonPath))
-            throw new FileNotFoundException($"Material patch file not found: '{jsonPath}'.", jsonPath);
-
-        using var doc = JsonDocument.Parse(File.ReadAllText(jsonPath), new JsonDocumentOptions
-        {
-            AllowTrailingCommas = true,
-            CommentHandling = JsonCommentHandling.Skip
-        });
-        if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            throw new InvalidDataException("Material patch JSON root must be an object.");
-
-        var root = doc.RootElement;
-        Dictionary<string, Color>? colors = null;
-        Dictionary<string, float>? floats = null;
-        Dictionary<string, int>? ints = null;
-        List<MaterialTexturePatch>? textures = null;
-        List<string>? removeProps = null;
-        List<string>? addKeywords = null;
-        List<string>? removeKeywords = null;
-        (int FileId, long PathId)? shaderPPtr = null;
-        int? renderQueue = null;
-        bool? instancing = null;
-        bool? doubleSidedGi = null;
-
-        foreach (var prop in root.EnumerateObject())
-        {
-            switch (prop.Name.ToLowerInvariant())
-            {
-                case "colors":
-                    colors = new Dictionary<string, Color>(StringComparer.Ordinal);
-                    foreach (var c in prop.Value.EnumerateObject())
-                    {
-                        if (c.Value.ValueKind == JsonValueKind.Array)
-                        {
-                            var vals = c.Value.EnumerateArray().Select(e => e.GetSingle()).ToArray();
-                            if (vals.Length != 4) throw new InvalidDataException($"Color '{c.Name}' must have 4 components [r,g,b,a].");
-                            colors[c.Name] = new Color(vals[0], vals[1], vals[2], vals[3]);
-                        }
-                        else if (c.Value.ValueKind == JsonValueKind.Object)
-                        {
-                            colors[c.Name] = new Color(
-                                c.Value.GetProperty("r").GetSingle(),
-                                c.Value.GetProperty("g").GetSingle(),
-                                c.Value.GetProperty("b").GetSingle(),
-                                c.Value.GetProperty("a").GetSingle());
-                        }
-                        else if (c.Value.ValueKind == JsonValueKind.String && TryParseColor(c.Value.GetString()!, out var parsedCol))
-                        {
-                            colors[c.Name] = parsedCol;
-                        }
-                        else throw new InvalidDataException($"Invalid color value for '{c.Name}'.");
-                    }
-                    break;
-                case "floats":
-                    floats = new Dictionary<string, float>(StringComparer.Ordinal);
-                    foreach (var f in prop.Value.EnumerateObject())
-                        floats[f.Name] = f.Value.GetSingle();
-                    break;
-                case "ints":
-                    ints = new Dictionary<string, int>(StringComparer.Ordinal);
-                    foreach (var iv in prop.Value.EnumerateObject())
-                        ints[iv.Name] = iv.Value.GetInt32();
-                    break;
-                case "textures":
-                    textures = new List<MaterialTexturePatch>();
-                    foreach (var t in prop.Value.EnumerateObject())
-                    {
-                        var o = t.Value;
-                        int? fId = o.TryGetProperty("fileId", out var fe) ? fe.GetInt32() : null;
-                        long? pId = o.TryGetProperty("pathId", out var pe) ? pe.GetInt64() : null;
-                        Vector2? scale = o.TryGetProperty("scale", out var se) ? ReadJsonVec2(se) : null;
-                        Vector2? offset = o.TryGetProperty("offset", out var oe) ? ReadJsonVec2(oe) : null;
-                        textures.Add(new MaterialTexturePatch(t.Name, fId, pId, scale, offset));
-                    }
-                    break;
-                case "removeproperties":
-                    removeProps = prop.Value.EnumerateArray().Select(e => e.GetString() ?? string.Empty).Where(s => s.Length > 0).ToList();
-                    break;
-                case "addvalidkeywords":
-                    addKeywords = prop.Value.EnumerateArray().Select(e => e.GetString() ?? string.Empty).Where(s => s.Length > 0).ToList();
-                    break;
-                case "removevalidkeywords":
-                    removeKeywords = prop.Value.EnumerateArray().Select(e => e.GetString() ?? string.Empty).Where(s => s.Length > 0).ToList();
-                    break;
-                case "shader":
-                    shaderPPtr = (prop.Value.GetProperty("fileId").GetInt32(), prop.Value.GetProperty("pathId").GetInt64());
-                    break;
-                case "customrenderqueue":
-                    renderQueue = prop.Value.GetInt32();
-                    break;
-                case "enableinstancingvariants":
-                    instancing = prop.Value.GetBoolean();
-                    break;
-                case "doublesidedgi":
-                    doubleSidedGi = prop.Value.GetBoolean();
-                    break;
-            }
-        }
-
-        return new MaterialEditSpec
-        {
-            Colors = colors,
-            Floats = floats,
-            Ints = ints,
-            Textures = textures,
-            RemoveProperties = removeProps,
-            ShaderPPtr = shaderPPtr,
-            CustomRenderQueue = renderQueue,
-            EnableInstancingVariants = instancing,
-            DoubleSidedGI = doubleSidedGi,
-            AddValidKeywords = addKeywords,
-            RemoveValidKeywords = removeKeywords
-        };
-    }
-
-    private static Vector2 ReadJsonVec2(JsonElement el)
-    {
-        if (el.ValueKind == JsonValueKind.Array)
-        {
-            var vals = el.EnumerateArray().Select(e => e.GetSingle()).ToArray();
-            if (vals.Length != 2) throw new InvalidDataException("Vector2 JSON array must have 2 elements.");
-            return new Vector2(vals[0], vals[1]);
-        }
-        return new Vector2(el.GetProperty("x").GetSingle(), el.GetProperty("y").GetSingle());
-    }
-
-    private static bool TryParseKeyValue(string raw, out string key, out string value)
-    {
-        int eq = raw.IndexOf('=');
-        if (eq <= 0)
-        {
-            key = string.Empty;
-            value = string.Empty;
-            return false;
-        }
-        key = raw[..eq].Trim();
-        value = raw[(eq + 1)..].Trim();
-        return key.Length > 0 && value.Length > 0;
-    }
-
-    private static bool TryParseColor(string raw, out Color color)
-    {
-        var parts = raw.Split(',', StringSplitOptions.TrimEntries);
-        if (parts.Length == 4
-            && float.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float r)
-            && float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float g)
-            && float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float b)
-            && float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out float a))
-        {
-            color = new Color(r, g, b, a);
-            return true;
-        }
-        color = default;
-        return false;
-    }
-
-    private static bool TryParsePPtr(string raw, out int fileId, out long pathId)
-    {
-        int colon = raw.IndexOf(':');
-        if (colon > 0
-            && int.TryParse(raw[..colon], NumberStyles.Integer, CultureInfo.InvariantCulture, out fileId)
-            && long.TryParse(raw[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out pathId))
-        {
-            return true;
-        }
-        fileId = 0;
-        pathId = 0;
-        return false;
-    }
-
-    private static bool TryParseTexturePatch(string prop, string raw, out MaterialTexturePatch patch)
-    {
-        patch = null!;
-        string pptrPart = raw;
-        Vector2? scale = null;
-        Vector2? offset = null;
-
-        int atIdx = raw.IndexOf('@');
-        if (atIdx >= 0)
-        {
-            pptrPart = raw[..atIdx].Trim();
-            string stPart = raw[(atIdx + 1)..].Trim();
-            int plusIdx = stPart.IndexOf('+');
-            string scaleStr = plusIdx >= 0 ? stPart[..plusIdx] : stPart;
-            string? offsetStr = plusIdx >= 0 ? stPart[(plusIdx + 1)..] : null;
-            if (!TryParseVec2(scaleStr, out var s)) return false;
-            scale = s;
-            if (!string.IsNullOrEmpty(offsetStr))
-            {
-                if (!TryParseVec2(offsetStr, out var o)) return false;
-                offset = o;
-            }
-        }
-
-        int? fId = null;
-        long? pId = null;
-        if (!string.IsNullOrEmpty(pptrPart))
-        {
-            if (!TryParsePPtr(pptrPart, out int f, out long p)) return false;
-            fId = f;
-            pId = p;
-        }
-
-        patch = new MaterialTexturePatch(prop, fId, pId, scale, offset);
-        return true;
-    }
-
-    private static bool TryParseVec2(string raw, out Vector2 vec)
-    {
-        var parts = raw.Split(',', StringSplitOptions.TrimEntries);
-        if (parts.Length == 2
-            && float.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float x)
-            && float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float y))
-        {
-            vec = new Vector2(x, y);
-            return true;
-        }
-        vec = default;
-        return false;
-    }
-
-    private static void PrepareOutputDirectoryParent(string output, out string parent)
-    {
-        if (Directory.Exists(output) || File.Exists(output))
-            throw new IOException($"Destination already exists: '{output}'.");
-        parent = Path.GetDirectoryName(output) ?? throw new DirectoryNotFoundException("Output parent directory must exist.");
-        if (!Directory.Exists(parent))
-            throw new DirectoryNotFoundException("Output parent directory must exist.");
-    }
-
-    private static void CopyExactBackup(string inputPath, string backupPath)
-    {
-        using var source = File.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (source.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-            throw new NotSupportedException("Source file exceeds 128 MiB limit.");
-        using var copy = new FileStream(backupPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        source.CopyTo(copy);
-        copy.Flush(flushToDisk: true);
     }
 }

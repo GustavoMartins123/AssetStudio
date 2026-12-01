@@ -705,7 +705,7 @@ namespace AssetStudio.Tests
 
             var pureFiles = new[]
             {
-                Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "AnimatorGraphService.cs"),
+                Path.Combine(repoRoot, "AssetStudio.Modding", "AnimatorGraphService.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "AnimationClipMetadataService.cs"),
                 Path.Combine(repoRoot, "AssetStudio.Avalonia", "ViewModels", "AnimatorGraphViewModel.cs")
             };

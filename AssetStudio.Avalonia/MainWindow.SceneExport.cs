@@ -1,6 +1,6 @@
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Threading;
 using System;
@@ -1563,7 +1563,7 @@ public partial class MainWindow
                     }
                 }
 
-                foreach (var backupManaged in Services.ProjectAnalysis.ProjectRuntimeDetector.DiscoverBackupManagedDirectories(projectRoot))
+                foreach (var backupManaged in ProjectRuntimeDetector.DiscoverBackupManagedDirectories(projectRoot))
                 {
                     if (!managedDirs.Contains(backupManaged, StringComparer.OrdinalIgnoreCase))
                     {

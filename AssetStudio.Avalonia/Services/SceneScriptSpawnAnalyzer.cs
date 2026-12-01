@@ -10,7 +10,7 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Threading;
 using AssetStudio;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.Services;
 

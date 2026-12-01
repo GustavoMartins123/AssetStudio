@@ -194,7 +194,7 @@ public sealed class ModdingPhase23IntegrationTests
 
         // Also test GUI bridge external schema loader
         using var guiAm = new AssetsManager();
-        var loadSummary = GuiFeatureBridgeService.LoadExternalTypeTreeSchema(guiAm, schemaPath);
+        var loadSummary = TypeTreeSchemaUseCases.LoadExternalTypeTreeSchema(guiAm, schemaPath);
         Assert.Equal(1, loadSummary.LoadedEntryCount);
         Assert.Equal(1, loadSummary.TotalExternalSchemaEntries);
     }
@@ -236,17 +236,17 @@ public sealed class ModdingPhase23IntegrationTests
         }
         """);
 
-        var matSpec = GuiFeatureBridgeService.ParseMaterialEditSpecFromJsonFile(matPatchJson);
-        var matCopy = GuiFeatureBridgeService.CreateVerifiedMaterialEditedCopy(bundlePath, entryName, matPathId, matSpec, temp.Path);
+        var matSpec = EditPatchFiles.ParseMaterialEditSpecFromJsonFile(matPatchJson);
+        var matCopy = AssetEditUseCases.CreateVerifiedMaterialEditedCopy(bundlePath, entryName, matPathId, matSpec, temp.Path);
         Assert.True(File.Exists(matCopy.EditedFilePath));
         Assert.True(File.Exists(matCopy.BackupFilePath));
         Assert.True(matCopy.PatchedPropertyCount >= 3);
 
-        var audioCopy = GuiFeatureBridgeService.CreateVerifiedAudioClipEditedCopy(bundlePath, entryName, audioPathId, wavPath, temp.Path);
+        var audioCopy = AssetEditUseCases.CreateVerifiedAudioClipEditedCopy(bundlePath, entryName, audioPathId, wavPath, temp.Path);
         Assert.True(File.Exists(audioCopy.EditedFilePath));
         Assert.Equal(1, audioCopy.Channels);
 
-        var animCopy = GuiFeatureBridgeService.CreateVerifiedAnimationClipEditedCopy(bundlePath, entryName, animPathId, animYamlPath, temp.Path);
+        var animCopy = AssetEditUseCases.CreateVerifiedAnimationClipEditedCopy(bundlePath, entryName, animPathId, animYamlPath, temp.Path);
         Assert.True(File.Exists(animCopy.EditedFilePath));
         Assert.True(animCopy.CurveCount > 0);
     }

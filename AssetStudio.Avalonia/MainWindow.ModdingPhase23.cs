@@ -306,7 +306,7 @@ public partial class MainWindow
 
             try
             {
-                spec = GuiFeatureBridgeService.ParseMaterialEditSpecFromJsonFile(patchFiles[0]);
+                spec = EditPatchFiles.ParseMaterialEditSpecFromJsonFile(patchFiles[0]);
             }
             catch (Exception ex)
             {
@@ -349,7 +349,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMaterialEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedMaterialEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -1190,7 +1190,7 @@ public partial class MainWindow
             if (spec != null && resolvedTexTargets.Count == 0)
             {
                 string? catalogPath = TryFindMatchingAddressablesCatalog(materialSourcePath);
-                var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMaterialEditedCopy(
+                var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedMaterialEditedCopy(
                     materialSourcePath,
                     materialSerializedEntryName,
                     item.PathID,
@@ -2121,7 +2121,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedAudioClipEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedAudioClipEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -2242,7 +2242,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedAnimationClipEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedAnimationClipEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -2304,7 +2304,7 @@ public partial class MainWindow
             foreach (var file in files)
             {
                 if (string.IsNullOrWhiteSpace(file)) continue;
-                var summary = await Task.Run(() => GuiFeatureBridgeService.LoadExternalTypeTreeSchema(assetsManager, file));
+                var summary = await Task.Run(() => TypeTreeSchemaUseCases.LoadExternalTypeTreeSchema(assetsManager, file));
                 totalLoaded += summary.LoadedEntryCount;
             }
 
@@ -2343,7 +2343,7 @@ public partial class MainWindow
         try
         {
             var metadata = new ModPatchMetadata(modId, modBaseName, "1.0.0");
-            var manifest = await Task.Run(() => GuiFeatureBridgeService.CreateModPatchPackageFromDiff(
+            var manifest = await Task.Run(() => ModPackageUseCases.CreateModPatchPackageFromDiff(
                 originalDir, modifiedDir, metadata, packagePath, asZipArchive: true));
 
             StatusStripUpdate($"Created mod patch package ({manifest.Entries.Count} file(s)): {packagePath}");
@@ -2383,7 +2383,7 @@ public partial class MainWindow
         StatusStripUpdate("Validating and applying mod patch package...");
         try
         {
-            var result = await Task.Run(() => GuiFeatureBridgeService.ApplyModPatchPackage(
+            var result = await Task.Run(() => ModPackageUseCases.ApplyModPatchPackage(
                 pkgFiles[0], targetGameDir, backupDir, allowOriginalHashMismatch: false));
 
             StatusStripUpdate($"Applied mod '{result.Manifest.ModName}' ({result.Manifest.Entries.Count} file(s)).");
@@ -2420,7 +2420,7 @@ public partial class MainWindow
         StatusStripUpdate("Restoring original files from backup manifest...");
         try
         {
-            var result = await Task.Run(() => GuiFeatureBridgeService.RestoreModPatchPackage(
+            var result = await Task.Run(() => ModPackageUseCases.RestoreModPatchPackage(
                 manifestFiles[0], targetGameDir, deleteBackupAfterRestore: false));
 
             StatusStripUpdate($"Restored {result.RestoredFileCount} file(s) and removed {result.RemovedAddedFileCount} added file(s).");

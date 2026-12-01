@@ -25,6 +25,9 @@ class Program
             Console.WriteLine($"Failed to initialize FFmpeg: {ex.Message}");
         }
 
+        AudioExportTranscoding.DefaultTranscoder = static (inputPath, outputPath, token) =>
+            FFmpegAudioTranscoder.TryTranscodeToPcmWav(inputPath, outputPath, token).Success;
+
         try
         {
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);

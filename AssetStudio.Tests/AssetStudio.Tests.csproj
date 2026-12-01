@@ -23,6 +23,7 @@
     <ProjectReference Include="..\AssetStudio.Avalonia\AssetStudio.Avalonia.csproj" />
     <ProjectReference Include="..\AssetStudio.CLI\AssetStudio.CLI.csproj" />
     <ProjectReference Include="..\Texture2DDecoderWrapper\Texture2DDecoderWrapper.csproj" />
+    <ProjectReference Include="..\AssetStudio.UseCases\AssetStudio.UseCases.csproj" />
   </ItemGroup>
 
   <Target Name="CopyExtraFiles" AfterTargets="AfterBuild">

@@ -164,7 +164,7 @@ namespace AssetStudio.Avalonia.Services
                 title: string.IsNullOrWhiteSpace(title) ? "Memory pressure warning" : title);
         }
 
-        public async Task<bool> ShowExportOptionsAsync(AvaloniaAppSettings settings)
+        public async Task<bool> ShowExportOptionsAsync(AppSettings settings)
         {
             ArgumentNullException.ThrowIfNull(settings);
 

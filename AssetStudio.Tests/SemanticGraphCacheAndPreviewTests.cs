@@ -1196,7 +1196,7 @@ namespace AssetStudio.Tests
             Assert.False(vm.MeshPreview.IsBoneSizeVisible);
             Assert.Equal(false, lastSkeletonState);
 
-            var settings = new AvaloniaAppSettings
+            var settings = new AppSettings
             {
                 ModelPreviewShowMesh = true,
                 ModelPreviewUseTextures = false,
@@ -1204,7 +1204,7 @@ namespace AssetStudio.Tests
                 ModelPreviewSkeletonXRay = false,
                 ModelPreviewWireframeMode = 2
             };
-            var roundTripped = System.Text.Json.JsonSerializer.Deserialize<AvaloniaAppSettings>(
+            var roundTripped = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
                 System.Text.Json.JsonSerializer.Serialize(settings));
             Assert.NotNull(roundTripped);
             Assert.True(roundTripped!.ModelPreviewShowMesh);
@@ -1261,7 +1261,7 @@ namespace AssetStudio.Tests
         {
             // 1. Default density settings must be 100% ("Original") so character meshes are never decimated by default
             Assert.Equal(100f, PreviewMeshSimplifier.DefaultDensityPercent);
-            Assert.Equal(100.0, new AvaloniaAppSettings().AvatarPreviewMeshDensityPercent);
+            Assert.Equal(100.0, new AppSettings().AvatarPreviewMeshDensityPercent);
 
             // 2. SelectBestAnimationClipCandidate must NEVER fall back to an incompatible IsCurrentPreviewFallback candidate
             var nonSkeletalClip = (AnimationClip)RuntimeHelpers.GetUninitializedObject(typeof(AnimationClip));

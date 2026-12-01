@@ -6,7 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 using Xunit;
 
@@ -569,7 +569,7 @@ namespace AssetStudio.Tests
             Assert.Contains("x:Name=\"ScriptAuditIl2CppButton\"", axamlContent, StringComparison.Ordinal);
             Assert.Contains("Command=\"{Binding AuditIl2CppMetadataCommand}\"", axamlContent, StringComparison.Ordinal);
 
-            var auditServicePath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "Scripting", "Il2CppMetadataAuditService.cs");
+            var auditServicePath = Path.Combine(repoRoot, "AssetStudio.Scripting", "Il2CppMetadataAuditService.cs");
             Assert.True(File.Exists(auditServicePath));
             Assert.False(AvaloniaUsingRegex.IsMatch(File.ReadAllText(auditServicePath)), "Il2CppMetadataAuditService.cs must not import Avalonia.");
 

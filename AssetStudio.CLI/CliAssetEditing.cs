@@ -74,73 +74,19 @@ internal static class CliAssetEditing
         try
         {
             token.ThrowIfCancellationRequested();
-            string input = Path.GetFullPath(args[0]);
-            string imagePath = Path.GetFullPath(args[2]);
-            string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
-            PrepareOutputDirectoryParent(output, out string parent);
+            var result = AssetEditUseCases.EditTexture2D(
+                CliEditTarget.Create(args[0], args[3], entry, pathId, compression, catalogPath, bundleName),
+                Path.GetFullPath(args[2]),
+                generateMipmaps,
+                writeToStreamed,
+                token);
 
-            string? reEncryptedProfileId = CliModdingPhase23.PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
-
-            var spec = Texture2DImageLoader.LoadFromImageFile(imagePath, generateMipmaps, writeToStreamed);
-            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            string fileName = Path.GetFileName(input);
-            string stagedEdited = Path.Combine(staging, fileName);
-            string stagedBackup = stagedEdited + ".bak";
-            Directory.CreateDirectory(staging);
-
-            bool committed = false;
-            Texture2DEditResult editResult;
-            AddressablesCatalogUpdateResult? catalogResult = null;
-            try
+            stdout.WriteLine($"Edited Texture2D PathID {pathId} ({result.Width}x{result.Height}, {result.Format}, mips={result.MipCount}, streamed={result.IsStreamed}) -> {result.EditedFilePath}");
+            if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
             {
-                CopyExactBackup(input, stagedBackup);
-                token.ThrowIfCancellationRequested();
-
-                editResult = !string.IsNullOrWhiteSpace(entry)
-                    ? Texture2DEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, spec, stagedEdited, compression)
-                    : Texture2DEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
-
-                if (!string.IsNullOrWhiteSpace(catalogPath))
-                {
-                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
-                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
-                        catalogPath,
-                        stagedEdited,
-                        stagedCatalog,
-                        bundleNameMatch: bundleName);
-                }
-
-                token.ThrowIfCancellationRequested();
-                Directory.Move(staging, output);
-                committed = true;
+                stdout.WriteLine($"Re-encrypted with profile: {result.ReEncryptedProfileId}");
             }
-            finally
-            {
-                if (!committed)
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-                }
-            }
-
-            string finalEdited = Path.Combine(output, fileName);
-            CliModdingPhase23.TryRecordCliAssetEdit(
-                assetType: "Texture2D",
-                assetName: null,
-                pathId: pathId,
-                inputPath: input,
-                outputFilePath: finalEdited,
-                backupFilePath: finalEdited + ".bak",
-                outputDir: output,
-                catalogUpdated: catalogResult != null,
-                reEncryptedProfileId: reEncryptedProfileId,
-                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.Width}x{editResult.Height} {editResult.Format}, {editResult.MipCount} mip(s)"));
-
-            stdout.WriteLine($"Edited Texture2D PathID {pathId} ({editResult.Width}x{editResult.Height}, {editResult.Format}, mips={editResult.MipCount}, streamed={editResult.IsStreamed}) -> {finalEdited}");
-            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
-            {
-                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
-            }
-            if (catalogResult != null)
+            if (result.CatalogUpdate is { } catalogResult)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
             }
@@ -212,93 +158,18 @@ internal static class CliAssetEditing
         try
         {
             token.ThrowIfCancellationRequested();
-            string input = Path.GetFullPath(args[0]);
-            string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
-            PrepareOutputDirectoryParent(output, out string parent);
+            var result = AssetEditUseCases.EditMonoBehaviour(
+                CliEditTarget.Create(args[0], args[2], entry, pathId, compression, catalogPath, bundleName),
+                patches,
+                externalTypeTreeSchemaPath: typeTreePath,
+                cancellationToken: token);
 
-            string? reEncryptedProfileId = CliModdingPhase23.PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
-
-            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            string fileName = Path.GetFileName(input);
-            string stagedEdited = Path.Combine(staging, fileName);
-            string stagedBackup = stagedEdited + ".bak";
-            Directory.CreateDirectory(staging);
-
-            bool committed = false;
-            AddressablesCatalogUpdateResult? catalogResult = null;
-            try
+            stdout.WriteLine($"Edited MonoBehaviour PathID {pathId} ({patches.Count} field(s)) -> {result.EditedFilePath}");
+            if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
             {
-                CopyExactBackup(input, stagedBackup);
-                token.ThrowIfCancellationRequested();
-
-                TypeTree? externalTree = null;
-                if (!string.IsNullOrWhiteSpace(typeTreePath))
-                {
-                    using var probeManager = new AssetsManager();
-                    probeManager.LoadExternalTypeTreeSchema(Path.GetFullPath(typeTreePath));
-                    probeManager.LoadFiles(stagedBackup);
-                    foreach (var sf in probeManager.assetsFileList)
-                    {
-                        if (!string.IsNullOrWhiteSpace(entry) && !string.Equals(sf.fileName, entry, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        if (sf.ObjectInfoDic.TryGetValue(pathId, out var info) && info.serializedType?.m_Type?.m_Nodes.Count > 0)
-                        {
-                            externalTree = info.serializedType.m_Type;
-                            break;
-                        }
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(entry))
-                {
-                    MonoBehaviourFieldEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, patches, stagedEdited, compression, externalTree);
-                }
-                else
-                {
-                    MonoBehaviourFieldEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, patches, stagedEdited, externalTree);
-                }
-
-                if (!string.IsNullOrWhiteSpace(catalogPath))
-                {
-                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
-                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
-                        catalogPath,
-                        stagedEdited,
-                        stagedCatalog,
-                        bundleNameMatch: bundleName);
-                }
-
-                token.ThrowIfCancellationRequested();
-                Directory.Move(staging, output);
-                committed = true;
+                stdout.WriteLine($"Re-encrypted with profile: {result.ReEncryptedProfileId}");
             }
-            finally
-            {
-                if (!committed)
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-                }
-            }
-
-            string finalEdited = Path.Combine(output, fileName);
-            CliModdingPhase23.TryRecordCliAssetEdit(
-                assetType: "MonoBehaviour",
-                assetName: null,
-                pathId: pathId,
-                inputPath: input,
-                outputFilePath: finalEdited,
-                backupFilePath: finalEdited + ".bak",
-                outputDir: output,
-                catalogUpdated: catalogResult != null,
-                reEncryptedProfileId: reEncryptedProfileId,
-                summary: string.Create(CultureInfo.InvariantCulture, $"{patches.Count} field(s) patched"));
-
-            stdout.WriteLine($"Edited MonoBehaviour PathID {pathId} ({patches.Count} field(s)) -> {finalEdited}");
-            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
-            {
-                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
-            }
-            if (catalogResult != null)
+            if (result.CatalogUpdate is { } catalogResult)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
             }
@@ -374,73 +245,20 @@ internal static class CliAssetEditing
         try
         {
             token.ThrowIfCancellationRequested();
-            string input = Path.GetFullPath(args[0]);
-            string glbPath = Path.GetFullPath(args[2]);
-            string output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[3]));
-            PrepareOutputDirectoryParent(output, out string parent);
+            var result = AssetEditUseCases.EditMesh(
+                CliEditTarget.Create(args[0], args[3], entry, pathId, compression, catalogPath, bundleName),
+                Path.GetFullPath(args[2]),
+                meshIndex,
+                mergeAllMeshes,
+                writeToStreamed,
+                token);
 
-            string? reEncryptedProfileId = CliModdingPhase23.PrepareDecryptionAndProbeReEncryptProfile(input, isBundle: !string.IsNullOrWhiteSpace(entry));
-
-            var spec = GltfMeshImporter.LoadFromFile(glbPath, meshIndex, mergeAllMeshes, writeToStreamed);
-            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            string fileName = Path.GetFileName(input);
-            string stagedEdited = Path.Combine(staging, fileName);
-            string stagedBackup = stagedEdited + ".bak";
-            Directory.CreateDirectory(staging);
-
-            bool committed = false;
-            MeshEditResult editResult;
-            AddressablesCatalogUpdateResult? catalogResult = null;
-            try
+            stdout.WriteLine($"Edited Mesh PathID {pathId} ({result.VertexCount} verts, {result.TriangleCount} tris, {result.SubMeshCount} submesh(es), streamed={result.IsStreamed}) -> {result.EditedFilePath}");
+            if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
             {
-                CopyExactBackup(input, stagedBackup);
-                token.ThrowIfCancellationRequested();
-
-                editResult = !string.IsNullOrWhiteSpace(entry)
-                    ? MeshEditor.WriteBundleEditedCopy(stagedBackup, entry, pathId, spec, stagedEdited, compression)
-                    : MeshEditor.WriteStandaloneEditedCopy(stagedBackup, pathId, spec, stagedEdited);
-
-                if (!string.IsNullOrWhiteSpace(catalogPath))
-                {
-                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
-                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
-                        catalogPath,
-                        stagedEdited,
-                        stagedCatalog,
-                        bundleNameMatch: bundleName);
-                }
-
-                token.ThrowIfCancellationRequested();
-                Directory.Move(staging, output);
-                committed = true;
+                stdout.WriteLine($"Re-encrypted with profile: {result.ReEncryptedProfileId}");
             }
-            finally
-            {
-                if (!committed)
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-                }
-            }
-
-            string finalEdited = Path.Combine(output, fileName);
-            CliModdingPhase23.TryRecordCliAssetEdit(
-                assetType: "Mesh",
-                assetName: null,
-                pathId: pathId,
-                inputPath: input,
-                outputFilePath: finalEdited,
-                backupFilePath: finalEdited + ".bak",
-                outputDir: output,
-                catalogUpdated: catalogResult != null,
-                reEncryptedProfileId: reEncryptedProfileId,
-                summary: string.Create(CultureInfo.InvariantCulture, $"{editResult.VertexCount:N0} verts, {editResult.TriangleCount:N0} tris, {editResult.SubMeshCount} submesh(es)"));
-
-            stdout.WriteLine($"Edited Mesh PathID {pathId} ({editResult.VertexCount} verts, {editResult.TriangleCount} tris, {editResult.SubMeshCount} submesh(es), streamed={editResult.IsStreamed}) -> {finalEdited}");
-            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
-            {
-                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
-            }
-            if (catalogResult != null)
+            if (result.CatalogUpdate is { } catalogResult)
             {
                 stdout.WriteLine($"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
             }
@@ -489,7 +307,7 @@ internal static class CliAssetEditing
             string catalogPath = Path.GetFullPath(args[0]);
             string bundlePath = Path.GetFullPath(args[1]);
             string outputDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
-            PrepareOutputDirectoryParent(outputDir, out string parent);
+            string parent = EditedCopyFiles.PrepareNewOutputDirectory(outputDir);
 
             string staging = Path.Combine(parent, $".assetstudio-catalog-{Guid.NewGuid():N}");
             string stagedOut = Path.Combine(staging, Path.GetFileName(catalogPath));
@@ -525,29 +343,28 @@ internal static class CliAssetEditing
             return CliRunner.ExitRuntimeError;
         }
     }
+}
 
-    private static void PrepareOutputDirectoryParent(string output, out string parent)
-    {
-        if (Directory.Exists(output) || File.Exists(output))
+internal static class CliEditTarget
+{
+    internal static EditedCopyTarget Create(
+        string input,
+        string output,
+        string? entry,
+        long pathId,
+        UnityFsCompressionMode compression,
+        string? catalogPath,
+        string? bundleName) => new()
         {
-            throw new IOException($"Destination already exists: '{output}'.");
-        }
-        parent = Path.GetDirectoryName(output) ?? throw new DirectoryNotFoundException("Output parent directory must exist.");
-        if (!Directory.Exists(parent))
-        {
-            throw new DirectoryNotFoundException("Output parent directory must exist.");
-        }
-    }
-
-    private static void CopyExactBackup(string inputPath, string backupPath)
-    {
-        using var source = File.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (source.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            throw new NotSupportedException("Source file exceeds 128 MiB limit.");
-        }
-        using var copy = new FileStream(backupPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        source.CopyTo(copy);
-        copy.Flush(flushToDisk: true);
-    }
+            SourceFilePath = Path.GetFullPath(input),
+            ExactOutputDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output)),
+            SerializedEntryName = entry,
+            PathId = pathId,
+            TreatAsBundle = !string.IsNullOrWhiteSpace(entry),
+            LoadLocalDecryptionProfiles = true,
+            Compression = compression,
+            CatalogPath = catalogPath,
+            CatalogBundleName = bundleName,
+            AlwaysUpdateCatalog = true
+        };
 }

@@ -77,7 +77,7 @@ internal static class CliBatchEditing
                 throw new FileNotFoundException($"Batch specification file not found: '{specPath}'.", specPath);
             }
 
-            PrepareOutputDirectoryParent(output, out string parent);
+            EditedCopyFiles.PrepareNewOutputDirectory(output);
 
             try
             {
@@ -94,75 +94,27 @@ internal static class CliBatchEditing
             }
 
             bool isBundle = DetectIsUnityFsBundle(input, parsedItems);
+            var resolvedOps = ResolveExternalTypeTrees(input, parsedItems);
+            token.ThrowIfCancellationRequested();
 
-            string staging = Path.Combine(parent, $".assetstudio-edit-{Guid.NewGuid():N}");
-            string fileName = Path.GetFileName(input);
-            string stagedEdited = Path.Combine(staging, fileName);
-            string stagedBackup = stagedEdited + ".bak";
-            Directory.CreateDirectory(staging);
-
-            bool committed = false;
-            BatchEditResult batchResult;
-            AddressablesCatalogUpdateResult? catalogResult = null;
-            try
-            {
-                CopyExactBackup(input, stagedBackup);
-                token.ThrowIfCancellationRequested();
-
-                var resolvedOps = ResolveExternalTypeTrees(input, parsedItems);
-                token.ThrowIfCancellationRequested();
-
-                batchResult = isBundle
-                    ? BatchAssetEditor.WriteBundleBatchEditedCopy(input, resolvedOps, stagedEdited, compression)
-                    : BatchAssetEditor.WriteStandaloneBatchEditedCopy(input, resolvedOps, stagedEdited);
-
-                if (!string.IsNullOrWhiteSpace(catalogPath))
+            var result = AssetEditUseCases.EditBatch(
+                new EditedCopyTarget
                 {
-                    string stagedCatalog = Path.Combine(staging, Path.GetFileName(Path.GetFullPath(catalogPath)));
-                    catalogResult = AddressablesCatalogUpdater.UpdateCatalogForBundle(
-                        catalogPath,
-                        stagedEdited,
-                        stagedCatalog,
-                        bundleNameMatch: bundleName);
-                }
-
-                token.ThrowIfCancellationRequested();
-                Directory.Move(staging, output);
-                committed = true;
-            }
-            finally
-            {
-                if (!committed)
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-                }
-            }
-
-            string finalEdited = Path.Combine(output, fileName);
-            string finalBackup = finalEdited + ".bak";
-            string? reEncryptedProfileId = batchResult.BundleRepackResult?.ReEncryptedProfileId;
-
-            for (int i = 0; i < batchResult.AppliedOperations.Count; i++)
-            {
-                var opSummary = batchResult.AppliedOperations[i];
-                string? assetName = i < parsedItems.Count ? parsedItems[i].AssetName : null;
-                CliModdingPhase23.TryRecordCliAssetEdit(
-                    assetType: opSummary.AssetType,
-                    assetName: assetName,
-                    pathId: opSummary.PathId,
-                    inputPath: input,
-                    outputFilePath: finalEdited,
-                    backupFilePath: finalBackup,
-                    outputDir: output,
-                    catalogUpdated: catalogResult != null,
-                    reEncryptedProfileId: reEncryptedProfileId,
-                    summary: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"[Batch {i + 1}/{batchResult.AppliedOperationCount}] {opSummary.Summary}"));
-            }
+                    SourceFilePath = input,
+                    ExactOutputDirectory = output,
+                    TreatAsBundle = isBundle,
+                    Compression = compression,
+                    CatalogPath = catalogPath,
+                    CatalogBundleName = bundleName,
+                    AlwaysUpdateCatalog = true
+                },
+                resolvedOps,
+                parsedItems.Select(static item => item.AssetName).ToArray(),
+                token);
+            var batchResult = result.Batch;
 
             stdout.WriteLine(
-                $"Applied batch edit ({batchResult.AppliedOperationCount} operation(s), {batchResult.ModifiedEntryCount} modified entry(ies)) -> {finalEdited}");
+                $"Applied batch edit ({batchResult.AppliedOperationCount} operation(s), {batchResult.ModifiedEntryCount} modified entry(ies)) -> {result.EditedFilePath}");
             foreach (var opSummary in batchResult.AppliedOperations)
             {
                 string entryPart = string.IsNullOrWhiteSpace(opSummary.SerializedEntryName)
@@ -170,11 +122,11 @@ internal static class CliBatchEditing
                     : $" ({opSummary.SerializedEntryName})";
                 stdout.WriteLine($"  - [{opSummary.AssetType}] PathID {opSummary.PathId}{entryPart}: {opSummary.Summary}");
             }
-            if (!string.IsNullOrWhiteSpace(reEncryptedProfileId))
+            if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
             {
-                stdout.WriteLine($"Re-encrypted with profile: {reEncryptedProfileId}");
+                stdout.WriteLine($"Re-encrypted with profile: {result.ReEncryptedProfileId}");
             }
-            if (catalogResult != null)
+            if (result.CatalogUpdate is { } catalogResult)
             {
                 stdout.WriteLine(
                     $"Updated Addressables catalog ({catalogResult.CatalogFormat}): {catalogResult.UpdatedEntryCount} entry(ies), CRC={catalogResult.NewCrc32}, Size={catalogResult.NewBundleSize}.");
@@ -266,21 +218,7 @@ internal static class CliBatchEditing
                         probeManagers[schemaPath] = probeManager;
                     }
 
-                    TypeTree? externalTree = null;
-                    foreach (var sf in probeManager.assetsFileList)
-                    {
-                        if (!string.IsNullOrWhiteSpace(mbOp.SerializedEntryName)
-                            && !string.Equals(sf.fileName, mbOp.SerializedEntryName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-                        if (sf.ObjectInfoDic.TryGetValue(mbOp.PathId, out var info)
-                            && info.serializedType?.m_Type is { m_Nodes.Count: > 0 } tree)
-                        {
-                            externalTree = tree;
-                            break;
-                        }
-                    }
+                    TypeTree? externalTree = TypeTreeSchemaUseCases.FindObjectTypeTree(probeManager, mbOp.SerializedEntryName, mbOp.PathId);
 
                     resolved.Add(mbOp with { ExternalTypeTree = externalTree });
                 }
@@ -448,11 +386,11 @@ internal static class CliBatchEditing
         if (TryGetNonEmptyString(opEl, "patchFile", out string? patchFileRel))
         {
             string patchFullPath = ResolveRelativePath(baseDir, patchFileRel!);
-            fileSpec = CliModdingPhase23.ParseMaterialEditSpecFromJsonFile(patchFullPath);
+            fileSpec = EditPatchFiles.ParseMaterialEditSpecFromJsonFile(patchFullPath);
         }
 
         MaterialEditSpec inlineSpec = ParseMaterialSpecFromJsonElement(opEl, index);
-        MaterialEditSpec merged = fileSpec != null ? MergeMaterialSpecs(fileSpec, inlineSpec) : inlineSpec;
+        MaterialEditSpec merged = fileSpec != null ? EditPatchFiles.MergeMaterialSpecs(fileSpec, inlineSpec) : inlineSpec;
         return new BatchMaterialEdit(entry, pathId, merged);
     }
 
@@ -823,84 +761,6 @@ internal static class CliBatchEditing
         };
     }
 
-    private static MaterialEditSpec MergeMaterialSpecs(MaterialEditSpec baseSpec, MaterialEditSpec overrides)
-    {
-        Dictionary<string, Color>? colors = null;
-        if (baseSpec.Colors != null || overrides.Colors != null)
-        {
-            colors = new Dictionary<string, Color>(StringComparer.Ordinal);
-            if (baseSpec.Colors != null) foreach (var kv in baseSpec.Colors) colors[kv.Key] = kv.Value;
-            if (overrides.Colors != null) foreach (var kv in overrides.Colors) colors[kv.Key] = kv.Value;
-        }
-
-        Dictionary<string, float>? floats = null;
-        if (baseSpec.Floats != null || overrides.Floats != null)
-        {
-            floats = new Dictionary<string, float>(StringComparer.Ordinal);
-            if (baseSpec.Floats != null) foreach (var kv in baseSpec.Floats) floats[kv.Key] = kv.Value;
-            if (overrides.Floats != null) foreach (var kv in overrides.Floats) floats[kv.Key] = kv.Value;
-        }
-
-        Dictionary<string, int>? ints = null;
-        if (baseSpec.Ints != null || overrides.Ints != null)
-        {
-            ints = new Dictionary<string, int>(StringComparer.Ordinal);
-            if (baseSpec.Ints != null) foreach (var kv in baseSpec.Ints) ints[kv.Key] = kv.Value;
-            if (overrides.Ints != null) foreach (var kv in overrides.Ints) ints[kv.Key] = kv.Value;
-        }
-
-        List<MaterialTexturePatch>? textures = null;
-        if (baseSpec.Textures != null || overrides.Textures != null)
-        {
-            textures = new List<MaterialTexturePatch>();
-            var overrideNames = overrides.Textures != null
-                ? new HashSet<string>(overrides.Textures.Select(static t => t.PropertyName), StringComparer.Ordinal)
-                : new HashSet<string>(StringComparer.Ordinal);
-            if (baseSpec.Textures != null)
-            {
-                foreach (var t in baseSpec.Textures)
-                {
-                    if (!overrideNames.Contains(t.PropertyName))
-                    {
-                        textures.Add(t);
-                    }
-                }
-            }
-            if (overrides.Textures != null)
-            {
-                textures.AddRange(overrides.Textures);
-            }
-        }
-
-        List<string>? removeProps = CombineStringLists(baseSpec.RemoveProperties, overrides.RemoveProperties);
-        List<string>? addKeywords = CombineStringLists(baseSpec.AddValidKeywords, overrides.AddValidKeywords);
-        List<string>? removeKeywords = CombineStringLists(baseSpec.RemoveValidKeywords, overrides.RemoveValidKeywords);
-
-        return new MaterialEditSpec
-        {
-            Colors = colors,
-            Floats = floats,
-            Ints = ints,
-            Textures = textures,
-            RemoveProperties = removeProps,
-            ShaderPPtr = overrides.ShaderPPtr ?? baseSpec.ShaderPPtr,
-            CustomRenderQueue = overrides.CustomRenderQueue ?? baseSpec.CustomRenderQueue,
-            EnableInstancingVariants = overrides.EnableInstancingVariants ?? baseSpec.EnableInstancingVariants,
-            DoubleSidedGI = overrides.DoubleSidedGI ?? baseSpec.DoubleSidedGI,
-            AddValidKeywords = addKeywords,
-            RemoveValidKeywords = removeKeywords
-        };
-    }
-
-    private static List<string>? CombineStringLists(IReadOnlyList<string>? first, IReadOnlyList<string>? second)
-    {
-        if (first == null && second == null) return null;
-        var list = new List<string>();
-        if (first != null) list.AddRange(first);
-        if (second != null) list.AddRange(second);
-        return list;
-    }
-
     private static Color ReadJsonColor(JsonElement el, string propName, int opIndex)
     {
         if (el.ValueKind == JsonValueKind.Array)
@@ -1042,31 +902,5 @@ internal static class CliBatchEditing
         byte[] bytes = new byte[checked((int)fs.Length)];
         fs.ReadExactly(bytes);
         return bytes;
-    }
-
-    private static void PrepareOutputDirectoryParent(string output, out string parent)
-    {
-        if (Directory.Exists(output) || File.Exists(output))
-        {
-            throw new IOException($"Destination already exists: '{output}'.");
-        }
-        parent = Path.GetDirectoryName(output)
-            ?? throw new DirectoryNotFoundException("Output parent directory must exist.");
-        if (!Directory.Exists(parent))
-        {
-            throw new DirectoryNotFoundException("Output parent directory must exist.");
-        }
-    }
-
-    private static void CopyExactBackup(string inputPath, string backupPath)
-    {
-        using var source = File.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (source.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            throw new NotSupportedException("Source file exceeds 128 MiB limit.");
-        }
-        using var copy = new FileStream(backupPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        source.CopyTo(copy);
-        copy.Flush(flushToDisk: true);
     }
 }

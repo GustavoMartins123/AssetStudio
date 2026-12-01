@@ -25,7 +25,7 @@ namespace AssetStudio.Avalonia.ViewModels
         Failed = 5,
     }
 
-    public sealed class ExportViewModel : ViewModelBase, IDisposable
+    public sealed class ExportViewModel : ViewModelBase, IExportProgressReporter, IDisposable
     {
         public const int DefaultProgressThrottleMs = 50;
 

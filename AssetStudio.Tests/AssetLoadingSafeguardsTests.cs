@@ -183,7 +183,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void WindowOptionsViewModel_PersistsAutoLoadExternalDependenciesSetting()
         {
-            var settings = new AvaloniaAppSettings();
+            var settings = new AppSettings();
             Assert.True(settings.AutoLoadExternalDependencies);
 
             var vm = new WindowOptionsViewModel();

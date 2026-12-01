@@ -10,7 +10,7 @@ namespace AssetStudio.Avalonia;
 
 /// <summary>
 /// Persistent, zero-copy, Avalonia DataGrid-compatible collection supporting O(1) backing swaps
-/// (<see cref="List{T}"/> / <see cref="T:AssetStudio.Avalonia.AssetItem[]"/>) and bounded-LRU
+/// (<see cref="List{T}"/> / <see cref="T:AssetStudio.Models.AssetItem[]"/>) and bounded-LRU
 /// virtualized row materialization (<see cref="ReplaceWithProvider(int, Func{int, AssetItem}, int)"/>).
 /// Implements <see cref="IDataGridCollectionView"/> directly so <c>DataGrid</c> binds to this instance
 /// without wrapping or copying rows into an internal array on <c>Reset</c>.

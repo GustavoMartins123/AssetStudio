@@ -712,7 +712,7 @@ public partial class MainWindow : Window
             {
             }
 
-            var backupDirs = Services.ProjectAnalysis.ProjectRuntimeDetector.DiscoverBackupManagedDirectories(root);
+            var backupDirs = ProjectRuntimeDetector.DiscoverBackupManagedDirectories(root);
             for (var b = 0; b < backupDirs.Count; b++)
             {
                 if (DirectoryHasDlls(backupDirs[b]))

@@ -2093,7 +2093,7 @@ public partial class MainWindow
                     }
 
                     var rel = string.Join("/", Enumerable.Range(0, a).Reverse().Select(k => pathSegments[k]));
-                    var h = Services.SemanticGraphService.ComputeUnityBonePathHash(rel);
+                    var h = AssetStudio.Modding.SemanticGraphService.ComputeUnityBonePathHash(rel);
                     if (h != 0)
                     {
                         meshBoneHashToIdx.TryAdd(h, i);

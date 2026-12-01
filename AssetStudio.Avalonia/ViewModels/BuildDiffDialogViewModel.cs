@@ -7,7 +7,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 
 namespace AssetStudio.Avalonia.ViewModels
 {

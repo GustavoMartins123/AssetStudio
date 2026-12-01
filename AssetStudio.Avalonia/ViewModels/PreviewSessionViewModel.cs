@@ -5,7 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.ViewModels
 {

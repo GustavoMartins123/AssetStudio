@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.ViewModels;
 using K4os.Compression.LZ4;
 using Xunit;
@@ -1307,7 +1307,7 @@ namespace AssetStudio.Tests
             public Task ShowErrorAsync(string title, string message) => Task.CompletedTask;
             public Task<bool> ConfirmAsync(string title, string message) => Task.FromResult(false);
             public Task<RiskyLoadChoice> ShowRiskyLoadDialogAsync(string title, string message) => Task.FromResult(RiskyLoadChoice.Cancel);
-            public Task<bool> ShowExportOptionsAsync(AvaloniaAppSettings settings) => Task.FromResult(false);
+            public Task<bool> ShowExportOptionsAsync(AppSettings settings) => Task.FromResult(false);
             public Task<ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath) => Task.FromResult<ProjectManagerDialogResult?>(null);
             public Task<bool> CopyTextToClipboardAsync(string text) => Task.FromResult(true);
             public Task<bool> OpenPathInExplorerAsync(string path) => Task.FromResult(true);

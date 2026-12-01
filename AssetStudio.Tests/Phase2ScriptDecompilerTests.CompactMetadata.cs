@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 using Xunit;
 
 namespace AssetStudio.Tests

@@ -7,7 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;

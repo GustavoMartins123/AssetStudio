@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AssetStudio\AssetStudio.csproj" />
+    <ProjectReference Include="..\AssetStudio.Models\AssetStudio.Models.csproj" />
+    <ProjectReference Include="..\AssetStudio.Indexing\AssetStudio.Indexing.csproj" />
+    <ProjectReference Include="..\AssetStudio.Analysis\AssetStudio.Analysis.csproj" />
+    <ProjectReference Include="..\AssetStudio.Scripting\AssetStudio.Scripting.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AssetStudio.Modding" />
+    <InternalsVisibleTo Include="AssetStudio.UseCases" />
+    <InternalsVisibleTo Include="AssetStudio.Avalonia" />
+    <InternalsVisibleTo Include="AssetStudio.CLI" />
+    <InternalsVisibleTo Include="AssetStudio.Tests" />
+  </ItemGroup>
+</Project>

@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.ViewModels
 {

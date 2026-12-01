@@ -12,7 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 using Xunit;
 
@@ -567,7 +567,7 @@ public class CombatActor : MonoBehaviour // TypeDefIndex: 101
 
             // Drop a native/corrupted fake DLL alongside a real managed assembly with missing external refs
             File.WriteAllBytes(Path.Combine(managedDir, "CorruptedNative.dll"), new byte[] { 0x4D, 0x5A, 0x00, 0xFF, 0x10, 0x20 });
-            File.Copy(typeof(CSharpProjectExporterService).Assembly.Location, Path.Combine(managedDir, "AssetStudio.Avalonia.dll"));
+            File.Copy(typeof(CSharpProjectExporterService).Assembly.Location, Path.Combine(managedDir, "AssetStudio.Scripting.dll"));
 
             var outDir = Path.Combine(tempRoot, "OutPartial");
             var exporter = new CSharpProjectExporterService();
@@ -576,14 +576,14 @@ public class CombatActor : MonoBehaviour // TypeDefIndex: 101
                 OutputDirectory = outDir,
                 ProjectName = "ResilientExport",
                 ManagedDirectories = new[] { managedDir },
-                SelectedAssemblyNames = new[] { "AssetStudio.Avalonia" },
+                SelectedAssemblyNames = new[] { "AssetStudio.Scripting" },
                 GenerateUnityMetaFiles = false
             });
 
             Assert.True(result.Success, result.ErrorMessage);
             Assert.Equal(1, result.GameAssembliesCount);
             Assert.True(result.TotalTypesExported > 20);
-            // Referenced assemblies (Avalonia, AssetStudio, etc.) were not in Managed/, so unresolvedReferences is populated
+            // Referenced assemblies (AssetStudio, ICSharpCode.Decompiler, etc.) were not in Managed/, so unresolvedReferences is populated
             Assert.NotEmpty(result.UnresolvedReferences);
             Assert.True(File.Exists(result.ReportPath));
         }

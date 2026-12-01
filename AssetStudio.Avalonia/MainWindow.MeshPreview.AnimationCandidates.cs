@@ -676,7 +676,7 @@ public partial class MainWindow
 
             // 1. Run SemanticGraphService locally on clip.assetsFile (and loaded files) to catch same-file Controller -> Animator -> Avatar + Mesh and Legacy Animation -> Mesh.
             var localRelations = new SemanticAssetRelations();
-            Services.SemanticGraphService.BuildSemanticRelationsForFilesBackground(
+            AssetStudio.Modding.SemanticGraphService.BuildSemanticRelationsForFilesBackground(
                 new[] { clip.assetsFile },
                 localRelations,
                 maxDegreeOfParallelism: 1);
@@ -720,7 +720,7 @@ public partial class MainWindow
                     {
                         var rels = ReferenceEquals(file, clip.assetsFile)
                             ? localRelations
-                            : Services.SemanticGraphService.BuildAssetReferenceIndexForFile(file).SemanticRelations;
+                            : AssetStudio.Modding.SemanticGraphService.BuildAssetReferenceIndexForFile(file).SemanticRelations;
                         foreach (var ctrlEdge in rels.AssetEdges)
                         {
                             if (!string.Equals(ctrlEdge.EdgeKind, "AnimatorController", StringComparison.Ordinal)
@@ -774,8 +774,8 @@ public partial class MainWindow
                     foreach (var avatar in objs.OfType<Avatar>())
                     {
                         var rigHashes = clip.m_Legacy
-                            ? Services.SemanticGraphService.ExtractAvatarRigBoneHashes(avatar)
-                            : Services.SemanticGraphService.ExtractAvatarBindingPathHashes(avatar);
+                            ? AssetStudio.Modding.SemanticGraphService.ExtractAvatarRigBoneHashes(avatar)
+                            : AssetStudio.Modding.SemanticGraphService.ExtractAvatarBindingPathHashes(avatar);
                         if (rigHashes.Count == 0)
                         {
                             continue;
@@ -805,7 +805,7 @@ public partial class MainWindow
                     {
                         var avatarFileRels = ReferenceEquals(avatar.assetsFile, clip.assetsFile)
                             ? localRelations
-                            : Services.SemanticGraphService.BuildAssetReferenceIndexForFile(avatar.assetsFile).SemanticRelations;
+                            : AssetStudio.Modding.SemanticGraphService.BuildAssetReferenceIndexForFile(avatar.assetsFile).SemanticRelations;
                         avatarMeshId = avatarFileRels.AssetEdges
                             .FirstOrDefault(e => string.Equals(e.SourceAssetId, avatarId, StringComparison.Ordinal)
                                 && string.Equals(e.EdgeKind, "Mesh", StringComparison.Ordinal)
@@ -845,7 +845,7 @@ public partial class MainWindow
                             .Select(a =>
                             {
                                 var go = ResolveGameObjectBackground(file, a.m_GameObject);
-                                return go != null ? Services.SemanticGraphService.ResolveTransformForGameObjectBackground(file, go) : null;
+                                return go != null ? AssetStudio.Modding.SemanticGraphService.ResolveTransformForGameObjectBackground(file, go) : null;
                             })
                             .Where(t => t != null)
                             .Select(t => t!)
@@ -858,7 +858,7 @@ public partial class MainWindow
                                 continue;
                             }
 
-                            var smrMeshId = Services.SemanticGraphService.GetSemanticAssetIdFromPPtr(file, smr.m_Mesh, ClassIDType.Mesh);
+                            var smrMeshId = AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(file, smr.m_Mesh, ClassIDType.Mesh);
                             if (string.IsNullOrWhiteSpace(smrMeshId) || !seenMeshKeys.Add(smrMeshId))
                             {
                                 continue;
@@ -1346,8 +1346,8 @@ public partial class MainWindow
         }
 
         var avatarPathHashes = clip.m_Legacy
-            ? Services.SemanticGraphService.ExtractAvatarRigBoneHashes(avatar)
-            : Services.SemanticGraphService.ExtractAvatarBindingPathHashes(avatar);
+            ? AssetStudio.Modding.SemanticGraphService.ExtractAvatarRigBoneHashes(avatar)
+            : AssetStudio.Modding.SemanticGraphService.ExtractAvatarBindingPathHashes(avatar);
         if (avatarPathHashes.Count == 0)
         {
             return false;

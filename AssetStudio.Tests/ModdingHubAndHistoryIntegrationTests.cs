@@ -43,7 +43,7 @@ public sealed class ModdingHubAndHistoryIntegrationTests
         string replacementFile = Path.Combine(temp.Path, "replacement.txt");
         File.WriteAllText(replacementFile, "Hub VM verified payload v1", new UTF8Encoding(false));
         string editOutputRoot = Path.Combine(temp.Path, "edit_out");
-        var editCopy = GuiFeatureBridgeService.CreateVerifiedTextAssetEditedCopy(
+        var editCopy = AssetEditUseCases.CreateVerifiedTextAssetEditedCopy(
             targetBundle,
             Fixture60003Entry,
             Fixture60003TextAssetPathId,
@@ -83,7 +83,7 @@ public sealed class ModdingHubAndHistoryIntegrationTests
             asZipArchive: true);
 
         string backupRoot = Path.Combine(temp.Path, "backups");
-        var applyResult = GuiFeatureBridgeService.ApplyModPatchPackage(
+        var applyResult = ModPackageUseCases.ApplyModPatchPackage(
             packagePath,
             gameRoot,
             backupRoot,
@@ -200,7 +200,7 @@ public sealed class ModdingHubAndHistoryIntegrationTests
         string replacementPath = Path.Combine(temp.Path, "text.txt");
         File.WriteAllText(replacementPath, "Bridge history auto-record text", new UTF8Encoding(false));
 
-        var editResult = GuiFeatureBridgeService.CreateVerifiedTextAssetEditedCopy(
+        var editResult = AssetEditUseCases.CreateVerifiedTextAssetEditedCopy(
             bundlePath,
             Fixture60003Entry,
             Fixture60003TextAssetPathId,
@@ -211,7 +211,7 @@ public sealed class ModdingHubAndHistoryIntegrationTests
             projectRoot: gameRoot,
             assetName: "bridge_text");
 
-        var snapAfterEdit = GuiFeatureBridgeService.LoadModHistory(store);
+        var snapAfterEdit = ModPackageUseCases.LoadModHistory(store);
         var recordedEdit = Assert.Single(snapAfterEdit.AssetEdits);
         Assert.Equal("TextAsset", recordedEdit.AssetType);
         Assert.Equal("bridge_text", recordedEdit.AssetName);
@@ -235,24 +235,24 @@ public sealed class ModdingHubAndHistoryIntegrationTests
             pkg2,
             asZipArchive: true);
 
-        var conflicts = GuiFeatureBridgeService.DetectModPackageConflicts(new[] { pkg1, pkg2 });
+        var conflicts = ModPackageUseCases.DetectModPackageConflicts(new[] { pkg1, pkg2 });
         var conflict = Assert.Single(conflicts);
         Assert.Equal("fixture.bundle", conflict.RelativePath);
         Assert.Equal(2, conflict.Packages.Count);
 
         // Apply & verify auto-record
         string backupRoot = Path.Combine(temp.Path, "backups");
-        var apply = GuiFeatureBridgeService.ApplyModPatchPackage(pkg1, gameRoot, backupRoot, historyStore: store);
-        var recordedInstall = Assert.Single(GuiFeatureBridgeService.LoadModHistory(store).ModInstalls);
+        var apply = ModPackageUseCases.ApplyModPatchPackage(pkg1, gameRoot, backupRoot, historyStore: store);
+        var recordedInstall = Assert.Single(ModPackageUseCases.LoadModHistory(store).ModInstalls);
         Assert.Equal(ModHistoryStore.StatusApplied, recordedInstall.Status);
 
-        var liveApplied = GuiFeatureBridgeService.VerifyModInstallOnDisk(recordedInstall, store);
+        var liveApplied = ModPackageUseCases.VerifyModInstallOnDisk(recordedInstall, store);
         Assert.Equal(ModHistoryStore.StatusApplied, liveApplied.LiveStatus);
         Assert.True(liveApplied.CanRestoreOneClick);
 
         // Restore & verify auto-marked Restored
-        GuiFeatureBridgeService.RestoreModPatchPackage(apply.RestoreManifestPath, gameRoot, historyStore: store);
-        var afterRestore = Assert.Single(GuiFeatureBridgeService.LoadModHistory(store).ModInstalls);
+        ModPackageUseCases.RestoreModPatchPackage(apply.RestoreManifestPath, gameRoot, historyStore: store);
+        var afterRestore = Assert.Single(ModPackageUseCases.LoadModHistory(store).ModInstalls);
         Assert.Equal(ModHistoryStore.StatusRestored, afterRestore.Status);
     }
 
@@ -294,7 +294,7 @@ public sealed class ModdingHubAndHistoryIntegrationTests
         DecryptionHelper.RegisterProfile(profile);
         try
         {
-            var result = GuiFeatureBridgeService.CreateVerifiedTextAssetEditedCopy(
+            var result = AssetEditUseCases.CreateVerifiedTextAssetEditedCopy(
                 encryptedSource,
                 Fixture60003Entry,
                 Fixture60003TextAssetPathId,

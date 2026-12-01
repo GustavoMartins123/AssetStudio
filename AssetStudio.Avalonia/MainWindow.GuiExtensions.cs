@@ -2039,7 +2039,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMeshEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedMeshEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -2113,7 +2113,7 @@ public partial class MainWindow
         try
         {
             var summary = await Task.Run(() =>
-                GuiFeatureBridgeService.ExportLive2DModels(loadedFiles, savePath, CancellationToken.None));
+                Live2DExportUseCases.ExportModels(loadedFiles, savePath, CancellationToken.None));
 
             StatusStripUpdate(summary.StatusMessage);
 
@@ -2189,7 +2189,7 @@ public partial class MainWindow
                 byte[] replacementBytes = await Task.Run(() =>
                 {
                     using var fs = File.Open(replacementFiles[0], FileMode.Open, FileAccess.Read, FileShare.Read);
-                    if (fs.Length > GuiFeatureBridgeService.MaxTextAssetEditBytes)
+                    if (fs.Length > AssetEditUseCases.MaxTextAssetEditBytes)
                     {
                         throw new NotSupportedException("Replacement file must be at most 128 MiB.");
                     }
@@ -2232,7 +2232,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedTextAssetEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedTextAssetEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -2386,7 +2386,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedTexture2DEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedTexture2DEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -2544,7 +2544,7 @@ public partial class MainWindow
 
             try
             {
-                patches = GuiFeatureBridgeService.ParseMonoBehaviourPatchesFromFile(patchFiles[0]);
+                patches = EditPatchFiles.ParseMonoBehaviourPatchesFromFile(patchFiles[0]);
             }
             catch (Exception ex)
             {
@@ -2592,7 +2592,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMonoBehaviourEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedMonoBehaviourEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,

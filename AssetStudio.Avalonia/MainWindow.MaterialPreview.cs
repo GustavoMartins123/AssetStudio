@@ -442,7 +442,7 @@ public partial class MainWindow
         var previewMaterialId = displayMaterial.assetsFile != null
             ? AssetHandle.BuildUniqueID(displayMaterial.assetsFile, displayMaterial.m_PathID)
             : materialId;
-        var mainSlotName = Services.SemanticGraphService.SelectMainTextureSlotNameForRelations(displayMaterial) ?? string.Empty;
+        var mainSlotName = AssetStudio.Modding.SemanticGraphService.SelectMainTextureSlotNameForRelations(displayMaterial) ?? string.Empty;
         var mainTexId = resolvedMainTexture?.assetsFile != null
             ? AssetHandle.BuildUniqueID(resolvedMainTexture.assetsFile, resolvedMainTexture.m_PathID)
             : string.Empty;
@@ -481,7 +481,7 @@ public partial class MainWindow
                 "lazy_backfill"));
         }
 
-        var (r, g, b, a) = Services.SemanticGraphService.ExtractMaterialBaseColor(displayMaterial);
+        var (r, g, b, a) = AssetStudio.Modding.SemanticGraphService.ExtractMaterialBaseColor(displayMaterial);
         var shaderName = displayMaterial.m_Shader != null && displayMaterial.m_Shader.TryGet(out var sh) && sh != null
             ? (sh.m_ParsedForm?.m_Name ?? sh.m_Name ?? string.Empty)
             : string.Empty;

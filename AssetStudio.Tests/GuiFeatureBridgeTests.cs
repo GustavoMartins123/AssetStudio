@@ -20,7 +20,7 @@ namespace AssetStudio.Tests
             var tempDir = Path.Combine(Path.GetTempPath(), "as-gui-live2d-" + Guid.NewGuid().ToString("N"));
             try
             {
-                var summary = GuiFeatureBridgeService.ExportLive2DModels(Array.Empty<SerializedFile>(), tempDir);
+                var summary = Live2DExportUseCases.ExportModels(Array.Empty<SerializedFile>(), tempDir);
                 Assert.Equal(0, summary.ModelCount);
                 Assert.Contains("No Live2D Cubism", summary.StatusMessage);
                 Assert.True(Directory.Exists(tempDir));
@@ -60,7 +60,7 @@ namespace AssetStudio.Tests
                 File.WriteAllText(replacementFile, expectedText, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
                 var outRoot = Path.Combine(tempDir, "out");
-                var result = GuiFeatureBridgeService.CreateVerifiedTextAssetEditedCopy(
+                var result = AssetEditUseCases.CreateVerifiedTextAssetEditedCopy(
                     bundleFixture,
                     entryName,
                     textPathId,

@@ -1,7 +1,7 @@
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Analysis;
+using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Data.Converters;
 using Avalonia.Media;

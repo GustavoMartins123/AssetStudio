@@ -413,8 +413,8 @@ namespace AssetStudio.Tests
                 string encrypted = Path.Combine(deepBundles, "stage.bundle");
                 File.WriteAllBytes(encrypted, new byte[96]);
 
-                var store = new AssetStudio.Avalonia.ProjectManagerStore(storeDir);
-                var project = new AssetStudio.Avalonia.ManagedProject
+                var store = new AssetStudio.ProjectStorage.ProjectManagerStore(storeDir);
+                var project = new AssetStudio.ProjectStorage.ManagedProject
                 {
                     Name = "SampleGame",
                     ProjectRoot = gameRoot
@@ -495,7 +495,7 @@ namespace AssetStudio.Tests
             public Task ShowErrorAsync(string title, string message) => Task.CompletedTask;
             public Task<bool> ConfirmAsync(string title, string message) => Task.FromResult(false);
             public Task<AssetStudio.Avalonia.RiskyLoadChoice> ShowRiskyLoadDialogAsync(string title, string message) => Task.FromResult(AssetStudio.Avalonia.RiskyLoadChoice.Cancel);
-            public Task<bool> ShowExportOptionsAsync(AssetStudio.Avalonia.AvaloniaAppSettings settings) => Task.FromResult(false);
+            public Task<bool> ShowExportOptionsAsync(AssetStudio.ProjectStorage.AppSettings settings) => Task.FromResult(false);
             public Task<AssetStudio.Avalonia.Services.ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath) => Task.FromResult<AssetStudio.Avalonia.Services.ProjectManagerDialogResult?>(null);
             public Task<bool> CopyTextToClipboardAsync(string text) => Task.FromResult(false);
             public Task<bool> OpenPathInExplorerAsync(string path) => Task.FromResult(false);

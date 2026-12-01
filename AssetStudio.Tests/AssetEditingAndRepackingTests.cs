@@ -639,7 +639,7 @@ public sealed class AssetEditingAndRepackingTests
             // Texture2D GUI bridge
             string pngPath = Path.Combine(temp.FullName, "gui_tex.png");
             WriteTestPng(pngPath, 8, 8, (_, _) => [255, 128, 64, 255]);
-            var texResult = GuiFeatureBridgeService.CreateVerifiedTexture2DEditedCopy(
+            var texResult = AssetEditUseCases.CreateVerifiedTexture2DEditedCopy(
                 Fixture60003Bundle,
                 Fixture60003Entry,
                 -4160750700218120587L,
@@ -661,15 +661,15 @@ public sealed class AssetEditingAndRepackingTests
             // MonoBehaviour patch file parser (JSON + key=value) + GUI bridge
             string jsonPatchFile = Path.Combine(temp.FullName, "patch.json");
             File.WriteAllText(jsonPatchFile, "{\"intValue\": 4242, \"text\": \"gui_json_patch\", \"flag\": false}", Encoding.UTF8);
-            var jsonPatches = GuiFeatureBridgeService.ParseMonoBehaviourPatchesFromFile(jsonPatchFile);
+            var jsonPatches = EditPatchFiles.ParseMonoBehaviourPatchesFromFile(jsonPatchFile);
             Assert.Equal(3, jsonPatches.Count);
 
             string kvPatchFile = Path.Combine(temp.FullName, "patch.txt");
             File.WriteAllText(kvPatchFile, "# comment\nintValue=5150\ntext=gui_kv_patch\n", Encoding.UTF8);
-            var kvPatches = GuiFeatureBridgeService.ParseMonoBehaviourPatchesFromFile(kvPatchFile);
+            var kvPatches = EditPatchFiles.ParseMonoBehaviourPatchesFromFile(kvPatchFile);
             Assert.Equal(2, kvPatches.Count);
 
-            var mbResult = GuiFeatureBridgeService.CreateVerifiedMonoBehaviourEditedCopy(
+            var mbResult = AssetEditUseCases.CreateVerifiedMonoBehaviourEditedCopy(
                 Fixture60003Bundle,
                 Fixture60003Entry,
                 -4778779971266212079L,

@@ -243,7 +243,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMonoBehaviourEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedMonoBehaviourEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -586,7 +586,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedTexture2DEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedTexture2DEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,
@@ -834,7 +834,7 @@ public partial class MainWindow
         {
             string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
             string? projectRoot = ResolveCurrentProjectRootForHistory();
-            var result = await Task.Run(() => GuiFeatureBridgeService.CreateVerifiedMeshEditedCopy(
+            var result = await Task.Run(() => AssetEditUseCases.CreateVerifiedMeshEditedCopy(
                 sourcePath,
                 serializedEntryName,
                 item.PathID,

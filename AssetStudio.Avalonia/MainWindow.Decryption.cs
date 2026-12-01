@@ -6,7 +6,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
 using Avalonia.Threading;

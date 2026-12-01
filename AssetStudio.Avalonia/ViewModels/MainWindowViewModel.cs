@@ -4,8 +4,8 @@ using System.ComponentModel;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Analysis;
+using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -1099,7 +1099,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var settings = new AvaloniaAppSettings();
+            var settings = new AppSettings();
             Options.ApplyToSettings(settings);
             if (await _dialogService.ShowExportOptionsAsync(settings))
             {
@@ -2450,7 +2450,7 @@ namespace AssetStudio.Avalonia.ViewModels
             public Task<MemoryPressureResult> ShowMemoryPressureDialogAsync(string title, string message)
                 => Task.FromResult(MemoryPressureResult.Continue);
 
-            public Task<bool> ShowExportOptionsAsync(AvaloniaAppSettings settings)
+            public Task<bool> ShowExportOptionsAsync(AppSettings settings)
                 => Task.FromResult(false);
 
             public Task<ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath)

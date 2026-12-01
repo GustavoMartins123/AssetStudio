@@ -200,7 +200,7 @@ public partial class MainWindow
                     WorldMatrix = System.Numerics.Matrix4x4.Identity,
                     Name = m_Mesh.m_Name ?? localAssetItem.Name,
                     SourceFileName = m_Mesh.assetsFile?.fileName ?? string.Empty,
-                    SubMeshSurfaces = Array.Empty<Services.Scene3DResolvedSurface>()
+                    SubMeshSurfaces = Array.Empty<AssetStudio.Models.Scene3DResolvedSurface>()
                 };
                 var initialSnapshot = Services.UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(
                     new[] { initialPart },
@@ -256,7 +256,7 @@ public partial class MainWindow
                     return;
                 }
 
-                var subMeshSurfaces = new List<Services.Scene3DResolvedSurface>();
+                var subMeshSurfaces = new List<AssetStudio.Models.Scene3DResolvedSurface>();
                 string infoText;
                 string materialsSummary;
                 bool hasAnyMaterial;
@@ -287,13 +287,13 @@ public partial class MainWindow
                         }
                         else
                         {
-                            subMeshSurfaces.Add(new Services.Scene3DResolvedSurface(
+                            subMeshSurfaces.Add(new AssetStudio.Models.Scene3DResolvedSurface(
                                 BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
                                 TextureAssetId: string.Empty,
                                 UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                                 PreserveAlpha: false,
                                 MaterialName: string.Empty,
-                                ShadingMode: Services.Scene3DShadingMode.BasicFallback));
+                                ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback));
                         }
                     }
 
@@ -342,13 +342,13 @@ public partial class MainWindow
                         }
                         else
                         {
-                            subMeshSurfaces.Add(new Services.Scene3DResolvedSurface(
+                            subMeshSurfaces.Add(new AssetStudio.Models.Scene3DResolvedSurface(
                                 BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
                                 TextureAssetId: string.Empty,
                                 UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                                 PreserveAlpha: false,
                                 MaterialName: string.Empty,
-                                ShadingMode: Services.Scene3DShadingMode.BasicFallback));
+                                ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback));
                         }
                     }
 
@@ -498,7 +498,7 @@ public partial class MainWindow
                 }
 
                 var allSlotSpecs = new List<(string MaterialName, global::OpenTK.Mathematics.Vector4 BaseColor)>();
-                var allResolvedSurfaces = new List<Services.Scene3DResolvedSurface>();
+                var allResolvedSurfaces = new List<AssetStudio.Models.Scene3DResolvedSurface>();
                 var allSubMeshTextureIds = new List<string?>();
                 var allSubMeshPreserveAlpha = new List<bool>();
                 var allSubMeshEyeMaterialIds = new List<string?>();
@@ -508,13 +508,13 @@ public partial class MainWindow
                 string? cacheSignature = currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder)
                     ? _sqliteCache.GetFolderSignature(currentScanResult)
                     : null;
-                var defaultSkinnedSurface = new Services.Scene3DResolvedSurface(
+                var defaultSkinnedSurface = new AssetStudio.Models.Scene3DResolvedSurface(
                     BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
                     TextureAssetId: string.Empty,
                     UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
                     PreserveAlpha: false,
                     MaterialName: string.Empty,
-                    ShadingMode: Services.Scene3DShadingMode.BasicFallback);
+                    ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback);
 
                 for (var partIdx = 0; partIdx < partsSnapshot.Length; partIdx++)
                 {

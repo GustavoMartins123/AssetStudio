@@ -311,7 +311,7 @@ public partial class MainWindow
 
             var animFile = anim.assetsFile ?? sourceFile;
             var animGo = ResolveGameObjectBackground(animFile, anim.m_GameObject);
-            var animTr = animGo != null ? Services.SemanticGraphService.ResolveTransformForGameObjectBackground(animFile, animGo) : null;
+            var animTr = animGo != null ? AssetStudio.Modding.SemanticGraphService.ResolveTransformForGameObjectBackground(animFile, animGo) : null;
             if (animTr != null && seenIds.Add(animTr.m_PathID))
             {
                 roots.Add(animTr);

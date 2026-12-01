@@ -1,5 +1,5 @@
 using AssetStudio;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
 using Avalonia.Threading;

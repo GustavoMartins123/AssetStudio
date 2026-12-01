@@ -347,7 +347,7 @@ namespace AssetStudio.Tests
                             AssetGrouping = AssetGroupOption.TypeName,
                             RestoreExtensionName = true
                         },
-                        ViewModel = vm,
+                        ProgressReporter = vm,
                         Progress = syncProgress,
                         MaxDegreeOfParallelism = 4
                     },
@@ -431,7 +431,7 @@ namespace AssetStudio.Tests
                         LazySourceKeyResolver = x => x.Handle?.OriginalPath,
                         MaxSourceFilesPerBatch = 2,
                         MaxDegreeOfParallelism = 1,
-                        ViewModel = vm,
+                        ProgressReporter = vm,
                         CustomItemExporter = (asset, dir, ctx) =>
                         {
                             Assert.True(ctx.TryGetAssetFilePath(dir, asset.Name, ".txt", asset, out var filePath));

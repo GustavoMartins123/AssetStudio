@@ -633,7 +633,7 @@ public sealed class MajorExpansionsTests
 
             // 2) GUI Feature Bridge service
             string guiOutRoot = Path.Combine(temp.FullName, "gui_out");
-            var guiResult = GuiFeatureBridgeService.CreateVerifiedMeshEditedCopy(
+            var guiResult = AssetEditUseCases.CreateVerifiedMeshEditedCopy(
                 sourceBundleCopy,
                 Fixture60003Entry,
                 Fixture60003GridMeshPathId,

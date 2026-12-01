@@ -361,7 +361,7 @@ namespace AssetStudio.Tests
                 Assert.Contains(allProjects, p => p.Id == projectB.Id);
 
                 // Global settings round-trip
-                var globalSettings = new AvaloniaAppSettings
+                var globalSettings = new AppSettings
                 {
                     DisplayInfo = false,
                     DisplayAll = true,
@@ -377,7 +377,7 @@ namespace AssetStudio.Tests
 
                 // Per-project settings round-trip
                 var customExportDir = Path.Combine(tempRoot, "CustomExportA");
-                var projectSettings = new AvaloniaAppSettings
+                var projectSettings = new AppSettings
                 {
                     ProjectRoot = projectRootA,
                     LoadFolderPath = projectRootA,

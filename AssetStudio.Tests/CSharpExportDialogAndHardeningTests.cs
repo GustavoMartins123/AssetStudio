@@ -9,7 +9,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 using Xunit;
 

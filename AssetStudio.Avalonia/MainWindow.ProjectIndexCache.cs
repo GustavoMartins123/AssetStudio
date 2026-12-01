@@ -76,11 +76,34 @@ public partial class MainWindow : Window
     private static void DeletePreviewCacheFolder(string folderPath) =>
         ProjectLoadingService.DeletePreviewCacheFolder(folderPath);
 
-    private MeshPreviewGeometryCache? LoadMeshPreviewGeometryCache(Mesh mesh, float densityPercent) =>
-        ProjectLoadingService.LoadMeshPreviewGeometryCache(_sqliteCache, GetCurrentCacheFolderPath(), currentScanResult, mesh, densityPercent);
+    private MeshPreviewGeometryCache? LoadMeshPreviewGeometryCache(Mesh mesh, float densityPercent)
+    {
+        var bytes = ProjectLoadingService.LoadMeshPreviewGeometryBytes(_sqliteCache, GetCurrentCacheFolderPath(), currentScanResult, mesh, densityPercent, MeshPreviewGeometryCache.AlgorithmVersion);
+        if (bytes == null)
+        {
+            return null;
+        }
 
-    private void SaveMeshPreviewGeometryCache(Mesh mesh, float densityPercent, MeshPreviewGeometryCache cache) =>
-        ProjectLoadingService.EnqueueSaveMeshPreviewGeometryCache(_sqliteCache, GetCurrentCacheFolderPath(), currentScanResult, mesh, densityPercent, cache);
+        try
+        {
+            return MeshPreviewGeometryCacheSerializer.Deserialize(bytes);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to load mesh preview geometry cache: {ex.Message}");
+            return null;
+        }
+    }
+
+    private void SaveMeshPreviewGeometryCache(Mesh mesh, float densityPercent, MeshPreviewGeometryCache cache)
+    {
+        if (cache == null)
+        {
+            return;
+        }
+
+        ProjectLoadingService.EnqueueSaveMeshPreviewGeometryBytes(_sqliteCache, GetCurrentCacheFolderPath(), currentScanResult, mesh, densityPercent, MeshPreviewGeometryCacheSerializer.Serialize(cache), MeshPreviewGeometryCache.AlgorithmVersion);
+    }
 
     private TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(string textureAssetId, int maxDimension) =>
         ProjectLoadingService.TryLoadCachedTexturePreviewThumbnailByAssetId(

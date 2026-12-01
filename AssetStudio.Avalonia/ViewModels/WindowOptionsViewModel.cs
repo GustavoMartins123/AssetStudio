@@ -223,7 +223,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        public void LoadFromSettings(AvaloniaAppSettings settings)
+        public void LoadFromSettings(AppSettings settings)
         {
             ArgumentNullException.ThrowIfNull(settings);
 
@@ -238,7 +238,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SelectedTheme = ParseThemePreference(settings.SelectedTheme);
         }
 
-        public void ApplyToSettings(AvaloniaAppSettings settings)
+        public void ApplyToSettings(AppSettings settings)
         {
             ArgumentNullException.ThrowIfNull(settings);
 

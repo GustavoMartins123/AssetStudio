@@ -185,16 +185,9 @@ namespace AssetStudio.Avalonia.Services
     /// </summary>
     public static class AudioPreviewPreparer
     {
-        public delegate bool TranscodeToWavDelegate(string inputPath, string outputPath, CancellationToken cancellationToken);
-
         public static bool IsFsb5Header(byte[]? data)
         {
-            return data != null
-                && data.Length >= 4
-                && data[0] == (byte)'F'
-                && data[1] == (byte)'S'
-                && data[2] == (byte)'B'
-                && data[3] == (byte)'5';
+            return AudioExportTranscoding.IsFsb5Header(data);
         }
 
         public static string FormatAudioClipCompressionInfo(AudioClip audioClip)
@@ -242,7 +235,7 @@ namespace AssetStudio.Avalonia.Services
             bool preferTranscode,
             CancellationToken cancellationToken,
             string? tempDirectory = null,
-            TranscodeToWavDelegate? transcoder = null)
+            AudioTranscodeToWav? transcoder = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var audioData = audioClip.m_AudioData.GetData();
@@ -276,7 +269,7 @@ namespace AssetStudio.Avalonia.Services
             bool preferTranscode,
             CancellationToken cancellationToken,
             string? tempDirectory = null,
-            TranscodeToWavDelegate? transcoder = null,
+            AudioTranscodeToWav? transcoder = null,
             int subsoundIndex = 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1135,72 +1128,6 @@ namespace AssetStudio.Avalonia.Services
             catch (ObjectDisposedException)
             {
             }
-        }
-    }
-
-    /// <summary>Unique temp-file naming and leak-free background deletion with retry (players may still hold handles).</summary>
-    internal static class MediaTempFiles
-    {
-        public static string CreateUniquePath(string directory, string prefix, string extension)
-        {
-            Directory.CreateDirectory(directory);
-            return Path.Combine(directory, $"{prefix}{Guid.NewGuid():N}{extension}");
-        }
-
-        public static void TryDeleteNow(string? path)
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                return;
-            }
-
-            try
-            {
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        public static Task DeleteInBackground(string? path, int attempts, int retryDelayMs)
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                return Task.CompletedTask;
-            }
-
-            return Task.Run(async () =>
-            {
-                for (var attempt = 0; attempt < attempts; attempt++)
-                {
-                    try
-                    {
-                        if (!File.Exists(path))
-                        {
-                            return;
-                        }
-
-                        File.Delete(path);
-                        return;
-                    }
-                    catch (IOException)
-                    {
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                    }
-                    catch
-                    {
-                        return;
-                    }
-
-                    await Task.Delay(retryDelayMs).ConfigureAwait(false);
-                }
-            });
         }
     }
 

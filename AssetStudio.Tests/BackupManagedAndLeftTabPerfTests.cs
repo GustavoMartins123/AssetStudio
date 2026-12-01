@@ -2,8 +2,8 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Analysis;
+using AssetStudio.Scripting;
 using Xunit;
 
 namespace AssetStudio.Tests

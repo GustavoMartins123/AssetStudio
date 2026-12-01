@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:coremodding="using:AssetStudio.Modding"
         xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
         xmlns:svc="using:AssetStudio.Avalonia.Services"
         xmlns:local="using:AssetStudio.Avalonia"
@@ -105,7 +106,7 @@
                                      Background="Transparent"
                                      BorderThickness="0">
                                 <ListBox.ItemTemplate>
-                                    <DataTemplate x:DataType="svc:AnimatorGraphState" x:CompileBindings="True">
+                                    <DataTemplate x:DataType="coremodding:AnimatorGraphState" x:CompileBindings="True">
                                         <StackPanel Spacing="1" Margin="2,2">
                                             <TextBlock Text="{Binding ListDisplayName}"
                                                        FontWeight="SemiBold"
@@ -132,7 +133,7 @@
                                  Background="Transparent"
                                  BorderThickness="0">
                             <ListBox.ItemTemplate>
-                                <DataTemplate x:DataType="svc:AnimatorGraphParameter" x:CompileBindings="True">
+                                <DataTemplate x:DataType="coremodding:AnimatorGraphParameter" x:CompileBindings="True">
                                     <TextBlock Text="{Binding DisplayLine}"
                                                FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
                                                FontSize="11"
@@ -160,7 +161,7 @@
                                  Background="Transparent"
                                  BorderThickness="0">
                             <ListBox.ItemTemplate>
-                                <DataTemplate x:DataType="svc:AnimatorClipOverrideEntry" x:CompileBindings="True">
+                                <DataTemplate x:DataType="coremodding:AnimatorClipOverrideEntry" x:CompileBindings="True">
                                     <TextBlock Text="{Binding DisplayLine}"
                                                FontSize="11"
                                                TextTrimming="CharacterEllipsis"
@@ -367,7 +368,7 @@
                                 <TextBlock Text="Referenced AnimationClips" FontWeight="SemiBold" FontSize="12" />
                                 <ItemsControl ItemsSource="{Binding SelectedState.Clips}">
                                     <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="svc:AnimatorGraphClipRef" x:CompileBindings="True">
+                                        <DataTemplate x:DataType="coremodding:AnimatorGraphClipRef" x:CompileBindings="True">
                                             <Border BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                                     BorderThickness="1"
                                                     CornerRadius="4"
@@ -417,7 +418,7 @@
                                 <TextBlock Text="Outgoing Transitions" FontWeight="SemiBold" FontSize="12" />
                                 <ItemsControl ItemsSource="{Binding SelectedStateOutgoingTransitions}">
                                     <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="svc:AnimatorGraphTransition" x:CompileBindings="True">
+                                        <DataTemplate x:DataType="coremodding:AnimatorGraphTransition" x:CompileBindings="True">
                                             <Border BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                                     BorderThickness="1"
                                                     CornerRadius="4"
@@ -458,7 +459,7 @@
                                 <TextBlock Text="Incoming Transitions" FontWeight="SemiBold" FontSize="12" />
                                 <ItemsControl ItemsSource="{Binding SelectedStateIncomingTransitions}">
                                     <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="svc:AnimatorGraphTransition" x:CompileBindings="True">
+                                        <DataTemplate x:DataType="coremodding:AnimatorGraphTransition" x:CompileBindings="True">
                                             <Border BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                                     BorderThickness="1"
                                                     CornerRadius="4"

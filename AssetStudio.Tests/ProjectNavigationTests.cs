@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.ViewModels;
 using Microsoft.Data.Sqlite;
 using Xunit;
@@ -187,9 +187,9 @@ namespace AssetStudio.Tests
                     Type t when t == typeof(Action<int>) => (Action<int>)(_ => { }),
                     Type t when t == typeof(Action<bool>) => (Action<bool>)(_ => { }),
                     Type t when t == typeof(Action<PreviewChannelMask>) => (Action<PreviewChannelMask>)(_ => { }),
-                    Type t when t == typeof(Func<AssetStudio.Avalonia.Services.AssetReferenceItem?, Task>) => (Func<AssetStudio.Avalonia.Services.AssetReferenceItem?, Task>)(_ => Task.CompletedTask),
-                    Type t when t == typeof(Func<AssetStudio.Avalonia.Services.Scripting.AssemblyTypeEntry?, Task>) => (Func<AssetStudio.Avalonia.Services.Scripting.AssemblyTypeEntry?, Task>)(_ => Task.CompletedTask),
-                    Type t when t == typeof(Func<AssetStudio.Avalonia.Services.Scripting.ScriptUsageItem?, Task>) => (Func<AssetStudio.Avalonia.Services.Scripting.ScriptUsageItem?, Task>)(_ => Task.CompletedTask),
+                    Type t when t == typeof(Func<AssetStudio.Indexing.AssetReferenceItem?, Task>) => (Func<AssetStudio.Indexing.AssetReferenceItem?, Task>)(_ => Task.CompletedTask),
+                    Type t when t == typeof(Func<AssetStudio.Scripting.AssemblyTypeEntry?, Task>) => (Func<AssetStudio.Scripting.AssemblyTypeEntry?, Task>)(_ => Task.CompletedTask),
+                    Type t when t == typeof(Func<AssetStudio.Scripting.ScriptUsageItem?, Task>) => (Func<AssetStudio.Scripting.ScriptUsageItem?, Task>)(_ => Task.CompletedTask),
                     _ => throw new InvalidOperationException($"Unexpected command handler delegate type: {prop.PropertyType.FullName}")
                 };
 
@@ -704,7 +704,7 @@ namespace AssetStudio.Tests
             public Task ShowErrorAsync(string title, string message) => Task.CompletedTask;
             public Task<bool> ConfirmAsync(string title, string message) => Task.FromResult(false);
             public Task<RiskyLoadChoice> ShowRiskyLoadDialogAsync(string title, string message) => Task.FromResult(RiskyLoadChoice.Cancel);
-            public Task<bool> ShowExportOptionsAsync(AvaloniaAppSettings settings) => Task.FromResult(false);
+            public Task<bool> ShowExportOptionsAsync(AppSettings settings) => Task.FromResult(false);
 
             public Task<ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath)
             {

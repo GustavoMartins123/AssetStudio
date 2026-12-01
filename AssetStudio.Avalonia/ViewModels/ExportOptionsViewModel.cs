@@ -78,7 +78,7 @@ namespace AssetStudio.Avalonia.ViewModels
         {
         }
 
-        public ExportOptionsViewModel(AvaloniaAppSettings settings)
+        public ExportOptionsViewModel(AppSettings settings)
             : this((settings ?? throw new ArgumentNullException(nameof(settings))).ExportOptions ??= new ExportOptionsState())
         {
         }

@@ -1,0 +1,483 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using AssetStudio;
+
+namespace AssetStudio.Models;
+
+using Matrix4x4 = System.Numerics.Matrix4x4;
+
+/// <summary>
+/// Compact right-handed GPU-ready vertex/index payload and position-only occluder mesh.
+/// Holds zero references to <see cref="Mesh"/>, <see cref="SerializedFile"/>, or bundle streams,
+/// and is immediately discarded after OpenGL VBO/EBO upload.
+/// </summary>
+public sealed class Scene3DMeshGeometryPayload
+{
+    public const int VertexFloatStride = 8;
+
+    public static readonly Scene3DMeshGeometryPayload Empty = new();
+
+    public float[] InterleavedPosNormUv { get; init; } = Array.Empty<float>(); // [px,py,pz, nx,ny,nz, u,v] * vCount
+    public int[] Indices { get; init; } = Array.Empty<int>();
+    public Scene3DOccluderMesh? OccluderMesh { get; init; }
+    public bool IsValid => InterleavedPosNormUv.Length >= VertexFloatStride && Indices.Length >= 3;
+    public long EstimatedCpuBytes => (long)InterleavedPosNormUv.Length * sizeof(float) + (long)Indices.Length * sizeof(int);
+}
+
+/// <summary>
+/// Deduplicated GPU-ready mesh geometry shared by 1..N <see cref="Scene3DRenderItem"/> instances
+/// (matching SceneGlbExporter's unique-mesh instancing model so 2,000+ renderers upload only ~100-300 meshes).
+/// </summary>
+public sealed class Scene3DUniqueMesh
+{
+    public int MeshIndex { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public Mesh? SourceMesh { get; set; }
+    public Scene3DMeshGeometryPayload? PreparedGeometry { get; set; }
+    public ColliderMeshGeometry? ColliderGeometry { get; init; }
+    public string MeshSourceFileName { get; init; } = string.Empty;
+    public long MeshPathId { get; init; }
+    public int FirstSubMesh { get; init; }
+    public int SubMeshCount { get; init; } // <= 0 means all submeshes
+    public System.Numerics.Vector3 LocalMin { get; init; }
+    public System.Numerics.Vector3 LocalMax { get; init; }
+}
+
+public enum Scene3DShadingMode
+{
+    PbrApproximation = 0,
+    ToonApproximation = 1,
+    Unlit = 2,
+    BasicFallback = 3
+}
+
+public enum Scene3DDisplayMode
+{
+    LitPbr = 0,
+    AlbedoOnly = 1,
+    Wireframe = 2,
+    Normals = 3,
+    ShadingHeatmap = 4
+}
+
+public sealed record Scene3DLightInfo(
+    string Name,
+    LightType Kind,
+    System.Numerics.Vector3 DirectionOrPositionRH,
+    System.Numerics.Vector3 ColorRgb,
+    float Intensity,
+    float Range,
+    bool IsEnabled);
+
+public sealed record Scene3DEffectiveLighting(
+    System.Numerics.Vector3 KeyLightDirection,
+    System.Numerics.Vector3 KeyLightColor,
+    System.Numerics.Vector3 FillLightDirection,
+    System.Numerics.Vector3 FillLightColor,
+    System.Numerics.Vector3 AmbientColor,
+    bool UsingSceneLights,
+    string SummaryText);
+
+public sealed record Scene3DTextureRef(
+    int TextureIndex,
+    string AssetUniqueId,
+    bool PreserveAlpha);
+
+public sealed record Scene3DResolvedSurface(
+    System.Numerics.Vector4 BaseColor,
+    string TextureAssetId,
+    System.Numerics.Vector4 UvScaleOffset,
+    bool PreserveAlpha,
+    string MaterialName,
+    Texture2D? DirectTexture = null,
+    float Metallic = 0f,
+    float Roughness = 0.65f,
+    float AlphaCutoff = 0.5f,
+    int AlphaMode = 0, // 0=Opaque, 1=Mask/Cutout, 2=Blend
+    bool IsUnlit = false,
+    System.Numerics.Vector3 EmissionColor = default,
+    string NormalTextureAssetId = "",
+    float NormalScale = 1f,
+    string MaskTextureAssetId = "",
+    int MaskPackingKind = 0, // 0=None, 1=UnityMetallicGlossMap(R=Metal,A=Smooth), 2=HdrpMaskMap(R=Metal,G=AO,A=Smooth), 3=GltfMetallicRoughness(G=Rough,B=Metal), 4=OcclusionOnly(G=AO)
+    string EmissionTextureAssetId = "",
+    bool IsDoubleSided = false,
+    bool IsToon = false,
+    Scene3DShadingMode ShadingMode = Scene3DShadingMode.PbrApproximation,
+    string ShaderName = "",
+    string MaterialAssetId = "",
+    string MaterialSourceFileName = "",
+    long MaterialPathId = 0,
+    Texture2D? DirectNormalTexture = null,
+    Texture2D? DirectMaskTexture = null,
+    Texture2D? DirectEmissionTexture = null);
+
+public sealed class Scene3DRenderItem
+{
+    public int Index { get; init; }
+    public int MeshIndex { get; init; } = -1;
+    public int TextureIndex { get; init; } = -1;
+    public int NormalTextureIndex { get; init; } = -1;
+    public float NormalScale { get; init; } = 1f;
+    public int MaskTextureIndex { get; init; } = -1;
+    public int MaskPackingKind { get; init; }
+    public int EmissionTextureIndex { get; init; } = -1;
+    public string Name { get; init; } = string.Empty;
+    public string HierarchyPath { get; init; } = string.Empty;
+    public int Layer { get; init; }
+    public string LayerName { get; init; } = "Default";
+    public bool IsActive { get; init; } = true;
+    public bool IsCollider { get; init; }
+    public ColliderKind? ColliderKind { get; init; }
+    public bool IsTrigger { get; init; }
+    public bool PreserveAlpha { get; init; }
+    public float Metallic { get; init; }
+    public float Roughness { get; init; } = 0.65f;
+    public float AlphaCutoff { get; init; } = 0.5f;
+    public int AlphaMode { get; init; } // 0=Opaque, 1=Mask, 2=Blend
+    public bool IsUnlit { get; init; }
+    public bool IsDoubleSided { get; init; }
+    public bool IsToon { get; init; }
+    public Scene3DShadingMode ShadingMode { get; init; } = Scene3DShadingMode.PbrApproximation;
+    public System.Numerics.Vector3 EmissionColor { get; init; }
+    public string MaterialName { get; init; } = string.Empty;
+    public string ShaderName { get; init; } = string.Empty;
+    public string MaterialSourceFileName { get; init; } = string.Empty;
+    public long MaterialPathId { get; init; }
+    public string MeshSourceFileName { get; init; } = string.Empty;
+    public long MeshPathId { get; init; }
+    public Mesh? SourceMesh { get; set; }
+    public ColliderMeshGeometry? ColliderGeometry { get; init; }
+    public Matrix4x4 WorldMatrix { get; init; } = Matrix4x4.Identity;
+    public System.Numerics.Vector3 WorldMin { get; init; }
+    public System.Numerics.Vector3 WorldMax { get; init; }
+    public System.Numerics.Vector4 Tint { get; init; } = new(0.80f, 0.82f, 0.86f, 1.0f);
+    public System.Numerics.Vector4 UvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public long GameObjectPathId { get; init; }
+    public string SourceFileName { get; init; } = string.Empty;
+}
+
+public sealed record Scene3DPickHit(
+    Scene3DRenderItem Item,
+    float Distance,
+    System.Numerics.Vector3 WorldHitPoint,
+    bool UsedTriangleTest);
+
+public sealed record SceneLayerSummary(int Layer, string Name, int ItemCount);
+
+public sealed class Scene3DPreviewSnapshot
+{
+    private int _shadingCountsComputed;
+    private int _pbrItemCount;
+    private int _toonItemCount;
+    private int _unlitItemCount;
+    private int _fallbackItemCount;
+
+    public string SceneTitle { get; init; } = string.Empty;
+    public IReadOnlyList<Scene3DUniqueMesh> UniqueMeshes { get; init; } = Array.Empty<Scene3DUniqueMesh>();
+    public IReadOnlyList<Scene3DTextureRef> UniqueTextures { get; init; } = Array.Empty<Scene3DTextureRef>();
+    public IReadOnlyDictionary<int, Texture2D>? DirectTexturesByIndex { get; set; }
+    public IReadOnlyList<Scene3DRenderItem> Items { get; init; } = Array.Empty<Scene3DRenderItem>();
+    public IReadOnlyList<SceneLayerSummary> Layers { get; init; } = Array.Empty<SceneLayerSummary>();
+    public IReadOnlyList<Scene3DLightInfo> SceneLights { get; init; } = Array.Empty<Scene3DLightInfo>();
+    public System.Numerics.Vector3 BoundsMin { get; init; }
+    public System.Numerics.Vector3 BoundsMax { get; init; }
+    /// <summary>
+    /// Outlier-resistant framing bounds (IQR/percentile filtered) so a single far skybox or helper
+    /// never pushes the camera kilometers away from the dense scene geometry.
+    /// </summary>
+    public System.Numerics.Vector3 FocusBoundsMin { get; init; }
+    public System.Numerics.Vector3 FocusBoundsMax { get; init; }
+    public int RendererItemCount { get; init; }
+    public int ColliderItemCount { get; init; }
+    public int UniqueMeshCount => UniqueMeshes.Count;
+    public int UniqueTextureCount => UniqueTextures.Count;
+    public int SkippedLodRendererCount { get; init; }
+    public int SkippedAuxiliaryRendererCount { get; init; }
+
+    public int PbrItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _pbrItemCount; }
+    }
+
+    public int ToonItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _toonItemCount; }
+    }
+
+    public int UnlitItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _unlitItemCount; }
+    }
+
+    public int FallbackItemCount
+    {
+        get { EnsureShadingCountsComputed(); return _fallbackItemCount; }
+    }
+
+    private void EnsureShadingCountsComputed()
+    {
+        if (Volatile.Read(ref _shadingCountsComputed) != 0)
+        {
+            return;
+        }
+
+        int pbr = 0;
+        int toon = 0;
+        int unlit = 0;
+        int fallback = 0;
+        var items = Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null || item.IsCollider)
+            {
+                continue;
+            }
+
+            switch (item.ShadingMode)
+            {
+                case Scene3DShadingMode.ToonApproximation:
+                    toon++;
+                    break;
+                case Scene3DShadingMode.Unlit:
+                    unlit++;
+                    break;
+                case Scene3DShadingMode.BasicFallback:
+                    fallback++;
+                    break;
+                default:
+                    pbr++;
+                    break;
+            }
+        }
+
+        _pbrItemCount = pbr;
+        _toonItemCount = toon;
+        _unlitItemCount = unlit;
+        _fallbackItemCount = fallback;
+        Volatile.Write(ref _shadingCountsComputed, 1);
+    }
+
+    /// <summary>
+    /// Clears all strong references to Unity <see cref="Mesh"/> and <see cref="Texture2D"/> objects
+    /// so their parent <see cref="SerializedFile"/> and bundle streams can be garbage-collected immediately.
+    /// </summary>
+    public void ReleaseRetainedUnityAssets()
+    {
+        for (int i = 0; i < UniqueMeshes.Count; i++)
+        {
+            UniqueMeshes[i].SourceMesh = null;
+        }
+        for (int i = 0; i < Items.Count; i++)
+        {
+            Items[i].SourceMesh = null;
+        }
+        DirectTexturesByIndex = null;
+    }
+
+    /// <summary>
+    /// Releases temporary CPU vertex/index arrays on unique meshes after GPU VBO/EBO upload completes.
+    /// </summary>
+    public void ReleasePreparedMeshGeometries()
+    {
+        for (int i = 0; i < UniqueMeshes.Count; i++)
+        {
+            UniqueMeshes[i].PreparedGeometry = null;
+        }
+    }
+}
+
+
+/// <summary>
+/// Compact, vertex-compacted CPU triangle payload in right-handed OpenGL local space
+/// used by <see cref="Scene3DOcclusionCuller"/> to rasterize nearby opaque occluders
+/// without touching GPU buffers or large unused static-batch vertex arrays.
+/// </summary>
+public sealed class Scene3DOccluderMesh
+{
+    public static readonly Scene3DOccluderMesh Empty = new(Array.Empty<float>(), Array.Empty<int>());
+
+    public Scene3DOccluderMesh(float[] positions, int[] indices)
+    {
+        Positions = positions ?? Array.Empty<float>();
+        Indices = indices ?? Array.Empty<int>();
+    }
+
+    /// <summary>Packed [x0, y0, z0, x1, y1, z1, ...] in right-handed local space.</summary>
+    public float[] Positions { get; }
+
+    /// <summary>Triangle indices with right-handed CCW front-face winding.</summary>
+    public int[] Indices { get; }
+
+    public int VertexCount => Positions.Length / 3;
+    public int TriangleCount => Indices.Length / 3;
+    public bool IsValid => Positions.Length >= 9 && Indices.Length >= 3;
+
+    /// <summary>
+    /// Extracts a compact position-only occluder mesh from an interleaved GPU vertex buffer,
+    /// stripping unused vertices so static-batched submesh slices keep minimal memory and transform cost.
+    /// </summary>
+    public static Scene3DOccluderMesh FromInterleavedPosNormUv(
+        float[] interleavedVertices,
+        int[] indices,
+        int floatStride = 8)
+    {
+        if (interleavedVertices == null || indices == null || floatStride < 3 || indices.Length < 3)
+        {
+            return Empty;
+        }
+
+        int srcVertexCount = interleavedVertices.Length / floatStride;
+        if (srcVertexCount < 3)
+        {
+            return Empty;
+        }
+
+        int triIndexCount = (indices.Length / 3) * 3;
+        if (triIndexCount < 3)
+        {
+            return Empty;
+        }
+
+        var remap = new int[srcVertexCount];
+        Array.Fill(remap, -1);
+
+        int usedVertexCount = 0;
+        var compactIndices = new int[triIndexCount];
+        int validIndexCount = 0;
+
+        for (int i = 0; i < triIndexCount; i += 3)
+        {
+            int i0 = indices[i];
+            int i1 = indices[i + 1];
+            int i2 = indices[i + 2];
+            if ((uint)i0 >= (uint)srcVertexCount || (uint)i1 >= (uint)srcVertexCount || (uint)i2 >= (uint)srcVertexCount)
+            {
+                continue;
+            }
+            if (i0 == i1 || i1 == i2 || i2 == i0)
+            {
+                continue;
+            }
+
+            int r0 = remap[i0];
+            if (r0 < 0) { r0 = usedVertexCount++; remap[i0] = r0; }
+            int r1 = remap[i1];
+            if (r1 < 0) { r1 = usedVertexCount++; remap[i1] = r1; }
+            int r2 = remap[i2];
+            if (r2 < 0) { r2 = usedVertexCount++; remap[i2] = r2; }
+
+            compactIndices[validIndexCount++] = r0;
+            compactIndices[validIndexCount++] = r1;
+            compactIndices[validIndexCount++] = r2;
+        }
+
+        if (validIndexCount < 3 || usedVertexCount < 3)
+        {
+            return Empty;
+        }
+
+        if (validIndexCount != compactIndices.Length)
+        {
+            Array.Resize(ref compactIndices, validIndexCount);
+        }
+
+        var compactPositions = new float[usedVertexCount * 3];
+        for (int srcIdx = 0; srcIdx < srcVertexCount; srcIdx++)
+        {
+            int dstIdx = remap[srcIdx];
+            if (dstIdx < 0) continue;
+            int so = srcIdx * floatStride;
+            int doff = dstIdx * 3;
+            compactPositions[doff + 0] = interleavedVertices[so + 0];
+            compactPositions[doff + 1] = interleavedVertices[so + 1];
+            compactPositions[doff + 2] = interleavedVertices[so + 2];
+        }
+
+        return new Scene3DOccluderMesh(compactPositions, compactIndices);
+    }
+
+    /// <summary>
+    /// Builds a right-handed occluder mesh directly from a Unity <see cref="Mesh"/>,
+    /// matching the X-reflection and triangle winding reversal used by Scene 3D rendering.
+    /// </summary>
+    public static Scene3DOccluderMesh FromUnityMesh(Mesh mesh, int firstSubMesh = 0, int subMeshCount = 0)
+    {
+        if (mesh == null) return Empty;
+        mesh.EnsureProcessed();
+        if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Indices == null || mesh.m_Indices.Count < 3)
+        {
+            return Empty;
+        }
+
+        int posStride = mesh.m_Vertices.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        int vCount = Math.Min(mesh.m_VertexCount, mesh.m_Vertices.Length / posStride);
+        if (vCount < 3) return Empty;
+
+        var src = mesh.m_Indices;
+        var rhIndices = new List<int>(src.Count);
+        if (subMeshCount > 0 && mesh.m_SubMeshes != null && firstSubMesh < mesh.m_SubMeshes.Length)
+        {
+            int cursor = 0;
+            int endSub = Math.Min(mesh.m_SubMeshes.Length, firstSubMesh + subMeshCount);
+            for (int s = 0; s < endSub; s++)
+            {
+                int count = (int)mesh.m_SubMeshes[s].indexCount;
+                if (s >= firstSubMesh)
+                {
+                    int limit = Math.Min(src.Count, cursor + count);
+                    for (int i = cursor; i + 2 < limit; i += 3)
+                    {
+                        uint i0 = src[i];
+                        uint i1 = src[i + 1];
+                        uint i2 = src[i + 2];
+                        if (i0 < (uint)vCount && i1 < (uint)vCount && i2 < (uint)vCount)
+                        {
+                            rhIndices.Add((int)i0);
+                            rhIndices.Add((int)i2);
+                            rhIndices.Add((int)i1);
+                        }
+                    }
+                }
+                cursor += count;
+            }
+        }
+        else
+        {
+            for (int i = 0; i + 2 < src.Count; i += 3)
+            {
+                uint i0 = src[i];
+                uint i1 = src[i + 1];
+                uint i2 = src[i + 2];
+                if (i0 < (uint)vCount && i1 < (uint)vCount && i2 < (uint)vCount)
+                {
+                    rhIndices.Add((int)i0);
+                    rhIndices.Add((int)i2);
+                    rhIndices.Add((int)i1);
+                }
+            }
+        }
+
+        if (rhIndices.Count < 3) return Empty;
+
+        var verts = new float[vCount * 3];
+        for (int v = 0; v < vCount; v++)
+        {
+            int so = v * posStride;
+            int doff = v * 3;
+            float x = mesh.m_Vertices[so];
+            float y = mesh.m_Vertices[so + 1];
+            float z = mesh.m_Vertices[so + 2];
+            verts[doff + 0] = float.IsFinite(x) ? -x : 0f;
+            verts[doff + 1] = float.IsFinite(y) ? y : 0f;
+            verts[doff + 2] = float.IsFinite(z) ? z : 0f;
+        }
+
+        return FromInterleavedPosNormUv(verts, rhIndices.ToArray(), floatStride: 3);
+    }
+}

@@ -21,7 +21,7 @@ using System.Threading.Tasks;
 using FFmpegVideoPlayer.Core;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
+using AssetStudio.Analysis;
 
 namespace AssetStudio.Avalonia;
 
@@ -78,7 +78,7 @@ public partial class MainWindow : Window
     private List<GameObjectNode> sceneTreeNodes = new List<GameObjectNode>();
     private readonly List<GameObjectNode> treeSearchResults = new List<GameObjectNode>();
     private readonly ExportOptionsState exportOptions = new();
-    private readonly AvaloniaAppSettings appSettings;
+    private readonly AppSettings appSettings;
     private readonly ProjectLaunchContext? projectContext;
     private readonly AssemblyLoader assemblyLoader = new AssemblyLoader();
     private readonly GUILogger logger;

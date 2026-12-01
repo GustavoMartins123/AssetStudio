@@ -31,7 +31,7 @@ public sealed class ModBatchQueueAndHubTests
         string repoRoot = FindRepoRoot();
         string[] filesToAudit =
         {
-            Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "ModBatchQueueService.cs"),
+            Path.Combine(repoRoot, "AssetStudio.Modding", "ModBatchQueueService.cs"),
             Path.Combine(repoRoot, "AssetStudio.Avalonia", "ViewModels", "ModdingHubViewModel.cs"),
             Path.Combine(repoRoot, "AssetStudio.Avalonia", "ViewModels", "MaterialEditorViewModel.cs"),
             Path.Combine(repoRoot, "AssetStudio.Avalonia", "ViewModels", "MonoBehaviourEditorViewModel.cs")

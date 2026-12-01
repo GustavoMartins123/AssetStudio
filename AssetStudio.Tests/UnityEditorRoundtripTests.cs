@@ -14,7 +14,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Scripting;
 using SkiaSharp;
 using Xunit;
 

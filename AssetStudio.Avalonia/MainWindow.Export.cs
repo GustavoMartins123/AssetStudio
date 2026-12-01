@@ -385,7 +385,7 @@ public partial class MainWindow
             SuspendLruEviction = () => assetsManager.LruCache.SuspendEviction(),
             ConvertAssetExporter = ExportConvertFile,
             FormatPrefab = FormatPrefab,
-            ViewModel = ExportState,
+            ProgressReporter = ExportState,
             UiProgressCallback = uiProgressCallback,
             StatusUpdate = StatusStripUpdate,
             MaxDegreeOfParallelism = maxDegreeOfParallelism,
@@ -1447,7 +1447,7 @@ public partial class MainWindow
         int count)
         => AssetExportService.FormatCurrentExportContent(typeString, name, pathId, source, index, count);
 
-    internal sealed class ExportProgressTracker : Services.ExportProgressTracker
+    internal sealed class ExportProgressTracker : AssetStudio.Modding.ExportProgressTracker
     {
         public ExportProgressTracker(
             string currentExportPath,
@@ -1489,7 +1489,7 @@ public partial class MainWindow
         }
     }
 
-    private bool ExportConvertFile(AssetItem item, string exportPath, Services.ExportConversionContext conversionContext)
+    private bool ExportConvertFile(AssetItem item, string exportPath, AssetStudio.Modding.ExportConversionContext conversionContext)
     {
         if (ShouldSkipConvertedAsset(item))
         {
@@ -1591,7 +1591,7 @@ public partial class MainWindow
         Mesh mesh,
         string exportPath,
         string fileName,
-        Services.ExportConversionContext conversionContext)
+        AssetStudio.Modding.ExportConversionContext conversionContext)
     {
         mesh.EnsureProcessed();
         if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
@@ -3552,7 +3552,7 @@ public partial class MainWindow
         Mesh mesh,
         string exportPath,
         string fileName,
-        Services.ExportConversionContext conversionContext,
+        AssetStudio.Modding.ExportConversionContext conversionContext,
         out bool alreadyExportedGroup)
     {
         alreadyExportedGroup = false;
@@ -3864,7 +3864,7 @@ public partial class MainWindow
 
     private bool TryBuildEagerModelGroupForMesh(
         Mesh mesh,
-        Services.ExportConversionContext? conversionContext,
+        AssetStudio.Modding.ExportConversionContext? conversionContext,
         out string groupName,
         out GameObject? rootGameObject,
         out List<Mesh> meshes,
@@ -4078,7 +4078,7 @@ public partial class MainWindow
         ConcurrentDictionary<string, byte>? reservedPaths = null)
         => AssetExportService.ExportModel(convert, exportFile, exportOptions, reservedPaths);
 
-    internal sealed class ExportConversionContext : Services.ExportConversionContext
+    internal sealed class ExportConversionContext : AssetStudio.Modding.ExportConversionContext
     {
         public ExportConversionContext(List<SerializedFile> assetsFiles, object? filesLock = null)
             : base(assetsFiles, filesLock)

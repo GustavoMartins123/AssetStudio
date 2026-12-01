@@ -3,8 +3,8 @@ using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using AssetStudio;
-using AssetStudio.Avalonia.Services.ProjectAnalysis;
-using AssetStudio.Avalonia.Services.Scripting;
+using AssetStudio.Analysis;
+using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 
 namespace AssetStudio.Avalonia;

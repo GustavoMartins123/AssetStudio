@@ -2,10 +2,12 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:coremodels="using:AssetStudio.Models"
+        xmlns:coreindexing="using:AssetStudio.Indexing"
         xmlns:local="using:AssetStudio.Avalonia"
         xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
         xmlns:svc="using:AssetStudio.Avalonia.Services"
-        xmlns:scripting="using:AssetStudio.Avalonia.Services.Scripting"
+        xmlns:scripting="using:AssetStudio.Scripting"
         xmlns:ffmpeg="using:AssetStudio.Avalonia.Controls"
         xmlns:controls="using:AssetStudio.Avalonia.Controls"
         mc:Ignorable="d" d:DesignWidth="1264" d:DesignHeight="681"
@@ -572,7 +574,7 @@
                                     </Style>
                                 </ListBox.Styles>
                                 <ListBox.ItemTemplate>
-                                    <DataTemplate x:DataType="local:GameObjectNode" x:CompileBindings="True">
+                                    <DataTemplate x:DataType="coremodels:GameObjectNode" x:CompileBindings="True">
                                         <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Height="24">
                                             <Border Width="{Binding IndentWidth, Mode=OneWay}" />
                                             <ToggleButton IsChecked="{Binding IsExpanded, Mode=TwoWay}"
@@ -672,7 +674,7 @@
                                     Padding="6,2"/>
                             <TextBox x:Name="listSearch" PlaceholderText=" Filter " Text="{Binding AssetList.SearchText, Mode=TwoWay}" TextChanged="ListSearch_TextChanged"/>
                         </DockPanel>
-                        <DataGrid x:Name="AssetListDataGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="local:AssetItem" SelectionChanged="AssetListDataGrid_SelectionChanged" CellPointerPressed="AssetListDataGrid_CellPointerPressed" Sorting="AssetListDataGrid_Sorting" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto" SelectionMode="Extended">
+                        <DataGrid x:Name="AssetListDataGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetItem" SelectionChanged="AssetListDataGrid_SelectionChanged" CellPointerPressed="AssetListDataGrid_CellPointerPressed" Sorting="AssetListDataGrid_Sorting" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto" SelectionMode="Extended">
                             <DataGrid.ContextMenu>
                                 <ContextMenu x:DataType="vm:MainWindowViewModel" Opened="AssetListContextMenu_Opened">
                                     <MenuItem Header="Copy text" Command="{Binding CopyAssetCellTextCommand}" />
@@ -707,7 +709,7 @@
 
                     <Grid x:Name="AssetClassesTabContent" RowDefinitions="Auto, *" IsVisible="False">
                         <TextBox x:Name="classSearch" Grid.Row="0" PlaceholderText=" Filter classes " Margin="0,0,0,2" Text="{Binding AssetList.ClassSearchText, Mode=TwoWay}" TextChanged="ClassSearch_TextChanged" />
-                        <DataGrid x:Name="AssetClassesDataGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="local:AssetClassItem" SelectionChanged="AssetClassesDataGrid_SelectionChanged" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto">
+                        <DataGrid x:Name="AssetClassesDataGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetClassItem" SelectionChanged="AssetClassesDataGrid_SelectionChanged" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto">
                             <DataGrid.ContextMenu>
                                 <ContextMenu x:DataType="vm:MainWindowViewModel">
                                     <MenuItem Header="Show instances in Asset List" Command="{Binding ShowClassInstancesCommand}" />
@@ -1154,7 +1156,7 @@
                                                                 </ItemsPanelTemplate>
                                                             </ItemsControl.ItemsPanel>
                                                             <ItemsControl.ItemTemplate>
-                                                                <DataTemplate x:DataType="svc:AssetReferenceItem" x:CompileBindings="True">
+                                                                <DataTemplate x:DataType="coreindexing:AssetReferenceItem" x:CompileBindings="True">
                                                                     <Button Classes="pptr-link"
                                                                             Margin="0,2,4,2"
                                                                             ToolTip.Tip="{Binding DetailLine, Mode=OneTime}"
@@ -2039,7 +2041,7 @@
                                              SelectedItem="{Binding PreviewSession.SelectedReferenceItem, Mode=TwoWay}"
                                              DoubleTapped="ReferencesListBox_DoubleTapped">
                                         <ListBox.ItemTemplate>
-                                            <DataTemplate x:DataType="svc:AssetReferenceItem" x:CompileBindings="True">
+                                            <DataTemplate x:DataType="coreindexing:AssetReferenceItem" x:CompileBindings="True">
                                                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="2,2">
                                                     <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
                                                         <TextBlock Text="{Binding Name, Mode=OneTime}" FontWeight="SemiBold" FontSize="12" TextTrimming="CharacterEllipsis" />
@@ -2078,7 +2080,7 @@
                                              SelectedItem="{Binding PreviewSession.SelectedReferenceItem, Mode=TwoWay}"
                                              DoubleTapped="ReferencesListBox_DoubleTapped">
                                         <ListBox.ItemTemplate>
-                                            <DataTemplate x:DataType="svc:AssetReferenceItem" x:CompileBindings="True">
+                                            <DataTemplate x:DataType="coreindexing:AssetReferenceItem" x:CompileBindings="True">
                                                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="2,2">
                                                     <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
                                                         <TextBlock Text="{Binding Name, Mode=OneTime}" FontWeight="SemiBold" FontSize="12" TextTrimming="CharacterEllipsis" />

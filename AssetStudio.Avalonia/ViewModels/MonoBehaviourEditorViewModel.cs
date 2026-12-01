@@ -647,7 +647,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public (int AppliedCount, IReadOnlyList<string> UnmatchedPaths) ApplyPatchesFromFile(string patchFilePath)
         {
-            var patches = GuiFeatureBridgeService.ParseMonoBehaviourPatchesFromFile(patchFilePath);
+            var patches = EditPatchFiles.ParseMonoBehaviourPatchesFromFile(patchFilePath);
             var result = ApplyPatches(patches);
             StatusText = result.UnmatchedPaths.Count == 0
                 ? $"Imported {result.AppliedCount} field patch(es) from {Path.GetFileName(patchFilePath)}."

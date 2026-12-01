@@ -236,7 +236,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void WindowOptionsViewModel_PersistsAutoLoadCatalogDependenciesSetting()
         {
-            var settings = new AvaloniaAppSettings();
+            var settings = new AppSettings();
             Assert.True(settings.AutoLoadCatalogDependencies);
 
             var vm = new WindowOptionsViewModel();
@@ -652,19 +652,19 @@ namespace AssetStudio.Tests
         [Fact]
         public void AddressablesCatalogAnalyzer_IsBundleProvider_ExcludesBundledAssetAndBundledSceneProviders()
         {
-            Assert.True(AssetStudio.Avalonia.Services.ProjectAnalysis.AddressablesCatalogAnalyzer.IsBundleProvider(
+            Assert.True(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(
                 "UnityEngine.ResourceManagement.ResourceProviders.AssetBundleProvider"));
-            Assert.True(AssetStudio.Avalonia.Services.ProjectAnalysis.AddressablesCatalogAnalyzer.IsBundleProvider(
+            Assert.True(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(
                 "Custom.ResourceProviders.CustomAssetBundleProvider"));
-            Assert.True(AssetStudio.Avalonia.Services.ProjectAnalysis.AddressablesCatalogAnalyzer.IsBundleProvider(
+            Assert.True(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(
                 "Custom.ResourceProviders.CustomDlcAssetBundleProvider"));
 
-            Assert.False(AssetStudio.Avalonia.Services.ProjectAnalysis.AddressablesCatalogAnalyzer.IsBundleProvider(
+            Assert.False(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(
                 "UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider"));
-            Assert.False(AssetStudio.Avalonia.Services.ProjectAnalysis.AddressablesCatalogAnalyzer.IsBundleProvider(
+            Assert.False(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(
                 "UnityEngine.ResourceManagement.ResourceProviders.BundledSceneProvider"));
-            Assert.False(AssetStudio.Avalonia.Services.ProjectAnalysis.AddressablesCatalogAnalyzer.IsBundleProvider(null));
-            Assert.False(AssetStudio.Avalonia.Services.ProjectAnalysis.AddressablesCatalogAnalyzer.IsBundleProvider(string.Empty));
+            Assert.False(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(null));
+            Assert.False(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(string.Empty));
         }
 
         private static string CreateTempDirectory(string prefix)
