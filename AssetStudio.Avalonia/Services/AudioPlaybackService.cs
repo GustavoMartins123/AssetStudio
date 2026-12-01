@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services.Audio;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services
@@ -332,7 +333,7 @@ namespace AssetStudio.Avalonia.Services
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (formatExtension.Equals(".wav", StringComparison.OrdinalIgnoreCase) && !isLinux)
+            if (formatExtension.Equals(".wav", StringComparison.OrdinalIgnoreCase))
             {
                 var waveDurationMs = TryGetWaveDurationMs(sampleData);
                 if (waveDurationMs > 0)
@@ -554,11 +555,13 @@ namespace AssetStudio.Avalonia.Services
 
         /// <summary>
         /// Builds the platform-appropriate ordered backend strategy:
-        /// Windows prefers WinMM PCM for WAV with FFmpeg/OpenAL fallback; Linux uses the bundled/system player;
-        /// macOS and other OSes use FFmpeg with OpenTK/OpenAL audio output. Raw undecoded FSB5 is never passed to FFmpeg.
+        /// Windows prefers WinMM PCM for WAV with FFmpeg fallback; Linux prefers native PCM (OpenAL/PulseAudio/ALSA)
+        /// for WAV, then FFmpeg (with native streaming sink), then bundled/system player process fallback;
+        /// macOS and other OSes prefer native PCM (CoreAudio/OpenAL) for WAV with FFmpeg fallback.
+        /// Raw undecoded FSB5 is never passed to FFmpeg.
         /// </summary>
         public static IReadOnlyList<IAudioPreviewBackendFactory> CreateDefaultFactories(
-            Func<WinMmAudioPlayer> getOrCreatePcmPlayer,
+            Func<IPcmAudioPlayer?> getOrCreatePcmPlayer,
             SemaphoreSlim pcmLoadGate,
             Func<FFmpegMediaPlayer?> createFFmpegPlayer,
             Action<string>? log = null,
@@ -568,7 +571,30 @@ namespace AssetStudio.Avalonia.Services
             var isWindows = isWindowsOverride ?? RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
             var isLinux = isLinuxOverride ?? RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
 
-            var factories = new List<IAudioPreviewBackendFactory>();
+            var pcmName = isWindows ? "WinMM PCM" : "Native PCM";
+            var factories = new List<IAudioPreviewBackendFactory>
+            {
+                new DelegateAudioPreviewBackendFactory(
+                    pcmName,
+                    "Failed to initialize native PCM wave audio preview player.",
+                    static media => media.IsWave,
+                    () =>
+                    {
+                        var player = getOrCreatePcmPlayer();
+                        if (player == null)
+                        {
+                            throw new InvalidOperationException("No native PCM audio output device is available.");
+                        }
+
+                        return new PcmWaveAudioPreviewBackend(player, pcmLoadGate);
+                    }),
+                new DelegateAudioPreviewBackendFactory(
+                    "FFmpeg",
+                    "FFmpeg media player could not open the audio format.",
+                    static media => !media.IsRawFsb,
+                    () => new FFmpegAudioPreviewBackend(createFFmpegPlayer))
+            };
+
             if (isLinux)
             {
                 factories.Add(new DelegateAudioPreviewBackendFactory(
@@ -576,23 +602,7 @@ namespace AssetStudio.Avalonia.Services
                     "Linux audio preview could not start a bundled or system audio player.",
                     static media => !media.IsRawFsb,
                     () => new ProcessAudioPreviewBackend(log)));
-                return factories;
             }
-
-            if (isWindows)
-            {
-                factories.Add(new DelegateAudioPreviewBackendFactory(
-                    "WinMM PCM",
-                    "Failed to initialize PCM wave audio preview player.",
-                    static media => media.IsWave,
-                    () => new PcmWaveAudioPreviewBackend(getOrCreatePcmPlayer(), pcmLoadGate)));
-            }
-
-            factories.Add(new DelegateAudioPreviewBackendFactory(
-                "FFmpeg",
-                "FFmpeg media player could not open the audio format.",
-                static media => !media.IsRawFsb,
-                () => new FFmpegAudioPreviewBackend(createFFmpegPlayer)));
 
             return factories;
         }
@@ -1271,13 +1281,14 @@ namespace AssetStudio.Avalonia.Services
     }
 
     /// <summary>
-    /// Windows WinMM PCM WAV player (UnityAudioDecoder / transcoded WAV output). The underlying player is shared and
-    /// reused across clips, so loads are serialised through <c>loadGate</c> to keep a stale load from clobbering a newer one.
-    /// Uses <see cref="MediaTimelineTracker"/> for monotonic clamping and seek-barrier stability across thread restarts.
+    /// Cross-platform native PCM WAV player (WinMM on Windows, OpenAL/PulseAudio/ALSA on Linux,
+    /// CoreAudio/OpenAL on macOS). The underlying player is shared and reused across clips, so loads are
+    /// serialised through <c>loadGate</c> to keep a stale load from clobbering a newer one.
+    /// Uses <see cref="MediaTimelineTracker"/> for monotonic clamping and seek-barrier stability across restarts.
     /// </summary>
     internal sealed class PcmWaveAudioPreviewBackend : IAudioPreviewBackend
     {
-        private readonly WinMmAudioPlayer _player;
+        private readonly IPcmAudioPlayer _player;
         private readonly SemaphoreSlim _loadGate;
         private readonly MediaTimelineTracker _timeline = new();
         private long _durationMs;
@@ -1286,13 +1297,13 @@ namespace AssetStudio.Avalonia.Services
         private bool _startPending;
         private bool _disposed;
 
-        public PcmWaveAudioPreviewBackend(WinMmAudioPlayer player, SemaphoreSlim loadGate)
+        public PcmWaveAudioPreviewBackend(IPcmAudioPlayer player, SemaphoreSlim loadGate)
         {
-            _player = player;
-            _loadGate = loadGate;
+            _player = player ?? throw new ArgumentNullException(nameof(player));
+            _loadGate = loadGate ?? throw new ArgumentNullException(nameof(loadGate));
         }
 
-        public string BackendName => "WinMM PCM";
+        public string BackendName => string.IsNullOrEmpty(_player.BackendName) ? "Native PCM" : _player.BackendName;
         public string PlaybackFailureMessage => "Failed to start PCM wave audio preview playback.";
         public bool CanSeek => true;
 
@@ -1371,14 +1382,14 @@ namespace AssetStudio.Avalonia.Services
         {
             _hasStarted = true;
             _player.SetVolume(_volume);
-            _player.ResumeWav();
+            _player.Resume();
             _timeline.TryCommitReachedSeek(_player.GetPositionMs());
         }
 
         public void Pause()
         {
             _startPending = false;
-            _player.PauseWav();
+            _player.Pause();
             _timeline.TryCommitReachedSeek(_player.GetPositionMs());
         }
 
@@ -1386,7 +1397,7 @@ namespace AssetStudio.Avalonia.Services
         {
             _hasStarted = false;
             _startPending = false;
-            _player.StopWav();
+            _player.Stop();
             _timeline.StopClock();
         }
 
@@ -1441,7 +1452,7 @@ namespace AssetStudio.Avalonia.Services
             _timeline.Reset(0L);
             try
             {
-                _player.StopWav();
+                _player.Stop();
             }
             catch
             {

@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Audio;
 using AssetStudio.Avalonia.ViewModels;
 using FFmpegVideoPlayer.Core;
 
@@ -14,7 +15,7 @@ public partial class MainWindow
 {
     private AudioClip? currentPreviewAudioClip;
     private FFmpegMediaPlayer? _audioMediaPlayer;
-    private WinMmAudioPlayer? _pcmWavePreviewPlayer;
+    private IPcmAudioPlayer? _pcmWavePreviewPlayer;
     private DispatcherTimer? _audioTimer;
     private AudioPlaybackService? _audioPlaybackService;
     private readonly SemaphoreSlim _pcmWaveLoadGate = new(1, 1);
@@ -22,8 +23,6 @@ public partial class MainWindow
     private bool _isUpdatingAudioProgress;
     private bool _isAudioDragging;
     private long _audioDragSeekGeneration;
-
-    private static bool UseLinuxAudioFallback => RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
 
     private void InitializeAudio()
     {
@@ -65,7 +64,8 @@ public partial class MainWindow
         }
 
         var factories = AudioPlaybackService.CreateDefaultFactories(
-            getOrCreatePcmPlayer: () => _pcmWavePreviewPlayer ??= new WinMmAudioPlayer(),
+            getOrCreatePcmPlayer: () => _pcmWavePreviewPlayer ??= PlatformAudioBackendFactory.Default.TryCreatePcmPlayer(
+                message => logger.Log(LoggerEvent.Warning, message)),
             pcmLoadGate: _pcmWaveLoadGate,
             createFFmpegPlayer: ConsumeOrCreateAudioMediaPlayer,
             log: message => logger.Log(LoggerEvent.Warning, message));
@@ -84,34 +84,10 @@ public partial class MainWindow
     {
         return new FFmpegMediaPlayer(
             action => Dispatcher.UIThread.Post(action),
-            (sr, ch) =>
-            {
-                try
-                {
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                    {
-                        return new WinMmAudioPlayer(sr, ch);
-                    }
-
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                    {
-                        return null;
-                    }
-
-                    return FFmpegVideoPlayer.Audio.OpenTK.AudioPlayerFactory.Create(sr, ch);
-                }
-                catch
-                {
-                    try
-                    {
-                        return FFmpegVideoPlayer.Audio.OpenTK.AudioPlayerFactory.Create(sr, ch);
-                    }
-                    catch
-                    {
-                        return null;
-                    }
-                }
-            });
+            (sr, ch) => PlatformAudioBackendFactory.Default.TryCreateStreamingPlayer(
+                sr,
+                ch,
+                message => logger.Log(LoggerEvent.Warning, message)));
     }
 
     private FFmpegMediaPlayer? ConsumeOrCreateAudioMediaPlayer()
@@ -369,8 +345,8 @@ public partial class MainWindow
 
         SetAudioTransportButtonsEnabled(false);
 
-        var isLinux = UseLinuxAudioFallback;
-        var preferTranscode = isLinux || Environment.GetEnvironmentVariable("ASSETSTUDIO_PREFER_TRANSCODE_PREVIEW") == "1";
+        var isLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+        var preferTranscode = Environment.GetEnvironmentVariable("ASSETSTUDIO_PREFER_TRANSCODE_PREVIEW") == "1";
 
         AudioPreviewResult result;
         try

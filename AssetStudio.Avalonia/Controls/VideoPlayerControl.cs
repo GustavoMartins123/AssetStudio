@@ -11,6 +11,7 @@ using FFmpegVideoPlayer.Core;
 using Avalonia.FFmpegVideoPlayer;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Audio;
 using Logger = AssetStudio.Logger;
 
 namespace AssetStudio.Avalonia.Controls
@@ -276,29 +277,10 @@ namespace AssetStudio.Avalonia.Controls
         private FFmpegMediaPlayer CreateMediaPlayerInstance()
         {
             Func<int, int, IAudioPlayer?> func = _audioPlayerFactoryFunc ??
-                ((sr, ch) =>
-                {
-                    try
-                    {
-                        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                        {
-                            return new WinMmAudioPlayer(sr, ch);
-                        }
-                        return FFmpegVideoPlayer.Audio.OpenTK.AudioPlayerFactory.Create(sr, ch);
-                    }
-                    catch (Exception ex)
-                    {
-                        try
-                        {
-                            return FFmpegVideoPlayer.Audio.OpenTK.AudioPlayerFactory.Create(sr, ch);
-                        }
-                        catch (Exception innerEx)
-                        {
-                            Logger.Warning($"Failed to initialize audio player for video: WinMm failed with ({ex.Message}), OpenTK failed with ({innerEx.Message})");
-                            return null;
-                        }
-                    }
-                });
+                ((sr, ch) => PlatformAudioBackendFactory.Default.TryCreateStreamingPlayer(
+                    sr,
+                    ch,
+                    message => Logger.Warning($"Failed to initialize audio player for video: {message}")));
 
             var mediaPlayer = new FFmpegMediaPlayer(action =>
             {
