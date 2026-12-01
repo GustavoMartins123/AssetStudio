@@ -1,0 +1,1031 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
+
+namespace AssetStudio.Avalonia.Services.Vulkan;
+
+internal readonly record struct VulkanContextCapabilities(
+    int ApiMajor,
+    int ApiMinor,
+    int ApiPatch,
+    string DeviceName,
+    uint VendorId,
+    uint DeviceId,
+    uint DeviceType,
+    bool IsSoftwareRenderer,
+    bool SupportsCompute,
+    bool SupportsGeometryShader,
+    bool SupportsTessellationShader,
+    bool SupportsDepthClamp,
+    bool SupportsAnisotropy,
+    float MaxAnisotropy,
+    bool SupportsTextureCompressionBc,
+    bool SupportsIndependentBlend,
+    bool SupportsFragmentStoresAndAtomics,
+    bool SupportsMirrorClampToEdge,
+    int MaxColorAttachments,
+    int MaxMsaaSamples,
+    bool SupportsD24UnormS8Uint,
+    bool SupportsD32SfloatS8Uint,
+    bool SupportsD32Sfloat,
+    bool SupportsR5G6B5,
+    bool SupportsB4G4R4A4,
+    bool SupportsR4G4B4A4);
+
+/// <summary>
+/// Headless Vulkan 1.1+ logical device context (zero window/surface extensions required).
+/// Selects a discrete or integrated GPU by default with automatic CPU/software Vulkan fallback,
+/// or deterministic software Vulkan selection when <c>ASSETSTUDIO_VULKAN_SOFTWARE=1</c> is set.
+/// Thread-safe across Task.Run ThreadPool hops via re-entrant <see cref="EnterScope"/>.
+/// </summary>
+internal sealed unsafe class VulkanContext : IDisposable
+{
+    internal const string ForceSoftwareEnvVar = "ASSETSTUDIO_VULKAN_SOFTWARE";
+    private const int VK_ERROR_FRAGMENTED_POOL = -12;
+
+    private readonly object _sync = new();
+    private readonly List<ulong> _descriptorPools = new();
+    private readonly nint _instance;
+    private readonly nint _physicalDevice;
+    private readonly nint _device;
+    private readonly nint _queue;
+    private readonly uint _queueFamilyIndex;
+    private readonly ulong _commandPool;
+    private readonly nint _commandBuffer;
+    private readonly ulong _submitFence;
+    private readonly ulong _pipelineCache;
+    private readonly VkPhysicalDeviceMemoryProperties _memoryProperties;
+    private readonly InstanceDispatch _inst;
+    private readonly DeviceDispatch _dev;
+    private int _scopeDepth;
+    private bool _disposed;
+
+    internal nint Instance => _instance;
+    internal nint PhysicalDevice => _physicalDevice;
+    internal nint Device => _device;
+    internal nint Queue => _queue;
+    internal uint QueueFamilyIndex => _queueFamilyIndex;
+    internal ulong PipelineCache => _pipelineCache;
+    internal InstanceDispatch InstanceApi => _inst;
+    internal DeviceDispatch Api => _dev;
+    internal VulkanContextCapabilities Capabilities { get; }
+
+    private VulkanContext(
+        nint instance,
+        InstanceDispatch inst,
+        nint physicalDevice,
+        nint device,
+        DeviceDispatch dev,
+        nint queue,
+        uint queueFamilyIndex,
+        ulong commandPool,
+        nint commandBuffer,
+        ulong submitFence,
+        ulong pipelineCache,
+        VkPhysicalDeviceMemoryProperties memoryProperties,
+        VulkanContextCapabilities capabilities)
+    {
+        _instance = instance;
+        _inst = inst;
+        _physicalDevice = physicalDevice;
+        _device = device;
+        _dev = dev;
+        _queue = queue;
+        _queueFamilyIndex = queueFamilyIndex;
+        _commandPool = commandPool;
+        _commandBuffer = commandBuffer;
+        _submitFence = submitFence;
+        _pipelineCache = pipelineCache;
+        _memoryProperties = memoryProperties;
+        Capabilities = capabilities;
+    }
+
+    internal static bool IsAvailable(out string? reason, bool? forceSoftware = null)
+    {
+        try
+        {
+            using var ctx = Create(forceSoftware);
+            reason = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
+        }
+    }
+
+    internal static VulkanContext Create(bool? forceSoftware = null)
+    {
+        bool preferSoftware = forceSoftware ?? IsEnvEnabled(ForceSoftwareEnvVar);
+
+        if (!TryLoadLoader(out var getInstanceProcAddr, out string? loadError))
+        {
+            throw new PlatformNotSupportedException(loadError ?? "Vulkan loader is not available on this host.");
+        }
+
+        var enumerateInstanceVersion = (delegate* unmanaged<uint*, int>)GetInstanceProc(getInstanceProcAddr, 0, "vkEnumerateInstanceVersion");
+        var enumerateInstanceExt = (delegate* unmanaged<byte*, uint*, VkExtensionProperties*, int>)GetInstanceProc(getInstanceProcAddr, 0, "vkEnumerateInstanceExtensionProperties");
+        var createInstance = (delegate* unmanaged<VkInstanceCreateInfo*, void*, nint*, int>)GetInstanceProc(getInstanceProcAddr, 0, "vkCreateInstance");
+        if (createInstance == null)
+        {
+            throw new PlatformNotSupportedException("Vulkan loader does not expose vkCreateInstance.");
+        }
+
+        uint instanceVersion = VK_API_VERSION_1_0;
+        if (enumerateInstanceVersion != null)
+        {
+            uint queried = 0;
+            if (enumerateInstanceVersion(&queried) == VK_SUCCESS && queried != 0)
+            {
+                instanceVersion = queried;
+            }
+        }
+
+        uint targetApiVersion = instanceVersion >= VK_API_VERSION_1_2
+            ? VK_API_VERSION_1_2
+            : instanceVersion >= VK_API_VERSION_1_1
+                ? VK_API_VERSION_1_1
+                : VK_API_VERSION_1_0;
+
+        bool hasPortabilityEnumeration = false;
+        if (enumerateInstanceExt != null)
+        {
+            uint extCount = 0;
+            if (enumerateInstanceExt(null, &extCount, null) == VK_SUCCESS && extCount > 0)
+            {
+                var exts = new VkExtensionProperties[extCount];
+                fixed (VkExtensionProperties* pExts = exts)
+                {
+                    if (enumerateInstanceExt(null, &extCount, pExts) == VK_SUCCESS)
+                    {
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            string extName = ReadFixedUtf8(pExts[i].ExtensionName, 256);
+                            if (extName.Equals(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, StringComparison.Ordinal))
+                            {
+                                hasPortabilityEnumeration = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        nint instance = 0;
+        InstanceDispatch? inst = null;
+        nint device = 0;
+        DeviceDispatch? dev = null;
+        ulong commandPool = 0;
+        ulong submitFence = 0;
+        ulong pipelineCache = 0;
+        var stringAllocs = new List<nint>(8);
+
+        try
+        {
+            byte* appName = AllocAsciiString("AssetStudio", stringAllocs);
+            byte* engineName = AllocAsciiString("AssetStudio.VulkanRHI", stringAllocs);
+            var appInfo = new VkApplicationInfo
+            {
+                SType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                PApplicationName = appName,
+                ApplicationVersion = MakeApiVersion(0, 1, 0, 0),
+                PEngineName = engineName,
+                EngineVersion = MakeApiVersion(0, 1, 0, 0),
+                ApiVersion = targetApiVersion
+            };
+
+            byte* portabilityExtPtr = hasPortabilityEnumeration
+                ? AllocAsciiString(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, stringAllocs)
+                : null;
+            byte** enabledInstExts = hasPortabilityEnumeration ? &portabilityExtPtr : null;
+
+            var instCreate = new VkInstanceCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                Flags = hasPortabilityEnumeration ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0u,
+                PApplicationInfo = &appInfo,
+                EnabledExtensionCount = hasPortabilityEnumeration ? 1u : 0u,
+                PpEnabledExtensionNames = enabledInstExts
+            };
+
+            int instRes = createInstance(&instCreate, null, &instance);
+            if (instRes != VK_SUCCESS || instance == 0)
+            {
+                throw new PlatformNotSupportedException($"vkCreateInstance failed with {FormatResult(instRes)} ({instRes}).");
+            }
+
+            inst = new InstanceDispatch(getInstanceProcAddr, instance);
+
+            // Enumerate and select physical device
+            uint deviceCount = 0;
+            CheckResult(inst.EnumeratePhysicalDevices(instance, &deviceCount, null), "vkEnumeratePhysicalDevices(count)");
+            if (deviceCount == 0)
+            {
+                throw new PlatformNotSupportedException("No Vulkan physical devices were reported by the Vulkan loader.");
+            }
+
+            var physicalDevices = new nint[deviceCount];
+            fixed (nint* pDevices = physicalDevices)
+            {
+                CheckResult(inst.EnumeratePhysicalDevices(instance, &deviceCount, pDevices), "vkEnumeratePhysicalDevices");
+            }
+
+            if (!TrySelectPhysicalDevice(
+                    inst,
+                    physicalDevices,
+                    preferSoftware,
+                    out nint physicalDevice,
+                    out uint queueFamilyIndex,
+                    out bool supportsComputeQueue,
+                    out VkPhysicalDeviceProperties selectedProps,
+                    out VkPhysicalDeviceFeatures supportedFeatures,
+                    out HashSet<string> deviceExtensions))
+            {
+                string mode = preferSoftware ? "software (CPU)" : "graphics-capable";
+                throw new PlatformNotSupportedException($"No suitable {mode} Vulkan physical device was found.");
+            }
+
+            // Enable supported optional device features safely
+            var enabledFeatures = new VkPhysicalDeviceFeatures
+            {
+                FullDrawIndexUint32 = supportedFeatures.FullDrawIndexUint32,
+                ImageCubeArray = supportedFeatures.ImageCubeArray,
+                IndependentBlend = supportedFeatures.IndependentBlend,
+                GeometryShader = supportedFeatures.GeometryShader,
+                TessellationShader = supportedFeatures.TessellationShader,
+                DepthClamp = supportedFeatures.DepthClamp,
+                FillModeNonSolid = supportedFeatures.FillModeNonSolid,
+                SamplerAnisotropy = supportedFeatures.SamplerAnisotropy,
+                TextureCompressionBC = supportedFeatures.TextureCompressionBC,
+                VertexPipelineStoresAndAtomics = supportedFeatures.VertexPipelineStoresAndAtomics,
+                FragmentStoresAndAtomics = supportedFeatures.FragmentStoresAndAtomics,
+                ShaderStorageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
+                ShaderStorageImageReadWithoutFormat = supportedFeatures.ShaderStorageImageReadWithoutFormat,
+                ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat
+            };
+
+            var enabledDeviceExts = new List<string>(2);
+            if (deviceExtensions.Contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME))
+            {
+                enabledDeviceExts.Add(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
+            }
+            bool supportsMirrorClamp = false;
+            if (deviceExtensions.Contains(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME))
+            {
+                enabledDeviceExts.Add(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+                supportsMirrorClamp = true;
+            }
+
+            byte** ppDevExts = null;
+            nint devExtArrayMem = 0;
+            if (enabledDeviceExts.Count > 0)
+            {
+                devExtArrayMem = Marshal.AllocHGlobal(checked(enabledDeviceExts.Count * sizeof(nint)));
+                stringAllocs.Add(devExtArrayMem);
+                ppDevExts = (byte**)devExtArrayMem;
+                for (int i = 0; i < enabledDeviceExts.Count; i++)
+                {
+                    ppDevExts[i] = AllocAsciiString(enabledDeviceExts[i], stringAllocs);
+                }
+            }
+
+            float queuePriority = 1.0f;
+            var queueInfo = new VkDeviceQueueCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                QueueFamilyIndex = queueFamilyIndex,
+                QueueCount = 1,
+                PQueuePriorities = &queuePriority
+            };
+
+            var deviceInfo = new VkDeviceCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                QueueCreateInfoCount = 1,
+                PQueueCreateInfos = &queueInfo,
+                EnabledExtensionCount = (uint)enabledDeviceExts.Count,
+                PpEnabledExtensionNames = ppDevExts,
+                PEnabledFeatures = &enabledFeatures
+            };
+
+            CheckResult(inst.CreateDevice(physicalDevice, &deviceInfo, null, &device), "vkCreateDevice");
+            dev = new DeviceDispatch(inst.GetDeviceProcAddr, device);
+
+            nint queue = 0;
+            dev.GetDeviceQueue(device, queueFamilyIndex, 0, &queue);
+
+            var cmdPoolInfo = new VkCommandPoolCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                Flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                QueueFamilyIndex = queueFamilyIndex
+            };
+            CheckResult(dev.CreateCommandPool(device, &cmdPoolInfo, null, &commandPool), "vkCreateCommandPool");
+
+            var cmdAllocInfo = new VkCommandBufferAllocateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                CommandPool = commandPool,
+                Level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                CommandBufferCount = 1
+            };
+            nint commandBuffer = 0;
+            CheckResult(dev.AllocateCommandBuffers(device, &cmdAllocInfo, &commandBuffer), "vkAllocateCommandBuffers");
+
+            var fenceInfo = new VkFenceCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
+            };
+            CheckResult(dev.CreateFence(device, &fenceInfo, null, &submitFence), "vkCreateFence");
+
+            var cacheInfo = new VkPipelineCacheCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+            };
+            CheckResult(dev.CreatePipelineCache(device, &cacheInfo, null, &pipelineCache), "vkCreatePipelineCache");
+
+            VkPhysicalDeviceMemoryProperties memProps = default;
+            inst.GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+
+            var caps = BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue, supportsMirrorClamp);
+
+            var ctx = new VulkanContext(
+                instance,
+                inst,
+                physicalDevice,
+                device,
+                dev,
+                queue,
+                queueFamilyIndex,
+                commandPool,
+                commandBuffer,
+                submitFence,
+                pipelineCache,
+                memProps,
+                caps);
+
+            // Create initial descriptor pool eagerly
+            ctx.CreateDescriptorPoolInternal();
+            return ctx;
+        }
+        catch
+        {
+            if (dev != null && device != 0)
+            {
+                _ = dev.DeviceWaitIdle(device);
+                if (pipelineCache != 0) dev.DestroyPipelineCache(device, pipelineCache, null);
+                if (submitFence != 0) dev.DestroyFence(device, submitFence, null);
+                if (commandPool != 0) dev.DestroyCommandPool(device, commandPool, null);
+                dev.DestroyDevice(device, null);
+            }
+            if (inst != null && instance != 0)
+            {
+                inst.DestroyInstance(instance, null);
+            }
+            throw;
+        }
+        finally
+        {
+            foreach (nint mem in stringAllocs)
+            {
+                Marshal.FreeHGlobal(mem);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Physical device selection & capability probing
+    // -------------------------------------------------------------------------
+
+    private static bool TrySelectPhysicalDevice(
+        InstanceDispatch inst,
+        nint[] physicalDevices,
+        bool preferSoftware,
+        out nint selectedDevice,
+        out uint selectedQueueFamily,
+        out bool selectedSupportsCompute,
+        out VkPhysicalDeviceProperties selectedProps,
+        out VkPhysicalDeviceFeatures selectedFeatures,
+        out HashSet<string> selectedExtensions)
+    {
+        selectedDevice = 0;
+        selectedQueueFamily = 0;
+        selectedSupportsCompute = false;
+        selectedProps = default;
+        selectedFeatures = default;
+        selectedExtensions = new HashSet<string>(StringComparer.Ordinal);
+        int bestScore = int.MinValue;
+
+        foreach (nint candidate in physicalDevices)
+        {
+            VkPhysicalDeviceProperties props = default;
+            inst.GetPhysicalDeviceProperties(candidate, &props);
+
+            VkPhysicalDeviceFeatures features = default;
+            inst.GetPhysicalDeviceFeatures(candidate, &features);
+
+            uint qCount = 0;
+            inst.GetPhysicalDeviceQueueFamilyProperties(candidate, &qCount, null);
+            if (qCount == 0)
+            {
+                continue;
+            }
+
+            var qProps = new VkQueueFamilyProperties[qCount];
+            fixed (VkQueueFamilyProperties* pQ = qProps)
+            {
+                inst.GetPhysicalDeviceQueueFamilyProperties(candidate, &qCount, pQ);
+            }
+
+            int bestQueue = -1;
+            bool queueHasCompute = false;
+            for (int q = 0; q < qCount; q++)
+            {
+                if (qProps[q].QueueCount == 0)
+                {
+                    continue;
+                }
+                uint flags = qProps[q].QueueFlags;
+                if ((flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+                {
+                    bestQueue = q;
+                    queueHasCompute = true;
+                    break;
+                }
+                if ((flags & VK_QUEUE_GRAPHICS_BIT) != 0 && bestQueue < 0)
+                {
+                    bestQueue = q;
+                }
+            }
+
+            if (bestQueue < 0)
+            {
+                continue;
+            }
+
+            string name = ReadFixedUtf8(props.DeviceName, 256);
+            bool isSoftware = IsSoftwareDevice(props.DeviceType, name);
+
+            if (preferSoftware && !isSoftware)
+            {
+                continue;
+            }
+
+            int score = props.DeviceType switch
+            {
+                VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 4000,
+                VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 3000,
+                VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 2000,
+                VK_PHYSICAL_DEVICE_TYPE_OTHER => isSoftware ? 500 : 1000,
+                VK_PHYSICAL_DEVICE_TYPE_CPU => 500,
+                _ => 100
+            };
+
+            if (props.ApiVersion >= VK_API_VERSION_1_2) score += 250;
+            else if (props.ApiVersion >= VK_API_VERSION_1_1) score += 200;
+            if (queueHasCompute) score += 100;
+            if (features.TextureCompressionBC != 0) score += 50;
+            if (features.GeometryShader != 0) score += 20;
+            if (features.TessellationShader != 0) score += 20;
+            if (features.IndependentBlend != 0) score += 10;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                selectedDevice = candidate;
+                selectedQueueFamily = (uint)bestQueue;
+                selectedSupportsCompute = queueHasCompute;
+                selectedProps = props;
+                selectedFeatures = features;
+                selectedExtensions = QueryDeviceExtensions(inst, candidate);
+            }
+        }
+
+        return selectedDevice != 0;
+    }
+
+    private static HashSet<string> QueryDeviceExtensions(InstanceDispatch inst, nint physicalDevice)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        uint count = 0;
+        if (inst.EnumerateDeviceExtensionProperties(physicalDevice, null, &count, null) != VK_SUCCESS || count == 0)
+        {
+            return result;
+        }
+        var exts = new VkExtensionProperties[count];
+        fixed (VkExtensionProperties* pExts = exts)
+        {
+            if (inst.EnumerateDeviceExtensionProperties(physicalDevice, null, &count, pExts) == VK_SUCCESS)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    result.Add(ReadFixedUtf8(pExts[i].ExtensionName, 256));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static VulkanContextCapabilities BuildCapabilities(
+        InstanceDispatch inst,
+        nint physicalDevice,
+        VkPhysicalDeviceProperties props,
+        VkPhysicalDeviceFeatures enabledFeatures,
+        bool supportsComputeQueue,
+        bool supportsMirrorClamp)
+    {
+        string deviceName = ReadFixedUtf8(props.DeviceName, 256);
+        bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
+
+        uint msaaMask = props.Limits.FramebufferColorSampleCounts & props.Limits.FramebufferDepthSampleCounts;
+        int maxMsaa = 1;
+        if ((msaaMask & VK_SAMPLE_COUNT_16_BIT) != 0) maxMsaa = 16;
+        else if ((msaaMask & VK_SAMPLE_COUNT_8_BIT) != 0) maxMsaa = 8;
+        else if ((msaaMask & VK_SAMPLE_COUNT_4_BIT) != 0) maxMsaa = 4;
+        else if ((msaaMask & VK_SAMPLE_COUNT_2_BIT) != 0) maxMsaa = 2;
+
+        bool HasOptimalFeature(uint format, uint requiredFlags)
+        {
+            VkFormatProperties fp = default;
+            inst.GetPhysicalDeviceFormatProperties(physicalDevice, format, &fp);
+            return (fp.OptimalTilingFeatures & requiredFlags) == requiredFlags;
+        }
+
+        return new VulkanContextCapabilities(
+            ApiMajor: (int)ApiVersionMajor(props.ApiVersion),
+            ApiMinor: (int)ApiVersionMinor(props.ApiVersion),
+            ApiPatch: (int)ApiVersionPatch(props.ApiVersion),
+            DeviceName: deviceName,
+            VendorId: props.VendorID,
+            DeviceId: props.DeviceID,
+            DeviceType: props.DeviceType,
+            IsSoftwareRenderer: isSoftware,
+            SupportsCompute: supportsComputeQueue,
+            SupportsGeometryShader: enabledFeatures.GeometryShader != 0,
+            SupportsTessellationShader: enabledFeatures.TessellationShader != 0,
+            SupportsDepthClamp: enabledFeatures.DepthClamp != 0,
+            SupportsAnisotropy: enabledFeatures.SamplerAnisotropy != 0,
+            MaxAnisotropy: Math.Max(1f, props.Limits.MaxSamplerAnisotropy),
+            SupportsTextureCompressionBc: enabledFeatures.TextureCompressionBC != 0,
+            SupportsIndependentBlend: enabledFeatures.IndependentBlend != 0,
+            SupportsFragmentStoresAndAtomics: enabledFeatures.FragmentStoresAndAtomics != 0,
+            SupportsMirrorClampToEdge: supportsMirrorClamp,
+            MaxColorAttachments: (int)Math.Max(1u, props.Limits.MaxColorAttachments),
+            MaxMsaaSamples: maxMsaa,
+            SupportsD24UnormS8Uint: HasOptimalFeature(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT),
+            SupportsD32SfloatS8Uint: HasOptimalFeature(VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT),
+            SupportsD32Sfloat: HasOptimalFeature(VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT),
+            SupportsR5G6B5: HasOptimalFeature(VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
+            SupportsB4G4R4A4: HasOptimalFeature(VK_FORMAT_B4G4R4A4_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
+            SupportsR4G4B4A4: HasOptimalFeature(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT));
+    }
+
+    private static bool IsSoftwareDevice(uint deviceType, string deviceName)
+    {
+        if (deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        {
+            return true;
+        }
+        return deviceName.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) ||
+               deviceName.Contains("lavapipe", StringComparison.OrdinalIgnoreCase) ||
+               deviceName.Contains("swiftshader", StringComparison.OrdinalIgnoreCase) ||
+               deviceName.Contains("software", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsEnvEnabled(string envVar)
+    {
+        string? raw = Environment.GetEnvironmentVariable(envVar)?.Trim();
+        return raw is "1" or "true" or "TRUE" or "True" or "yes" or "YES" or "on" or "ON";
+    }
+
+    // -------------------------------------------------------------------------
+    // Thread-safe context scoping (re-entrant)
+    // -------------------------------------------------------------------------
+
+    internal IDisposable EnterScope()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Monitor.Enter(_sync);
+        _scopeDepth++;
+        return new ScopeGuard(this);
+    }
+
+    private void ExitScope()
+    {
+        _scopeDepth--;
+        Monitor.Exit(_sync);
+    }
+
+    private sealed class ScopeGuard(VulkanContext owner) : IDisposable
+    {
+        private VulkanContext? _owner = owner;
+
+        public void Dispose()
+        {
+            var o = Interlocked.Exchange(ref _owner, null);
+            o?.ExitScope();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Memory, Buffer, Image, ShaderModule, Descriptor & Command helpers
+    // -------------------------------------------------------------------------
+
+    internal uint FindMemoryType(uint typeFilter, uint requiredProperties, uint preferredProperties = 0)
+    {
+        uint count = _memoryProperties.MemoryTypeCount;
+        if (preferredProperties != 0)
+        {
+            uint wanted = requiredProperties | preferredProperties;
+            for (uint i = 0; i < count; i++)
+            {
+                if ((typeFilter & (1u << (int)i)) != 0 &&
+                    (_memoryProperties.MemoryTypes[(int)i].PropertyFlags & wanted) == wanted)
+                {
+                    return i;
+                }
+            }
+        }
+
+        for (uint i = 0; i < count; i++)
+        {
+            if ((typeFilter & (1u << (int)i)) != 0 &&
+                (_memoryProperties.MemoryTypes[(int)i].PropertyFlags & requiredProperties) == requiredProperties)
+            {
+                return i;
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"No Vulkan memory type matched filter=0x{typeFilter:X} requiredProperties=0x{requiredProperties:X}.");
+    }
+
+    internal bool QueryFormatFeatures(uint vkFormat, out VkFormatProperties props)
+    {
+        VkFormatProperties fp = default;
+        _inst.GetPhysicalDeviceFormatProperties(_physicalDevice, vkFormat, &fp);
+        props = fp;
+        return fp.OptimalTilingFeatures != 0 || fp.LinearTilingFeatures != 0 || fp.BufferFeatures != 0;
+    }
+
+    internal void CreateBuffer(ulong size, uint usage, uint requiredMemoryProperties, out ulong buffer, out ulong memory, uint preferredMemoryProperties = 0)
+    {
+        var createInfo = new VkBufferCreateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            Size = Math.Max(4UL, size),
+            Usage = usage,
+            SharingMode = VK_SHARING_MODE_EXCLUSIVE
+        };
+
+        ulong buf = 0;
+        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer");
+
+        ulong mem = 0;
+        try
+        {
+            VkMemoryRequirements req = default;
+            _dev.GetBufferMemoryRequirements(_device, buf, &req);
+
+            var allocInfo = new VkMemoryAllocateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                AllocationSize = req.Size,
+                MemoryTypeIndex = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties)
+            };
+            CheckResult(_dev.AllocateMemory(_device, &allocInfo, null, &mem), "vkAllocateMemory(Buffer)");
+            CheckResult(_dev.BindBufferMemory(_device, buf, mem, 0), "vkBindBufferMemory");
+        }
+        catch
+        {
+            if (mem != 0) _dev.FreeMemory(_device, mem, null);
+            _dev.DestroyBuffer(_device, buf, null);
+            throw;
+        }
+
+        buffer = buf;
+        memory = mem;
+    }
+
+    internal void CreateImage(in VkImageCreateInfo createInfo, uint requiredMemoryProperties, out ulong image, out ulong memory)
+    {
+        VkImageCreateInfo copy = createInfo;
+        ulong img = 0;
+        CheckResult(_dev.CreateImage(_device, &copy, null, &img), "vkCreateImage");
+
+        ulong mem = 0;
+        try
+        {
+            VkMemoryRequirements req = default;
+            _dev.GetImageMemoryRequirements(_device, img, &req);
+
+            var allocInfo = new VkMemoryAllocateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                AllocationSize = req.Size,
+                MemoryTypeIndex = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties)
+            };
+            CheckResult(_dev.AllocateMemory(_device, &allocInfo, null, &mem), "vkAllocateMemory(Image)");
+            CheckResult(_dev.BindImageMemory(_device, img, mem, 0), "vkBindImageMemory");
+        }
+        catch
+        {
+            if (mem != 0) _dev.FreeMemory(_device, mem, null);
+            _dev.DestroyImage(_device, img, null);
+            throw;
+        }
+
+        image = img;
+        memory = mem;
+    }
+
+    internal ulong CreateShaderModule(ReadOnlySpan<byte> spirvBytes)
+    {
+        if (spirvBytes.Length < 20 || (spirvBytes.Length & 3) != 0)
+        {
+            throw new ArgumentException($"Invalid SPIR-V bytecode length ({spirvBytes.Length} bytes; must be >= 20 and multiple of 4).", nameof(spirvBytes));
+        }
+
+        uint magic = MemoryMarshal.Read<uint>(spirvBytes);
+        if (magic != 0x07230203u)
+        {
+            throw new InvalidOperationException($"Invalid SPIR-V magic 0x{magic:X8} (expected 0x07230203).");
+        }
+
+        // Copy to a 4-byte-aligned uint[] buffer to guarantee strict alignment on all architectures.
+        uint[] words = new uint[spirvBytes.Length / 4];
+        MemoryMarshal.Cast<byte, uint>(spirvBytes).CopyTo(words);
+
+        fixed (uint* pCode = words)
+        {
+            var info = new VkShaderModuleCreateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                CodeSize = (nuint)spirvBytes.Length,
+                PCode = pCode
+            };
+            ulong module = 0;
+            CheckResult(_dev.CreateShaderModule(_device, &info, null, &module), "vkCreateShaderModule");
+            return module;
+        }
+    }
+
+    internal void DestroyShaderModule(ulong module)
+    {
+        if (module != 0 && _device != 0)
+        {
+            _dev.DestroyShaderModule(_device, module, null);
+        }
+    }
+
+    internal void WriteHostMemory(ulong memory, ReadOnlySpan<byte> data, ulong offset = 0)
+    {
+        if (data.IsEmpty)
+        {
+            return;
+        }
+        void* mapped = null;
+        CheckResult(_dev.MapMemory(_device, memory, offset, (ulong)data.Length, 0, &mapped), "vkMapMemory(Write)");
+        try
+        {
+            data.CopyTo(new Span<byte>(mapped, data.Length));
+        }
+        finally
+        {
+            _dev.UnmapMemory(_device, memory);
+        }
+    }
+
+    internal void ReadHostMemory(ulong memory, Span<byte> destination, ulong offset = 0)
+    {
+        if (destination.IsEmpty)
+        {
+            return;
+        }
+        void* mapped = null;
+        CheckResult(_dev.MapMemory(_device, memory, offset, (ulong)destination.Length, 0, &mapped), "vkMapMemory(Read)");
+        try
+        {
+            new ReadOnlySpan<byte>(mapped, destination.Length).CopyTo(destination);
+        }
+        finally
+        {
+            _dev.UnmapMemory(_device, memory);
+        }
+    }
+
+    internal (ulong Pool, ulong Set) AllocateDescriptorSet(ulong setLayout)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            ulong pool = _descriptorPools[^1];
+            ulong layoutLocal = setLayout;
+            var allocInfo = new VkDescriptorSetAllocateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                DescriptorPool = pool,
+                DescriptorSetCount = 1,
+                PSetLayouts = &layoutLocal
+            };
+
+            ulong set = 0;
+            int res = _dev.AllocateDescriptorSets(_device, &allocInfo, &set);
+            if (res == VK_SUCCESS)
+            {
+                return (pool, set);
+            }
+            if ((res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL) && attempt == 0)
+            {
+                CreateDescriptorPoolInternal();
+                continue;
+            }
+            CheckResult(res, "vkAllocateDescriptorSets");
+        }
+
+        throw new InvalidOperationException("Failed to allocate Vulkan descriptor set.");
+    }
+
+    internal void FreeDescriptorSet(ulong pool, ulong set)
+    {
+        if (pool == 0 || set == 0)
+        {
+            return;
+        }
+        ulong local = set;
+        _ = _dev.FreeDescriptorSets(_device, pool, 1, &local);
+    }
+
+    private void CreateDescriptorPoolInternal()
+    {
+        VkDescriptorPoolSize* sizes = stackalloc VkDescriptorPoolSize[6];
+        sizes[0] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DescriptorCount = 2048 };
+        sizes[1] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorCount = 2048 };
+        sizes[2] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLER, DescriptorCount = 2048 };
+        sizes[3] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DescriptorCount = 2048 };
+        sizes[4] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorCount = 1024 };
+        sizes[5] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorCount = 1024 };
+
+        var poolInfo = new VkDescriptorPoolCreateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            Flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            MaxSets = 512,
+            PoolSizeCount = 6,
+            PPoolSizes = sizes
+        };
+
+        ulong pool = 0;
+        CheckResult(_dev.CreateDescriptorPool(_device, &poolInfo, null, &pool), "vkCreateDescriptorPool");
+        _descriptorPools.Add(pool);
+    }
+
+    internal nint BeginOneShot()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        CheckResult(_dev.ResetCommandBuffer(_commandBuffer, 0), "vkResetCommandBuffer");
+        var beginInfo = new VkCommandBufferBeginInfo
+        {
+            SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            Flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+        };
+        CheckResult(_dev.BeginCommandBuffer(_commandBuffer, &beginInfo), "vkBeginCommandBuffer");
+        return _commandBuffer;
+    }
+
+    internal void EndAndSubmitOneShot()
+    {
+        CheckResult(_dev.EndCommandBuffer(_commandBuffer), "vkEndCommandBuffer");
+
+        ulong fence = _submitFence;
+        CheckResult(_dev.ResetFences(_device, 1, &fence), "vkResetFences");
+
+        nint cmd = _commandBuffer;
+        var submit = new VkSubmitInfo
+        {
+            SType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            CommandBufferCount = 1,
+            PCommandBuffers = &cmd
+        };
+        CheckResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
+        CheckResult(_dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences");
+    }
+
+    internal void ExecuteOneShot(Action<nint> recordCommands)
+    {
+        nint cmd = BeginOneShot();
+        recordCommands(cmd);
+        EndAndSubmitOneShot();
+    }
+
+    internal void TransitionImageLayout(
+        nint cmd,
+        ulong image,
+        uint aspectMask,
+        uint oldLayout,
+        uint newLayout,
+        uint mipLevels,
+        uint layerCount,
+        uint baseMipLevel = 0,
+        uint baseArrayLayer = 0)
+    {
+        if (oldLayout == newLayout)
+        {
+            return;
+        }
+
+        (uint srcStage, uint srcAccess) = LayoutToStageAccess(oldLayout, isSource: true);
+        (uint dstStage, uint dstAccess) = LayoutToStageAccess(newLayout, isSource: false);
+
+        var barrier = new VkImageMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            SrcAccessMask = srcAccess,
+            DstAccessMask = dstAccess,
+            OldLayout = oldLayout,
+            NewLayout = newLayout,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Image = image,
+            SubresourceRange = new VkImageSubresourceRange
+            {
+                AspectMask = aspectMask,
+                BaseMipLevel = baseMipLevel,
+                LevelCount = mipLevels,
+                BaseArrayLayer = baseArrayLayer,
+                LayerCount = layerCount
+            }
+        };
+
+        _dev.CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, null, 0, null, 1, &barrier);
+    }
+
+    private static (uint Stage, uint Access) LayoutToStageAccess(uint layout, bool isSource) => layout switch
+    {
+        VK_IMAGE_LAYOUT_UNDEFINED => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL => (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL => (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL => (
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => (
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT),
+        VK_IMAGE_LAYOUT_GENERAL => (
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            isSource
+                ? VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+                : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT),
+        _ => (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+    };
+
+    // -------------------------------------------------------------------------
+    // Disposal
+    // -------------------------------------------------------------------------
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+
+            if (_device != 0)
+            {
+                _ = _dev.DeviceWaitIdle(_device);
+
+                foreach (ulong pool in _descriptorPools)
+                {
+                    if (pool != 0)
+                    {
+                        _dev.DestroyDescriptorPool(_device, pool, null);
+                    }
+                }
+                _descriptorPools.Clear();
+
+                if (_pipelineCache != 0) _dev.DestroyPipelineCache(_device, _pipelineCache, null);
+                if (_submitFence != 0) _dev.DestroyFence(_device, _submitFence, null);
+                if (_commandPool != 0) _dev.DestroyCommandPool(_device, _commandPool, null);
+                _dev.DestroyDevice(_device, null);
+            }
+
+            if (_instance != 0)
+            {
+                _inst.DestroyInstance(_instance, null);
+            }
+        }
+    }
+}
