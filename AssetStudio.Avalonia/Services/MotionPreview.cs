@@ -55,7 +55,7 @@ internal static class MotionPreview
         };
 
         static ShaderPreviewTexture FloatTexture(int width, int height) =>
-            new(width, height, 1, 2 /* R32G32B32A32_FLOAT */, 16, false, new byte[width * height * 16], 0, 1, 1, 0);
+            new(width, height, 1, PreviewTextureFormat.Rgba32Float, 16, false, new byte[width * height * 16], 0, 1, 1, 0);
     }
 
     internal static void UpdateBoneTexture(ShaderPreviewTexture texture, float time)

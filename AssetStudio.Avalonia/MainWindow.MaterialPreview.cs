@@ -164,7 +164,8 @@ public partial class MainWindow
                     OperatingSystem.IsWindows(),
                     d3d11Rendered: false,
                     isMaterialPreview: true,
-                    d3d11FailureReason: d3d11FailureReason);
+                    d3d11FailureReason: d3d11FailureReason,
+                    hasNativeShaderBackend: ShaderPreviewRendererFactory.Default.IsAvailable);
 
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -256,7 +257,8 @@ public partial class MainWindow
                     OperatingSystem.IsWindows(),
                     d3d11Rendered: false,
                     isMaterialPreview: true,
-                    d3d11FailureReason: d3d11FailureReason);
+                    d3d11FailureReason: d3d11FailureReason,
+                    hasNativeShaderBackend: ShaderPreviewRendererFactory.Default.IsAvailable);
 
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -301,7 +303,8 @@ public partial class MainWindow
                 OperatingSystem.IsWindows(),
                 d3d11Rendered: false,
                 isMaterialPreview: true,
-                d3d11FailureReason: d3d11FailureReason);
+                d3d11FailureReason: d3d11FailureReason,
+                hasNativeShaderBackend: ShaderPreviewRendererFactory.Default.IsAvailable);
 
             var postedPreviewTexture = previewData.PreviewTexture;
             Dispatcher.UIThread.Post(() =>

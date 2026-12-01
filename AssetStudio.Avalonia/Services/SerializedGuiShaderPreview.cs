@@ -39,10 +39,10 @@ internal static class SerializedGuiShaderPreview
         info[2 * atlasSize] = NumericsVector4.UnitZ;
         info[32 * atlasSize] = new(-float.MaxValue, -float.MaxValue, float.MaxValue, float.MaxValue);
         info[32 * atlasSize + 32] = NumericsVector4.One;
-        textures.Add("_ShaderInfoTex", new ShaderPreviewTexture(atlasSize, atlasSize, 1, 2 /* R32G32B32A32_FLOAT */, 16,
+        textures.Add("_ShaderInfoTex", new ShaderPreviewTexture(atlasSize, atlasSize, 1, PreviewTextureFormat.Rgba32Float, 16,
             false, MemoryMarshal.AsBytes(info.AsSpan()).ToArray(), 0, 1, 1, 0));
         // The solid geometry uses no gradient entries. Bind the empty atlas row used by the renderer.
-        textures.Add("_GradientSettingsTex", new ShaderPreviewTexture(3, 1, 1, D3D11PreviewDevice.Rgba8, 4,
+        textures.Add("_GradientSettingsTex", new ShaderPreviewTexture(3, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4,
             false, [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255], 0, 1, 1, 0));
     }
 

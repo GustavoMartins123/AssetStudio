@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using static AssetStudio.Avalonia.Services.D3D11PreviewDevice;
+using static AssetStudio.Avalonia.Services.PreviewTextureFormat;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
@@ -159,7 +159,7 @@ internal static class PostProcessingV2MultiScalePreview
         };
     }
 
-    private static ShaderPreviewRenderTarget WritableTexture(string name, int size, int format) =>
+    private static ShaderPreviewRenderTarget WritableTexture(string name, int size, PreviewTextureFormat format) =>
         new(name, size, Filter: 0) { Format = format, UnorderedAccess = true };
 
     private static NumericsVector4 InverseSize(ShaderPreviewRenderTarget texture) =>

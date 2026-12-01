@@ -2,22 +2,47 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
-internal sealed unsafe class D3D11PreviewDevice : IDisposable
+internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 {
-    internal const int Rgba16Float = 10, Rgba8 = 28, R32Typeless = 39, D32Float = 40, R32Float = 41, R16Float = 54, R8Unorm = 61;
-    internal const uint TriangleList = 4, TrianglePatchList = 35;
+    private const int DxgiRgba32Float = 2, DxgiRgba16Float = 10, DxgiRgba8 = 28, DxgiRg16Float = 34,
+        DxgiR32Typeless = 39, DxgiD32Float = 40, DxgiR32Float = 41, DxgiD24UnormS8Uint = 45,
+        DxgiRg8Unorm = 49, DxgiR16Float = 54, DxgiR16Unorm = 56, DxgiR8Unorm = 61, DxgiA8Unorm = 65,
+        DxgiBc1Unorm = 71, DxgiBc3Unorm = 77, DxgiBc4Unorm = 80, DxgiBc5Unorm = 83,
+        DxgiB5G6R5Unorm = 85, DxgiBgra8Unorm = 87, DxgiBc6hUf16 = 95, DxgiBc7Unorm = 98,
+        DxgiB4G4R4A4Unorm = 115;
+
+    private const uint BindVertexBuffer = 1, BindIndexBuffer = 2, BindConstantBuffer = 4,
+        BindShaderResource = 8, BindRenderTarget = 32, BindDepthStencil = 64, BindUnorderedAccess = 128;
+
+    private const uint TopologyPointList = 1, TopologyTriangleList = 4, TopologyTrianglePatchList = 35;
 
     // Slots are from the Windows SDK definitions of ID3D11Device and ID3D11DeviceContext.
     private readonly nint _device;
     private readonly nint _context;
     private readonly List<nint> _resources = new();
+    private readonly Dictionary<int, BufferResource> _buffers = new();
+    private readonly Dictionary<int, ComputeBufferResource> _computeBuffers = new();
+    private readonly Dictionary<int, AppendBufferResource> _appendBuffers = new();
+    private readonly Dictionary<int, TextureResource> _textures = new();
+    private readonly Dictionary<int, nint> _samplers = new();
+    private readonly Dictionary<int, GraphicsPipelineResource> _graphicsPipelines = new();
+    private readonly Dictionary<int, nint> _computePipelines = new();
+    private readonly Dictionary<(int Width, int Height, int Format), nint> _stagingTextures = new();
+    private int _nextHandleId = 1;
+    private bool _disposed;
 
     internal D3D11PreviewDevice()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("Direct3D 11 shader preview requires Windows.");
+        }
+
         nint device = 0;
         nint context = 0;
         int result = D3D11CreateDevice(0, 1 /* Hardware */, 0, 0x20 /* BGRA support */,
@@ -31,60 +56,713 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         }
         _device = device;
         _context = context;
+        Capabilities = new PreviewDeviceCapabilities(
+            SupportsCompute: true,
+            SupportsAppendBuffer: true,
+            SupportsVertexRenderTargetArrayIndex: SupportsVertexRenderTargetArrayIndex(),
+            SupportsClipControlZeroToOne: true,
+            SupportsS3tc: true,
+            SupportsRgtc: true,
+            SupportsBptc: true,
+            MaxMsaaSamples: 4,
+            IsSoftwareRenderer: false);
     }
+
+    public string BackendName => "Direct3D 11";
+    public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Direct3D11;
+    public PreviewDeviceCapabilities Capabilities { get; }
+
+    internal static bool IsSupportedOnCurrentHost()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+        try
+        {
+            using var device = new D3D11PreviewDevice();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static int ToDxgiFormat(PreviewTextureFormat format) => format switch
+    {
+        PreviewTextureFormat.Rgba32Float => DxgiRgba32Float,
+        PreviewTextureFormat.Rgba16Float => DxgiRgba16Float,
+        PreviewTextureFormat.Rgba8Unorm => DxgiRgba8,
+        PreviewTextureFormat.Rg16Float => DxgiRg16Float,
+        PreviewTextureFormat.Depth32Float => DxgiR32Typeless,
+        PreviewTextureFormat.R32Float => DxgiR32Float,
+        PreviewTextureFormat.Depth24Stencil8 => DxgiD24UnormS8Uint,
+        PreviewTextureFormat.Rg8Unorm => DxgiRg8Unorm,
+        PreviewTextureFormat.R16Float => DxgiR16Float,
+        PreviewTextureFormat.R16Unorm => DxgiR16Unorm,
+        PreviewTextureFormat.R8Unorm => DxgiR8Unorm,
+        PreviewTextureFormat.A8Unorm => DxgiA8Unorm,
+        PreviewTextureFormat.Bc1Unorm => DxgiBc1Unorm,
+        PreviewTextureFormat.Bc3Unorm => DxgiBc3Unorm,
+        PreviewTextureFormat.Bc4Unorm => DxgiBc4Unorm,
+        PreviewTextureFormat.Bc5Unorm => DxgiBc5Unorm,
+        PreviewTextureFormat.B5G6R5Unorm => DxgiB5G6R5Unorm,
+        PreviewTextureFormat.Bgra8Unorm => DxgiBgra8Unorm,
+        PreviewTextureFormat.Bc6hUf16 => DxgiBc6hUf16,
+        PreviewTextureFormat.Bc7Unorm => DxgiBc7Unorm,
+        PreviewTextureFormat.B4G4R4A4Unorm => DxgiB4G4R4A4Unorm,
+        _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported Direct3D 11 texture format.")
+    };
+
+    public IDisposable EnterContextScope() => NoOpScope.Instance;
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int D3D11CreateDevice(nint adapter, uint driverType, nint software, uint flags,
         uint* featureLevels, uint featureLevelCount, uint sdkVersion, nint* device, uint* featureLevel, nint* context);
 
-    internal nint CreateBuffer<T>(ReadOnlySpan<T> data, uint flags, bool mutable = false, bool structured = false) where T : unmanaged
+    public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
     {
+        uint bindFlags = kind switch
+        {
+            PreviewBufferKind.Vertex => BindVertexBuffer,
+            PreviewBufferKind.Index => BindIndexBuffer,
+            PreviewBufferKind.Constant => BindConstantBuffer,
+            PreviewBufferKind.StructuredShaderResource => BindShaderResource,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        bool structured = kind == PreviewBufferKind.StructuredShaderResource;
+        if (structured && (structureStride <= 0 || initialData.Length % structureStride != 0))
+        {
+            throw new InvalidDataException("Structured buffer requires a positive stride dividing the initial data length.");
+        }
         var desc = new BufferDesc
         {
-            ByteWidth = checked((uint)(data.Length * sizeof(T))), Usage = mutable ? 0u : 1u, BindFlags = flags,
-            StructureStride = structured ? (uint)sizeof(T) : 0, MiscFlags = structured ? 0x40u : 0
+            ByteWidth = checked((uint)initialData.Length),
+            Usage = mutable ? 0u : 1u,
+            BindFlags = bindFlags,
+            StructureStride = structured ? (uint)structureStride : 0u,
+            MiscFlags = structured ? 0x40u : 0u
         };
-        fixed (T* pixels = data)
+        nint buffer;
+        fixed (byte* data = initialData)
         {
-            var initialData = new SubresourceData { Data = pixels };
-            return CreateBuffer(desc, &initialData);
+            var initial = new SubresourceData { Data = data };
+            buffer = CreateRawBuffer(desc, &initial);
+        }
+        nint shaderView = structured ? CreateStructuredView(buffer, (uint)(initialData.Length / structureStride)) : 0;
+        int id = _nextHandleId++;
+        _buffers.Add(id, new BufferResource(buffer, shaderView));
+        return new GpuBufferHandle(id);
+    }
+
+    public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
+    {
+        var resource = GetBuffer(buffer);
+        fixed (byte* bytes = data)
+        {
+            UpdateResource(resource.Buffer, bytes, 0);
         }
     }
 
-    internal nint CreateStructuredView(nint buffer, uint count)
+    public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride)
+    {
+        uint count = checked((uint)elementCount);
+        uint stride = checked((uint)elementStride);
+        nint buffer = CreateWritableBuffer(count, stride);
+        nint srv = CreateStructuredView(buffer, count);
+        nint uav = CreateUnorderedBufferView(buffer, count, flags: 0);
+        int id = _nextHandleId++;
+        _computeBuffers.Add(id, new ComputeBufferResource(buffer, srv, uav));
+        return new GpuComputeBufferHandle(id);
+    }
+
+    public GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride)
+    {
+        uint count = checked((uint)capacity);
+        uint stride = checked((uint)elementStride);
+        nint points = CreateWritableBuffer(count, stride);
+        uint* args = stackalloc uint[] { 0, 1, 0, 0 };
+        var initial = new SubresourceData { Data = args };
+        nint indirect = CreateRawBuffer(new BufferDesc { ByteWidth = 16, MiscFlags = 0x10 }, &initial);
+        nint srv = CreateStructuredView(points, count);
+        nint appendView = CreateUnorderedBufferView(points, count, flags: 2 /* D3D11_BUFFER_UAV_FLAG_APPEND */);
+        int id = _nextHandleId++;
+        _appendBuffers.Add(id, new AppendBufferResource(points, srv, appendView, indirect));
+        return new GpuAppendBufferHandle(id);
+    }
+
+    public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
+        ReadOnlySpan<PreviewTextureSubresource> subresources = default)
+    {
+        int dxgiFormat = ToDxgiFormat(desc.Format);
+        uint bindFlags = 0;
+        if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0) bindFlags |= BindShaderResource;
+        if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0) bindFlags |= BindRenderTarget;
+        if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0) bindFlags |= BindDepthStencil;
+        if ((desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0) bindFlags |= BindUnorderedAccess;
+
+        bool canBeImmutable = !desc.Mutable && !initialData.IsEmpty &&
+            (desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil |
+                PreviewTextureUsage.UnorderedAccess | PreviewTextureUsage.CopyDestination)) == 0;
+        uint usage = canBeImmutable ? 1u : 0u;
+        bool cube = desc.Dimension == ShaderPreviewTextureDimension.Cube;
+
+        nint image;
+        if (!initialData.IsEmpty && !subresources.IsEmpty)
+        {
+            var levels = stackalloc SubresourceData[subresources.Length];
+            fixed (byte* data = initialData)
+            {
+                for (int i = 0; i < subresources.Length; i++)
+                {
+                    var sub = subresources[i];
+                    levels[i] = new SubresourceData
+                    {
+                        Data = data + sub.Offset,
+                        RowPitch = checked((uint)sub.RowPitch),
+                        SlicePitch = checked((uint)sub.SlicePitch)
+                    };
+                }
+                image = CreateRawTexture(desc, dxgiFormat, usage, bindFlags, cube, levels);
+            }
+        }
+        else
+        {
+            image = CreateRawTexture(desc, dxgiFormat, usage, bindFlags, cube, null);
+        }
+
+        nint shaderView = 0;
+        if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0)
+        {
+            if (desc.Format == PreviewTextureFormat.Depth32Float)
+            {
+                shaderView = CreateDepth32ShaderView(image, checked((uint)desc.SampleCount));
+            }
+            else if (cube)
+            {
+                shaderView = CreateCubeView(image, dxgiFormat, desc.MipLevels);
+            }
+            else
+            {
+                shaderView = CreateShaderView(image);
+            }
+        }
+
+        nint renderView = (desc.Usage & PreviewTextureUsage.RenderTarget) != 0 ? CreateRenderView(image) : 0;
+        nint depthView = 0;
+        if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0)
+        {
+            depthView = desc.Format == PreviewTextureFormat.Depth32Float
+                ? CreateDepth32View(image, checked((uint)desc.SampleCount))
+                : CreateDepthView(image);
+        }
+        nint unorderedView = (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? CreateUnorderedTextureView(image) : 0;
+
+        int id = _nextHandleId++;
+        _textures.Add(id, new TextureResource(image, shaderView, renderView, depthView, unorderedView, desc, dxgiFormat));
+        return new GpuTextureHandle(id);
+    }
+
+    public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
+    {
+        var resource = GetTexture(texture);
+        uint subresource = checked((uint)(mipLevel + arraySlice * resource.Desc.MipLevels));
+        fixed (byte* bytes = pixels)
+        {
+            UpdateResource(resource.Image, bytes, checked((uint)rowPitch), subresource);
+        }
+    }
+
+    public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
+    {
+        uint wrap = desc.WrapMode switch
+        {
+            0 => 1,
+            1 => 3,
+            2 => 2,
+            3 => 5,
+            _ => throw new InvalidDataException("Invalid wrap mode.")
+        };
+        uint filter = desc.Anisotropy > 1 ? 0x55u : desc.FilterMode switch
+        {
+            0 => 0,
+            1 => 0x14,
+            2 => 0x15,
+            _ => throw new InvalidDataException("Invalid filter mode.")
+        };
+        nint sampler = CreateSamplerState(new SamplerDesc
+        {
+            Filter = desc.Comparison ? filter | 0x80u : filter,
+            AddressU = wrap,
+            AddressV = wrap,
+            AddressW = wrap,
+            MaxAnisotropy = (uint)Math.Max(1, desc.Anisotropy),
+            LodBias = desc.MipBias,
+            Comparison = (uint)(desc.Comparison ? ShaderPreviewDepth.LEqual : ShaderPreviewDepth.Always),
+            MaxLod = float.MaxValue
+        });
+        int id = _nextHandleId++;
+        _samplers.Add(id, sampler);
+        return new GpuSamplerHandle(id);
+    }
+
+    public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
+    {
+        nint layout = CreateInputLayout(desc.Vertex.Bytecode, desc.VertexAttributes);
+        nint vertex = CreateShader(desc.Vertex.Bytecode, ShaderPreviewProgramKind.Vertex);
+        nint pixel = desc.Fragment != null ? CreateShader(desc.Fragment.Bytecode, ShaderPreviewProgramKind.Pixel) : 0;
+        nint geometry = desc.Geometry != null ? CreateShader(desc.Geometry.Bytecode, ShaderPreviewProgramKind.Geometry) : 0;
+        nint hull = desc.Hull != null ? CreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
+        nint domain = desc.Domain != null ? CreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
+        nint blend = desc.DepthOnly ? 0 : CreateBlend(desc.State);
+        nint depth = CreateDepth(desc.State);
+        nint rasterizer = CreateRasterizerState(new RasterizerDesc
+        {
+            FillMode = 3,
+            CullMode = (int)desc.State.Cull,
+            FrontCounterClockwise = 1,
+            DepthClipEnable = desc.State.ZClip ? 1 : 0,
+            DepthBias = desc.State.OffsetUnits,
+            SlopeScaledDepthBias = desc.State.OffsetFactor,
+            MultisampleEnable = desc.Multisampled ? 1 : 0
+        });
+
+        int id = _nextHandleId++;
+        _graphicsPipelines.Add(id, new GraphicsPipelineResource(layout, vertex, pixel, geometry, hull, domain, blend, depth, rasterizer));
+        return new GpuGraphicsPipelineHandle(id);
+    }
+
+    public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc)
+    {
+        nint shader = CreateShader(desc.Kernel.Stage.Bytecode, ShaderPreviewProgramKind.Compute);
+        int id = _nextHandleId++;
+        _computePipelines.Add(id, shader);
+        return new GpuComputePipelineHandle(id);
+    }
+
+    public void ClearBindings() =>
+        ((delegate* unmanaged[Stdcall]<nint, void>)Slot(_context, 110))(_context);
+
+    public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
+        float background = 0.18f, float depthValue = 1f)
+    {
+        nint surface = GetTexture(colorTarget).RenderView;
+        nint depth = GetTexture(depthTarget).DepthView;
+        ClearColorRaw(surface, new NumericsVector4(background, background, background, 1f));
+        ClearDepthRaw(depth, depthValue, clearStencil: true);
+        if (showBackgroundPattern)
+        {
+            ClearBackgroundTiles(surface, size);
+        }
+    }
+
+    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color) =>
+        ClearColorRaw(GetTexture(colorTarget).RenderView, color);
+
+    public void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false) =>
+        ClearDepthRaw(GetTexture(depthTarget).DepthView, value, clearStencil);
+
+    public void ClearComputeOutput(GpuComputeBufferHandle buffer) =>
+        ClearComputeOutputRaw(GetComputeBuffer(buffer).UnorderedView);
+
+    public void ClearComputeOutput(GpuTextureHandle texture) =>
+        ClearComputeOutputRaw(GetTexture(texture).UnorderedView);
+
+    public void SetRenderPass(PreviewRenderPassDesc pass)
+    {
+        var pipeline = GetGraphicsPipeline(pass.Pipeline);
+        nint surface = pass.ColorTarget.IsValid ? GetTexture(pass.ColorTarget).RenderView : 0;
+        nint secondarySurface = pass.SecondaryColorTarget.IsValid ? GetTexture(pass.SecondaryColorTarget).RenderView : 0;
+        nint depth = pass.DepthTarget.IsValid ? GetTexture(pass.DepthTarget).DepthView : 0;
+
+        nint* outputs = stackalloc nint[] { surface, secondarySurface };
+        uint outputCount = secondarySurface != 0 ? 2u : surface != 0 ? 1u : 0u;
+        ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
+            _context, outputCount, outputCount == 0 ? null : outputs, depth);
+        ((delegate* unmanaged[Stdcall]<nint, nint, float*, uint, void>)Slot(_context, 35))(_context, pipeline.Blend, null, uint.MaxValue);
+        ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 36))(_context, pipeline.Depth, pass.StencilReference);
+        ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 43))(_context, pipeline.Rasterizer);
+        var viewport = new Viewport
+        {
+            X = pass.ViewportX,
+            Y = pass.ViewportY,
+            Width = pass.ViewportWidth,
+            Height = pass.ViewportHeight,
+            MaxDepth = 1
+        };
+        ((delegate* unmanaged[Stdcall]<nint, uint, Viewport*, void>)Slot(_context, 44))(_context, 1, &viewport);
+
+        if (pass.AppendTarget.IsValid)
+        {
+            nint appendView = GetAppendBuffer(pass.AppendTarget).AppendView;
+            uint resetCount = 0;
+            ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
+                _context, 1, &surface, depth, 1, 1, &appendView, &resetCount);
+        }
+
+        ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 17))(_context, pipeline.Layout);
+        SetShaderRaw(pipeline.Vertex, ShaderPreviewProgramKind.Vertex);
+        if (pipeline.Pixel != 0) SetShaderRaw(pipeline.Pixel, ShaderPreviewProgramKind.Pixel);
+        if (pipeline.Hull != 0) SetShaderRaw(pipeline.Hull, ShaderPreviewProgramKind.Hull);
+        if (pipeline.Domain != 0) SetShaderRaw(pipeline.Domain, ShaderPreviewProgramKind.Domain);
+        if (pipeline.Geometry != 0) SetShaderRaw(pipeline.Geometry, ShaderPreviewProgramKind.Geometry);
+    }
+
+    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology)
+    {
+        nint vertices = GetBuffer(vertexBuffer).Buffer;
+        nint indices = GetBuffer(indexBuffer).Buffer;
+        uint stride = checked((uint)vertexStride);
+        uint offset = 0;
+        ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, uint*, void>)Slot(_context, 18))(
+            _context, 0, 1, &vertices, &stride, &offset);
+        ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, void>)Slot(_context, 19))(_context, indices, 42 /* R32_UINT */, 0);
+        SetTopology(topology);
+    }
+
+    public void SetTopology(PreviewPrimitiveTopology topology)
+    {
+        uint native = topology switch
+        {
+            PreviewPrimitiveTopology.TriangleList => TopologyTriangleList,
+            PreviewPrimitiveTopology.TrianglePatchList => TopologyTrianglePatchList,
+            PreviewPrimitiveTopology.PointList => TopologyPointList,
+            _ => throw new ArgumentOutOfRangeException(nameof(topology))
+        };
+        ((delegate* unmanaged[Stdcall]<nint, uint, void>)Slot(_context, 24))(_context, native);
+    }
+
+    public void BindComputePipeline(GpuComputePipelineHandle pipeline)
+    {
+        if (!_computePipelines.TryGetValue(pipeline.Id, out nint shader))
+        {
+            throw new InvalidOperationException("Invalid compute pipeline handle.");
+        }
+        SetShaderRaw(shader, ShaderPreviewProgramKind.Compute);
+    }
+
+    public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
+        Bind(GetBuffer(buffer).Buffer, slot, stage switch
+        {
+            ShaderPreviewProgramKind.Vertex => 7,
+            ShaderPreviewProgramKind.Geometry => 22,
+            ShaderPreviewProgramKind.Pixel => 16,
+            ShaderPreviewProgramKind.Compute => 71,
+            ShaderPreviewProgramKind.Hull => 62,
+            ShaderPreviewProgramKind.Domain => 66,
+            _ => throw new ArgumentOutOfRangeException(nameof(stage))
+        });
+
+    public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture) =>
+        SetShaderResourceRaw(stage, slot, GetTexture(texture).ShaderView);
+
+    public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
+    {
+        if (!_samplers.TryGetValue(sampler.Id, out nint handle))
+        {
+            throw new InvalidOperationException("Invalid sampler handle.");
+        }
+        Bind(handle, slot, stage switch
+        {
+            ShaderPreviewProgramKind.Vertex => 26,
+            ShaderPreviewProgramKind.Geometry => 32,
+            ShaderPreviewProgramKind.Pixel => 10,
+            ShaderPreviewProgramKind.Compute => 70,
+            ShaderPreviewProgramKind.Hull => 61,
+            ShaderPreviewProgramKind.Domain => 65,
+            _ => throw new ArgumentOutOfRangeException(nameof(stage))
+        });
+    }
+
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
+        SetShaderResourceRaw(stage, slot, GetBuffer(buffer).ShaderView);
+
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer) =>
+        SetShaderResourceRaw(stage, slot, GetComputeBuffer(buffer).ShaderView);
+
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer) =>
+        SetShaderResourceRaw(stage, slot, GetAppendBuffer(buffer).ShaderView);
+
+    public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer) =>
+        SetComputeOutputRaw(GetComputeBuffer(buffer).UnorderedView, slot);
+
+    public void SetComputeOutput(int slot, GpuTextureHandle texture) =>
+        SetComputeOutputRaw(GetTexture(texture).UnorderedView, slot);
+
+    public void DrawIndexed(int indexCount, int startIndex = 0) =>
+        ((delegate* unmanaged[Stdcall]<nint, uint, uint, int, void>)Slot(_context, 12))(_context, (uint)indexCount, (uint)startIndex, 0);
+
+    public void DrawVertices(int count) =>
+        ((delegate* unmanaged[Stdcall]<nint, uint, uint, void>)Slot(_context, 13))(_context, (uint)count, 0);
+
+    public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer)
+    {
+        var append = GetAppendBuffer(appendBuffer);
+        ((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, void>)Slot(_context, 49))(_context, append.DrawArguments, 0, append.AppendView);
+        ((delegate* unmanaged[Stdcall]<nint, uint, void>)Slot(_context, 24))(_context, TopologyPointList);
+        ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 40))(_context, append.DrawArguments, 0);
+    }
+
+    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) =>
+        ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint, void>)Slot(_context, 41))(_context, groupsX, groupsY, groupsZ);
+
+    public void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample)
+    {
+        var src = GetTexture(source);
+        var dst = GetTexture(destination);
+        if (resolveMultisample)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, uint, int, void>)Slot(_context, 57))(
+                _context, dst.Image, 0, src.Image, 0, dst.DxgiFormat);
+        }
+        else
+        {
+            ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, dst.Image, src.Image);
+        }
+    }
+
+    public void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice,
+        GpuTextureHandle destination, int destinationMip, int destinationSlice)
+    {
+        var src = GetTexture(source);
+        var dst = GetTexture(destination);
+        uint sourceIndex = checked((uint)(sourceMip + sourceSlice * src.Desc.MipLevels));
+        uint destinationIndex = checked((uint)(destinationMip + destinationSlice * dst.Desc.MipLevels));
+        ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, void*, void>)Slot(_context, 46))(
+            _context, dst.Image, destinationIndex, 0, 0, 0, src.Image, sourceIndex, null);
+    }
+
+    public void RequireMultisampling(PreviewTextureFormat format, int sampleCount)
+    {
+        int dxgiFormat = format == PreviewTextureFormat.Depth32Float ? DxgiD32Float : ToDxgiFormat(format);
+        uint levels = 0;
+        int result = ((delegate* unmanaged[Stdcall]<nint, int, uint, uint*, int>)Slot(_device, 30))(
+            _device, dxgiFormat, checked((uint)sampleCount), &levels);
+        Check(result, "check multisampled support");
+        if (levels == 0)
+        {
+            throw new NotSupportedException($"D3D11 format {format} ({dxgiFormat}) does not support {sampleCount} samples.");
+        }
+    }
+
+    public void RequireVertexRenderTargetArrayIndex()
+    {
+        if (!Capabilities.SupportsVertexRenderTargetArrayIndex)
+        {
+            throw new NotSupportedException("This Direct3D 11 device cannot select a render target array slice from a vertex shader.");
+        }
+    }
+
+    public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
+    {
+        var src = GetTexture(source);
+        int stagingFormat = format == PreviewTextureFormat.Depth32Float ? DxgiR32Float : ToDxgiFormat(format);
+        nint staging = GetOrCreateStagingTexture(width, height, stagingFormat);
+        ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, staging, src.Image);
+
+        MappedResource mapped = default;
+        int hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, MappedResource*, int>)Slot(_context, 14))(
+            _context, staging, 0, 1 /* read */, 0, &mapped);
+        Check(hr, "read the rendered pixels");
+        try
+        {
+            int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
+            int rowBytes = checked(width * bytesPerPixel);
+            if (mapped.Data == null || mapped.RowPitch < rowBytes || mapped.RowPitch > int.MaxValue / height)
+            {
+                throw new InvalidDataException("Direct3D 11 returned an invalid staging row pitch.");
+            }
+            var result = new byte[checked(rowBytes * height)];
+            for (int row = 0; row < height; row++)
+            {
+                new ReadOnlySpan<byte>((byte*)mapped.Data + row * (int)mapped.RowPitch, rowBytes)
+                    .CopyTo(result.AsSpan(row * rowBytes, rowBytes));
+            }
+            return result;
+        }
+        finally
+        {
+            ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, staging, 0);
+        }
+    }
+
+    private nint GetOrCreateStagingTexture(int width, int height, int dxgiFormat)
+    {
+        var key = (width, height, dxgiFormat);
+        if (!_stagingTextures.TryGetValue(key, out nint staging))
+        {
+            staging = CreateTexture2DRaw(new TextureDesc
+            {
+                Width = checked((uint)width),
+                Height = checked((uint)height),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = dxgiFormat,
+                SampleCount = 1,
+                Usage = 3, // staging
+                CpuAccess = 0x20000 // read
+            });
+            _stagingTextures.Add(key, staging);
+        }
+        return staging;
+    }
+
+    private bool SupportsVertexRenderTargetArrayIndex()
+    {
+        const uint options3 = 15; // D3D11_FEATURE_D3D11_OPTIONS3
+        uint supported = 0;
+        var check = (delegate* unmanaged[Stdcall]<nint, uint, void*, uint, int>)Slot(_device, 33);
+        return check(_device, options3, &supported, sizeof(uint)) >= 0 && supported != 0;
+    }
+
+    private nint CreateRawTexture(PreviewTextureDesc desc, int dxgiFormat, uint usage, uint bindFlags, bool cube, SubresourceData* initialData)
+    {
+        if (desc.Dimension == ShaderPreviewTextureDimension.Texture3D)
+        {
+            return CreateTexture3DRaw(new Texture3DDesc
+            {
+                Width = checked((uint)desc.Width),
+                Height = checked((uint)desc.Height),
+                Depth = checked((uint)Math.Max(1, desc.Depth)),
+                MipLevels = checked((uint)desc.MipLevels),
+                Format = dxgiFormat,
+                Usage = usage,
+                BindFlags = bindFlags
+            }, initialData);
+        }
+
+        return CreateTexture2DRaw(new TextureDesc
+        {
+            Width = checked((uint)desc.Width),
+            Height = checked((uint)desc.Height),
+            MipLevels = checked((uint)desc.MipLevels),
+            ArraySize = checked((uint)desc.ArraySize),
+            Format = dxgiFormat,
+            SampleCount = checked((uint)Math.Max(1, desc.SampleCount)),
+            Usage = usage,
+            BindFlags = bindFlags,
+            MiscFlags = cube ? 4u : 0u // D3D11_RESOURCE_MISC_TEXTURECUBE
+        }, initialData);
+    }
+
+    private nint CreateInputLayout(byte[] vertexBytecode, IReadOnlyList<PreviewVertexAttribute> attributes)
+    {
+        if (attributes.Count == 0)
+        {
+            return 0;
+        }
+        var elements = stackalloc InputElement[attributes.Count];
+        byte* names = stackalloc byte[attributes.Count * 16];
+        for (int i = 0; i < attributes.Count; i++)
+        {
+            var attribute = attributes[i];
+            uint format = attribute.ComponentCount switch
+            {
+                1 => 41u,
+                2 => 16u,
+                3 => 6u,
+                4 => 2u,
+                _ => throw new NotSupportedException($"Unsupported vertex attribute component count {attribute.ComponentCount} for '{attribute.SemanticName}'.")
+            };
+            byte* semantic = names + i * 16;
+            int length = Encoding.ASCII.GetBytes(attribute.SemanticName, new Span<byte>(semantic, 15));
+            semantic[length] = 0;
+            elements[i] = new InputElement
+            {
+                Semantic = semantic,
+                SemanticIndex = checked((uint)attribute.SemanticIndex),
+                Offset = checked((uint)attribute.ByteOffset),
+                Format = format
+            };
+        }
+
+        nint layout = 0;
+        var create = (delegate* unmanaged[Stdcall]<nint, InputElement*, uint, void*, nuint, nint*, int>)Slot(_device, 11);
+        fixed (byte* code = vertexBytecode)
+        {
+            return Keep(create(_device, elements, (uint)attributes.Count, code, (nuint)vertexBytecode.Length, &layout),
+                layout, "create the vertex input layout");
+        }
+    }
+
+    private nint CreateDepth(ShaderPreviewState state)
+    {
+        var stencil = state.Stencil;
+        return CreateDepthState(new DepthDesc
+        {
+            Enable = state.ZWrite || state.ZTest != ShaderPreviewDepth.Off ? 1 : 0,
+            WriteMask = state.ZWrite ? 1 : 0,
+            Function = state.ZTest == ShaderPreviewDepth.Off ? 8 : (int)state.ZTest,
+            StencilEnable = stencil == null ? 0 : 1,
+            StencilReadMask = stencil?.ReadMask ?? 255,
+            StencilWriteMask = stencil?.WriteMask ?? 255,
+            Front = MapFace(stencil?.Front),
+            Back = MapFace(stencil?.Back)
+        });
+
+        static StencilFace MapFace(ShaderPreviewStencilFace? face) => new()
+        {
+            Fail = (int)(face?.Fail ?? ShaderPreviewStencilOp.Keep),
+            DepthFail = (int)(face?.DepthFail ?? ShaderPreviewStencilOp.Keep),
+            Pass = (int)(face?.Pass ?? ShaderPreviewStencilOp.Keep),
+            Function = face == null || face.Function == ShaderPreviewDepth.Off ? 8 : (int)face.Function
+        };
+    }
+
+    private nint CreateBlend(ShaderPreviewState state) =>
+        CreateBlendState(new BlendDesc
+        {
+            AlphaToCoverage = state.AlphaToMask ? 1 : 0,
+            Target = new BlendTarget
+            {
+                Enabled = state.Blend ? 1 : 0,
+                Source = BlendFactor(state.Source, alpha: false),
+                Destination = BlendFactor(state.Destination, alpha: false),
+                Operation = (int)state.Operation + 1,
+                SourceAlpha = BlendFactor(state.SourceAlpha, alpha: true),
+                DestinationAlpha = BlendFactor(state.DestinationAlpha, alpha: true),
+                AlphaOperation = (int)state.AlphaOperation + 1,
+                ColorMask = state.ColorMask
+            }
+        });
+
+    private static int BlendFactor(ShaderPreviewBlend factor, bool alpha) => factor switch
+    {
+        ShaderPreviewBlend.Zero => 1,
+        ShaderPreviewBlend.One => 2,
+        ShaderPreviewBlend.SrcColor => alpha ? 5 : 3,
+        ShaderPreviewBlend.OneMinusSrcColor => alpha ? 6 : 4,
+        ShaderPreviewBlend.SrcAlpha => 5,
+        ShaderPreviewBlend.OneMinusSrcAlpha => 6,
+        ShaderPreviewBlend.DstAlpha => 7,
+        ShaderPreviewBlend.OneMinusDstAlpha => 8,
+        ShaderPreviewBlend.DstColor => alpha ? 7 : 9,
+        ShaderPreviewBlend.OneMinusDstColor => alpha ? 8 : 10,
+        ShaderPreviewBlend.SrcAlphaSaturate => alpha ? 2 : 11,
+        _ => throw new NotSupportedException($"Unsupported blend factor {factor}.")
+    };
+
+    private nint CreateStructuredView(nint buffer, uint count)
     {
         var desc = new ShaderViewDesc { Dimension = 1, MipLevels = count }; // BUFFER union: first element, number of elements.
         return CreateView(7, buffer, "create a structured buffer view", &desc);
     }
 
-    private nint CreateBuffer(BufferDesc desc, SubresourceData* initialData = null)
+    private nint CreateRawBuffer(BufferDesc desc, SubresourceData* initialData = null)
     {
         nint buffer = 0;
         var create = (delegate* unmanaged[Stdcall]<nint, BufferDesc*, SubresourceData*, nint*, int>)Slot(_device, 3);
         return Keep(create(_device, &desc, initialData, &buffer), buffer, "create a buffer");
     }
 
-    internal (nint ShaderView, nint AppendView, nint DrawArguments) CreateAppendBuffer(uint capacity, uint stride)
+    private nint CreateWritableBuffer(uint count, uint stride) => CreateRawBuffer(new BufferDesc
     {
-        nint points = CreateWritableBuffer(capacity, stride);
-        uint* args = stackalloc uint[] { 0, 1, 0, 0 };
-        var initial = new SubresourceData { Data = args };
-        nint indirect = CreateBuffer(new BufferDesc { ByteWidth = 16, MiscFlags = 0x10 }, &initial);
-        return (CreateStructuredView(points, capacity),
-            CreateUnorderedBufferView(points, capacity, flags: 2 /* D3D11_BUFFER_UAV_FLAG_APPEND */), indirect);
-    }
-
-    internal (nint ShaderView, nint UnorderedView) CreateComputeBuffer(uint count, uint stride)
-    {
-        nint buffer = CreateWritableBuffer(count, stride);
-        return (CreateStructuredView(buffer, count), CreateUnorderedBufferView(buffer, count, flags: 0));
-    }
-
-    private nint CreateWritableBuffer(uint count, uint stride) => CreateBuffer(new BufferDesc
-    {
-        ByteWidth = checked(count * stride), StructureStride = stride,
-        BindFlags = 0x88, MiscFlags = 0x40 // Shader resource, unordered access and structured buffer.
+        ByteWidth = checked(count * stride),
+        StructureStride = stride,
+        BindFlags = 0x88,
+        MiscFlags = 0x40 // Shader resource, unordered access and structured buffer.
     });
 
     private nint CreateUnorderedBufferView(nint buffer, uint count, uint flags)
@@ -93,61 +771,47 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         return CreateView(8, buffer, "create the unordered buffer view", &desc);
     }
 
-    internal void UpdateBuffer<T>(nint buffer, ReadOnlySpan<T> data) where T : unmanaged
-    {
-        fixed (T* bytes = data)
-        {
-            UpdateResource(buffer, bytes, 0);
-        }
-    }
-
-    internal void UpdateTexture2D(nint texture, ReadOnlySpan<byte> pixels, uint rowPitch, uint subresource)
-    {
-        fixed (byte* bytes = pixels)
-        {
-            UpdateResource(texture, bytes, rowPitch, subresource);
-        }
-    }
-
     private void UpdateResource(nint resource, void* data, uint rowPitch, uint subresource = 0) =>
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void*, void*, uint, uint, void>)Slot(_context, 48))(
             _context, resource, subresource, null, data, rowPitch, 0);
 
-    internal nint CreateTexture(TextureDesc desc, SubresourceData* initialData = null)
+    private nint CreateTexture2DRaw(TextureDesc desc, SubresourceData* initialData = null)
     {
         nint texture = 0;
         var create = (delegate* unmanaged[Stdcall]<nint, TextureDesc*, SubresourceData*, nint*, int>)Slot(_device, 5);
         return Keep(create(_device, &desc, initialData, &texture), texture, "create a texture");
     }
 
-    internal nint CreateTexture3D(Texture3DDesc desc, SubresourceData* initialData)
+    private nint CreateTexture3DRaw(Texture3DDesc desc, SubresourceData* initialData)
     {
         nint texture = 0;
         var create = (delegate* unmanaged[Stdcall]<nint, Texture3DDesc*, SubresourceData*, nint*, int>)Slot(_device, 6);
         return Keep(create(_device, &desc, initialData, &texture), texture, "create a 3D texture");
     }
 
-    internal nint CreateShaderView(nint texture) => CreateView(7, texture, "create a shader resource view");
-    internal nint CreateCubeView(nint texture, int format, int mips)
+    private nint CreateShaderView(nint texture) => CreateView(7, texture, "create a shader resource view");
+    private nint CreateCubeView(nint texture, int format, int mips)
     {
         var desc = new ShaderViewDesc { Format = format, Dimension = 9, MipLevels = (uint)mips }; // D3D11_SRV_DIMENSION_TEXTURECUBE
         return CreateView(7, texture, "create a cubemap shader resource view", &desc);
     }
-    internal nint CreateRenderView(nint texture) => CreateView(9, texture, "create the render target view");
-    internal nint CreateDepthView(nint texture) => CreateView(10, texture, "create the depth view");
-    internal nint CreateUnorderedTextureView(nint texture) => CreateView(8, texture, "create the unordered texture view");
+    private nint CreateRenderView(nint texture) => CreateView(9, texture, "create the render target view");
+    private nint CreateDepthView(nint texture) => CreateView(10, texture, "create the depth view");
+    private nint CreateUnorderedTextureView(nint texture) => CreateView(8, texture, "create the unordered texture view");
 
-    internal nint CreateDepth32View(nint texture, uint samples)
+    private nint CreateDepth32View(nint texture, uint samples)
     {
-        var desc = new DepthViewDesc { Format = D32Float, Dimension = samples == 1 ? 3 : 5 }; // TEXTURE2D or TEXTURE2DMS
+        var desc = new DepthViewDesc { Format = DxgiD32Float, Dimension = samples == 1 ? 3 : 5 }; // TEXTURE2D or TEXTURE2DMS
         return CreateView(10, texture, "create the 32-bit depth view", &desc);
     }
 
-    internal nint CreateDepth32ShaderView(nint texture, uint samples)
+    private nint CreateDepth32ShaderView(nint texture, uint samples)
     {
         var desc = new ShaderViewDesc
         {
-            Format = R32Float, Dimension = samples == 1 ? 4 : 6, MipLevels = samples == 1 ? 1u : 0u
+            Format = DxgiR32Float,
+            Dimension = samples == 1 ? 4 : 6,
+            MipLevels = samples == 1 ? 1u : 0u
         }; // TEXTURE2D or TEXTURE2DMS
         return CreateView(7, texture, "create the depth shader resource view", &desc);
     }
@@ -159,18 +823,7 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         return Keep(create(_device, texture, desc, &view), view, operation);
     }
 
-    internal nint CreateLayout(InputElement* elements, int count, byte[] vertexBytecode)
-    {
-        nint layout = 0;
-        var create = (delegate* unmanaged[Stdcall]<nint, InputElement*, uint, void*, nuint, nint*, int>)Slot(_device, 11);
-        fixed (byte* code = vertexBytecode)
-        {
-            return Keep(create(_device, elements, (uint)count, code, (nuint)vertexBytecode.Length, &layout),
-                layout, "create the vertex input layout");
-        }
-    }
-
-    internal nint CreateShader(byte[] bytecode, ShaderPreviewProgramKind kind)
+    private nint CreateShader(byte[] bytecode, ShaderPreviewProgramKind kind)
     {
         nint shader = 0;
         var create = (delegate* unmanaged[Stdcall]<nint, void*, nuint, nint, nint*, int>)Slot(_device, kind switch
@@ -190,10 +843,10 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         }
     }
 
-    internal nint CreateBlendState(BlendDesc desc) => CreateState(20, &desc, "create the blend state");
-    internal nint CreateDepthState(DepthDesc desc) => CreateState(21, &desc, "create the depth state");
-    internal nint CreateRasterizerState(RasterizerDesc desc) => CreateState(22, &desc, "create the rasterizer state");
-    internal nint CreateSamplerState(SamplerDesc desc) => CreateState(23, &desc, "create the sampler state");
+    private nint CreateBlendState(BlendDesc desc) => CreateState(20, &desc, "create the blend state");
+    private nint CreateDepthState(DepthDesc desc) => CreateState(21, &desc, "create the depth state");
+    private nint CreateRasterizerState(RasterizerDesc desc) => CreateState(22, &desc, "create the rasterizer state");
+    private nint CreateSamplerState(SamplerDesc desc) => CreateState(23, &desc, "create the sampler state");
 
     private nint CreateState(int slot, void* desc, string operation)
     {
@@ -202,33 +855,17 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         return Keep(create(_device, desc, &state), state, operation);
     }
 
-    internal void ClearBindings() =>
-        ((delegate* unmanaged[Stdcall]<nint, void>)Slot(_context, 110))(_context);
-
-    internal void ClearFrame(nint surface, nint depth, int size, bool showBackgroundPattern, float background = 0.18f, float depthValue = 1f)
-    {
-        ClearColor(surface, background, 1f);
-        ClearDepth(depth, depthValue, clearStencil: true);
-        if (showBackgroundPattern)
-        {
-            ClearBackgroundTiles(surface, size);
-        }
-    }
-
-    internal void ClearDepth(nint depth, float value, bool clearStencil = false) =>
+    private void ClearDepthRaw(nint depth, float value, bool clearStencil = false) =>
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, float, byte, void>)Slot(_context, 53))(
             _context, depth, clearStencil ? 3u : 1u, value, 0);
 
-    internal void ClearComputeOutput(nint view)
+    private void ClearComputeOutputRaw(nint view)
     {
         uint* zeros = stackalloc uint[] { 0, 0, 0, 0 };
         ((delegate* unmanaged[Stdcall]<nint, nint, uint*, void>)Slot(_context, 51))(_context, view, zeros);
     }
 
-    internal void ClearColor(nint surface, float color = 0, float alpha = 0) =>
-        ClearColor(surface, new NumericsVector4(color, color, color, alpha));
-
-    internal void ClearColor(nint surface, NumericsVector4 color)
+    private void ClearColorRaw(nint surface, NumericsVector4 color)
     {
         float* clear = stackalloc float[] { color.X, color.Y, color.Z, color.W };
         ((delegate* unmanaged[Stdcall]<nint, nint, float*, void>)Slot(_context, 50))(_context, surface, clear);
@@ -255,8 +892,10 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
                 {
                     rects[count++] = new ClearRect
                     {
-                        Left = column * size / tiles, Top = row * size / tiles,
-                        Right = (column + 1) * size / tiles, Bottom = (row + 1) * size / tiles
+                        Left = column * size / tiles,
+                        Top = row * size / tiles,
+                        Right = (column + 1) * size / tiles,
+                        Bottom = (row + 1) * size / tiles
                     };
                 }
             }
@@ -270,34 +909,7 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         }
     }
 
-    internal void SetPass(nint surface, nint depth, nint blendState, nint depthState, byte stencilReference, nint rasterizerState,
-        int size, nint secondarySurface = 0, int x = 0, int y = 0, int? height = null)
-    {
-        nint* outputs = stackalloc nint[] { surface, secondarySurface };
-        uint outputCount = secondarySurface != 0 ? 2u : surface != 0 ? 1u : 0u;
-        ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
-            _context, outputCount, outputCount == 0 ? null : outputs, depth);
-        ((delegate* unmanaged[Stdcall]<nint, nint, float*, uint, void>)Slot(_context, 35))(_context, blendState, null, uint.MaxValue);
-        ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 36))(_context, depthState, stencilReference);
-        ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 43))(_context, rasterizerState);
-        var viewport = new Viewport { X = x, Y = y, Width = size, Height = height ?? size, MaxDepth = 1 };
-        ((delegate* unmanaged[Stdcall]<nint, uint, Viewport*, void>)Slot(_context, 44))(_context, 1, &viewport);
-    }
-
-    internal void SetGeometry(nint layout, nint vertices, nint indices, uint stride, uint topology)
-    {
-        ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 17))(_context, layout);
-        uint offset = 0;
-        ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, uint*, void>)Slot(_context, 18))(
-            _context, 0, 1, &vertices, &stride, &offset);
-        ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, void>)Slot(_context, 19))(_context, indices, 42 /* R32_UINT */, 0);
-        SetTopology(topology);
-    }
-
-    internal void SetTopology(uint topology) =>
-        ((delegate* unmanaged[Stdcall]<nint, uint, void>)Slot(_context, 24))(_context, topology);
-
-    internal void SetShader(nint shader, ShaderPreviewProgramKind kind) =>
+    private void SetShaderRaw(nint shader, ShaderPreviewProgramKind kind) =>
         ((delegate* unmanaged[Stdcall]<nint, nint, nint*, uint, void>)Slot(_context, kind switch
         {
             ShaderPreviewProgramKind.Vertex => 11,
@@ -309,127 +921,39 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         }))(_context, shader, null, 0);
 
-    internal void SetConstantBuffer(nint buffer, int slot, ShaderPreviewProgramKind kind) =>
-        Bind(buffer, slot, kind switch
+    private void SetShaderResourceRaw(ShaderPreviewProgramKind stage, int slot, nint view) =>
+        Bind(view, slot, stage switch
         {
-            ShaderPreviewProgramKind.Vertex => 7, ShaderPreviewProgramKind.Geometry => 22,
-            ShaderPreviewProgramKind.Pixel => 16, ShaderPreviewProgramKind.Compute => 71,
-            ShaderPreviewProgramKind.Hull => 62, ShaderPreviewProgramKind.Domain => 66,
-            _ => throw new ArgumentOutOfRangeException(nameof(kind))
-        });
-    internal void SetTexture(nint view, int slot, ShaderPreviewProgramKind kind) =>
-        Bind(view, slot, kind switch
-        {
-            ShaderPreviewProgramKind.Vertex => 25, ShaderPreviewProgramKind.Geometry => 31,
-            ShaderPreviewProgramKind.Pixel => 8, ShaderPreviewProgramKind.Compute => 67,
-            ShaderPreviewProgramKind.Hull => 59, ShaderPreviewProgramKind.Domain => 63,
-            _ => throw new ArgumentOutOfRangeException(nameof(kind))
-        });
-    internal void SetSampler(nint sampler, int slot, ShaderPreviewProgramKind kind) =>
-        Bind(sampler, slot, kind switch
-        {
-            ShaderPreviewProgramKind.Vertex => 26, ShaderPreviewProgramKind.Geometry => 32,
-            ShaderPreviewProgramKind.Pixel => 10, ShaderPreviewProgramKind.Compute => 70,
-            ShaderPreviewProgramKind.Hull => 61, ShaderPreviewProgramKind.Domain => 65,
-            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+            ShaderPreviewProgramKind.Vertex => 25,
+            ShaderPreviewProgramKind.Geometry => 31,
+            ShaderPreviewProgramKind.Pixel => 8,
+            ShaderPreviewProgramKind.Compute => 67,
+            ShaderPreviewProgramKind.Hull => 59,
+            ShaderPreviewProgramKind.Domain => 63,
+            _ => throw new ArgumentOutOfRangeException(nameof(stage))
         });
 
-    internal void SetComputeOutput(nint view, int slot) =>
+    private void SetComputeOutputRaw(nint view, int slot) =>
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
             _context, (uint)slot, 1, &view, null);
-
-    internal void Dispatch(uint x, uint y, uint z) =>
-        ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint, void>)Slot(_context, 41))(_context, x, y, z);
-
-    internal void SetAppendTarget(nint surface, nint depth, nint appendView)
-    {
-        uint resetCount = 0;
-        ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
-            _context, 1, &surface, depth, 1, 1, &appendView, &resetCount);
-    }
-
-    internal void DrawPoints(nint arguments, nint appendView)
-    {
-        ((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, void>)Slot(_context, 49))(_context, arguments, 0, appendView);
-        ((delegate* unmanaged[Stdcall]<nint, uint, void>)Slot(_context, 24))(_context, 1 /* point list */);
-        ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 40))(_context, arguments, 0);
-    }
 
     private void Bind(nint resource, int slot, int method) =>
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, void>)Slot(_context, method))(_context, (uint)slot, 1, &resource);
 
-    internal void Draw(int indexCount, int startIndex = 0) =>
-        ((delegate* unmanaged[Stdcall]<nint, uint, uint, int, void>)Slot(_context, 12))(_context, (uint)indexCount, (uint)startIndex, 0);
+    private BufferResource GetBuffer(GpuBufferHandle handle) =>
+        _buffers.TryGetValue(handle.Id, out var resource) ? resource : throw new InvalidOperationException("Invalid buffer handle.");
 
-    internal void DrawVertices(int count) =>
-        ((delegate* unmanaged[Stdcall]<nint, uint, uint, void>)Slot(_context, 13))(_context, (uint)count, 0);
+    private ComputeBufferResource GetComputeBuffer(GpuComputeBufferHandle handle) =>
+        _computeBuffers.TryGetValue(handle.Id, out var resource) ? resource : throw new InvalidOperationException("Invalid compute buffer handle.");
 
-    internal void RequireMultisampling(int format, uint samples)
-    {
-        uint levels = 0;
-        int result = ((delegate* unmanaged[Stdcall]<nint, int, uint, uint*, int>)Slot(_device, 30))(_device, format, samples, &levels);
-        Check(result, "check multisampled support");
-        if (levels == 0)
-        {
-            throw new NotSupportedException($"D3D11 format {format} does not support {samples} samples.");
-        }
-    }
+    private AppendBufferResource GetAppendBuffer(GpuAppendBufferHandle handle) =>
+        _appendBuffers.TryGetValue(handle.Id, out var resource) ? resource : throw new InvalidOperationException("Invalid append buffer handle.");
 
-    internal void CopyColor(nint source, nint destination, int format, bool multisampled)
-    {
-        if (multisampled)
-        {
-            ((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, uint, int, void>)Slot(_context, 57))(
-                _context, destination, 0, source, 0, format);
-        }
-        else
-        {
-            ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, destination, source);
-        }
-    }
+    private TextureResource GetTexture(GpuTextureHandle handle) =>
+        _textures.TryGetValue(handle.Id, out var resource) ? resource : throw new InvalidOperationException("Invalid texture handle.");
 
-    internal void CopySubresource(nint source, uint sourceIndex, nint destination, uint destinationIndex) =>
-        ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, void*, void>)Slot(_context, 46))(
-            _context, destination, destinationIndex, 0, 0, 0, source, sourceIndex, null);
-
-    internal void RequireVertexRenderTargetArrayIndex()
-    {
-        const uint options3 = 15; // D3D11_FEATURE_D3D11_OPTIONS3
-        uint supported = 0;
-        var check = (delegate* unmanaged[Stdcall]<nint, uint, void*, uint, int>)Slot(_device, 33);
-        if (check(_device, options3, &supported, sizeof(uint)) < 0 || supported == 0)
-        {
-            throw new NotSupportedException("This Direct3D 11 device cannot select a render target array slice from a vertex shader.");
-        }
-    }
-
-    internal byte[] ReadPixels(nint source, nint staging, int format, int size)
-    {
-        CopyColor(source, staging, format, multisampled: false);
-        MappedResource mapped = default;
-        int hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, MappedResource*, int>)Slot(_context, 14))(
-            _context, staging, 0, 1 /* read */, 0, &mapped);
-        Check(hr, "read the rendered pixels");
-        try
-        {
-            int rowBytes = size * 4;
-            if (mapped.Data == null || mapped.RowPitch < rowBytes || mapped.RowPitch > int.MaxValue / size)
-            {
-                throw new InvalidDataException("Direct3D 11 returned an invalid staging row pitch.");
-            }
-            var result = new byte[rowBytes * size];
-            for (int row = 0; row < size; row++)
-            {
-                new ReadOnlySpan<byte>((byte*)mapped.Data + row * (int)mapped.RowPitch, rowBytes)
-                    .CopyTo(result.AsSpan(row * rowBytes, rowBytes));
-            }
-            return result;
-        }
-        finally
-        {
-            ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, staging, 0);
-        }
-    }
+    private GraphicsPipelineResource GetGraphicsPipeline(GpuGraphicsPipelineHandle handle) =>
+        _graphicsPipelines.TryGetValue(handle.Id, out var resource) ? resource : throw new InvalidOperationException("Invalid graphics pipeline handle.");
 
     private nint Keep(int hr, nint resource, string operation)
     {
@@ -466,13 +990,41 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
         Release(_context);
         for (int i = _resources.Count - 1; i >= 0; i--)
         {
             Release(_resources[i]);
         }
+        _resources.Clear();
+        _buffers.Clear();
+        _computeBuffers.Clear();
+        _appendBuffers.Clear();
+        _textures.Clear();
+        _samplers.Clear();
+        _graphicsPipelines.Clear();
+        _computePipelines.Clear();
+        _stagingTextures.Clear();
         Release(_device);
     }
+
+    private sealed class NoOpScope : IDisposable
+    {
+        internal static readonly NoOpScope Instance = new();
+        public void Dispose() { }
+    }
+
+    private readonly record struct BufferResource(nint Buffer, nint ShaderView);
+    private readonly record struct ComputeBufferResource(nint Buffer, nint ShaderView, nint UnorderedView);
+    private readonly record struct AppendBufferResource(nint Buffer, nint ShaderView, nint AppendView, nint DrawArguments);
+    private readonly record struct TextureResource(nint Image, nint ShaderView, nint RenderView, nint DepthView,
+        nint UnorderedView, PreviewTextureDesc Desc, int DxgiFormat);
+    private readonly record struct GraphicsPipelineResource(nint Layout, nint Vertex, nint Pixel, nint Geometry,
+        nint Hull, nint Domain, nint Blend, nint Depth, nint Rasterizer);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct BufferDesc
@@ -481,7 +1033,7 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct TextureDesc
+    private struct TextureDesc
     {
         public uint Width, Height, MipLevels, ArraySize;
         public int Format;
@@ -489,7 +1041,7 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct Texture3DDesc
+    private struct Texture3DDesc
     {
         public uint Width, Height, Depth, MipLevels;
         public int Format;
@@ -497,7 +1049,7 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct SubresourceData
+    private struct SubresourceData
     {
         public void* Data;
         public uint RowPitch, SlicePitch;
@@ -544,14 +1096,14 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct InputElement
+    private struct InputElement
     {
         public byte* Semantic;
         public uint SemanticIndex, Format, InputSlot, Offset, Classification, InstanceStepRate;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct RasterizerDesc
+    private struct RasterizerDesc
     {
         public int FillMode, CullMode, FrontCounterClockwise, DepthBias;
         public float DepthBiasClamp, SlopeScaledDepthBias;
@@ -559,13 +1111,13 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct StencilFace
+    private struct StencilFace
     {
         public int Fail, DepthFail, Pass, Function;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct DepthDesc
+    private struct DepthDesc
     {
         public int Enable, WriteMask, Function, StencilEnable;
         public byte StencilReadMask, StencilWriteMask;
@@ -573,14 +1125,14 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct BlendTarget
+    private struct BlendTarget
     {
         public int Enabled, Source, Destination, Operation, SourceAlpha, DestinationAlpha, AlphaOperation;
         public byte ColorMask;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct BlendDesc
+    private struct BlendDesc
     {
         public int AlphaToCoverage, IndependentBlend;
         public BlendTarget Target;
@@ -588,7 +1140,7 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct SamplerDesc
+    private struct SamplerDesc
     {
         public uint Filter, AddressU, AddressV, AddressW;
         public float LodBias;

@@ -20,7 +20,7 @@ internal abstract record ShaderPreviewOperation;
 internal sealed record ShaderPreviewRenderTarget(string Name, int Size, int Filter = 1)
 {
     internal int Height { get; init; } = Size;
-    internal int Format { get; init; } = D3D11PreviewDevice.Rgba16Float;
+    internal PreviewTextureFormat Format { get; init; } = PreviewTextureFormat.Rgba16Float;
     internal int ArraySize { get; init; } = 1;
     internal int MipLevels { get; init; } = 1;
     internal bool UnorderedAccess { get; init; }
@@ -93,7 +93,7 @@ internal sealed record ShaderPreviewScene(
 }
 
 internal sealed record ShaderPreviewTexture(
-    int Width, int Height, int MipCount, int Format, int BytesPerBlock, bool BlockCompressed, byte[] Pixels,
+    int Width, int Height, int MipCount, PreviewTextureFormat Format, int BytesPerBlock, bool BlockCompressed, byte[] Pixels,
     int Filter, int Wrap, int Anisotropy, float MipBias, int ArraySize = 1, bool Comparison = false, int VolumeDepth = 0,
     ShaderPreviewTextureDimension Dimension = ShaderPreviewTextureDimension.Texture2D);
 
@@ -119,7 +119,8 @@ internal static class ShaderPreviewService
         "DIRECTIONAL", "SHADOWS_OFF", "LIGHTMAP_OFF", "DIRLIGHTMAP_OFF", "DYNAMICLIGHTMAP_OFF", "SOFTPARTICLES_OFF"
     ];
 
-    internal static bool UsesShaderPreview(int[] version) => OperatingSystem.IsWindows() && ShaderPreviewReader.SupportsVersion(version);
+    internal static bool UsesShaderPreview(int[] version) =>
+        ShaderPreviewRendererFactory.Default.IsAvailable && ShaderPreviewReader.SupportsVersion(version);
 
     internal static T ResolveReference<T>(PPtr<T> reference, SerializedFile source,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
@@ -561,7 +562,7 @@ internal static class ShaderPreviewService
             {
                 var source = present.Source;
                 if (!renderedTargets.Contains(source) ||
-                    source is not { ArraySize: > 1, MipLevels: 1, Size: RenderSize, Height: RenderSize, Format: D3D11PreviewDevice.Rgba8 } ||
+                    source is not { ArraySize: > 1, MipLevels: 1, Size: RenderSize, Height: RenderSize, Format: PreviewTextureFormat.Rgba8Unorm } ||
                     (uint)present.Slice >= (uint)source.ArraySize)
                 {
                     throw new InvalidDataException($"Render target slice '{source.Name}[{present.Slice}]' cannot be displayed.");
@@ -771,7 +772,7 @@ internal static class ShaderPreviewService
                 // Depth of the preview's backdrop, cleared to the camera's far plane.
                 var depth = new byte[sizeof(float)];
                 BinaryPrimitives.WriteSingleLittleEndian(depth, serialized ? 0f : 1f);
-                texture = new ShaderPreviewTexture(1, 1, 1, 41 /* R32_FLOAT */, 4, false, depth, 0, 1, 1, 0);
+                texture = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.R32Float, 4, false, depth, 0, 1, 1, 0);
             }
             else if (image && name is "_ClipTex" or "_GUIClipTexture")
             {
@@ -922,7 +923,7 @@ internal static class ShaderPreviewService
         {
             pixels.AsSpan((y * size + 1) * 4, (size - 2) * 4).Fill(255);
         }
-        return new ShaderPreviewTexture(size, size, 1, 28, 4, false, pixels, 1, 1, 1, 0);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0);
     }
 
     private static ShaderPreviewTexture CreateSolidTexture(byte[] color, int faces)
@@ -932,7 +933,7 @@ internal static class ShaderPreviewService
         {
             color.CopyTo(pixels, face * 4);
         }
-        return new ShaderPreviewTexture(1, 1, 1, 28 /* R8G8B8A8_UNORM */, 4, false, pixels, 0, 1, 1, 0, faces,
+        return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 0, 1, 1, 0, faces,
             Dimension: faces == 6 ? ShaderPreviewTextureDimension.Cube : ShaderPreviewTextureDimension.Texture2D);
     }
 
@@ -947,7 +948,7 @@ internal static class ShaderPreviewService
     {
         // Built-in probe volumes pack the RGB spherical harmonics and the occlusion mask in four X slices.
         float[] coefficients = [0, 0, 0, ambient.X, 0, 0, 0, ambient.Y, 0, 0, 0, ambient.Z, 1, 1, 1, 1];
-        return new ShaderPreviewTexture(4, 1, 1, 2 /* R32G32B32A32_FLOAT */, 16, false,
+        return new ShaderPreviewTexture(4, 1, 1, PreviewTextureFormat.Rgba32Float, 16, false,
             MemoryMarshal.AsBytes(coefficients.AsSpan()).ToArray(), 1, 1, 1, 0, VolumeDepth: 1,
             Dimension: ShaderPreviewTextureDimension.Texture3D);
     }
@@ -980,17 +981,17 @@ internal static class ShaderPreviewService
 
         var (format, bytesPerBlock, blockCompressed) = texture.m_TextureFormat switch
         {
-            TextureFormat.DXT1 or TextureFormat.DXT1Crunched => (71 /* BC1_UNORM */, 8, true),
-            TextureFormat.DXT5 or TextureFormat.DXT5Crunched => (77 /* BC3_UNORM */, 16, true),
-            TextureFormat.BC4 => (80 /* BC4_UNORM */, 8, true),
-            TextureFormat.BC5 => (83 /* BC5_UNORM */, 16, true),
-            TextureFormat.BC6H => (95 /* BC6H_UF16 */, 16, true),
-            TextureFormat.BC7 => (98 /* BC7_UNORM */, 16, true),
-            TextureFormat.Alpha8 => (65 /* A8_UNORM */, 1, false),
-            TextureFormat.RGB565 => (85 /* B5G6R5_UNORM */, 2, false),
-            TextureFormat.ARGB4444 => (115 /* B4G4R4A4_UNORM */, 2, false),
-            TextureFormat.BGRA32 => (87 /* B8G8R8A8_UNORM */, 4, false),
-            TextureFormat.RGBA32 or TextureFormat.ARGB32 or TextureFormat.RGB24 => (28 /* R8G8B8A8_UNORM */, 4, false),
+            TextureFormat.DXT1 or TextureFormat.DXT1Crunched => (PreviewTextureFormat.Bc1Unorm, 8, true),
+            TextureFormat.DXT5 or TextureFormat.DXT5Crunched => (PreviewTextureFormat.Bc3Unorm, 16, true),
+            TextureFormat.BC4 => (PreviewTextureFormat.Bc4Unorm, 8, true),
+            TextureFormat.BC5 => (PreviewTextureFormat.Bc5Unorm, 16, true),
+            TextureFormat.BC6H => (PreviewTextureFormat.Bc6hUf16, 16, true),
+            TextureFormat.BC7 => (PreviewTextureFormat.Bc7Unorm, 16, true),
+            TextureFormat.Alpha8 => (PreviewTextureFormat.A8Unorm, 1, false),
+            TextureFormat.RGB565 => (PreviewTextureFormat.B5G6R5Unorm, 2, false),
+            TextureFormat.ARGB4444 => (PreviewTextureFormat.B4G4R4A4Unorm, 2, false),
+            TextureFormat.BGRA32 => (PreviewTextureFormat.Bgra8Unorm, 4, false),
+            TextureFormat.RGBA32 or TextureFormat.ARGB32 or TextureFormat.RGB24 => (PreviewTextureFormat.Rgba8Unorm, 4, false),
             _ => throw new NotSupportedException($"Unsupported preview texture format {texture.m_TextureFormat} on '{texture.m_Name}'.")
         };
 
@@ -1215,7 +1216,7 @@ internal static class ShaderPreviewService
                 "_ClipArgs0" or "_ClipArgs1" or "_ClipArgs2" or "_ClipArgs3" => new NumericsVector4(16, 16, 0, 1),
                 "_ClipSharpness" => new NumericsVector4(16, 16, 0, 0),
                 "_ClipRect" => new NumericsVector4(-1, -1, 1, 1),
-                "_TextureSampleAdd" => scene.Textures.TryGetValue("_MainTex", out var main) && main.Format == 65
+                "_TextureSampleAdd" => scene.Textures.TryGetValue("_MainTex", out var main) && main.Format == PreviewTextureFormat.A8Unorm
                     ? new NumericsVector4(1, 1, 1, 0) : NumericsVector4.Zero,
                 "_UndoOutputSRGB" when scene.ImageEffect == ImageEffectPass.RenderTargetDisplay => NumericsVector4.Zero,
                 "_Phase" when scene.ImageEffect == ImageEffectPass.PostProcessingGrain =>

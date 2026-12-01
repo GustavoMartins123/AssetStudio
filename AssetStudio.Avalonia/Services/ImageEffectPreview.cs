@@ -194,7 +194,7 @@ internal sealed class ImageEffectPreview
                 pixels.AsSpan((y * size + x) * 4, 4).Fill(coverage);
             }
         }
-        return new ShaderPreviewTexture(size, size, 1, 28, 4, false, pixels, 1, 1, 1, 0);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0);
     }
 
     private static bool IsFullscreenBlit(LegacyShaderPreviewPass pass) =>
@@ -405,7 +405,7 @@ internal sealed class ImageEffectPreview
     }
 
     private static ShaderPreviewTexture CreateTexture(int size) =>
-        new(size, size, 1, 10 /* R16G16B16A16_FLOAT */, 8, false, new byte[size * size * 8], 1, 1, 1, 0);
+        new(size, size, 1, PreviewTextureFormat.Rgba16Float, 8, false, new byte[size * size * 8], 1, 1, 1, 0);
 
     private static bool UsesTexture(ShaderPreviewStage stage, string name) =>
         Array.Exists(stage.Textures, texture => texture.Name == name && texture.Dimension == ShaderPreviewTextureDimension.Texture2D);

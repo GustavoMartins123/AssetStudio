@@ -9,18 +9,24 @@ namespace AssetStudio.Avalonia.ViewModels;
 public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
 {
     private readonly Action<Action> _dispatchToUi;
+    private readonly IShaderPreviewRendererFactory _rendererFactory;
     private readonly AsyncPreviewRequestCoordinator _requests = new();
     private Func<CancellationToken, ShaderPreviewScene>? _prepare;
     private ShaderPreviewScene? _scene;
-    private D3D11ShaderPreviewRenderer? _renderer;
+    private IShaderPreviewRenderer? _renderer;
     private ShaderPreviewCamera _camera;
     private float _time, _deltaTime;
     private bool _active, _isAnimated, _busy, _suspended, _pending;
     private bool _resetMotionHistory;
     private ShaderPreviewFrame? _frame;
-    private string? _status, _error, _passDetails;
+    private string? _status, _error, _passDetails, _backendName;
+    private ShaderPreviewBackendKind? _backendKind;
 
-    internal ShaderPreviewViewModel(Action<Action> dispatchToUi) => _dispatchToUi = dispatchToUi;
+    internal ShaderPreviewViewModel(Action<Action> dispatchToUi, IShaderPreviewRendererFactory? rendererFactory = null)
+    {
+        _dispatchToUi = dispatchToUi;
+        _rendererFactory = rendererFactory ?? ShaderPreviewRendererFactory.Default;
+    }
 
     public bool IsActive
     {
@@ -48,6 +54,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     }
 
     internal string? PassDetails => _passDetails;
+    internal ShaderPreviewBackendKind? BackendKind => _backendKind;
+    internal string? BackendName => _backendName;
 
     internal void Open(Func<CancellationToken, ShaderPreviewScene> prepare)
     {
@@ -108,7 +116,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                 frame = await Task.Run(() =>
                 {
                     scene ??= prepare(token);
-                    renderer ??= new D3D11ShaderPreviewRenderer(scene);
+                    renderer ??= _rendererFactory.Create(scene);
                     return renderer.Render(camera, token, time, deltaTime, resetMotionHistory);
                 }, token).ConfigureAwait(false);
             }
@@ -144,6 +152,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                 }
 
                 _renderer = renderer;
+                _backendKind = renderer?.BackendKind;
+                _backendName = renderer?.BackendName;
                 bool first = _scene == null;
                 _scene = scene;
                 if (first)
@@ -193,7 +203,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         _resetMotionHistory = false;
         _isAnimated = _pending = _busy = false;
         Frame = null;
-        Status = Error = _passDetails = null;
+        Status = Error = _passDetails = _backendName = null;
+        _backendKind = null;
         IsActive = false;
     }
 

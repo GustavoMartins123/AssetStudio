@@ -13,7 +13,7 @@ internal static class SerializedVideoShaderPreview
         foreach (string name in new[] { Luma, BlueDifference, RedDifference })
         {
             // Unity's planar decoder reads all three components through the alpha channel.
-            textures.Add(name, new ShaderPreviewTexture(size, size, 1, 65 /* A8_UNORM */, 1, false,
+            textures.Add(name, new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.A8Unorm, 1, false,
                 new byte[size * size], 1, 1, 1, 0));
         }
     }

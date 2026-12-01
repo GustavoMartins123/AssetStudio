@@ -110,7 +110,7 @@ internal sealed class StereoCameraPreview
     {
         // Show the image that the original blit writes to the right-eye layer.
         const int slice = 1;
-        var output = new ShaderPreviewRenderTarget("Stereo color", size) { ArraySize = EyeCount, Format = D3D11PreviewDevice.Rgba8 };
+        var output = new ShaderPreviewRenderTarget("Stereo color", size) { ArraySize = EyeCount, Format = PreviewTextureFormat.Rgba8Unorm };
         return
         [
             draw with { Output = output, Values = new Dictionary<string, NumericsVector4> { [SliceIndex] = new(slice) } },

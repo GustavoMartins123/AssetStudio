@@ -88,7 +88,7 @@ internal static class TreeBillboardPreview
         float GetFloat(string name) => floats.TryGetValue(name, out float value) ? value : leafLab.Values[name].X;
 
         ShaderPreviewTexture Atlas(byte[] pixels) =>
-            new(diffuse.Width, diffuse.Height, 1, 28 /* R8G8B8A8_UNORM */, 4, false, pixels, 1, 1, 1, 0);
+            new(diffuse.Width, diffuse.Height, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0);
 
         Map? ReadMap(string name, bool unpackNormal = false)
         {
