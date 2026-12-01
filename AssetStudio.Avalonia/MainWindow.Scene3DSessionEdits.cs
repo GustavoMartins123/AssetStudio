@@ -105,7 +105,7 @@ public partial class MainWindow
     private void ResetScene3DSessionEdits()
     {
         StopScene3DAnimation();
-        ResetScene3DShaderView();
+        ResetScene3DShaderViewForNewScene();
         _dockedTransformSessionEdit = null;
         _dockedMaterialSessionEdit = null;
         _dockedAssetSessionEdit = null;
@@ -114,6 +114,12 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.QueuedEditCount = 0;
         ViewModel.Scene3DPreview.SelectedItemEditBadge = string.Empty;
         RefreshActiveEditHistory();
+    }
+
+    private void ResetScene3DShaderViewForNewScene()
+    {
+        StopScene3DShaderView();
+        ViewModel.Scene3DPreview.ResetShaderViewForNewScene();
     }
 
     private void DiscardScene3DSessionEdits()

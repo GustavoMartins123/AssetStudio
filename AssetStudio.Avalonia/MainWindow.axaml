@@ -1214,14 +1214,14 @@
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
                                               Margin="0,0,8,0" />
-                                    <ToggleButton Content="Real shaders"
+                                    <ToggleButton Content="Shaders"
                                                   Height="22"
                                                   Padding="7,1"
                                                   FontSize="11"
                                                   Margin="0,0,4,0"
                                                   IsVisible="{Binding Scene3DPreview.IsShaderViewAvailable}"
                                                   IsChecked="{Binding Scene3DPreview.IsShaderViewEnabled, Mode=TwoWay}"
-                                                  ToolTip.Tip="Draw objects with their real Unity shaders through Direct3D 11. Materials the shader preview cannot run keep the approximate look." />
+                                                  ToolTip.Tip="Real Unity shaders load by default. Toggle off for fast approximate shading; unsupported materials fall back automatically." />
                                     <TextBlock Text="{Binding Scene3DPreview.ShaderViewStatusText}"
                                                IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"
                                                FontSize="11"

@@ -269,6 +269,7 @@ namespace AssetStudio.Avalonia
         protected override void OnPointerReleased(PointerReleasedEventArgs e)
         {
             base.OnPointerReleased(e);
+            isSceneCameraPointerDragging = false;
             EndTransformGizmoDrag();
             e.Pointer.Capture(null);
             e.Handled = true;
@@ -306,6 +307,10 @@ namespace AssetStudio.Avalonia
                             float sens = sceneFreeCamera.LookSensitivity;
                             sceneFreeCamera.RotateLook(dx * sens, dy * sens);
                             activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                            if (dx != 0f || dy != 0f)
+                            {
+                                NotifySceneCameraMoved(pointerDrag: true);
+                            }
                             RequestNextFrameRendering();
                         }
                     }
@@ -324,6 +329,10 @@ namespace AssetStudio.Avalonia
                             var fwd = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(MathF.Sin(sceneOrbitYaw), 0f, MathF.Cos(sceneOrbitYaw)));
                             var right = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(System.Numerics.Vector3.UnitY, fwd));
                             sceneOrbitTarget += right * (dx * panScale) + System.Numerics.Vector3.UnitY * (-dy * panScale);
+                        }
+                        if (dx != 0f || dy != 0f)
+                        {
+                            NotifySceneCameraMoved(pointerDrag: true);
                         }
                         RequestNextFrameRendering();
                     }
@@ -380,6 +389,10 @@ namespace AssetStudio.Avalonia
                     sceneOrbitDistance = isUnifiedAssetPreviewMode
                         ? Math.Clamp(sceneOrbitDistance * factor, MathF.Max(0.05f, unifiedOrbitBaseRadius * 0.25f), MathF.Max(500f, unifiedOrbitBaseRadius * 80f))
                         : Math.Clamp(sceneOrbitDistance * factor, 0.5f, 5000f);
+                    if (delta != 0f)
+                    {
+                        NotifySceneCameraMoved();
+                    }
                 }
                 RequestNextFrameRendering();
                 e.Handled = true;
@@ -419,6 +432,7 @@ namespace AssetStudio.Avalonia
             pressedFlyKeys.Clear();
             flyShiftHeld = false;
             flyAltHeld = false;
+            isSceneCameraPointerDragging = false;
             if (sceneFlyTimer != null && sceneFlyTimer.IsEnabled)
             {
                 sceneFlyTimer.Stop();
@@ -453,6 +467,7 @@ namespace AssetStudio.Avalonia
             float mult = flyShiftHeld ? 3.5f : (flyAltHeld ? 0.25f : 1.0f);
             sceneFreeCamera.Move(fwd, right, up, dt, mult);
             activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+            NotifySceneCameraMoved();
             RequestNextFrameRendering();
         }
 
@@ -524,6 +539,7 @@ namespace AssetStudio.Avalonia
                             float up = (e.Key is Key.E or Key.Space) ? 1f : ((e.Key is Key.Q or Key.C) ? -1f : 0f);
                             sceneFreeCamera.Move(fwd, right, up, 0.025f, mult);
                             activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                            NotifySceneCameraMoved();
                             RequestNextFrameRendering();
                         }
                         EnsureSceneFlyTimerRunning();

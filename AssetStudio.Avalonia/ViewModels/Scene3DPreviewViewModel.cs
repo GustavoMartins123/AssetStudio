@@ -90,7 +90,14 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private string _selectedItemFeaturesText = string.Empty;
 
     public Scene3DPreviewViewModel()
+        : this(isShaderViewAvailable: null)
     {
+    }
+
+    internal Scene3DPreviewViewModel(Func<bool>? isShaderViewAvailable)
+    {
+        _isShaderViewAvailable = isShaderViewAvailable ?? (static () => ShaderPreviewRendererFactory.Default.IsAvailable);
+        _isShaderViewEnabled = IsShaderViewAvailable;
         LayerFilters = new BulkObservableCollection<SceneLayerFilterItem>();
         ResetCameraCommand = new RelayCommand(() => ResetCameraRequested?.Invoke());
         SelectAllLayersCommand = new RelayCommand(() => SetAllLayersVisible(true));
@@ -253,20 +260,27 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DScriptChoice>? ScriptChoiceSelected;
     public event Action<Scene3DRenderItem>? AnimateRequested;
     public event Action<bool>? ShaderViewToggled;
+    public event Action? ShaderViewSceneResetRequested;
 
+    private readonly Func<bool> _isShaderViewAvailable;
     private bool _isShaderViewEnabled;
     private string _shaderViewStatusText = string.Empty;
 
-    public bool IsShaderViewAvailable => OperatingSystem.IsWindows();
+    public bool IsShaderViewAvailable => _isShaderViewAvailable();
 
     public bool IsShaderViewEnabled
     {
         get => _isShaderViewEnabled;
         set
         {
-            if (SetProperty(ref _isShaderViewEnabled, value))
+            bool coerced = value && IsShaderViewAvailable;
+            if (SetProperty(ref _isShaderViewEnabled, coerced))
             {
-                ShaderViewToggled?.Invoke(value);
+                if (!coerced)
+                {
+                    ShaderViewStatusText = string.Empty;
+                }
+                ShaderViewToggled?.Invoke(coerced);
             }
         }
     }
@@ -275,6 +289,12 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     {
         get => _shaderViewStatusText;
         set => SetProperty(ref _shaderViewStatusText, value ?? string.Empty);
+    }
+
+    public void ResetShaderViewForNewScene()
+    {
+        ShaderViewStatusText = string.Empty;
+        ShaderViewSceneResetRequested?.Invoke();
     }
     public event Action<Scene3DAnimationChoice>? AnimationChoiceSelected;
     public event Action? AnimationPauseToggled;
@@ -469,6 +489,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ClearSelectionCore(raiseClearedEvent: true);
         IsLoading = false;
         IsSceneModeActive = false;
+        ResetShaderViewForNewScene();
         ExitSceneModeRequested?.Invoke();
     }
 
@@ -1045,6 +1066,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         IsLoading = false;
         LoadingStatusText = string.Empty;
         IsSceneModeActive = true;
+        ResetShaderViewForNewScene();
         FiltersChanged?.Invoke();
     }
 
@@ -1065,6 +1087,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         LoadingTitle = string.Empty;
         LoadingStatusText = string.Empty;
         IsSceneModeActive = false;
+        ResetShaderViewForNewScene();
     }
 
     public Scene3DFilterOptions CreateFilterOptions()
