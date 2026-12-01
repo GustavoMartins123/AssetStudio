@@ -165,6 +165,6 @@ internal static class VolumetricCameraPreview
         {
             pixels[i] = (byte)MathF.Round(order[i] * (255f / 25));
         }
-        return new ShaderPreviewTexture(5, 5, 1, D3D11PreviewDevice.R8Unorm, 1, false, pixels, 0, 0, 1, 0);
+        return new ShaderPreviewTexture(5, 5, 1, PreviewTextureFormat.R8Unorm, 1, false, pixels, 0, 0, 1, 0);
     }
 }

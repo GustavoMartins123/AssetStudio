@@ -51,17 +51,17 @@ internal sealed class BuiltInLightingPreview
         {
             _textures.Add(input, input switch
             {
-                CameraDepth => NewTexture(size, 41 /* R32_FLOAT */),
-                ShadowMap => NewTexture(size * 2, 41, comparison: true),
-                CameraDepthNormals or CameraNormals or Diffuse or Specular or Normal => NewTexture(size, 28 /* R8G8B8A8_UNORM */),
-                MotionPreview.MotionTexture when effect == ImageEffectPass.MotionBlur => NewTexture(size, 28),
-                MotionPreview.UnityMotionTexture when MotionPreview.UsesUnityMotionTexture(effect) => NewTexture(size, 34 /* R16G16_FLOAT */),
+                CameraDepth => NewTexture(size, PreviewTextureFormat.R32Float),
+                ShadowMap => NewTexture(size * 2, PreviewTextureFormat.R32Float, comparison: true),
+                CameraDepthNormals or CameraNormals or Diffuse or Specular or Normal => NewTexture(size, PreviewTextureFormat.Rgba8Unorm),
+                MotionPreview.MotionTexture when effect == ImageEffectPass.MotionBlur => NewTexture(size, PreviewTextureFormat.Rgba8Unorm),
+                MotionPreview.UnityMotionTexture when MotionPreview.UsesUnityMotionTexture(effect) => NewTexture(size, PreviewTextureFormat.Rg16Float),
                 ScreenSpaceReflectionPreview.CameraReflections when effect == ImageEffectPass.ScreenSpaceReflection => CreateHdrTexture(size),
                 ImageEffectPreview.MainTexture when UsesHdrColor(effect) =>
                     CreateHdrTexture(size),
-                ImageEffectPreview.MainTexture => NewTexture(size, 28) with { Filter = 1 },
+                ImageEffectPreview.MainTexture => NewTexture(size, PreviewTextureFormat.Rgba8Unorm) with { Filter = 1 },
                 ScenePostProcessingPreview.HighlightMask when effect == ImageEffectPass.TargetHighlight =>
-                    new(size, size, 1, 49 /* R8G8_UNORM */, 2, false, new byte[size * size * 2], 1, 1, 1, 0),
+                    new(size, size, 1, PreviewTextureFormat.Rg8Unorm, 2, false, new byte[size * size * 2], 1, 1, 1, 0),
                 ImageEffectPreview.BokehBlurredColor when effect == ImageEffectPass.Bokeh =>
                     CreateHdrTexture(size),
                 _ => throw new ArgumentException($"Unknown Built-in camera texture '{input}'.", nameof(inputs))
@@ -86,7 +86,7 @@ internal sealed class BuiltInLightingPreview
         ImageEffectPass.ScreenSpaceReflection or ImageEffectPass.PostProcessingLightMeter;
 
     private static ShaderPreviewTexture CreateHdrTexture(int size) =>
-        new(size, size, 1, 10, 8, false, new byte[size * size * 8], 1, 1, 1, 0);
+        new(size, size, 1, PreviewTextureFormat.Rgba16Float, 8, false, new byte[size * size * 8], 1, 1, 1, 0);
 
     internal static NumericsMatrix DepthProjection(NumericsMatrix projection, bool reversedDepth) => reversedDepth
         ? projection * NumericsMatrix.CreateScale(1, 1, -1) * NumericsMatrix.CreateTranslation(0, 0, 1) : projection;
@@ -386,7 +386,7 @@ internal sealed class BuiltInLightingPreview
         return float.IsFinite(distance);
     }
 
-    private static ShaderPreviewTexture NewTexture(int size, int format, bool comparison = false) =>
+    private static ShaderPreviewTexture NewTexture(int size, PreviewTextureFormat format, bool comparison = false) =>
         new(size, size, 1, format, 4, false, new byte[size * size * 4], comparison ? 1 : 0, 1, 1, 0, Comparison: comparison);
 
     private static float ProjectDepth(NumericsVector3 point, NumericsMatrix worldToClip)

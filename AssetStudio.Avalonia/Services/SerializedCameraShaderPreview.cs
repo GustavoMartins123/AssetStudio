@@ -162,7 +162,7 @@ internal sealed record SerializedCameraShaderPreview(string ShaderName, int[] Pa
                 }
             }
         }
-        return new ShaderPreviewTexture(size, size, 1, 28, 4, false, pixels, 1, 1, 1, 0, faces,
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0, faces,
             Dimension: ShaderPreviewTextureDimension.Cube);
     }
 
@@ -202,7 +202,7 @@ internal sealed record SerializedCameraShaderPreview(string ShaderName, int[] Pa
             channels.Slice(i * 4, 4).Fill((Half)0.5f);
             channels.Slice((i + width) * 4, 4).Fill((Half)((float)i / width));
         }
-        return new ShaderPreviewTexture(width, 2, 1, 10, 8, false, pixels, 1, 1, 1, 0);
+        return new ShaderPreviewTexture(width, 2, 1, PreviewTextureFormat.Rgba16Float, 8, false, pixels, 1, 1, 1, 0);
     }
 
     private static ShaderPreviewDraw[] ArtisanBloom(ShaderPreviewDraw[] draws, int size)
@@ -304,7 +304,7 @@ internal sealed record SerializedCameraShaderPreview(string ShaderName, int[] Pa
     }
 
     internal static ShaderPreviewTexture CreateFixedExposure() =>
-        new(1, 1, 1, 41 /* R32_FLOAT */, 4, false, BitConverter.GetBytes(1f), 1, 1, 1, 0);
+        new(1, 1, 1, PreviewTextureFormat.R32Float, 4, false, BitConverter.GetBytes(1f), 1, 1, 1, 0);
 
     internal static ShaderPreviewDraw WithInput(ShaderPreviewDraw draw, ShaderPreviewRenderTarget input) =>
         draw with { Inputs = new Dictionary<string, ShaderPreviewRenderTarget> { [ImageEffectPreview.MainTexture] = input } };

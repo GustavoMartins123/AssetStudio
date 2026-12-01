@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -152,11 +153,14 @@ internal static partial class ShaderPreviewService
 
         bool animated = operations.OfType<ShaderPreviewDraw>().Any(draw => draw.Pass.Stages.SelectMany(stage => stage.Buffers)
             .SelectMany(buffer => buffer.Parameters).Any(parameter => parameter.Name is "_Time" or "_TimeParameters" or "_SinTime" or "_CosTime"));
+        var structuredBuffers = UrpRenderPipelineProvider.Instance.CreateStructuredBuffers(PreviewLights, RenderSize);
         return new ShaderPreviewScene(reader.Name, ShaderPreviewGeometry.Sphere, animated, operations, PreviewAmbientLinear, PreviewLights,
             values, textures, Array.Empty<string>(), BuiltInLightingPass.None, null, cameraTextures)
         {
             SerializedShader = true,
             UniversalPipeline = true,
+            PipelineKind = RenderPipelineKind.Urp,
+            StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
             RenderQueue = ResolveRenderQueue(material, subShader)
         };
     }
@@ -276,9 +280,9 @@ internal static partial class ShaderPreviewService
         return dimension switch
         {
             ShaderPreviewTextureDimension.Cube => CreateReflectionProbe(PreviewAmbientLinear),
-            ShaderPreviewTextureDimension.Texture3D => new ShaderPreviewTexture(1, 1, 1, 28, 4, false, [255, 255, 255, 255], 1, 1, 1, 0,
+            ShaderPreviewTextureDimension.Texture3D => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255], 1, 1, 1, 0,
                 VolumeDepth: 1, Dimension: ShaderPreviewTextureDimension.Texture3D),
-            ShaderPreviewTextureDimension.Texture2DArray => new ShaderPreviewTexture(1, 1, 1, 28, 4, false, [255, 255, 255, 255, 255, 255, 255, 255], 1, 1, 1, 0,
+            ShaderPreviewTextureDimension.Texture2DArray => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255, 255, 255, 255, 255], 1, 1, 1, 0,
                 ArraySize: 2, Dimension: ShaderPreviewTextureDimension.Texture2DArray),
             _ => CreateSolidTexture(name.Contains("Normal", StringComparison.OrdinalIgnoreCase) || name.Contains("Bump", StringComparison.OrdinalIgnoreCase)
                 ? [128, 128, 255, 255] : [255, 255, 255, 255], 1)
@@ -286,7 +290,7 @@ internal static partial class ShaderPreviewService
     }
 
     private static ShaderPreviewTexture CreateFarDepthTexture() =>
-        new(1, 1, 1, 41 /* R32_FLOAT */, 4, false, BitConverter.GetBytes(1f), 0, 1, 1, 0);
+        new(1, 1, 1, PreviewTextureFormat.R32Float, 4, false, BitConverter.GetBytes(1f), 0, 1, 1, 0);
 
     private static NumericsMatrix4x4 ResolveUniversalMatrix(string name, int arraySize, NumericsMatrix4x4 view, NumericsMatrix4x4 projection)
     {

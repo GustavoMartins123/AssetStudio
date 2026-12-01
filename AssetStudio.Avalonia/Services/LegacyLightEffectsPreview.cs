@@ -171,7 +171,7 @@ internal static class LegacyLightEffectsPreview
                 alpha[y * size + x] = (byte)(255 * MathF.Max(0, 1 - (u * u + v * v)) + 0.5f);
             }
         }
-        return new ShaderPreviewTexture(size, size, 1, 65 /* A8_UNORM */, 1, false, alpha, 1, 1, 1, 0);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.A8Unorm, 1, false, alpha, 1, 1, 1, 0);
     }
 
     private static ShaderPreviewDraw BillboardDraw(ShaderPreviewDraw draw, string texture, NumericsVector4 uv,

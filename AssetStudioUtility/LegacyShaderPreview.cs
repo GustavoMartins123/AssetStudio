@@ -8,19 +8,45 @@ using NumericsVector4 = System.Numerics.Vector4;
 namespace AssetStudio
 {
     public sealed record ShaderPreviewParameter(string Name, int Type, int Rows, int Columns, bool IsMatrix, int ArraySize, int Offset);
-    public sealed record ShaderPreviewBuffer(string Name, int Slot, int Size, ShaderPreviewParameter[] Parameters);
+    public sealed record ShaderPreviewBuffer(string Name, int Slot, int Size, ShaderPreviewParameter[] Parameters)
+    {
+        public int DescriptorSet { get; init; }
+    }
     public enum ShaderPreviewTextureDimension { Texture2D = 2, Texture3D = 3, Cube = 4, Texture2DArray = 5 }
-    public sealed record ShaderPreviewTextureBinding(string Name, int Slot, int SamplerSlot, ShaderPreviewTextureDimension Dimension);
-    public sealed record ShaderPreviewStructuredBufferBinding(string Name, int Slot);
+    public sealed record ShaderPreviewTextureBinding(string Name, int Slot, int SamplerSlot, ShaderPreviewTextureDimension Dimension)
+    {
+        public bool IsMultiSampled { get; init; }
+        public int DescriptorSet { get; init; }
+    }
+    public sealed record ShaderPreviewStructuredBufferBinding(string Name, int Slot)
+    {
+        public int DescriptorSet { get; init; }
+    }
     public sealed record ShaderPreviewSamplerBinding(int Slot, int Filter, int Wrap)
     {
-        public bool Comparison { get; init; }
+        public int WrapU { get; init; } = Wrap;
+        public int WrapV { get; init; } = Wrap;
+        public int WrapW { get; init; } = Wrap;
+        public int CompareMode { get; init; }
+        public bool IsComparison => CompareMode != 0;
+        public bool Comparison
+        {
+            get => CompareMode != 0;
+            init => CompareMode = value ? (CompareMode != 0 ? CompareMode : 1) : 0;
+        }
     }
+    public sealed record ShaderPreviewUavBinding(string Name, int Slot, int OriginalSlot = -1)
+    {
+        public int DescriptorSet { get; init; }
+    }
+    public sealed record ShaderPreviewSpecializationConstant(string Name, int Slot, uint EncodedData = 0);
     public enum ShaderPreviewProgramKind { Pixel, Vertex, Geometry, Hull, Domain, Compute }
     public sealed record ShaderPreviewStage(byte[] Bytecode, ShaderPreviewBuffer[] Buffers, ShaderPreviewTextureBinding[] Textures)
     {
         public ShaderPreviewStructuredBufferBinding[] StructuredBuffers { get; init; } = [];
         public ShaderPreviewSamplerBinding[] InlineSamplers { get; init; } = [];
+        public ShaderPreviewUavBinding[] Uavs { get; init; } = [];
+        public ShaderPreviewSpecializationConstant[] SpecializationConstants { get; init; } = [];
     }
 
     public enum ShaderPreviewBlend { Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor, SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, SrcAlphaSaturate }
@@ -119,13 +145,13 @@ namespace AssetStudio
         public new static LegacyShaderPreview Read(Shader shader)
         {
             ArgumentNullException.ThrowIfNull(shader);
-            if (shader.version.Length < 2 || shader.version[0] != 5 || shader.version[1] != 3)
+            if (shader.version.Length < 2 || shader.version[0] != 5 || shader.version[1] is < 3 or > 4)
             {
-                throw new NotSupportedException("Shader rendering currently supports Unity 5.3 Built-in shaders compiled for Direct3D 11.");
+                throw new NotSupportedException("Legacy shader preview supports Unity 5.3-5.4 Built-in shaders compiled for Direct3D 11.");
             }
             if (shader.m_Script is not { Length: > 0 and <= MaxBlobBytes } script)
             {
-                throw new InvalidDataException("The Unity 5.3 shader has no compiled ShaderLab header.");
+                throw new InvalidDataException("The legacy Unity 5.x shader has no compiled ShaderLab header.");
             }
             var lab = LegacyShaderLab.Parse(StrictUtf8.GetString(script));
             if (lab.SubShaders.Count == 0 && lab.DeclaredFallback is { } declared)
@@ -135,7 +161,7 @@ namespace AssetStudio
             if (shader.m_SubProgramBlob is not { Length: > 0 } ||
                 shader.decompressedSize is 0 or > MaxBlobBytes)
             {
-                throw new InvalidDataException("The Unity 5.3 shader does not contain a valid program blob.");
+                throw new InvalidDataException("The legacy Unity 5.x shader does not contain a valid program blob.");
             }
 
             return new LegacyShaderPreview(shader, lab);
@@ -233,7 +259,7 @@ namespace AssetStudio
             _entries = entries;
         }
 
-        private sealed record ProgramHeader(int Offset, int Length, int CodePosition, string[] Keywords);
+        private sealed record ProgramHeader(int Version, int Offset, int Length, int CodePosition, string[] Keywords);
 
         private static ProgramHeader ReadHeader(byte[] bytes, (int Offset, int Length)[] entries, int index, ShaderPreviewProgramKind stage)
         {
@@ -243,9 +269,10 @@ namespace AssetStudio
             }
             var (offset, length) = entries[index];
             using var reader = new BinaryReader(new MemoryStream(bytes, offset, length, writable: false));
-            if (reader.ReadInt32() != 201509030)
+            int programVersion = reader.ReadInt32();
+            if (programVersion is not (201509030 or 201510240))
             {
-                throw new NotSupportedException("This Unity 5.3 shader program layout is unsupported.");
+                throw new NotSupportedException($"This legacy Unity 5.x shader program layout ({programVersion}) is unsupported.");
             }
             var kind = (ShaderGpuProgramType)reader.ReadInt32();
             if (!IsDirect3D11Stage(kind, stage))
@@ -258,7 +285,7 @@ namespace AssetStudio
             {
                 keywords[i] = ReadString(reader);
             }
-            return new ProgramHeader(offset, length, checked((int)reader.BaseStream.Position), keywords);
+            return new ProgramHeader(programVersion, offset, length, checked((int)reader.BaseStream.Position), keywords);
         }
 
         private static ShaderPreviewStage ReadStage(byte[] bytes, ProgramHeader header)
@@ -266,11 +293,23 @@ namespace AssetStudio
             using var reader = new BinaryReader(new MemoryStream(bytes, header.Offset, header.Length, writable: false));
             reader.BaseStream.Position = header.CodePosition;
             var code = ReadField(reader, MaxBlobBytes);
-            const int unityDxbcPrefixBytes = 5;
-            if (code.Length < unityDxbcPrefixBytes + 32 || code[0] != 1 ||
-                !code.AsSpan(unityDxbcPrefixBytes, 4).SequenceEqual("DXBC"u8))
+            int unityDxbcPrefixBytes = header.Version == 201509030 ? 5 : 6;
+            if (code.Length >= unityDxbcPrefixBytes + 32 && code[0] == 1 &&
+                code.AsSpan(unityDxbcPrefixBytes, 4).SequenceEqual("DXBC"u8))
             {
-                throw new InvalidDataException("The selected stage does not contain a Unity 5.3 Direct3D 11 DXBC program.");
+                // Valid Unity 5.3/5.4 DXBC header prefix.
+            }
+            else if (code.Length >= 38 && code[0] == 1 && code.AsSpan(6, 4).SequenceEqual("DXBC"u8))
+            {
+                unityDxbcPrefixBytes = 6;
+            }
+            else if (code.Length >= 37 && code[0] == 1 && code.AsSpan(5, 4).SequenceEqual("DXBC"u8))
+            {
+                unityDxbcPrefixBytes = 5;
+            }
+            else
+            {
+                throw new InvalidDataException("The selected stage does not contain a Unity 5.3-5.4 Direct3D 11 DXBC program.");
             }
 
             // Unity stores binding metadata after the DXBC container, including when RDEF is stripped.
@@ -296,6 +335,8 @@ namespace AssetStudio
             var buffers = new List<ShaderPreviewBuffer>();
             var textures = new List<ShaderPreviewTextureBinding>();
             var structured = new List<ShaderPreviewStructuredBufferBinding>();
+            var uavs = new List<ShaderPreviewUavBinding>();
+            var samplers = new List<ShaderPreviewSamplerBinding>();
             for (int i = 0; i < resourceCount; i++)
             {
                 string name = ReadString(reader);
@@ -303,7 +344,7 @@ namespace AssetStudio
                 int slot = reader.ReadInt32();
                 int extra = reader.ReadInt32();
                 var dimension = (ShaderPreviewTextureDimension)(extra & 0xff);
-                if (kind == 0 && dimension is ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Cube
+                if (kind == 0 && Enum.IsDefined(dimension)
                     && slot is >= 0 and < 128 && (extra >> 8) is >= -1 and < 16)
                 {
                     textures.Add(new ShaderPreviewTextureBinding(name, slot, extra >> 8, dimension));
@@ -316,6 +357,14 @@ namespace AssetStudio
                 {
                     structured.Add(new ShaderPreviewStructuredBufferBinding(name, slot));
                 }
+                else if (kind == 3 && slot is >= 0 and < 64)
+                {
+                    uavs.Add(new ShaderPreviewUavBinding(name, slot, extra));
+                }
+                else if (kind == 4)
+                {
+                    samplers.Add(ReadInlineSampler(unchecked((uint)extra), slot));
+                }
                 else
                 {
                     throw new NotSupportedException($"Unsupported Unity shader resource '{name}' (type {kind}, slot {slot}).");
@@ -325,7 +374,12 @@ namespace AssetStudio
             {
                 throw new InvalidDataException("The Unity shader stage contains unbound parameters or extra metadata.");
             }
-            return new ShaderPreviewStage(code[unityDxbcPrefixBytes..], buffers.ToArray(), textures.ToArray()) { StructuredBuffers = structured.ToArray() };
+            return new ShaderPreviewStage(code[unityDxbcPrefixBytes..], buffers.ToArray(), textures.ToArray())
+            {
+                StructuredBuffers = structured.ToArray(),
+                InlineSamplers = samplers.ToArray(),
+                Uavs = uavs.ToArray()
+            };
         }
 
     }

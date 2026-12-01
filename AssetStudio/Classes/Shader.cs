@@ -17,18 +17,23 @@ namespace AssetStudio
 
     public class StructParameter
     {
+        public int m_NameIndex;
+        public int m_Index;
+        public int m_ArraySize;
+        public int m_StructSize;
+        public int m_IndexInCB;
         public MatrixParameter[] m_MatrixParams;
         public VectorParameter[] m_VectorParams;
 
         public StructParameter(BinaryReader reader)
         {
-            var m_NameIndex = reader.ReadInt32();
-            var m_Index = reader.ReadInt32();
-            var m_ArraySize = reader.ReadInt32();
-            var m_StructSize = reader.ReadInt32();
+            m_NameIndex = reader.ReadInt32();
+            m_Index = reader.ReadInt32();
+            m_ArraySize = reader.ReadInt32();
+            m_StructSize = reader.ReadInt32();
             if (reader is ObjectReader { IsTuanjie: true })
             {
-                _ = reader.ReadInt32(); // m_IndexInCB
+                m_IndexInCB = reader.ReadInt32();
             }
 
             int numVectorParams = reader.ReadInt32();
@@ -330,6 +335,7 @@ namespace AssetStudio
         public int m_NameIndex;
         public int m_Index;
         public int m_ArraySize;
+        public int m_IndexInCB;
         public sbyte m_Type;
         public sbyte m_Dim;
 
@@ -340,7 +346,7 @@ namespace AssetStudio
             m_ArraySize = reader.ReadInt32();
             if (reader is ObjectReader { IsTuanjie: true })
             {
-                _ = reader.ReadInt32(); // m_IndexInCB
+                m_IndexInCB = reader.ReadInt32();
             }
             m_Type = reader.ReadSByte();
             m_Dim = reader.ReadSByte();
@@ -353,6 +359,7 @@ namespace AssetStudio
         public int m_NameIndex;
         public int m_Index;
         public int m_ArraySize;
+        public int m_IndexInCB;
         public sbyte m_Type;
         public sbyte m_RowCount;
 
@@ -363,7 +370,7 @@ namespace AssetStudio
             m_ArraySize = reader.ReadInt32();
             if (reader is ObjectReader { IsTuanjie: true })
             {
-                _ = reader.ReadInt32(); // m_IndexInCB
+                m_IndexInCB = reader.ReadInt32();
             }
             m_Type = reader.ReadSByte();
             m_RowCount = reader.ReadSByte();
@@ -377,6 +384,7 @@ namespace AssetStudio
         public int m_Index;
         public int m_SamplerIndex;
         public ShaderResourceBinding m_Binding, m_SamplerBinding;
+        public bool m_MultiSampled;
         public sbyte m_Dim;
 
         public TextureParameter(ObjectReader reader)
@@ -390,7 +398,7 @@ namespace AssetStudio
             m_SamplerIndex = unchecked((int)m_SamplerBinding.Slot);
             if (version[0] > 2017 || (version[0] == 2017 && version[1] >= 3)) //2017.3 and up
             {
-                var m_MultiSampled = reader.ReadBoolean();
+                m_MultiSampled = reader.ReadBoolean();
             }
             m_Dim = reader.ReadSByte();
             reader.AlignStream();
@@ -425,6 +433,7 @@ namespace AssetStudio
         public VectorParameter[] m_VectorParams;
         public StructParameter[] m_StructParams = Array.Empty<StructParameter>();
         public int m_Size;
+        public int m_TotalParameterCount;
         public bool m_IsPartialCB;
 
         public ConstantBuffer(ObjectReader reader)
@@ -461,7 +470,7 @@ namespace AssetStudio
             m_Size = reader.ReadInt32();
             if (reader.IsTuanjie)
             {
-                _ = reader.ReadInt32(); // m_totalParameterCount
+                m_TotalParameterCount = reader.ReadInt32();
             }
 
             if ((version[0] == 2020 && version[1] > 3) ||
@@ -527,7 +536,21 @@ namespace AssetStudio
         ConsoleDS = 29,
         ConsoleGS = 30,
         RayTracing = 31,
-        PS5NGGC = 32
+        PS5NGGC = 32,
+        WebGPU = 33,
+        DX12VertexSM40 = 34,
+        DX12VertexSM50 = 35,
+        DX12VertexSM60 = 36,
+        DX12PixelSM40 = 37,
+        DX12PixelSM50 = 38,
+        DX12PixelSM60 = 39,
+        DX12GeometrySM40 = 40,
+        DX12GeometrySM50 = 41,
+        DX12GeometrySM60 = 42,
+        DX12HullSM50 = 43,
+        DX12HullSM60 = 44,
+        DX12DomainSM50 = 45,
+        DX12DomainSM60 = 46
     };
 
     public class SerializedProgramParameters
@@ -634,6 +657,7 @@ namespace AssetStudio
         public BufferBinding[] m_ConstantBufferBindings = Array.Empty<BufferBinding>();
         public UAVParameter[] m_UAVParams = Array.Empty<UAVParameter>();
         public SamplerParameter[] m_Samplers = Array.Empty<SamplerParameter>();
+        public long m_ShaderRequirements;
 
         public SerializedSubProgram(ObjectReader reader)
         {
@@ -745,11 +769,11 @@ namespace AssetStudio
             {
                 if (version[0] >= 2021) //2021.1 and up
                 {
-                    var m_ShaderRequirements = reader.ReadInt64();
+                    m_ShaderRequirements = reader.ReadInt64();
                 }
                 else
                 {
-                    var m_ShaderRequirements = reader.ReadInt32();
+                    m_ShaderRequirements = reader.ReadInt32();
                 }
             }
         }
@@ -856,6 +880,7 @@ namespace AssetStudio
         public SerializedProgram progDomain;
         public SerializedProgram? progRayTracing;
         public bool m_HasInstancingVariant;
+        public bool m_HasProceduralInstancingVariant;
         public string m_UseName;
         public string m_Name;
         public string m_TextureName;
@@ -911,7 +936,7 @@ namespace AssetStudio
             m_HasInstancingVariant = reader.ReadBoolean();
             if (version[0] >= 2018) //2018 and up
             {
-                var m_HasProceduralInstancingVariant = reader.ReadBoolean();
+                m_HasProceduralInstancingVariant = reader.ReadBoolean();
             }
             reader.AlignStream();
             m_UseName = reader.ReadAlignedString();
@@ -1084,7 +1109,11 @@ namespace AssetStudio
         GameCoreXboxOne = 21,
         GameCoreScarlett = 22,
         PS5 = 23,
-        PS5NGGC = 24
+        PS5NGGC = 24,
+        Reserved25 = 25,
+        Reserved26 = 26,
+        Reserved27 = 27,
+        D3D12 = 28
     };
 
     public class Shader : NamedObject

@@ -55,6 +55,6 @@ internal static class DynamicFontMaterialPreview
         canvas.Translate(0, size);
         canvas.Scale(1, -1);
         canvas.DrawText(sample, size / 2f - bounds.MidX, size / 2f - bounds.MidY, SKTextAlign.Left, textFont, paint);
-        return new ShaderPreviewTexture(size, size, 1, 65 /* A8_UNORM */, 1, false, bitmap.Bytes, 1, 1, 1, 0);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.A8Unorm, 1, false, bitmap.Bytes, 1, 1, 1, 0);
     }
 }

@@ -1,0 +1,1395 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace AssetStudio.Avalonia.Services.OpenGl;
+
+internal readonly record struct OpenGlContextCapabilities(
+    int MajorVersion,
+    int MinorVersion,
+    string Vendor,
+    string Renderer,
+    string VersionString,
+    string ContextApi,
+    bool IsSoftwareRenderer,
+    bool SupportsClipControl,
+    bool SupportsVertexLayerSelect,
+    bool SupportsCompute,
+    bool SupportsImageLoadStore,
+    bool SupportsShaderStorageBuffer,
+    bool SupportsTessellation,
+    bool SupportsCopyImage,
+    bool SupportsClearTexture,
+    bool SupportsS3tc,
+    bool SupportsRgtc,
+    bool SupportsBptc,
+    bool SupportsAnisotropy,
+    bool SupportsMirrorClampToEdge,
+    int MaxMsaaSamples,
+    float MaxAnisotropy,
+    int MaxFragmentShaderStorageBlocks)
+{
+    internal bool SupportsGl41 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 1);
+    internal bool SupportsGl43 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 3);
+    internal bool SupportsGl45 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 5);
+}
+
+/// <summary>
+/// Native offscreen OpenGL Core Profile context without any Avalonia or visible window dependency.
+/// Linux: EGL 1.5 surfaceless (primary) -> EGL device enumeration -> EGL default display -> GLX Pbuffer fallback.
+/// macOS: CGL offscreen Core Profile 4.1 (no NSWindow / main-thread requirement).
+/// Thread-safe across Task.Run ThreadPool hops via re-entrant EnterScope() locking + MakeCurrent/ReleaseCurrent.
+/// </summary>
+internal sealed unsafe class OpenGlOffscreenContext : IDisposable
+{
+    private readonly object _sync = new();
+    private readonly IPlatformContext _platform;
+    private int _scopeDepth;
+    private bool _disposed;
+
+    internal GlDispatchTable Gl { get; }
+    internal OpenGlContextCapabilities Capabilities { get; }
+
+    private OpenGlOffscreenContext(IPlatformContext platform, GlDispatchTable gl, OpenGlContextCapabilities capabilities)
+    {
+        _platform = platform;
+        Gl = gl;
+        Capabilities = capabilities;
+    }
+
+    internal static OpenGlOffscreenContext Create(bool? forceSoftware = null)
+    {
+        bool preferSoftware = forceSoftware ??
+            (IsEnvEnabled("LIBGL_ALWAYS_SOFTWARE") || IsEnvEnabled("ASSETSTUDIO_OPENGL_SOFTWARE"));
+
+        IPlatformContext platform;
+        if (OperatingSystem.IsLinux())
+        {
+            platform = CreateLinuxContext(preferSoftware);
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            platform = CreateMacOsContext(preferSoftware);
+        }
+        else
+        {
+            throw new PlatformNotSupportedException("Offscreen OpenGL shader preview context supports Linux (EGL/GLX) and macOS (CGL).");
+        }
+
+        try
+        {
+            platform.MakeCurrent();
+            try
+            {
+                var gl = new GlDispatchTable(platform.GetProcAddress);
+                var caps = ProbeCapabilities(gl, platform.ApiName);
+                return new OpenGlOffscreenContext(platform, gl, caps);
+            }
+            finally
+            {
+                platform.ReleaseCurrent();
+            }
+        }
+        catch
+        {
+            platform.Dispose();
+            throw;
+        }
+    }
+
+    internal static bool IsAvailable(out string? reason)
+    {
+        try
+        {
+            using var ctx = Create();
+            if (!ctx.Capabilities.SupportsGl41)
+            {
+                reason = $"OpenGL 4.1 Core or newer is required (host reported {ctx.Capabilities.MajorVersion}.{ctx.Capabilities.MinorVersion}).";
+                return false;
+            }
+            reason = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
+        }
+    }
+
+    internal IDisposable EnterScope()
+    {
+        Monitor.Enter(_sync);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_scopeDepth == 0)
+            {
+                _platform.MakeCurrent();
+            }
+            _scopeDepth++;
+            return new ContextScope(this);
+        }
+        catch
+        {
+            Monitor.Exit(_sync);
+            throw;
+        }
+    }
+
+    private void ExitScope()
+    {
+        try
+        {
+            _scopeDepth--;
+            if (_scopeDepth == 0 && !_disposed)
+            {
+                _platform.ReleaseCurrent();
+            }
+        }
+        finally
+        {
+            Monitor.Exit(_sync);
+        }
+    }
+
+    internal byte[] ExecuteSmokeDraw(string vertexSource, string fragmentSource, int width, int height,
+        float clearR, float clearG, float clearB, float clearA)
+    {
+        using var scope = EnterScope();
+        var gl = Gl;
+
+        uint vsh = gl.CompileShaderStage(GlDispatchTable.GL_VERTEX_SHADER, vertexSource);
+        uint fsh = gl.CompileShaderStage(GlDispatchTable.GL_FRAGMENT_SHADER, fragmentSource);
+        uint prog = 0;
+        uint fbo = 0;
+        uint tex = 0;
+        uint vao = 0;
+
+        try
+        {
+            Span<uint> stages = stackalloc uint[] { vsh, fsh };
+            prog = gl.LinkProgramStages(stages);
+            gl.DeleteShader(vsh);
+            gl.DeleteShader(fsh);
+            vsh = fsh = 0;
+
+            tex = gl.GenTexture();
+            gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex);
+            gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_RGBA8, width, height, 0,
+                GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, null);
+
+            fbo = gl.GenFramebuffer();
+            gl.BindFramebuffer(GlDispatchTable.GL_FRAMEBUFFER, fbo);
+            gl.FramebufferTexture2D(GlDispatchTable.GL_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
+                GlDispatchTable.GL_TEXTURE_2D, tex, 0);
+            uint status = gl.CheckFramebufferStatus(GlDispatchTable.GL_FRAMEBUFFER);
+            if (status != GlDispatchTable.GL_FRAMEBUFFER_COMPLETE)
+            {
+                throw new InvalidOperationException($"Offscreen FBO incomplete: 0x{status:X4}.");
+            }
+
+            uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0;
+            gl.DrawBuffers(1, &attachment);
+            gl.Viewport(0, 0, width, height);
+            gl.Disable(GlDispatchTable.GL_DEPTH_TEST);
+            gl.Disable(GlDispatchTable.GL_CULL_FACE);
+            gl.Disable(GlDispatchTable.GL_BLEND);
+
+            float* clearColor = stackalloc float[] { clearR, clearG, clearB, clearA };
+            gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, clearColor);
+
+            vao = gl.GenVertexArray();
+            gl.BindVertexArray(vao);
+            gl.UseProgram(prog);
+            gl.DrawArrays(GlDispatchTable.GL_TRIANGLES, 0, 3);
+            gl.Finish();
+            gl.CheckError("smoke draw");
+
+            var pixels = new byte[width * height * 4];
+            gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
+            fixed (byte* ptr = pixels)
+            {
+                gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, ptr);
+            }
+            gl.CheckError("smoke readPixels");
+            return pixels;
+        }
+        finally
+        {
+            gl.BindFramebuffer(GlDispatchTable.GL_FRAMEBUFFER, 0);
+            gl.BindVertexArray(0);
+            gl.UseProgram(0);
+            if (vao != 0) gl.DeleteVertexArray(vao);
+            if (fbo != 0) gl.DeleteFramebuffer(fbo);
+            if (tex != 0) gl.DeleteTexture(tex);
+            if (prog != 0) gl.DeleteProgram(prog);
+            if (vsh != 0) gl.DeleteShader(vsh);
+            if (fsh != 0) gl.DeleteShader(fsh);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            _platform.Dispose();
+        }
+    }
+
+    private sealed class ContextScope : IDisposable
+    {
+        private OpenGlOffscreenContext? _owner;
+
+        internal ContextScope(OpenGlOffscreenContext owner) => _owner = owner;
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            owner?.ExitScope();
+        }
+    }
+
+    private static OpenGlContextCapabilities ProbeCapabilities(GlDispatchTable gl, string apiName)
+    {
+        gl.DrainErrors();
+        int major = gl.GetInteger(GlDispatchTable.GL_MAJOR_VERSION);
+        int minor = gl.GetInteger(GlDispatchTable.GL_MINOR_VERSION);
+        string vendor = gl.GetAnsiString(GlDispatchTable.GL_VENDOR);
+        string renderer = gl.GetAnsiString(GlDispatchTable.GL_RENDERER);
+        string versionStr = gl.GetAnsiString(GlDispatchTable.GL_VERSION);
+
+        int extCount = gl.GetInteger(GlDispatchTable.GL_NUM_EXTENSIONS);
+        var extensions = new HashSet<string>(Math.Max(0, extCount), StringComparer.Ordinal);
+        for (uint i = 0; i < (uint)Math.Max(0, extCount); i++)
+        {
+            string ext = gl.GetExtensionString(i);
+            if (ext.Length > 0)
+            {
+                extensions.Add(ext);
+            }
+        }
+
+        bool isVersionAtLeast(int reqMajor, int reqMinor) =>
+            major > reqMajor || (major == reqMajor && minor >= reqMinor);
+
+        bool supportsClipControl = gl.ClipControl != null &&
+            (isVersionAtLeast(4, 5) || extensions.Contains("GL_ARB_clip_control"));
+        // DxbcToGlslTranslator emits `#extension GL_ARB_shader_viewport_layer_array : require` when true;
+        // do not accept AMD/NV-only extensions here so drivers without the ARB extension fall back to the synthesized GS.
+        bool supportsVertexLayerSelect = extensions.Contains("GL_ARB_shader_viewport_layer_array");
+        bool supportsCompute = gl.DispatchCompute != null && gl.BindImageTexture != null && gl.MemoryBarrier != null &&
+            (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_compute_shader"));
+        bool supportsImageLoadStore = gl.BindImageTexture != null && gl.MemoryBarrier != null &&
+            (isVersionAtLeast(4, 2) || extensions.Contains("GL_ARB_shader_image_load_store"));
+        bool supportsSsbo = isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_shader_storage_buffer_object");
+        bool supportsTessellation = gl.PatchParameteri != null &&
+            (isVersionAtLeast(4, 0) || extensions.Contains("GL_ARB_tessellation_shader"));
+        bool supportsCopyImage = gl.CopyImageSubData != null &&
+            (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_copy_image"));
+        bool supportsClearTex = gl.ClearTexImage != null &&
+            (isVersionAtLeast(4, 4) || extensions.Contains("GL_ARB_clear_texture"));
+
+        bool supportsS3tc = extensions.Contains("GL_EXT_texture_compression_s3tc") ||
+            extensions.Contains("GL_NV_texture_compression_s3tc") ||
+            extensions.Contains("GL_S3_s3tc");
+        bool supportsRgtc = isVersionAtLeast(3, 0) ||
+            extensions.Contains("GL_ARB_texture_compression_rgtc") ||
+            extensions.Contains("GL_EXT_texture_compression_rgtc");
+        bool supportsBptc = isVersionAtLeast(4, 2) ||
+            extensions.Contains("GL_ARB_texture_compression_bptc") ||
+            extensions.Contains("GL_EXT_texture_compression_bptc");
+        bool supportsAniso = isVersionAtLeast(4, 6) ||
+            extensions.Contains("GL_ARB_texture_filter_anisotropic") ||
+            extensions.Contains("GL_EXT_texture_filter_anisotropic");
+        bool supportsMirrorClamp = isVersionAtLeast(4, 4) ||
+            extensions.Contains("GL_ARB_texture_mirror_clamp_to_edge") ||
+            extensions.Contains("GL_EXT_texture_mirror_clamp");
+
+        int maxSamples = Math.Max(1, gl.GetInteger(GlDispatchTable.GL_MAX_SAMPLES));
+        int maxColorSamples = gl.GetInteger(GlDispatchTable.GL_MAX_COLOR_TEXTURE_SAMPLES);
+        int maxDepthSamples = gl.GetInteger(GlDispatchTable.GL_MAX_DEPTH_TEXTURE_SAMPLES);
+        if (maxColorSamples > 0) maxSamples = Math.Min(maxSamples, maxColorSamples);
+        if (maxDepthSamples > 0) maxSamples = Math.Min(maxSamples, maxDepthSamples);
+
+        float maxAniso = 1f;
+        if (supportsAniso)
+        {
+            int anisoInt = gl.GetInteger(GlDispatchTable.GL_MAX_TEXTURE_MAX_ANISOTROPY);
+            if (anisoInt > 1) maxAniso = anisoInt;
+        }
+
+        int maxFragmentSsbos = supportsSsbo
+            ? Math.Max(0, gl.GetInteger(GlDispatchTable.GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS))
+            : 0;
+
+        bool isSoftware = renderer.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("softpipe", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("swrast", StringComparison.OrdinalIgnoreCase) ||
+            renderer.Contains("Software Renderer", StringComparison.OrdinalIgnoreCase);
+
+        gl.DrainErrors();
+
+        return new OpenGlContextCapabilities(
+            MajorVersion: major,
+            MinorVersion: minor,
+            Vendor: vendor,
+            Renderer: renderer,
+            VersionString: versionStr,
+            ContextApi: apiName,
+            IsSoftwareRenderer: isSoftware,
+            SupportsClipControl: supportsClipControl,
+            SupportsVertexLayerSelect: supportsVertexLayerSelect,
+            SupportsCompute: supportsCompute,
+            SupportsImageLoadStore: supportsImageLoadStore,
+            SupportsShaderStorageBuffer: supportsSsbo,
+            SupportsTessellation: supportsTessellation,
+            SupportsCopyImage: supportsCopyImage,
+            SupportsClearTexture: supportsClearTex,
+            SupportsS3tc: supportsS3tc,
+            SupportsRgtc: supportsRgtc,
+            SupportsBptc: supportsBptc,
+            SupportsAnisotropy: supportsAniso,
+            SupportsMirrorClampToEdge: supportsMirrorClamp,
+            MaxMsaaSamples: maxSamples,
+            MaxAnisotropy: maxAniso,
+            MaxFragmentShaderStorageBlocks: maxFragmentSsbos);
+    }
+
+    private static bool IsEnvEnabled(string name)
+    {
+        string? value = Environment.GetEnvironmentVariable(name);
+        return !string.IsNullOrWhiteSpace(value) &&
+            !value.Equals("0", StringComparison.OrdinalIgnoreCase) &&
+            !value.Equals("false", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private interface IPlatformContext : IDisposable
+    {
+        string ApiName { get; }
+        void MakeCurrent();
+        void ReleaseCurrent();
+        nint GetProcAddress(string name);
+    }
+
+    // -------------------------------------------------------------------------
+    // Linux: EGL 1.5 Surfaceless / Device / Default + GLX Pbuffer Fallback
+    // -------------------------------------------------------------------------
+
+    private static IPlatformContext CreateLinuxContext(bool preferSoftware)
+    {
+        var errors = new List<string>(2);
+        try
+        {
+            return LinuxEglContext.Create(preferSoftware);
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"EGL: {ex.Message}");
+        }
+
+        try
+        {
+            return LinuxGlxContext.Create();
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"GLX: {ex.Message}");
+        }
+
+        throw new InvalidOperationException($"Could not create an offscreen Linux OpenGL context ({string.Join(" | ", errors)}).");
+    }
+
+    private sealed class LinuxEglContext : IPlatformContext
+    {
+        private const int EGL_FALSE = 0;
+        private const int EGL_NONE = 0x3038;
+        private const int EGL_RED_SIZE = 0x3024;
+        private const int EGL_GREEN_SIZE = 0x3023;
+        private const int EGL_BLUE_SIZE = 0x3022;
+        private const int EGL_ALPHA_SIZE = 0x3021;
+        private const int EGL_SURFACE_TYPE = 0x3033;
+        private const int EGL_PBUFFER_BIT = 0x0001;
+        private const int EGL_RENDERABLE_TYPE = 0x3040;
+        private const int EGL_OPENGL_BIT = 0x0008;
+        private const int EGL_EXTENSIONS = 0x3055;
+        private const int EGL_WIDTH = 0x3057;
+        private const int EGL_HEIGHT = 0x3056;
+        private const int EGL_DRAW = 0x3059;
+        private const int EGL_READ = 0x305A;
+        private const uint EGL_OPENGL_API = 0x30A2;
+        private const int EGL_CONTEXT_MAJOR_VERSION = 0x3098;
+        private const int EGL_CONTEXT_MINOR_VERSION = 0x30FB;
+        private const int EGL_CONTEXT_OPENGL_PROFILE_MASK = 0x30FD;
+        private const int EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT = 0x00000001;
+        private const uint EGL_PLATFORM_DEVICE_EXT = 0x313F;
+        private const uint EGL_PLATFORM_SURFACELESS_MESA = 0x31DD;
+
+        private readonly record struct SavedEglState(uint Api, nint Display, nint Draw, nint Read, nint Context);
+
+        // EGL displays returned by eglGetPlatformDisplay / eglGetDisplay are process-global singletons.
+        // Calling eglTerminate or dlclosing libEGL/libGL while other contexts or driver threads exist
+        // tears down shared EGL state (and crashes NVIDIA GLVND on re-init). Load libraries and
+        // initialize each unique EGLDisplay once per process, and destroy only per-instance contexts/surfaces.
+        private static readonly object s_eglLock = new();
+        private static nint s_eglLib;
+        private static nint s_glLib;
+        private static readonly HashSet<nint> s_initializedDisplays = [];
+
+        private readonly nint _glLib;
+        private readonly nint _display;
+        private readonly nint _surface;
+        private readonly nint _context;
+        private SavedEglState _savedState;
+
+        private readonly delegate* unmanaged<uint, int> _eglBindAPI;
+        private readonly delegate* unmanaged<uint> _eglQueryAPI;
+        private readonly delegate* unmanaged<nint, nint, int> _eglDestroySurface;
+        private readonly delegate* unmanaged<nint, nint, int> _eglDestroyContext;
+        private readonly delegate* unmanaged<nint, nint, nint, nint, int> _eglMakeCurrent;
+        private readonly delegate* unmanaged<nint> _eglGetCurrentDisplay;
+        private readonly delegate* unmanaged<int, nint> _eglGetCurrentSurface;
+        private readonly delegate* unmanaged<nint> _eglGetCurrentContext;
+        private readonly delegate* unmanaged<byte*, nint> _eglGetProcAddress;
+
+        public string ApiName { get; }
+
+        private LinuxEglContext(
+            nint glLib, nint display, nint surface, nint context, string apiName,
+            delegate* unmanaged<uint, int> eglBindAPI,
+            delegate* unmanaged<uint> eglQueryAPI,
+            delegate* unmanaged<nint, nint, int> eglDestroySurface,
+            delegate* unmanaged<nint, nint, int> eglDestroyContext,
+            delegate* unmanaged<nint, nint, nint, nint, int> eglMakeCurrent,
+            delegate* unmanaged<nint> eglGetCurrentDisplay,
+            delegate* unmanaged<int, nint> eglGetCurrentSurface,
+            delegate* unmanaged<nint> eglGetCurrentContext,
+            delegate* unmanaged<byte*, nint> eglGetProcAddress)
+        {
+            _glLib = glLib;
+            _display = display;
+            _surface = surface;
+            _context = context;
+            ApiName = apiName;
+            _eglBindAPI = eglBindAPI;
+            _eglQueryAPI = eglQueryAPI;
+            _eglDestroySurface = eglDestroySurface;
+            _eglDestroyContext = eglDestroyContext;
+            _eglMakeCurrent = eglMakeCurrent;
+            _eglGetCurrentDisplay = eglGetCurrentDisplay;
+            _eglGetCurrentSurface = eglGetCurrentSurface;
+            _eglGetCurrentContext = eglGetCurrentContext;
+            _eglGetProcAddress = eglGetProcAddress;
+        }
+
+        private static SavedEglState CaptureEglState(
+            delegate* unmanaged<uint> eglQueryAPI,
+            delegate* unmanaged<nint> eglGetCurrentDisplay,
+            delegate* unmanaged<int, nint> eglGetCurrentSurface,
+            delegate* unmanaged<nint> eglGetCurrentContext)
+        {
+            uint api = eglQueryAPI();
+            nint ctx = eglGetCurrentContext();
+            if (ctx == 0)
+            {
+                return new SavedEglState(api, 0, 0, 0, 0);
+            }
+            return new SavedEglState(
+                api,
+                eglGetCurrentDisplay(),
+                eglGetCurrentSurface(EGL_DRAW),
+                eglGetCurrentSurface(EGL_READ),
+                ctx);
+        }
+
+        private static void RestoreEglState(
+            SavedEglState saved,
+            delegate* unmanaged<uint, int> eglBindAPI,
+            delegate* unmanaged<nint, nint, nint, nint, int> eglMakeCurrent)
+        {
+            if (saved.Api != 0 && saved.Api != EGL_NONE)
+            {
+                eglBindAPI(saved.Api);
+            }
+            if (saved.Display != 0 && saved.Context != 0)
+            {
+                eglMakeCurrent(saved.Display, saved.Draw, saved.Read, saved.Context);
+            }
+        }
+
+        internal static LinuxEglContext Create(bool preferSoftware)
+        {
+            lock (s_eglLock)
+            {
+                if (s_eglLib == 0)
+                {
+                    if (!NativeLibrary.TryLoad("libEGL.so.1", out s_eglLib) &&
+                        !NativeLibrary.TryLoad("libEGL.so", out s_eglLib))
+                    {
+                        throw new DllNotFoundException("libEGL.so.1 was not found.");
+                    }
+                }
+                if (s_glLib == 0)
+                {
+                    if (!NativeLibrary.TryLoad("libGL.so.1", out s_glLib))
+                    {
+                        NativeLibrary.TryLoad("libGL.so", out s_glLib);
+                    }
+                }
+
+                nint eglLib = s_eglLib;
+                nint glLib = s_glLib;
+
+                var eglGetDisplay = (delegate* unmanaged<nint, nint>)NativeLibrary.GetExport(eglLib, "eglGetDisplay");
+                var eglInitialize = (delegate* unmanaged<nint, int*, int*, int>)NativeLibrary.GetExport(eglLib, "eglInitialize");
+                var eglBindAPI = (delegate* unmanaged<uint, int>)NativeLibrary.GetExport(eglLib, "eglBindAPI");
+                var eglQueryAPI = (delegate* unmanaged<uint>)NativeLibrary.GetExport(eglLib, "eglQueryAPI");
+                var eglChooseConfig = (delegate* unmanaged<nint, int*, nint*, int, int*, int>)NativeLibrary.GetExport(eglLib, "eglChooseConfig");
+                var eglCreatePbufferSurface = (delegate* unmanaged<nint, nint, int*, nint>)NativeLibrary.GetExport(eglLib, "eglCreatePbufferSurface");
+                var eglDestroySurface = (delegate* unmanaged<nint, nint, int>)NativeLibrary.GetExport(eglLib, "eglDestroySurface");
+                var eglCreateContext = (delegate* unmanaged<nint, nint, nint, int*, nint>)NativeLibrary.GetExport(eglLib, "eglCreateContext");
+                var eglDestroyContext = (delegate* unmanaged<nint, nint, int>)NativeLibrary.GetExport(eglLib, "eglDestroyContext");
+                var eglMakeCurrent = (delegate* unmanaged<nint, nint, nint, nint, int>)NativeLibrary.GetExport(eglLib, "eglMakeCurrent");
+                var eglGetCurrentDisplay = (delegate* unmanaged<nint>)NativeLibrary.GetExport(eglLib, "eglGetCurrentDisplay");
+                var eglGetCurrentSurface = (delegate* unmanaged<int, nint>)NativeLibrary.GetExport(eglLib, "eglGetCurrentSurface");
+                var eglGetCurrentContext = (delegate* unmanaged<nint>)NativeLibrary.GetExport(eglLib, "eglGetCurrentContext");
+                var eglGetProcAddress = (delegate* unmanaged<byte*, nint>)NativeLibrary.GetExport(eglLib, "eglGetProcAddress");
+                var eglQueryString = (delegate* unmanaged<nint, int, byte*>)NativeLibrary.GetExport(eglLib, "eglQueryString");
+                var eglGetError = (delegate* unmanaged<int>)NativeLibrary.GetExport(eglLib, "eglGetError");
+
+                delegate* unmanaged<uint, nint, nint*, nint> eglGetPlatformDisplay = null;
+                if (NativeLibrary.TryGetExport(eglLib, "eglGetPlatformDisplay", out nint platPtr))
+                {
+                    eglGetPlatformDisplay = (delegate* unmanaged<uint, nint, nint*, nint>)platPtr;
+                }
+                delegate* unmanaged<uint, nint, int*, nint> eglGetPlatformDisplayExt =
+                    (delegate* unmanaged<uint, nint, int*, nint>)GetEglProc(eglGetProcAddress, "eglGetPlatformDisplayEXT");
+                var eglQueryDevicesExt =
+                    (delegate* unmanaged<int, nint*, int*, int>)GetEglProc(eglGetProcAddress, "eglQueryDevicesEXT");
+                var eglQueryDeviceStringExt =
+                    (delegate* unmanaged<nint, int, byte*>)GetEglProc(eglGetProcAddress, "eglQueryDeviceStringEXT");
+
+                SavedEglState saved = CaptureEglState(eglQueryAPI, eglGetCurrentDisplay, eglGetCurrentSurface, eglGetCurrentContext);
+                try
+                {
+                    string clientExts = ReadUtf8(eglQueryString(0, EGL_EXTENSIONS));
+                    var candidates = BuildDisplayCandidates(
+                        preferSoftware, clientExts,
+                        eglGetDisplay, eglGetPlatformDisplay, eglGetPlatformDisplayExt,
+                        eglQueryDevicesExt, eglQueryDeviceStringExt);
+
+                    var failures = new List<string>();
+                    foreach (var (display, label) in candidates)
+                    {
+                        if (display == 0)
+                        {
+                            continue;
+                        }
+
+                        if (!s_initializedDisplays.Contains(display))
+                        {
+                            int major = 0, minor = 0;
+                            if (eglInitialize(display, &major, &minor) == EGL_FALSE)
+                            {
+                                failures.Add($"{label}: eglInitialize failed (0x{eglGetError():X})");
+                                continue;
+                            }
+                            s_initializedDisplays.Add(display);
+                        }
+
+                        bool cleanupOnFailure = true;
+                        nint surface = 0;
+                        nint context = 0;
+                        try
+                        {
+                            if (eglBindAPI(EGL_OPENGL_API) == EGL_FALSE)
+                            {
+                                failures.Add($"{label}: eglBindAPI(OPENGL) failed (0x{eglGetError():X})");
+                                continue;
+                            }
+
+                            string dpyExts = ReadUtf8(eglQueryString(display, EGL_EXTENSIONS));
+                            bool surfacelessCapable = dpyExts.Contains("EGL_KHR_surfaceless_context", StringComparison.Ordinal);
+                            bool noConfigCapable = dpyExts.Contains("EGL_KHR_no_config_context", StringComparison.Ordinal);
+
+                            nint config = 0;
+                            bool hasPbufferConfig = TryChooseConfig(eglChooseConfig, display, requirePbuffer: true, out config);
+                            if (!hasPbufferConfig)
+                            {
+                                TryChooseConfig(eglChooseConfig, display, requirePbuffer: false, out config);
+                            }
+                            if (config == 0 && !noConfigCapable)
+                            {
+                                failures.Add($"{label}: no OpenGL EGLConfig found");
+                                continue;
+                            }
+
+                            // Try highest Core Profile down to 4.1 Core (minimum for GLSL 410).
+                            ReadOnlySpan<(int Maj, int Min)> versions = [(4, 6), (4, 5), (4, 3), (4, 1)];
+                            int* ctxAttribs = stackalloc int[7];
+                            ctxAttribs[0] = EGL_CONTEXT_MAJOR_VERSION;
+                            ctxAttribs[2] = EGL_CONTEXT_MINOR_VERSION;
+                            ctxAttribs[4] = EGL_CONTEXT_OPENGL_PROFILE_MASK;
+                            ctxAttribs[5] = EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT;
+                            ctxAttribs[6] = EGL_NONE;
+                            foreach (var (reqMaj, reqMin) in versions)
+                            {
+                                ctxAttribs[1] = reqMaj;
+                                ctxAttribs[3] = reqMin;
+                                context = eglCreateContext(display, config, 0, ctxAttribs);
+                                if (context != 0)
+                                {
+                                    break;
+                                }
+                            }
+
+                            if (context == 0)
+                            {
+                                failures.Add($"{label}: eglCreateContext failed (0x{eglGetError():X})");
+                                continue;
+                            }
+
+                            bool current = false;
+                            if (surfacelessCapable)
+                            {
+                                current = eglMakeCurrent(display, 0, 0, context) != EGL_FALSE;
+                            }
+                            if (!current && hasPbufferConfig && config != 0)
+                            {
+                                int* pbAttribs = stackalloc int[] { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+                                surface = eglCreatePbufferSurface(display, config, pbAttribs);
+                                if (surface != 0)
+                                {
+                                    current = eglMakeCurrent(display, surface, surface, context) != EGL_FALSE;
+                                }
+                            }
+                            if (!current)
+                            {
+                                failures.Add($"{label}: eglMakeCurrent failed (0x{eglGetError():X})");
+                                continue;
+                            }
+
+                            // Unbind the newly probed OpenGL context before finally restores the caller's EGL API & context.
+                            eglMakeCurrent(display, 0, 0, 0);
+                            cleanupOnFailure = false; // ownership transferred
+                            return new LinuxEglContext(
+                                glLib, display, surface, context, label,
+                                eglBindAPI, eglQueryAPI, eglDestroySurface, eglDestroyContext,
+                                eglMakeCurrent, eglGetCurrentDisplay, eglGetCurrentSurface, eglGetCurrentContext, eglGetProcAddress);
+                        }
+                        finally
+                        {
+                            if (cleanupOnFailure)
+                            {
+                                if (eglGetCurrentContext() == context && context != 0)
+                                {
+                                    eglMakeCurrent(display, 0, 0, 0);
+                                }
+                                if (context != 0) eglDestroyContext(display, context);
+                                if (surface != 0) eglDestroySurface(display, surface);
+                            }
+                        }
+                    }
+
+                    throw new InvalidOperationException(failures.Count > 0
+                        ? string.Join("; ", failures)
+                        : "No usable EGL display candidates were discovered.");
+                }
+                finally
+                {
+                    RestoreEglState(saved, eglBindAPI, eglMakeCurrent);
+                }
+            }
+        }
+
+        private static List<(nint Display, string Label)> BuildDisplayCandidates(
+            bool preferSoftware,
+            string clientExts,
+            delegate* unmanaged<nint, nint> eglGetDisplay,
+            delegate* unmanaged<uint, nint, nint*, nint> eglGetPlatformDisplay,
+            delegate* unmanaged<uint, nint, int*, nint> eglGetPlatformDisplayExt,
+            delegate* unmanaged<int, nint*, int*, int> eglQueryDevicesExt,
+            delegate* unmanaged<nint, int, byte*> eglQueryDeviceStringExt)
+        {
+            var softwareDevices = new List<(nint Display, string Label)>();
+            var hardwareDevices = new List<(nint Display, string Label)>();
+
+            if (eglQueryDevicesExt != null &&
+                (eglGetPlatformDisplay != null || eglGetPlatformDisplayExt != null))
+            {
+                int count = 0;
+                if (eglQueryDevicesExt(0, null, &count) != EGL_FALSE && count > 0)
+                {
+                    int cap = Math.Min(count, 16);
+                    var devices = stackalloc nint[cap];
+                    int fetched = 0;
+                    if (eglQueryDevicesExt(cap, devices, &fetched) != EGL_FALSE)
+                    {
+                        for (int i = 0; i < fetched; i++)
+                        {
+                            string devExts = eglQueryDeviceStringExt != null
+                                ? ReadUtf8(eglQueryDeviceStringExt(devices[i], EGL_EXTENSIONS))
+                                : string.Empty;
+                            bool isSw = devExts.Contains("EGL_MESA_device_software", StringComparison.Ordinal);
+                            nint dpy = eglGetPlatformDisplay != null
+                                ? eglGetPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, devices[i], null)
+                                : eglGetPlatformDisplayExt(EGL_PLATFORM_DEVICE_EXT, devices[i], null);
+                            if (dpy != 0)
+                            {
+                                var entry = (dpy, isSw ? $"EGL Device #{i} (Software)" : $"EGL Device #{i}");
+                                if (isSw) softwareDevices.Add(entry);
+                                else hardwareDevices.Add(entry);
+                            }
+                        }
+                    }
+                }
+            }
+
+            nint surfacelessDpy = 0;
+            if (clientExts.Contains("EGL_MESA_platform_surfaceless", StringComparison.Ordinal))
+            {
+                if (eglGetPlatformDisplay != null)
+                    surfacelessDpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, 0, null);
+                else if (eglGetPlatformDisplayExt != null)
+                    surfacelessDpy = eglGetPlatformDisplayExt(EGL_PLATFORM_SURFACELESS_MESA, 0, null);
+            }
+
+            var result = new List<(nint Display, string Label)>();
+            if (preferSoftware)
+            {
+                result.AddRange(softwareDevices);
+                if (surfacelessDpy != 0) result.Add((surfacelessDpy, "EGL Surfaceless"));
+                result.AddRange(hardwareDevices);
+            }
+            else
+            {
+                if (surfacelessDpy != 0) result.Add((surfacelessDpy, "EGL Surfaceless"));
+                result.AddRange(hardwareDevices);
+                result.AddRange(softwareDevices);
+            }
+
+            nint defaultDpy = eglGetDisplay(0);
+            if (defaultDpy != 0)
+            {
+                result.Add((defaultDpy, "EGL Default"));
+            }
+
+            return result;
+        }
+
+        private static bool TryChooseConfig(
+            delegate* unmanaged<nint, int*, nint*, int, int*, int> eglChooseConfig,
+            nint display, bool requirePbuffer, out nint config)
+        {
+            config = 0;
+            int count = 0;
+            nint chosen = 0;
+            if (requirePbuffer)
+            {
+                int* attribs = stackalloc int[]
+                {
+                    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                    EGL_NONE
+                };
+                if (eglChooseConfig(display, attribs, &chosen, 1, &count) != EGL_FALSE && count > 0 && chosen != 0)
+                {
+                    config = chosen;
+                    return true;
+                }
+                return false;
+            }
+            else
+            {
+                int* attribs = stackalloc int[]
+                {
+                    EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                    EGL_NONE
+                };
+                if (eglChooseConfig(display, attribs, &chosen, 1, &count) != EGL_FALSE && count > 0 && chosen != 0)
+                {
+                    config = chosen;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        private static nint GetEglProc(delegate* unmanaged<byte*, nint> eglGetProcAddress, string name)
+        {
+            Span<byte> buf = stackalloc byte[128];
+            int len = Encoding.ASCII.GetBytes(name, buf);
+            buf[len] = 0;
+            fixed (byte* p = buf)
+            {
+                return eglGetProcAddress(p);
+            }
+        }
+
+        private static string ReadUtf8(byte* ptr) =>
+            ptr == null ? string.Empty : Marshal.PtrToStringUTF8((nint)ptr) ?? string.Empty;
+
+        public void MakeCurrent()
+        {
+            _savedState = CaptureEglState(_eglQueryAPI, _eglGetCurrentDisplay, _eglGetCurrentSurface, _eglGetCurrentContext);
+            if (_eglBindAPI(EGL_OPENGL_API) == EGL_FALSE ||
+                _eglMakeCurrent(_display, _surface, _surface, _context) == EGL_FALSE)
+            {
+                var saved = _savedState;
+                _savedState = default;
+                RestoreEglState(saved, _eglBindAPI, _eglMakeCurrent);
+                throw new InvalidOperationException("eglMakeCurrent failed for offscreen OpenGL context.");
+            }
+        }
+
+        public void ReleaseCurrent()
+        {
+            var saved = _savedState;
+            _savedState = default;
+            _eglBindAPI(EGL_OPENGL_API);
+            if (_eglGetCurrentContext() == _context)
+            {
+                _eglMakeCurrent(_display, 0, 0, 0);
+            }
+            RestoreEglState(saved, _eglBindAPI, _eglMakeCurrent);
+        }
+
+        public nint GetProcAddress(string name)
+        {
+            nint ptr = GetEglProc(_eglGetProcAddress, name);
+            if (ptr == 0 && _glLib != 0)
+            {
+                NativeLibrary.TryGetExport(_glLib, name, out ptr);
+            }
+            return ptr;
+        }
+
+        public void Dispose()
+        {
+            lock (s_eglLock)
+            {
+                uint prevApi = _eglQueryAPI();
+                _eglBindAPI(EGL_OPENGL_API);
+                if (_eglGetCurrentContext() == _context)
+                {
+                    _eglMakeCurrent(_display, 0, 0, 0);
+                }
+                if (_context != 0) _eglDestroyContext(_display, _context);
+                if (_surface != 0) _eglDestroySurface(_display, _surface);
+                if (prevApi != 0 && prevApi != EGL_NONE && prevApi != EGL_OPENGL_API)
+                {
+                    _eglBindAPI(prevApi);
+                }
+            }
+        }
+    }
+
+    private sealed class LinuxGlxContext : IPlatformContext
+    {
+        private const int GLX_RENDER_TYPE = 0x8011;
+        private const int GLX_RGBA_BIT = 0x00000001;
+        private const int GLX_DRAWABLE_TYPE = 0x8010;
+        private const int GLX_PBUFFER_BIT = 0x00000004;
+        private const int GLX_DOUBLEBUFFER = 5;
+        private const int GLX_RED_SIZE = 8;
+        private const int GLX_GREEN_SIZE = 9;
+        private const int GLX_BLUE_SIZE = 10;
+        private const int GLX_ALPHA_SIZE = 11;
+        private const int GLX_PBUFFER_HEIGHT = 0x8040;
+        private const int GLX_PBUFFER_WIDTH = 0x8041;
+        private const int GLX_CONTEXT_MAJOR_VERSION_ARB = 0x2091;
+        private const int GLX_CONTEXT_MINOR_VERSION_ARB = 0x2092;
+        private const int GLX_CONTEXT_PROFILE_MASK_ARB = 0x9126;
+        private const int GLX_CONTEXT_CORE_PROFILE_BIT_ARB = 0x00000001;
+
+        private readonly record struct SavedGlxState(nint Display, nuint Draw, nuint Read, nint Context);
+
+        private static readonly object s_glxLock = new();
+        private static nint s_x11Lib;
+        private static nint s_glLib;
+        private static volatile int s_x11ErrorOccurred;
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static int IgnoreX11Error(nint display, nint errorEvent)
+        {
+            s_x11ErrorOccurred = 1;
+            return 0;
+        }
+
+        private readonly nint _glLib;
+        private readonly nint _display;
+        private readonly nuint _pbuffer;
+        private readonly nint _context;
+        private SavedGlxState _savedState;
+
+        private readonly delegate* unmanaged<nint, int> _xCloseDisplay;
+        private readonly delegate* unmanaged<nint, nuint, void> _glXDestroyPbuffer;
+        private readonly delegate* unmanaged<nint, nint, void> _glXDestroyContext;
+        private readonly delegate* unmanaged<nint, nuint, nuint, nint, int> _glXMakeContextCurrent;
+        private readonly delegate* unmanaged<nint> _glXGetCurrentDisplay;
+        private readonly delegate* unmanaged<nuint> _glXGetCurrentDrawable;
+        private readonly delegate* unmanaged<nuint> _glXGetCurrentReadDrawable;
+        private readonly delegate* unmanaged<nint> _glXGetCurrentContext;
+        private readonly delegate* unmanaged<byte*, nint> _glXGetProcAddress;
+
+        public string ApiName => "GLX Pbuffer";
+
+        private LinuxGlxContext(
+            nint glLib, nint display, nuint pbuffer, nint context,
+            delegate* unmanaged<nint, int> xCloseDisplay,
+            delegate* unmanaged<nint, nuint, void> glXDestroyPbuffer,
+            delegate* unmanaged<nint, nint, void> glXDestroyContext,
+            delegate* unmanaged<nint, nuint, nuint, nint, int> glXMakeContextCurrent,
+            delegate* unmanaged<nint> glXGetCurrentDisplay,
+            delegate* unmanaged<nuint> glXGetCurrentDrawable,
+            delegate* unmanaged<nuint> glXGetCurrentReadDrawable,
+            delegate* unmanaged<nint> glXGetCurrentContext,
+            delegate* unmanaged<byte*, nint> glXGetProcAddress)
+        {
+            _glLib = glLib;
+            _display = display;
+            _pbuffer = pbuffer;
+            _context = context;
+            _xCloseDisplay = xCloseDisplay;
+            _glXDestroyPbuffer = glXDestroyPbuffer;
+            _glXDestroyContext = glXDestroyContext;
+            _glXMakeContextCurrent = glXMakeContextCurrent;
+            _glXGetCurrentDisplay = glXGetCurrentDisplay;
+            _glXGetCurrentDrawable = glXGetCurrentDrawable;
+            _glXGetCurrentReadDrawable = glXGetCurrentReadDrawable;
+            _glXGetCurrentContext = glXGetCurrentContext;
+            _glXGetProcAddress = glXGetProcAddress;
+        }
+
+        private static SavedGlxState CaptureGlxState(
+            delegate* unmanaged<nint> glXGetCurrentDisplay,
+            delegate* unmanaged<nuint> glXGetCurrentDrawable,
+            delegate* unmanaged<nuint> glXGetCurrentReadDrawable,
+            delegate* unmanaged<nint> glXGetCurrentContext)
+        {
+            nint ctx = glXGetCurrentContext();
+            if (ctx == 0)
+            {
+                return default;
+            }
+            return new SavedGlxState(
+                glXGetCurrentDisplay(),
+                glXGetCurrentDrawable(),
+                glXGetCurrentReadDrawable(),
+                ctx);
+        }
+
+        private static void RestoreGlxState(
+            SavedGlxState saved,
+            delegate* unmanaged<nint, nuint, nuint, nint, int> glXMakeContextCurrent)
+        {
+            if (saved.Display != 0 && saved.Context != 0)
+            {
+                glXMakeContextCurrent(saved.Display, saved.Draw, saved.Read, saved.Context);
+            }
+        }
+
+        internal static LinuxGlxContext Create()
+        {
+            nint x11Lib;
+            nint glLib;
+            lock (s_glxLock)
+            {
+                if (s_x11Lib == 0 && !NativeLibrary.TryLoad("libX11.so.6", out s_x11Lib))
+                    throw new DllNotFoundException("libX11.so.6 was not found.");
+                if (s_glLib == 0 && !NativeLibrary.TryLoad("libGL.so.1", out s_glLib) && !NativeLibrary.TryLoad("libGL.so", out s_glLib))
+                    throw new DllNotFoundException("libGL.so.1 was not found.");
+                x11Lib = s_x11Lib;
+                glLib = s_glLib;
+            }
+
+            nint display = 0;
+            nuint pbuffer = 0;
+            nint context = 0;
+            delegate* unmanaged<nint, int> xCloseDisplay = null;
+            delegate* unmanaged<nint, nuint, void> glXDestroyPbuffer = null;
+            delegate* unmanaged<nint, nint, void> glXDestroyContext = null;
+
+            try
+            {
+                var xOpenDisplay = (delegate* unmanaged<byte*, nint>)NativeLibrary.GetExport(x11Lib, "XOpenDisplay");
+                xCloseDisplay = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(x11Lib, "XCloseDisplay");
+                var xDefaultScreen = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(x11Lib, "XDefaultScreen");
+                var xFree = (delegate* unmanaged<void*, int>)NativeLibrary.GetExport(x11Lib, "XFree");
+                var xSync = (delegate* unmanaged<nint, int, int>)NativeLibrary.GetExport(x11Lib, "XSync");
+                var xSetErrorHandler = (delegate* unmanaged<nint, nint>)NativeLibrary.GetExport(x11Lib, "XSetErrorHandler");
+
+                var glXChooseFBConfig = (delegate* unmanaged<nint, int, int*, int*, nint*>)NativeLibrary.GetExport(glLib, "glXChooseFBConfig");
+                var glXCreatePbuffer = (delegate* unmanaged<nint, nint, int*, nuint>)NativeLibrary.GetExport(glLib, "glXCreatePbuffer");
+                glXDestroyPbuffer = (delegate* unmanaged<nint, nuint, void>)NativeLibrary.GetExport(glLib, "glXDestroyPbuffer");
+                glXDestroyContext = (delegate* unmanaged<nint, nint, void>)NativeLibrary.GetExport(glLib, "glXDestroyContext");
+                var glXMakeContextCurrent = (delegate* unmanaged<nint, nuint, nuint, nint, int>)NativeLibrary.GetExport(glLib, "glXMakeContextCurrent");
+                var glXGetCurrentDisplay = (delegate* unmanaged<nint>)NativeLibrary.GetExport(glLib, "glXGetCurrentDisplay");
+                var glXGetCurrentDrawable = (delegate* unmanaged<nuint>)NativeLibrary.GetExport(glLib, "glXGetCurrentDrawable");
+                var glXGetCurrentReadDrawable = (delegate* unmanaged<nuint>)NativeLibrary.GetExport(glLib, "glXGetCurrentReadDrawable");
+                var glXGetCurrentContext = (delegate* unmanaged<nint>)NativeLibrary.GetExport(glLib, "glXGetCurrentContext");
+
+                nint getProcPtr = 0;
+                if (!NativeLibrary.TryGetExport(glLib, "glXGetProcAddressARB", out getProcPtr))
+                {
+                    getProcPtr = NativeLibrary.GetExport(glLib, "glXGetProcAddress");
+                }
+                var glXGetProcAddress = (delegate* unmanaged<byte*, nint>)getProcPtr;
+
+                display = xOpenDisplay(null);
+                if (display == 0)
+                {
+                    throw new InvalidOperationException("XOpenDisplay returned null (no X11 DISPLAY available).");
+                }
+
+                int screen = xDefaultScreen(display);
+                // Prefer a double-buffered Pbuffer FBConfig without forcing a 32-bit ARGB visual
+                // (all rendering targets offscreen FBOs; double-buffered prevents Mesa drisw glFinish()
+                // from issuing X_ShmPutImage on a single-buffered pbuffer against 24-bit Xvfb screens).
+                int* fbAttribs = stackalloc int[]
+                {
+                    GLX_RENDER_TYPE, GLX_RGBA_BIT,
+                    GLX_DRAWABLE_TYPE, GLX_PBUFFER_BIT,
+                    GLX_DOUBLEBUFFER, 1,
+                    GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8,
+                    0
+                };
+                int configCount = 0;
+                nint* configs = glXChooseFBConfig(display, screen, fbAttribs, &configCount);
+                if (configs == null || configCount <= 0)
+                {
+                    int* fallbackFbAttribs = stackalloc int[]
+                    {
+                        GLX_RENDER_TYPE, GLX_RGBA_BIT,
+                        GLX_DRAWABLE_TYPE, GLX_PBUFFER_BIT,
+                        GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, 8,
+                        0
+                    };
+                    configs = glXChooseFBConfig(display, screen, fallbackFbAttribs, &configCount);
+                }
+                if (configs == null || configCount <= 0)
+                {
+                    throw new InvalidOperationException("glXChooseFBConfig found no Pbuffer RGBA config.");
+                }
+
+                nint fbConfig = configs[0];
+                xFree(configs);
+
+                nint createCtxArbPtr = GetGlxProc(glXGetProcAddress, "glXCreateContextAttribsARB");
+                if (createCtxArbPtr == 0)
+                {
+                    throw new InvalidOperationException("glXCreateContextAttribsARB is unavailable.");
+                }
+                var glXCreateContextAttribsARB = (delegate* unmanaged<nint, nint, nint, int, int*, nint>)createCtxArbPtr;
+
+                // Try highest Core Profile down to 4.1 Core (minimum for GLSL 410).
+                // Install a non-fatal X11 error handler around glXCreateContextAttribsARB so probing
+                // unsupported GL versions (e.g. 4.6 on a GLX 4.5 server) does not abort the process.
+                ReadOnlySpan<(int Maj, int Min)> versions = [(4, 6), (4, 5), (4, 3), (4, 1)];
+                int* ctxAttribs = stackalloc int[7];
+                ctxAttribs[0] = GLX_CONTEXT_MAJOR_VERSION_ARB;
+                ctxAttribs[2] = GLX_CONTEXT_MINOR_VERSION_ARB;
+                ctxAttribs[4] = GLX_CONTEXT_PROFILE_MASK_ARB;
+                ctxAttribs[5] = GLX_CONTEXT_CORE_PROFILE_BIT_ARB;
+                ctxAttribs[6] = 0;
+
+                lock (s_glxLock)
+                {
+                    nint handlerPtr = (nint)(delegate* unmanaged[Cdecl]<nint, nint, int>)&IgnoreX11Error;
+                    nint prevHandler = xSetErrorHandler(handlerPtr);
+                    try
+                    {
+                        foreach (var (reqMaj, reqMin) in versions)
+                        {
+                            s_x11ErrorOccurred = 0;
+                            ctxAttribs[1] = reqMaj;
+                            ctxAttribs[3] = reqMin;
+                            context = glXCreateContextAttribsARB(display, fbConfig, 0, 1, ctxAttribs);
+                            xSync(display, 0);
+                            if (context != 0 && s_x11ErrorOccurred == 0)
+                            {
+                                break;
+                            }
+                            if (context != 0)
+                            {
+                                glXDestroyContext(display, context);
+                                context = 0;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        xSetErrorHandler(prevHandler);
+                    }
+                }
+
+                if (context == 0)
+                {
+                    throw new InvalidOperationException("glXCreateContextAttribsARB failed to create an OpenGL 4.1+ Core Profile context.");
+                }
+
+                int* pbAttribs = stackalloc int[] { GLX_PBUFFER_WIDTH, 1, GLX_PBUFFER_HEIGHT, 1, 0 };
+                pbuffer = glXCreatePbuffer(display, fbConfig, pbAttribs);
+                if (pbuffer == 0)
+                {
+                    throw new InvalidOperationException("glXCreatePbuffer failed.");
+                }
+
+                SavedGlxState saved = CaptureGlxState(glXGetCurrentDisplay, glXGetCurrentDrawable, glXGetCurrentReadDrawable, glXGetCurrentContext);
+                try
+                {
+                    if (glXMakeContextCurrent(display, pbuffer, pbuffer, context) == 0)
+                    {
+                        throw new InvalidOperationException("glXMakeContextCurrent failed.");
+                    }
+                    glXMakeContextCurrent(display, 0, 0, 0);
+                }
+                finally
+                {
+                    RestoreGlxState(saved, glXMakeContextCurrent);
+                }
+
+                return new LinuxGlxContext(
+                    glLib, display, pbuffer, context,
+                    xCloseDisplay, glXDestroyPbuffer, glXDestroyContext,
+                    glXMakeContextCurrent, glXGetCurrentDisplay, glXGetCurrentDrawable, glXGetCurrentReadDrawable, glXGetCurrentContext,
+                    glXGetProcAddress);
+            }
+            catch
+            {
+                if (context != 0 && glXDestroyContext != null) glXDestroyContext(display, context);
+                if (pbuffer != 0 && glXDestroyPbuffer != null) glXDestroyPbuffer(display, pbuffer);
+                if (display != 0 && xCloseDisplay != null) xCloseDisplay(display);
+                throw;
+            }
+        }
+
+        private static nint GetGlxProc(delegate* unmanaged<byte*, nint> glXGetProcAddress, string name)
+        {
+            Span<byte> buf = stackalloc byte[128];
+            int len = Encoding.ASCII.GetBytes(name, buf);
+            buf[len] = 0;
+            fixed (byte* p = buf)
+            {
+                return glXGetProcAddress(p);
+            }
+        }
+
+        public void MakeCurrent()
+        {
+            _savedState = CaptureGlxState(_glXGetCurrentDisplay, _glXGetCurrentDrawable, _glXGetCurrentReadDrawable, _glXGetCurrentContext);
+            if (_glXMakeContextCurrent(_display, _pbuffer, _pbuffer, _context) == 0)
+            {
+                var saved = _savedState;
+                _savedState = default;
+                RestoreGlxState(saved, _glXMakeContextCurrent);
+                throw new InvalidOperationException("glXMakeContextCurrent failed.");
+            }
+        }
+
+        public void ReleaseCurrent()
+        {
+            var saved = _savedState;
+            _savedState = default;
+            if (_glXGetCurrentContext() == _context)
+            {
+                _glXMakeContextCurrent(_display, 0, 0, 0);
+            }
+            RestoreGlxState(saved, _glXMakeContextCurrent);
+        }
+
+        public nint GetProcAddress(string name)
+        {
+            nint ptr = GetGlxProc(_glXGetProcAddress, name);
+            if (ptr == 0)
+            {
+                NativeLibrary.TryGetExport(_glLib, name, out ptr);
+            }
+            return ptr;
+        }
+
+        public void Dispose()
+        {
+            if (_glXGetCurrentContext() == _context)
+            {
+                _glXMakeContextCurrent(_display, 0, 0, 0);
+            }
+            if (_context != 0) _glXDestroyContext(_display, _context);
+            if (_pbuffer != 0) _glXDestroyPbuffer(_display, _pbuffer);
+            if (_display != 0) _xCloseDisplay(_display);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // macOS: CGL Offscreen Core Profile 4.1 (Zero AppKit / NSWindow dependency)
+    // -------------------------------------------------------------------------
+
+    private static IPlatformContext CreateMacOsContext(bool preferSoftware) =>
+        MacOsCglContext.Create(preferSoftware);
+
+    private sealed class MacOsCglContext : IPlatformContext
+    {
+        private const string OpenGlFramework = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
+        private const int kCGLPFAAllRenderers = 1;
+        private const int kCGLPFAColorSize = 8;
+        private const int kCGLPFAAlphaSize = 11;
+        private const int kCGLPFADepthSize = 12;
+        private const int kCGLPFAStencilSize = 13;
+        private const int kCGLPFAAccelerated = 73;
+        private const int kCGLPFAClosestPolicy = 74;
+        private const int kCGLPFAOpenGLProfile = 99;
+        private const int kCGLOGLPVersion_3_2_Core = 0x3200;
+        private const int kCGLOGLPVersion_GL4_Core = 0x4100;
+
+        private static readonly object s_cglLock = new();
+        private static nint s_glLib;
+
+        private readonly nint _glLib;
+        private readonly nint _context;
+        private nint _savedContext;
+        private readonly delegate* unmanaged<nint, int> _cglSetCurrentContext;
+        private readonly delegate* unmanaged<nint> _cglGetCurrentContext;
+        private readonly delegate* unmanaged<nint, int> _cglDestroyContext;
+
+        public string ApiName => "CGL Core";
+
+        private MacOsCglContext(
+            nint glLib, nint context,
+            delegate* unmanaged<nint, int> cglSetCurrentContext,
+            delegate* unmanaged<nint> cglGetCurrentContext,
+            delegate* unmanaged<nint, int> cglDestroyContext)
+        {
+            _glLib = glLib;
+            _context = context;
+            _cglSetCurrentContext = cglSetCurrentContext;
+            _cglGetCurrentContext = cglGetCurrentContext;
+            _cglDestroyContext = cglDestroyContext;
+        }
+
+        internal static MacOsCglContext Create(bool preferSoftware)
+        {
+            nint glLib;
+            lock (s_cglLock)
+            {
+                if (s_glLib == 0 && !NativeLibrary.TryLoad(OpenGlFramework, out s_glLib))
+                {
+                    throw new DllNotFoundException($"Could not load {OpenGlFramework}.");
+                }
+                glLib = s_glLib;
+            }
+
+            var cglChoosePixelFormat = (delegate* unmanaged<int*, nint*, int*, int>)NativeLibrary.GetExport(glLib, "CGLChoosePixelFormat");
+            var cglDestroyPixelFormat = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(glLib, "CGLDestroyPixelFormat");
+            var cglCreateContext = (delegate* unmanaged<nint, nint, nint*, int>)NativeLibrary.GetExport(glLib, "CGLCreateContext");
+            var cglDestroyContext = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(glLib, "CGLDestroyContext");
+            var cglSetCurrentContext = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(glLib, "CGLSetCurrentContext");
+            var cglGetCurrentContext = (delegate* unmanaged<nint>)NativeLibrary.GetExport(glLib, "CGLGetCurrentContext");
+
+            ReadOnlySpan<int> profiles = [kCGLOGLPVersion_GL4_Core, kCGLOGLPVersion_3_2_Core];
+            ReadOnlySpan<bool> accelModes = preferSoftware ? [false, true] : [true, false];
+
+            int* attribs = stackalloc int[13];
+            attribs[0] = kCGLPFAOpenGLProfile;
+            attribs[3] = kCGLPFAClosestPolicy;
+            attribs[4] = kCGLPFAColorSize;
+            attribs[5] = 24;
+            attribs[6] = kCGLPFAAlphaSize;
+            attribs[7] = 8;
+            attribs[8] = kCGLPFADepthSize;
+            attribs[9] = 24;
+            attribs[10] = kCGLPFAStencilSize;
+            attribs[11] = 8;
+            attribs[12] = 0;
+
+            nint pixelFormat = 0;
+            foreach (bool accelerated in accelModes)
+            {
+                attribs[2] = accelerated ? kCGLPFAAccelerated : kCGLPFAAllRenderers;
+                foreach (int profile in profiles)
+                {
+                    int numScreens = 0;
+                    attribs[1] = profile;
+                    int err = cglChoosePixelFormat(attribs, &pixelFormat, &numScreens);
+                    if (err == 0 && pixelFormat != 0)
+                    {
+                        break;
+                    }
+                    pixelFormat = 0;
+                }
+                if (pixelFormat != 0)
+                {
+                    break;
+                }
+            }
+
+            if (pixelFormat == 0)
+            {
+                throw new InvalidOperationException("CGLChoosePixelFormat failed to find an OpenGL Core Profile pixel format.");
+            }
+
+            nint context = 0;
+            try
+            {
+                int err = cglCreateContext(pixelFormat, 0, &context);
+                if (err != 0 || context == 0)
+                {
+                    throw new InvalidOperationException($"CGLCreateContext failed (error {err}).");
+                }
+            }
+            finally
+            {
+                cglDestroyPixelFormat(pixelFormat);
+            }
+
+            return new MacOsCglContext(glLib, context, cglSetCurrentContext, cglGetCurrentContext, cglDestroyContext);
+        }
+
+        public void MakeCurrent()
+        {
+            _savedContext = _cglGetCurrentContext();
+            int err = _cglSetCurrentContext(_context);
+            if (err != 0)
+            {
+                nint saved = _savedContext;
+                _savedContext = 0;
+                if (saved != 0)
+                {
+                    _cglSetCurrentContext(saved);
+                }
+                throw new InvalidOperationException($"CGLSetCurrentContext failed (error {err}).");
+            }
+        }
+
+        public void ReleaseCurrent()
+        {
+            nint saved = _savedContext;
+            _savedContext = 0;
+            if (_cglGetCurrentContext() == _context)
+            {
+                _cglSetCurrentContext(saved);
+            }
+        }
+
+        public nint GetProcAddress(string name) =>
+            NativeLibrary.TryGetExport(_glLib, name, out nint ptr) ? ptr : 0;
+
+        public void Dispose()
+        {
+            if (_cglGetCurrentContext() == _context)
+            {
+                _cglSetCurrentContext(0);
+            }
+            if (_context != 0) _cglDestroyContext(_context);
+        }
+    }
+}

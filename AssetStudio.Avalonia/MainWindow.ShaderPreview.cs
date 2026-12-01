@@ -51,7 +51,8 @@ public partial class MainWindow
             OperatingSystem.IsWindows(),
             d3d11Rendered: false,
             isMaterialPreview: false,
-            d3d11FailureReason: d3d11FailureReason);
+            d3d11FailureReason: d3d11FailureReason,
+            hasNativeShaderBackend: ShaderPreviewRendererFactory.Default.IsAvailable);
 
         PreviewSession.UpdateShaderPreviewDiagnostic(diagnostic);
         HideAnimationPlayback();
@@ -158,13 +159,17 @@ public partial class MainWindow
         if (e.PropertyName == nameof(ShaderPreviewViewModel.Status) && preview.Status is { } shaderName)
         {
             PreviewSession.IsLoading = false;
+            bool renderedWithOpenGl = preview.BackendKind == ShaderPreviewBackendKind.OpenGL;
             var diagnostic = ShaderConversionClassifier.ClassifyPreview(
                 string.IsNullOrWhiteSpace(shaderName) ? _shaderPreviewShaderName : shaderName,
                 _shaderPreviewUnityVersion,
                 OperatingSystem.IsWindows(),
-                d3d11Rendered: true,
+                d3d11Rendered: !renderedWithOpenGl,
                 hasPreviewTexture: false,
-                isMaterialPreview: _shaderPreviewIsMaterial);
+                isMaterialPreview: _shaderPreviewIsMaterial,
+                hasNativeShaderBackend: ShaderPreviewRendererFactory.Default.IsAvailable,
+                renderedBackendName: preview.BackendName,
+                renderedWithOpenGl: renderedWithOpenGl);
             PreviewSession.UpdateShaderPreviewDiagnostic(diagnostic);
             SetPreviewInfoOverlay(
                 diagnostic.BuildOverlayHeader()
@@ -206,7 +211,8 @@ public partial class MainWindow
                 d3d11Rendered: false,
                 hasPreviewTexture: false,
                 isMaterialPreview: _shaderPreviewIsMaterial,
-                d3d11FailureReason: error);
+                d3d11FailureReason: error,
+                hasNativeShaderBackend: ShaderPreviewRendererFactory.Default.IsAvailable);
             PreviewSession.UpdateShaderPreviewDiagnostic(diagnostic);
             string report = diagnostic.BuildOverlayHeader()
                 + Environment.NewLine + Environment.NewLine

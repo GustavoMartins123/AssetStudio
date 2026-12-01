@@ -1,0 +1,447 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+public enum ShaderPreviewBackendKind
+{
+    Direct3D11,
+    OpenGL,
+    Vulkan,
+    Direct3D12,
+    Metal
+}
+
+internal enum PreviewShaderIrFormat
+{
+    Dxbc,
+    Dxil,
+    SpirV,
+    GlslCore,
+    GlslEs,
+    MetalSource,
+    MetalAir
+}
+
+internal sealed record PreviewNativeShaderStage(
+    PreviewShaderIrFormat IrFormat,
+    byte[] Bytecode,
+    string EntryPoint = "main");
+
+internal enum PreviewVertexAttributeFormat
+{
+    Float,
+    UInt32
+}
+
+internal enum PreviewTextureFormat
+{
+    Rgba32Float,
+    Rgba16Float,
+    Rgba8Unorm,
+    Rg16Float,
+    Depth32Float,
+    R32Float,
+    Depth24Stencil8,
+    Rg8Unorm,
+    R16Float,
+    R16Unorm,
+    R8Unorm,
+    A8Unorm,
+    Bc1Unorm,
+    Bc3Unorm,
+    Bc4Unorm,
+    Bc5Unorm,
+    B5G6R5Unorm,
+    Bgra8Unorm,
+    Bc6hUf16,
+    Bc7Unorm,
+    B4G4R4A4Unorm
+}
+
+internal static class PreviewTextureFormatInfo
+{
+    internal static int GetBytesPerBlock(PreviewTextureFormat format) => format switch
+    {
+        PreviewTextureFormat.Rgba32Float => 16,
+        PreviewTextureFormat.Rgba16Float => 8,
+        PreviewTextureFormat.Rgba8Unorm => 4,
+        PreviewTextureFormat.Rg16Float => 4,
+        PreviewTextureFormat.Depth32Float => 4,
+        PreviewTextureFormat.R32Float => 4,
+        PreviewTextureFormat.Depth24Stencil8 => 4,
+        PreviewTextureFormat.Rg8Unorm => 2,
+        PreviewTextureFormat.R16Float => 2,
+        PreviewTextureFormat.R16Unorm => 2,
+        PreviewTextureFormat.R8Unorm => 1,
+        PreviewTextureFormat.A8Unorm => 1,
+        PreviewTextureFormat.Bc1Unorm => 8,
+        PreviewTextureFormat.Bc3Unorm => 16,
+        PreviewTextureFormat.Bc4Unorm => 8,
+        PreviewTextureFormat.Bc5Unorm => 16,
+        PreviewTextureFormat.B5G6R5Unorm => 2,
+        PreviewTextureFormat.Bgra8Unorm => 4,
+        PreviewTextureFormat.Bc6hUf16 => 16,
+        PreviewTextureFormat.Bc7Unorm => 16,
+        PreviewTextureFormat.B4G4R4A4Unorm => 2,
+        _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unknown preview texture format.")
+    };
+
+    internal static bool IsBlockCompressed(PreviewTextureFormat format) => format is
+        PreviewTextureFormat.Bc1Unorm or
+        PreviewTextureFormat.Bc3Unorm or
+        PreviewTextureFormat.Bc4Unorm or
+        PreviewTextureFormat.Bc5Unorm or
+        PreviewTextureFormat.Bc6hUf16 or
+        PreviewTextureFormat.Bc7Unorm;
+
+    internal static bool IsDepthFormat(PreviewTextureFormat format) => format is
+        PreviewTextureFormat.Depth32Float or
+        PreviewTextureFormat.Depth24Stencil8;
+}
+
+internal enum PreviewPrimitiveTopology
+{
+    TriangleList,
+    TrianglePatchList,
+    PointList
+}
+
+internal enum PreviewBufferKind
+{
+    Vertex,
+    Index,
+    Constant,
+    StructuredShaderResource
+}
+
+[Flags]
+internal enum PreviewTextureUsage
+{
+    None = 0,
+    ShaderResource = 1 << 0,
+    RenderTarget = 1 << 1,
+    DepthStencil = 1 << 2,
+    UnorderedAccess = 1 << 3,
+    CopySource = 1 << 4,
+    CopyDestination = 1 << 5
+}
+
+internal sealed record PreviewDeviceCapabilities(
+    bool SupportsCompute,
+    bool SupportsAppendBuffer,
+    bool SupportsVertexRenderTargetArrayIndex,
+    bool SupportsClipControlZeroToOne,
+    bool SupportsS3tc,
+    bool SupportsRgtc,
+    bool SupportsBptc,
+    int MaxMsaaSamples,
+    bool IsSoftwareRenderer,
+    bool SupportsNativeSpirV = false,
+    bool SupportsNativeDxil = false,
+    bool SupportsSeparateSamplers = false,
+    int MaxColorAttachments = 8);
+
+internal readonly record struct GpuBufferHandle(int Id)
+{
+    internal bool IsValid => Id != 0;
+}
+
+internal readonly record struct GpuTextureHandle(int Id)
+{
+    internal bool IsValid => Id != 0;
+}
+
+internal readonly record struct GpuSamplerHandle(int Id)
+{
+    internal bool IsValid => Id != 0;
+}
+
+internal readonly record struct GpuGraphicsPipelineHandle(int Id)
+{
+    internal bool IsValid => Id != 0;
+}
+
+internal readonly record struct GpuComputePipelineHandle(int Id)
+{
+    internal bool IsValid => Id != 0;
+}
+
+internal readonly record struct GpuComputeBufferHandle(int Id)
+{
+    internal bool IsValid => Id != 0;
+}
+
+internal readonly record struct GpuAppendBufferHandle(int Id)
+{
+    internal bool IsValid => Id != 0;
+}
+
+internal readonly record struct PreviewTextureDesc(
+    int Width,
+    int Height,
+    PreviewTextureFormat Format,
+    PreviewTextureUsage Usage,
+    ShaderPreviewTextureDimension Dimension = ShaderPreviewTextureDimension.Texture2D,
+    int MipLevels = 1,
+    int ArraySize = 1,
+    int Depth = 1,
+    int SampleCount = 1,
+    bool Mutable = false,
+    bool Srgb = false);
+
+internal readonly record struct PreviewTextureSubresource(
+    int Offset,
+    int Length,
+    int RowPitch,
+    int SlicePitch);
+
+internal readonly record struct PreviewSamplerDesc(
+    int FilterMode,
+    int WrapMode,
+    int Anisotropy = 1,
+    float MipBias = 0f,
+    bool Comparison = false);
+
+internal readonly record struct PreviewVertexAttribute(
+    string SemanticName,
+    int SemanticIndex,
+    int ByteOffset,
+    int ComponentCount,
+    PreviewVertexAttributeFormat Format = PreviewVertexAttributeFormat.Float);
+
+internal readonly record struct PreviewRenderTargetBlendDesc(
+    bool Blend,
+    ShaderPreviewBlend Source = ShaderPreviewBlend.One,
+    ShaderPreviewBlend Destination = ShaderPreviewBlend.Zero,
+    ShaderPreviewBlend SourceAlpha = ShaderPreviewBlend.One,
+    ShaderPreviewBlend DestinationAlpha = ShaderPreviewBlend.Zero,
+    ShaderPreviewBlendOp Operation = ShaderPreviewBlendOp.Add,
+    ShaderPreviewBlendOp AlphaOperation = ShaderPreviewBlendOp.Add,
+    byte ColorMask = 15);
+
+internal sealed record PreviewGraphicsPipelineDesc(
+    ShaderPreviewStage Vertex,
+    ShaderPreviewStage? Fragment,
+    ShaderPreviewState State,
+    IReadOnlyList<PreviewVertexAttribute> VertexAttributes,
+    int VertexStride,
+    ShaderPreviewStage? Geometry = null,
+    ShaderPreviewStage? Hull = null,
+    ShaderPreviewStage? Domain = null,
+    bool Multisampled = false,
+    bool DepthOnly = false,
+    int OutputArraySize = 1,
+    bool HasSecondaryColorTarget = false,
+    bool IsBokehCollect = false,
+    bool IsDepthBlit = false,
+    int DepthBlitSamples = 0,
+    int ColorTargetCount = 1,
+    IReadOnlyList<PreviewTextureFormat>? ColorTargetFormats = null,
+    IReadOnlyList<PreviewRenderTargetBlendDesc>? ColorTargetBlends = null,
+    PreviewNativeShaderStage? NativeVertex = null,
+    PreviewNativeShaderStage? NativeFragment = null,
+    PreviewNativeShaderStage? NativeGeometry = null,
+    PreviewNativeShaderStage? NativeHull = null,
+    PreviewNativeShaderStage? NativeDomain = null)
+{
+    internal int EffectiveColorTargetCount => DepthOnly
+        ? 0
+        : Math.Max(ColorTargetCount, HasSecondaryColorTarget ? 2 : 1);
+}
+
+internal sealed record PreviewComputePipelineDesc(
+    ShaderPreviewComputeKernel Kernel,
+    PreviewNativeShaderStage? NativeCompute = null);
+
+internal readonly record struct PreviewRenderPassDesc(
+    GpuTextureHandle ColorTarget,
+    GpuTextureHandle DepthTarget,
+    GpuGraphicsPipelineHandle Pipeline,
+    int ViewportX,
+    int ViewportY,
+    int ViewportWidth,
+    int ViewportHeight,
+    byte StencilReference = 0,
+    GpuTextureHandle SecondaryColorTarget = default,
+    GpuAppendBufferHandle AppendTarget = default,
+    IReadOnlyList<GpuTextureHandle>? AdditionalColorTargets = null)
+{
+    /// <summary>
+    /// Copies active color targets in attachment order into <paramref name="destination"/>:
+    /// RT0 = <see cref="ColorTarget"/>, RT1 = <see cref="SecondaryColorTarget"/> (when valid),
+    /// followed by any valid entries in <see cref="AdditionalColorTargets"/>.
+    /// </summary>
+    internal int CopyColorTargets(Span<GpuTextureHandle> destination)
+    {
+        int count = 0;
+        if (ColorTarget.IsValid && count < destination.Length)
+        {
+            destination[count++] = ColorTarget;
+        }
+        if (SecondaryColorTarget.IsValid && count < destination.Length)
+        {
+            destination[count++] = SecondaryColorTarget;
+        }
+        if (AdditionalColorTargets != null)
+        {
+            for (int i = 0; i < AdditionalColorTargets.Count && count < destination.Length; i++)
+            {
+                var target = AdditionalColorTargets[i];
+                if (target.IsValid)
+                {
+                    destination[count++] = target;
+                }
+            }
+        }
+        return count;
+    }
+}
+
+internal interface IShaderPreviewDevice : IDisposable
+{
+    string BackendName { get; }
+    ShaderPreviewBackendKind BackendKind { get; }
+    PreviewDeviceCapabilities Capabilities { get; }
+
+    IDisposable EnterContextScope();
+
+    GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0);
+    void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data);
+
+    GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride);
+    GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride);
+
+    GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
+        ReadOnlySpan<PreviewTextureSubresource> subresources = default);
+    void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0);
+
+    GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc);
+
+    GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc);
+    GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc);
+
+    void ClearBindings();
+    void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
+        float background = 0.18f, float depthValue = 1f);
+    void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color);
+    void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false);
+    void ClearComputeOutput(GpuComputeBufferHandle buffer);
+    void ClearComputeOutput(GpuTextureHandle texture);
+
+    void SetRenderPass(PreviewRenderPassDesc pass);
+    void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology);
+    void SetTopology(PreviewPrimitiveTopology topology);
+    void BindComputePipeline(GpuComputePipelineHandle pipeline);
+
+    void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer);
+    void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture);
+    void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler);
+    void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer);
+    void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer);
+    void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer);
+    void SetComputeOutput(int slot, GpuComputeBufferHandle buffer);
+    void SetComputeOutput(int slot, GpuTextureHandle texture);
+
+    void DrawIndexed(int indexCount, int startIndex = 0);
+    void DrawVertices(int vertexCount);
+    void DrawAppendPoints(GpuAppendBufferHandle appendBuffer);
+    void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
+
+    void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample);
+    void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice,
+        GpuTextureHandle destination, int destinationMip, int destinationSlice);
+
+    void RequireMultisampling(PreviewTextureFormat format, int sampleCount);
+    void RequireVertexRenderTargetArrayIndex();
+
+    /// <summary>
+    /// Reads tightly packed top-down pixels from <paramref name="source"/> (row 0 = top).
+    /// Returns <c>width * height * 4</c> bytes for <see cref="PreviewTextureFormat.Rgba8Unorm"/>,
+    /// <see cref="PreviewTextureFormat.R32Float"/>, or <see cref="PreviewTextureFormat.Depth32Float"/>.
+    /// </summary>
+    byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format);
+}
+
+internal static class ShaderPreviewDeviceExtensions
+{
+    internal static GpuBufferHandle CreateBuffer<T>(this IShaderPreviewDevice device, ReadOnlySpan<T> data,
+        PreviewBufferKind kind, bool mutable = false, bool structured = false) where T : unmanaged =>
+        device.CreateBuffer(MemoryMarshal.AsBytes(data), kind, mutable, structured ? Marshal.SizeOf<T>() : 0);
+
+    internal static void UpdateBuffer<T>(this IShaderPreviewDevice device, GpuBufferHandle buffer,
+        ReadOnlySpan<T> data) where T : unmanaged =>
+        device.UpdateBuffer(buffer, MemoryMarshal.AsBytes(data));
+}
+
+internal interface IShaderPreviewRenderer : IDisposable
+{
+    string BackendName { get; }
+    ShaderPreviewBackendKind BackendKind { get; }
+
+    ShaderPreviewFrame Render(ShaderPreviewCamera camera, CancellationToken token, float time = 0,
+        float deltaTime = 0, bool resetMotionHistory = false);
+}
+
+internal interface IShaderPreviewRendererFactory
+{
+    bool IsAvailable { get; }
+    ShaderPreviewBackendKind? PreferredBackend { get; }
+    string? PreferredBackendName { get; }
+
+    IShaderPreviewRenderer Create(ShaderPreviewScene scene);
+}
+
+internal sealed record ShaderPreviewBackendRegistration(
+    ShaderPreviewBackendKind Kind,
+    string DisplayName,
+    Func<bool> IsAvailable,
+    Func<IShaderPreviewDevice> CreateDevice);
+
+internal sealed partial class ShaderPreviewRendererFactory
+{
+    private static readonly object BackendRegistryLock = new();
+    private static readonly List<ShaderPreviewBackendRegistration> RegisteredBackends = new();
+    private static bool _builtInBackendsRegistered;
+
+    static partial void RegisterBuiltInBackends();
+    static partial void RegisterVulkanBackend();
+    static partial void RegisterDirect3D12Backend();
+    static partial void RegisterMetalBackend();
+
+    internal static void RegisterBackend(ShaderPreviewBackendRegistration registration)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        lock (BackendRegistryLock)
+        {
+            int existing = RegisteredBackends.FindIndex(item => item.Kind == registration.Kind);
+            if (existing >= 0)
+            {
+                RegisteredBackends[existing] = registration;
+            }
+            else
+            {
+                RegisteredBackends.Add(registration);
+            }
+        }
+    }
+
+    internal static IReadOnlyList<ShaderPreviewBackendRegistration> GetRegisteredBackends()
+    {
+        lock (BackendRegistryLock)
+        {
+            if (!_builtInBackendsRegistered)
+            {
+                _builtInBackendsRegistered = true;
+                RegisterBuiltInBackends();
+                RegisterVulkanBackend();
+                RegisterDirect3D12Backend();
+                RegisterMetalBackend();
+            }
+            return RegisteredBackends.ToArray();
+        }
+    }
+}

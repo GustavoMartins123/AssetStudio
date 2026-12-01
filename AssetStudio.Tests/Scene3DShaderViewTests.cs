@@ -55,7 +55,7 @@ public sealed class Scene3DShaderViewTests
     public void SceneSupport_AcceptsPlainForwardPassesAndRejectsCameraInputs()
     {
         var pass = CreatePass("_MainTex");
-        var texture = new ShaderPreviewTexture(1, 1, 1, D3D11PreviewDevice.Rgba8, 4, false, new byte[4], 1, 0, 1, 0f);
+        var texture = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[4], 1, 0, 1, 0f);
         var textures = new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = texture };
 
         Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures), out var reason), reason);

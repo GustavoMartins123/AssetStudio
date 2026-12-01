@@ -135,7 +135,7 @@ internal static class TerrainShaderPreview
                 values["_Height_Scale"] = NumericsVector4.One;
                 values["_Height_Offset"] = NumericsVector4.Zero;
             }
-            textures.Add(MainTexture, new ShaderPreviewTexture(resolution, resolution, 1, 56 /* R16_UNORM */, sizeof(short),
+            textures.Add(MainTexture, new ShaderPreviewTexture(resolution, resolution, 1, PreviewTextureFormat.R16Unorm, sizeof(short),
                 false, MemoryMarshal.AsBytes(heights!.AsSpan()).ToArray(), 0, 1, 1, 0));
             return null;
         }
@@ -189,7 +189,7 @@ internal static class TerrainShaderPreview
             throw new NotSupportedException("The terrain shader preview needs normal maps for every active layer of this texture group.");
         }
         // Shader variants always bind a group of four slots. Absent layers have zero control-map weight.
-        var inactiveLayer = new ShaderPreviewTexture(1, 1, 1, D3D11PreviewDevice.Rgba8, 4, false, new byte[4], 1, 0, 1, 0);
+        var inactiveLayer = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[4], 1, 0, 1, 0);
         for (int i = layerCount; i < LayersPerPass; i++)
         {
             values[$"_Metallic{i}"] = NumericsVector4.Zero;

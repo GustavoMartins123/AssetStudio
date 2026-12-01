@@ -124,9 +124,9 @@ internal static class ScenePostProcessingPreview
                 pixels[offset + 3] = 255;
             }
         }
-        textures.Add(IdentityLut, new ShaderPreviewTexture(width, height, 1, D3D11PreviewDevice.Rgba8,
+        textures.Add(IdentityLut, new ShaderPreviewTexture(width, height, 1, PreviewTextureFormat.Rgba8Unorm,
             4, false, pixels, 1, 1, 1, 0));
-        var lut = new ShaderPreviewRenderTarget(InternalLut, width) { Height = height, Format = D3D11PreviewDevice.Rgba8 };
+        var lut = new ShaderPreviewRenderTarget(InternalLut, width) { Height = height, Format = PreviewTextureFormat.Rgba8Unorm };
         // The preview camera uses tonemapper zero and exposure 2, as serialized on the scene camera.
         values.TryAdd("_Exposure", new NumericsVector4(2, 0, 0, 0));
         values["_InternalLutParams"] = new(1f / width, 1f / height, height - 1, 0);

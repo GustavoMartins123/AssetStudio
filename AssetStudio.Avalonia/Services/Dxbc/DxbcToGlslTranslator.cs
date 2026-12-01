@@ -1,0 +1,3088 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+
+namespace AssetStudio.Avalonia.Services.Dxbc;
+
+internal static class DxbcToGlslTranslator
+{
+    internal static TranslatedGraphicsProgram TranslateGraphics(DxbcGraphicsTranslationRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.VertexBytecode);
+        ArgumentNullException.ThrowIfNull(request.Profile);
+
+        var profile = request.Profile;
+        var vsProgram = DxbcParser.Parse(request.VertexBytecode);
+        if (vsProgram.Stage != DxbcShaderStage.Vertex)
+        {
+            throw new InvalidDataException($"Expected vertex DXBC stage, got {vsProgram.Stage}.");
+        }
+
+        DxbcProgram? hsProgram = request.HullBytecode != null ? DxbcParser.Parse(request.HullBytecode) : null;
+        DxbcProgram? dsProgram = request.DomainBytecode != null ? DxbcParser.Parse(request.DomainBytecode) : null;
+        DxbcProgram? gsProgram = request.GeometryBytecode != null ? DxbcParser.Parse(request.GeometryBytecode) : null;
+        DxbcProgram? psProgram = request.FragmentBytecode != null ? DxbcParser.Parse(request.FragmentBytecode) : null;
+
+        if ((hsProgram == null) != (dsProgram == null))
+        {
+            throw new InvalidDataException("Hull and domain shaders must both be provided for tessellation.");
+        }
+
+        bool vsWritesLayer = HasSystemValue(vsProgram.Outputs, DxbcSystemValue.RenderTargetArrayIndex, "SV_RenderTargetArrayIndex");
+        bool synthesizeLayerGs = (vsWritesLayer || request.ForceLayerArrayOutput)
+            && gsProgram == null
+            && hsProgram == null
+            && !profile.SupportsVertexLayerOutput;
+
+        var uboBindings = new List<GlslUniformBufferBinding>();
+        var samplerBindings = new List<GlslCombinedSamplerBinding>();
+        var storageBindings = new List<GlslStorageBufferBinding>();
+        var allocator = new BindingAllocator();
+
+        // Determine inter-stage output interface for each stage
+        var vsOutInterface = StageInterfaceMap.BuildFromOutputs(vsProgram.Outputs);
+        StageInterfaceMap? tcsOutInterface = hsProgram != null ? StageInterfaceMap.BuildFromOutputs(hsProgram.Outputs) : null;
+        StageInterfaceMap? tcsPatchInterface = hsProgram != null ? StageInterfaceMap.BuildFromOutputs(hsProgram.PatchConstants) : null;
+        StageInterfaceMap? tesOutInterface = dsProgram != null ? StageInterfaceMap.BuildFromOutputs(dsProgram.Outputs) : null;
+        StageInterfaceMap? gsOutInterface = gsProgram != null ? StageInterfaceMap.BuildFromOutputs(gsProgram.Outputs) : null;
+
+        bool vsAppliesClipTransform = hsProgram == null && gsProgram == null && !synthesizeLayerGs;
+        var vsEmitter = new StageEmitter(
+            vsProgram,
+            profile,
+            allocator,
+            uboBindings,
+            samplerBindings,
+            storageBindings,
+            imageBindings: null,
+            uavFormats: null,
+            producerInterface: null,
+            producerPatchInterface: null,
+            outputInterface: vsOutInterface,
+            outputPatchInterface: null,
+            applyClipTransform: vsAppliesClipTransform,
+            emitLayerToVarying: synthesizeLayerGs,
+            hasAppendBuffer: false);
+        string vsGlsl = vsEmitter.Emit(out var vertexInputs, out _, out _);
+
+        TranslatedGlslStage? tcsStage = null;
+        TranslatedGlslStage? tesStage = null;
+        if (hsProgram != null && dsProgram != null)
+        {
+            var tcsEmitter = new StageEmitter(
+                hsProgram,
+                profile,
+                allocator,
+                uboBindings,
+                samplerBindings,
+                storageBindings,
+                imageBindings: null,
+                uavFormats: null,
+                producerInterface: vsOutInterface,
+                producerPatchInterface: null,
+                outputInterface: tcsOutInterface!,
+                outputPatchInterface: tcsPatchInterface,
+                applyClipTransform: false,
+                emitLayerToVarying: false,
+                hasAppendBuffer: false);
+            tcsStage = new TranslatedGlslStage(DxbcShaderStage.Hull, tcsEmitter.Emit(out _, out _, out _));
+
+            var tesEmitter = new StageEmitter(
+                dsProgram,
+                profile,
+                allocator,
+                uboBindings,
+                samplerBindings,
+                storageBindings,
+                imageBindings: null,
+                uavFormats: null,
+                producerInterface: tcsOutInterface!,
+                producerPatchInterface: tcsPatchInterface,
+                outputInterface: tesOutInterface!,
+                outputPatchInterface: null,
+                applyClipTransform: gsProgram == null,
+                emitLayerToVarying: false,
+                hasAppendBuffer: false);
+            tesStage = new TranslatedGlslStage(DxbcShaderStage.Domain, tesEmitter.Emit(out _, out _, out _));
+        }
+
+        TranslatedGlslStage? gsStage = null;
+        StageInterfaceMap psProducerInterface;
+        if (gsProgram != null)
+        {
+            var gsInputInterface = tesOutInterface ?? vsOutInterface;
+            var gsEmitter = new StageEmitter(
+                gsProgram,
+                profile,
+                allocator,
+                uboBindings,
+                samplerBindings,
+                storageBindings,
+                imageBindings: null,
+                uavFormats: null,
+                producerInterface: gsInputInterface,
+                producerPatchInterface: null,
+                outputInterface: gsOutInterface!,
+                outputPatchInterface: null,
+                applyClipTransform: true,
+                emitLayerToVarying: false,
+                hasAppendBuffer: false);
+            gsStage = new TranslatedGlslStage(DxbcShaderStage.Geometry, gsEmitter.Emit(out _, out _, out _));
+            psProducerInterface = gsOutInterface!;
+        }
+        else if (synthesizeLayerGs)
+        {
+            string synthGs = EmitSynthesizedLayerGeometryShader(profile, vsOutInterface, vsEmitter.SynthesizedLayerLocation);
+            gsStage = new TranslatedGlslStage(DxbcShaderStage.Geometry, synthGs);
+            psProducerInterface = vsOutInterface;
+        }
+        else
+        {
+            psProducerInterface = tesOutInterface ?? vsOutInterface;
+        }
+
+        TranslatedGlslStage? psStage = null;
+        IReadOnlyList<GlslFragmentOutputBinding> fragmentOutputs = [];
+        bool writesDepth = false;
+        if (psProgram != null)
+        {
+            if (psProgram.Stage != DxbcShaderStage.Pixel)
+            {
+                throw new InvalidDataException($"Expected pixel DXBC stage, got {psProgram.Stage}.");
+            }
+
+            var psEmitter = new StageEmitter(
+                psProgram,
+                profile,
+                allocator,
+                uboBindings,
+                samplerBindings,
+                storageBindings,
+                imageBindings: null,
+                uavFormats: null,
+                producerInterface: psProducerInterface,
+                producerPatchInterface: null,
+                outputInterface: null,
+                outputPatchInterface: null,
+                applyClipTransform: false,
+                emitLayerToVarying: false,
+                hasAppendBuffer: request.HasAppendBuffer);
+            string psGlsl = psEmitter.Emit(out _, out fragmentOutputs, out writesDepth);
+            psStage = new TranslatedGlslStage(DxbcShaderStage.Pixel, psGlsl);
+        }
+
+        return new TranslatedGraphicsProgram(
+            profile,
+            new TranslatedGlslStage(DxbcShaderStage.Vertex, vsGlsl),
+            psStage,
+            gsStage,
+            tcsStage,
+            tesStage,
+            synthesizeLayerGs,
+            vertexInputs,
+            uboBindings,
+            samplerBindings,
+            storageBindings,
+            fragmentOutputs,
+            writesDepth,
+            hsProgram != null ? (int)Math.Max(1u, hsProgram.InputControlPoints) : 0);
+    }
+
+    internal static TranslatedComputeProgram TranslateCompute(DxbcComputeTranslationRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.ComputeBytecode);
+        ArgumentNullException.ThrowIfNull(request.Profile);
+
+        if (!request.Profile.SupportsComputeShaders)
+        {
+            throw new NotSupportedException(
+                $"Target GLSL profile {request.Profile.GlslVersion} does not support compute shaders; use DxbcComputeInterpreter instead.");
+        }
+
+        var csProgram = DxbcParser.Parse(request.ComputeBytecode);
+        if (csProgram.Stage != DxbcShaderStage.Compute)
+        {
+            throw new InvalidDataException($"Expected compute DXBC stage, got {csProgram.Stage}.");
+        }
+
+        var uboBindings = new List<GlslUniformBufferBinding>();
+        var samplerBindings = new List<GlslCombinedSamplerBinding>();
+        var storageBindings = new List<GlslStorageBufferBinding>();
+        var imageBindings = new List<GlslImageBinding>();
+        var allocator = new BindingAllocator();
+
+        var csEmitter = new StageEmitter(
+            csProgram,
+            request.Profile,
+            allocator,
+            uboBindings,
+            samplerBindings,
+            storageBindings,
+            imageBindings,
+            request.UavTextureFormats,
+            producerInterface: null,
+            producerPatchInterface: null,
+            outputInterface: null,
+            outputPatchInterface: null,
+            applyClipTransform: false,
+            emitLayerToVarying: false,
+            hasAppendBuffer: false);
+        string csGlsl = csEmitter.Emit(out _, out _, out _);
+
+        return new TranslatedComputeProgram(
+            request.Profile,
+            new TranslatedGlslStage(DxbcShaderStage.Compute, csGlsl),
+            csProgram.ThreadsX,
+            csProgram.ThreadsY,
+            csProgram.ThreadsZ,
+            uboBindings,
+            samplerBindings,
+            storageBindings,
+            imageBindings);
+    }
+
+    private static string EmitSynthesizedLayerGeometryShader(
+        GlslTargetProfile profile,
+        StageInterfaceMap iface,
+        int layerLocation)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"#version {profile.GlslVersion} core");
+        sb.AppendLine("layout(triangles) in;");
+        sb.AppendLine("layout(triangle_strip, max_vertices = 3) out;");
+        sb.AppendLine($"layout(location = {layerLocation}) flat in int dxbc_layer_in[];");
+
+        foreach (var slot in iface.VaryingSlots)
+        {
+            string flat = slot.Flat ? "flat " : "";
+            sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+            sb.AppendLine($"layout(location = {slot.Location}) {flat}out vec4 {slot.GlslName};");
+        }
+
+        sb.AppendLine("void main() {");
+        sb.AppendLine("    int layer = dxbc_layer_in[0];");
+        sb.AppendLine("    for (int i = 0; i < 3; ++i) {");
+        sb.AppendLine("        gl_Layer = layer;");
+        sb.AppendLine("        vec4 pos = gl_in[i].gl_Position;");
+        if (profile.FlipClipY)
+        {
+            sb.AppendLine("        pos.y = -pos.y;");
+        }
+        if (!profile.UseClipControlZeroToOne)
+        {
+            sb.AppendLine("        pos.z = pos.z * 2.0 - pos.w;");
+        }
+        sb.AppendLine("        gl_Position = pos;");
+        foreach (var slot in iface.VaryingSlots)
+        {
+            sb.AppendLine($"        {slot.GlslName} = {slot.GlslName}_in[i];");
+        }
+        sb.AppendLine("        EmitVertex();");
+        sb.AppendLine("    }");
+        sb.AppendLine("    EndPrimitive();");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    private static bool HasSystemValue(IReadOnlyList<DxbcSignatureElement> elements, DxbcSystemValue sv, string semantic)
+    {
+        foreach (var e in elements)
+        {
+            if (e.SystemValue == sv || e.SemanticName.Equals(semantic, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private sealed class BindingAllocator
+    {
+        public int NextUboBinding;
+        public int NextTextureUnit;
+        public int NextStorageBinding;
+        public int NextImageUnit;
+    }
+
+    private sealed record VaryingSlot(uint Register, int Location, string GlslName, DxbcComponentType ComponentType, bool Flat);
+
+    private sealed class StageInterfaceMap
+    {
+        public List<VaryingSlot> VaryingSlots { get; } = [];
+        public Dictionary<uint, VaryingSlot> ByRegister { get; } = [];
+        public Dictionary<(string Semantic, uint Index), List<(DxbcSignatureElement Element, VaryingSlot Slot)>> BySemantic { get; } = [];
+        public uint? PositionRegister { get; private set; }
+        public uint? LayerRegister { get; private set; }
+        public uint? ClipDistance0Register { get; private set; }
+        public uint? ClipDistance1Register { get; private set; }
+        public int NextFreeLocation { get; private set; }
+
+        public static StageInterfaceMap BuildFromOutputs(IReadOnlyList<DxbcSignatureElement> outputs)
+        {
+            var map = new StageInterfaceMap();
+            int loc = 0;
+
+            foreach (var elem in outputs)
+            {
+                if (IsPosition(elem))
+                {
+                    map.PositionRegister = elem.Register;
+                    continue;
+                }
+                if (IsLayer(elem))
+                {
+                    map.LayerRegister = elem.Register;
+                    continue;
+                }
+                if (elem.SystemValue == DxbcSystemValue.ClipDistance ||
+                    elem.SemanticName.Equals("SV_ClipDistance", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (elem.SemanticIndex == 0) map.ClipDistance0Register = elem.Register;
+                    else if (elem.SemanticIndex == 1) map.ClipDistance1Register = elem.Register;
+                    continue;
+                }
+                if (elem.SystemValue is DxbcSystemValue.FinalTriEdgeTessFactor or DxbcSystemValue.FinalTriInsideTessFactor
+                    or DxbcSystemValue.FinalQuadEdgeTessFactor or DxbcSystemValue.FinalQuadInsideTessFactor
+                    or DxbcSystemValue.FinalLineDetailTessFactor or DxbcSystemValue.FinalLineDensityTessFactor
+                    or DxbcSystemValue.ViewportArrayIndex)
+                {
+                    continue;
+                }
+
+                if (!map.ByRegister.TryGetValue(elem.Register, out var slot))
+                {
+                    bool flat = elem.ComponentType is DxbcComponentType.SInt32 or DxbcComponentType.UInt32;
+                    slot = new VaryingSlot(elem.Register, loc++, $"v_io_{elem.Register}", elem.ComponentType, flat);
+                    map.ByRegister.Add(elem.Register, slot);
+                    map.VaryingSlots.Add(slot);
+                }
+
+                var key = (elem.SemanticName.ToUpperInvariant(), elem.SemanticIndex);
+                if (!map.BySemantic.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    map.BySemantic.Add(key, list);
+                }
+                list.Add((elem, slot));
+            }
+
+            map.NextFreeLocation = loc;
+            return map;
+        }
+
+        public static bool IsPosition(DxbcSignatureElement e) =>
+            e.SystemValue == DxbcSystemValue.Position || e.SemanticName.Equals("SV_Position", StringComparison.OrdinalIgnoreCase);
+
+        public static bool IsLayer(DxbcSignatureElement e) =>
+            e.SystemValue == DxbcSystemValue.RenderTargetArrayIndex || e.SemanticName.Equals("SV_RenderTargetArrayIndex", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class StageEmitter
+    {
+        private readonly DxbcProgram _program;
+        private readonly GlslTargetProfile _profile;
+        private readonly BindingAllocator _allocator;
+        private readonly List<GlslUniformBufferBinding> _uboBindings;
+        private readonly List<GlslCombinedSamplerBinding> _samplerBindings;
+        private readonly List<GlslStorageBufferBinding> _storageBindings;
+        private readonly List<GlslImageBinding>? _imageBindings;
+        private readonly IReadOnlyDictionary<int, DxbcImageFormat>? _uavFormats;
+        private readonly StageInterfaceMap? _producerInterface;
+        private readonly StageInterfaceMap? _producerPatchInterface;
+        private readonly StageInterfaceMap? _outputInterface;
+        private readonly StageInterfaceMap? _outputPatchInterface;
+        private readonly bool _applyClipTransform;
+        private readonly bool _emitLayerToVarying;
+        private readonly bool _hasAppendBuffer;
+        private readonly string _prefix;
+
+        private readonly Dictionary<int, DxbcResourceDecl> _resourcesBySlot = [];
+        private readonly Dictionary<int, DxbcSamplerDecl> _samplersBySlot = [];
+        private readonly Dictionary<int, DxbcUavDecl> _uavsBySlot = [];
+        private readonly Dictionary<int, DxbcTgsmDecl> _tgsmsBySlot = [];
+        private readonly Dictionary<int, GlslUniformBufferBinding> _stageUbos = [];
+        private readonly Dictionary<(int TexSlot, int SampSlot, bool Shadow), GlslCombinedSamplerBinding> _stageSamplers = [];
+        private readonly Dictionary<(int Slot, bool IsUav), GlslStorageBufferBinding> _stageStorageBuffers = [];
+        private readonly Dictionary<int, GlslImageBinding> _stageImages = [];
+        private readonly Dictionary<uint, DxbcInputDecl> _inputDeclsByReg = [];
+        private readonly Dictionary<uint, DxbcOutputDecl> _outputDeclsByReg = [];
+        private readonly HashSet<int> _readUavs = [];
+        private readonly HashSet<int> _appendUavs = [];
+
+        private readonly HashSet<uint> _outputRegs = [];
+        private readonly HashSet<uint> _patchOutputRegs = [];
+        private uint? _positionOutReg;
+        private uint? _layerOutReg;
+        private uint? _clipDist0OutReg;
+        private uint? _clipDist1OutReg;
+        private bool _writesDepth;
+        private readonly Dictionary<uint, int> _psTargetRegs = [];
+        private int _indent = 1;
+
+        public int SynthesizedLayerLocation { get; private set; } = -1;
+
+        public StageEmitter(
+            DxbcProgram program,
+            GlslTargetProfile profile,
+            BindingAllocator allocator,
+            List<GlslUniformBufferBinding> uboBindings,
+            List<GlslCombinedSamplerBinding> samplerBindings,
+            List<GlslStorageBufferBinding> storageBindings,
+            List<GlslImageBinding>? imageBindings,
+            IReadOnlyDictionary<int, DxbcImageFormat>? uavFormats,
+            StageInterfaceMap? producerInterface,
+            StageInterfaceMap? producerPatchInterface,
+            StageInterfaceMap? outputInterface,
+            StageInterfaceMap? outputPatchInterface,
+            bool applyClipTransform,
+            bool emitLayerToVarying,
+            bool hasAppendBuffer)
+        {
+            _program = program;
+            _profile = profile;
+            _allocator = allocator;
+            _uboBindings = uboBindings;
+            _samplerBindings = samplerBindings;
+            _storageBindings = storageBindings;
+            _imageBindings = imageBindings;
+            _uavFormats = uavFormats;
+            _producerInterface = producerInterface;
+            _producerPatchInterface = producerPatchInterface;
+            _outputInterface = outputInterface;
+            _outputPatchInterface = outputPatchInterface;
+            _applyClipTransform = applyClipTransform;
+            _emitLayerToVarying = emitLayerToVarying;
+            _hasAppendBuffer = hasAppendBuffer;
+            _prefix = program.Stage switch
+            {
+                DxbcShaderStage.Vertex => "vs",
+                DxbcShaderStage.Pixel => "ps",
+                DxbcShaderStage.Geometry => "gs",
+                DxbcShaderStage.Hull => "hs",
+                DxbcShaderStage.Domain => "ds",
+                DxbcShaderStage.Compute => "cs",
+                _ => "st"
+            };
+
+            foreach (var r in program.Resources) _resourcesBySlot[r.Slot] = r;
+            foreach (var s in program.Samplers) _samplersBySlot[s.Slot] = s;
+            foreach (var u in program.UnorderedAccessViews) _uavsBySlot[u.Slot] = u;
+            foreach (var g in program.ThreadGroupSharedMemories) _tgsmsBySlot[g.Slot] = g;
+            foreach (var d in program.InputDeclarations) _inputDeclsByReg[d.Register] = d;
+            foreach (var d in program.OutputDeclarations) _outputDeclsByReg[d.Register] = d;
+        }
+
+        public string Emit(
+            out IReadOnlyList<GlslVertexInputBinding> vertexInputs,
+            out IReadOnlyList<GlslFragmentOutputBinding> fragmentOutputs,
+            out bool writesDepth)
+        {
+            PrescanResources();
+
+            var sb = new StringBuilder(4096);
+            sb.AppendLine($"#version {_profile.GlslVersion} core");
+
+            bool usesVertexLayerExtension = _program.Stage == DxbcShaderStage.Vertex
+                && _layerOutReg.HasValue
+                && !_emitLayerToVarying
+                && _profile.SupportsVertexLayerOutput;
+            if (usesVertexLayerExtension)
+            {
+                sb.AppendLine("#extension GL_ARB_shader_viewport_layer_array : require");
+            }
+
+            EmitStageLayoutQualifiers(sb);
+            EmitConstantBuffers(sb);
+            EmitSamplers(sb);
+            EmitStorageBuffers(sb);
+            EmitImages(sb);
+            EmitTgsm(sb);
+            EmitImmediateConstantBuffer(sb);
+            EmitGlsl410HalfHelpersIfNeeded(sb);
+
+            var vInputs = new List<GlslVertexInputBinding>();
+            var fOutputs = new List<GlslFragmentOutputBinding>();
+
+            EmitInputsAndOutputs(sb, vInputs, fOutputs);
+            EmitTempsAndLocalVars(sb);
+
+            if (_program.Stage == DxbcShaderStage.Hull)
+            {
+                EmitHullShaderMain(sb);
+            }
+            else
+            {
+                EmitStandardStageMain(sb);
+            }
+
+            vertexInputs = vInputs;
+            fragmentOutputs = fOutputs;
+            writesDepth = _writesDepth;
+            return sb.ToString();
+        }
+
+        private void PrescanResources()
+        {
+            // Analyze outputs from signature
+            foreach (var o in _program.Outputs)
+            {
+                if (_program.Stage == DxbcShaderStage.Pixel)
+                {
+                    if (o.SystemValue == DxbcSystemValue.Depth || o.SystemValue == DxbcSystemValue.DepthGreaterEqual
+                        || o.SystemValue == DxbcSystemValue.DepthLessEqual
+                        || o.SemanticName.Equals("SV_Depth", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _writesDepth = true;
+                    }
+                    else if (o.SystemValue == DxbcSystemValue.Target || o.SemanticName.Equals("SV_Target", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _psTargetRegs[o.Register] = (int)o.SemanticIndex;
+                        _outputRegs.Add(o.Register);
+                    }
+                }
+                else
+                {
+                    if (StageInterfaceMap.IsPosition(o)) _positionOutReg = o.Register;
+                    else if (StageInterfaceMap.IsLayer(o)) _layerOutReg = o.Register;
+                    else if (o.SystemValue == DxbcSystemValue.ClipDistance || o.SemanticName.Equals("SV_ClipDistance", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (o.SemanticIndex == 0) _clipDist0OutReg = o.Register;
+                        else if (o.SemanticIndex == 1) _clipDist1OutReg = o.Register;
+                    }
+                    _outputRegs.Add(o.Register);
+                }
+            }
+
+            foreach (var pc in _program.PatchConstants)
+            {
+                _patchOutputRegs.Add(pc.Register);
+            }
+
+            // Prescan instructions for texture/sampler pairs, UAV reads, append counters, depth writes
+            foreach (var inst in _program.Instructions)
+            {
+                switch (inst.Opcode)
+                {
+                    case DxbcOpcode.Sample:
+                    case DxbcOpcode.SampleL:
+                    case DxbcOpcode.SampleB:
+                    case DxbcOpcode.SampleD:
+                    case DxbcOpcode.Gather4:
+                    case DxbcOpcode.Gather4Po:
+                    case DxbcOpcode.Lod:
+                    {
+                        int tIdx = inst.Opcode == DxbcOpcode.Gather4Po ? 3 : 2;
+                        int sIdx = tIdx + 1;
+                        int tSlot = GetSlot(inst.Operands[tIdx]);
+                        int sSlot = GetSlot(inst.Operands[sIdx]);
+                        EnsureCombinedSampler(tSlot, sSlot, isShadow: false);
+                        break;
+                    }
+                    case DxbcOpcode.SampleC:
+                    case DxbcOpcode.SampleCLz:
+                    case DxbcOpcode.Gather4C:
+                    case DxbcOpcode.Gather4PoC:
+                    {
+                        int tIdx = inst.Opcode == DxbcOpcode.Gather4PoC ? 3 : 2;
+                        int sIdx = tIdx + 1;
+                        int tSlot = GetSlot(inst.Operands[tIdx]);
+                        int sSlot = GetSlot(inst.Operands[sIdx]);
+                        EnsureCombinedSampler(tSlot, sSlot, isShadow: true);
+                        break;
+                    }
+                    case DxbcOpcode.Ld:
+                    case DxbcOpcode.LdMs:
+                    case DxbcOpcode.ResInfo:
+                    case DxbcOpcode.SampleInfo:
+                    {
+                        int tIdx = inst.Opcode is DxbcOpcode.ResInfo or DxbcOpcode.SampleInfo ? inst.Operands.Length - 1 : 2;
+                        if (tIdx >= 0 && tIdx < inst.Operands.Length && inst.Operands[tIdx].Type == DxbcOperandType.Resource)
+                        {
+                            int tSlot = GetSlot(inst.Operands[tIdx]);
+                            EnsureCombinedSampler(tSlot, -1, isShadow: false);
+                        }
+                        break;
+                    }
+                    case DxbcOpcode.LdUavTyped:
+                    {
+                        int uSlot = GetSlot(inst.Operands[2]);
+                        _readUavs.Add(uSlot);
+                        break;
+                    }
+                    case DxbcOpcode.ImmAtomicAlloc:
+                    case DxbcOpcode.ImmAtomicConsume:
+                    {
+                        int uSlot = GetSlot(inst.Operands[1]);
+                        _appendUavs.Add(uSlot);
+                        break;
+                    }
+                }
+
+                // Detect oDepth writes even if signature omitted it
+                foreach (var op in inst.Operands)
+                {
+                    if (op.Type is DxbcOperandType.OutputDepth or DxbcOperandType.OutputDepthGreaterEqual or DxbcOperandType.OutputDepthLessEqual)
+                    {
+                        _writesDepth = true;
+                    }
+                    if (op.Type == DxbcOperandType.Output && op.Indices.Length > 0)
+                    {
+                        _outputRegs.Add(op.Indices[0].Immediate);
+                    }
+                }
+            }
+
+            // Register UBOs
+            foreach (var cb in _program.ConstantBuffers)
+            {
+                if (_stageUbos.ContainsKey(cb.Slot)) continue;
+                var binding = new GlslUniformBufferBinding(
+                    _program.Stage,
+                    cb.Slot,
+                    $"{_prefix}_cb{cb.Slot}",
+                    _allocator.NextUboBinding++,
+                    Math.Max(1, cb.Vec4Count));
+                _stageUbos[cb.Slot] = binding;
+                _uboBindings.Add(binding);
+            }
+
+            // Register structured/raw SRV buffers
+            foreach (var res in _program.Resources)
+            {
+                if (res.Dimension is DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer)
+                {
+                    bool useTbo = !_profile.SupportsShaderStorageBuffers;
+                    var binding = new GlslStorageBufferBinding(
+                        _program.Stage,
+                        res.Slot,
+                        IsUnorderedAccess: false,
+                        IsAppendBuffer: false,
+                        UsesTextureBuffer: useTbo,
+                        BindingPoint: useTbo ? -1 : _allocator.NextStorageBinding++,
+                        TextureUnit: useTbo ? _allocator.NextTextureUnit++ : -1,
+                        CounterBindingPoint: -1,
+                        GlslName: useTbo ? $"{_prefix}_t{res.Slot}_tbo" : $"{_prefix}_sb_t{res.Slot}",
+                        ElementStride: res.Stride == 0 ? 4u : res.Stride);
+                    _stageStorageBuffers[(res.Slot, false)] = binding;
+                    _storageBindings.Add(binding);
+                }
+            }
+
+            // Register UAVs (images or structured/raw storage buffers)
+            foreach (var uav in _program.UnorderedAccessViews)
+            {
+                if (uav.Dimension is DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer)
+                {
+                    if (!_profile.SupportsShaderStorageBuffers)
+                    {
+                        throw new NotSupportedException(
+                            $"Target GLSL profile {_profile.GlslVersion} does not support UAV storage buffers (SSBO).");
+                    }
+
+                    bool isAppend = _appendUavs.Contains(uav.Slot) || uav.HasCounter
+                        || (_hasAppendBuffer && _program.Stage == DxbcShaderStage.Pixel && uav.Slot == 1);
+                    int ssboBinding = _allocator.NextStorageBinding++;
+                    int counterBinding = isAppend ? _allocator.NextStorageBinding++ : -1;
+                    var binding = new GlslStorageBufferBinding(
+                        _program.Stage,
+                        uav.Slot,
+                        IsUnorderedAccess: true,
+                        IsAppendBuffer: isAppend,
+                        UsesTextureBuffer: false,
+                        BindingPoint: ssboBinding,
+                        TextureUnit: -1,
+                        CounterBindingPoint: counterBinding,
+                        GlslName: $"{_prefix}_uav_u{uav.Slot}",
+                        ElementStride: uav.Stride == 0 ? 4u : uav.Stride);
+                    _stageStorageBuffers[(uav.Slot, true)] = binding;
+                    _storageBindings.Add(binding);
+                }
+                else
+                {
+                    if (!_profile.SupportsShaderStorageBuffers || _profile.GlslVersion < 420)
+                    {
+                        throw new NotSupportedException(
+                            $"Target GLSL profile {_profile.GlslVersion} does not support UAV image load/store.");
+                    }
+
+                    var fmt = _uavFormats != null && _uavFormats.TryGetValue(uav.Slot, out var explicitFmt)
+                        ? explicitFmt
+                        : DxbcImageFormat.Rgba16Float;
+                    bool isRw = _readUavs.Contains(uav.Slot);
+                    var binding = new GlslImageBinding(
+                        uav.Slot,
+                        _allocator.NextImageUnit++,
+                        $"{_prefix}_u{uav.Slot}",
+                        uav.Dimension,
+                        uav.ReturnType,
+                        fmt,
+                        isRw);
+                    _stageImages[uav.Slot] = binding;
+                    _imageBindings?.Add(binding);
+                }
+            }
+        }
+
+        private GlslCombinedSamplerBinding EnsureCombinedSampler(int tSlot, int sSlot, bool isShadow)
+        {
+            if (sSlot >= 0 && _samplersBySlot.TryGetValue(sSlot, out var sDecl) && sDecl.IsComparison)
+            {
+                isShadow = true;
+            }
+
+            var key = (tSlot, sSlot, isShadow);
+            if (_stageSamplers.TryGetValue(key, out var existing))
+            {
+                return existing;
+            }
+
+            var res = _resourcesBySlot.TryGetValue(tSlot, out var r)
+                ? r
+                : new DxbcResourceDecl(tSlot, DxbcResourceDimension.Texture2D, DxbcReturnType.Float, 0, 0);
+
+            string suffix = sSlot >= 0 ? $"s{sSlot}{(isShadow ? "_cmp" : "")}" : "fetch";
+            string name = $"{_prefix}_t{tSlot}_{suffix}";
+            var binding = new GlslCombinedSamplerBinding(
+                _program.Stage,
+                tSlot,
+                sSlot,
+                name,
+                _allocator.NextTextureUnit++,
+                res.Dimension,
+                isShadow,
+                res.Dimension is DxbcResourceDimension.Texture2DMultisample or DxbcResourceDimension.Texture2DMultisampleArray,
+                res.ReturnType);
+            _stageSamplers[key] = binding;
+            _samplerBindings.Add(binding);
+            return binding;
+        }
+
+        private void EmitStageLayoutQualifiers(StringBuilder sb)
+        {
+            switch (_program.Stage)
+            {
+                case DxbcShaderStage.Compute:
+                    sb.AppendLine($"layout(local_size_x = {_program.ThreadsX}, local_size_y = {_program.ThreadsY}, local_size_z = {_program.ThreadsZ}) in;");
+                    break;
+                case DxbcShaderStage.Geometry:
+                {
+                    string inPrim = _program.GeometryInputPrimitive switch
+                    {
+                        DxbcPrimitiveTopologyType.Point => "points",
+                        DxbcPrimitiveTopologyType.Line => "lines",
+                        DxbcPrimitiveTopologyType.Triangle => "triangles",
+                        DxbcPrimitiveTopologyType.LineAdj => "lines_adjacency",
+                        DxbcPrimitiveTopologyType.TriangleAdj => "triangles_adjacency",
+                        _ => "points"
+                    };
+                    string outTopo = _program.GeometryOutputTopology switch
+                    {
+                        DxbcOutputTopology.PointList => "points",
+                        DxbcOutputTopology.LineStrip => "line_strip",
+                        _ => "triangle_strip"
+                    };
+                    uint maxVerts = Math.Max(1u, _program.GeometryMaxOutputVertices);
+                    sb.AppendLine($"layout({inPrim}) in;");
+                    sb.AppendLine($"layout({outTopo}, max_vertices = {maxVerts}) out;");
+                    break;
+                }
+                case DxbcShaderStage.Hull:
+                    sb.AppendLine($"layout(vertices = {Math.Max(1u, _program.OutputControlPoints)}) out;");
+                    break;
+                case DxbcShaderStage.Domain:
+                {
+                    string domain = _program.TessellatorDomain switch
+                    {
+                        DxbcTessellatorDomain.Quad => "quads",
+                        DxbcTessellatorDomain.Isoline => "isolines",
+                        _ => "triangles"
+                    };
+                    string spacing = _program.TessellatorPartitioning switch
+                    {
+                        DxbcTessellatorPartitioning.FractionalOdd => "fractional_odd_spacing",
+                        DxbcTessellatorPartitioning.FractionalEven => "fractional_even_spacing",
+                        _ => "equal_spacing"
+                    };
+                    string winding = _program.TessellatorOutputPrimitive == DxbcTessellatorOutputPrimitive.TriangleCcw ? "ccw" : "cw";
+                    sb.AppendLine($"layout({domain}, {spacing}, {winding}) in;");
+                    break;
+                }
+            }
+        }
+
+        private void EmitConstantBuffers(StringBuilder sb)
+        {
+            foreach (var cb in _stageUbos.Values.OrderBy(b => b.DxbcSlot))
+            {
+                sb.AppendLine($"layout(std140) uniform {cb.GlslBlockName} {{ vec4 data[{cb.Vec4Count}]; }} {cb.GlslBlockName}_buf;");
+            }
+        }
+
+        private void EmitSamplers(StringBuilder sb)
+        {
+            foreach (var s in _stageSamplers.Values.OrderBy(b => b.TextureUnit))
+            {
+                string typePrefix = s.ReturnType switch
+                {
+                    DxbcReturnType.SInt => "i",
+                    DxbcReturnType.UInt => "u",
+                    _ => ""
+                };
+                string samplerType = (s.Dimension, s.IsShadowComparison) switch
+                {
+                    (DxbcResourceDimension.Texture1D, true) => "sampler1DShadow",
+                    (DxbcResourceDimension.Texture1D, false) => $"{typePrefix}sampler1D",
+                    (DxbcResourceDimension.Texture2D, true) => "sampler2DShadow",
+                    (DxbcResourceDimension.Texture2D, false) => $"{typePrefix}sampler2D",
+                    (DxbcResourceDimension.Texture2DMultisample, _) => $"{typePrefix}sampler2DMS",
+                    (DxbcResourceDimension.Texture3D, _) => $"{typePrefix}sampler3D",
+                    (DxbcResourceDimension.TextureCube, true) => "samplerCubeShadow",
+                    (DxbcResourceDimension.TextureCube, false) => $"{typePrefix}samplerCube",
+                    (DxbcResourceDimension.Texture1DArray, true) => "sampler1DArrayShadow",
+                    (DxbcResourceDimension.Texture1DArray, false) => $"{typePrefix}sampler1DArray",
+                    (DxbcResourceDimension.Texture2DArray, true) => "sampler2DArrayShadow",
+                    (DxbcResourceDimension.Texture2DArray, false) => $"{typePrefix}sampler2DArray",
+                    (DxbcResourceDimension.Texture2DMultisampleArray, _) => $"{typePrefix}sampler2DMSArray",
+                    (DxbcResourceDimension.TextureCubeArray, true) => "samplerCubeArrayShadow",
+                    (DxbcResourceDimension.TextureCubeArray, false) => $"{typePrefix}samplerCubeArray",
+                    _ => $"{typePrefix}sampler2D"
+                };
+                sb.AppendLine($"uniform {samplerType} {s.GlslUniformName};");
+            }
+        }
+
+        private void EmitStorageBuffers(StringBuilder sb)
+        {
+            foreach (var b in _stageStorageBuffers.Values.OrderBy(x => x.IsUnorderedAccess).ThenBy(x => x.DxbcSlot))
+            {
+                if (b.UsesTextureBuffer)
+                {
+                    sb.AppendLine($"uniform usamplerBuffer {b.GlslName};");
+                }
+                else
+                {
+                    string access = b.IsUnorderedAccess ? "" : "readonly ";
+                    sb.AppendLine($"layout(std430, binding = {b.BindingPoint}) {access}buffer {b.GlslName}_blk {{ uint data[]; }} {b.GlslName};");
+                    if (b.IsAppendBuffer && b.CounterBindingPoint >= 0)
+                    {
+                        sb.AppendLine($"layout(std430, binding = {b.CounterBindingPoint}) buffer {b.GlslName}_cnt_blk {{ uint count; }} {b.GlslName}_cnt;");
+                    }
+                }
+            }
+        }
+
+        private void EmitImages(StringBuilder sb)
+        {
+            foreach (var img in _stageImages.Values.OrderBy(x => x.DxbcUavSlot))
+            {
+                string typePrefix = img.ReturnType switch
+                {
+                    DxbcReturnType.SInt => "i",
+                    DxbcReturnType.UInt => "u",
+                    _ => ""
+                };
+                string imgType = img.Dimension switch
+                {
+                    DxbcResourceDimension.Texture1D => $"{typePrefix}image1D",
+                    DxbcResourceDimension.Texture2DArray => $"{typePrefix}image2DArray",
+                    DxbcResourceDimension.Texture3D => $"{typePrefix}image3D",
+                    _ => $"{typePrefix}image2D"
+                };
+                string fmtQual = img.Format switch
+                {
+                    DxbcImageFormat.Rgba32Float => "rgba32f",
+                    DxbcImageFormat.Rgba16Float => "rgba16f",
+                    DxbcImageFormat.Rgba8Unorm => "rgba8",
+                    DxbcImageFormat.Rg16Float => "rg16f",
+                    DxbcImageFormat.R32Float => "r32f",
+                    DxbcImageFormat.Rg8Unorm => "rg8",
+                    DxbcImageFormat.R16Float => "r16f",
+                    DxbcImageFormat.R16Unorm => "r16",
+                    DxbcImageFormat.R8Unorm or DxbcImageFormat.A8Unorm => "r8",
+                    _ => "rgba16f"
+                };
+
+                if (!img.IsReadWrite && (_uavFormats == null || !_uavFormats.ContainsKey(img.DxbcUavSlot)))
+                {
+                    sb.AppendLine($"layout(binding = {img.ImageUnit}) writeonly uniform {imgType} {img.GlslName};");
+                }
+                else
+                {
+                    string qual = img.IsReadWrite ? "" : "writeonly ";
+                    sb.AppendLine($"layout({fmtQual}, binding = {img.ImageUnit}) {qual}uniform {imgType} {img.GlslName};");
+                }
+            }
+        }
+
+        private void EmitTgsm(StringBuilder sb)
+        {
+            foreach (var g in _program.ThreadGroupSharedMemories.OrderBy(x => x.Slot))
+            {
+                uint wordCount = Math.Max(1u, g.IsStructured ? (g.Stride / 4u) * g.Count : g.Count);
+                sb.AppendLine($"shared uint g{g.Slot}[{wordCount}];");
+            }
+        }
+
+        private void EmitImmediateConstantBuffer(StringBuilder sb)
+        {
+            if (_program.ImmediateConstantBuffer.Length == 0) return;
+            int vec4Count = (_program.ImmediateConstantBuffer.Length + 3) / 4;
+            sb.Append($"const vec4 dxbc_icb[{vec4Count}] = vec4[{vec4Count}](");
+            for (int i = 0; i < vec4Count; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                uint x = i * 4 + 0 < _program.ImmediateConstantBuffer.Length ? _program.ImmediateConstantBuffer[i * 4 + 0] : 0;
+                uint y = i * 4 + 1 < _program.ImmediateConstantBuffer.Length ? _program.ImmediateConstantBuffer[i * 4 + 1] : 0;
+                uint z = i * 4 + 2 < _program.ImmediateConstantBuffer.Length ? _program.ImmediateConstantBuffer[i * 4 + 2] : 0;
+                uint w = i * 4 + 3 < _program.ImmediateConstantBuffer.Length ? _program.ImmediateConstantBuffer[i * 4 + 3] : 0;
+                sb.Append($"vec4({FormatFloatBits(x)}, {FormatFloatBits(y)}, {FormatFloatBits(z)}, {FormatFloatBits(w)})");
+            }
+            sb.AppendLine(");");
+        }
+
+        private void EmitGlsl410HalfHelpersIfNeeded(StringBuilder sb)
+        {
+            if (_profile.GlslVersion >= 420) return;
+            bool needsHalf = _program.Instructions.Any(i => i.Opcode is DxbcOpcode.F16toF32 or DxbcOpcode.F32toF16);
+            if (!needsHalf) return;
+            sb.AppendLine("float dxbc_f16tof32(uint h) {");
+            sb.AppendLine("    uint s = (h & 0x8000u) << 16u; uint e = (h >> 10u) & 0x1Fu; uint m = h & 0x3FFu;");
+            sb.AppendLine("    if (e == 0u) return (m == 0u) ? uintBitsToFloat(s) : uintBitsToFloat(s) + (float(m) * exp2(-24.0)) * ((s != 0u) ? -1.0 : 1.0);");
+            sb.AppendLine("    if (e == 31u) return uintBitsToFloat(s | 0x7F800000u | (m << 13u));");
+            sb.AppendLine("    return uintBitsToFloat(s | ((e + 112u) << 23u) | (m << 13u));");
+            sb.AppendLine("}");
+            sb.AppendLine("uint dxbc_f32tof16(float f) {");
+            sb.AppendLine("    uint x = floatBitsToUint(f); uint s = (x >> 16u) & 0x8000u; int e = int((x >> 23u) & 0xFFu) - 112; uint m = x & 0x7FFFFFu;");
+            sb.AppendLine("    if (e <= 0) return s; if (e >= 31) return s | 0x7C00u; return s | (uint(e) << 10u) | (m >> 13u);");
+            sb.AppendLine("}");
+        }
+
+        private void EmitInputsAndOutputs(
+            StringBuilder sb,
+            List<GlslVertexInputBinding> vertexInputs,
+            List<GlslFragmentOutputBinding> fragmentOutputs)
+        {
+            if (_program.Stage == DxbcShaderStage.Vertex)
+            {
+                int location = 0;
+                var declaredRegs = new HashSet<uint>();
+                foreach (var inp in _program.Inputs)
+                {
+                    if (inp.SystemValue is DxbcSystemValue.VertexId or DxbcSystemValue.InstanceId
+                        || inp.SemanticName.Equals("SV_VertexID", StringComparison.OrdinalIgnoreCase)
+                        || inp.SemanticName.Equals("SV_InstanceID", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (!declaredRegs.Add(inp.Register)) continue;
+                    int compCount = MaskToHighestComponent(inp.Mask);
+                    string glslType = inp.ComponentType switch
+                    {
+                        DxbcComponentType.SInt32 => "ivec4",
+                        DxbcComponentType.UInt32 => "uvec4",
+                        _ => "vec4"
+                    };
+                    sb.AppendLine($"layout(location = {location}) in {glslType} vs_in_{inp.Register};");
+                    vertexInputs.Add(new GlslVertexInputBinding(location, inp.SemanticName, inp.SemanticIndex, inp.Register, compCount, inp.ComponentType));
+                    location++;
+                }
+
+                // Declare VS outputs matching outputInterface
+                if (_outputInterface != null)
+                {
+                    foreach (var slot in _outputInterface.VaryingSlots)
+                    {
+                        string flat = slot.Flat ? "flat " : "";
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}out vec4 {slot.GlslName};");
+                    }
+                    if (_emitLayerToVarying)
+                    {
+                        SynthesizedLayerLocation = _outputInterface.NextFreeLocation;
+                        sb.AppendLine($"layout(location = {SynthesizedLayerLocation}) flat out int dxbc_layer_out;");
+                    }
+                }
+            }
+            else if (_program.Stage == DxbcShaderStage.Pixel)
+            {
+                // Declare inputs coming from producerInterface
+                if (_producerInterface != null)
+                {
+                    var emittedLocations = new HashSet<int>();
+                    foreach (var inp in _program.Inputs)
+                    {
+                        if (StageInterfaceMap.IsPosition(inp) || inp.SystemValue == DxbcSystemValue.IsFrontFace
+                            || inp.SystemValue == DxbcSystemValue.PrimitiveId || inp.SystemValue == DxbcSystemValue.SampleIndex
+                            || inp.SemanticName.Equals("SV_IsFrontFace", StringComparison.OrdinalIgnoreCase)
+                            || inp.SemanticName.Equals("SV_PrimitiveID", StringComparison.OrdinalIgnoreCase)
+                            || inp.SemanticName.Equals("SV_SampleIndex", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var slot = FindProducerSlot(_producerInterface, inp);
+                        if (slot != null && emittedLocations.Add(slot.Location))
+                        {
+                            string interp = GetInterpolationQualifier(inp.Register, slot.Flat);
+                            sb.AppendLine($"layout(location = {slot.Location}) {interp}in vec4 {slot.GlslName};");
+                        }
+                    }
+                }
+
+                foreach (var (reg, targetIndex) in _psTargetRegs.OrderBy(p => p.Value))
+                {
+                    string outName = $"ps_out_{targetIndex}";
+                    sb.AppendLine($"layout(location = {targetIndex}) out vec4 {outName};");
+                    fragmentOutputs.Add(new GlslFragmentOutputBinding(targetIndex, outName));
+                }
+            }
+            else if (_program.Stage == DxbcShaderStage.Geometry)
+            {
+                if (_producerInterface != null)
+                {
+                    foreach (var slot in _producerInterface.VaryingSlots)
+                    {
+                        string flat = slot.Flat ? "flat " : "";
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+                    }
+                }
+                if (_outputInterface != null)
+                {
+                    foreach (var slot in _outputInterface.VaryingSlots)
+                    {
+                        string flat = slot.Flat ? "flat " : "";
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}out vec4 {slot.GlslName};");
+                    }
+                }
+            }
+            else if (_program.Stage == DxbcShaderStage.Hull)
+            {
+                if (_producerInterface != null)
+                {
+                    foreach (var slot in _producerInterface.VaryingSlots)
+                    {
+                        string flat = slot.Flat ? "flat " : "";
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+                    }
+                }
+                if (_outputInterface != null)
+                {
+                    foreach (var slot in _outputInterface.VaryingSlots)
+                    {
+                        string flat = slot.Flat ? "flat " : "";
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}out vec4 {slot.GlslName}[];");
+                    }
+                }
+                if (_outputPatchInterface != null)
+                {
+                    int baseLoc = _outputInterface?.NextFreeLocation ?? 0;
+                    foreach (var slot in _outputPatchInterface.VaryingSlots)
+                    {
+                        sb.AppendLine($"layout(location = {baseLoc + slot.Location}) patch out vec4 patch_out_{slot.Register};");
+                    }
+                }
+            }
+            else if (_program.Stage == DxbcShaderStage.Domain)
+            {
+                if (_producerInterface != null)
+                {
+                    foreach (var slot in _producerInterface.VaryingSlots)
+                    {
+                        string flat = slot.Flat ? "flat " : "";
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+                    }
+                }
+                if (_producerPatchInterface != null)
+                {
+                    int baseLoc = _producerInterface?.NextFreeLocation ?? 0;
+                    foreach (var slot in _producerPatchInterface.VaryingSlots)
+                    {
+                        sb.AppendLine($"layout(location = {baseLoc + slot.Location}) patch in vec4 patch_in_{slot.Register};");
+                    }
+                }
+                if (_outputInterface != null)
+                {
+                    foreach (var slot in _outputInterface.VaryingSlots)
+                    {
+                        string flat = slot.Flat ? "flat " : "";
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}out vec4 {slot.GlslName};");
+                    }
+                }
+            }
+        }
+
+        private string GetInterpolationQualifier(uint psReg, bool producerFlat)
+        {
+            if (_inputDeclsByReg.TryGetValue(psReg, out var decl))
+            {
+                return decl.Interpolation switch
+                {
+                    DxbcInterpolationMode.Constant => "flat ",
+                    DxbcInterpolationMode.LinearNoPerspective => "noperspective ",
+                    DxbcInterpolationMode.LinearCentroid => "centroid ",
+                    DxbcInterpolationMode.LinearNoPerspectiveCentroid => "noperspective centroid ",
+                    DxbcInterpolationMode.LinearSample => "sample ",
+                    DxbcInterpolationMode.LinearNoPerspectiveSample => "noperspective sample ",
+                    _ => producerFlat ? "flat " : ""
+                };
+            }
+            return producerFlat ? "flat " : "";
+        }
+
+        private void EmitTempsAndLocalVars(StringBuilder sb)
+        {
+            for (int i = 0; i < _program.TempRegisterCount; i++)
+            {
+                sb.AppendLine($"vec4 r{i} = vec4(0.0);");
+            }
+
+            foreach (var x in _program.IndexableTemps)
+            {
+                sb.AppendLine($"vec4 x{x.Index}[{Math.Max(1u, x.RegisterCount)}];");
+            }
+
+            // Local input registers v0..vN (for VS and PS)
+            if (_program.Stage is DxbcShaderStage.Vertex or DxbcShaderStage.Pixel)
+            {
+                var inputRegs = new SortedSet<uint>();
+                foreach (var inp in _program.Inputs) inputRegs.Add(inp.Register);
+                foreach (var decl in _program.InputDeclarations) inputRegs.Add(decl.Register);
+                foreach (uint reg in inputRegs)
+                {
+                    sb.AppendLine($"vec4 v{reg} = vec4(0.0);");
+                }
+            }
+
+            // Local output registers o0..oN
+            foreach (uint reg in _outputRegs.OrderBy(r => r))
+            {
+                sb.AppendLine($"vec4 o{reg} = vec4(0.0);");
+            }
+
+            if (_program.Stage == DxbcShaderStage.Hull)
+            {
+                foreach (uint reg in _patchOutputRegs.OrderBy(r => r))
+                {
+                    sb.AppendLine($"vec4 opc{reg} = vec4(0.0);");
+                }
+            }
+
+            if (_writesDepth)
+            {
+                sb.AppendLine("float dxbc_oDepth = 0.0;");
+            }
+        }
+
+        private void EmitStandardStageMain(StringBuilder sb)
+        {
+            sb.AppendLine("void dxbc_main() {");
+            _indent = 1;
+            EmitInputInitialization(sb);
+            EmitInstructionRange(sb, 0, _program.Instructions.Count);
+            sb.AppendLine("}");
+
+            sb.AppendLine("void main() {");
+            sb.AppendLine("    dxbc_main();");
+            if (_program.Stage != DxbcShaderStage.Geometry && _program.Stage != DxbcShaderStage.Compute)
+            {
+                EmitOutputEpilogue(sb, "    ");
+            }
+            sb.AppendLine("}");
+        }
+
+        private void EmitHullShaderMain(StringBuilder sb)
+        {
+            // Partition instructions into Control Point, Fork, and Join phases
+            int cpStart = -1, cpEnd = -1;
+            var forkPhases = new List<(int Start, int End)>();
+            var joinPhases = new List<(int Start, int End)>();
+
+            int currentPhase = 0; // 1=cp, 2=fork, 3=join
+            int phaseStart = 0;
+            for (int i = 0; i < _program.Instructions.Count; i++)
+            {
+                uint op = _program.Instructions[i].Opcode;
+                if (op is DxbcOpcode.HsDecls or DxbcOpcode.HsControlPointPhase or DxbcOpcode.HsForkPhase or DxbcOpcode.HsJoinPhase)
+                {
+                    ClosePhase(i);
+                    currentPhase = op switch
+                    {
+                        DxbcOpcode.HsControlPointPhase => 1,
+                        DxbcOpcode.HsForkPhase => 2,
+                        DxbcOpcode.HsJoinPhase => 3,
+                        _ => 0
+                    };
+                    phaseStart = i + 1;
+                }
+            }
+            ClosePhase(_program.Instructions.Count);
+
+            void ClosePhase(int end)
+            {
+                if (currentPhase == 1) { cpStart = phaseStart; cpEnd = end; }
+                else if (currentPhase == 2) forkPhases.Add((phaseStart, end));
+                else if (currentPhase == 3) joinPhases.Add((phaseStart, end));
+            }
+
+            if (cpStart >= 0)
+            {
+                sb.AppendLine("void dxbc_cp_phase() {");
+                _indent = 1;
+                EmitInstructionRange(sb, cpStart, cpEnd);
+                sb.AppendLine("}");
+            }
+
+            for (int f = 0; f < forkPhases.Count; f++)
+            {
+                sb.AppendLine($"void dxbc_fork_{f}() {{");
+                _indent = 1;
+                EmitInstructionRange(sb, forkPhases[f].Start, forkPhases[f].End);
+                sb.AppendLine("}");
+            }
+
+            for (int j = 0; j < joinPhases.Count; j++)
+            {
+                sb.AppendLine($"void dxbc_join_{j}() {{");
+                _indent = 1;
+                EmitInstructionRange(sb, joinPhases[j].Start, joinPhases[j].End);
+                sb.AppendLine("}");
+            }
+
+            sb.AppendLine("void main() {");
+            if (cpStart >= 0)
+            {
+                sb.AppendLine("    dxbc_cp_phase();");
+                if (_positionOutReg.HasValue)
+                {
+                    sb.AppendLine($"    gl_out[gl_InvocationID].gl_Position = o{_positionOutReg.Value};");
+                }
+                if (_outputInterface != null)
+                {
+                    foreach (var slot in _outputInterface.VaryingSlots)
+                    {
+                        sb.AppendLine($"    {slot.GlslName}[gl_InvocationID] = o{slot.Register};");
+                    }
+                }
+            }
+            else
+            {
+                // Implicit pass-through control points
+                sb.AppendLine("    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;");
+                if (_producerInterface != null && _outputInterface != null)
+                {
+                    foreach (var slot in _outputInterface.VaryingSlots)
+                    {
+                        if (_producerInterface.ByRegister.TryGetValue(slot.Register, out var src))
+                        {
+                            sb.AppendLine($"    {slot.GlslName}[gl_InvocationID] = {src.GlslName}_in[gl_InvocationID];");
+                        }
+                    }
+                }
+            }
+
+            sb.AppendLine("    barrier();");
+            sb.AppendLine("    if (gl_InvocationID == 0) {");
+            for (int f = 0; f < forkPhases.Count; f++) sb.AppendLine($"        dxbc_fork_{f}();");
+            for (int j = 0; j < joinPhases.Count; j++) sb.AppendLine($"        dxbc_join_{j}();");
+            foreach (var pc in _program.PatchConstants)
+            {
+                if (pc.SystemValue == DxbcSystemValue.FinalTriEdgeTessFactor || pc.SystemValue == DxbcSystemValue.FinalQuadEdgeTessFactor)
+                {
+                    string comp = CompChar(FirstMaskBit(pc.Mask));
+                    sb.AppendLine($"        gl_TessLevelOuter[{pc.SemanticIndex}] = opc{pc.Register}.{comp};");
+                }
+                else if (pc.SystemValue == DxbcSystemValue.FinalTriInsideTessFactor || pc.SystemValue == DxbcSystemValue.FinalQuadInsideTessFactor)
+                {
+                    string comp = CompChar(FirstMaskBit(pc.Mask));
+                    sb.AppendLine($"        gl_TessLevelInner[{pc.SemanticIndex}] = opc{pc.Register}.{comp};");
+                }
+                else if (_outputPatchInterface != null && _outputPatchInterface.ByRegister.ContainsKey(pc.Register))
+                {
+                    sb.AppendLine($"        patch_out_{pc.Register} = opc{pc.Register};");
+                }
+            }
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+        }
+
+        private void EmitInputInitialization(StringBuilder sb)
+        {
+            if (_program.Stage == DxbcShaderStage.Vertex)
+            {
+                foreach (var inp in _program.Inputs)
+                {
+                    if (inp.SystemValue == DxbcSystemValue.VertexId || inp.SemanticName.Equals("SV_VertexID", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sb.AppendLine($"    v{inp.Register}.x = uintBitsToFloat(uint(gl_VertexID));");
+                    }
+                    else if (inp.SystemValue == DxbcSystemValue.InstanceId || inp.SemanticName.Equals("SV_InstanceID", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sb.AppendLine($"    v{inp.Register}.x = uintBitsToFloat(uint(gl_InstanceID));");
+                    }
+                    else
+                    {
+                        string expr = inp.ComponentType switch
+                        {
+                            DxbcComponentType.SInt32 => $"intBitsToFloat(vs_in_{inp.Register})",
+                            DxbcComponentType.UInt32 => $"uintBitsToFloat(vs_in_{inp.Register})",
+                            _ => $"vs_in_{inp.Register}"
+                        };
+                        sb.AppendLine($"    v{inp.Register} = {expr};");
+                    }
+                }
+            }
+            else if (_program.Stage == DxbcShaderStage.Pixel)
+            {
+                foreach (var inp in _program.Inputs)
+                {
+                    if (StageInterfaceMap.IsPosition(inp))
+                    {
+                        sb.AppendLine($"    v{inp.Register} = gl_FragCoord;");
+                    }
+                    else if (inp.SystemValue == DxbcSystemValue.IsFrontFace || inp.SemanticName.Equals("SV_IsFrontFace", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sb.AppendLine($"    v{inp.Register}.x = uintBitsToFloat(gl_FrontFacing ? 0xFFFFFFFFu : 0u);");
+                    }
+                    else if (inp.SystemValue == DxbcSystemValue.PrimitiveId || inp.SemanticName.Equals("SV_PrimitiveID", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sb.AppendLine($"    v{inp.Register}.x = uintBitsToFloat(uint(gl_PrimitiveID));");
+                    }
+                    else if (inp.SystemValue == DxbcSystemValue.SampleIndex || inp.SemanticName.Equals("SV_SampleIndex", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sb.AppendLine($"    v{inp.Register}.x = uintBitsToFloat(uint(gl_SampleID));");
+                    }
+                    else if (_producerInterface != null)
+                    {
+                        var (slot, srcMask) = FindProducerSlotWithMask(_producerInterface, inp);
+                        if (slot != null)
+                        {
+                            string dstSwiz = MaskToSwizzle(inp.Mask);
+                            string srcSwiz = MaskToSwizzle(srcMask);
+                            if (srcSwiz.Length != dstSwiz.Length)
+                            {
+                                srcSwiz = srcSwiz.Length > dstSwiz.Length
+                                    ? srcSwiz[..dstSwiz.Length]
+                                    : srcSwiz.PadRight(dstSwiz.Length, srcSwiz[^1]);
+                            }
+                            if (dstSwiz.Length == 4 && srcSwiz == "xyzw")
+                            {
+                                sb.AppendLine($"    v{inp.Register} = {slot.GlslName};");
+                            }
+                            else if (dstSwiz.Length > 0)
+                            {
+                                sb.AppendLine($"    v{inp.Register}.{dstSwiz} = {slot.GlslName}.{srcSwiz};");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private void EmitOutputEpilogue(StringBuilder sb, string indent)
+        {
+            if (_program.Stage == DxbcShaderStage.Pixel)
+            {
+                foreach (var (reg, targetIdx) in _psTargetRegs.OrderBy(p => p.Value))
+                {
+                    sb.AppendLine($"{indent}ps_out_{targetIdx} = o{reg};");
+                }
+                if (_writesDepth)
+                {
+                    sb.AppendLine($"{indent}gl_FragDepth = dxbc_oDepth;");
+                }
+                return;
+            }
+
+            if (_positionOutReg.HasValue)
+            {
+                sb.AppendLine($"{indent}{{");
+                sb.AppendLine($"{indent}    vec4 dxbc_pos = o{_positionOutReg.Value};");
+                if (_applyClipTransform)
+                {
+                    if (_profile.FlipClipY)
+                    {
+                        sb.AppendLine($"{indent}    dxbc_pos.y = -dxbc_pos.y;");
+                    }
+                    if (!_profile.UseClipControlZeroToOne)
+                    {
+                        sb.AppendLine($"{indent}    dxbc_pos.z = dxbc_pos.z * 2.0 - dxbc_pos.w;");
+                    }
+                }
+                sb.AppendLine($"{indent}    gl_Position = dxbc_pos;");
+                sb.AppendLine($"{indent}}}");
+            }
+
+            if (_layerOutReg.HasValue)
+            {
+                if (_emitLayerToVarying)
+                {
+                    sb.AppendLine($"{indent}dxbc_layer_out = floatBitsToInt(o{_layerOutReg.Value}.x);");
+                }
+                else if (_profile.SupportsVertexLayerOutput || _program.Stage == DxbcShaderStage.Geometry)
+                {
+                    sb.AppendLine($"{indent}gl_Layer = floatBitsToInt(o{_layerOutReg.Value}.x);");
+                }
+            }
+            else if (_emitLayerToVarying)
+            {
+                sb.AppendLine($"{indent}dxbc_layer_out = 0;");
+            }
+
+            if (_clipDist0OutReg.HasValue)
+            {
+                sb.AppendLine($"{indent}gl_ClipDistance[0] = o{_clipDist0OutReg.Value}.x;");
+            }
+            if (_clipDist1OutReg.HasValue)
+            {
+                sb.AppendLine($"{indent}gl_ClipDistance[1] = o{_clipDist1OutReg.Value}.x;");
+            }
+
+            if (_outputInterface != null)
+            {
+                foreach (var slot in _outputInterface.VaryingSlots)
+                {
+                    sb.AppendLine($"{indent}{slot.GlslName} = o{slot.Register};");
+                }
+            }
+        }
+
+        private void EmitInstructionRange(StringBuilder sb, int start, int end)
+        {
+            for (int i = start; i < end; i++)
+            {
+                EmitInstruction(sb, _program.Instructions[i]);
+            }
+        }
+
+        private void EmitInstruction(StringBuilder sb, DxbcInstruction inst)
+        {
+            string ind = new(' ', _indent * 4);
+            var ops = inst.Operands;
+
+            switch (inst.Opcode)
+            {
+                case DxbcOpcode.Nop:
+                case DxbcOpcode.HsDecls:
+                case DxbcOpcode.HsControlPointPhase:
+                case DxbcOpcode.HsForkPhase:
+                case DxbcOpcode.HsJoinPhase:
+                    break;
+
+                case DxbcOpcode.Ret:
+                    sb.AppendLine($"{ind}return;");
+                    break;
+
+                case DxbcOpcode.RetC:
+                    sb.AppendLine($"{ind}if ({ConditionExpr(ops[0], inst.TestNonZero)}) {{ return; }}");
+                    break;
+
+                case DxbcOpcode.Discard:
+                    sb.AppendLine($"{ind}if ({ConditionExpr(ops[0], inst.TestNonZero)}) {{ discard; }}");
+                    break;
+
+                case DxbcOpcode.If:
+                    sb.AppendLine($"{ind}if ({ConditionExpr(ops[0], inst.TestNonZero)}) {{");
+                    _indent++;
+                    break;
+
+                case DxbcOpcode.Else:
+                    _indent = Math.Max(1, _indent - 1);
+                    sb.AppendLine($"{new(' ', _indent * 4)}}} else {{");
+                    _indent++;
+                    break;
+
+                case DxbcOpcode.EndIf:
+                    _indent = Math.Max(1, _indent - 1);
+                    sb.AppendLine($"{new(' ', _indent * 4)}}}");
+                    break;
+
+                case DxbcOpcode.Loop:
+                    sb.AppendLine($"{ind}while (true) {{");
+                    _indent++;
+                    break;
+
+                case DxbcOpcode.EndLoop:
+                    _indent = Math.Max(1, _indent - 1);
+                    sb.AppendLine($"{new(' ', _indent * 4)}}}");
+                    break;
+
+                case DxbcOpcode.Break:
+                    sb.AppendLine($"{ind}break;");
+                    break;
+
+                case DxbcOpcode.BreakC:
+                    sb.AppendLine($"{ind}if ({ConditionExpr(ops[0], inst.TestNonZero)}) {{ break; }}");
+                    break;
+
+                case DxbcOpcode.Continue:
+                    sb.AppendLine($"{ind}continue;");
+                    break;
+
+                case DxbcOpcode.ContinueC:
+                    sb.AppendLine($"{ind}if ({ConditionExpr(ops[0], inst.TestNonZero)}) {{ continue; }}");
+                    break;
+
+                case DxbcOpcode.Switch:
+                    sb.AppendLine($"{ind}switch ({ReadInt(ops[0], 1)}) {{");
+                    _indent++;
+                    break;
+
+                case DxbcOpcode.Case:
+                    sb.AppendLine($"{new(' ', Math.Max(1, _indent - 1) * 4)}case {ReadInt(ops[0], 1)}:");
+                    break;
+
+                case DxbcOpcode.Default:
+                    sb.AppendLine($"{new(' ', Math.Max(1, _indent - 1) * 4)}default:");
+                    break;
+
+                case DxbcOpcode.EndSwitch:
+                    _indent = Math.Max(1, _indent - 1);
+                    sb.AppendLine($"{new(' ', _indent * 4)}}}");
+                    break;
+
+                case DxbcOpcode.Emit:
+                case DxbcOpcode.EmitStream:
+                    EmitOutputEpilogue(sb, ind);
+                    sb.AppendLine($"{ind}EmitVertex();");
+                    break;
+
+                case DxbcOpcode.Cut:
+                case DxbcOpcode.CutStream:
+                    sb.AppendLine($"{ind}EndPrimitive();");
+                    break;
+
+                case DxbcOpcode.EmitThenCut:
+                case DxbcOpcode.EmitThenCutStream:
+                    EmitOutputEpilogue(sb, ind);
+                    sb.AppendLine($"{ind}EmitVertex();");
+                    sb.AppendLine($"{ind}EndPrimitive();");
+                    break;
+
+                // Float ALU
+                case DxbcOpcode.Mov:
+                    WriteFloat(sb, ind, ops[0], ReadFloat(ops[1], DestMask(ops[0])), inst.Saturate);
+                    break;
+
+                case DxbcOpcode.MovC:
+                {
+                    byte m = DestMask(ops[0]);
+                    int n = PopCount(m);
+                    string cond = ReadUInt(ops[1], m);
+                    string tVal = ReadFloat(ops[2], m);
+                    string fVal = ReadFloat(ops[3], m);
+                    string expr = n == 1
+                        ? $"(({cond} != 0u) ? {tVal} : {fVal})"
+                        : $"mix({fVal}, {tVal}, notEqual({cond}, uvec{n}(0u)))";
+                    WriteFloat(sb, ind, ops[0], expr, inst.Saturate);
+                    break;
+                }
+
+                case DxbcOpcode.Add:
+                    EmitBinaryFloat(sb, ind, ops, "+", inst.Saturate);
+                    break;
+                case DxbcOpcode.Mul:
+                    EmitBinaryFloat(sb, ind, ops, "*", inst.Saturate);
+                    break;
+                case DxbcOpcode.Div:
+                    EmitBinaryFloat(sb, ind, ops, "/", inst.Saturate);
+                    break;
+                case DxbcOpcode.Mad:
+                {
+                    byte m = DestMask(ops[0]);
+                    string expr = $"({ReadFloat(ops[1], m)} * {ReadFloat(ops[2], m)} + {ReadFloat(ops[3], m)})";
+                    WriteFloat(sb, ind, ops[0], expr, inst.Saturate);
+                    break;
+                }
+                case DxbcOpcode.Min:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteFloat(sb, ind, ops[0], $"min({ReadFloat(ops[1], m)}, {ReadFloat(ops[2], m)})", inst.Saturate);
+                    break;
+                }
+                case DxbcOpcode.Max:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteFloat(sb, ind, ops[0], $"max({ReadFloat(ops[1], m)}, {ReadFloat(ops[2], m)})", inst.Saturate);
+                    break;
+                }
+                case DxbcOpcode.Dp2:
+                    EmitDot(sb, ind, ops, 0x3, inst.Saturate);
+                    break;
+                case DxbcOpcode.Dp3:
+                    EmitDot(sb, ind, ops, 0x7, inst.Saturate);
+                    break;
+                case DxbcOpcode.Dp4:
+                    EmitDot(sb, ind, ops, 0xF, inst.Saturate);
+                    break;
+                case DxbcOpcode.Sqrt:
+                    EmitUnaryFloatFunc(sb, ind, ops, "sqrt", inst.Saturate);
+                    break;
+                case DxbcOpcode.Rsq:
+                    EmitUnaryFloatFunc(sb, ind, ops, "inversesqrt", inst.Saturate);
+                    break;
+                case DxbcOpcode.Rcp:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteFloat(sb, ind, ops[0], $"({FloatType(PopCount(m))}(1.0) / {ReadFloat(ops[1], m)})", inst.Saturate);
+                    break;
+                }
+                case DxbcOpcode.Exp:
+                    EmitUnaryFloatFunc(sb, ind, ops, "exp2", inst.Saturate);
+                    break;
+                case DxbcOpcode.Log:
+                    EmitUnaryFloatFunc(sb, ind, ops, "log2", inst.Saturate);
+                    break;
+                case DxbcOpcode.Frc:
+                    EmitUnaryFloatFunc(sb, ind, ops, "fract", inst.Saturate);
+                    break;
+                case DxbcOpcode.RoundNe:
+                    EmitUnaryFloatFunc(sb, ind, ops, "roundEven", inst.Saturate);
+                    break;
+                case DxbcOpcode.RoundNi:
+                    EmitUnaryFloatFunc(sb, ind, ops, "floor", inst.Saturate);
+                    break;
+                case DxbcOpcode.RoundPi:
+                    EmitUnaryFloatFunc(sb, ind, ops, "ceil", inst.Saturate);
+                    break;
+                case DxbcOpcode.RoundZ:
+                    EmitUnaryFloatFunc(sb, ind, ops, "trunc", inst.Saturate);
+                    break;
+                case DxbcOpcode.SinCos:
+                {
+                    if (ops[0].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[0]);
+                        WriteFloat(sb, ind, ops[0], $"sin({ReadFloat(ops[2], m)})", inst.Saturate);
+                    }
+                    if (ops[1].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[1]);
+                        WriteFloat(sb, ind, ops[1], $"cos({ReadFloat(ops[2], m)})", inst.Saturate);
+                    }
+                    break;
+                }
+                case DxbcOpcode.DerivRtx:
+                case DxbcOpcode.DerivRtxCoarse:
+                case DxbcOpcode.DerivRtxFine:
+                    EmitUnaryFloatFunc(sb, ind, ops, "dFdx", inst.Saturate);
+                    break;
+                case DxbcOpcode.DerivRty:
+                case DxbcOpcode.DerivRtyCoarse:
+                case DxbcOpcode.DerivRtyFine:
+                    EmitUnaryFloatFunc(sb, ind, ops, "dFdy", inst.Saturate);
+                    break;
+
+                // Float comparisons -> bitmask 0xFFFFFFFF / 0
+                case DxbcOpcode.Eq:
+                    EmitCompareFloat(sb, ind, ops, "==", "equal");
+                    break;
+                case DxbcOpcode.Ne:
+                    EmitCompareFloat(sb, ind, ops, "!=", "notEqual");
+                    break;
+                case DxbcOpcode.Lt:
+                    EmitCompareFloat(sb, ind, ops, "<", "lessThan");
+                    break;
+                case DxbcOpcode.Ge:
+                    EmitCompareFloat(sb, ind, ops, ">=", "greaterThanEqual");
+                    break;
+
+                // Conversions
+                case DxbcOpcode.FtoI:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"{IntType(PopCount(m))}({ReadFloat(ops[1], m)})");
+                    break;
+                }
+                case DxbcOpcode.FtoU:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"{UIntType(PopCount(m))}({ReadFloat(ops[1], m)})");
+                    break;
+                }
+                case DxbcOpcode.ItoF:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteFloat(sb, ind, ops[0], $"{FloatType(PopCount(m))}({ReadInt(ops[1], m)})", inst.Saturate);
+                    break;
+                }
+                case DxbcOpcode.UtoF:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteFloat(sb, ind, ops[0], $"{FloatType(PopCount(m))}({ReadUInt(ops[1], m)})", inst.Saturate);
+                    break;
+                }
+                case DxbcOpcode.F16toF32:
+                {
+                    byte m = DestMask(ops[0]);
+                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                        _profile.GlslVersion >= 420
+                            ? $"unpackHalf2x16({ReadUInt(ops[1], (byte)(1 << lane))}).x"
+                            : $"dxbc_f16tof32({ReadUInt(ops[1], (byte)(1 << lane))})",
+                        isFloat: true, saturate: inst.Saturate);
+                    break;
+                }
+                case DxbcOpcode.F32toF16:
+                {
+                    byte m = DestMask(ops[0]);
+                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                        _profile.GlslVersion >= 420
+                            ? $"packHalf2x16(vec2({ReadFloat(ops[1], (byte)(1 << lane))}, 0.0))"
+                            : $"dxbc_f32tof16({ReadFloat(ops[1], (byte)(1 << lane))})",
+                        isFloat: false, saturate: false);
+                    break;
+                }
+
+                // Integer & Bitwise ALU
+                case DxbcOpcode.IAdd:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"({ReadInt(ops[1], m)} + {ReadInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.INeg:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"(-{ReadInt(ops[1], m)})");
+                    break;
+                }
+                case DxbcOpcode.IMin:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"min({ReadInt(ops[1], m)}, {ReadInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.IMax:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"max({ReadInt(ops[1], m)}, {ReadInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.UMin:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"min({ReadUInt(ops[1], m)}, {ReadUInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.UMax:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"max({ReadUInt(ops[1], m)}, {ReadUInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.IMad:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"({ReadInt(ops[1], m)} * {ReadInt(ops[2], m)} + {ReadInt(ops[3], m)})");
+                    break;
+                }
+                case DxbcOpcode.UMad:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[1], m)} * {ReadUInt(ops[2], m)} + {ReadUInt(ops[3], m)})");
+                    break;
+                }
+                case DxbcOpcode.IMul:
+                {
+                    // dest0=hi (may be null), dest1=lo (may be null), src0, src1
+                    if (ops[0].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[0]);
+                        int n = PopCount(m);
+                        string hiVar = $"dxbc_imul_hi_{sb.Length}";
+                        string loVar = $"dxbc_imul_lo_{sb.Length}";
+                        sb.AppendLine($"{ind}{IntType(n)} {hiVar}, {loVar}; imulExtended({ReadInt(ops[2], m)}, {ReadInt(ops[3], m)}, {hiVar}, {loVar});");
+                        WriteInt(sb, ind, ops[0], hiVar);
+                        if (ops[1].Type != DxbcOperandType.Null)
+                        {
+                            WriteInt(sb, ind, ops[1], loVar);
+                        }
+                    }
+                    else if (ops[1].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[1]);
+                        WriteInt(sb, ind, ops[1], $"({ReadInt(ops[2], m)} * {ReadInt(ops[3], m)})");
+                    }
+                    break;
+                }
+                case DxbcOpcode.UMul:
+                {
+                    if (ops[0].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[0]);
+                        int n = PopCount(m);
+                        string hiVar = $"dxbc_umul_hi_{sb.Length}";
+                        string loVar = $"dxbc_umul_lo_{sb.Length}";
+                        sb.AppendLine($"{ind}{UIntType(n)} {hiVar}, {loVar}; umulExtended({ReadUInt(ops[2], m)}, {ReadUInt(ops[3], m)}, {hiVar}, {loVar});");
+                        WriteUInt(sb, ind, ops[0], hiVar);
+                        if (ops[1].Type != DxbcOperandType.Null)
+                        {
+                            WriteUInt(sb, ind, ops[1], loVar);
+                        }
+                    }
+                    else if (ops[1].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[1]);
+                        WriteUInt(sb, ind, ops[1], $"({ReadUInt(ops[2], m)} * {ReadUInt(ops[3], m)})");
+                    }
+                    break;
+                }
+                case DxbcOpcode.UDiv:
+                {
+                    // dest0=quot, dest1=rem, src0, src1
+                    if (ops[0].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[0]);
+                        WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[2], m)} / {ReadUInt(ops[3], m)})");
+                    }
+                    if (ops[1].Type != DxbcOperandType.Null)
+                    {
+                        byte m = DestMask(ops[1]);
+                        WriteUInt(sb, ind, ops[1], $"({ReadUInt(ops[2], m)} % {ReadUInt(ops[3], m)})");
+                    }
+                    break;
+                }
+                case DxbcOpcode.UAddC:
+                {
+                    if (ops[0].Type == DxbcOperandType.Null && ops[1].Type == DxbcOperandType.Null) break;
+                    byte m = ops[0].Type != DxbcOperandType.Null ? DestMask(ops[0]) : DestMask(ops[1]);
+                    int n = PopCount(m);
+                    string a = ReadUInt(ops[2], m);
+                    string b = ReadUInt(ops[3], m);
+                    string sumVar = $"dxbc_uaddc_{sb.Length}";
+                    sb.AppendLine($"{ind}{UIntType(n)} {sumVar} = {a} + {b};");
+                    if (ops[0].Type != DxbcOperandType.Null) WriteUInt(sb, ind, ops[0], sumVar);
+                    if (ops[1].Type != DxbcOperandType.Null)
+                    {
+                        string carry = n == 1 ? $"(({sumVar} < {a}) ? 1u : 0u)" : $"uvec{n}(lessThan({sumVar}, {a}))";
+                        WriteUInt(sb, ind, ops[1], carry);
+                    }
+                    break;
+                }
+                case DxbcOpcode.USubB:
+                {
+                    if (ops[0].Type == DxbcOperandType.Null && ops[1].Type == DxbcOperandType.Null) break;
+                    byte m = ops[0].Type != DxbcOperandType.Null ? DestMask(ops[0]) : DestMask(ops[1]);
+                    int n = PopCount(m);
+                    string a = ReadUInt(ops[2], m);
+                    string b = ReadUInt(ops[3], m);
+                    if (ops[0].Type != DxbcOperandType.Null) WriteUInt(sb, ind, ops[0], $"({a} - {b})");
+                    if (ops[1].Type != DxbcOperandType.Null)
+                    {
+                        string borrow = n == 1 ? $"(({a} < {b}) ? 1u : 0u)" : $"uvec{n}(lessThan({a}, {b}))";
+                        WriteUInt(sb, ind, ops[1], borrow);
+                    }
+                    break;
+                }
+                case DxbcOpcode.SwapC:
+                {
+                    byte m = DestMask(ops[0]);
+                    int n = PopCount(m);
+                    string c = ReadUInt(ops[2], m);
+                    string a = ReadFloat(ops[3], m);
+                    string b = ReadFloat(ops[4], m);
+                    string ta = $"dxbc_swapa_{sb.Length}";
+                    string tb = $"dxbc_swapb_{sb.Length}";
+                    sb.AppendLine($"{ind}{FloatType(n)} {ta} = {a}; {FloatType(n)} {tb} = {b};");
+                    string d0 = n == 1 ? $"(({c} != 0u) ? {tb} : {ta})" : $"mix({ta}, {tb}, notEqual({c}, uvec{n}(0u)))";
+                    string d1 = n == 1 ? $"(({c} != 0u) ? {ta} : {tb})" : $"mix({tb}, {ta}, notEqual({c}, uvec{n}(0u)))";
+                    WriteFloat(sb, ind, ops[0], d0, saturate: false);
+                    WriteFloat(sb, ind, ops[1], d1, saturate: false);
+                    break;
+                }
+                case DxbcOpcode.EvalCentroid:
+                case DxbcOpcode.EvalSampleIndex:
+                case DxbcOpcode.EvalSnapped:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteFloat(sb, ind, ops[0], ReadFloat(ops[1], m), saturate: false);
+                    break;
+                }
+                case DxbcOpcode.And:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[1], m)} & {ReadUInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.Or:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[1], m)} | {ReadUInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.Xor:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[1], m)} ^ {ReadUInt(ops[2], m)})");
+                    break;
+                }
+                case DxbcOpcode.Not:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"(~{ReadUInt(ops[1], m)})");
+                    break;
+                }
+                case DxbcOpcode.IShl:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[1], m)} << ({ReadUInt(ops[2], m)} & 31u))");
+                    break;
+                }
+                case DxbcOpcode.IShr:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"({ReadInt(ops[1], m)} >> ({ReadInt(ops[2], m)} & 31))");
+                    break;
+                }
+                case DxbcOpcode.UShr:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"({ReadUInt(ops[1], m)} >> ({ReadUInt(ops[2], m)} & 31u))");
+                    break;
+                }
+                case DxbcOpcode.IEq:
+                    EmitCompareInt(sb, ind, ops, "==", "equal", signed: true);
+                    break;
+                case DxbcOpcode.INe:
+                    EmitCompareInt(sb, ind, ops, "!=", "notEqual", signed: true);
+                    break;
+                case DxbcOpcode.ILt:
+                    EmitCompareInt(sb, ind, ops, "<", "lessThan", signed: true);
+                    break;
+                case DxbcOpcode.IGe:
+                    EmitCompareInt(sb, ind, ops, ">=", "greaterThanEqual", signed: true);
+                    break;
+                case DxbcOpcode.ULt:
+                    EmitCompareInt(sb, ind, ops, "<", "lessThan", signed: false);
+                    break;
+                case DxbcOpcode.UGe:
+                    EmitCompareInt(sb, ind, ops, ">=", "greaterThanEqual", signed: false);
+                    break;
+                case DxbcOpcode.CountBits:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"bitCount({ReadUInt(ops[1], m)})");
+                    break;
+                }
+                case DxbcOpcode.FirstBitHi:
+                {
+                    byte m = DestMask(ops[0]);
+                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    {
+                        string v = ReadUInt(ops[1], (byte)(1 << lane));
+                        return $"(({v} == 0u) ? 0xFFFFFFFFu : uint(31 - findMSB({v})))";
+                    }, isFloat: false, saturate: false);
+                    break;
+                }
+                case DxbcOpcode.FirstBitLo:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteInt(sb, ind, ops[0], $"findLSB({ReadUInt(ops[1], m)})");
+                    break;
+                }
+                case DxbcOpcode.FirstBitSHi:
+                {
+                    byte m = DestMask(ops[0]);
+                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    {
+                        string v = ReadInt(ops[1], (byte)(1 << lane));
+                        return $"((findMSB({v}) < 0) ? 0xFFFFFFFFu : uint(31 - findMSB({v})))";
+                    }, isFloat: false, saturate: false);
+                    break;
+                }
+                case DxbcOpcode.BfRev:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], $"bitfieldReverse({ReadUInt(ops[1], m)})");
+                    break;
+                }
+                case DxbcOpcode.UBfe:
+                {
+                    byte m = DestMask(ops[0]);
+                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    {
+                        byte lm = (byte)(1 << lane);
+                        return $"bitfieldExtract({ReadUInt(ops[3], lm)}, int({ReadUInt(ops[2], lm)} & 31u), int({ReadUInt(ops[1], lm)} & 31u))";
+                    }, isFloat: false, saturate: false);
+                    break;
+                }
+                case DxbcOpcode.IBfe:
+                {
+                    byte m = DestMask(ops[0]);
+                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    {
+                        byte lm = (byte)(1 << lane);
+                        return $"uint(bitfieldExtract({ReadInt(ops[3], lm)}, int({ReadUInt(ops[2], lm)} & 31u), int({ReadUInt(ops[1], lm)} & 31u)))";
+                    }, isFloat: false, saturate: false);
+                    break;
+                }
+                case DxbcOpcode.Bfi:
+                {
+                    byte m = DestMask(ops[0]);
+                    EmitPerComponent(sb, ind, ops[0], m, lane =>
+                    {
+                        byte lm = (byte)(1 << lane);
+                        return $"bitfieldInsert({ReadUInt(ops[4], lm)}, {ReadUInt(ops[3], lm)}, int({ReadUInt(ops[2], lm)} & 31u), int({ReadUInt(ops[1], lm)} & 31u))";
+                    }, isFloat: false, saturate: false);
+                    break;
+                }
+
+                // Texture sampling & loads
+                case DxbcOpcode.Sample:
+                case DxbcOpcode.SampleL:
+                case DxbcOpcode.SampleB:
+                case DxbcOpcode.SampleD:
+                case DxbcOpcode.SampleC:
+                case DxbcOpcode.SampleCLz:
+                    EmitSample(sb, ind, inst);
+                    break;
+
+                case DxbcOpcode.Gather4:
+                case DxbcOpcode.Gather4C:
+                case DxbcOpcode.Gather4Po:
+                case DxbcOpcode.Gather4PoC:
+                    EmitGather(sb, ind, inst);
+                    break;
+
+                case DxbcOpcode.Ld:
+                case DxbcOpcode.LdMs:
+                    EmitTexelFetch(sb, ind, inst);
+                    break;
+
+                case DxbcOpcode.ResInfo:
+                    EmitResInfo(sb, ind, inst);
+                    break;
+
+                case DxbcOpcode.SampleInfo:
+                {
+                    byte m = DestMask(ops[0]);
+                    bool asUint = (inst.Controls & 3u) == 2u;
+                    string expr = asUint ? "uvec4(1u, 0u, 0u, 0u)" : "vec4(1.0, 0.0, 0.0, 0.0)";
+                    if (asUint) WriteUInt(sb, ind, ops[0], ApplyMask(expr, m));
+                    else WriteFloat(sb, ind, ops[0], ApplyMask(expr, m), saturate: false);
+                    break;
+                }
+
+                case DxbcOpcode.Lod:
+                {
+                    var binding = EnsureCombinedSampler(GetSlot(ops[2]), GetSlot(ops[3]), isShadow: false);
+                    int coordCount = CoordCount(binding.Dimension);
+                    string coord = ReadFloat(ops[1], (byte)((1 << coordCount) - 1));
+                    string lodExpr = $"vec4(textureQueryLod({binding.GlslUniformName}, {coord}), 0.0, 0.0)";
+                    WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(lodExpr, ops[2], DestMask(ops[0])), saturate: false);
+                    break;
+                }
+
+                // Structured, Raw, UAV, TGSM, Atomics, Sync
+                case DxbcOpcode.LdStructured:
+                    EmitLoadStructured(sb, ind, ops);
+                    break;
+                case DxbcOpcode.StoreStructured:
+                    EmitStoreStructured(sb, ind, ops);
+                    break;
+                case DxbcOpcode.LdRaw:
+                    EmitLoadRaw(sb, ind, ops);
+                    break;
+                case DxbcOpcode.StoreRaw:
+                    EmitStoreRaw(sb, ind, ops);
+                    break;
+                case DxbcOpcode.LdUavTyped:
+                    EmitLoadUavTyped(sb, ind, ops);
+                    break;
+                case DxbcOpcode.StoreUavTyped:
+                    EmitStoreUavTyped(sb, ind, ops);
+                    break;
+                case DxbcOpcode.Sync:
+                    EmitSync(sb, ind, inst.Controls);
+                    break;
+
+                case DxbcOpcode.AtomicIAdd:
+                case DxbcOpcode.AtomicAnd:
+                case DxbcOpcode.AtomicOr:
+                case DxbcOpcode.AtomicXor:
+                case DxbcOpcode.AtomicIMin:
+                case DxbcOpcode.AtomicIMax:
+                case DxbcOpcode.AtomicUMin:
+                case DxbcOpcode.AtomicUMax:
+                case DxbcOpcode.AtomicCmpStore:
+                case DxbcOpcode.ImmAtomicIAdd:
+                case DxbcOpcode.ImmAtomicAnd:
+                case DxbcOpcode.ImmAtomicOr:
+                case DxbcOpcode.ImmAtomicXor:
+                case DxbcOpcode.ImmAtomicExch:
+                case DxbcOpcode.ImmAtomicCmpExch:
+                case DxbcOpcode.ImmAtomicIMin:
+                case DxbcOpcode.ImmAtomicIMax:
+                case DxbcOpcode.ImmAtomicUMin:
+                case DxbcOpcode.ImmAtomicUMax:
+                case DxbcOpcode.ImmAtomicAlloc:
+                case DxbcOpcode.ImmAtomicConsume:
+                    EmitAtomic(sb, ind, inst);
+                    break;
+
+                case DxbcOpcode.BufInfo:
+                {
+                    byte m = DestMask(ops[0]);
+                    WriteUInt(sb, ind, ops[0], ApplyMask("uvec4(0u)", m));
+                    break;
+                }
+
+                default:
+                    throw new NotSupportedException($"Unsupported DXBC opcode {inst.Opcode} in {_program.Stage} stage.");
+            }
+        }
+
+        private void EmitSample(StringBuilder sb, string ind, DxbcInstruction inst)
+        {
+            var ops = inst.Operands;
+            bool isShadow = inst.Opcode is DxbcOpcode.SampleC or DxbcOpcode.SampleCLz;
+            int tSlot = GetSlot(ops[2]);
+            int sSlot = GetSlot(ops[3]);
+            var binding = EnsureCombinedSampler(tSlot, sSlot, isShadow);
+            int coordCount = CoordCount(binding.Dimension);
+            string coord = ReadFloat(ops[1], (byte)((1 << coordCount) - 1));
+            bool canOffset = inst.HasTexOffset && binding.Dimension is not (DxbcResourceDimension.TextureCube or DxbcResourceDimension.TextureCubeArray);
+            string offsetArg = OffsetExpr(binding.Dimension, inst.TexOffsetU, inst.TexOffsetV, inst.TexOffsetW);
+
+            string call;
+            switch (inst.Opcode)
+            {
+                case DxbcOpcode.Sample:
+                    call = canOffset
+                        ? $"textureOffset({binding.GlslUniformName}, {coord}, {offsetArg})"
+                        : $"texture({binding.GlslUniformName}, {coord})";
+                    break;
+                case DxbcOpcode.SampleL:
+                {
+                    string lod = ReadFloat(ops[4], 1);
+                    call = canOffset
+                        ? $"textureLodOffset({binding.GlslUniformName}, {coord}, {lod}, {offsetArg})"
+                        : $"textureLod({binding.GlslUniformName}, {coord}, {lod})";
+                    break;
+                }
+                case DxbcOpcode.SampleB:
+                {
+                    string bias = ReadFloat(ops[4], 1);
+                    call = canOffset
+                        ? $"textureOffset({binding.GlslUniformName}, {coord}, {offsetArg}, {bias})"
+                        : $"texture({binding.GlslUniformName}, {coord}, {bias})";
+                    break;
+                }
+                case DxbcOpcode.SampleD:
+                {
+                    int gradCount = GradCount(binding.Dimension);
+                    byte gm = (byte)((1 << gradCount) - 1);
+                    string ddx = ReadFloat(ops[4], gm);
+                    string ddy = ReadFloat(ops[5], gm);
+                    call = canOffset
+                        ? $"textureGradOffset({binding.GlslUniformName}, {coord}, {ddx}, {ddy}, {offsetArg})"
+                        : $"textureGrad({binding.GlslUniformName}, {coord}, {ddx}, {ddy})";
+                    break;
+                }
+                case DxbcOpcode.SampleC:
+                case DxbcOpcode.SampleCLz:
+                {
+                    string cmp = ReadFloat(ops[4], 1);
+                    string shadowCoord = coordCount switch
+                    {
+                        1 => $"vec3({coord}, 0.0, {cmp})",
+                        2 => $"vec3({coord}, {cmp})",
+                        3 => $"vec4({coord}, {cmp})",
+                        _ => $"vec3({coord}, {cmp})"
+                    };
+                    if (inst.Opcode == DxbcOpcode.SampleCLz && binding.Dimension == DxbcResourceDimension.Texture2D)
+                    {
+                        call = canOffset
+                            ? $"vec4(textureLodOffset({binding.GlslUniformName}, {shadowCoord}, 0.0, {offsetArg}))"
+                            : $"vec4(textureLod({binding.GlslUniformName}, {shadowCoord}, 0.0))";
+                    }
+                    else
+                    {
+                        call = canOffset
+                            ? $"vec4(textureOffset({binding.GlslUniformName}, {shadowCoord}, {offsetArg}))"
+                            : $"vec4(texture({binding.GlslUniformName}, {shadowCoord}))";
+                    }
+                    break;
+                }
+                default:
+                    throw new NotSupportedException($"Unexpected sample opcode {inst.Opcode}.");
+            }
+
+            if (binding.ReturnType == DxbcReturnType.SInt)
+            {
+                call = $"intBitsToFloat({call})";
+            }
+            else if (binding.ReturnType == DxbcReturnType.UInt)
+            {
+                call = $"uintBitsToFloat({call})";
+            }
+
+            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), saturate: false);
+        }
+
+        private void EmitGather(StringBuilder sb, string ind, DxbcInstruction inst)
+        {
+            var ops = inst.Operands;
+            bool isPo = inst.Opcode is DxbcOpcode.Gather4Po or DxbcOpcode.Gather4PoC;
+            bool isShadow = inst.Opcode is DxbcOpcode.Gather4C or DxbcOpcode.Gather4PoC;
+            int tIdx = isPo ? 3 : 2;
+            int sIdx = tIdx + 1;
+            var binding = EnsureCombinedSampler(GetSlot(ops[tIdx]), GetSlot(ops[sIdx]), isShadow);
+            int coordCount = CoordCount(binding.Dimension);
+            string coord = ReadFloat(ops[1], (byte)((1 << coordCount) - 1));
+            int comp = ops[sIdx].SwizzleX;
+
+            string call;
+            if (isShadow)
+            {
+                string cmp = ReadFloat(ops[sIdx + 1], 1);
+                call = isPo
+                    ? $"textureGatherOffset({binding.GlslUniformName}, {coord}, {cmp}, {ReadInt(ops[2], 0x3)})"
+                    : inst.HasTexOffset
+                        ? $"textureGatherOffset({binding.GlslUniformName}, {coord}, {cmp}, {OffsetExpr(binding.Dimension, inst.TexOffsetU, inst.TexOffsetV, inst.TexOffsetW)})"
+                        : $"textureGather({binding.GlslUniformName}, {coord}, {cmp})";
+            }
+            else
+            {
+                call = isPo
+                    ? $"textureGatherOffset({binding.GlslUniformName}, {coord}, {ReadInt(ops[2], 0x3)}, {comp})"
+                    : inst.HasTexOffset
+                        ? $"textureGatherOffset({binding.GlslUniformName}, {coord}, {OffsetExpr(binding.Dimension, inst.TexOffsetU, inst.TexOffsetV, inst.TexOffsetW)}, {comp})"
+                        : $"textureGather({binding.GlslUniformName}, {coord}, {comp})";
+            }
+
+            if (binding.ReturnType == DxbcReturnType.SInt) call = $"intBitsToFloat({call})";
+            else if (binding.ReturnType == DxbcReturnType.UInt) call = $"uintBitsToFloat({call})";
+
+            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[tIdx], DestMask(ops[0])), saturate: false);
+        }
+
+        private void EmitTexelFetch(StringBuilder sb, string ind, DxbcInstruction inst)
+        {
+            var ops = inst.Operands;
+            var binding = EnsureCombinedSampler(GetSlot(ops[2]), -1, isShadow: false);
+            string addr4 = ReadInt(ops[1], 0xF);
+            string call;
+
+            if (inst.Opcode == DxbcOpcode.LdMs)
+            {
+                string sampleIdx = ReadInt(ops[3], 1);
+                string coord = binding.Dimension == DxbcResourceDimension.Texture2DMultisampleArray
+                    ? $"({addr4}).xyz" : $"({addr4}).xy";
+                call = $"texelFetch({binding.GlslUniformName}, {coord}, {sampleIdx})";
+            }
+            else
+            {
+                string coord = binding.Dimension switch
+                {
+                    DxbcResourceDimension.Texture1D => $"({addr4}).x",
+                    DxbcResourceDimension.Texture2D or DxbcResourceDimension.Texture1DArray => $"({addr4}).xy",
+                    DxbcResourceDimension.Texture3D or DxbcResourceDimension.Texture2DArray => $"({addr4}).xyz",
+                    _ => $"({addr4}).xy"
+                };
+                string lod = $"({addr4}).w";
+                if (inst.HasTexOffset)
+                {
+                    string off = OffsetExpr(binding.Dimension, inst.TexOffsetU, inst.TexOffsetV, inst.TexOffsetW);
+                    call = $"texelFetchOffset({binding.GlslUniformName}, {coord}, {lod}, {off})";
+                }
+                else
+                {
+                    call = $"texelFetch({binding.GlslUniformName}, {coord}, {lod})";
+                }
+            }
+
+            if (binding.ReturnType == DxbcReturnType.SInt) call = $"intBitsToFloat({call})";
+            else if (binding.ReturnType == DxbcReturnType.UInt) call = $"uintBitsToFloat({call})";
+
+            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), saturate: false);
+        }
+
+        private void EmitResInfo(StringBuilder sb, string ind, DxbcInstruction inst)
+        {
+            var ops = inst.Operands;
+            var binding = EnsureCombinedSampler(GetSlot(ops[2]), -1, isShadow: false);
+            string mip = ReadInt(ops[1], 1);
+            string levelsExpr = _profile.SupportsTextureQueryLevels
+                ? $"textureQueryLevels({binding.GlslUniformName})" : "1";
+            string sizeVec = binding.Dimension switch
+            {
+                DxbcResourceDimension.Texture1D => $"ivec4(textureSize({binding.GlslUniformName}, {mip}), 0, 0, {levelsExpr})",
+                DxbcResourceDimension.Texture2D or DxbcResourceDimension.TextureCube => $"ivec4(textureSize({binding.GlslUniformName}, {mip}), 0, {levelsExpr})",
+                DxbcResourceDimension.Texture2DMultisample => $"ivec4(textureSize({binding.GlslUniformName}), 0, 1)",
+                DxbcResourceDimension.Texture3D or DxbcResourceDimension.Texture2DArray => $"ivec4(textureSize({binding.GlslUniformName}, {mip}), {levelsExpr})",
+                DxbcResourceDimension.Texture2DMultisampleArray => $"ivec4(textureSize({binding.GlslUniformName}), 1)",
+                _ => $"ivec4(textureSize({binding.GlslUniformName}, {mip}), 0, {levelsExpr})"
+            };
+
+            uint mode = inst.Controls & 3u;
+            byte m = DestMask(ops[0]);
+            if (mode == 2u) // uint
+            {
+                WriteUInt(sb, ind, ops[0], ApplyResourceSwizzle($"uvec4({sizeVec})", ops[2], m));
+            }
+            else if (mode == 1u) // rcpFloat
+            {
+                string rcp = $"(vec4(1.0) / max(vec4({sizeVec}), vec4(1.0)))";
+                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(rcp, ops[2], m), saturate: false);
+            }
+            else
+            {
+                WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle($"vec4({sizeVec})", ops[2], m), saturate: false);
+            }
+        }
+
+        private void EmitLoadStructured(StringBuilder sb, string ind, DxbcOperand[] ops)
+        {
+            // ld_structured dest, srcAddress (elemIdx), srcByteOffset, srcResource (t# or u# or g#)
+            var resOp = ops[3];
+            string elemIdx = ReadUInt(ops[1], 1);
+            string byteOff = ReadUInt(ops[2], 1);
+            byte destMask = DestMask(ops[0]);
+
+            if (resOp.Type == DxbcOperandType.ThreadGroupSharedMemory)
+            {
+                int gSlot = GetSlot(resOp);
+                uint strideWords = Math.Max(1u, _tgsmsBySlot[gSlot].Stride / 4u);
+                string baseIdx = $"({elemIdx} * {strideWords}u + ({byteOff} >> 2u))";
+                EmitPerComponent(sb, ind, ops[0], destMask, lane =>
+                {
+                    int srcComp = SwizzleLane(resOp, lane);
+                    return $"g{gSlot}[{baseIdx} + {srcComp}u]";
+                }, isFloat: false, saturate: false);
+                return;
+            }
+
+            bool isUav = resOp.Type == DxbcOperandType.UnorderedAccessView;
+            int slot = GetSlot(resOp);
+            var binding = _stageStorageBuffers[(slot, isUav)];
+            uint strideU = Math.Max(1u, binding.ElementStride / 4u);
+            string wordBase = $"({elemIdx} * {strideU}u + ({byteOff} >> 2u))";
+
+            EmitPerComponent(sb, ind, ops[0], destMask, lane =>
+            {
+                int srcComp = SwizzleLane(resOp, lane);
+                return binding.UsesTextureBuffer
+                    ? $"texelFetch({binding.GlslName}, int({wordBase} + {srcComp}u)).r"
+                    : $"{binding.GlslName}.data[{wordBase} + {srcComp}u]";
+            }, isFloat: false, saturate: false);
+        }
+
+        private void EmitStoreStructured(StringBuilder sb, string ind, DxbcOperand[] ops)
+        {
+            // store_structured dest (u# or g#), elemIdx, byteOff, src
+            var dstOp = ops[0];
+            string elemIdx = ReadUInt(ops[1], 1);
+            string byteOff = ReadUInt(ops[2], 1);
+            byte mask = dstOp.WriteMask == 0 ? (byte)0xF : dstOp.WriteMask;
+
+            if (dstOp.Type == DxbcOperandType.ThreadGroupSharedMemory)
+            {
+                int gSlot = GetSlot(dstOp);
+                uint strideWords = Math.Max(1u, _tgsmsBySlot[gSlot].Stride / 4u);
+                string baseIdx = $"({elemIdx} * {strideWords}u + ({byteOff} >> 2u))";
+                int outOff = 0;
+                for (int lane = 0; lane < 4; lane++)
+                {
+                    if ((mask & (1 << lane)) == 0) continue;
+                    sb.AppendLine($"{ind}g{gSlot}[{baseIdx} + {outOff}u] = {ReadUInt(ops[3], (byte)(1 << lane))};");
+                    outOff++;
+                }
+                return;
+            }
+
+            int slot = GetSlot(dstOp);
+            var binding = _stageStorageBuffers[(slot, true)];
+            uint strideU = Math.Max(1u, binding.ElementStride / 4u);
+            string wordBase = $"({elemIdx} * {strideU}u + ({byteOff} >> 2u))";
+            int compOff = 0;
+            for (int lane = 0; lane < 4; lane++)
+            {
+                if ((mask & (1 << lane)) == 0) continue;
+                sb.AppendLine($"{ind}{binding.GlslName}.data[{wordBase} + {compOff}u] = {ReadUInt(ops[3], (byte)(1 << lane))};");
+                compOff++;
+            }
+        }
+
+        private void EmitLoadRaw(StringBuilder sb, string ind, DxbcOperand[] ops)
+        {
+            // ld_raw dest, byteOff, res (t#/u#/g#)
+            var resOp = ops[2];
+            string byteOff = ReadUInt(ops[1], 1);
+            byte destMask = DestMask(ops[0]);
+            string wordBase = $"({byteOff} >> 2u)";
+
+            if (resOp.Type == DxbcOperandType.ThreadGroupSharedMemory)
+            {
+                int gSlot = GetSlot(resOp);
+                EmitPerComponent(sb, ind, ops[0], destMask, lane =>
+                    $"g{gSlot}[{wordBase} + {SwizzleLane(resOp, lane)}u]", isFloat: false, saturate: false);
+                return;
+            }
+
+            bool isUav = resOp.Type == DxbcOperandType.UnorderedAccessView;
+            var binding = _stageStorageBuffers[(GetSlot(resOp), isUav)];
+            EmitPerComponent(sb, ind, ops[0], destMask, lane =>
+                binding.UsesTextureBuffer
+                    ? $"texelFetch({binding.GlslName}, int({wordBase} + {SwizzleLane(resOp, lane)}u)).r"
+                    : $"{binding.GlslName}.data[{wordBase} + {SwizzleLane(resOp, lane)}u]",
+                isFloat: false, saturate: false);
+        }
+
+        private void EmitStoreRaw(StringBuilder sb, string ind, DxbcOperand[] ops)
+        {
+            var dstOp = ops[0];
+            string wordBase = $"({ReadUInt(ops[1], 1)} >> 2u)";
+            byte mask = dstOp.WriteMask == 0 ? (byte)0xF : dstOp.WriteMask;
+
+            if (dstOp.Type == DxbcOperandType.ThreadGroupSharedMemory)
+            {
+                int gSlot = GetSlot(dstOp);
+                int c = 0;
+                for (int lane = 0; lane < 4; lane++)
+                {
+                    if ((mask & (1 << lane)) == 0) continue;
+                    sb.AppendLine($"{ind}g{gSlot}[{wordBase} + {c}u] = {ReadUInt(ops[2], (byte)(1 << lane))};");
+                    c++;
+                }
+                return;
+            }
+
+            var binding = _stageStorageBuffers[(GetSlot(dstOp), true)];
+            int off = 0;
+            for (int lane = 0; lane < 4; lane++)
+            {
+                if ((mask & (1 << lane)) == 0) continue;
+                sb.AppendLine($"{ind}{binding.GlslName}.data[{wordBase} + {off}u] = {ReadUInt(ops[2], (byte)(1 << lane))};");
+                off++;
+            }
+        }
+
+        private void EmitLoadUavTyped(StringBuilder sb, string ind, DxbcOperand[] ops)
+        {
+            var img = _stageImages[GetSlot(ops[2])];
+            string coord = img.Dimension switch
+            {
+                DxbcResourceDimension.Texture1D => ReadInt(ops[1], 1),
+                DxbcResourceDimension.Texture2DArray or DxbcResourceDimension.Texture3D => ReadInt(ops[1], 0x7),
+                _ => ReadInt(ops[1], 0x3)
+            };
+            string call = $"imageLoad({img.GlslName}, {coord})";
+            if (img.ReturnType == DxbcReturnType.SInt) call = $"intBitsToFloat({call})";
+            else if (img.ReturnType == DxbcReturnType.UInt) call = $"uintBitsToFloat({call})";
+            WriteFloat(sb, ind, ops[0], ApplyResourceSwizzle(call, ops[2], DestMask(ops[0])), saturate: false);
+        }
+
+        private void EmitStoreUavTyped(StringBuilder sb, string ind, DxbcOperand[] ops)
+        {
+            var img = _stageImages[GetSlot(ops[0])];
+            string coord = img.Dimension switch
+            {
+                DxbcResourceDimension.Texture1D => ReadInt(ops[1], 1),
+                DxbcResourceDimension.Texture2DArray or DxbcResourceDimension.Texture3D => ReadInt(ops[1], 0x7),
+                _ => ReadInt(ops[1], 0x3)
+            };
+            string val = img.ReturnType switch
+            {
+                DxbcReturnType.SInt => ReadInt(ops[2], 0xF),
+                DxbcReturnType.UInt => ReadUInt(ops[2], 0xF),
+                _ => ReadFloat(ops[2], 0xF)
+            };
+            sb.AppendLine($"{ind}imageStore({img.GlslName}, {coord}, {val});");
+        }
+
+        private void EmitSync(StringBuilder sb, string ind, uint controls)
+        {
+            if ((controls & 2u) != 0) sb.AppendLine($"{ind}memoryBarrierShared();");
+            if ((controls & 12u) != 0)
+            {
+                sb.AppendLine($"{ind}memoryBarrierBuffer();");
+                sb.AppendLine($"{ind}memoryBarrierImage();");
+            }
+            if ((controls & 1u) != 0) sb.AppendLine($"{ind}barrier();");
+        }
+
+        private void EmitAtomic(StringBuilder sb, string ind, DxbcInstruction inst)
+        {
+            var ops = inst.Operands;
+            if (inst.Opcode is DxbcOpcode.ImmAtomicAlloc or DxbcOpcode.ImmAtomicConsume)
+            {
+                var binding = _stageStorageBuffers[(GetSlot(ops[1]), true)];
+                string expr = inst.Opcode == DxbcOpcode.ImmAtomicAlloc
+                    ? $"atomicAdd({binding.GlslName}_cnt.count, 1u)"
+                    : $"(atomicAdd({binding.GlslName}_cnt.count, 0xFFFFFFFFu) - 1u)";
+                WriteUInt(sb, ind, ops[0], expr);
+                return;
+            }
+
+            bool isImm = inst.Opcode >= DxbcOpcode.ImmAtomicIAdd;
+            int targetIdx = isImm ? 1 : 0;
+            var targetOp = ops[targetIdx];
+            var addrOp = ops[targetIdx + 1];
+
+            if (inst.Opcode is DxbcOpcode.AtomicIMin or DxbcOpcode.ImmAtomicIMin or DxbcOpcode.AtomicIMax or DxbcOpcode.ImmAtomicIMax)
+            {
+                // TGSM and SSBO backing arrays are uint[]; perform signed min/max via an atomicCompSwap CAS loop
+                // so GLSL does not dispatch the unsigned atomicMin/atomicMax overload.
+                var (arrayExpr, indexExpr) = BuildAtomicTargetParts(targetOp, addrOp);
+                string cmpFunc = inst.Opcode is DxbcOpcode.AtomicIMin or DxbcOpcode.ImmAtomicIMin ? "min" : "max";
+                string valExpr = ReadUInt(ops[targetIdx + 2], 1);
+                string innerInd = ind + "    ";
+                sb.AppendLine($"{ind}{{");
+                sb.AppendLine($"{innerInd}uint dxbc_a_idx = {indexExpr};");
+                sb.AppendLine($"{innerInd}int dxbc_a_val = int({valExpr});");
+                sb.AppendLine($"{innerInd}uint dxbc_a_old = {arrayExpr}[dxbc_a_idx];");
+                sb.AppendLine($"{innerInd}while (true) {{");
+                sb.AppendLine($"{innerInd}    uint dxbc_a_new = uint({cmpFunc}(int(dxbc_a_old), dxbc_a_val));");
+                sb.AppendLine($"{innerInd}    uint dxbc_a_prev = atomicCompSwap({arrayExpr}[dxbc_a_idx], dxbc_a_old, dxbc_a_new);");
+                sb.AppendLine($"{innerInd}    if (dxbc_a_prev == dxbc_a_old) break;");
+                sb.AppendLine($"{innerInd}    dxbc_a_old = dxbc_a_prev;");
+                sb.AppendLine($"{innerInd}}}");
+                if (isImm && ops[0].Type != DxbcOperandType.Null)
+                {
+                    WriteUInt(sb, innerInd, ops[0], "dxbc_a_old");
+                }
+                sb.AppendLine($"{ind}}}");
+                return;
+            }
+
+            string targetRef = BuildAtomicTargetRef(targetOp, addrOp);
+
+            string func = inst.Opcode switch
+            {
+                DxbcOpcode.AtomicIAdd or DxbcOpcode.ImmAtomicIAdd => "atomicAdd",
+                DxbcOpcode.AtomicAnd or DxbcOpcode.ImmAtomicAnd => "atomicAnd",
+                DxbcOpcode.AtomicOr or DxbcOpcode.ImmAtomicOr => "atomicOr",
+                DxbcOpcode.AtomicXor or DxbcOpcode.ImmAtomicXor => "atomicXor",
+                DxbcOpcode.AtomicUMin or DxbcOpcode.ImmAtomicUMin => "atomicMin",
+                DxbcOpcode.AtomicUMax or DxbcOpcode.ImmAtomicUMax => "atomicMax",
+                DxbcOpcode.ImmAtomicExch => "atomicExchange",
+                DxbcOpcode.AtomicCmpStore or DxbcOpcode.ImmAtomicCmpExch => "atomicCompSwap",
+                _ => throw new NotSupportedException($"Unsupported atomic opcode {inst.Opcode}.")
+            };
+
+            string call;
+            if (func == "atomicCompSwap")
+            {
+                call = $"atomicCompSwap({targetRef}, {ReadUInt(ops[targetIdx + 2], 1)}, {ReadUInt(ops[targetIdx + 3], 1)})";
+            }
+            else
+            {
+                call = $"{func}({targetRef}, {ReadUInt(ops[targetIdx + 2], 1)})";
+            }
+
+            if (isImm && ops[0].Type != DxbcOperandType.Null)
+            {
+                WriteUInt(sb, ind, ops[0], call);
+            }
+            else
+            {
+                sb.AppendLine($"{ind}{call};");
+            }
+        }
+
+        private string BuildAtomicTargetRef(DxbcOperand targetOp, DxbcOperand addrOp)
+        {
+            var (arrayExpr, indexExpr) = BuildAtomicTargetParts(targetOp, addrOp);
+            return $"{arrayExpr}[{indexExpr}]";
+        }
+
+        private (string ArrayExpr, string IndexExpr) BuildAtomicTargetParts(DxbcOperand targetOp, DxbcOperand addrOp)
+        {
+            if (targetOp.Type == DxbcOperandType.ThreadGroupSharedMemory)
+            {
+                int gSlot = GetSlot(targetOp);
+                var g = _tgsmsBySlot[gSlot];
+                if (g.IsStructured)
+                {
+                    uint sw = Math.Max(1u, g.Stride / 4u);
+                    return ($"g{gSlot}", $"{ReadUInt(addrOp, 1)} * {sw}u + ({ReadUInt(addrOp, 2)} >> 2u)");
+                }
+                return ($"g{gSlot}", $"{ReadUInt(addrOp, 1)} >> 2u");
+            }
+
+            var binding = _stageStorageBuffers[(GetSlot(targetOp), true)];
+            var uavDecl = _uavsBySlot[binding.DxbcSlot];
+            if (uavDecl.Dimension == DxbcResourceDimension.StructuredBuffer)
+            {
+                uint sw = Math.Max(1u, binding.ElementStride / 4u);
+                return ($"{binding.GlslName}.data", $"{ReadUInt(addrOp, 1)} * {sw}u + ({ReadUInt(addrOp, 2)} >> 2u)");
+            }
+            return ($"{binding.GlslName}.data", $"{ReadUInt(addrOp, 1)} >> 2u");
+        }
+
+        private void EmitBinaryFloat(StringBuilder sb, string ind, DxbcOperand[] ops, string opSym, bool saturate)
+        {
+            byte m = DestMask(ops[0]);
+            WriteFloat(sb, ind, ops[0], $"({ReadFloat(ops[1], m)} {opSym} {ReadFloat(ops[2], m)})", saturate);
+        }
+
+        private void EmitUnaryFloatFunc(StringBuilder sb, string ind, DxbcOperand[] ops, string func, bool saturate)
+        {
+            byte m = DestMask(ops[0]);
+            WriteFloat(sb, ind, ops[0], $"{func}({ReadFloat(ops[1], m)})", saturate);
+        }
+
+        private void EmitDot(StringBuilder sb, string ind, DxbcOperand[] ops, byte srcMask, bool saturate)
+        {
+            byte dm = DestMask(ops[0]);
+            int n = PopCount(dm);
+            string dot = $"dot({ReadFloat(ops[1], srcMask)}, {ReadFloat(ops[2], srcMask)})";
+            string expr = n == 1 ? dot : $"vec{n}({dot})";
+            WriteFloat(sb, ind, ops[0], expr, saturate);
+        }
+
+        private void EmitCompareFloat(StringBuilder sb, string ind, DxbcOperand[] ops, string scalarOp, string vecFunc)
+        {
+            byte m = DestMask(ops[0]);
+            int n = PopCount(m);
+            string a = ReadFloat(ops[1], m);
+            string b = ReadFloat(ops[2], m);
+            string expr = n == 1
+                ? $"(({a} {scalarOp} {b}) ? 0xFFFFFFFFu : 0u)"
+                : $"(uvec{n}({vecFunc}({a}, {b})) * 0xFFFFFFFFu)";
+            WriteUInt(sb, ind, ops[0], expr);
+        }
+
+        private void EmitCompareInt(StringBuilder sb, string ind, DxbcOperand[] ops, string scalarOp, string vecFunc, bool signed)
+        {
+            byte m = DestMask(ops[0]);
+            int n = PopCount(m);
+            string a = signed ? ReadInt(ops[1], m) : ReadUInt(ops[1], m);
+            string b = signed ? ReadInt(ops[2], m) : ReadUInt(ops[2], m);
+            string expr = n == 1
+                ? $"(({a} {scalarOp} {b}) ? 0xFFFFFFFFu : 0u)"
+                : $"(uvec{n}({vecFunc}({a}, {b})) * 0xFFFFFFFFu)";
+            WriteUInt(sb, ind, ops[0], expr);
+        }
+
+        private void EmitPerComponent(StringBuilder sb, string ind, DxbcOperand dst, byte mask, Func<int, string> laneExpr, bool isFloat, bool saturate)
+        {
+            for (int lane = 0; lane < 4; lane++)
+            {
+                if ((mask & (1 << lane)) == 0) continue;
+                byte singleMask = (byte)(1 << lane);
+                string expr = laneExpr(lane);
+                if (isFloat) WriteFloat(sb, ind, dst with { WriteMask = singleMask }, expr, saturate);
+                else WriteUInt(sb, ind, dst with { WriteMask = singleMask }, expr);
+            }
+        }
+
+        private string ConditionExpr(DxbcOperand op, bool testNonZero)
+        {
+            string u = ReadUInt(op, 1);
+            return testNonZero ? $"({u} != 0u)" : $"({u} == 0u)";
+        }
+
+        private void WriteFloat(StringBuilder sb, string ind, DxbcOperand dst, string expr, bool saturate)
+        {
+            if (dst.Type == DxbcOperandType.Null) return;
+            if (saturate)
+            {
+                expr = $"clamp({expr}, 0.0, 1.0)";
+            }
+
+            if (dst.Type is DxbcOperandType.OutputDepth or DxbcOperandType.OutputDepthGreaterEqual or DxbcOperandType.OutputDepthLessEqual)
+            {
+                sb.AppendLine($"{ind}dxbc_oDepth = {expr};");
+                return;
+            }
+
+            string lhs = FormatDest(dst, out string maskSwizzle);
+            sb.AppendLine(maskSwizzle.Length == 4 ? $"{ind}{lhs} = {expr};" : $"{ind}{lhs}.{maskSwizzle} = {expr};");
+        }
+
+        private void WriteInt(StringBuilder sb, string ind, DxbcOperand dst, string expr)
+        {
+            if (dst.Type == DxbcOperandType.Null) return;
+            WriteFloat(sb, ind, dst, $"intBitsToFloat({expr})", saturate: false);
+        }
+
+        private void WriteUInt(StringBuilder sb, string ind, DxbcOperand dst, string expr)
+        {
+            if (dst.Type == DxbcOperandType.Null) return;
+            WriteFloat(sb, ind, dst, $"uintBitsToFloat({expr})", saturate: false);
+        }
+
+        private string FormatDest(DxbcOperand dst, out string maskSwizzle)
+        {
+            byte m = DestMask(dst);
+            maskSwizzle = MaskToSwizzle(m);
+            return dst.Type switch
+            {
+                DxbcOperandType.Temp => $"r{dst.Indices[0].Immediate}",
+                DxbcOperandType.IndexableTemp => $"x{dst.Indices[0].Immediate}[{FormatIndex(dst.Indices[1])}]",
+                DxbcOperandType.Output => _program.Stage == DxbcShaderStage.Hull && _patchOutputRegs.Contains(dst.Indices[0].Immediate) && !_outputRegs.Contains(dst.Indices[0].Immediate)
+                    ? $"opc{dst.Indices[0].Immediate}" : $"o{dst.Indices[0].Immediate}",
+                DxbcOperandType.OutputControlPoint => $"o{dst.Indices[1].Immediate}",
+                _ => throw new NotSupportedException($"Unsupported DXBC destination operand {dst.Type}.")
+            };
+        }
+
+        private string ReadFloat(DxbcOperand op, byte laneMask)
+        {
+            int count = PopCount(laneMask);
+            string baseExpr;
+
+            if (op.Type == DxbcOperandType.Immediate32)
+            {
+                baseExpr = FormatImmediateFloat(op, laneMask);
+            }
+            else if (IsNativeUintOperand(op.Type))
+            {
+                baseExpr = $"uintBitsToFloat({ReadRawUintVector(op, laneMask)})";
+            }
+            else
+            {
+                string vec4 = FormatFloat4Source(op);
+                string swiz = BuildSourceSwizzle(op, laneMask);
+                baseExpr = swiz.Length == 4 && swiz == "xyzw" ? vec4 : $"{vec4}.{swiz}";
+            }
+
+            if (op.Absolute) baseExpr = $"abs({baseExpr})";
+            if (op.Negate) baseExpr = $"(-({baseExpr}))";
+            return baseExpr;
+        }
+
+        private string ReadInt(DxbcOperand op, byte laneMask)
+        {
+            if (op.Type == DxbcOperandType.Immediate32)
+            {
+                return FormatImmediateInt(op, laneMask, op.Negate, op.Absolute);
+            }
+
+            string expr = IsNativeUintOperand(op.Type)
+                ? $"{IntType(PopCount(laneMask))}({ReadRawUintVector(op, laneMask)})"
+                : $"floatBitsToInt({ReadFloatNoMod(op, laneMask)})";
+            if (op.Absolute) expr = $"abs({expr})";
+            if (op.Negate) expr = $"(-({expr}))";
+            return expr;
+        }
+
+        private string ReadUInt(DxbcOperand op, byte laneMask)
+        {
+            if (op.Type == DxbcOperandType.Immediate32)
+            {
+                return FormatImmediateUInt(op, laneMask);
+            }
+
+            return IsNativeUintOperand(op.Type)
+                ? ReadRawUintVector(op, laneMask)
+                : $"floatBitsToUint({ReadFloatNoMod(op, laneMask)})";
+        }
+
+        private string ReadFloatNoMod(DxbcOperand op, byte laneMask)
+        {
+            string vec4 = FormatFloat4Source(op);
+            string swiz = BuildSourceSwizzle(op, laneMask);
+            return swiz == "xyzw" ? vec4 : $"{vec4}.{swiz}";
+        }
+
+        private string FormatFloat4Source(DxbcOperand op) => op.Type switch
+        {
+            DxbcOperandType.Temp => $"r{op.Indices[0].Immediate}",
+            DxbcOperandType.IndexableTemp => $"x{op.Indices[0].Immediate}[{FormatIndex(op.Indices[1])}]",
+            DxbcOperandType.ConstantBuffer => $"{_stageUbos[(int)op.Indices[0].Immediate].GlslBlockName}_buf.data[{FormatIndex(op.Indices[1])}]",
+            DxbcOperandType.ImmediateConstantBuffer => $"dxbc_icb[{FormatIndex(op.Indices[0])}]",
+            DxbcOperandType.Input => FormatInputSource(op),
+            DxbcOperandType.InputControlPoint => FormatIndexedInputSource(op),
+            DxbcOperandType.InputPatchConstant => FormatPatchConstantInput(op),
+            DxbcOperandType.InputDomainPoint => "vec4(gl_TessCoord, 0.0)",
+            DxbcOperandType.Output => $"o{op.Indices[0].Immediate}",
+            _ => throw new NotSupportedException($"Unsupported DXBC float source operand {op.Type}.")
+        };
+
+        private string FormatInputSource(DxbcOperand op)
+        {
+            if (_program.Stage == DxbcShaderStage.Geometry && op.Indices.Length >= 2)
+            {
+                return FormatIndexedInputSource(op);
+            }
+            uint reg = op.Indices.Length > 0 ? op.Indices[0].Immediate : 0;
+            return $"v{reg}";
+        }
+
+        private string FormatIndexedInputSource(DxbcOperand op)
+        {
+            string vIdx = FormatIndex(op.Indices[0]);
+            uint reg = op.Indices[1].Immediate;
+            if (_producerInterface != null)
+            {
+                if (_producerInterface.PositionRegister == reg)
+                {
+                    return $"gl_in[{vIdx}].gl_Position";
+                }
+                if (_producerInterface.ByRegister.TryGetValue(reg, out var slot))
+                {
+                    return $"{slot.GlslName}_in[{vIdx}]";
+                }
+            }
+            return "vec4(0.0)";
+        }
+
+        private string FormatPatchConstantInput(DxbcOperand op)
+        {
+            uint reg = op.Indices[0].Immediate;
+            if (_producerPatchInterface != null && _producerPatchInterface.ByRegister.ContainsKey(reg))
+            {
+                return $"patch_in_{reg}";
+            }
+            return "vec4(0.0)";
+        }
+
+        private static bool IsNativeUintOperand(DxbcOperandType type) => type is
+            DxbcOperandType.InputThreadId or DxbcOperandType.InputThreadGroupId or DxbcOperandType.InputThreadIdInGroup
+            or DxbcOperandType.InputThreadIdInGroupFlattened or DxbcOperandType.OutputControlPointId
+            or DxbcOperandType.InputPrimitiveId or DxbcOperandType.InputGsInstanceId
+            or DxbcOperandType.InputForkInstanceId or DxbcOperandType.InputJoinInstanceId
+            or DxbcOperandType.InputCoverageMask;
+
+        private string ReadRawUintVector(DxbcOperand op, byte laneMask)
+        {
+            string vec4 = op.Type switch
+            {
+                DxbcOperandType.InputThreadId => "uvec4(gl_GlobalInvocationID, 0u)",
+                DxbcOperandType.InputThreadGroupId => "uvec4(gl_WorkGroupID, 0u)",
+                DxbcOperandType.InputThreadIdInGroup => "uvec4(gl_LocalInvocationID, 0u)",
+                DxbcOperandType.InputThreadIdInGroupFlattened => "uvec4(gl_LocalInvocationIndex)",
+                DxbcOperandType.OutputControlPointId => "uvec4(uint(gl_InvocationID))",
+                DxbcOperandType.InputPrimitiveId => "uvec4(uint(gl_PrimitiveID))",
+                DxbcOperandType.InputGsInstanceId => "uvec4(uint(gl_InvocationID))",
+                DxbcOperandType.InputForkInstanceId or DxbcOperandType.InputJoinInstanceId => "uvec4(0u)",
+                DxbcOperandType.InputCoverageMask => "uvec4(uint(gl_SampleMaskIn[0]))",
+                _ => "uvec4(0u)"
+            };
+            string swiz = BuildSourceSwizzle(op, laneMask);
+            return swiz == "xyzw" ? vec4 : $"{vec4}.{swiz}";
+        }
+
+        private string FormatIndex(DxbcOperandIndex idx)
+        {
+            if (!idx.IsRelative || idx.Relative == null)
+            {
+                return idx.Immediate.ToString(CultureInfo.InvariantCulture);
+            }
+
+            string rel = ReadInt(idx.Relative, 1);
+            return idx.Immediate == 0 ? rel : $"({rel} + {(int)idx.Immediate})";
+        }
+
+        private static string FormatImmediateFloat(DxbcOperand op, byte laneMask)
+        {
+            int n = PopCount(laneMask);
+            if (n == 1)
+            {
+                int lane = FirstMaskBit(laneMask);
+                uint bits = op.ImmediateValues.Length == 1 ? op.ImmediateValues[0] : op.ImmediateValues[Math.Min(lane, op.ImmediateValues.Length - 1)];
+                return FormatFloatBits(bits);
+            }
+
+            var sb = new StringBuilder();
+            sb.Append($"vec{n}(");
+            bool first = true;
+            for (int lane = 0; lane < 4; lane++)
+            {
+                if ((laneMask & (1 << lane)) == 0) continue;
+                if (!first) sb.Append(", ");
+                first = false;
+                uint bits = op.ImmediateValues.Length == 1 ? op.ImmediateValues[0] : op.ImmediateValues[Math.Min(lane, op.ImmediateValues.Length - 1)];
+                sb.Append(FormatFloatBits(bits));
+            }
+            sb.Append(')');
+            return sb.ToString();
+        }
+
+        private static string FormatImmediateInt(DxbcOperand op, byte laneMask, bool neg, bool abs)
+        {
+            int n = PopCount(laneMask);
+            if (n == 1)
+            {
+                int lane = FirstMaskBit(laneMask);
+                uint bits = op.ImmediateValues.Length == 1 ? op.ImmediateValues[0] : op.ImmediateValues[Math.Min(lane, op.ImmediateValues.Length - 1)];
+                int val = unchecked((int)bits);
+                if (abs && val != int.MinValue) val = Math.Abs(val);
+                if (neg) val = unchecked(-val);
+                return val == int.MinValue ? "(-2147483647 - 1)" : val.ToString(CultureInfo.InvariantCulture);
+            }
+
+            var sb = new StringBuilder();
+            sb.Append($"ivec{n}(");
+            bool first = true;
+            for (int lane = 0; lane < 4; lane++)
+            {
+                if ((laneMask & (1 << lane)) == 0) continue;
+                if (!first) sb.Append(", ");
+                first = false;
+                uint bits = op.ImmediateValues.Length == 1 ? op.ImmediateValues[0] : op.ImmediateValues[Math.Min(lane, op.ImmediateValues.Length - 1)];
+                int val = unchecked((int)bits);
+                if (abs && val != int.MinValue) val = Math.Abs(val);
+                if (neg) val = unchecked(-val);
+                sb.Append(val == int.MinValue ? "(-2147483647 - 1)" : val.ToString(CultureInfo.InvariantCulture));
+            }
+            sb.Append(')');
+            return sb.ToString();
+        }
+
+        private static string FormatImmediateUInt(DxbcOperand op, byte laneMask)
+        {
+            int n = PopCount(laneMask);
+            if (n == 1)
+            {
+                int lane = FirstMaskBit(laneMask);
+                uint bits = op.ImmediateValues.Length == 1 ? op.ImmediateValues[0] : op.ImmediateValues[Math.Min(lane, op.ImmediateValues.Length - 1)];
+                return $"0x{bits:X}u";
+            }
+
+            var sb = new StringBuilder();
+            sb.Append($"uvec{n}(");
+            bool first = true;
+            for (int lane = 0; lane < 4; lane++)
+            {
+                if ((laneMask & (1 << lane)) == 0) continue;
+                if (!first) sb.Append(", ");
+                first = false;
+                uint bits = op.ImmediateValues.Length == 1 ? op.ImmediateValues[0] : op.ImmediateValues[Math.Min(lane, op.ImmediateValues.Length - 1)];
+                sb.Append($"0x{bits:X}u");
+            }
+            sb.Append(')');
+            return sb.ToString();
+        }
+
+        private static string FormatFloatBits(uint bits)
+        {
+            if (bits == 0u) return "0.0";
+            if (bits == 0x80000000u) return "-0.0";
+            float f = BitConverter.UInt32BitsToSingle(bits);
+            uint exp = (bits >> 23) & 0xFFu;
+            if (!float.IsFinite(f) || exp == 0u)
+            {
+                return $"uintBitsToFloat(0x{bits:X}u)";
+            }
+
+            string s = f.ToString("G9", CultureInfo.InvariantCulture);
+            if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e'))
+            {
+                s += ".0";
+            }
+            return s;
+        }
+
+        private static string BuildSourceSwizzle(DxbcOperand op, byte laneMask)
+        {
+            var sb = new StringBuilder(4);
+            for (int lane = 0; lane < 4; lane++)
+            {
+                if ((laneMask & (1 << lane)) == 0) continue;
+                int srcComp = SwizzleLane(op, lane);
+                sb.Append(CompChar(srcComp));
+            }
+            return sb.ToString();
+        }
+
+        private static int SwizzleLane(DxbcOperand op, int lane)
+        {
+            if (op.ComponentCount == 1) return 0;
+            return op.SelectionMode switch
+            {
+                DxbcOperandSelectionMode.Swizzle => lane switch { 0 => op.SwizzleX, 1 => op.SwizzleY, 2 => op.SwizzleZ, _ => op.SwizzleW },
+                DxbcOperandSelectionMode.Select1 => op.SwizzleX,
+                _ => lane
+            };
+        }
+
+        private static string ApplyResourceSwizzle(string expr, DxbcOperand resOp, byte destMask)
+        {
+            string swiz = BuildSourceSwizzle(resOp, destMask);
+            return swiz == "xyzw" ? expr : $"({expr}).{swiz}";
+        }
+
+        private static string ApplyMask(string expr, byte destMask)
+        {
+            string swiz = MaskToSwizzle(destMask);
+            return swiz == "xyzw" ? expr : $"({expr}).{swiz}";
+        }
+
+        private static VaryingSlot? FindProducerSlot(StageInterfaceMap producer, DxbcSignatureElement input) =>
+            FindProducerSlotWithMask(producer, input).Slot;
+
+        private static (VaryingSlot? Slot, byte SourceMask) FindProducerSlotWithMask(StageInterfaceMap producer, DxbcSignatureElement input)
+        {
+            var key = (input.SemanticName.ToUpperInvariant(), input.SemanticIndex);
+            if (producer.BySemantic.TryGetValue(key, out var matches) && matches.Count > 0)
+            {
+                return (matches[0].Slot, matches[0].Element.Mask);
+            }
+            if (producer.ByRegister.TryGetValue(input.Register, out var byReg))
+            {
+                return (byReg, input.Mask);
+            }
+            return (null, input.Mask);
+        }
+
+        private static int GetSlot(DxbcOperand op) => op.Indices.Length > 0 ? (int)op.Indices[0].Immediate : 0;
+
+        private static byte DestMask(DxbcOperand dst) => dst.ComponentCount == 1 ? (byte)1 : (dst.WriteMask == 0 ? (byte)0xF : dst.WriteMask);
+
+        private static int PopCount(byte mask) => System.Numerics.BitOperations.PopCount(mask);
+
+        private static int FirstMaskBit(byte mask)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                if ((mask & (1 << i)) != 0) return i;
+            }
+            return 0;
+        }
+
+        private static int MaskToHighestComponent(byte mask)
+        {
+            for (int i = 3; i >= 0; i--)
+            {
+                if ((mask & (1 << i)) != 0) return i + 1;
+            }
+            return 4;
+        }
+
+        private static string MaskToSwizzle(byte mask)
+        {
+            var sb = new StringBuilder(4);
+            if ((mask & 1) != 0) sb.Append('x');
+            if ((mask & 2) != 0) sb.Append('y');
+            if ((mask & 4) != 0) sb.Append('z');
+            if ((mask & 8) != 0) sb.Append('w');
+            return sb.Length == 0 ? "xyzw" : sb.ToString();
+        }
+
+        private static string CompChar(int c) => c switch { 0 => "x", 1 => "y", 2 => "z", _ => "w" };
+        private static string FloatType(int n) => n == 1 ? "float" : $"vec{n}";
+        private static string IntType(int n) => n == 1 ? "int" : $"ivec{n}";
+        private static string UIntType(int n) => n == 1 ? "uint" : $"uvec{n}";
+
+        private static int CoordCount(DxbcResourceDimension dim) => dim switch
+        {
+            DxbcResourceDimension.Texture1D => 1,
+            DxbcResourceDimension.Texture2D or DxbcResourceDimension.Texture1DArray or DxbcResourceDimension.Texture2DMultisample => 2,
+            DxbcResourceDimension.Texture3D or DxbcResourceDimension.TextureCube or DxbcResourceDimension.Texture2DArray or DxbcResourceDimension.Texture2DMultisampleArray => 3,
+            DxbcResourceDimension.TextureCubeArray => 4,
+            _ => 2
+        };
+
+        private static int GradCount(DxbcResourceDimension dim) => dim switch
+        {
+            DxbcResourceDimension.Texture1D or DxbcResourceDimension.Texture1DArray => 1,
+            DxbcResourceDimension.Texture3D or DxbcResourceDimension.TextureCube or DxbcResourceDimension.TextureCubeArray => 3,
+            _ => 2
+        };
+
+        private static string OffsetExpr(DxbcResourceDimension dim, int u, int v, int w) => dim switch
+        {
+            DxbcResourceDimension.Texture1D or DxbcResourceDimension.Texture1DArray => u.ToString(CultureInfo.InvariantCulture),
+            DxbcResourceDimension.Texture3D => $"ivec3({u}, {v}, {w})",
+            _ => $"ivec2({u}, {v})"
+        };
+    }
+}

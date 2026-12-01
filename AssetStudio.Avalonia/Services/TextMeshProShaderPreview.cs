@@ -50,7 +50,7 @@ internal static class TextMeshProShaderPreview
                 pixels[offset + 3] = (byte)MathF.Round(255 * Math.Clamp(coverage, 0, 1));
             }
         }
-        return new ShaderPreviewTexture(size, size, 1, 28, 4, false, pixels, 1, 1, 1, 0);
+        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0);
 
         static float Distance(NumericsVector2 point, NumericsVector2 start, NumericsVector2 end)
         {

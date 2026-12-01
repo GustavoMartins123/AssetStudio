@@ -679,9 +679,15 @@ namespace AssetStudio.Tests
                 () => null,
                 isWindowsOverride: false,
                 isLinuxOverride: true);
-            Assert.Equal(new[] { "System audio player" }, linuxFactories.Select(f => f.Name));
+            Assert.Equal(new[] { "Native PCM", "FFmpeg", "System audio player" }, linuxFactories.Select(f => f.Name));
             Assert.True(linuxFactories[0].CanHandle(wavMedia));
+            Assert.False(linuxFactories[0].CanHandle(mp3Media));
             Assert.False(linuxFactories[0].CanHandle(fsbMedia));
+            Assert.True(linuxFactories[1].CanHandle(wavMedia));
+            Assert.True(linuxFactories[1].CanHandle(mp3Media));
+            Assert.False(linuxFactories[1].CanHandle(fsbMedia));
+            Assert.True(linuxFactories[2].CanHandle(wavMedia));
+            Assert.False(linuxFactories[2].CanHandle(fsbMedia));
 
             var macFactories = AudioPlaybackService.CreateDefaultFactories(
                 () => throw new NotSupportedException(),
@@ -689,10 +695,13 @@ namespace AssetStudio.Tests
                 () => null,
                 isWindowsOverride: false,
                 isLinuxOverride: false);
-            Assert.Equal(new[] { "FFmpeg" }, macFactories.Select(f => f.Name));
+            Assert.Equal(new[] { "Native PCM", "FFmpeg" }, macFactories.Select(f => f.Name));
             Assert.True(macFactories[0].CanHandle(wavMedia));
-            Assert.True(macFactories[0].CanHandle(mp3Media));
+            Assert.False(macFactories[0].CanHandle(mp3Media));
             Assert.False(macFactories[0].CanHandle(fsbMedia));
+            Assert.True(macFactories[1].CanHandle(wavMedia));
+            Assert.True(macFactories[1].CanHandle(mp3Media));
+            Assert.False(macFactories[1].CanHandle(fsbMedia));
         }
 
         [Fact]

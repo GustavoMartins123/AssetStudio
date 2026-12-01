@@ -20,17 +20,23 @@ namespace AssetStudio
         public virtual IReadOnlyList<string> DefaultKeywords => [];
         public abstract IReadOnlyList<ShaderPreviewSubShader> SubShaders { get; }
 
-        public static bool SupportsVersion(int[] version) => version is [5, 3, ..] || SupportsSerializedVersion(version);
+        public static bool SupportsVersion(int[] version) =>
+            version is not null && (IsLegacyVersion(version) || SupportsSerializedVersion(version));
+
+        private static bool IsLegacyVersion(int[] version) =>
+            version is [5, 3 or 4, ..];
 
         private static bool SupportsSerializedVersion(int[] version) =>
-            version is [2017, 4, ..] or [2018, 2, ..] or [2019, 3, ..] or [2020, 3, ..] or [6000, 3, ..] or [7000, 0, 0, ..];
+            version is [5, >= 5, ..]
+            or [>= 2017 and <= 2023, ..]
+            or [>= 6000 and <= 7999, ..];
 
         public static ShaderPreviewReader Read(Shader shader)
         {
             ArgumentNullException.ThrowIfNull(shader);
             return shader.version switch
             {
-                [5, 3, ..] => LegacyShaderPreview.Read(shader),
+                _ when IsLegacyVersion(shader.version) => LegacyShaderPreview.Read(shader),
                 _ when SupportsSerializedVersion(shader.version) => new SerializedShaderPreview(shader),
                 _ => throw new NotSupportedException($"Unsupported Unity version {string.Join(".", shader.version)} for Direct3D 11 shader preview.")
             };
@@ -64,7 +70,7 @@ namespace AssetStudio
             _ => throw new ArgumentOutOfRangeException(nameof(stage))
         };
 
-        protected static void ReadProgramChannels(BinaryReader reader)
+        protected internal static void ReadProgramChannels(BinaryReader reader)
         {
             reader.ReadUInt32(); // Source-channel mask.
             int channelCount = ReadCount(reader, 32);
@@ -75,11 +81,11 @@ namespace AssetStudio
             }
         }
 
-        protected static ShaderPreviewParameter ReadProgramParameter(BinaryReader reader) =>
+        protected internal static ShaderPreviewParameter ReadProgramParameter(BinaryReader reader) =>
             new(ReadString(reader), reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32(),
                 reader.ReadInt32() != 0, reader.ReadInt32(), reader.ReadInt32());
 
-        protected static int ReadCount(BinaryReader reader, int maximum)
+        protected internal static int ReadCount(BinaryReader reader, int maximum)
         {
             int count = reader.ReadInt32();
             if (count < 0 || count > maximum)
@@ -89,9 +95,9 @@ namespace AssetStudio
             return count;
         }
 
-        protected static string ReadString(BinaryReader reader) => StrictUtf8.GetString(ReadField(reader, 4096));
+        protected internal static string ReadString(BinaryReader reader) => StrictUtf8.GetString(ReadField(reader, 4096));
 
-        protected static byte[] ReadField(BinaryReader reader, int maximum)
+        protected internal static byte[] ReadField(BinaryReader reader, int maximum)
         {
             int count = ReadCount(reader, maximum);
             int padding = (4 - count % 4) % 4;
@@ -104,14 +110,48 @@ namespace AssetStudio
             return value;
         }
 
-        internal static ShaderPreviewSamplerBinding ReadInlineSampler(uint encoded, int slot)
+        public static ShaderPreviewSamplerBinding ReadInlineSampler(uint encoded, int slot, int maxSlot = 16)
         {
-            // Point and Linear with Clamp on all three axes, optionally as a depth comparison sampler.
-            if ((encoded & ~0x100u) is not (0x54 or 0x55) || slot is < 0 or >= 16)
+            if (slot < 0 || slot >= maxSlot)
             {
                 throw new NotSupportedException($"Unsupported inline sampler 0x{encoded:X} at slot {slot}.");
             }
-            return new ShaderPreviewSamplerBinding(slot, Filter: (int)(encoded & 1), Wrap: 1) { Comparison = (encoded & 0x100) != 0 };
+
+            int filter = (int)(encoded & 0x3u);
+            if (filter > 2)
+            {
+                throw new NotSupportedException($"Unsupported inline sampler filter mode {filter} (0x{encoded:X}) at slot {slot}.");
+            }
+
+            int wrapU = (int)((encoded >> 2) & 0x3u);
+            int wrapV = (int)((encoded >> 4) & 0x3u);
+            int wrapW = (int)((encoded >> 6) & 0x3u);
+            int compareMode = (int)((encoded >> 8) & 0xFu);
+            if (compareMode > 8)
+            {
+                throw new NotSupportedException($"Unsupported inline sampler compare mode {compareMode} (0x{encoded:X}) at slot {slot}.");
+            }
+
+            return new ShaderPreviewSamplerBinding(slot, Filter: filter, Wrap: wrapU)
+            {
+                WrapU = wrapU,
+                WrapV = wrapV,
+                WrapW = wrapW,
+                CompareMode = compareMode
+            };
+        }
+
+        public static IReadOnlyList<ShaderPreviewParameter> UnfoldStructParameters(
+            string structName,
+            int structBaseOffset,
+            int structArraySize,
+            int structSize,
+            IReadOnlyList<ShaderPreviewParameter> members)
+        {
+            var unfolded = new List<ShaderPreviewParameter>();
+            SerializedShaderPreview.UnfoldStructMembers(
+                unfolded, structName, structBaseOffset, structArraySize, structSize, members);
+            return unfolded;
         }
 
         protected static T[] MatchVariants<T>(IReadOnlyList<T> programs, Func<T, string[]> keywords,

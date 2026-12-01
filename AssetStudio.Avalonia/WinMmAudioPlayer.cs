@@ -1,14 +1,13 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services.Audio;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia
 {
-    public class WinMmAudioPlayer : IAudioPlayer, IDisposable
+    public class WinMmAudioPlayer : IAudioPlayer, IPcmAudioPlayer, IDisposable
     {
         private const int MMSYSERR_NOERROR = 0;
         private const int CALLBACK_NULL = 0;
@@ -51,18 +50,6 @@ namespace AssetStudio.Avalonia
             public uint reserved2;
             public uint reserved3;
             public uint reserved4;
-        }
-
-        private struct WaveInfo
-        {
-            public ushort AudioFormat;
-            public short Channels;
-            public int SampleRate;
-            public int ByteRate;
-            public short BlockAlign;
-            public short BitsPerSample;
-            public long DataOffset;
-            public int DataSize;
         }
 
         private readonly record struct PlaybackState(
@@ -149,6 +136,17 @@ namespace AssetStudio.Avalonia
         #endregion
 
         #region Properties for Static WAV Mode
+        public string BackendName => "WinMM PCM";
+        internal bool IsStreamingDeviceOpen
+        {
+            get
+            {
+                lock (_waveOutLock)
+                {
+                    return !_isDisposed && _hWaveOut != IntPtr.Zero;
+                }
+            }
+        }
         public long DurationMs => _byteRate > 0 ? (long)(_pcmData.Length * 1000.0 / _byteRate) : 0;
         public bool IsPlaying => _isPlaying && !_isPaused && !_isCompleted;
         public bool IsPaused => _isPaused;
@@ -159,6 +157,11 @@ namespace AssetStudio.Avalonia
         // Constructor for Streaming (FFmpeg) Mode
         public WinMmAudioPlayer(int sampleRate, int channels)
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                throw new PlatformNotSupportedException("WinMmAudioPlayer streaming output is only supported on Windows.");
+            }
+
             _sampleRate = sampleRate;
             _channels = channels;
 
@@ -360,16 +363,7 @@ namespace AssetStudio.Avalonia
                 if (_hWaveOut == IntPtr.Zero || _isDisposed) return;
             }
 
-            short[] shortSamples = new short[samples.Length];
-            for (int i = 0; i < samples.Length; i++)
-            {
-                shortSamples[i] = (short)Math.Clamp(samples[i] * 32767f, -32768f, 32767f);
-            }
-
-            int byteCount = shortSamples.Length * 2;
-            byte[] managedBuffer = new byte[byteCount];
-            Buffer.BlockCopy(shortSamples, 0, managedBuffer, 0, byteCount);
-
+            var managedBuffer = PcmSampleConverter.FloatSamplesToS16Bytes(samples);
             QueueBufferPlayback(managedBuffer);
         }
 
@@ -428,49 +422,34 @@ namespace AssetStudio.Avalonia
         #region Static WAV Mode Implementation
         public static bool IsSupportedWave(string path)
         {
-            try
-            {
-                using var stream = File.OpenRead(path);
-                return TryReadWaveInfo(stream, out var info)
-                    && info.AudioFormat == 1
-                    && (info.BitsPerSample == 8 || info.BitsPerSample == 16)
-                    && info.Channels >= 1
-                    && info.Channels <= 2
-                    && info.DataSize > 0;
-            }
-            catch
-            {
-                return false;
-            }
+            return PcmWaveReader.IsSupportedWave(path);
         }
 
         public bool Load(string path)
         {
-            StopWav();
-
-            using var stream = File.OpenRead(path);
-            if (!TryReadWaveInfo(stream, out var info)
-                || info.AudioFormat != 1
-                || (info.BitsPerSample != 8 && info.BitsPerSample != 16)
-                || info.Channels < 1
-                || info.Channels > 2
-                || info.DataSize <= 0)
+            if (!PcmWaveReader.TryRead(path, out var waveData) || waveData == null)
             {
                 return false;
             }
 
-            _wavSampleRate = info.SampleRate;
-            _wavChannels = info.Channels;
-            _bitsPerSample = info.BitsPerSample;
-            _blockAlign = info.BlockAlign;
-            _byteRate = info.ByteRate;
-            _pcmData = new byte[info.DataSize];
-            stream.Position = info.DataOffset;
-            var read = stream.Read(_pcmData, 0, _pcmData.Length);
-            if (read != _pcmData.Length)
+            return Load(waveData);
+        }
+
+        public bool Load(PcmWaveData waveData)
+        {
+            StopWav();
+
+            if (waveData == null || !waveData.Format.IsValid || waveData.PcmBytes.Length == 0)
             {
-                Array.Resize(ref _pcmData, read);
+                return false;
             }
+
+            _wavSampleRate = waveData.Format.SampleRate;
+            _wavChannels = (short)waveData.Format.Channels;
+            _bitsPerSample = (short)waveData.Format.BitsPerSample;
+            _blockAlign = (short)waveData.Format.BlockAlign;
+            _byteRate = waveData.Format.ByteRate;
+            _pcmData = waveData.PcmBytes;
 
             _startByte = 0;
             _isCompleted = false;
@@ -479,8 +458,19 @@ namespace AssetStudio.Avalonia
             return _pcmData.Length > 0;
         }
 
+        void IPcmAudioPlayer.Pause() => PauseWav();
+
+        void IPcmAudioPlayer.Resume() => ResumeWav();
+
+        void IPcmAudioPlayer.Stop() => StopWav();
+
         public void Play(long positionMs = 0)
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                throw new PlatformNotSupportedException("WinMmAudioPlayer playback is only supported on Windows.");
+            }
+
             lock (_lock)
             {
                 StopWavLocked();
@@ -508,6 +498,11 @@ namespace AssetStudio.Avalonia
 
         public void PauseWav()
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                return;
+            }
+
             lock (_lock)
             {
                 if (_waveOut == IntPtr.Zero)
@@ -522,6 +517,11 @@ namespace AssetStudio.Avalonia
 
         public void ResumeWav()
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                return;
+            }
+
             lock (_lock)
             {
                 if (_waveOut == IntPtr.Zero)
@@ -559,15 +559,18 @@ namespace AssetStudio.Avalonia
         public long GetPositionMs()
         {
             var bytes = _startByte;
-            lock (_lock)
+            if (OperatingSystem.IsWindows())
             {
-                var handle = _waveOut;
-                if (handle != IntPtr.Zero)
+                lock (_lock)
                 {
-                    var time = new MmTime { wType = TIME_BYTES };
-                    if (waveOutGetPosition(handle, ref time, Marshal.SizeOf<MmTime>()) == MMSYSERR_NOERROR)
+                    var handle = _waveOut;
+                    if (handle != IntPtr.Zero)
                     {
-                        bytes = _startByte + time.cb;
+                        var time = new MmTime { wType = TIME_BYTES };
+                        if (waveOutGetPosition(handle, ref time, Marshal.SizeOf<MmTime>()) == MMSYSERR_NOERROR)
+                        {
+                            bytes = _startByte + time.cb;
+                        }
                     }
                 }
             }
@@ -586,6 +589,11 @@ namespace AssetStudio.Avalonia
             lock (_lock)
             {
                 _wavVolume = Math.Clamp(volume, 0, 100);
+                if (!OperatingSystem.IsWindows())
+                {
+                    return;
+                }
+
                 var handle = _waveOut;
                 if (handle != IntPtr.Zero)
                 {
@@ -600,7 +608,7 @@ namespace AssetStudio.Avalonia
             _playbackSerial++;
             var handle = _waveOut;
             _waveOut = IntPtr.Zero;
-            if (handle != IntPtr.Zero)
+            if (handle != IntPtr.Zero && OperatingSystem.IsWindows())
             {
                 try
                 {
@@ -786,52 +794,6 @@ namespace AssetStudio.Avalonia
             var value = (uint)Math.Clamp(volume * 0xFFFF / 100, 0, 0xFFFF);
             return value | (value << 16);
         }
-
-        private static bool TryReadWaveInfo(Stream stream, out WaveInfo info)
-        {
-            info = default;
-            using var reader = new BinaryReader(stream, Encoding.ASCII, leaveOpen: true);
-            if (stream.Length < 44
-                || Encoding.ASCII.GetString(reader.ReadBytes(4)) != "RIFF")
-            {
-                return false;
-            }
-
-            reader.ReadUInt32();
-            if (Encoding.ASCII.GetString(reader.ReadBytes(4)) != "WAVE")
-            {
-                return false;
-            }
-
-            var hasFormat = false;
-            while (stream.Position + 8 <= stream.Length)
-            {
-                var chunkId = Encoding.ASCII.GetString(reader.ReadBytes(4));
-                var chunkSize = reader.ReadUInt32();
-                var chunkStart = stream.Position;
-
-                if (chunkId == "fmt " && chunkSize >= 16)
-                {
-                    info.AudioFormat = reader.ReadUInt16();
-                    info.Channels = reader.ReadInt16();
-                    info.SampleRate = reader.ReadInt32();
-                    info.ByteRate = reader.ReadInt32();
-                    info.BlockAlign = reader.ReadInt16();
-                    info.BitsPerSample = reader.ReadInt16();
-                    hasFormat = true;
-                }
-                else if (chunkId == "data" && hasFormat)
-                {
-                    info.DataOffset = stream.Position;
-                    info.DataSize = (int)Math.Min(chunkSize, stream.Length - stream.Position);
-                    return true;
-                }
-
-                stream.Position = chunkStart + chunkSize + ((chunkSize & 1) == 1 ? 1 : 0);
-            }
-
-            return false;
-        }
         #endregion
 
         #region IDisposable Implementation
@@ -847,7 +809,7 @@ namespace AssetStudio.Avalonia
             // Stop and clean up streaming mode resources under _waveOutLock
             lock (_waveOutLock)
             {
-                if (_hWaveOut != IntPtr.Zero)
+                if (_hWaveOut != IntPtr.Zero && OperatingSystem.IsWindows())
                 {
                     try
                     {
