@@ -503,6 +503,35 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        public void Scene3DPreviewViewModel_PureMvvmShaderViewToggle_DefaultsOnAndPersistsAcrossResets()
+        {
+            var available = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => true);
+            Assert.True(available.IsShaderViewAvailable);
+            Assert.True(available.IsShaderViewEnabled);
+
+            int resetEvents = 0;
+            available.ShaderViewSceneResetRequested += () => resetEvents++;
+            available.ShaderViewStatusText = "Running";
+            available.ResetShaderViewForNewScene();
+            Assert.True(available.IsShaderViewEnabled);
+            Assert.Equal(string.Empty, available.ShaderViewStatusText);
+            Assert.Equal(1, resetEvents);
+
+            available.IsShaderViewEnabled = false;
+            available.ShaderViewStatusText = "Off";
+            available.ResetShaderViewForNewScene();
+            Assert.False(available.IsShaderViewEnabled);
+            Assert.Equal(string.Empty, available.ShaderViewStatusText);
+            Assert.Equal(2, resetEvents);
+
+            var unavailable = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => false);
+            Assert.False(unavailable.IsShaderViewAvailable);
+            Assert.False(unavailable.IsShaderViewEnabled);
+            unavailable.IsShaderViewEnabled = true;
+            Assert.False(unavailable.IsShaderViewEnabled);
+        }
+
         private static string LocateRepositoryRoot()
         {
             var current = new DirectoryInfo(AppContext.BaseDirectory);

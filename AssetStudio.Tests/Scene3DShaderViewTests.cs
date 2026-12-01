@@ -1,11 +1,17 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.ViewModels;
 using Xunit;
 using NMatrix = System.Numerics.Matrix4x4;
 using NVector3 = System.Numerics.Vector3;
@@ -232,6 +238,524 @@ public sealed class Scene3DShaderViewTests
             Assert.True(material.m_Shader.TryGet(out var shader));
             var scene = ShaderPreviewService.Prepare(shader, material, (_, _) => throw new InvalidDataException(), manager.ResolveHandle, default);
             Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
+        }
+    }
+
+    [Fact]
+    public void Scene3DPreviewViewModel_DefaultsShaderViewOnWhenAvailableAndPreservesUserToggleOnSceneReset()
+    {
+        var availableVm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => true);
+        Assert.True(availableVm.IsShaderViewAvailable);
+        Assert.True(availableVm.IsShaderViewEnabled);
+
+        int resetCount = 0;
+        var toggledHistory = new List<bool>();
+        availableVm.ShaderViewSceneResetRequested += () => resetCount++;
+        availableVm.ShaderViewToggled += enabled => toggledHistory.Add(enabled);
+
+        availableVm.ShaderViewStatusText = "12 objects with real shaders";
+        availableVm.ResetShaderViewForNewScene();
+        Assert.True(availableVm.IsShaderViewEnabled);
+        Assert.Equal(string.Empty, availableVm.ShaderViewStatusText);
+        Assert.Equal(1, resetCount);
+        Assert.Empty(toggledHistory);
+
+        // Switching scenes via LoadSnapshot and ClearScene preserves ON preference.
+        availableVm.LoadSnapshot(new Scene3DPreviewSnapshot { SceneTitle = "SceneA" });
+        Assert.True(availableVm.IsSceneModeActive);
+        Assert.True(availableVm.IsShaderViewEnabled);
+        Assert.Equal(2, resetCount);
+
+        availableVm.ClearScene();
+        Assert.False(availableVm.IsSceneModeActive);
+        Assert.True(availableVm.IsShaderViewEnabled);
+        Assert.Equal(3, resetCount);
+
+        // Explicit user toggle OFF persists across scene resets and scene loads.
+        availableVm.IsShaderViewEnabled = false;
+        Assert.False(availableVm.IsShaderViewEnabled);
+        Assert.Equal(new[] { false }, toggledHistory);
+
+        availableVm.ShaderViewStatusText = "stale";
+        availableVm.ResetShaderViewForNewScene();
+        Assert.False(availableVm.IsShaderViewEnabled);
+        Assert.Equal(string.Empty, availableVm.ShaderViewStatusText);
+        Assert.Equal(4, resetCount);
+
+        availableVm.LoadSnapshot(new Scene3DPreviewSnapshot { SceneTitle = "SceneB" });
+        Assert.False(availableVm.IsShaderViewEnabled);
+        Assert.Equal(5, resetCount);
+
+        // Unavailable host defaults OFF and coerces attempts to enable back to OFF.
+        var unavailableVm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => false);
+        Assert.False(unavailableVm.IsShaderViewAvailable);
+        Assert.False(unavailableVm.IsShaderViewEnabled);
+        unavailableVm.IsShaderViewEnabled = true;
+        Assert.False(unavailableVm.IsShaderViewEnabled);
+    }
+
+    [Fact]
+    public void SceneRenderer_ExecutesCrossPlatformOnAbstractDeviceAndDeduplicatesSharedGpuTextures()
+    {
+        var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan 1.2");
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+
+        Assert.Equal(ShaderPreviewBackendKind.Vulkan, renderer.BackendKind);
+        Assert.Equal("Mock Vulkan 1.2", renderer.BackendName);
+
+        var pass = CreateTexturedDxbcPass("_MainTex");
+        byte[] sharedPixels = [255, 128, 64, 255];
+        var tex1 = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, sharedPixels, 1, 0, 1, 0f)
+        {
+            AssetCacheKey = "sharedassets0.assets:100:0:0"
+        };
+        var tex2 = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, (byte[])sharedPixels.Clone(), 1, 0, 1, 0f)
+        {
+            AssetCacheKey = "sharedassets0.assets:100:0:0"
+        };
+        var tex3Different = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [10, 20, 30, 255], 1, 0, 1, 0f)
+        {
+            AssetCacheKey = "sharedassets0.assets:200:0:0"
+        };
+
+        var scene1 = CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = tex1 });
+        var scene2 = CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = tex2 });
+        var scene3 = CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = tex3Different });
+
+        renderer.AddMaterial(1, scene1);
+        Assert.Equal(1, renderer.CachedTextureCount);
+        int gpuTexturesAfterFirst = device.CreatedTextures.Count;
+
+        // Second material referencing the exact same AssetCacheKey reuses the uploaded GPU texture.
+        renderer.AddMaterial(2, scene2);
+        Assert.Equal(1, renderer.CachedTextureCount);
+        Assert.Equal(gpuTexturesAfterFirst, device.CreatedTextures.Count);
+        Assert.Equal(1, renderer.CachedPipelineCount);
+
+        // Distinct texture key uploads a new GPU texture.
+        renderer.AddMaterial(3, scene3);
+        Assert.Equal(2, renderer.CachedTextureCount);
+        Assert.Equal(gpuTexturesAfterFirst + 1, device.CreatedTextures.Count);
+
+        float[] interleaved =
+        {
+            0f, 0f, 0f,  0f, 0f, 1f,  0f, 0f,
+            1f, 0f, 0f,  0f, 0f, 1f,  1f, 0f,
+            0f, 1f, 0f,  0f, 0f, 1f,  0f, 1f
+        };
+        renderer.AddMesh(10, interleaved, new[] { 0, 1, 2 });
+        Assert.Equal(1, renderer.MeshCount);
+
+        var view = NMatrix.CreateLookAt(new NVector3(0, 0, 5), NVector3.Zero, NVector3.UnitY);
+        var proj = NMatrix.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 100f);
+        var frame = renderer.Render(
+            new[]
+            {
+                new Scene3DShaderDraw(ItemIndex: 100, MaterialKey: 1, MeshKey: 10, WorldUnity: NMatrix.Identity, ViewDepth: 5f),
+                new Scene3DShaderDraw(ItemIndex: 101, MaterialKey: 2, MeshKey: 10, WorldUnity: NMatrix.CreateTranslation(1f, 0f, 0f), ViewDepth: 5f)
+            },
+            view,
+            proj,
+            new NVector3(0, 0, 5),
+            width: 32,
+            height: 24,
+            time: 0.5f,
+            token: CancellationToken.None);
+
+        Assert.Equal(32, frame.Width);
+        Assert.Equal(24, frame.Height);
+        Assert.Equal(new[] { 100, 101 }, frame.RenderedItemIndices.OrderBy(static i => i).ToArray());
+        Assert.Equal(0, device.ActiveScopeDepth);
+        Assert.True(device.ScopeEnterCount > 0);
+        Assert.True(device.DrawIndexedCount >= 2);
+        Assert.Contains(device.ReadPixelsCalls, static c => c.Format == PreviewTextureFormat.Rgba8Unorm && c.Width == 32 && c.Height == 24);
+        Assert.Contains(device.ReadPixelsCalls, static c => c.Format == PreviewTextureFormat.Depth32Float && c.Width == 32 && c.Height == 24);
+
+        renderer.Dispose();
+        renderer.Dispose(); // Idempotent dispose
+        Assert.True(device.Disposed);
+    }
+
+    [Fact]
+    public void ShaderPreviewSceneCache_DeduplicatesReaderAndTextureReadsAndEvictsLru()
+    {
+        var cache = new ShaderPreviewSceneCache(maxReaderEntries: 2, maxTextureEntries: 2, maxTextureBytes: 16);
+
+        int readerFactoryCalls = 0;
+        var reader1 = (ShaderPreviewReader)RuntimeHelpers.GetUninitializedObject(typeof(LegacyShaderPreview));
+        var reader2 = (ShaderPreviewReader)RuntimeHelpers.GetUninitializedObject(typeof(LegacyShaderPreview));
+        var reader3 = (ShaderPreviewReader)RuntimeHelpers.GetUninitializedObject(typeof(LegacyShaderPreview));
+        var rk1 = new ShaderPreviewSceneCache.ReaderCacheKey("bundleA", 1);
+        var rk2 = new ShaderPreviewSceneCache.ReaderCacheKey("bundleA", 2);
+        var rk3 = new ShaderPreviewSceneCache.ReaderCacheKey("bundleA", 3);
+
+        var r1a = cache.GetOrAddReader(rk1, () => { readerFactoryCalls++; return reader1; });
+        var r1b = cache.GetOrAddReader(rk1, () => { readerFactoryCalls++; return reader2; });
+        Assert.Same(reader1, r1a);
+        Assert.Same(reader1, r1b);
+        Assert.Equal(1, readerFactoryCalls);
+
+        cache.GetOrAddReader(rk2, () => { readerFactoryCalls++; return reader2; });
+        // Touch rk1 so rk2 becomes least-recently-used.
+        Assert.True(cache.TryGetReader(rk1, out var hit1));
+        Assert.Same(reader1, hit1);
+
+        cache.GetOrAddReader(rk3, () => { readerFactoryCalls++; return reader3; });
+        Assert.Equal(2, cache.ReaderCount);
+        Assert.True(cache.TryGetReader(rk1, out _));
+        Assert.False(cache.TryGetReader(rk2, out _));
+        Assert.True(cache.TryGetReader(rk3, out _));
+
+        int textureFactoryCalls = 0;
+        var tk1 = new ShaderPreviewSceneCache.TextureCacheKey("bundleA", 10, false);
+        var tk2 = new ShaderPreviewSceneCache.TextureCacheKey("bundleA", 11, false);
+        var tk3 = new ShaderPreviewSceneCache.TextureCacheKey("bundleA", 12, false);
+        var t1 = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[8], 1, 0, 1, 0f);
+        var t2 = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[8], 1, 0, 1, 0f);
+        var t3 = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[8], 1, 0, 1, 0f);
+
+        Assert.Same(t1, cache.GetOrAddTexture(tk1, () => { textureFactoryCalls++; return t1; }));
+        Assert.Same(t1, cache.GetOrAddTexture(tk1, () => { textureFactoryCalls++; return t2; }));
+        Assert.Equal(1, textureFactoryCalls);
+
+        cache.GetOrAddTexture(tk2, () => { textureFactoryCalls++; return t2; });
+        Assert.Equal(2, cache.TextureCount);
+        Assert.Equal(16, cache.TextureBytes);
+
+        // Adding tk3 (8 bytes) exceeds 16-byte cap and evicts tk1.
+        cache.GetOrAddTexture(tk3, () => { textureFactoryCalls++; return t3; });
+        Assert.Equal(2, cache.TextureCount);
+        Assert.Equal(16, cache.TextureBytes);
+        Assert.False(cache.TryGetTexture(tk1, out _));
+        Assert.True(cache.TryGetTexture(tk2, out _));
+        Assert.True(cache.TryGetTexture(tk3, out _));
+
+        cache.Clear();
+        Assert.Equal(0, cache.ReaderCount);
+        Assert.Equal(0, cache.TextureCount);
+        Assert.Equal(0, cache.TextureBytes);
+    }
+
+    [Fact]
+    public async Task Scene3DShaderViewWorker_CoalescesRendersLatestWinsAndCancelsPendingWorkOnClear()
+    {
+        var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.OpenGL, "Mock OpenGL");
+        using var worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(device));
+
+        using var firstRenderEntered = new ManualResetEventSlim(false);
+        using var releaseFirstRender = new ManualResetEventSlim(false);
+
+        var executedIds = new List<int>();
+        var render1 = worker.ScheduleRender((_, _) =>
+        {
+            firstRenderEntered.Set();
+            releaseFirstRender.Wait(TimeSpan.FromSeconds(5));
+            lock (executedIds) executedIds.Add(1);
+            return 1;
+        });
+
+        Assert.True(firstRenderEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Queue three rapid camera renders while render1 is still executing: 2 and 3 must be superseded by 4.
+        var render2 = worker.ScheduleRender((_, _) => { lock (executedIds) executedIds.Add(2); return 2; });
+        var render3 = worker.ScheduleRender((_, _) => { lock (executedIds) executedIds.Add(3); return 3; });
+        var render4 = worker.ScheduleRender((_, _) => { lock (executedIds) executedIds.Add(4); return 4; });
+
+        Assert.True(render2.IsCanceled);
+        Assert.True(render3.IsCanceled);
+        Assert.True(worker.HasPendingRender);
+
+        releaseFirstRender.Set();
+
+        Assert.Equal(1, await render1);
+        Assert.Equal(4, await render4);
+        Assert.Equal(new[] { 1, 4 }, executedIds);
+
+        // Verify ClearPendingWork cancels queued uploads and active render token cleanly.
+        using var activeEntered = new ManualResetEventSlim(false);
+        using var activeCanceled = new ManualResetEventSlim(false);
+        var activeRender = worker.ScheduleRender((_, token) =>
+        {
+            activeEntered.Set();
+            while (!token.IsCancellationRequested)
+            {
+                Thread.Sleep(5);
+            }
+            activeCanceled.Set();
+            token.ThrowIfCancellationRequested();
+            return 99;
+        });
+        Assert.True(activeEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        var queuedUpload = worker.EnqueueUploadAsync(_ => 42);
+        Assert.Equal(1, worker.PendingUploadCount);
+
+        worker.ClearPendingWork();
+        Assert.True(queuedUpload.IsCanceled);
+        Assert.True(activeCanceled.Wait(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await activeRender);
+    }
+
+    [Fact]
+    public void PrepareForScene3D_MatchesSrpPipelineParityAndCachesReadersAcrossMaterials()
+    {
+        using var manager = new AssetsManager { LazyLoading = true };
+        manager.LoadFiles(UnityFixtureCorpus.File("6000.3/fixture/StandaloneWindows64/lz4/fixture"));
+        var materials = manager.ProjectIndex.GetHandles()
+            .Where(static h => h.Type == ClassIDType.Material && (h.Name == "fixture_mat" || h.Name == "fixture_standard"))
+            .Select(h => Assert.IsType<Material>(manager.ResolveHandle(h)))
+            .ToArray();
+        Assert.Equal(2, materials.Length);
+
+        var cache = new ShaderPreviewSceneCache();
+        foreach (var material in materials)
+        {
+            Assert.True(material.m_Shader.TryGet(out var shader));
+            var scene = ShaderPreviewService.PrepareForScene3D(
+                shader,
+                material,
+                static (_, _) => throw new InvalidDataException(),
+                manager.ResolveHandle,
+                CancellationToken.None,
+                pipelineRegistry: RenderPipelineRegistry.Default,
+                cache: cache);
+
+            Assert.NotNull(scene.PipelineProvider);
+            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
+        }
+
+        int cachedReadersAfterFirstPass = cache.ReaderCount;
+        Assert.True(cachedReadersAfterFirstPass > 0);
+
+        // Second pass over the same materials reuses cached readers without growing ReaderCount.
+        foreach (var material in materials)
+        {
+            Assert.True(material.m_Shader.TryGet(out var shader));
+            var scene = ShaderPreviewService.PrepareForScene3D(
+                shader,
+                material,
+                static (_, _) => throw new InvalidDataException(),
+                manager.ResolveHandle,
+                CancellationToken.None,
+                pipelineRegistry: RenderPipelineRegistry.Default,
+                cache: cache);
+            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), $"{material.m_Name}: {reason}");
+        }
+
+        Assert.Equal(cachedReadersAfterFirstPass, cache.ReaderCount);
+    }
+
+    [Fact]
+    public void Scene3DShaderAssetSession_LoadsMaterialsEphemerallyWithoutMutatingMainAssetsManager()
+    {
+        string fixturePath = UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture");
+        string materialFileName;
+        long materialPathId;
+        string materialName;
+        using (var probe = new AssetsManager { LazyLoading = true })
+        {
+            probe.LoadFiles(fixturePath);
+            var handle = probe.ProjectIndex.GetHandles()
+                .First(static h => h.Type == ClassIDType.Material && h.Name == "fixture_mat");
+            materialFileName = handle.SerializedFileName;
+            materialPathId = handle.PathID;
+            materialName = handle.Name;
+        }
+
+        using var mainManager = new AssetsManager { LazyLoading = true };
+        Assert.Empty(mainManager.assetsFileList);
+
+        var snapshot = new Scene3DPreviewSnapshot { SceneTitle = "EphemeralTest" };
+        var item = new Scene3DRenderItem
+        {
+            Index = 0,
+            Name = materialName,
+            MaterialName = materialName,
+            MaterialSourceFileName = materialFileName,
+            MaterialPathId = materialPathId
+        };
+
+        var cache = new ShaderPreviewSceneCache();
+        using (var session = new Scene3DShaderAssetSession(
+            mainManager,
+            fileName => string.Equals(fileName, materialFileName, StringComparison.OrdinalIgnoreCase) ? fixturePath : null))
+        {
+            var prepared = session.TryPrepareMaterial(snapshot, item, cache, CancellationToken.None);
+            if (ShaderPreviewRendererFactory.Default.IsAvailable)
+            {
+                Assert.NotNull(prepared);
+                Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared!.Scene, out var reason), reason);
+            }
+        }
+
+        // Main AssetsManager must remain completely untouched (zero retained bundles or files).
+        Assert.Empty(mainManager.assetsFileList);
+    }
+
+    private static LegacyShaderPreviewPass CreateTexturedDxbcPass(string textureName)
+    {
+        byte[] vs = BuildMinimalDxbc(ShaderPreviewProgramKind.Vertex, [("POSITION", 0, 15)], [("SV_Position", 0, 15)]);
+        byte[] ps = BuildMinimalDxbc(ShaderPreviewProgramKind.Pixel, [("SV_Position", 0, 15)], [("SV_Target", 0, 15)]);
+        var vertexStage = new ShaderPreviewStage(vs, Array.Empty<ShaderPreviewBuffer>(), Array.Empty<ShaderPreviewTextureBinding>());
+        var fragmentStage = new ShaderPreviewStage(ps, Array.Empty<ShaderPreviewBuffer>(),
+            new[] { new ShaderPreviewTextureBinding(textureName, 0, 0, ShaderPreviewTextureDimension.Texture2D) });
+        return new LegacyShaderPreviewPass("Test/Shader", "FORWARD", "ForwardBase", Array.Empty<string>(), new ShaderPreviewState(), vertexStage, fragmentStage);
+    }
+
+    private static byte[] BuildMinimalDxbc(
+        ShaderPreviewProgramKind kind,
+        (string Semantic, uint Index, byte Mask)[] inputs,
+        (string Semantic, uint Index, byte Mask)[] outputs)
+    {
+        uint programType = kind == ShaderPreviewProgramKind.Vertex ? 1u : 0u;
+        uint versionToken = (programType << 16) | 0x40u;
+        uint[] words = [versionToken, 3u, 0x0100003eu]; // ret
+        byte[] shdr = new byte[words.Length * 4];
+        for (int i = 0; i < words.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(shdr.AsSpan(i * 4), words[i]);
+        }
+
+        (string FourCc, byte[] Data)[] chunks =
+        [
+            ("ISGN", BuildSignatureChunk(inputs)),
+            ("OSGN", BuildSignatureChunk(outputs)),
+            ("SHDR", shdr)
+        ];
+
+        int headerSize = 32 + chunks.Length * 4;
+        int totalSize = headerSize + chunks.Sum(c => 8 + c.Data.Length);
+        var bytes = new byte[totalSize];
+        Encoding.ASCII.GetBytes("DXBC", bytes.AsSpan(0, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(24), (uint)totalSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(28), (uint)chunks.Length);
+        int offset = headerSize;
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(32 + i * 4), (uint)offset);
+            Encoding.ASCII.GetBytes(chunks[i].FourCc, bytes.AsSpan(offset, 4));
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(offset + 4), (uint)chunks[i].Data.Length);
+            chunks[i].Data.CopyTo(bytes.AsSpan(offset + 8));
+            offset += 8 + chunks[i].Data.Length;
+        }
+
+        return bytes;
+    }
+
+    private static byte[] BuildSignatureChunk((string Semantic, uint Index, byte Mask)[] entries)
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
+        bw.Write((uint)entries.Length);
+        bw.Write(8u);
+        int stringBase = 8 + entries.Length * 24;
+        var strings = new List<byte>();
+        var offsets = new uint[entries.Length];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            offsets[i] = (uint)(stringBase + strings.Count);
+            strings.AddRange(Encoding.ASCII.GetBytes(entries[i].Semantic));
+            strings.Add(0);
+        }
+        for (int i = 0; i < entries.Length; i++)
+        {
+            bw.Write(offsets[i]);
+            bw.Write(entries[i].Index);
+            bw.Write(0u);
+            bw.Write(3u);
+            bw.Write((uint)i);
+            bw.Write(entries[i].Mask);
+            bw.Write(entries[i].Mask);
+            bw.Write((ushort)0);
+        }
+        bw.Write(strings.ToArray());
+        while (ms.Length % 4 != 0) bw.Write((byte)0);
+        return ms.ToArray();
+    }
+
+    private sealed class RecordingScenePreviewDevice(ShaderPreviewBackendKind kind, string name) : IShaderPreviewDevice
+    {
+        private int _nextId = 1;
+
+        public string BackendName => name;
+        public ShaderPreviewBackendKind BackendKind => kind;
+        public PreviewDeviceCapabilities Capabilities { get; } = new(true, true, true, true, true, true, true, 4, true);
+
+        public bool Disposed { get; private set; }
+        public int ActiveScopeDepth { get; private set; }
+        public int ScopeEnterCount { get; private set; }
+        public int DrawIndexedCount { get; private set; }
+        public List<PreviewTextureDesc> CreatedTextures { get; } = [];
+        public List<(int Width, int Height, PreviewTextureFormat Format)> ReadPixelsCalls { get; } = [];
+
+        public IDisposable EnterContextScope()
+        {
+            ScopeEnterCount++;
+            ActiveScopeDepth++;
+            return new Scope(this);
+        }
+
+        public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind bufferKind, bool mutable = false, int structureStride = 0) =>
+            new(_nextId++);
+        public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data) { }
+        public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride) => new(_nextId++);
+        public GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride) => new(_nextId++);
+        public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
+            ReadOnlySpan<PreviewTextureSubresource> subresources = default)
+        {
+            CreatedTextures.Add(desc);
+            return new(_nextId++);
+        }
+        public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0) { }
+        public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc) => new(_nextId++);
+        public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc) => new(_nextId++);
+        public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc) => new(_nextId++);
+        public void ClearBindings() { }
+        public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
+            float background = 0.18f, float depthValue = 1f) { }
+        public void ClearColor(GpuTextureHandle colorTarget, NVector4 color) { }
+        public void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false) { }
+        public void ClearComputeOutput(GpuComputeBufferHandle buffer) { }
+        public void ClearComputeOutput(GpuTextureHandle texture) { }
+        public void SetRenderPass(PreviewRenderPassDesc pass) { }
+        public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology) { }
+        public void SetTopology(PreviewPrimitiveTopology topology) { }
+        public void BindComputePipeline(GpuComputePipelineHandle pipeline) { }
+        public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) { }
+        public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture) { }
+        public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler) { }
+        public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) { }
+        public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer) { }
+        public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer) { }
+        public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer) { }
+        public void SetComputeOutput(int slot, GpuTextureHandle texture) { }
+        public void DrawIndexed(int indexCount, int startIndex = 0) => DrawIndexedCount++;
+        public void DrawVertices(int vertexCount) { }
+        public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer) { }
+        public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) { }
+        public void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample) { }
+        public void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice, GpuTextureHandle destination, int destinationMip, int destinationSlice) { }
+        public void RequireMultisampling(PreviewTextureFormat format, int sampleCount) { }
+        public void RequireVertexRenderTargetArrayIndex() { }
+        public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
+        {
+            ReadPixelsCalls.Add((width, height, format));
+            return new byte[width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format)];
+        }
+        public void Dispose() => Disposed = true;
+
+        private sealed class Scope(RecordingScenePreviewDevice owner) : IDisposable
+        {
+            private bool _exited;
+            public void Dispose()
+            {
+                if (!_exited)
+                {
+                    _exited = true;
+                    owner.ActiveScopeDepth--;
+                }
+            }
         }
     }
 

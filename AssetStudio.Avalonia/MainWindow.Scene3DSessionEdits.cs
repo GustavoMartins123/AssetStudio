@@ -119,7 +119,6 @@ public partial class MainWindow
     private void ResetScene3DShaderViewForNewScene()
     {
         StopScene3DShaderView();
-        ViewModel.Scene3DPreview.ResetShaderViewForNewScene();
     }
 
     private void DiscardScene3DSessionEdits()

@@ -2624,6 +2624,7 @@ public partial class MainWindow : Window
         appliedTreeSearchMatches = null;
         FlushAvatarPreviewSettingsSave();
         ClearPreview();
+        StopScene3DShaderView(synchronousDispose: true);
         ReleaseGlPreviewResources();
 
         PreviewContentHost.SizeChanged -= _previewContentHostSizeChangedHandler;
