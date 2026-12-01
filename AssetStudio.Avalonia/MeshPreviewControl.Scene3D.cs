@@ -1661,6 +1661,7 @@ void main()
 
         private void CleanupScene3DMeshResources()
         {
+            CleanupSceneShaderComposite();
             CleanupScene3DSessionMeshOverrides();
             CleanupSceneAnimationMeshes();
             if (sceneUniqueGpuMeshes != null)
@@ -2245,6 +2246,7 @@ void main()
             ViewFrustum? frustum = (!isUnifiedSingle && vm!.EnableFrustumCulling)
                 ? ViewFrustum.FromViewProjection(sysViewProj)
                 : null;
+            var sceneShaderHandled = isUnifiedSingle ? null : CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos);
 
             foreach (var list in sceneOpaqueCullableBuckets.Values) list.Clear();
             foreach (var list in sceneOpaqueDoubleSidedBuckets.Values) list.Clear();
@@ -2280,6 +2282,11 @@ void main()
                 var item = items[i];
                 int meshIdx = item.MeshIndex;
                 if ((uint)meshIdx >= (uint)meshCount || gpuMeshes[meshIdx] == null)
+                {
+                    continue;
+                }
+
+                if (sceneShaderHandled != null && sceneShaderHandled.Contains(item.Index))
                 {
                     continue;
                 }

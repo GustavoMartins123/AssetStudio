@@ -252,6 +252,30 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? EditScriptRequested;
     public event Action<Scene3DScriptChoice>? ScriptChoiceSelected;
     public event Action<Scene3DRenderItem>? AnimateRequested;
+    public event Action<bool>? ShaderViewToggled;
+
+    private bool _isShaderViewEnabled;
+    private string _shaderViewStatusText = string.Empty;
+
+    public bool IsShaderViewAvailable => OperatingSystem.IsWindows();
+
+    public bool IsShaderViewEnabled
+    {
+        get => _isShaderViewEnabled;
+        set
+        {
+            if (SetProperty(ref _isShaderViewEnabled, value))
+            {
+                ShaderViewToggled?.Invoke(value);
+            }
+        }
+    }
+
+    public string ShaderViewStatusText
+    {
+        get => _shaderViewStatusText;
+        set => SetProperty(ref _shaderViewStatusText, value ?? string.Empty);
+    }
     public event Action<Scene3DAnimationChoice>? AnimationChoiceSelected;
     public event Action? AnimationPauseToggled;
     public event Action? StopAnimationRequested;

@@ -403,7 +403,9 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         }
     }
 
-    internal byte[] ReadPixels(nint source, nint staging, int format, int size)
+    internal byte[] ReadPixels(nint source, nint staging, int format, int size) => ReadPixels(source, staging, format, size, size);
+
+    internal byte[] ReadPixels(nint source, nint staging, int format, int width, int height)
     {
         CopyColor(source, staging, format, multisampled: false);
         MappedResource mapped = default;
@@ -412,13 +414,13 @@ internal sealed unsafe class D3D11PreviewDevice : IDisposable
         Check(hr, "read the rendered pixels");
         try
         {
-            int rowBytes = size * 4;
-            if (mapped.Data == null || mapped.RowPitch < rowBytes || mapped.RowPitch > int.MaxValue / size)
+            int rowBytes = width * 4;
+            if (mapped.Data == null || mapped.RowPitch < rowBytes || mapped.RowPitch > int.MaxValue / height)
             {
                 throw new InvalidDataException("Direct3D 11 returned an invalid staging row pitch.");
             }
-            var result = new byte[rowBytes * size];
-            for (int row = 0; row < size; row++)
+            var result = new byte[rowBytes * height];
+            for (int row = 0; row < height; row++)
             {
                 new ReadOnlySpan<byte>((byte*)mapped.Data + row * (int)mapped.RowPitch, rowBytes)
                     .CopyTo(result.AsSpan(row * rowBytes, rowBytes));

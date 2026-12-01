@@ -30,6 +30,7 @@ public partial class MainWindow
     {
         InitializeScene3DSessionEditHooks();
         InitializeScene3DAnimationHooks();
+        InitializeScene3DShaderViewHooks();
         ViewModel.Scene3DPreview.FiltersChanged += () => GLPreviewControl.SyncScene3DSettingsFromViewModel();
         ViewModel.Scene3DPreview.ResetCameraRequested += () => GLPreviewControl.ResetSceneFreeCamera();
         ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;

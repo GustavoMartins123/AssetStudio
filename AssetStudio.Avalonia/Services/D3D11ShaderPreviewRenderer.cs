@@ -13,7 +13,7 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
-internal sealed unsafe class D3D11ShaderPreviewRenderer : IDisposable
+internal sealed unsafe partial class D3D11ShaderPreviewRenderer : IDisposable
 {
     private const int FrameSize = ShaderPreviewService.RenderSize;
     private const uint BokehPointStride = 28;

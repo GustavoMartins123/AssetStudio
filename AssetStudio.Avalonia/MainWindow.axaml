@@ -1214,6 +1214,20 @@
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
                                               Margin="0,0,8,0" />
+                                    <ToggleButton Content="Real shaders"
+                                                  Height="22"
+                                                  Padding="7,1"
+                                                  FontSize="11"
+                                                  Margin="0,0,4,0"
+                                                  IsVisible="{Binding Scene3DPreview.IsShaderViewAvailable}"
+                                                  IsChecked="{Binding Scene3DPreview.IsShaderViewEnabled, Mode=TwoWay}"
+                                                  ToolTip.Tip="Draw objects with their real Unity shaders through Direct3D 11. Materials the shader preview cannot run keep the approximate look." />
+                                    <TextBlock Text="{Binding Scene3DPreview.ShaderViewStatusText}"
+                                               IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"
+                                               FontSize="11"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,6,0"
+                                               Foreground="{DynamicResource AppOverlayMutedTextBrush}" />
                                     <Button Content="Undo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.UndoCommand}" ToolTip.Tip="{Binding EditHistory.UndoToolTip}" Margin="0,0,4,0" />
                                     <Button Content="Redo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.RedoCommand}" ToolTip.Tip="{Binding EditHistory.RedoToolTip}" Margin="0,0,4,0" />
                                     <TextBlock Text="{Binding Scene3DPreview.QueuedEditsText}" IsVisible="{Binding Scene3DPreview.HasQueuedEdits}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,6,0" ToolTip.Tip="Scene edits already sent to the Batch Queue. They stay visible until the scene is closed." />
