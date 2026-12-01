@@ -404,6 +404,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public event Action<bool>? RequestClose;
 
+        public event Action? EditsChanged;
+
         public string AssetName { get; }
 
         public string ScriptOrClassName { get; }
@@ -639,6 +641,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             RebuildFilteredFields();
             RecalculateSummary();
+            EditsChanged?.Invoke();
             return (applied, unmatched);
         }
 
@@ -707,6 +710,7 @@ namespace AssetStudio.Avalonia.ViewModels
             RebuildFilteredFields();
             RecalculateSummary();
             StatusText = "Reset all MonoBehaviour fields to original values.";
+            EditsChanged?.Invoke();
         }
 
         private void OnRowChanged()
@@ -717,6 +721,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             RecalculateSummary();
+            EditsChanged?.Invoke();
         }
 
         private void RebuildFilteredFields()

@@ -125,14 +125,15 @@ public partial class MainWindow
         };
     }
 
-    private async Task EnqueueBatchEditAndNotifyAsync(
+    private async Task<ModBatchQueuedItem> EnqueueBatchEditAndNotifyAsync(
         string sourcePath,
         string? serializedEntryName,
         string assetType,
         string assetName,
         long pathId,
         string summary,
-        BatchEditOperation operation)
+        BatchEditOperation operation,
+        bool replaceExistingSameTarget = false)
     {
         string? catalogPath = TryFindMatchingAddressablesCatalog(sourcePath);
         string? projectRoot = ResolveCurrentProjectRootForHistory();
@@ -146,7 +147,7 @@ public partial class MainWindow
             summary: summary,
             operation: operation,
             projectRoot: projectRoot,
-            catalogPath: catalogPath));
+            catalogPath: catalogPath), replaceExistingSameTarget);
 
         int totalQueued = ModBatchQueueService.Default.Count;
         int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;
@@ -155,7 +156,7 @@ public partial class MainWindow
 
         if (!IsVisible)
         {
-            return;
+            return queued;
         }
 
         bool openHub = await MessageBox.ShowConfirmationAsync(
@@ -173,6 +174,8 @@ public partial class MainWindow
         {
             await OpenModdingHubCommandHandlerAsync(initialTabIndex: 2);
         }
+
+        return queued;
     }
 
     private static string DescribeMaterialSpecSummary(MaterialEditSpec spec)
@@ -422,6 +425,7 @@ public partial class MainWindow
             sourcePath,
             serializedEntryName,
             materialDisplayName);
+        StartMaterialEditorHistory(editorVm);
 
         editorVm.LivePreviewChanged += OnDockedMaterialEditorLivePreviewChanged;
         editorVm.RequestClose += OnDockedMaterialEditorRequestClose;
@@ -506,6 +510,7 @@ public partial class MainWindow
         {
             _dockedMaterialEditorVm.LivePreviewChanged -= OnDockedMaterialEditorLivePreviewChanged;
             _dockedMaterialEditorVm.RequestClose -= OnDockedMaterialEditorRequestClose;
+            StopDockedEditorHistory(_dockedMaterialEditorVm);
             _dockedMaterialEditorVm = null;
         }
 
@@ -564,6 +569,7 @@ public partial class MainWindow
         }
 
         NotifyDockedMaterialEditorLivePreviewChanged(vm);
+        ObserveDockedEditorState(vm);
     }
 
     private static readonly string[] LivePreviewBaseColorSlotNames =
@@ -1127,13 +1133,14 @@ public partial class MainWindow
                     }
                 }
 
+                var queuedIds = new List<string>(stagedItems.Count);
                 foreach (var queued in stagedItems)
                 {
-                    ModBatchQueueService.Default.Enqueue(queued);
+                    queuedIds.Add(ModBatchQueueService.Default.Enqueue(queued, replaceExistingSameTarget: sessionEdit != null).Id);
                 }
 
                 CloseDockedMaterialEditor(restoreLivePreview: true);
-                ForgetScene3DSessionMaterial(sessionEdit);
+                MarkScene3DSessionEntryQueued(sessionEdit, queuedIds);
 
                 int totalQueued = ModBatchQueueService.Default.Count;
                 int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;

@@ -64,11 +64,14 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.QueueAllEditsRequested += () => _ = QueueAllScene3DSessionEditsAsync(promptToOpenHub: true);
         ViewModel.Scene3DPreview.LeaveSceneGuardAsync = ConfirmLeaveScene3DSessionAsync;
         AddHandler(KeyDownEvent, OnScene3DSessionKeyDown, RoutingStrategies.Tunnel);
+        InitializeEditHistoryHooks();
     }
 
     private void OnScene3DSessionEditsChanged()
     {
         ViewModel.Scene3DPreview.PendingEditCount = _scene3DSessionEdits.PendingCount;
+        ViewModel.Scene3DPreview.QueuedEditCount = _scene3DSessionEdits.QueuedCount;
+        UpdateSelectedItemEditBadge();
     }
 
     private void OnScene3DSessionKeyDown(object? sender, KeyEventArgs e)
@@ -77,29 +80,25 @@ public partial class MainWindow
             || e.Key != Key.Z
             || (e.KeyModifiers & KeyModifiers.Control) == 0
             || (e.KeyModifiers & KeyModifiers.Alt) != 0
-            || !IsScene3DSessionEditingActive
+            || !ViewModel.EditHistory.IsAvailable
             || FocusManager?.GetFocusedElement() is TextBox)
         {
             return;
         }
 
         e.Handled = true;
-        if (GLPreviewControl.IsTransformGizmoDragging)
+        if (IsScene3DSessionEditingActive && GLPreviewControl.IsTransformGizmoDragging)
         {
             return;
         }
 
-        var history = _scene3DSessionEdits.History;
-        bool redo = (e.KeyModifiers & KeyModifiers.Shift) != 0;
-        string? description = redo ? history.NextRedoDescription : history.NextUndoDescription;
-        bool applied = redo ? history.Redo() : history.Undo();
-        if (applied)
+        if ((e.KeyModifiers & KeyModifiers.Shift) != 0)
         {
-            StatusStripUpdate(redo ? $"Redo: {description}" : $"Undo: {description}");
+            ViewModel.EditHistory.Redo();
         }
         else
         {
-            StatusStripUpdate(redo ? "Nothing to redo in this scene." : "Nothing to undo in this scene.");
+            ViewModel.EditHistory.Undo();
         }
     }
 
@@ -107,8 +106,12 @@ public partial class MainWindow
     {
         _dockedTransformSessionEdit = null;
         _dockedMaterialSessionEdit = null;
+        _dockedAssetSessionEdit = null;
         _scene3DSessionEdits.Clear();
         ViewModel.Scene3DPreview.PendingEditCount = 0;
+        ViewModel.Scene3DPreview.QueuedEditCount = 0;
+        ViewModel.Scene3DPreview.SelectedItemEditBadge = string.Empty;
+        RefreshActiveEditHistory();
     }
 
     private void DiscardScene3DSessionEdits()
@@ -117,6 +120,7 @@ public partial class MainWindow
         ResetScene3DSessionEdits();
         GLPreviewControl?.ClearScene3DLiveTransformOverrides();
         GLPreviewControl?.ClearScene3DSessionMaterialOverrides();
+        GLPreviewControl?.ClearScene3DSessionAssetOverrides();
     }
 
     private static Scene3DTransformEditState CreateTransformEditState(SceneTransformEditorViewModel vm)
@@ -475,159 +479,93 @@ public partial class MainWindow
         CloseAllDockedEditors(restoreLivePreview: true);
 
         string? projectRoot = ResolveCurrentProjectRootForHistory();
-        var staged = new List<ModBatchQueuedItem>();
-        int editedObjects = 0;
+        var staged = new List<(Scene3DSessionEditEntry Entry, List<ModBatchQueuedItem> Items)>();
+        var reverted = new List<Scene3DSessionEditEntry>();
 
-        foreach (var edit in _scene3DSessionEdits.Transforms.ToArray())
+        try
         {
-            if (!edit.IsModified)
+            foreach (var entry in _scene3DSessionEdits.AllEntries.ToArray())
             {
-                continue;
-            }
-
-            string? catalogPath = TryFindMatchingAddressablesCatalog(edit.SourcePath);
-            var trSpec = edit.BuildTransformSpec();
-            if (trSpec != null)
-            {
-                staged.Add(ModBatchQueuedItem.Create(
-                    sourceFilePath: edit.SourcePath,
-                    serializedEntryName: edit.SerializedEntryName,
-                    assetType: "Transform",
-                    assetName: edit.ObjectName,
-                    pathId: edit.TransformPathId,
-                    summary: DescribeTransformSpecSummary(trSpec),
-                    operation: new BatchTransformEdit(edit.SerializedEntryName, edit.TransformPathId, trSpec),
-                    projectRoot: projectRoot,
-                    catalogPath: catalogPath));
-            }
-
-            var goSpec = edit.BuildGameObjectSpec();
-            if (goSpec != null)
-            {
-                staged.Add(ModBatchQueuedItem.Create(
-                    sourceFilePath: edit.SourcePath,
-                    serializedEntryName: edit.SerializedEntryName,
-                    assetType: "GameObject",
-                    assetName: edit.ObjectName,
-                    pathId: edit.GameObjectPathId,
-                    summary: DescribeGameObjectSpecSummary(goSpec),
-                    operation: new BatchGameObjectEdit(edit.SerializedEntryName, edit.GameObjectPathId, goSpec),
-                    projectRoot: projectRoot,
-                    catalogPath: catalogPath));
-            }
-
-            editedObjects++;
-        }
-
-        var textureTargets = new List<(MaterialPendingLocalTextureEdit Edit, string SourceDiskPath, string? SerializedEntryName)>();
-        foreach (var edit in _scene3DSessionEdits.Materials.ToArray())
-        {
-            if (!edit.IsModified)
-            {
-                continue;
-            }
-
-            var spec = edit.Current.Spec;
-            if (spec != null)
-            {
-                staged.Add(ModBatchQueuedItem.Create(
-                    sourceFilePath: edit.SourcePath,
-                    serializedEntryName: edit.SerializedEntryName,
-                    assetType: "Material",
-                    assetName: edit.DisplayName,
-                    pathId: edit.MaterialPathId,
-                    summary: DescribeMaterialSpecSummary(spec),
-                    operation: new BatchMaterialEdit(edit.SerializedEntryName, edit.MaterialPathId, spec),
-                    projectRoot: projectRoot,
-                    catalogPath: TryFindMatchingAddressablesCatalog(edit.SourcePath)));
-            }
-
-            foreach (var texEdit in edit.Current.LocalTextureEdits)
-            {
-                if (string.IsNullOrWhiteSpace(texEdit.LocalImageFilePath) || !File.Exists(texEdit.LocalImageFilePath))
+                if (!entry.IsPending)
                 {
-                    await ViewModel.DialogService.ShowErrorAsync(
-                        "Send Scene Edits to Batch Queue",
-                        $"Replacement image file for slot '{texEdit.SlotPropertyName}' of Material '{edit.DisplayName}' was not found:\n{texEdit.LocalImageFilePath}");
+                    continue;
+                }
+
+                if (!entry.IsModified)
+                {
+                    reverted.Add(entry);
+                    continue;
+                }
+
+                var items = await BuildScene3DSessionQueueItemsAsync(entry, projectRoot);
+                if (items == null)
+                {
                     return false;
                 }
 
-                if (!TryResolveLocalTextureEditTarget(
-                        texEdit,
-                        edit.Material?.assetsFile ?? edit.Item.SourceFile,
-                        edit.SourcePath,
-                        edit.SerializedEntryName,
-                        out string? targetDiskPath,
-                        out string? targetSerializedEntry)
-                    || string.IsNullOrWhiteSpace(targetDiskPath)
-                    || !File.Exists(targetDiskPath))
+                if (items.Count > 0)
                 {
-                    await ViewModel.DialogService.ShowErrorAsync(
-                        "Send Scene Edits to Batch Queue",
-                        $"Could not locate the source file on disk for Texture2D '{texEdit.TargetTextureName}' " +
-                        $"(slot {texEdit.SlotPropertyName} of Material '{edit.DisplayName}').");
-                    return false;
-                }
-
-                textureTargets.Add((texEdit, targetDiskPath, targetSerializedEntry));
-            }
-
-            editedObjects++;
-        }
-
-        if (textureTargets.Count > 0)
-        {
-            StatusStripUpdate($"Preparing {textureTargets.Count} Texture2D replacement(s) for the Batch Queue...");
-            try
-            {
-                var decoded = await Task.Run(() => textureTargets.Select(t => (
-                    Target: t,
-                    Spec: Texture2DImageLoader.LoadFromImageFile(
-                        t.Edit.LocalImageFilePath,
-                        generateMipmaps: true,
-                        writeToStreamedResS: null))).ToArray());
-
-                foreach (var (target, texSpec) in decoded)
-                {
-                    string texSummary = string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"{texSpec.Width}x{texSpec.Height} {texSpec.Format}, {texSpec.MipCount} mip(s) ({Path.GetFileName(target.Edit.LocalImageFilePath)}) [{target.Edit.SlotPropertyName}]");
-                    staged.Add(ModBatchQueuedItem.Create(
-                        sourceFilePath: target.SourceDiskPath,
-                        serializedEntryName: target.SerializedEntryName,
-                        assetType: "Texture2D",
-                        assetName: target.Edit.TargetTextureName,
-                        pathId: target.Edit.TargetPathId,
-                        summary: texSummary,
-                        operation: new BatchTexture2DEdit(target.SerializedEntryName, target.Edit.TargetPathId, texSpec),
-                        projectRoot: projectRoot,
-                        catalogPath: TryFindMatchingAddressablesCatalog(target.SourceDiskPath)));
+                    staged.Add((entry, items));
                 }
             }
-            catch (Exception ex)
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Error preparing scene edits for the Batch Queue", ex);
+            await ViewModel.DialogService.ShowErrorAsync("Send Scene Edits to Batch Queue", ex.Message);
+            return false;
+        }
+
+        foreach (var entry in reverted)
+        {
+            foreach (var id in entry.QueuedBatchItemIds)
             {
-                Logger.Error("Error preparing scene Texture2D replacements for the Batch Queue", ex);
-                await ViewModel.DialogService.ShowErrorAsync("Send Scene Edits to Batch Queue", ex.Message);
-                return false;
+                ModBatchQueueService.Default.Remove(id);
+            }
+
+            switch (entry)
+            {
+                case Scene3DTransformSessionEdit transform:
+                    ForgetScene3DSessionTransform(transform);
+                    break;
+                case Scene3DMaterialSessionEdit material:
+                    ForgetScene3DSessionMaterial(material);
+                    break;
+                case Scene3DAssetSessionEdit asset:
+                    ForgetScene3DSessionAsset(asset);
+                    break;
             }
         }
 
-        foreach (var queued in staged)
+        int stagedCount = 0;
+        foreach (var (entry, items) in staged)
         {
-            ModBatchQueueService.Default.Enqueue(queued);
+            foreach (var id in entry.QueuedBatchItemIds)
+            {
+                ModBatchQueueService.Default.Remove(id);
+            }
+
+            var ids = new List<string>(items.Count);
+            foreach (var item in items)
+            {
+                ids.Add(ModBatchQueueService.Default.Enqueue(item, replaceExistingSameTarget: true).Id);
+            }
+
+            _scene3DSessionEdits.MarkQueued(entry, ids);
+            stagedCount += items.Count;
         }
 
-        DiscardScene3DSessionEdits();
+        _scene3DSessionEdits.CompleteQueueRound();
 
         int totalQueued = ModBatchQueueService.Default.Count;
         int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;
-        StatusStripUpdate($"Queued {staged.Count} edit(s) from {editedObjects} scene object(s)/material(s) ({totalQueued} total across {distinctFiles} file(s)).");
+        StatusStripUpdate($"Queued {stagedCount} edit(s) from {staged.Count} scene object(s) or asset(s) ({totalQueued} total across {distinctFiles} file(s)). They stay visible in the scene and are marked as in the queue.");
 
         if (promptToOpenHub && IsVisible)
         {
             bool openHub = await MessageBox.ShowConfirmationAsync(
                 this,
-                $"Sent {staged.Count} edit(s) from this scene to the Batch Queue.\n\n" +
+                $"Sent {stagedCount} edit(s) from this scene to the Batch Queue.\n\n" +
                 $"Queue total: {totalQueued} edit(s) across {distinctFiles} file(s).\n\n" +
                 "Open Modding Hub now to review or execute the Batch Queue?",
                 title: "Added to Batch Queue",
@@ -642,4 +580,172 @@ public partial class MainWindow
 
         return true;
     }
+
+    private async Task<List<ModBatchQueuedItem>?> BuildScene3DSessionQueueItemsAsync(Scene3DSessionEditEntry entry, string? projectRoot)
+    {
+        var items = new List<ModBatchQueuedItem>();
+        switch (entry)
+        {
+            case Scene3DTransformSessionEdit edit:
+            {
+                string? catalogPath = TryFindMatchingAddressablesCatalog(edit.SourcePath);
+                var trSpec = edit.BuildTransformSpec();
+                if (trSpec != null)
+                {
+                    items.Add(ModBatchQueuedItem.Create(
+                        sourceFilePath: edit.SourcePath,
+                        serializedEntryName: edit.SerializedEntryName,
+                        assetType: "Transform",
+                        assetName: edit.ObjectName,
+                        pathId: edit.TransformPathId,
+                        summary: DescribeTransformSpecSummary(trSpec),
+                        operation: new BatchTransformEdit(edit.SerializedEntryName, edit.TransformPathId, trSpec),
+                        projectRoot: projectRoot,
+                        catalogPath: catalogPath));
+                }
+
+                var goSpec = edit.BuildGameObjectSpec();
+                if (goSpec != null)
+                {
+                    items.Add(ModBatchQueuedItem.Create(
+                        sourceFilePath: edit.SourcePath,
+                        serializedEntryName: edit.SerializedEntryName,
+                        assetType: "GameObject",
+                        assetName: edit.ObjectName,
+                        pathId: edit.GameObjectPathId,
+                        summary: DescribeGameObjectSpecSummary(goSpec),
+                        operation: new BatchGameObjectEdit(edit.SerializedEntryName, edit.GameObjectPathId, goSpec),
+                        projectRoot: projectRoot,
+                        catalogPath: catalogPath));
+                }
+                break;
+            }
+            case Scene3DMaterialSessionEdit edit:
+            {
+                var spec = edit.Current.Spec;
+                if (spec != null)
+                {
+                    items.Add(ModBatchQueuedItem.Create(
+                        sourceFilePath: edit.SourcePath,
+                        serializedEntryName: edit.SerializedEntryName,
+                        assetType: "Material",
+                        assetName: edit.DisplayName,
+                        pathId: edit.MaterialPathId,
+                        summary: DescribeMaterialSpecSummary(spec),
+                        operation: new BatchMaterialEdit(edit.SerializedEntryName, edit.MaterialPathId, spec),
+                        projectRoot: projectRoot,
+                        catalogPath: TryFindMatchingAddressablesCatalog(edit.SourcePath)));
+                }
+
+                foreach (var texEdit in edit.Current.LocalTextureEdits)
+                {
+                    if (string.IsNullOrWhiteSpace(texEdit.LocalImageFilePath) || !File.Exists(texEdit.LocalImageFilePath))
+                    {
+                        await ViewModel.DialogService.ShowErrorAsync(
+                            "Send Scene Edits to Batch Queue",
+                            $"Replacement image file for slot '{texEdit.SlotPropertyName}' of Material '{edit.DisplayName}' was not found:\n{texEdit.LocalImageFilePath}");
+                        return null;
+                    }
+
+                    if (!TryResolveLocalTextureEditTarget(
+                            texEdit,
+                            edit.Material?.assetsFile ?? edit.Item.SourceFile,
+                            edit.SourcePath,
+                            edit.SerializedEntryName,
+                            out string? targetDiskPath,
+                            out string? targetSerializedEntry)
+                        || string.IsNullOrWhiteSpace(targetDiskPath)
+                        || !File.Exists(targetDiskPath))
+                    {
+                        await ViewModel.DialogService.ShowErrorAsync(
+                            "Send Scene Edits to Batch Queue",
+                            $"Could not locate the source file on disk for Texture2D '{texEdit.TargetTextureName}' " +
+                            $"(slot {texEdit.SlotPropertyName} of Material '{edit.DisplayName}').");
+                        return null;
+                    }
+
+                    var texSpec = await Task.Run(() => Texture2DImageLoader.LoadFromImageFile(
+                        texEdit.LocalImageFilePath,
+                        generateMipmaps: true,
+                        writeToStreamedResS: null));
+                    items.Add(ModBatchQueuedItem.Create(
+                        sourceFilePath: targetDiskPath,
+                        serializedEntryName: targetSerializedEntry,
+                        assetType: "Texture2D",
+                        assetName: texEdit.TargetTextureName,
+                        pathId: texEdit.TargetPathId,
+                        summary: DescribeTextureQueueSummary(texSpec, texEdit.LocalImageFilePath, texEdit.SlotPropertyName),
+                        operation: new BatchTexture2DEdit(targetSerializedEntry, texEdit.TargetPathId, texSpec),
+                        projectRoot: projectRoot,
+                        catalogPath: TryFindMatchingAddressablesCatalog(targetDiskPath)));
+                }
+                break;
+            }
+            case Scene3DAssetSessionEdit { Current: Scene3DTextureEditState texture } edit when !texture.IsEmpty:
+            {
+                string path = texture.ReplacementFilePath!;
+                if (!File.Exists(path))
+                {
+                    await ViewModel.DialogService.ShowErrorAsync(
+                        "Send Scene Edits to Batch Queue",
+                        $"Replacement image for Texture2D '{edit.DisplayName}' was not found:\n{path}");
+                    return null;
+                }
+
+                var texSpec = await Task.Run(() => Texture2DImageLoader.LoadFromImageFile(
+                    path,
+                    generateMipmaps: texture.GenerateMipmaps,
+                    writeToStreamedResS: null));
+                items.Add(ModBatchQueuedItem.Create(
+                    sourceFilePath: edit.SourcePath,
+                    serializedEntryName: edit.SerializedEntryName,
+                    assetType: "Texture2D",
+                    assetName: edit.DisplayName,
+                    pathId: edit.PathId,
+                    summary: DescribeTextureQueueSummary(texSpec, path, null),
+                    operation: new BatchTexture2DEdit(edit.SerializedEntryName, edit.PathId, texSpec),
+                    projectRoot: projectRoot,
+                    catalogPath: TryFindMatchingAddressablesCatalog(edit.SourcePath)));
+                break;
+            }
+            case Scene3DAssetSessionEdit { Current: Scene3DMeshEditState mesh } edit when !mesh.IsEmpty:
+            {
+                var spec = mesh.Spec!;
+                items.Add(ModBatchQueuedItem.Create(
+                    sourceFilePath: edit.SourcePath,
+                    serializedEntryName: edit.SerializedEntryName,
+                    assetType: "Mesh",
+                    assetName: edit.DisplayName,
+                    pathId: edit.PathId,
+                    summary: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{spec.VertexCount:N0} verts, {spec.Indices.Length / 3:N0} tris, {spec.SubMeshes.Length} submesh(es) ({Path.GetFileName(mesh.ReplacementFilePath)})"),
+                    operation: new BatchMeshEdit(edit.SerializedEntryName, edit.PathId, spec),
+                    projectRoot: projectRoot,
+                    catalogPath: TryFindMatchingAddressablesCatalog(edit.SourcePath)));
+                break;
+            }
+            case Scene3DAssetSessionEdit { Current: Scene3DMonoBehaviourEditState mb } edit when !mb.IsEmpty:
+            {
+                items.Add(ModBatchQueuedItem.Create(
+                    sourceFilePath: edit.SourcePath,
+                    serializedEntryName: edit.SerializedEntryName,
+                    assetType: "MonoBehaviour",
+                    assetName: edit.DisplayName,
+                    pathId: edit.PathId,
+                    summary: string.Create(CultureInfo.InvariantCulture, $"{mb.Patches.Count} field patch(es)"),
+                    operation: new BatchMonoBehaviourEdit(edit.SerializedEntryName, edit.PathId, mb.Patches, edit.Context as TypeTree),
+                    projectRoot: projectRoot,
+                    catalogPath: TryFindMatchingAddressablesCatalog(edit.SourcePath)));
+                break;
+            }
+        }
+
+        return items;
+    }
+
+    private static string DescribeTextureQueueSummary(Texture2DReplacementSpec texSpec, string imagePath, string? slotName)
+        => string.IsNullOrWhiteSpace(slotName)
+            ? string.Create(CultureInfo.InvariantCulture, $"{texSpec.Width}x{texSpec.Height} {texSpec.Format}, {texSpec.MipCount} mip(s) ({Path.GetFileName(imagePath)})")
+            : string.Create(CultureInfo.InvariantCulture, $"{texSpec.Width}x{texSpec.Height} {texSpec.Format}, {texSpec.MipCount} mip(s) ({Path.GetFileName(imagePath)}) [{slotName}]");
 }

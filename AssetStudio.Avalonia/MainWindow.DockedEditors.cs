@@ -119,6 +119,18 @@ public partial class MainWindow
         _dockedMonoBehaviourEditorSourcePath = sourcePath;
         _dockedMonoBehaviourEditorSerializedEntryName = serializedEntryName;
         _dockedMonoBehaviourExternalTypeTree = externalTypeTreeForBatch;
+        StartAssetEditorHistory(
+            Scene3DAssetEditKind.MonoBehaviour,
+            editorVm,
+            item,
+            sourcePath,
+            serializedEntryName,
+            externalTypeTreeForBatch,
+            $"MonoBehaviour '{item.Name}'",
+            () => CaptureMonoBehaviourState(editorVm),
+            state => ApplyMonoBehaviourState(editorVm, state),
+            static () => true);
+        editorVm.EditsChanged += OnDockedMonoBehaviourEditsChanged;
 
         editorVm.RequestClose += OnDockedMonoBehaviourEditorRequestClose;
 
@@ -137,7 +149,10 @@ public partial class MainWindow
         if (_dockedMonoBehaviourEditorVm != null)
         {
             _dockedMonoBehaviourEditorVm.RequestClose -= OnDockedMonoBehaviourEditorRequestClose;
+            _dockedMonoBehaviourEditorVm.EditsChanged -= OnDockedMonoBehaviourEditsChanged;
+            var closingMonoBehaviourVm = _dockedMonoBehaviourEditorVm;
             _dockedMonoBehaviourEditorVm = null;
+            CloseScene3DSessionAssetEditor(closingMonoBehaviourVm);
         }
 
         _dockedMonoBehaviourEditorItem = null;
@@ -190,6 +205,7 @@ public partial class MainWindow
         TypeTree? externalTypeTreeForBatch)
     {
         var patches = vm.ConfirmedPatches;
+        var sessionEdit = ReferenceEquals(_dockedEditorHistoryOwner, vm) ? _dockedAssetSessionEdit : null;
         if (patches == null || patches.Count == 0)
         {
             CloseDockedMonoBehaviourEditor();
@@ -200,14 +216,16 @@ public partial class MainWindow
         {
             CloseDockedMonoBehaviourEditor();
             string mbSummary = string.Create(CultureInfo.InvariantCulture, $"{patches.Count} field patch(es)");
-            await EnqueueBatchEditAndNotifyAsync(
+            var queuedMonoBehaviour = await EnqueueBatchEditAndNotifyAsync(
                 sourcePath,
                 serializedEntryName,
                 assetType: "MonoBehaviour",
                 assetName: item.Name,
                 pathId: item.PathID,
                 summary: mbSummary,
-                operation: new BatchMonoBehaviourEdit(serializedEntryName, item.PathID, patches, externalTypeTreeForBatch));
+                operation: new BatchMonoBehaviourEdit(serializedEntryName, item.PathID, patches, externalTypeTreeForBatch),
+                replaceExistingSameTarget: sessionEdit != null);
+            MarkScene3DSessionEntryQueued(sessionEdit, new[] { queuedMonoBehaviour.Id });
             return;
         }
 
@@ -238,6 +256,7 @@ public partial class MainWindow
                 assetName: item.Name));
 
             CloseDockedMonoBehaviourEditor();
+            ForgetScene3DSessionAsset(sessionEdit);
 
             string kind = result.IsUnityFsBundle
                 ? $"UnityFS bundle ({result.CompressionMode})"
@@ -295,6 +314,18 @@ public partial class MainWindow
         _dockedTexture2DEditorSourcePath = sourcePath;
         _dockedTexture2DEditorSerializedEntryName = serializedEntryName;
         _dockedTexture2DLivePreviewApplied = false;
+        StartAssetEditorHistory(
+            Scene3DAssetEditKind.Texture2D,
+            editorVm,
+            item,
+            sourcePath,
+            serializedEntryName,
+            null,
+            $"Texture2D '{editorVm.AssetName}'",
+            () => CaptureTextureState(editorVm),
+            state => ApplyTextureState(editorVm, state),
+            () => editorVm.LivePreviewEnabled);
+        editorVm.PropertyChanged += OnDockedTexture2DEditorPropertyChanged;
 
         editorVm.LivePreviewChanged += OnDockedTexture2DEditorLivePreviewChanged;
         editorVm.RequestClose += OnDockedTexture2DEditorRequestClose;
@@ -357,7 +388,10 @@ public partial class MainWindow
         {
             _dockedTexture2DEditorVm.LivePreviewChanged -= OnDockedTexture2DEditorLivePreviewChanged;
             _dockedTexture2DEditorVm.RequestClose -= OnDockedTexture2DEditorRequestClose;
+            _dockedTexture2DEditorVm.PropertyChanged -= OnDockedTexture2DEditorPropertyChanged;
+            var closingTextureVm = _dockedTexture2DEditorVm;
             _dockedTexture2DEditorVm = null;
+            CloseScene3DSessionAssetEditor(closingTextureVm);
         }
 
         bool shouldRestore = restoreLivePreview && _dockedTexture2DLivePreviewApplied && currentPreviewTexture != null;
@@ -385,6 +419,11 @@ public partial class MainWindow
     {
         var vm = _dockedTexture2DEditorVm;
         if (vm == null || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        if (TryHandleScene3DSessionAssetChange(vm))
         {
             return;
         }
@@ -498,6 +537,7 @@ public partial class MainWindow
     {
         string replacementFile = vm.ConfirmedReplacementFilePath!;
         bool generateMipmaps = vm.GenerateMipmaps;
+        var sessionEdit = ReferenceEquals(_dockedEditorHistoryOwner, vm) ? _dockedAssetSessionEdit : null;
 
         if (vm.Outcome == MaterialEditorDialogOutcome.AddToBatchQueue)
         {
@@ -512,14 +552,16 @@ public partial class MainWindow
                 string texSummary = string.Create(
                     CultureInfo.InvariantCulture,
                     $"{spec.Width}x{spec.Height} {spec.Format}, {spec.MipCount} mip(s) ({Path.GetFileName(replacementFile)})");
-                await EnqueueBatchEditAndNotifyAsync(
+                var queuedTexture = await EnqueueBatchEditAndNotifyAsync(
                     sourcePath,
                     serializedEntryName,
                     assetType: "Texture2D",
                     assetName: item.Name,
                     pathId: item.PathID,
                     summary: texSummary,
-                    operation: new BatchTexture2DEdit(serializedEntryName, item.PathID, spec));
+                    operation: new BatchTexture2DEdit(serializedEntryName, item.PathID, spec),
+                    replaceExistingSameTarget: sessionEdit != null);
+                MarkScene3DSessionEntryQueued(sessionEdit, new[] { queuedTexture.Id });
             }
             catch (Exception ex)
             {
@@ -559,6 +601,7 @@ public partial class MainWindow
                 assetName: item.Name));
 
             CloseDockedTexture2DEditor(restoreLivePreview: true);
+            ForgetScene3DSessionAsset(sessionEdit);
 
             string kind = result.IsUnityFsBundle
                 ? $"UnityFS bundle ({result.CompressionMode})"
@@ -621,6 +664,17 @@ public partial class MainWindow
         _dockedMeshEditorSerializedEntryName = serializedEntryName;
         _dockedMeshEditorOriginalSurfaces = _lastPreviewMeshUnifiedSurfaces;
         _dockedMeshLivePreviewApplied = false;
+        StartAssetEditorHistory(
+            Scene3DAssetEditKind.Mesh,
+            editorVm,
+            item,
+            sourcePath,
+            serializedEntryName,
+            null,
+            $"Mesh '{editorVm.AssetName}'",
+            () => CaptureMeshState(editorVm),
+            state => ApplyMeshState(editorVm, state),
+            () => editorVm.LivePreviewEnabled);
 
         editorVm.LivePreviewChanged += OnDockedMeshEditorLivePreviewChanged;
         editorVm.RequestClose += OnDockedMeshEditorRequestClose;
@@ -641,7 +695,9 @@ public partial class MainWindow
         {
             _dockedMeshEditorVm.LivePreviewChanged -= OnDockedMeshEditorLivePreviewChanged;
             _dockedMeshEditorVm.RequestClose -= OnDockedMeshEditorRequestClose;
+            var closingMeshVm = _dockedMeshEditorVm;
             _dockedMeshEditorVm = null;
+            CloseScene3DSessionAssetEditor(closingMeshVm);
         }
 
         var itemToRestore = _dockedMeshEditorItem;
@@ -673,6 +729,11 @@ public partial class MainWindow
     {
         var vm = _dockedMeshEditorVm;
         if (vm == null || IsWindowClosingOrClosed || GLPreviewControl == null)
+        {
+            return;
+        }
+
+        if (TryHandleScene3DSessionAssetChange(vm))
         {
             return;
         }
@@ -738,6 +799,7 @@ public partial class MainWindow
     {
         var spec = vm.ConfirmedSpec!;
         string replacementPath = vm.ConfirmedReplacementFilePath!;
+        var sessionEdit = ReferenceEquals(_dockedEditorHistoryOwner, vm) ? _dockedAssetSessionEdit : null;
 
         if (vm.Outcome == MaterialEditorDialogOutcome.AddToBatchQueue)
         {
@@ -745,14 +807,16 @@ public partial class MainWindow
             string meshSummary = string.Create(
                 CultureInfo.InvariantCulture,
                 $"{spec.VertexCount:N0} verts, {spec.Indices.Length / 3:N0} tris, {spec.SubMeshes.Length} submesh(es) ({Path.GetFileName(replacementPath)})");
-            await EnqueueBatchEditAndNotifyAsync(
+            var queuedMesh = await EnqueueBatchEditAndNotifyAsync(
                 sourcePath,
                 serializedEntryName,
                 assetType: "Mesh",
                 assetName: item.Name,
                 pathId: item.PathID,
                 summary: meshSummary,
-                operation: new BatchMeshEdit(serializedEntryName, item.PathID, spec));
+                operation: new BatchMeshEdit(serializedEntryName, item.PathID, spec),
+                replaceExistingSameTarget: sessionEdit != null);
+            MarkScene3DSessionEntryQueued(sessionEdit, new[] { queuedMesh.Id });
             return;
         }
 
@@ -786,6 +850,7 @@ public partial class MainWindow
                 assetName: item.Name));
 
             CloseDockedMeshEditor(restoreLivePreview: true);
+            ForgetScene3DSessionAsset(sessionEdit);
 
             string kind = result.IsUnityFsBundle
                 ? $"UnityFS bundle ({result.CompressionMode})"
@@ -1301,9 +1366,10 @@ public partial class MainWindow
         if (vm.Outcome == SceneTransformEditorOutcome.AddToBatchQueue)
         {
             int added = 0;
+            var queuedIds = new List<string>(2);
             if (trSpec != null && vm.TransformPathId != 0)
             {
-                ModBatchQueueService.Default.Enqueue(ModBatchQueuedItem.Create(
+                queuedIds.Add(ModBatchQueueService.Default.Enqueue(ModBatchQueuedItem.Create(
                     sourceFilePath: sourcePath,
                     serializedEntryName: serializedEntryName,
                     assetType: "Transform",
@@ -1312,13 +1378,13 @@ public partial class MainWindow
                     summary: DescribeTransformSpecSummary(trSpec),
                     operation: new BatchTransformEdit(serializedEntryName, vm.TransformPathId, trSpec),
                     projectRoot: projectRoot,
-                    catalogPath: catalogPath));
+                    catalogPath: catalogPath), replaceExistingSameTarget: sessionEdit != null).Id);
                 added++;
             }
 
             if (goSpec != null && vm.GameObjectPathId != 0)
             {
-                ModBatchQueueService.Default.Enqueue(ModBatchQueuedItem.Create(
+                queuedIds.Add(ModBatchQueueService.Default.Enqueue(ModBatchQueuedItem.Create(
                     sourceFilePath: sourcePath,
                     serializedEntryName: serializedEntryName,
                     assetType: "GameObject",
@@ -1327,12 +1393,12 @@ public partial class MainWindow
                     summary: DescribeGameObjectSpecSummary(goSpec),
                     operation: new BatchGameObjectEdit(serializedEntryName, vm.GameObjectPathId, goSpec),
                     projectRoot: projectRoot,
-                    catalogPath: catalogPath));
+                    catalogPath: catalogPath), replaceExistingSameTarget: sessionEdit != null).Id);
                 added++;
             }
 
             CloseDockedTransformEditor(restoreLivePreview: true);
-            ForgetScene3DSessionTransform(sessionEdit);
+            MarkScene3DSessionEntryQueued(sessionEdit, queuedIds);
 
             int totalQueued = ModBatchQueueService.Default.Count;
             int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;

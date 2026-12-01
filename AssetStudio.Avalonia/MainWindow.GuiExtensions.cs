@@ -1941,7 +1941,21 @@ public partial class MainWindow
             return;
         }
 
+        await EditMeshCopyForItemAsync(item);
+    }
+
+    private async Task EditMeshCopyForItemAsync(AssetItem item)
+    {
         string? sourcePath = ResolveEditableSourceFilePath(item);
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            string? fallbackSfName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+            string? diskPath = !string.IsNullOrWhiteSpace(fallbackSfName) ? ResolveSceneDependencyDiskPath(fallbackSfName) : null;
+            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+            {
+                sourcePath = diskPath;
+            }
+        }
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
             const string msg = "Could not locate the source file on disk for the selected Mesh.";
@@ -2275,7 +2289,21 @@ public partial class MainWindow
             return;
         }
 
+        await EditTexture2DCopyForItemAsync(item);
+    }
+
+    private async Task EditTexture2DCopyForItemAsync(AssetItem item)
+    {
         string? sourcePath = ResolveEditableSourceFilePath(item);
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            string? fallbackSfName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+            string? diskPath = !string.IsNullOrWhiteSpace(fallbackSfName) ? ResolveSceneDependencyDiskPath(fallbackSfName) : null;
+            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+            {
+                sourcePath = diskPath;
+            }
+        }
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
             const string msg = "Could not locate the source file on disk for the selected Texture2D.";
@@ -2420,7 +2448,21 @@ public partial class MainWindow
             return;
         }
 
+        await EditMonoBehaviourCopyForItemAsync(item);
+    }
+
+    private async Task EditMonoBehaviourCopyForItemAsync(AssetItem item)
+    {
         string? sourcePath = ResolveEditableSourceFilePath(item);
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            string? fallbackSfName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+            string? diskPath = !string.IsNullOrWhiteSpace(fallbackSfName) ? ResolveSceneDependencyDiskPath(fallbackSfName) : null;
+            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+            {
+                sourcePath = diskPath;
+            }
+        }
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
             const string msg = "Could not locate the source file on disk for the selected MonoBehaviour.";

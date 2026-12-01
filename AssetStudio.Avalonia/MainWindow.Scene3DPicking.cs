@@ -111,6 +111,7 @@ public partial class MainWindow
         }
 
         RetargetOpenTransformEditor(hit.Item);
+        RetargetOpenMaterialEditor(hit.Item);
 
         var badge = ViewModel.Scene3DPreview.SelectedItemShadingModeBadge;
         var matPart = !string.IsNullOrWhiteSpace(hit.Item.MaterialName)
@@ -501,8 +502,9 @@ public partial class MainWindow
         var matDisplayName = string.IsNullOrWhiteSpace(item.MaterialName) ? item.Name : item.MaterialName;
         StatusStripUpdate($"Resolving Material '{matDisplayName}'...");
 
+        int requestVersion = ++_scene3DMaterialEditRequestVersion;
         var materialItem = await ResolveScene3DMaterialAssetItemAsync(item);
-        if (IsWindowClosingOrClosed)
+        if (IsWindowClosingOrClosed || requestVersion != _scene3DMaterialEditRequestVersion)
         {
             return;
         }

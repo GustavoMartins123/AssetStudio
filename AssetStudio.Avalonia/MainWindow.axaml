@@ -1212,6 +1212,9 @@
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
                                               Margin="0,0,8,0" />
+                                    <Button Content="Undo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.UndoCommand}" ToolTip.Tip="{Binding EditHistory.UndoToolTip}" Margin="0,0,4,0" />
+                                    <Button Content="Redo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.RedoCommand}" ToolTip.Tip="{Binding EditHistory.RedoToolTip}" Margin="0,0,4,0" />
+                                    <TextBlock Text="{Binding Scene3DPreview.QueuedEditsText}" IsVisible="{Binding Scene3DPreview.HasQueuedEdits}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,6,0" ToolTip.Tip="Scene edits already sent to the Batch Queue. They stay visible until the scene is closed." />
                                     <Button Content="{Binding Scene3DPreview.PendingEditsButtonText}" IsVisible="{Binding Scene3DPreview.HasPendingEdits}" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.QueueAllEditsCommand}" ToolTip.Tip="Send every edit made in this scene to the Batch Queue. Ctrl+Z undoes and Ctrl+Shift+Z redoes edits." Margin="0,0,4,0" />
                                     <Button Content="Reset Cam" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ResetCameraCommand}" Margin="0,0,4,0" />
                                     <Button Content="Close" Height="22" Padding="7,1" FontSize="11" Command="{Binding Scene3DPreview.ExitSceneModeCommand}" />
@@ -1280,6 +1283,18 @@
                                                    Foreground="White"
                                                    VerticalAlignment="Center" />
                                     </Border>
+                                    <Border CornerRadius="3"
+                                            Padding="6,1"
+                                            Margin="0,0,8,0"
+                                            Background="{DynamicResource AppWarningAccentBrush}"
+                                            IsVisible="{Binding Scene3DPreview.HasSelectedItemEditBadge}"
+                                            VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Scene3DPreview.SelectedItemEditBadge}"
+                                                   FontSize="10"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="White"
+                                                   VerticalAlignment="Center" />
+                                    </Border>
                                     <TextBlock Text="{Binding Scene3DPreview.SelectedItemMaterialSummary}"
                                                FontSize="11"
                                                Foreground="{DynamicResource AppOverlayMutedTextBrush}"
@@ -1309,6 +1324,35 @@
                                             IsEnabled="{Binding Scene3DPreview.CanEditSelectedTransform}"
                                             ToolTip.Tip="Edit Position, Rotation, Scale and Active state live in the 3D scene"
                                             Command="{Binding Scene3DPreview.EditSelectedTransformCommand}" />
+                                    <Button Content="Edit Mesh"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Replace this object's Mesh with a .glb / .gltf and see it live in the 3D scene"
+                                            Command="{Binding Scene3DPreview.EditSelectedMeshCommand}" />
+                                    <Button Content="Edit Texture"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Replace this object's main Texture2D with a local image and see it live in the 3D scene"
+                                            Command="{Binding Scene3DPreview.EditSelectedTextureCommand}" />
+                                    <Button Content="Edit Script"
+                                            Height="22"
+                                            Padding="7,1"
+                                            FontSize="11"
+                                            ToolTip.Tip="Edit the fields of a MonoBehaviour script attached to this object"
+                                            Command="{Binding Scene3DPreview.EditSelectedScriptCommand}" />
+                                    <ComboBox Width="150"
+                                              Height="22"
+                                              MinHeight="22"
+                                              Padding="6,1"
+                                              FontSize="11"
+                                              VerticalAlignment="Center"
+                                              PlaceholderText="Choose script"
+                                              IsVisible="{Binding Scene3DPreview.HasScriptChoices}"
+                                              ItemsSource="{Binding Scene3DPreview.ScriptChoices}"
+                                              SelectedItem="{Binding Scene3DPreview.SelectedScriptChoice, Mode=TwoWay}"
+                                              ToolTip.Tip="This object has more than one script. Pick the one to edit." />
                                     <Button Content="Export..."
                                             Height="22"
                                             Padding="7,1"
@@ -1910,6 +1954,16 @@
                                 BorderThickness="1,0,0,0"
                                 Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}"
                                 IsVisible="False">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Top"
+                                            Orientation="Horizontal"
+                                            Spacing="4"
+                                            Margin="8,6,8,0"
+                                            HorizontalAlignment="Right"
+                                            IsVisible="{Binding EditHistory.IsAvailable}">
+                                    <Button Content="Undo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.UndoCommand}" ToolTip.Tip="{Binding EditHistory.UndoToolTip}" />
+                                    <Button Content="Redo" Height="22" Padding="7,1" FontSize="11" Command="{Binding EditHistory.RedoCommand}" ToolTip.Tip="{Binding EditHistory.RedoToolTip}" />
+                                </StackPanel>
                             <Panel>
                                 <controls:MaterialEditorPanel x:Name="DockedMaterialEditorPanel" IsVisible="False" />
                                 <controls:MonoBehaviourEditorPanel x:Name="DockedMonoBehaviourEditorPanel" IsVisible="False" />
@@ -1917,6 +1971,7 @@
                                 <controls:MeshEditorPanel x:Name="DockedMeshEditorPanel" IsVisible="False" />
                                 <controls:SceneTransformEditorPanel x:Name="DockedTransformEditorPanel" IsVisible="False" />
                             </Panel>
+                            </DockPanel>
                         </Border>
                         </Grid>
                     </Grid>

@@ -536,6 +536,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public Scene3DPreviewViewModel Scene3DPreview { get; }
 
+        public EditHistoryViewModel EditHistory { get; } = new();
+
         public Live2DPreviewViewModel Live2DPreview { get; }
 
         public ExportViewModel Export { get; }

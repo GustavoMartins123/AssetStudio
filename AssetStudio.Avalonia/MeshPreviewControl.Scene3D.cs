@@ -1661,6 +1661,7 @@ void main()
 
         private void CleanupScene3DMeshResources()
         {
+            CleanupScene3DSessionMeshOverrides();
             if (sceneUniqueGpuMeshes != null)
             {
                 for (int i = 0; i < sceneUniqueGpuMeshes.Length; i++)
@@ -1721,6 +1722,7 @@ void main()
             }
             CleanupScene3DLiveOverrideTextures();
             CleanupScene3DSessionMaterialTextures();
+            CleanupScene3DSessionTextureOverrides();
             uploadedSceneTextureLoadId = 0;
         }
 
@@ -2130,7 +2132,11 @@ void main()
             }
 
             sceneOccluderMeshes![meshIndex] = occluderMesh;
+            sceneUniqueGpuMeshes[meshIndex] = CreateSceneGpuMesh(interleavedPosNormUv, indices);
+        }
 
+        private SceneUniqueGpuMesh CreateSceneGpuMesh(float[] interleavedPosNormUv, int[] indices)
+        {
             int meshVao = GL.GenVertexArray();
             GL.BindVertexArray(meshVao);
 
@@ -2185,7 +2191,7 @@ void main()
             GL.VertexAttribPointer(11, 4, VertexAttribPointerType.Float, false, InstanceByteStride, 112);
             GL.VertexAttribDivisor(11, 1);
 
-            sceneUniqueGpuMeshes[meshIndex] = new SceneUniqueGpuMesh
+            return new SceneUniqueGpuMesh
             {
                 Vao = meshVao,
                 VertexVbo = vbo,
@@ -2198,7 +2204,9 @@ void main()
 
         private void RenderFullScene3DInstancedPass()
         {
-            var gpuMeshes = sceneUniqueGpuMeshes;
+            SyncSessionTextureGpuOverrides();
+            SyncSessionMeshGpuOverrides();
+            var gpuMeshes = ApplySessionMeshOverrides(sceneUniqueGpuMeshes);
             var snapshot = activeSceneSnapshot;
             var vm = activeSceneViewModel;
             bool isUnifiedSingle = isUnifiedAssetPreviewMode && !isScene3DMode;
@@ -2246,6 +2254,7 @@ void main()
             int meshCount = gpuMeshes.Length;
             var gpuTextures = sceneGpuTextureIds;
             var gpuTexAlpha = sceneGpuTextureHasAlpha;
+            ApplySessionTextureOverrides(ref gpuTextures, ref gpuTexAlpha);
             var singleAssetTints = isUnifiedSingle ? materialTintOverrides : null;
             bool enableSceneTextures = !isUnifiedSingle || useTextures;
             int visibleOpaque = 0;

@@ -45,6 +45,11 @@ public sealed class SceneLayerFilterItem : ViewModelBase
 /// 6-plane frustum culling, renderer/collider/trigger/inactive toggles, per-layer visibility,
 /// and live culling statistics (zero Avalonia imports).
 /// </summary>
+public sealed record Scene3DScriptChoice(string Name, string SourceFileName, long PathId)
+{
+    public override string ToString() => Name;
+}
+
 public sealed class Scene3DPreviewViewModel : ViewModelBase
 {
     private bool _isSceneModeActive;
@@ -74,6 +79,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private string _lightingSummaryText = "Lighting: Studio";
     private Scene3DPreviewSnapshot? _currentSnapshot;
     private int _pendingEditCount;
+    private int _queuedEditCount;
+    private string _selectedItemEditBadge = string.Empty;
+    private Scene3DScriptChoice? _selectedScriptChoice;
     private Scene3DRenderItem? _selectedItem;
     private string _selectedItemName = string.Empty;
     private string _selectedItemHierarchyPath = string.Empty;
@@ -100,6 +108,33 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         QueueAllEditsCommand = new RelayCommand(
             () => QueueAllEditsRequested?.Invoke(),
             () => HasPendingEdits);
+        EditSelectedMeshCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null && CanInspectSelectedMesh)
+                {
+                    EditMeshRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanInspectSelectedMesh);
+        EditSelectedTextureCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null && CanEditSelectedTexture)
+                {
+                    EditTextureRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanEditSelectedTexture);
+        EditSelectedScriptCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null && CanEditSelectedTransform)
+                {
+                    EditScriptRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanEditSelectedTransform);
         CancelLoadingCommand = new RelayCommand(() =>
         {
             IsLoading = false;
@@ -197,6 +232,81 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? InspectReferencesRequested;
     public event Action? SelectionCleared;
     public event Action? QueueAllEditsRequested;
+    public event Action<Scene3DRenderItem>? EditMeshRequested;
+    public event Action<Scene3DRenderItem>? EditTextureRequested;
+    public event Action<Scene3DRenderItem>? EditScriptRequested;
+    public event Action<Scene3DScriptChoice>? ScriptChoiceSelected;
+
+    public RelayCommand EditSelectedMeshCommand { get; }
+
+    public RelayCommand EditSelectedTextureCommand { get; }
+
+    public RelayCommand EditSelectedScriptCommand { get; }
+
+    public BulkObservableCollection<Scene3DScriptChoice> ScriptChoices { get; } = new();
+
+    public bool HasScriptChoices => ScriptChoices.Count > 0;
+
+    public Scene3DScriptChoice? SelectedScriptChoice
+    {
+        get => _selectedScriptChoice;
+        set
+        {
+            if (SetProperty(ref _selectedScriptChoice, value) && value != null)
+            {
+                ScriptChoiceSelected?.Invoke(value);
+            }
+        }
+    }
+
+    public void SetScriptChoices(IReadOnlyList<Scene3DScriptChoice> choices)
+    {
+        _selectedScriptChoice = null;
+        OnPropertyChanged(nameof(SelectedScriptChoice));
+        ScriptChoices.Clear();
+        foreach (var choice in choices ?? Array.Empty<Scene3DScriptChoice>())
+        {
+            ScriptChoices.Add(choice);
+        }
+        OnPropertyChanged(nameof(HasScriptChoices));
+    }
+
+    public bool CanEditSelectedTexture =>
+        _selectedItem != null && !_selectedItem.IsCollider && _selectedItem.TextureIndex >= 0;
+
+    public int QueuedEditCount
+    {
+        get => _queuedEditCount;
+        set
+        {
+            int clamped = Math.Max(0, value);
+            if (SetProperty(ref _queuedEditCount, clamped))
+            {
+                OnPropertyChanged(nameof(HasQueuedEdits));
+                OnPropertyChanged(nameof(QueuedEditsText));
+            }
+        }
+    }
+
+    public bool HasQueuedEdits => _queuedEditCount > 0;
+
+    public string QueuedEditsText => _queuedEditCount == 1
+        ? "1 in queue"
+        : string.Create(CultureInfo.InvariantCulture, $"{_queuedEditCount} in queue");
+
+    public string SelectedItemEditBadge
+    {
+        get => _selectedItemEditBadge;
+        set
+        {
+            if (SetProperty(ref _selectedItemEditBadge, value ?? string.Empty))
+            {
+                OnPropertyChanged(nameof(HasSelectedItemEditBadge));
+            }
+        }
+    }
+
+    public bool HasSelectedItemEditBadge => !string.IsNullOrEmpty(_selectedItemEditBadge);
 
     public Func<Task<bool>>? LeaveSceneGuardAsync { get; set; }
 
@@ -581,6 +691,11 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CanInspectSelectedMaterial));
                 OnPropertyChanged(nameof(CanEditSelectedTransform));
                 OnPropertyChanged(nameof(CanExportSelectedItem));
+                OnPropertyChanged(nameof(CanEditSelectedTexture));
+                SetScriptChoices(Array.Empty<Scene3DScriptChoice>());
+                EditSelectedMeshCommand.NotifyCanExecuteChanged();
+                EditSelectedTextureCommand.NotifyCanExecuteChanged();
+                EditSelectedScriptCommand.NotifyCanExecuteChanged();
                 FocusSelectedInHierarchyCommand.NotifyCanExecuteChanged();
                 InspectSelectedMeshCommand.NotifyCanExecuteChanged();
                 InspectSelectedMaterialCommand.NotifyCanExecuteChanged();

@@ -159,6 +159,341 @@ namespace AssetStudio.Avalonia
             activeSceneLiveTransformOverrides = Array.Empty<Scene3DLiveTransformOverride>();
             desiredSessionMaterialOverrides.Clear();
             pendingSessionMaterialGpuSync = true;
+            desiredSessionTextureOverrides.Clear();
+            pendingSessionTextureGpuSync = true;
+            desiredSessionMeshOverrides.Clear();
+            pendingSessionMeshGpuSync = true;
+        }
+
+        private readonly Dictionary<Scene3DEditKey, SessionTextureRequest> desiredSessionTextureOverrides = new();
+        private bool pendingSessionTextureGpuSync;
+        private readonly Dictionary<Scene3DEditKey, SessionTextureSlot> sessionTextureSlots = new();
+        private SessionTextureFrameEntry[] sessionTextureFrame = Array.Empty<SessionTextureFrameEntry>();
+
+        private readonly Dictionary<Scene3DEditKey, IReadOnlyDictionary<int, Scene3DMeshGeometryPayload>> desiredSessionMeshOverrides = new();
+        private bool pendingSessionMeshGpuSync;
+        private readonly Dictionary<Scene3DEditKey, SessionMeshSlot> sessionMeshSlots = new();
+        private SessionMeshFrameEntry[] sessionMeshFrame = Array.Empty<SessionMeshFrameEntry>();
+
+        private sealed record SessionTextureRequest(int[] TextureIndices, MaterialLiveTexturePayload Payload);
+
+        private sealed class SessionTextureSlot
+        {
+            public SessionTextureSlot(SessionTextureRequest request)
+            {
+                Request = request;
+            }
+
+            public SessionTextureRequest Request { get; set; }
+            public int GlTexId;
+            public MaterialLiveTexturePayload? Uploaded;
+        }
+
+        private readonly record struct SessionTextureFrameEntry(int TextureIndex, int GlTexId, bool HasAlpha);
+
+        private sealed class SessionMeshSlot
+        {
+            public SessionMeshSlot(IReadOnlyDictionary<int, Scene3DMeshGeometryPayload> payloads)
+            {
+                Payloads = payloads;
+            }
+
+            public IReadOnlyDictionary<int, Scene3DMeshGeometryPayload> Payloads { get; set; }
+            public Dictionary<int, SceneUniqueGpuMesh?> GpuMeshes { get; } = new();
+            public bool Uploaded;
+        }
+
+        private readonly record struct SessionMeshFrameEntry(int MeshIndex, SceneUniqueGpuMesh? Mesh);
+
+        public void SetScene3DSessionTextureOverride(Scene3DEditKey key, int[] textureIndices, MaterialLiveTexturePayload payload)
+        {
+            ArgumentNullException.ThrowIfNull(textureIndices);
+            ArgumentNullException.ThrowIfNull(payload);
+            lock (scene3DUploadLock)
+            {
+                desiredSessionTextureOverrides[key] = new SessionTextureRequest(textureIndices, payload);
+                pendingSessionTextureGpuSync = true;
+            }
+
+            RequestNextFrameRendering();
+        }
+
+        public void RemoveScene3DSessionTextureOverride(Scene3DEditKey key)
+        {
+            bool removed;
+            lock (scene3DUploadLock)
+            {
+                removed = desiredSessionTextureOverrides.Remove(key);
+                pendingSessionTextureGpuSync |= removed;
+            }
+
+            if (removed)
+            {
+                RequestNextFrameRendering();
+            }
+        }
+
+        public void SetScene3DSessionMeshOverride(Scene3DEditKey key, IReadOnlyDictionary<int, Scene3DMeshGeometryPayload> payloadsByMeshIndex)
+        {
+            ArgumentNullException.ThrowIfNull(payloadsByMeshIndex);
+            lock (scene3DUploadLock)
+            {
+                desiredSessionMeshOverrides[key] = payloadsByMeshIndex;
+                pendingSessionMeshGpuSync = true;
+            }
+
+            RequestNextFrameRendering();
+        }
+
+        public void RemoveScene3DSessionMeshOverride(Scene3DEditKey key)
+        {
+            bool removed;
+            lock (scene3DUploadLock)
+            {
+                removed = desiredSessionMeshOverrides.Remove(key);
+                pendingSessionMeshGpuSync |= removed;
+            }
+
+            if (removed)
+            {
+                RequestNextFrameRendering();
+            }
+        }
+
+        public void ClearScene3DSessionAssetOverrides()
+        {
+            lock (scene3DUploadLock)
+            {
+                desiredSessionTextureOverrides.Clear();
+                pendingSessionTextureGpuSync = true;
+                desiredSessionMeshOverrides.Clear();
+                pendingSessionMeshGpuSync = true;
+            }
+
+            RequestNextFrameRendering();
+        }
+
+        private void SyncSessionTextureGpuOverrides()
+        {
+            Dictionary<Scene3DEditKey, SessionTextureRequest>? desired = null;
+            lock (scene3DUploadLock)
+            {
+                if (pendingSessionTextureGpuSync)
+                {
+                    desired = new Dictionary<Scene3DEditKey, SessionTextureRequest>(desiredSessionTextureOverrides);
+                    pendingSessionTextureGpuSync = false;
+                }
+            }
+
+            if (desired == null)
+            {
+                return;
+            }
+
+            foreach (var key in new List<Scene3DEditKey>(sessionTextureSlots.Keys))
+            {
+                if (!desired.ContainsKey(key))
+                {
+                    DeleteTextureIfCreated(ref sessionTextureSlots[key].GlTexId);
+                    sessionTextureSlots.Remove(key);
+                }
+            }
+
+            bool anyBound = false;
+            var frame = new List<SessionTextureFrameEntry>();
+            foreach (var kvp in desired)
+            {
+                if (!sessionTextureSlots.TryGetValue(kvp.Key, out var slot))
+                {
+                    slot = new SessionTextureSlot(kvp.Value);
+                    sessionTextureSlots[kvp.Key] = slot;
+                }
+
+                slot.Request = kvp.Value;
+                anyBound |= SyncSingleLiveOverrideTexture(kvp.Value.Payload, ref slot.Uploaded, ref slot.GlTexId);
+                if (slot.GlTexId == 0)
+                {
+                    continue;
+                }
+
+                bool hasAlpha = slot.Uploaded is { HasAlpha: true };
+                foreach (int index in kvp.Value.TextureIndices)
+                {
+                    if (index >= 0)
+                    {
+                        frame.Add(new SessionTextureFrameEntry(index, slot.GlTexId, hasAlpha));
+                    }
+                }
+            }
+
+            sessionTextureFrame = frame.ToArray();
+            if (anyBound)
+            {
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+            }
+        }
+
+        private void ApplySessionTextureOverrides(ref int[]? gpuTextures, ref bool[]? gpuTexAlpha)
+        {
+            var frame = sessionTextureFrame;
+            if (frame.Length == 0)
+            {
+                return;
+            }
+
+            int required = 0;
+            for (int i = 0; i < frame.Length; i++)
+            {
+                required = Math.Max(required, frame[i].TextureIndex + 1);
+            }
+
+            int length = Math.Max(required, gpuTextures?.Length ?? 0);
+            var textures = new int[length];
+            var alpha = new bool[length];
+            if (gpuTextures != null)
+            {
+                Array.Copy(gpuTextures, textures, gpuTextures.Length);
+            }
+            if (gpuTexAlpha != null)
+            {
+                Array.Copy(gpuTexAlpha, alpha, Math.Min(gpuTexAlpha.Length, length));
+            }
+
+            for (int i = 0; i < frame.Length; i++)
+            {
+                textures[frame[i].TextureIndex] = frame[i].GlTexId;
+                alpha[frame[i].TextureIndex] = frame[i].HasAlpha;
+            }
+
+            gpuTextures = textures;
+            gpuTexAlpha = alpha;
+        }
+
+        private void CleanupScene3DSessionTextureOverrides()
+        {
+            foreach (var slot in sessionTextureSlots.Values)
+            {
+                DeleteTextureIfCreated(ref slot.GlTexId);
+                slot.Uploaded = null;
+            }
+
+            sessionTextureSlots.Clear();
+            sessionTextureFrame = Array.Empty<SessionTextureFrameEntry>();
+            lock (scene3DUploadLock)
+            {
+                pendingSessionTextureGpuSync = desiredSessionTextureOverrides.Count > 0;
+            }
+        }
+
+        private void SyncSessionMeshGpuOverrides()
+        {
+            if (sceneInstanceVbo == 0)
+            {
+                return;
+            }
+
+            Dictionary<Scene3DEditKey, IReadOnlyDictionary<int, Scene3DMeshGeometryPayload>>? desired = null;
+            lock (scene3DUploadLock)
+            {
+                if (pendingSessionMeshGpuSync)
+                {
+                    desired = new Dictionary<Scene3DEditKey, IReadOnlyDictionary<int, Scene3DMeshGeometryPayload>>(desiredSessionMeshOverrides);
+                    pendingSessionMeshGpuSync = false;
+                }
+            }
+
+            if (desired == null)
+            {
+                return;
+            }
+
+            foreach (var key in new List<Scene3DEditKey>(sessionMeshSlots.Keys))
+            {
+                if (!desired.TryGetValue(key, out var payloads) || !ReferenceEquals(payloads, sessionMeshSlots[key].Payloads))
+                {
+                    DeleteSessionMeshSlot(sessionMeshSlots[key]);
+                    sessionMeshSlots.Remove(key);
+                }
+            }
+
+            var frame = new List<SessionMeshFrameEntry>();
+            foreach (var kvp in desired)
+            {
+                if (!sessionMeshSlots.TryGetValue(kvp.Key, out var slot))
+                {
+                    slot = new SessionMeshSlot(kvp.Value);
+                    sessionMeshSlots[kvp.Key] = slot;
+                }
+
+                if (!slot.Uploaded)
+                {
+                    foreach (var payload in kvp.Value)
+                    {
+                        slot.GpuMeshes[payload.Key] = payload.Value.IsValid
+                            ? CreateSceneGpuMesh(payload.Value.InterleavedPosNormUv, payload.Value.Indices)
+                            : null;
+                    }
+                    slot.Uploaded = true;
+                }
+
+                foreach (var gpu in slot.GpuMeshes)
+                {
+                    frame.Add(new SessionMeshFrameEntry(gpu.Key, gpu.Value));
+                }
+            }
+
+            sessionMeshFrame = frame.ToArray();
+            GL.BindVertexArray(0);
+        }
+
+        private SceneUniqueGpuMesh[]? ApplySessionMeshOverrides(SceneUniqueGpuMesh[]? gpuMeshes)
+        {
+            var frame = sessionMeshFrame;
+            if (frame.Length == 0 || gpuMeshes == null)
+            {
+                return gpuMeshes;
+            }
+
+            var effective = (SceneUniqueGpuMesh[])gpuMeshes.Clone();
+            for (int i = 0; i < frame.Length; i++)
+            {
+                if ((uint)frame[i].MeshIndex < (uint)effective.Length && effective[frame[i].MeshIndex] != null)
+                {
+                    effective[frame[i].MeshIndex] = frame[i].Mesh!;
+                }
+            }
+
+            return effective;
+        }
+
+        private static void DeleteSessionMeshSlot(SessionMeshSlot slot)
+        {
+            foreach (var mesh in slot.GpuMeshes.Values)
+            {
+                if (mesh == null) continue;
+                if (mesh.Vao != 0) GL.DeleteVertexArray(mesh.Vao);
+                if (mesh.VertexVbo != 0) GL.DeleteBuffer(mesh.VertexVbo);
+                if (mesh.ElementEbo != 0) GL.DeleteBuffer(mesh.ElementEbo);
+                if (mesh.WireframeEbo != 0) GL.DeleteBuffer(mesh.WireframeEbo);
+            }
+
+            slot.GpuMeshes.Clear();
+            slot.Uploaded = false;
+        }
+
+        private void CleanupScene3DSessionMeshOverrides()
+        {
+            foreach (var slot in sessionMeshSlots.Values)
+            {
+                DeleteSessionMeshSlot(slot);
+            }
+
+            sessionMeshSlots.Clear();
+            sessionMeshFrame = Array.Empty<SessionMeshFrameEntry>();
+            lock (scene3DUploadLock)
+            {
+                pendingSessionMeshGpuSync = desiredSessionMeshOverrides.Count > 0;
+            }
         }
 
         private void SyncSessionMaterialGpuTextures()

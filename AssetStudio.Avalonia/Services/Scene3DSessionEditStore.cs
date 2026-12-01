@@ -57,8 +57,42 @@ public sealed record Scene3DTransformEditState(
         && MathF.Abs(a.Z - b.Z) <= CompareEpsilon;
 }
 
-public sealed class Scene3DTransformSessionEdit
+public abstract class Scene3DSessionEditEntry
 {
+    protected Scene3DSessionEditEntry(Scene3DEditKey key)
+    {
+        Key = key;
+    }
+
+    public Scene3DEditKey Key { get; }
+
+    public abstract string DisplayName { get; }
+
+    public abstract bool IsModified { get; }
+
+    public bool HasQueuedState { get; private set; }
+
+    public bool IsQueued => HasQueuedState && CurrentMatchesQueued();
+
+    public bool IsPending => HasQueuedState ? !CurrentMatchesQueued() : IsModified;
+
+    public List<string> QueuedBatchItemIds { get; } = new();
+
+    internal void MarkQueued()
+    {
+        CaptureQueuedState();
+        HasQueuedState = true;
+    }
+
+    protected abstract bool CurrentMatchesQueued();
+
+    protected abstract void CaptureQueuedState();
+}
+
+public sealed class Scene3DTransformSessionEdit : Scene3DSessionEditEntry
+{
+    private Scene3DTransformEditState? _queued;
+
     internal Scene3DTransformSessionEdit(
         Scene3DEditKey key,
         string objectName,
@@ -69,8 +103,8 @@ public sealed class Scene3DTransformSessionEdit
         string? serializedEntryName,
         Matrix4x4 parentWorldMatrixLH,
         Scene3DTransformEditState initial)
+        : base(key)
     {
-        Key = key;
         ObjectName = objectName;
         SourceFileName = sourceFileName;
         GameObjectPathId = gameObjectPathId;
@@ -82,9 +116,9 @@ public sealed class Scene3DTransformSessionEdit
         Current = initial;
     }
 
-    public Scene3DEditKey Key { get; }
-
     public string ObjectName { get; }
+
+    public override string DisplayName => ObjectName;
 
     public string SourceFileName { get; }
 
@@ -102,7 +136,11 @@ public sealed class Scene3DTransformSessionEdit
 
     public Scene3DTransformEditState Current { get; internal set; }
 
-    public bool IsModified => BuildTransformSpec() != null || BuildGameObjectSpec() != null;
+    public override bool IsModified => BuildTransformSpec() != null || BuildGameObjectSpec() != null;
+
+    protected override bool CurrentMatchesQueued() => _queued != null && Current.IsEquivalentTo(_queued);
+
+    protected override void CaptureQueuedState() => _queued = Current;
 
     public TransformEditSpec? BuildTransformSpec()
     {
@@ -174,7 +212,7 @@ public sealed record Scene3DMaterialEditState(
     public bool IsEmpty => Spec == null && LocalTextureEdits.Count == 0;
 
     public bool IsEquivalentTo(Scene3DMaterialEditState other)
-        => SpecEquals(Spec, other.Spec) && ListEquals(LocalTextureEdits, other.LocalTextureEdits);
+        => SpecEquals(Spec, other.Spec) && Scene3DEditComparison.ListEquals(LocalTextureEdits, other.LocalTextureEdits);
 
     private static bool SpecEquals(MaterialEditSpec? a, MaterialEditSpec? b)
     {
@@ -188,20 +226,23 @@ public sealed record Scene3DMaterialEditState(
             return false;
         }
 
-        return DictionaryEquals(a.Colors, b.Colors)
-            && DictionaryEquals(a.Floats, b.Floats)
-            && DictionaryEquals(a.Ints, b.Ints)
-            && ListEquals(a.Textures, b.Textures)
-            && ListEquals(a.RemoveProperties, b.RemoveProperties)
+        return Scene3DEditComparison.DictionaryEquals(a.Colors, b.Colors)
+            && Scene3DEditComparison.DictionaryEquals(a.Floats, b.Floats)
+            && Scene3DEditComparison.DictionaryEquals(a.Ints, b.Ints)
+            && Scene3DEditComparison.ListEquals(a.Textures, b.Textures)
+            && Scene3DEditComparison.ListEquals(a.RemoveProperties, b.RemoveProperties)
             && a.ShaderPPtr == b.ShaderPPtr
             && a.CustomRenderQueue == b.CustomRenderQueue
             && a.EnableInstancingVariants == b.EnableInstancingVariants
             && a.DoubleSidedGI == b.DoubleSidedGI
-            && ListEquals(a.AddValidKeywords, b.AddValidKeywords)
-            && ListEquals(a.RemoveValidKeywords, b.RemoveValidKeywords);
+            && Scene3DEditComparison.ListEquals(a.AddValidKeywords, b.AddValidKeywords)
+            && Scene3DEditComparison.ListEquals(a.RemoveValidKeywords, b.RemoveValidKeywords);
     }
+}
 
-    private static bool DictionaryEquals<TValue>(IReadOnlyDictionary<string, TValue>? a, IReadOnlyDictionary<string, TValue>? b)
+public static class Scene3DEditComparison
+{
+    public static bool DictionaryEquals<TValue>(IReadOnlyDictionary<string, TValue>? a, IReadOnlyDictionary<string, TValue>? b)
     {
         int countA = a?.Count ?? 0;
         int countB = b?.Count ?? 0;
@@ -227,7 +268,7 @@ public sealed record Scene3DMaterialEditState(
         return true;
     }
 
-    private static bool ListEquals<T>(IReadOnlyList<T>? a, IReadOnlyList<T>? b)
+    public static bool ListEquals<T>(IReadOnlyList<T>? a, IReadOnlyList<T>? b)
     {
         int countA = a?.Count ?? 0;
         int countB = b?.Count ?? 0;
@@ -249,8 +290,10 @@ public sealed record Scene3DMaterialEditState(
     }
 }
 
-public sealed class Scene3DMaterialSessionEdit
+public sealed class Scene3DMaterialSessionEdit : Scene3DSessionEditEntry
 {
+    private Scene3DMaterialEditState? _queued;
+
     internal Scene3DMaterialSessionEdit(
         Scene3DEditKey key,
         string displayName,
@@ -259,9 +302,9 @@ public sealed class Scene3DMaterialSessionEdit
         string? serializedEntryName,
         AssetItem item,
         Material? material)
+        : base(key)
     {
-        Key = key;
-        DisplayName = displayName;
+        MaterialDisplayName = displayName;
         MaterialPathId = materialPathId;
         SourcePath = sourcePath;
         SerializedEntryName = serializedEntryName;
@@ -269,9 +312,9 @@ public sealed class Scene3DMaterialSessionEdit
         Material = material;
     }
 
-    public Scene3DEditKey Key { get; }
+    public string MaterialDisplayName { get; }
 
-    public string DisplayName { get; }
+    public override string DisplayName => MaterialDisplayName;
 
     public long MaterialPathId { get; }
 
@@ -285,7 +328,144 @@ public sealed class Scene3DMaterialSessionEdit
 
     public Scene3DMaterialEditState Current { get; internal set; } = Scene3DMaterialEditState.Empty;
 
-    public bool IsModified => !Current.IsEmpty;
+    public override bool IsModified => !Current.IsEmpty;
+
+    protected override bool CurrentMatchesQueued() => _queued != null && Current.IsEquivalentTo(_queued);
+
+    protected override void CaptureQueuedState() => _queued = Current;
+}
+
+public enum Scene3DAssetEditKind
+{
+    Texture2D = 0,
+    Mesh = 1,
+    MonoBehaviour = 2
+}
+
+public abstract record Scene3DAssetEditState
+{
+    public abstract bool IsEmpty { get; }
+
+    public abstract bool IsEquivalentTo(Scene3DAssetEditState other);
+}
+
+public sealed record Scene3DTextureEditState(
+    string? ReplacementFilePath,
+    int Width,
+    int Height,
+    byte[]? ThumbnailPng,
+    bool GenerateMipmaps) : Scene3DAssetEditState
+{
+    public static readonly Scene3DTextureEditState Empty = new(null, 0, 0, null, true);
+
+    public override bool IsEmpty => string.IsNullOrWhiteSpace(ReplacementFilePath);
+
+    public override bool IsEquivalentTo(Scene3DAssetEditState other)
+    {
+        if (other is not Scene3DTextureEditState t)
+        {
+            return false;
+        }
+
+        if (IsEmpty || t.IsEmpty)
+        {
+            return IsEmpty == t.IsEmpty;
+        }
+
+        return string.Equals(ReplacementFilePath, t.ReplacementFilePath, StringComparison.OrdinalIgnoreCase)
+            && GenerateMipmaps == t.GenerateMipmaps;
+    }
+}
+
+public sealed record Scene3DMeshEditState(
+    string? ReplacementFilePath,
+    MeshReplacementSpec? Spec) : Scene3DAssetEditState
+{
+    public static readonly Scene3DMeshEditState Empty = new(null, null);
+
+    public override bool IsEmpty => Spec == null;
+
+    public override bool IsEquivalentTo(Scene3DAssetEditState other)
+    {
+        if (other is not Scene3DMeshEditState m)
+        {
+            return false;
+        }
+
+        if (IsEmpty || m.IsEmpty)
+        {
+            return IsEmpty == m.IsEmpty;
+        }
+
+        return ReferenceEquals(Spec, m.Spec)
+            && string.Equals(ReplacementFilePath, m.ReplacementFilePath, StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+public sealed record Scene3DMonoBehaviourEditState(
+    IReadOnlyList<MonoBehaviourFieldPatch> Patches) : Scene3DAssetEditState
+{
+    public static readonly Scene3DMonoBehaviourEditState Empty = new(Array.Empty<MonoBehaviourFieldPatch>());
+
+    public override bool IsEmpty => Patches.Count == 0;
+
+    public override bool IsEquivalentTo(Scene3DAssetEditState other)
+        => other is Scene3DMonoBehaviourEditState mb && Scene3DEditComparison.ListEquals(Patches, mb.Patches);
+}
+
+public sealed class Scene3DAssetSessionEdit : Scene3DSessionEditEntry
+{
+    private Scene3DAssetEditState? _queued;
+
+    internal Scene3DAssetSessionEdit(
+        Scene3DEditKey key,
+        Scene3DAssetEditKind kind,
+        string displayName,
+        long pathId,
+        string sourcePath,
+        string? serializedEntryName,
+        AssetItem item,
+        object? context)
+        : base(key)
+    {
+        Kind = kind;
+        AssetDisplayName = displayName;
+        PathId = pathId;
+        SourcePath = sourcePath;
+        SerializedEntryName = serializedEntryName;
+        Item = item;
+        Context = context;
+        Current = kind switch
+        {
+            Scene3DAssetEditKind.Texture2D => Scene3DTextureEditState.Empty,
+            Scene3DAssetEditKind.Mesh => Scene3DMeshEditState.Empty,
+            _ => Scene3DMonoBehaviourEditState.Empty
+        };
+    }
+
+    public Scene3DAssetEditKind Kind { get; }
+
+    public string AssetDisplayName { get; }
+
+    public override string DisplayName => AssetDisplayName;
+
+    public long PathId { get; }
+
+    public string SourcePath { get; }
+
+    public string? SerializedEntryName { get; }
+
+    public AssetItem Item { get; }
+
+    public object? Context { get; }
+
+    public Scene3DAssetEditState Current { get; internal set; }
+
+    public override bool IsModified => !Current.IsEmpty;
+
+    protected override bool CurrentMatchesQueued() => _queued != null && Current.IsEquivalentTo(_queued);
+
+    protected override void CaptureQueuedState() => _queued = Current;
 }
 
 public sealed class Scene3DSessionEditStore
@@ -294,6 +474,7 @@ public sealed class Scene3DSessionEditStore
 
     private readonly Dictionary<Scene3DEditKey, Scene3DTransformSessionEdit> _transforms = new();
     private readonly Dictionary<Scene3DEditKey, Scene3DMaterialSessionEdit> _materials = new();
+    private readonly Dictionary<(Scene3DAssetEditKind Kind, Scene3DEditKey Key), Scene3DAssetSessionEdit> _assets = new();
     private readonly Func<long> _clockMilliseconds;
 
     public Scene3DSessionEditStore(int historyCapacity = UndoRedoHistory.DefaultCapacity, Func<long>? clockMilliseconds = null)
@@ -309,24 +490,47 @@ public sealed class Scene3DSessionEditStore
 
     public event Action<Scene3DMaterialSessionEdit, bool>? MaterialStateApplied;
 
+    public event Action<Scene3DAssetSessionEdit, bool>? AssetStateApplied;
+
     public UndoRedoHistory History { get; }
 
     public IReadOnlyCollection<Scene3DTransformSessionEdit> Transforms => _transforms.Values;
 
     public IReadOnlyCollection<Scene3DMaterialSessionEdit> Materials => _materials.Values;
 
+    public IReadOnlyCollection<Scene3DAssetSessionEdit> Assets => _assets.Values;
+
+    public IEnumerable<Scene3DSessionEditEntry> AllEntries
+    {
+        get
+        {
+            foreach (var edit in _transforms.Values) yield return edit;
+            foreach (var edit in _materials.Values) yield return edit;
+            foreach (var edit in _assets.Values) yield return edit;
+        }
+    }
+
     public int PendingCount
     {
         get
         {
             int count = 0;
-            foreach (var edit in _transforms.Values)
+            foreach (var entry in AllEntries)
             {
-                if (edit.IsModified) count++;
+                if (entry.IsPending) count++;
             }
-            foreach (var edit in _materials.Values)
+            return count;
+        }
+    }
+
+    public int QueuedCount
+    {
+        get
+        {
+            int count = 0;
+            foreach (var entry in AllEntries)
             {
-                if (edit.IsModified) count++;
+                if (entry.IsQueued) count++;
             }
             return count;
         }
@@ -339,6 +543,9 @@ public sealed class Scene3DSessionEditStore
 
     public bool TryGetMaterial(Scene3DEditKey key, out Scene3DMaterialSessionEdit edit)
         => _materials.TryGetValue(key, out edit!);
+
+    public bool TryGetAsset(Scene3DAssetEditKind kind, Scene3DEditKey key, out Scene3DAssetSessionEdit edit)
+        => _assets.TryGetValue((kind, key), out edit!);
 
     public Scene3DTransformSessionEdit GetOrAddTransform(
         string objectName,
@@ -394,6 +601,34 @@ public sealed class Scene3DSessionEditStore
         return edit;
     }
 
+    public Scene3DAssetSessionEdit GetOrAddAsset(
+        Scene3DAssetEditKind kind,
+        string displayName,
+        string? keyFileName,
+        long pathId,
+        string sourcePath,
+        string? serializedEntryName,
+        AssetItem item,
+        object? context = null)
+    {
+        var key = Scene3DEditKey.Create(keyFileName, pathId);
+        if (!_assets.TryGetValue((kind, key), out var edit))
+        {
+            edit = new Scene3DAssetSessionEdit(
+                key,
+                kind,
+                displayName,
+                pathId,
+                sourcePath,
+                serializedEntryName,
+                item,
+                context);
+            _assets[(kind, key)] = edit;
+        }
+
+        return edit;
+    }
+
     public bool CommitTransformState(Scene3DTransformSessionEdit edit, Scene3DTransformEditState next)
     {
         ArgumentNullException.ThrowIfNull(edit);
@@ -410,7 +645,8 @@ public sealed class Scene3DSessionEditStore
         }
 
         ApplyTransformState(edit, next, fromHistory: false);
-        History.Record(new TransformStateEdit(this, edit, before, next, _clockMilliseconds()));
+        History.Record(new StateEdit<Scene3DTransformSessionEdit, Scene3DTransformEditState>(
+            this, edit, before, next, _clockMilliseconds(), $"Transform '{edit.ObjectName}'", (e, s) => ApplyTransformState(e, s, fromHistory: true)));
         return true;
     }
 
@@ -428,17 +664,59 @@ public sealed class Scene3DSessionEditStore
         {
             if (!ReferenceEquals(before.LiveOverride, next.LiveOverride) && !next.IsEmpty)
             {
-                ApplyMaterialState(edit, before with { LiveOverride = next.LiveOverride }, fromHistory: false);
+                var refreshed = before with { LiveOverride = next.LiveOverride };
+                RefreshMaterialPreviewInHistory(edit, refreshed);
+                ApplyMaterialState(edit, refreshed, fromHistory: false);
             }
             return false;
         }
 
         ApplyMaterialState(edit, next, fromHistory: false);
-        History.Record(new MaterialStateEdit(this, edit, before, next, _clockMilliseconds()));
+        History.Record(new StateEdit<Scene3DMaterialSessionEdit, Scene3DMaterialEditState>(
+            this, edit, before, next, _clockMilliseconds(), $"Material '{edit.MaterialDisplayName}'", (e, s) => ApplyMaterialState(e, s, fromHistory: true)));
+        return true;
+    }
+
+    public bool CommitAssetState(Scene3DAssetSessionEdit edit, Scene3DAssetEditState next)
+    {
+        ArgumentNullException.ThrowIfNull(edit);
+        ArgumentNullException.ThrowIfNull(next);
+        if (History.IsApplying)
+        {
+            return false;
+        }
+
+        var before = edit.Current;
+        if (before.IsEquivalentTo(next))
+        {
+            return false;
+        }
+
+        ApplyAssetState(edit, next, fromHistory: false);
+        History.Record(new StateEdit<Scene3DAssetSessionEdit, Scene3DAssetEditState>(
+            this, edit, before, next, _clockMilliseconds(), $"{edit.Kind} '{edit.AssetDisplayName}'", (e, s) => ApplyAssetState(e, s, fromHistory: true)));
         return true;
     }
 
     public void BreakUndoMerge() => History.BreakMerge();
+
+    public void MarkQueued(Scene3DSessionEditEntry entry, IEnumerable<string> batchItemIds)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        entry.QueuedBatchItemIds.Clear();
+        if (batchItemIds != null)
+        {
+            entry.QueuedBatchItemIds.AddRange(batchItemIds);
+        }
+
+        entry.MarkQueued();
+    }
+
+    public void CompleteQueueRound()
+    {
+        History.Clear();
+        Changed?.Invoke();
+    }
 
     public void RemoveTransform(Scene3DTransformSessionEdit edit)
     {
@@ -447,8 +725,7 @@ public sealed class Scene3DSessionEditStore
             return;
         }
 
-        History.RemoveWhere(e => e is TransformStateEdit t && ReferenceEquals(t.Target, edit));
-        Changed?.Invoke();
+        RemoveHistoryFor(edit);
     }
 
     public void RemoveMaterial(Scene3DMaterialSessionEdit edit)
@@ -458,20 +735,53 @@ public sealed class Scene3DSessionEditStore
             return;
         }
 
-        History.RemoveWhere(e => e is MaterialStateEdit m && ReferenceEquals(m.Target, edit));
-        Changed?.Invoke();
+        RemoveHistoryFor(edit);
+    }
+
+    public void RemoveAsset(Scene3DAssetSessionEdit edit)
+    {
+        if (edit == null || !_assets.Remove((edit.Kind, edit.Key)))
+        {
+            return;
+        }
+
+        RemoveHistoryFor(edit);
     }
 
     public void Clear()
     {
-        bool hadEntries = _transforms.Count > 0 || _materials.Count > 0;
+        bool hadEntries = _transforms.Count > 0 || _materials.Count > 0 || _assets.Count > 0;
         _transforms.Clear();
         _materials.Clear();
+        _assets.Clear();
         History.Clear();
         if (hadEntries)
         {
             Changed?.Invoke();
         }
+    }
+
+    public void ClearHistoryFor(Scene3DSessionEditEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        RemoveHistoryFor(entry);
+    }
+
+    private void RemoveHistoryFor(Scene3DSessionEditEntry entry)
+    {
+        History.RemoveWhere(e => e is IStateEdit s && ReferenceEquals(s.Target, entry));
+        Changed?.Invoke();
+    }
+
+    private void RefreshMaterialPreviewInHistory(Scene3DMaterialSessionEdit edit, Scene3DMaterialEditState refreshed)
+    {
+        History.ForEach(e =>
+        {
+            if (e is StateEdit<Scene3DMaterialSessionEdit, Scene3DMaterialEditState> m && ReferenceEquals(m.Target, edit))
+            {
+                m.ReplaceEquivalent(refreshed, static (a, b) => a.IsEquivalentTo(b));
+            }
+        });
     }
 
     private void ApplyTransformState(Scene3DTransformSessionEdit edit, Scene3DTransformEditState state, bool fromHistory)
@@ -488,82 +798,70 @@ public sealed class Scene3DSessionEditStore
         Changed?.Invoke();
     }
 
-    private sealed class TransformStateEdit : IUndoableEdit
+    private void ApplyAssetState(Scene3DAssetSessionEdit edit, Scene3DAssetEditState state, bool fromHistory)
     {
-        private readonly Scene3DSessionEditStore _store;
-        private readonly Scene3DTransformEditState _before;
-        private Scene3DTransformEditState _after;
-        private long _lastUpdateMs;
-
-        public TransformStateEdit(
-            Scene3DSessionEditStore store,
-            Scene3DTransformSessionEdit target,
-            Scene3DTransformEditState before,
-            Scene3DTransformEditState after,
-            long timestampMs)
-        {
-            _store = store;
-            Target = target;
-            _before = before;
-            _after = after;
-            _lastUpdateMs = timestampMs;
-        }
-
-        public Scene3DTransformSessionEdit Target { get; }
-
-        public string Description => $"Transform '{Target.ObjectName}'";
-
-        public void Undo() => _store.ApplyTransformState(Target, _before, fromHistory: true);
-
-        public void Redo() => _store.ApplyTransformState(Target, _after, fromHistory: true);
-
-        public bool TryMerge(IUndoableEdit next)
-        {
-            if (next is not TransformStateEdit other
-                || !ReferenceEquals(other.Target, Target)
-                || other._lastUpdateMs - _lastUpdateMs > MergeWindowMilliseconds)
-            {
-                return false;
-            }
-
-            _after = other._after;
-            _lastUpdateMs = other._lastUpdateMs;
-            return true;
-        }
+        edit.Current = state;
+        AssetStateApplied?.Invoke(edit, fromHistory);
+        Changed?.Invoke();
     }
 
-    private sealed class MaterialStateEdit : IUndoableEdit
+    private interface IStateEdit
     {
-        private readonly Scene3DSessionEditStore _store;
-        private readonly Scene3DMaterialEditState _before;
-        private Scene3DMaterialEditState _after;
+        Scene3DSessionEditEntry Target { get; }
+    }
+
+    private sealed class StateEdit<TEntry, TState> : IUndoableEdit, IStateEdit
+        where TEntry : Scene3DSessionEditEntry
+        where TState : class
+    {
+        private readonly Action<TEntry, TState> _apply;
+        private TState _before;
+        private TState _after;
         private long _lastUpdateMs;
 
-        public MaterialStateEdit(
+        public StateEdit(
             Scene3DSessionEditStore store,
-            Scene3DMaterialSessionEdit target,
-            Scene3DMaterialEditState before,
-            Scene3DMaterialEditState after,
-            long timestampMs)
+            TEntry target,
+            TState before,
+            TState after,
+            long timestampMs,
+            string description,
+            Action<TEntry, TState> apply)
         {
-            _store = store;
             Target = target;
             _before = before;
             _after = after;
             _lastUpdateMs = timestampMs;
+            Description = description;
+            _apply = apply;
         }
 
-        public Scene3DMaterialSessionEdit Target { get; }
+        public TEntry Target { get; }
 
-        public string Description => $"Material '{Target.DisplayName}'";
+        Scene3DSessionEditEntry IStateEdit.Target => Target;
 
-        public void Undo() => _store.ApplyMaterialState(Target, _before, fromHistory: true);
+        public string Description { get; }
 
-        public void Redo() => _store.ApplyMaterialState(Target, _after, fromHistory: true);
+        public void Undo() => _apply(Target, _before);
+
+        public void Redo() => _apply(Target, _after);
+
+        public void ReplaceEquivalent(TState refreshed, Func<TState, TState, bool> equivalent)
+        {
+            if (equivalent(_before, refreshed))
+            {
+                _before = refreshed;
+            }
+
+            if (equivalent(_after, refreshed))
+            {
+                _after = refreshed;
+            }
+        }
 
         public bool TryMerge(IUndoableEdit next)
         {
-            if (next is not MaterialStateEdit other
+            if (next is not StateEdit<TEntry, TState> other
                 || !ReferenceEquals(other.Target, Target)
                 || other._lastUpdateMs - _lastUpdateMs > MergeWindowMilliseconds)
             {

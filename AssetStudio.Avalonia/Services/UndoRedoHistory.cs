@@ -110,6 +110,20 @@ public sealed class UndoRedoHistory
         return true;
     }
 
+    public void ForEach(Action<IUndoableEdit> visitor)
+    {
+        ArgumentNullException.ThrowIfNull(visitor);
+        foreach (var edit in _undo)
+        {
+            visitor(edit);
+        }
+
+        foreach (var edit in _redo)
+        {
+            visitor(edit);
+        }
+    }
+
     public int RemoveWhere(Func<IUndoableEdit, bool> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
