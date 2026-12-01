@@ -214,8 +214,10 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         Assert.True(factory.IsAvailable);
         Assert.Equal(ShaderPreviewBackendKind.OpenGL, factory.PreferredBackend);
         Assert.True(ShaderPreviewService.UsesShaderPreview([2019, 3, 15]));
+        Assert.True(ShaderPreviewService.UsesShaderPreview([2022, 3, 10]));
+        Assert.True(ShaderPreviewService.UsesShaderPreview([6000, 3, 18]));
         Assert.True(ShaderPreviewService.UsesShaderPreview([7000, 0, 0, 22]));
-        Assert.False(ShaderPreviewService.UsesShaderPreview([2022, 3, 10]));
+        Assert.False(ShaderPreviewService.UsesShaderPreview([5, 2, 5]));
     }
 
     [Theory]

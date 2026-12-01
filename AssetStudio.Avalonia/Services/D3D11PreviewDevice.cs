@@ -65,7 +65,11 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             SupportsRgtc: true,
             SupportsBptc: true,
             MaxMsaaSamples: 4,
-            IsSoftwareRenderer: false);
+            IsSoftwareRenderer: false,
+            SupportsNativeSpirV: false,
+            SupportsNativeDxil: false,
+            SupportsSeparateSamplers: true,
+            MaxColorAttachments: 8);
     }
 
     public string BackendName => "Direct3D 11";
@@ -316,7 +320,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         nint geometry = desc.Geometry != null ? CreateShader(desc.Geometry.Bytecode, ShaderPreviewProgramKind.Geometry) : 0;
         nint hull = desc.Hull != null ? CreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
         nint domain = desc.Domain != null ? CreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
-        nint blend = desc.DepthOnly ? 0 : CreateBlend(desc.State);
+        nint blend = desc.DepthOnly ? 0 : CreateBlend(desc.State, desc.ColorTargetBlends);
         nint depth = CreateDepth(desc.State);
         nint rasterizer = CreateRasterizerState(new RasterizerDesc
         {
@@ -373,12 +377,17 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     public void SetRenderPass(PreviewRenderPassDesc pass)
     {
         var pipeline = GetGraphicsPipeline(pass.Pipeline);
-        nint surface = pass.ColorTarget.IsValid ? GetTexture(pass.ColorTarget).RenderView : 0;
-        nint secondarySurface = pass.SecondaryColorTarget.IsValid ? GetTexture(pass.SecondaryColorTarget).RenderView : 0;
+        Span<GpuTextureHandle> colorTargets = stackalloc GpuTextureHandle[8];
+        int colorCount = pass.CopyColorTargets(colorTargets);
+        nint* outputs = stackalloc nint[8];
+        for (int i = 0; i < colorCount; i++)
+        {
+            outputs[i] = GetTexture(colorTargets[i]).RenderView;
+        }
+        nint surface = colorCount > 0 ? outputs[0] : 0;
         nint depth = pass.DepthTarget.IsValid ? GetTexture(pass.DepthTarget).DepthView : 0;
 
-        nint* outputs = stackalloc nint[] { surface, secondarySurface };
-        uint outputCount = secondarySurface != 0 ? 2u : surface != 0 ? 1u : 0u;
+        uint outputCount = checked((uint)colorCount);
         ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
             _context, outputCount, outputCount == 0 ? null : outputs, depth);
         ((delegate* unmanaged[Stdcall]<nint, nint, float*, uint, void>)Slot(_context, 35))(_context, pipeline.Blend, null, uint.MaxValue);
@@ -658,12 +667,16 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         for (int i = 0; i < attributes.Count; i++)
         {
             var attribute = attributes[i];
-            uint format = attribute.ComponentCount switch
+            uint format = (attribute.Format, attribute.ComponentCount) switch
             {
-                1 => 41u,
-                2 => 16u,
-                3 => 6u,
-                4 => 2u,
+                (PreviewVertexAttributeFormat.UInt32, 1) => 42u, // DXGI_FORMAT_R32_UINT
+                (PreviewVertexAttributeFormat.UInt32, 2) => 17u, // DXGI_FORMAT_R32G32_UINT
+                (PreviewVertexAttributeFormat.UInt32, 3) => 7u,  // DXGI_FORMAT_R32G32B32_UINT
+                (PreviewVertexAttributeFormat.UInt32, 4) => 3u,  // DXGI_FORMAT_R32G32B32A32_UINT
+                (_, 1) => 41u,
+                (_, 2) => 16u,
+                (_, 3) => 6u,
+                (_, 4) => 2u,
                 _ => throw new NotSupportedException($"Unsupported vertex attribute component count {attribute.ComponentCount} for '{attribute.SemanticName}'.")
             };
             byte* semantic = names + i * 16;
@@ -711,22 +724,51 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         };
     }
 
-    private nint CreateBlend(ShaderPreviewState state) =>
-        CreateBlendState(new BlendDesc
+    private nint CreateBlend(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends)
+    {
+        var baseTarget = new BlendTarget
+        {
+            Enabled = state.Blend ? 1 : 0,
+            Source = BlendFactor(state.Source, alpha: false),
+            Destination = BlendFactor(state.Destination, alpha: false),
+            Operation = (int)state.Operation + 1,
+            SourceAlpha = BlendFactor(state.SourceAlpha, alpha: true),
+            DestinationAlpha = BlendFactor(state.DestinationAlpha, alpha: true),
+            AlphaOperation = (int)state.AlphaOperation + 1,
+            ColorMask = state.ColorMask
+        };
+        var desc = new BlendDesc
         {
             AlphaToCoverage = state.AlphaToMask ? 1 : 0,
-            Target = new BlendTarget
+            IndependentBlend = targetBlends is { Count: > 0 } ? 1 : 0,
+            Target = baseTarget
+        };
+        if (targetBlends is { Count: > 0 })
+        {
+            BlendTarget* targets = &desc.Target;
+            for (int i = 0; i < 8; i++)
             {
-                Enabled = state.Blend ? 1 : 0,
-                Source = BlendFactor(state.Source, alpha: false),
-                Destination = BlendFactor(state.Destination, alpha: false),
-                Operation = (int)state.Operation + 1,
-                SourceAlpha = BlendFactor(state.SourceAlpha, alpha: true),
-                DestinationAlpha = BlendFactor(state.DestinationAlpha, alpha: true),
-                AlphaOperation = (int)state.AlphaOperation + 1,
-                ColorMask = state.ColorMask
+                targets[i] = baseTarget;
             }
-        });
+            int count = Math.Min(8, targetBlends.Count);
+            for (int i = 0; i < count; i++)
+            {
+                var rt = targetBlends[i];
+                targets[i] = new BlendTarget
+                {
+                    Enabled = rt.Blend ? 1 : 0,
+                    Source = BlendFactor(rt.Source, alpha: false),
+                    Destination = BlendFactor(rt.Destination, alpha: false),
+                    Operation = (int)rt.Operation + 1,
+                    SourceAlpha = BlendFactor(rt.SourceAlpha, alpha: true),
+                    DestinationAlpha = BlendFactor(rt.DestinationAlpha, alpha: true),
+                    AlphaOperation = (int)rt.AlphaOperation + 1,
+                    ColorMask = rt.ColorMask
+                };
+            }
+        }
+        return CreateBlendState(desc);
+    }
 
     private static int BlendFactor(ShaderPreviewBlend factor, bool alpha) => factor switch
     {

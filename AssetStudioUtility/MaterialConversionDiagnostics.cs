@@ -26,6 +26,9 @@ namespace AssetStudio
     {
         InterpretedD3D11Shader,
         InterpretedOpenGlShader,
+        NativeVulkanShader,
+        NativeDirect3D12Shader,
+        NativeMetalShader,
         MaterialPbrApproximation,
         BasicFallback,
         ShaderLabText
@@ -340,7 +343,9 @@ namespace AssetStudio
             string? d3d11FailureReason = null,
             bool? hasNativeShaderBackend = null,
             string? renderedBackendName = null,
-            bool renderedWithOpenGl = false)
+            bool renderedWithOpenGl = false,
+            ShaderPreviewRenderMode? nativeRenderMode = null,
+            string? renderPipelineLabel = null)
         {
             if (surface == null) throw new ArgumentNullException(nameof(surface));
 
@@ -349,6 +354,31 @@ namespace AssetStudio
                 ? surface.SubFamilyLabel
                 : DescribeShaderFamily(surface.ShaderName);
             var exportNote = BuildExportAlignmentNote(surface.ShaderName);
+            var pipelineSuffix = string.IsNullOrWhiteSpace(renderPipelineLabel) ? "Built-in" : renderPipelineLabel.Trim();
+
+            if (nativeRenderMode is ShaderPreviewRenderMode.NativeVulkanShader
+                or ShaderPreviewRenderMode.NativeDirect3D12Shader
+                or ShaderPreviewRenderMode.NativeMetalShader)
+            {
+                var (defaultBackend, badge) = nativeRenderMode.Value switch
+                {
+                    ShaderPreviewRenderMode.NativeVulkanShader => ("Vulkan", "Vulkan Shader"),
+                    ShaderPreviewRenderMode.NativeDirect3D12Shader => ("Direct3D 12", "D3D12 Shader"),
+                    _ => ("Metal", "Metal Shader")
+                };
+                var backend = string.IsNullOrWhiteSpace(renderedBackendName) ? defaultBackend : renderedBackendName.Trim();
+                return new ShaderPreviewDiagnosticInfo
+                {
+                    RenderMode = nativeRenderMode.Value,
+                    BadgeLabel = badge,
+                    ShaderName = resolvedName,
+                    ShaderFamily = family,
+                    ShaderSubFamily = surface.SubFamilyLabel,
+                    Reason = $"Rendered with {backend} compiled {pipelineSuffix} shader passes.",
+                    ExportAlignmentNote = exportNote,
+                    PreservedChannels = surface.PreservedVisualChannels
+                };
+            }
 
             if (renderedWithOpenGl)
             {
@@ -360,7 +390,7 @@ namespace AssetStudio
                     ShaderName = resolvedName,
                     ShaderFamily = family,
                     ShaderSubFamily = surface.SubFamilyLabel,
-                    Reason = $"Rendered with {backend} compiled Built-in shader passes.",
+                    Reason = $"Rendered with {backend} compiled {pipelineSuffix} shader passes.",
                     ExportAlignmentNote = exportNote,
                     PreservedChannels = surface.PreservedVisualChannels
                 };
@@ -375,7 +405,7 @@ namespace AssetStudio
                     ShaderName = resolvedName,
                     ShaderFamily = family,
                     ShaderSubFamily = surface.SubFamilyLabel,
-                    Reason = "Rendered with Direct3D 11 compiled Built-in shader passes.",
+                    Reason = $"Rendered with Direct3D 11 compiled {pipelineSuffix} shader passes.",
                     ExportAlignmentNote = exportNote,
                     PreservedChannels = surface.PreservedVisualChannels
                 };
@@ -456,12 +486,12 @@ namespace AssetStudio
             {
                 if (!hasNativeShaderBackend.Value)
                 {
-                    return "No native shader preview backend (Direct3D 11 or OpenGL) is available on this host.";
+                    return "No native shader preview backend (Vulkan, Direct3D 11, or OpenGL) is available on this host.";
                 }
 
                 return unityVersion == null || !ShaderPreviewReader.SupportsVersion(unityVersion)
-                    ? $"Compiled shader preview supports Unity 5.3, 2017.4, 2018.2, 2019.3, 2020.3, and 7000.0 Built-in shaders (asset version: {FormatVersion(unityVersion)})."
-                    : "No supported Built-in shader preview pass was available.";
+                    ? $"Compiled shader preview does not support Unity {FormatVersion(unityVersion)} shaders (asset version: {FormatVersion(unityVersion)})."
+                    : $"No supported shader preview pass was available (asset version: {FormatVersion(unityVersion)}).";
             }
 
             return !isWindows
@@ -481,11 +511,36 @@ namespace AssetStudio
             string? d3d11FailureReason = null,
             bool? hasNativeShaderBackend = null,
             string? renderedBackendName = null,
-            bool renderedWithOpenGl = false)
+            bool renderedWithOpenGl = false,
+            ShaderPreviewRenderMode? nativeRenderMode = null,
+            string? renderPipelineLabel = null)
         {
             var resolvedName = string.IsNullOrWhiteSpace(shaderName) ? "<unresolved>" : shaderName.Trim();
             var family = DescribeShaderFamily(shaderName);
             var exportNote = BuildExportAlignmentNote(shaderName);
+            var pipelineSuffix = string.IsNullOrWhiteSpace(renderPipelineLabel) ? "Built-in" : renderPipelineLabel.Trim();
+
+            if (nativeRenderMode is ShaderPreviewRenderMode.NativeVulkanShader
+                or ShaderPreviewRenderMode.NativeDirect3D12Shader
+                or ShaderPreviewRenderMode.NativeMetalShader)
+            {
+                var (defaultBackend, badge) = nativeRenderMode.Value switch
+                {
+                    ShaderPreviewRenderMode.NativeVulkanShader => ("Vulkan", "Vulkan Shader"),
+                    ShaderPreviewRenderMode.NativeDirect3D12Shader => ("Direct3D 12", "D3D12 Shader"),
+                    _ => ("Metal", "Metal Shader")
+                };
+                var backend = string.IsNullOrWhiteSpace(renderedBackendName) ? defaultBackend : renderedBackendName.Trim();
+                return new ShaderPreviewDiagnosticInfo
+                {
+                    RenderMode = nativeRenderMode.Value,
+                    BadgeLabel = badge,
+                    ShaderName = resolvedName,
+                    ShaderFamily = family,
+                    Reason = $"Rendered with {backend} compiled {pipelineSuffix} shader passes.",
+                    ExportAlignmentNote = exportNote
+                };
+            }
 
             if (renderedWithOpenGl)
             {
@@ -496,7 +551,7 @@ namespace AssetStudio
                     BadgeLabel = "OpenGL Shader",
                     ShaderName = resolvedName,
                     ShaderFamily = family,
-                    Reason = $"Rendered with {backend} compiled Built-in shader passes.",
+                    Reason = $"Rendered with {backend} compiled {pipelineSuffix} shader passes.",
                     ExportAlignmentNote = exportNote
                 };
             }
@@ -509,7 +564,7 @@ namespace AssetStudio
                     BadgeLabel = "D3D11 Shader",
                     ShaderName = resolvedName,
                     ShaderFamily = family,
-                    Reason = "Rendered with Direct3D 11 compiled Built-in shader passes.",
+                    Reason = $"Rendered with Direct3D 11 compiled {pipelineSuffix} shader passes.",
                     ExportAlignmentNote = exportNote
                 };
             }

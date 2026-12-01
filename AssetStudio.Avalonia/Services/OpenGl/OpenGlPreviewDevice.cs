@@ -27,6 +27,13 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly uint _blitDrawFbo;
     private readonly uint _emptyVao;
 
+    private readonly delegate* unmanaged<uint, uint, void> _glEnablei;
+    private readonly delegate* unmanaged<uint, uint, void> _glDisablei;
+    private readonly delegate* unmanaged<uint, byte, byte, byte, byte, void> _glColorMaski;
+    private readonly delegate* unmanaged<uint, uint, uint, uint, uint, void> _glBlendFuncSeparatei;
+    private readonly delegate* unmanaged<uint, uint, uint, void> _glBlendEquationSeparatei;
+    private readonly bool _supportsPerTargetBlend;
+
     private int _nextHandleId = 1;
     private readonly Dictionary<int, GlBufferResource> _buffers = new();
     private readonly Dictionary<int, GlComputeBufferResource> _computeBuffers = new();
@@ -106,7 +113,11 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             SupportsRgtc: _caps.SupportsRgtc,
             SupportsBptc: _caps.SupportsBptc,
             MaxMsaaSamples: _caps.MaxMsaaSamples,
-            IsSoftwareRenderer: _caps.IsSoftwareRenderer);
+            IsSoftwareRenderer: _caps.IsSoftwareRenderer,
+            SupportsNativeSpirV: false,
+            SupportsNativeDxil: false,
+            SupportsSeparateSamplers: false,
+            MaxColorAttachments: 8);
 
         try
         {
@@ -123,6 +134,15 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 _blitReadFbo = _gl.GenFramebuffer();
                 _blitDrawFbo = _gl.GenFramebuffer();
                 _emptyVao = _gl.GenVertexArray();
+
+                _glEnablei = (delegate* unmanaged<uint, uint, void>)TryLoadOptionalGlProc("glEnablei");
+                _glDisablei = (delegate* unmanaged<uint, uint, void>)TryLoadOptionalGlProc("glDisablei");
+                _glColorMaski = (delegate* unmanaged<uint, byte, byte, byte, byte, void>)TryLoadOptionalGlProc("glColorMaski");
+                _glBlendFuncSeparatei = (delegate* unmanaged<uint, uint, uint, uint, uint, void>)TryLoadOptionalGlProc("glBlendFuncSeparatei");
+                _glBlendEquationSeparatei = (delegate* unmanaged<uint, uint, uint, void>)TryLoadOptionalGlProc("glBlendEquationSeparatei");
+                _supportsPerTargetBlend = _glEnablei != null && _glDisablei != null && _glColorMaski != null &&
+                    _glBlendFuncSeparatei != null && _glBlendEquationSeparatei != null;
+
                 _gl.DrainErrors();
             }
         }
@@ -1015,21 +1035,16 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _drawFbo);
         ClearDrawFboAttachments();
 
-        uint* drawBufs = stackalloc uint[2];
-        int drawBufCount = 0;
-        if (pass.ColorTarget.IsValid)
+        Span<GpuTextureHandle> colorTargets = stackalloc GpuTextureHandle[8];
+        int drawBufCount = pass.CopyColorTargets(colorTargets);
+        uint* drawBufs = stackalloc uint[8];
+        for (int i = 0; i < drawBufCount; i++)
         {
-            var colorTex = GetTexture(pass.ColorTarget);
-            AttachColorToDrawFbo(GlDispatchTable.GL_COLOR_ATTACHMENT0, colorTex);
+            var colorTex = GetTexture(colorTargets[i]);
+            uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0 + (uint)i;
+            AttachColorToDrawFbo(attachment, colorTex);
             colorTex.ShadowDepthMirrorDirty = true;
-            drawBufs[drawBufCount++] = GlDispatchTable.GL_COLOR_ATTACHMENT0;
-        }
-        if (pass.SecondaryColorTarget.IsValid)
-        {
-            var secondaryTex = GetTexture(pass.SecondaryColorTarget);
-            AttachColorToDrawFbo(GlDispatchTable.GL_COLOR_ATTACHMENT1, secondaryTex);
-            secondaryTex.ShadowDepthMirrorDirty = true;
-            drawBufs[drawBufCount++] = GlDispatchTable.GL_COLOR_ATTACHMENT1;
+            drawBufs[i] = attachment;
         }
         if (drawBufCount > 0)
         {
@@ -1053,7 +1068,8 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
         _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
         _gl.Viewport(pass.ViewportX, pass.ViewportY, pass.ViewportWidth, pass.ViewportHeight);
-        ApplyGraphicsState(pipeline.Desc.State, pipeline.Desc.Multisampled || pipeline.Desc.DepthBlitSamples > 1, pass.StencilReference);
+        ApplyGraphicsState(pipeline.Desc.State, pipeline.Desc.ColorTargetBlends,
+            pipeline.Desc.Multisampled || pipeline.Desc.DepthBlitSamples > 1, pass.StencilReference);
 
         if (pass.AppendTarget.IsValid)
         {
@@ -1786,8 +1802,10 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private void ClearDrawFboAttachments()
     {
-        _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
-        _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT1, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+        for (uint i = 0; i < 8; i++)
+        {
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0 + i, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+        }
         _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
         _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
     }
@@ -1835,7 +1853,8 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private void ApplyGraphicsState(ShaderPreviewState state, bool multisample, byte stencilReference)
+    private void ApplyGraphicsState(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends,
+        bool multisample, byte stencilReference)
     {
         // Y-negation in clip space reverses screen-space winding; flip FrontFace to GL_CW so FrontCounterClockwise=1 matches D3D11.
         _gl.FrontFace(_profile.FlipClipY ? GlDispatchTable.GL_CW : GlDispatchTable.GL_CCW);
@@ -1902,6 +1921,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.Disable(GlDispatchTable.GL_STENCIL_TEST);
         }
 
+        // Always apply global state baseline to all draw buffers first so unspecified MRT slots never leak stale per-RT state.
         byte mask = state.ColorMask;
         _gl.ColorMask(
             (mask & 1) != 0 ? (byte)1 : (byte)0,
@@ -1923,6 +1943,69 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             _gl.Disable(GlDispatchTable.GL_BLEND);
         }
+
+        if (targetBlends is { Count: > 0 } && _supportsPerTargetBlend)
+        {
+            int count = Math.Min(8, targetBlends.Count);
+            for (int i = 0; i < count; i++)
+            {
+                var rt = targetBlends[i];
+                byte rtMask = rt.ColorMask;
+                _glColorMaski((uint)i,
+                    (rtMask & 1) != 0 ? (byte)1 : (byte)0,
+                    (rtMask & 2) != 0 ? (byte)1 : (byte)0,
+                    (rtMask & 4) != 0 ? (byte)1 : (byte)0,
+                    (rtMask & 8) != 0 ? (byte)1 : (byte)0);
+                if (rt.Blend)
+                {
+                    _glEnablei(GlDispatchTable.GL_BLEND, (uint)i);
+                    _glBlendFuncSeparatei((uint)i,
+                        MapBlendFactor(rt.Source, alpha: false),
+                        MapBlendFactor(rt.Destination, alpha: false),
+                        MapBlendFactor(rt.SourceAlpha, alpha: true),
+                        MapBlendFactor(rt.DestinationAlpha, alpha: true));
+                    _glBlendEquationSeparatei((uint)i, MapBlendOp(rt.Operation), MapBlendOp(rt.AlphaOperation));
+                }
+                else
+                {
+                    _glDisablei(GlDispatchTable.GL_BLEND, (uint)i);
+                }
+            }
+        }
+    }
+
+    private static nint TryLoadOptionalGlProc(string name)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            if (NativeLibrary.TryLoad("libEGL.so.1", out nint egl) &&
+                NativeLibrary.TryGetExport(egl, "eglGetProcAddress", out nint eglGetProc))
+            {
+                byte[] utf8 = System.Text.Encoding.ASCII.GetBytes(name + "\0");
+                fixed (byte* pName = utf8)
+                {
+                    nint addr = ((delegate* unmanaged<byte*, nint>)eglGetProc)(pName);
+                    if (addr != 0)
+                    {
+                        return addr;
+                    }
+                }
+            }
+            if (NativeLibrary.TryLoad("libGL.so.1", out nint glLib) &&
+                NativeLibrary.TryGetExport(glLib, name, out nint direct))
+            {
+                return direct;
+            }
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            if (NativeLibrary.TryLoad("/System/Library/Frameworks/OpenGL.framework/OpenGL", out nint glFramework) &&
+                NativeLibrary.TryGetExport(glFramework, name, out nint direct))
+            {
+                return direct;
+            }
+        }
+        return 0;
     }
 
     private GlTextureFormatInfo ResolveTextureFormat(PreviewTextureFormat format, out bool needsCpuDecode)

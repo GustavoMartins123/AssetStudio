@@ -67,7 +67,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             if (!requested.HasValue)
             {
                 selected = null!;
-                failureReason = $"Unknown {BackendOverrideEnvVar} value '{rawOverride}'. Expected 'd3d11' or 'opengl'.";
+                failureReason = $"Unknown {BackendOverrideEnvVar} value '{rawOverride}'. Expected 'vulkan', 'd3d11', 'opengl', 'd3d12', or 'metal'.";
                 return false;
             }
 
@@ -91,8 +91,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         }
 
         ShaderPreviewBackendKind[] order = _isWindows()
-            ? [ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.OpenGL]
-            : [ShaderPreviewBackendKind.OpenGL];
+            ? [ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.OpenGL, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Direct3D12]
+            : [ShaderPreviewBackendKind.OpenGL, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Metal];
 
         foreach (var kind in order)
         {
@@ -107,8 +107,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
 
         selected = null!;
         failureReason = _isWindows()
-            ? "No supported Direct3D 11 or OpenGL shader preview backend is available on this Windows host."
-            : "No supported OpenGL shader preview backend is available on this host.";
+            ? "No supported Direct3D 11, OpenGL, Vulkan, or Direct3D 12 shader preview backend is available on this Windows host."
+            : "No supported OpenGL, Vulkan, or Metal shader preview backend is available on this host.";
         return false;
     }
 
@@ -138,6 +138,25 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             value.Equals("gl", StringComparison.OrdinalIgnoreCase))
         {
             return ShaderPreviewBackendKind.OpenGL;
+        }
+
+        if (value.Equals("vulkan", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("vk", StringComparison.OrdinalIgnoreCase))
+        {
+            return ShaderPreviewBackendKind.Vulkan;
+        }
+
+        if (value.Equals("d3d12", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("direct3d12", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("dx12", StringComparison.OrdinalIgnoreCase))
+        {
+            return ShaderPreviewBackendKind.Direct3D12;
+        }
+
+        if (value.Equals("metal", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("mtl", StringComparison.OrdinalIgnoreCase))
+        {
+            return ShaderPreviewBackendKind.Metal;
         }
 
         return null;

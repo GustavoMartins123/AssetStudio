@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -16,7 +17,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 {
     private const int FrameSize = ShaderPreviewService.RenderSize;
     private const int BokehPointStride = 28;
-    private const int VertexStride = 128; // 8 * Vector4
+    private const int VertexStride = 224; // 14 * Vector4 (Pos, Nrm, Tan, Col, UV0..7, BlendWeights, BlendIndices)
     private static readonly NumericsMatrix4x4 Projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(ShaderPreviewCamera.FieldOfView, 1,
         ShaderPreviewCamera.Near, ShaderPreviewCamera.Far);
     private static readonly NumericsMatrix4x4 ReversedProjection = BuiltInLightingPreview.DepthProjection(Projection, reversedDepth: true);
@@ -58,8 +59,12 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
     private readonly Dictionary<ShaderPreviewBuffer, GpuBufferHandle> _constantBuffers = new();
     private readonly Dictionary<ShaderPreviewComputeKernel, GpuComputePipelineHandle> _computeShaders = new();
     private readonly Dictionary<ShaderPreviewComputeBuffer, GpuComputeBufferHandle> _computeBuffers = new();
-    private readonly Dictionary<(int Filter, int Wrap), GpuSamplerHandle> _inlineSamplers = new();
+    private readonly Dictionary<(int Filter, int Wrap, bool Comparison), GpuSamplerHandle> _inlineSamplers = new();
     private readonly Dictionary<(ShaderPreviewGeometry Geometry, NumericsVector4? Color), (GpuBufferHandle Vertices, GpuBufferHandle Indices, int Count)> _drawMeshes = new();
+    private readonly Dictionary<(int Slot, int Width, int Height, bool Multisampled), GpuTextureHandle> _scratchMrtTargets = new();
+    private readonly Dictionary<(ShaderPreviewStage Stage, ShaderPreviewProgramKind Kind), (int Slot, int Stride)[]> _stageStructuredDecls = new();
+    private readonly Dictionary<string, GpuBufferHandle> _namedStructuredBuffers = new(StringComparer.Ordinal);
+    private readonly Dictionary<int, GpuBufferHandle> _defaultStructuredBuffers = new();
     private GpuBufferHandle _billboardVertices;
     private GpuSamplerHandle _grabSampler;
     private GpuBufferHandle _exposureHistogram;
@@ -359,6 +364,13 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     {
                         renderedTargets.Add(output);
                     }
+                    if (draw.AdditionalOutputs is { Count: > 0 } extraOutputs)
+                    {
+                        foreach (var extra in extraOutputs)
+                        {
+                            renderedTargets.Add(extra);
+                        }
+                    }
                 }
                 catch (Exception error) when (error is NotSupportedException or InvalidOperationException or InvalidDataException)
                 {
@@ -419,7 +431,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 int outputArraySize = draw.Output?.ArraySize ?? 1;
                 bool isBokehCollect = draw.PointPass == ShaderPreviewPointPass.Collect;
                 bool includeGeometryStage = draw.PointPass == ShaderPreviewPointPass.Draw && pass.Geometry != null;
-                var passKey = new PassKey(pass, outputArraySize, isBokehCollect, includeGeometryStage, usesSecondaryUv, uiElements);
+                int explicitOutputCount = (draw.Output != null ? 1 : 0) + (draw.AdditionalOutputs?.Count ?? 0);
+                var passKey = new PassKey(pass, outputArraySize, isBokehCollect, includeGeometryStage, usesSecondaryUv, uiElements, explicitOutputCount);
                 if (!_passes.TryGetValue(passKey, out var gpu))
                 {
                     ValidateStage(pass.Vertex, ShaderPreviewProgramKind.Vertex, draw);
@@ -445,7 +458,29 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         throw new NotSupportedException("The procedural preview draw requires a vertex-ID triangle list.");
                     }
 
-                    bool passMultisampled = _multisampled || _scene.DepthBlitSamples > 1;
+                    int pixelColorTargets = CountPixelColorTargets(pass.Fragment.Bytecode);
+                    int effectiveColorTargets = Math.Max(1, Math.Max(pixelColorTargets, temporal ? 2 : explicitOutputCount));
+                    effectiveColorTargets = Math.Min(effectiveColorTargets, Math.Max(1, _device.Capabilities.MaxColorAttachments));
+
+                    PreviewTextureFormat[]? targetFormats = null;
+                    if (effectiveColorTargets > 1 || draw.Output != null)
+                    {
+                        targetFormats = new PreviewTextureFormat[effectiveColorTargets];
+                        targetFormats[0] = draw.Output?.Format ?? PreviewTextureFormat.Rgba8Unorm;
+                        for (int rt = 1; rt < effectiveColorTargets; rt++)
+                        {
+                            if (draw.AdditionalOutputs != null && rt - 1 < draw.AdditionalOutputs.Count)
+                            {
+                                targetFormats[rt] = draw.AdditionalOutputs[rt - 1].Format;
+                            }
+                            else
+                            {
+                                targetFormats[rt] = PreviewTextureFormat.Rgba16Float;
+                            }
+                        }
+                    }
+
+                    bool passMultisampled = (_multisampled && draw.Output == null) || _scene.DepthBlitSamples > 1;
                     var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                         Vertex: pass.Vertex,
                         Fragment: pass.Fragment,
@@ -458,10 +493,13 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         Multisampled: passMultisampled,
                         DepthOnly: false,
                         OutputArraySize: outputArraySize,
-                        HasSecondaryColorTarget: temporal,
+                        HasSecondaryColorTarget: temporal || effectiveColorTargets > 1,
                         IsBokehCollect: isBokehCollect,
                         IsDepthBlit: _scene.DepthBlitSamples != 0,
-                        DepthBlitSamples: checked((int)_scene.DepthBlitSamples)));
+                        DepthBlitSamples: checked((int)_scene.DepthBlitSamples),
+                        ColorTargetCount: effectiveColorTargets,
+                        ColorTargetFormats: targetFormats,
+                        ColorTargetBlends: draw.ColorTargetBlends));
 
                     GpuGraphicsPipelineHandle depthBlitPipeline = default;
                     if (_scene.DepthBlitSamples != 0)
@@ -487,7 +525,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                             DepthBlitSamples: checked((int)_scene.DepthBlitSamples)));
                     }
 
-                    gpu = new GpuPass(pipeline, depthBlitPipeline, pass.Hull != null, attributes.Length != 0, FindUnusedVertexTransform(pass));
+                    gpu = new GpuPass(pipeline, depthBlitPipeline, pass.Hull != null, attributes.Length != 0,
+                        FindUnusedVertexTransform(pass), effectiveColorTargets);
                     _passes.Add(passKey, gpu);
                 }
                 else if (draw.ProceduralVertexCount != 0 && (gpu.HasVertexAttributes || gpu.HasTessellation || pass.Geometry != null))
@@ -527,8 +566,56 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     viewportHeight = output.Height;
                     _device.ClearColor(targetTexture, output.ClearColor);
                 }
-                GpuTextureHandle depthTexture = draw.Output == null ? _depth : default;
+                GpuTextureHandle depthTexture = (draw.Output == null || (draw.UseSceneDepthForOutput && !_multisampled)) ? _depth : default;
+                bool scratchMsaa = _multisampled && draw.Output == null;
                 GpuTextureHandle secondaryTexture = temporal ? GetRenderTarget(TemporalHistory[_historyReadIndex ^ 1]).Image : default;
+                GpuTextureHandle[]? additionalTargets = null;
+                if (draw.AdditionalOutputs is { Count: > 0 } extraOutputs)
+                {
+                    var rt1 = GetRenderTarget(extraOutputs[0]).Image;
+                    _device.ClearColor(rt1, extraOutputs[0].ClearColor);
+                    secondaryTexture = rt1;
+                    int totalSlots = Math.Max(gpu.ColorTargetCount, 1 + extraOutputs.Count);
+                    if (totalSlots > 2)
+                    {
+                        additionalTargets = new GpuTextureHandle[totalSlots - 2];
+                        for (int slot = 2; slot < totalSlots; slot++)
+                        {
+                            if (slot - 1 < extraOutputs.Count)
+                            {
+                                var extraTarget = extraOutputs[slot - 1];
+                                var rtImg = GetRenderTarget(extraTarget).Image;
+                                _device.ClearColor(rtImg, extraTarget.ClearColor);
+                                additionalTargets[slot - 2] = rtImg;
+                            }
+                            else
+                            {
+                                var scratch = GetScratchMrtTarget(slot, size, viewportHeight, scratchMsaa);
+                                _device.ClearColor(scratch, NumericsVector4.Zero);
+                                additionalTargets[slot - 2] = scratch;
+                            }
+                        }
+                    }
+                }
+                else if (gpu.ColorTargetCount > 1)
+                {
+                    if (!temporal)
+                    {
+                        secondaryTexture = GetScratchMrtTarget(1, size, viewportHeight, scratchMsaa);
+                        _device.ClearColor(secondaryTexture, NumericsVector4.Zero);
+                    }
+                    if (gpu.ColorTargetCount > 2)
+                    {
+                        additionalTargets = new GpuTextureHandle[gpu.ColorTargetCount - 2];
+                        for (int slot = 2; slot < gpu.ColorTargetCount; slot++)
+                        {
+                            var scratch = GetScratchMrtTarget(slot, size, viewportHeight, scratchMsaa);
+                            _device.ClearColor(scratch, NumericsVector4.Zero);
+                            additionalTargets[slot - 2] = scratch;
+                        }
+                    }
+                }
+
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: targetTexture,
                     DepthTarget: depthTexture,
@@ -539,7 +626,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     ViewportHeight: viewportHeight,
                     StencilReference: pass.State.Stencil?.Reference ?? 0,
                     SecondaryColorTarget: secondaryTexture,
-                    AppendTarget: draw.PointPass == ShaderPreviewPointPass.Collect ? _bokehPoints : default));
+                    AppendTarget: draw.PointPass == ShaderPreviewPointPass.Collect ? _bokehPoints : default,
+                    AdditionalColorTargets: additionalTargets));
 
                 int indexCount = 0;
                 if (draw.ProceduralVertexCount > 0)
@@ -665,6 +753,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     _device.SetConstantBuffer(kind, buffer.Slot, gpuBuffer);
                 }
                 var slots = new HashSet<int>();
+                _stageStructuredDecls.TryGetValue((stage, kind), out var declaredStructured);
                 foreach (var binding in stage.StructuredBuffers)
                 {
                     var resource = operation.ComputeBuffers?.GetValueOrDefault(binding.Name);
@@ -686,9 +775,32 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     {
                         _device.SetStructuredBuffer(kind, binding.Slot, _exposureHistogram);
                     }
-                    else
+                    else if (slots.Add(binding.Slot))
                     {
-                        throw new NotSupportedException($"Unsupported structured buffer '{binding.Name}'.");
+                        int declaredStride = FindStructuredStride(declaredStructured, binding.Slot);
+                        if ((operation.StructuredBuffers?.TryGetValue(binding.Name, out var sbData) == true ||
+                             _scene.StructuredBuffers?.TryGetValue(binding.Name, out sbData) == true) &&
+                            sbData != null)
+                        {
+                            var gpuSb = GetOrCreateNamedStructuredBuffer(binding.Name, sbData, declaredStride);
+                            _device.SetStructuredBuffer(kind, binding.Slot, gpuSb);
+                        }
+                        else
+                        {
+                            var fallbackSb = GetOrCreateDefaultStructuredBuffer(declaredStride > 0 ? declaredStride : 16);
+                            _device.SetStructuredBuffer(kind, binding.Slot, fallbackSb);
+                        }
+                    }
+                }
+                if (declaredStructured != null)
+                {
+                    foreach (var decl in declaredStructured)
+                    {
+                        if (slots.Add(decl.Slot))
+                        {
+                            var fallbackSb = GetOrCreateDefaultStructuredBuffer(decl.Stride > 0 ? decl.Stride : 16);
+                            _device.SetStructuredBuffer(kind, decl.Slot, fallbackSb);
+                        }
                     }
                 }
                 var samplers = new Dictionary<int, (int Filter, int Wrap, int Anisotropy, float Bias, bool Comparison)>();
@@ -746,7 +858,11 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     {
                         if (samplers.TryGetValue(binding.SamplerSlot, out var shared) && shared != sampling)
                         {
-                            throw new NotSupportedException($"Conflicting sampler bindings for '{binding.Name}'.");
+                            if (_scene.PipelineKind == RenderPipelineKind.BuiltIn)
+                            {
+                                throw new NotSupportedException($"Conflicting sampler bindings for '{binding.Name}'.");
+                            }
+                            continue;
                         }
                         samplers[binding.SamplerSlot] = sampling;
                         _device.SetSampler(kind, binding.SamplerSlot, gpu.Sampler);
@@ -754,14 +870,14 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 }
                 foreach (var binding in stage.InlineSamplers)
                 {
-                    if (!samplers.TryAdd(binding.Slot, (binding.Filter, binding.Wrap, 1, 0, false)))
+                    if (!samplers.TryAdd(binding.Slot, (binding.Filter, binding.Wrap, 1, 0, binding.IsComparison)))
                     {
                         throw new InvalidDataException($"Conflicting inline sampler at s{binding.Slot}.");
                     }
-                    var settings = (binding.Filter, binding.Wrap);
+                    var settings = (binding.Filter, binding.Wrap, binding.IsComparison);
                     if (!_inlineSamplers.TryGetValue(settings, out var sampler))
                     {
-                        sampler = _device.CreateSampler(new PreviewSamplerDesc(binding.Filter, binding.Wrap));
+                        sampler = _device.CreateSampler(new PreviewSamplerDesc(binding.Filter, binding.Wrap, Comparison: binding.IsComparison));
                         _inlineSamplers.Add(settings, sampler);
                     }
                     _device.SetSampler(kind, binding.Slot, sampler);
@@ -890,8 +1006,15 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         return (view, eye);
     }
 
+    private static bool IsSpirV(ReadOnlySpan<byte> bytecode) =>
+        bytecode.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(bytecode) == 0x07230203u;
+
     private static bool UsesVertexNormal(byte[] bytecode)
     {
+        if (IsSpirV(bytecode))
+        {
+            return false;
+        }
         var signature = FindChunk(bytecode, "ISGN"u8);
         int count = ReadSignatureCount(signature);
         for (int i = 0; i < count; i++)
@@ -906,7 +1029,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     private static ShaderPreviewParameter? FindUnusedVertexTransform(LegacyShaderPreviewPass pass)
     {
-        if (pass.Geometry != null || pass.Hull != null || pass.Fragment.Textures.Length != 0 || pass.Fragment.Buffers.Length != 0 ||
+        if (IsSpirV(pass.Vertex.Bytecode) || IsSpirV(pass.Fragment.Bytecode) ||
+            pass.Geometry != null || pass.Hull != null || pass.Fragment.Textures.Length != 0 || pass.Fragment.Buffers.Length != 0 ||
             pass.State is not { Blend: true, Source: ShaderPreviewBlend.Zero, Destination: ShaderPreviewBlend.One })
         {
             return null;
@@ -1077,6 +1201,95 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         }
     }
 
+    private GpuTextureHandle GetScratchMrtTarget(int slot, int width, int height, bool multisampled)
+    {
+        var key = (slot, width, height, multisampled);
+        if (!_scratchMrtTargets.TryGetValue(key, out var handle))
+        {
+            handle = _device.CreateTexture(new PreviewTextureDesc(
+                Width: width,
+                Height: height,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
+                SampleCount: multisampled ? 4 : 1));
+            _scratchMrtTargets.Add(key, handle);
+        }
+        return handle;
+    }
+
+    private GpuBufferHandle GetOrCreateNamedStructuredBuffer(string name, ShaderPreviewStructuredBufferData data, int declaredStride)
+    {
+        int stride = declaredStride > 0 ? declaredStride : Math.Max(4, data.Stride);
+        string cacheKey = $"{name}@{stride}";
+        if (!_namedStructuredBuffers.TryGetValue(cacheKey, out var handle))
+        {
+            byte[] payload = data.Data;
+            if (payload.Length == 0 || payload.Length % stride != 0)
+            {
+                int alignedBytes = Math.Max(stride, ((payload.Length + stride - 1) / stride) * stride);
+                var padded = new byte[alignedBytes];
+                payload.AsSpan(0, Math.Min(payload.Length, alignedBytes)).CopyTo(padded);
+                payload = padded;
+            }
+            handle = _device.CreateBuffer(payload, PreviewBufferKind.StructuredShaderResource, mutable: false, structureStride: stride);
+            _namedStructuredBuffers.Add(cacheKey, handle);
+        }
+        return handle;
+    }
+
+    private GpuBufferHandle GetOrCreateDefaultStructuredBuffer(int stride)
+    {
+        int normalizedStride = Math.Max(4, (stride + 3) & ~3);
+        if (!_defaultStructuredBuffers.TryGetValue(normalizedStride, out var handle))
+        {
+            const int defaultElementCount = 64;
+            var zeros = new byte[checked(defaultElementCount * normalizedStride)];
+            handle = _device.CreateBuffer(zeros, PreviewBufferKind.StructuredShaderResource, mutable: false, structureStride: normalizedStride);
+            _defaultStructuredBuffers.Add(normalizedStride, handle);
+        }
+        return handle;
+    }
+
+    private static int FindStructuredStride((int Slot, int Stride)[]? decls, int slot)
+    {
+        if (decls != null)
+        {
+            for (int i = 0; i < decls.Length; i++)
+            {
+                if (decls[i].Slot == slot)
+                {
+                    return decls[i].Stride;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static int CountPixelColorTargets(byte[] bytecode)
+    {
+        if (IsSpirV(bytecode))
+        {
+            return 1;
+        }
+        var signature = FindChunk(bytecode, "OSGN"u8);
+        int outputs = ReadSignatureCount(signature);
+        int maxIndex = -1;
+        for (int i = 0; i < outputs; i++)
+        {
+            int start = 8 + i * 24;
+            string semantic = ReadSemantic(signature, start);
+            if (semantic.Equals("SV_Target", StringComparison.OrdinalIgnoreCase))
+            {
+                int index = checked((int)ReadUInt(signature, start + 4));
+                if (index > maxIndex)
+                {
+                    maxIndex = index;
+                }
+            }
+        }
+        return maxIndex + 1;
+    }
+
     private readonly record struct GpuTexture(GpuTextureHandle Image, GpuSamplerHandle Sampler);
 
     private readonly record struct PassKey(
@@ -1085,14 +1298,16 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         bool IsBokehCollect,
         bool IncludeGeometryStage,
         bool UsesSecondaryUv,
-        bool UiElements);
+        bool UiElements,
+        int ExplicitOutputCount);
 
     private readonly record struct GpuPass(
         GpuGraphicsPipelineHandle Pipeline,
         GpuGraphicsPipelineHandle DepthBlitPipeline,
         bool HasTessellation,
         bool HasVertexAttributes,
-        ShaderPreviewParameter? UnusedVertexParameter);
+        ShaderPreviewParameter? UnusedVertexParameter,
+        int ColorTargetCount);
 
     private static GpuTexture UploadTexture(IShaderPreviewDevice device, ShaderPreviewTexture texture, string name, bool mutable = false)
     {
@@ -1138,6 +1353,10 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
     private void ValidateStage(ShaderPreviewStage stage, ShaderPreviewProgramKind kind, ShaderPreviewProgramOperation operation)
     {
         byte[] bytecode = stage.Bytecode;
+        if (IsSpirV(bytecode))
+        {
+            return;
+        }
         ReadOnlySpan<byte> program = FindChunk(bytecode, "SHDR"u8, "SHEX"u8);
         uint version = ReadUInt(program, 0);
         if (version >> 16 != (uint)kind || ((version >> 4) & 15) is not (4 or 5) ||
@@ -1150,6 +1369,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         {
             var signature = FindChunk(bytecode, "OSGN"u8);
             int outputs = ReadSignatureCount(signature);
+            int maxTargets = Math.Min(8, Math.Max(1, _device.Capabilities.MaxColorAttachments));
             bool historyOutput = false, depthOutput = false;
             for (int i = 0; i < outputs; i++)
             {
@@ -1157,15 +1377,24 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 string semantic = ReadSemantic(signature, start);
                 uint index = ReadUInt(signature, start + 4);
                 bool color = semantic.Equals("SV_Target", StringComparison.OrdinalIgnoreCase);
-                if (color && index == 1 && _scene.ImageEffect == ImageEffectPass.TemporalAntialiasing)
+                if (color && index < (uint)maxTargets)
                 {
-                    historyOutput = true;
+                    if (index == 1 && _scene.ImageEffect == ImageEffectPass.TemporalAntialiasing)
+                    {
+                        historyOutput = true;
+                    }
                 }
-                else if (semantic.Equals("SV_Depth", StringComparison.OrdinalIgnoreCase))
+                else if (semantic.Equals("SV_Depth", StringComparison.OrdinalIgnoreCase) ||
+                         semantic.Equals("SV_DepthGreaterEqual", StringComparison.OrdinalIgnoreCase) ||
+                         semantic.Equals("SV_DepthLessEqual", StringComparison.OrdinalIgnoreCase))
                 {
                     depthOutput = true;
                 }
-                else if (!(color && index == 0))
+                else if (semantic.Equals("SV_Coverage", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Allowed pixel coverage mask output.
+                }
+                else
                 {
                     throw new NotSupportedException($"Unsupported DXBC pixel output '{semantic}{index}'.");
                 }
@@ -1233,6 +1462,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         var draw = operation as ShaderPreviewDraw;
         var dispatch = operation as ShaderPreviewDispatch;
         var declaredOutputs = dispatch == null ? null : new HashSet<uint>();
+        List<(int Slot, int Stride)>? structuredDecls = null;
         bool hasThreadGroup = false;
         int offset = 8;
         while (offset < program.Length)
@@ -1265,9 +1495,11 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                             (samples == 0 || samples == _scene.DepthBlitSamples) ? 4u : 0u,
                         _ => ResourceDimension(texture.Dimension)
                     })),
-                    declareSampler => Array.Exists(stage.Textures, texture => texture.SamplerSlot == slot && flags ==
-                        (_lighting?.Textures.TryGetValue(texture.Name, out var lightingTexture) == true && lightingTexture.Comparison ? 1u : 0u))
-                        || flags == 0 && Array.Exists(stage.InlineSamplers, sampler => sampler.Slot == slot),
+                    declareSampler => Array.Exists(stage.Textures, texture => texture.SamplerSlot == slot &&
+                        (flags == ((_lighting?.Textures.TryGetValue(texture.Name, out var lightingTexture) == true && lightingTexture.Comparison) ||
+                                   (_scene.Textures.TryGetValue(operation.TextureSource(texture.Name), out var sceneTexture) && sceneTexture.Comparison)
+                                   ? 1u : 0u) || _scene.PipelineKind != RenderPipelineKind.BuiltIn))
+                        || flags is 0 or 1 && Array.Exists(stage.InlineSamplers, sampler => sampler.Slot == slot),
                     _ => ReadUInt(program, offset + 12) is var count && count is > 0 and <= 4096 &&
                          Array.Exists(stage.Buffers, buffer => buffer.Slot == slot && ((buffer.Size + 15) & ~15) >= count * 16)
                 };
@@ -1312,6 +1544,11 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 if (words == 4 && (token & 0x80000000) == 0)
                 {
                     uint stride = ReadUInt(program, offset + 12), slot = ReadUInt(program, offset + 8);
+                    if (opcode == 162 && stride is >= 4 and <= 4096 && (stride & 3) == 0)
+                    {
+                        structuredDecls ??= [];
+                        structuredDecls.Add((checked((int)slot), checked((int)stride)));
+                    }
                     supported = opcode switch
                     {
                         158 when dispatch != null => (token & 0x00fff800) == 0 && declaredOutputs!.Add(slot) &&
@@ -1319,12 +1556,15 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                                 MatchesBuffer(item.Name, stride)),
                         158 => stride == BokehPointStride && slot == 1 && draw?.PointPass == ShaderPreviewPointPass.Collect &&
                             kind == ShaderPreviewProgramKind.Pixel,
-                        162 when operation.ComputeBuffers != null => Array.Exists(stage.StructuredBuffers,
-                            item => item.Slot == slot && MatchesBuffer(item.Name, stride)),
-                        162 when _scene.ImageEffect == ImageEffectPass.ExposureHistogram => stride == sizeof(uint) && slot == 0 &&
-                            Array.Exists(stage.StructuredBuffers, item => item is { Name: ExposureHistogramPreview.BufferName, Slot: 0 }),
-                        _ => stride == BokehPointStride && slot == 0 && draw?.PointPass == ShaderPreviewPointPass.Draw &&
-                            kind == ShaderPreviewProgramKind.Vertex && Array.Exists(stage.StructuredBuffers, item => item is { Name: "pointBuffer", Slot: 0 })
+                        162 when operation.ComputeBuffers != null && Array.Exists(stage.StructuredBuffers,
+                            item => item.Slot == slot && MatchesBuffer(item.Name, stride)) => true,
+                        162 when _scene.ImageEffect == ImageEffectPass.ExposureHistogram && stride == sizeof(uint) && slot == 0 &&
+                            Array.Exists(stage.StructuredBuffers, item => item is { Name: ExposureHistogramPreview.BufferName, Slot: 0 }) => true,
+                        162 when stride == BokehPointStride && slot == 0 && draw?.PointPass == ShaderPreviewPointPass.Draw &&
+                            kind == ShaderPreviewProgramKind.Vertex && Array.Exists(stage.StructuredBuffers, item => item is { Name: "pointBuffer", Slot: 0 }) => true,
+                        // Generic StructuredBuffer (e.g. URP _AdditionalLightsBuffer, Forward+ urp_ZBinBuffer/urp_TileBuffer, or Custom SRP buffer).
+                        162 when dispatch == null && stride is >= 4 and <= 4096 && (stride & 3) == 0 => true,
+                        _ => false
                     };
                 }
                 if (!supported)
@@ -1337,6 +1577,10 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 throw new NotSupportedException("Shader preview does not support DXBC UAV, raw, or structured resources.");
             }
             offset += (int)words * 4;
+        }
+        if (structuredDecls is { Count: > 0 })
+        {
+            _stageStructuredDecls[(stage, kind)] = structuredDecls.ToArray();
         }
         if (dispatch != null && (!hasThreadGroup || declaredOutputs!.Count != dispatch.Kernel.Outputs.Length))
         {
@@ -1370,6 +1614,17 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     internal static PreviewVertexAttribute[] ExtractVertexAttributes(byte[] bytecode, bool usesSecondaryUv, bool uiElements)
     {
+        if (IsSpirV(bytecode))
+        {
+            return
+            [
+                new PreviewVertexAttribute("POSITION", 0, 0, 4),
+                new PreviewVertexAttribute("NORMAL", 0, 16, 4),
+                new PreviewVertexAttribute("TANGENT", 0, 32, 4),
+                new PreviewVertexAttribute("COLOR", 0, 48, 4),
+                new PreviewVertexAttribute("TEXCOORD", 0, 64, 4)
+            ];
+        }
         var signature = FindChunk(bytecode, "ISGN"u8);
         int count = ReadSignatureCount(signature);
         var attributes = new List<PreviewVertexAttribute>(count);
@@ -1380,23 +1635,31 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             uint semanticIndex = ReadUInt(signature, start + 4);
             uint systemValue = ReadUInt(signature, start + 8);
             uint componentType = ReadUInt(signature, start + 12);
-            if (systemValue == 6 && name.Equals("SV_VertexID", StringComparison.OrdinalIgnoreCase))
+            if ((systemValue == 6 || name.Equals("SV_VertexID", StringComparison.OrdinalIgnoreCase)) ||
+                (systemValue == 8 || name.Equals("SV_InstanceID", StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
-            bool uvChannel = semanticIndex <= 3 && name.Equals("TEXCOORD", StringComparison.OrdinalIgnoreCase);
-            if (systemValue != 0 || (semanticIndex != 0 && !uvChannel) || componentType != 3 /* float */)
+            string upperName = name.ToUpperInvariant();
+            bool uvChannel = semanticIndex <= 7 && upperName == "TEXCOORD";
+            bool isSkinIndices = upperName == "BLENDINDICES" && semanticIndex == 0;
+            bool isSkinWeights = upperName is "BLENDWEIGHT" or "BLENDWEIGHTS" && semanticIndex == 0;
+            bool validComponentType = componentType == 3 /* float */ ||
+                ((isSkinIndices || uvChannel) && componentType is 1 /* uint */ or 2 /* sint */);
+            if (systemValue != 0 || (semanticIndex != 0 && !uvChannel) || !validComponentType)
             {
                 throw new NotSupportedException($"Unsupported DXBC vertex input '{name}{semanticIndex}'.");
             }
-            int offset = name.ToUpperInvariant() switch
+            int offset = upperName switch
             {
                 "POSITION" => 0,
                 "NORMAL" => 16,
                 "TANGENT" => 32,
                 "COLOR" => 48,
-                "TEXCOORD" when uiElements => 64 + (int)semanticIndex * 16,
+                "TEXCOORD" when uiElements || semanticIndex >= 2 => 64 + (int)semanticIndex * 16,
                 "TEXCOORD" => usesSecondaryUv && semanticIndex == 1 ? 80 : 64,
+                "BLENDWEIGHT" or "BLENDWEIGHTS" => 192,
+                "BLENDINDICES" => 208,
                 _ => throw new NotSupportedException($"Unsupported DXBC vertex attribute '{name}'.")
             };
             int components = signature[start + 20] switch
@@ -1407,7 +1670,10 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 15 => 4,
                 _ => throw new NotSupportedException($"Unsupported DXBC component mask for '{name}'.")
             };
-            attributes.Add(new PreviewVertexAttribute(name, (int)semanticIndex, offset, components));
+            var attrFormat = componentType is 1 or 2
+                ? PreviewVertexAttributeFormat.UInt32
+                : PreviewVertexAttributeFormat.Float;
+            attributes.Add(new PreviewVertexAttribute(name, (int)semanticIndex, offset, components, attrFormat));
         }
         return attributes.ToArray();
     }
@@ -1479,9 +1745,21 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         offset <= data.Length - 4 ? BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]) : throw new EndOfStreamException("Truncated DXBC data.");
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct Vertex(NumericsVector4 Position, NumericsVector4 Normal, NumericsVector4 Tangent,
-        NumericsVector4 Color, NumericsVector4 Uv, NumericsVector4 Uv1 = default, NumericsVector4 Uv2 = default,
-        NumericsVector4 Uv3 = default);
+    private readonly record struct Vertex(
+        NumericsVector4 Position,
+        NumericsVector4 Normal,
+        NumericsVector4 Tangent,
+        NumericsVector4 Color,
+        NumericsVector4 Uv,
+        NumericsVector4 Uv1 = default,
+        NumericsVector4 Uv2 = default,
+        NumericsVector4 Uv3 = default,
+        NumericsVector4 Uv4 = default,
+        NumericsVector4 Uv5 = default,
+        NumericsVector4 Uv6 = default,
+        NumericsVector4 Uv7 = default,
+        NumericsVector4 BlendWeights = default,
+        NumericsVector4 BlendIndices = default);
 
     private static (Vertex[], uint[]) BuildPlane() =>
         ([PlaneVertex(-1, -1, 0, 0), PlaneVertex(1, -1, 1, 0), PlaneVertex(1, 1, 1, 1), PlaneVertex(-1, 1, 0, 1)],
@@ -1514,7 +1792,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             var normal = mesh.Normals[i];
             var tangent = NumericsVector3.Normalize(new NumericsVector3(normal.Y, -normal.X, 0));
             vertices[i] = new Vertex(new NumericsVector4(mesh.Positions[i], 1), new NumericsVector4(normal, 0),
-                new NumericsVector4(tangent, -1), NumericsVector4.One, new NumericsVector4(mesh.Uvs[i], 0, 0));
+                new NumericsVector4(tangent, -1), NumericsVector4.One, new NumericsVector4(mesh.Uvs[i], 0, 0),
+                BlendWeights: NumericsVector4.UnitX);
         }
         return (vertices, mesh.Indices);
     }
@@ -1614,7 +1893,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
     {
         var uv = new NumericsVector4(u, v, 0, 0);
         return new Vertex(new NumericsVector4(x, y, 0, 1), new NumericsVector4(0, 0, 1, 0),
-            new NumericsVector4(1, 0, 0, 1), NumericsVector4.One, uv);
+            new NumericsVector4(1, 0, 0, 1), NumericsVector4.One, uv, BlendWeights: NumericsVector4.UnitX);
     }
 
     private static (Vertex[], uint[]) BuildSphere()
@@ -1625,7 +1904,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         {
             float phi = uvs[i].X * MathF.Tau;
             vertices[i] = new Vertex(new NumericsVector4(positions[i], 1), new NumericsVector4(positions[i], 0),
-                new NumericsVector4(-MathF.Sin(phi), 0, MathF.Cos(phi), 1), NumericsVector4.One, new NumericsVector4(uvs[i], 0, 0));
+                new NumericsVector4(-MathF.Sin(phi), 0, MathF.Cos(phi), 1), NumericsVector4.One, new NumericsVector4(uvs[i], 0, 0),
+                BlendWeights: NumericsVector4.UnitX);
         }
         var indices = new uint[triangles.Length];
         for (int i = 0; i < indices.Length; i += 3)

@@ -9,7 +9,32 @@ namespace AssetStudio.Avalonia.Services;
 public enum ShaderPreviewBackendKind
 {
     Direct3D11,
-    OpenGL
+    OpenGL,
+    Vulkan,
+    Direct3D12,
+    Metal
+}
+
+internal enum PreviewShaderIrFormat
+{
+    Dxbc,
+    Dxil,
+    SpirV,
+    GlslCore,
+    GlslEs,
+    MetalSource,
+    MetalAir
+}
+
+internal sealed record PreviewNativeShaderStage(
+    PreviewShaderIrFormat IrFormat,
+    byte[] Bytecode,
+    string EntryPoint = "main");
+
+internal enum PreviewVertexAttributeFormat
+{
+    Float,
+    UInt32
 }
 
 internal enum PreviewTextureFormat
@@ -114,7 +139,11 @@ internal sealed record PreviewDeviceCapabilities(
     bool SupportsRgtc,
     bool SupportsBptc,
     int MaxMsaaSamples,
-    bool IsSoftwareRenderer);
+    bool IsSoftwareRenderer,
+    bool SupportsNativeSpirV = false,
+    bool SupportsNativeDxil = false,
+    bool SupportsSeparateSamplers = false,
+    int MaxColorAttachments = 8);
 
 internal readonly record struct GpuBufferHandle(int Id)
 {
@@ -180,7 +209,18 @@ internal readonly record struct PreviewVertexAttribute(
     string SemanticName,
     int SemanticIndex,
     int ByteOffset,
-    int ComponentCount);
+    int ComponentCount,
+    PreviewVertexAttributeFormat Format = PreviewVertexAttributeFormat.Float);
+
+internal readonly record struct PreviewRenderTargetBlendDesc(
+    bool Blend,
+    ShaderPreviewBlend Source = ShaderPreviewBlend.One,
+    ShaderPreviewBlend Destination = ShaderPreviewBlend.Zero,
+    ShaderPreviewBlend SourceAlpha = ShaderPreviewBlend.One,
+    ShaderPreviewBlend DestinationAlpha = ShaderPreviewBlend.Zero,
+    ShaderPreviewBlendOp Operation = ShaderPreviewBlendOp.Add,
+    ShaderPreviewBlendOp AlphaOperation = ShaderPreviewBlendOp.Add,
+    byte ColorMask = 15);
 
 internal sealed record PreviewGraphicsPipelineDesc(
     ShaderPreviewStage Vertex,
@@ -197,10 +237,24 @@ internal sealed record PreviewGraphicsPipelineDesc(
     bool HasSecondaryColorTarget = false,
     bool IsBokehCollect = false,
     bool IsDepthBlit = false,
-    int DepthBlitSamples = 0);
+    int DepthBlitSamples = 0,
+    int ColorTargetCount = 1,
+    IReadOnlyList<PreviewTextureFormat>? ColorTargetFormats = null,
+    IReadOnlyList<PreviewRenderTargetBlendDesc>? ColorTargetBlends = null,
+    PreviewNativeShaderStage? NativeVertex = null,
+    PreviewNativeShaderStage? NativeFragment = null,
+    PreviewNativeShaderStage? NativeGeometry = null,
+    PreviewNativeShaderStage? NativeHull = null,
+    PreviewNativeShaderStage? NativeDomain = null)
+{
+    internal int EffectiveColorTargetCount => DepthOnly
+        ? 0
+        : Math.Max(ColorTargetCount, HasSecondaryColorTarget ? 2 : 1);
+}
 
 internal sealed record PreviewComputePipelineDesc(
-    ShaderPreviewComputeKernel Kernel);
+    ShaderPreviewComputeKernel Kernel,
+    PreviewNativeShaderStage? NativeCompute = null);
 
 internal readonly record struct PreviewRenderPassDesc(
     GpuTextureHandle ColorTarget,
@@ -212,7 +266,39 @@ internal readonly record struct PreviewRenderPassDesc(
     int ViewportHeight,
     byte StencilReference = 0,
     GpuTextureHandle SecondaryColorTarget = default,
-    GpuAppendBufferHandle AppendTarget = default);
+    GpuAppendBufferHandle AppendTarget = default,
+    IReadOnlyList<GpuTextureHandle>? AdditionalColorTargets = null)
+{
+    /// <summary>
+    /// Copies active color targets in attachment order into <paramref name="destination"/>:
+    /// RT0 = <see cref="ColorTarget"/>, RT1 = <see cref="SecondaryColorTarget"/> (when valid),
+    /// followed by any valid entries in <see cref="AdditionalColorTargets"/>.
+    /// </summary>
+    internal int CopyColorTargets(Span<GpuTextureHandle> destination)
+    {
+        int count = 0;
+        if (ColorTarget.IsValid && count < destination.Length)
+        {
+            destination[count++] = ColorTarget;
+        }
+        if (SecondaryColorTarget.IsValid && count < destination.Length)
+        {
+            destination[count++] = SecondaryColorTarget;
+        }
+        if (AdditionalColorTargets != null)
+        {
+            for (int i = 0; i < AdditionalColorTargets.Count && count < destination.Length; i++)
+            {
+                var target = AdditionalColorTargets[i];
+                if (target.IsValid)
+                {
+                    destination[count++] = target;
+                }
+            }
+        }
+        return count;
+    }
+}
 
 internal interface IShaderPreviewDevice : IDisposable
 {
@@ -321,6 +407,9 @@ internal sealed partial class ShaderPreviewRendererFactory
     private static bool _builtInBackendsRegistered;
 
     static partial void RegisterBuiltInBackends();
+    static partial void RegisterVulkanBackend();
+    static partial void RegisterDirect3D12Backend();
+    static partial void RegisterMetalBackend();
 
     internal static void RegisterBackend(ShaderPreviewBackendRegistration registration)
     {
@@ -347,6 +436,9 @@ internal sealed partial class ShaderPreviewRendererFactory
             {
                 _builtInBackendsRegistered = true;
                 RegisterBuiltInBackends();
+                RegisterVulkanBackend();
+                RegisterDirect3D12Backend();
+                RegisterMetalBackend();
             }
             return RegisteredBackends.ToArray();
         }
