@@ -104,6 +104,7 @@ public partial class MainWindow
 
     private void ResetScene3DSessionEdits()
     {
+        StopScene3DAnimation();
         _dockedTransformSessionEdit = null;
         _dockedMaterialSessionEdit = null;
         _dockedAssetSessionEdit = null;

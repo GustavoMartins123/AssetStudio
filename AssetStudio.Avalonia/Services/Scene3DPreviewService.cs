@@ -44,6 +44,15 @@ public static class Scene3DMeshGeometryBuilder
     }
 
     public static Scene3DMeshGeometryPayload BuildFromMesh(Mesh? mesh, int firstSubMesh = 0, int subMeshCount = 0)
+        => BuildFromMesh(mesh, firstSubMesh, subMeshCount, null, null, deformedFrame: false);
+
+    public static Scene3DMeshGeometryPayload BuildFromMesh(
+        Mesh? mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        float[]? positionOverride,
+        float[]? normalOverride,
+        bool deformedFrame)
     {
         if (mesh == null)
         {
@@ -58,15 +67,17 @@ public static class Scene3DMeshGeometryBuilder
 
         // Reuse the exact 3/4-component vertex and normal stride rules from MeshPreviewControl.MeshProcessing
         // and ModelConverter (Unity 6 SNorm16x4 / Float16x4 streams decode as 4-float elements!).
-        int posStride = mesh.m_Vertices.Length == mesh.m_VertexCount * 4 ? 4 : 3;
-        int vCount = Math.Min(mesh.m_VertexCount, mesh.m_Vertices.Length / posStride);
+        var sourceVertices = positionOverride ?? mesh.m_Vertices;
+        int posStride = positionOverride != null ? 3 : mesh.m_Vertices.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        int vCount = Math.Min(mesh.m_VertexCount, sourceVertices.Length / posStride);
         if (vCount <= 0)
         {
             return Scene3DMeshGeometryPayload.Empty;
         }
 
-        int normStride = mesh.m_Normals != null && mesh.m_Normals.Length == mesh.m_VertexCount * 4 ? 4 : 3;
-        bool hasNormals = mesh.m_Normals != null && mesh.m_Normals.Length >= vCount * normStride;
+        var sourceNormals = normalOverride ?? mesh.m_Normals;
+        int normStride = normalOverride != null ? 3 : mesh.m_Normals != null && mesh.m_Normals.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        bool hasNormals = sourceNormals != null && sourceNormals.Length >= vCount * normStride;
 
         int uvStride = 0;
         if (mesh.m_UV0 != null && vCount > 0 && mesh.m_UV0.Length >= vCount * 2 && mesh.m_UV0.Length % vCount == 0)
@@ -85,9 +96,9 @@ public static class Scene3DMeshGeometryBuilder
         {
             int o = v * VertexFloatStride;
             int po = v * posStride;
-            float vx = mesh.m_Vertices[po + 0];
-            float vy = mesh.m_Vertices[po + 1];
-            float vz = mesh.m_Vertices[po + 2];
+            float vx = sourceVertices[po + 0];
+            float vy = sourceVertices[po + 1];
+            float vz = sourceVertices[po + 2];
             // Convert Unity left-handed (+X right, +Y up, +Z forward) to right-handed OpenGL
             // matching ModelConverter.cs (-X, Y, Z) so signs, buildings, and text are never mirrored.
             verts[o + 0] = float.IsFinite(vx) ? -vx : 0f;
@@ -96,9 +107,9 @@ public static class Scene3DMeshGeometryBuilder
             if (hasNormals)
             {
                 int no = v * normStride;
-                float nx = mesh.m_Normals![no + 0];
-                float ny = mesh.m_Normals[no + 1];
-                float nz = mesh.m_Normals[no + 2];
+                float nx = sourceNormals![no + 0];
+                float ny = sourceNormals[no + 1];
+                float nz = sourceNormals[no + 2];
                 if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
                 {
                     float lenSq = nx * nx + ny * ny + nz * nz;
@@ -158,9 +169,18 @@ public static class Scene3DMeshGeometryBuilder
         {
             ComputeSmoothNormalsInPlace(verts, indices);
         }
-        else if (hasNormals && validNormalCount > 0 && indices.Length >= 3)
+        else if (!deformedFrame && hasNormals && validNormalCount > 0 && indices.Length >= 3)
         {
             EnsureTriangleWindingMatchesVertexNormals(verts, indices);
+        }
+
+        if (deformedFrame)
+        {
+            return new Scene3DMeshGeometryPayload
+            {
+                InterleavedPosNormUv = verts,
+                Indices = indices
+            };
         }
 
         var occluderMesh = Scene3DOccluderMesh.FromInterleavedPosNormUv(verts, indices, VertexFloatStride);

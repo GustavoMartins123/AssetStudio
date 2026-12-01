@@ -1,0 +1,238 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using AssetStudio.Avalonia.Services;
+using Xunit;
+
+namespace AssetStudio.Tests;
+
+public sealed class Scene3DAnimationTests
+{
+    [Fact]
+    public void Playback_MovesAnimatedChildAndConvertsToRightHandedSpace()
+    {
+        var sf = CreateSerializedFile("anim_scene.assets");
+        var rootGo = CreateGameObject(sf, 10, "Door", out var rootTr, null);
+        var pivotGo = CreateGameObject(sf, 20, "Pivot", out _, rootTr);
+        CreateGameObject(sf, 30, "Frame", out _, rootTr);
+
+        var clip = CreateClip(sf, 900, "Open", CreatePositionCurve("Pivot", (0f, new Vector3(0, 0, 0)), (1f, new Vector3(2, 0, 0))));
+        var snapshot = CreateSnapshot(
+            CreateItem(0, pivotGo, meshIndex: 0),
+            CreateItem(1, rootGo, meshIndex: 0),
+            CreateItem(2, sf.ObjectsDic[30] as GameObject ?? throw new InvalidOperationException(), meshIndex: 0));
+
+        var rig = Scene3DAnimationRig.Build(rootTr);
+        Assert.Equal(3, rig.Count);
+        Assert.Equal("Pivot", rig.Paths[1]);
+
+        var playback = Scene3DAnimationPlayback.Create(rig, clip, null, snapshot, out string reason);
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+        Assert.Equal(1f, playback!.Duration);
+        Assert.Equal(1, playback.AnimatedObjectCount);
+
+        var frame = playback.Evaluate(0.5f);
+        var moved = Assert.Single(frame.Transforms);
+        Assert.Equal(20, moved.GameObjectPathId);
+        Assert.Equal(-1f, moved.WorldMatrix.Translation.X, 4);
+        Assert.Equal(0f, moved.WorldMatrix.Translation.Y, 4);
+        Assert.Empty(frame.Meshes);
+
+        Assert.Equal(0.25f, playback.WrapTime(1.25), 4);
+    }
+
+    [Fact]
+    public void Playback_ReportsClipsThatDoNotMatchTheHierarchy()
+    {
+        var sf = CreateSerializedFile("anim_nomatch.assets");
+        var rootGo = CreateGameObject(sf, 10, "Root", out var rootTr, null);
+        var clip = CreateClip(sf, 901, "Other", CreatePositionCurve("Missing/Bone", (0f, new Vector3(0, 0, 0)), (1f, new Vector3(1, 0, 0))));
+        var snapshot = CreateSnapshot(CreateItem(0, rootGo, meshIndex: 0));
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(rootTr), clip, null, snapshot, out string reason);
+
+        Assert.Null(playback);
+        Assert.Contains("no Transform curves", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Playback_SkinsMeshVerticesFromAnimatedBones()
+    {
+        var sf = CreateSerializedFile("anim_skin.assets");
+        var rootGo = CreateGameObject(sf, 10, "Character", out var rootTr, null);
+        CreateGameObject(sf, 20, "Hips", out var hipsTr, rootTr);
+        var bodyGo = CreateGameObject(sf, 30, "Body", out _, rootTr);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        var renderer = (SkinnedMeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SkinnedMeshRenderer));
+        renderer.assetsFile = sf;
+        renderer.m_PathID = 501;
+        renderer.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, sf);
+        renderer.m_Bones = new[] { new PPtr<Transform>(0, hipsTr.m_PathID, sf) };
+        bodyGo.m_SkinnedMeshRenderer = renderer;
+
+        var clip = CreateClip(sf, 902, "Jump", CreatePositionCurve("Hips", (0f, new Vector3(0, 0, 0)), (1f, new Vector3(0, 2, 0))));
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            UniqueMeshes = new[] { new Scene3DUniqueMesh { MeshIndex = 0, Name = "Body" } },
+            Items = new[] { CreateItem(0, bodyGo, meshIndex: 0) }
+        };
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(rootTr), clip, null, snapshot, out string reason);
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+
+        var frame = playback!.Evaluate(1f);
+        Assert.Empty(frame.Transforms);
+        var meshFrame = Assert.Single(frame.Meshes).Value;
+        Assert.Equal(3, meshFrame.Indices.Length);
+        Assert.Equal(3 * 8, meshFrame.Vertices.Length);
+        for (int v = 0; v < 3; v++)
+        {
+            Assert.Equal(mesh.m_Vertices![v * 3 + 1] + 2f, meshFrame.Vertices[v * 8 + 1], 4);
+            Assert.Equal(-mesh.m_Vertices[v * 3], meshFrame.Vertices[v * 8], 4);
+        }
+    }
+
+    [Fact]
+    public void TrackSet_SamplesBetweenKeysAndHoldsEnds()
+    {
+        var tracks = new AnimationTrackSet();
+        tracks.AddPosition(0, 0f, new OpenTK.Mathematics.Vector3(0, 0, 0));
+        tracks.AddPosition(0, 2f, new OpenTK.Mathematics.Vector3(4, 0, 0));
+        tracks.SortAll();
+        var fallback = new OpenTK.Mathematics.Vector3(9, 9, 9);
+
+        Assert.Equal(2f, tracks.SamplePosition(0, 1f, fallback).X, 4);
+        Assert.Equal(4f, tracks.SamplePosition(0, 5f, fallback).X, 4);
+        Assert.Equal(0f, tracks.SamplePosition(0, -1f, fallback).X, 4);
+        Assert.Equal(fallback, tracks.SamplePosition(1, 1f, fallback));
+        Assert.True(tracks.HasAnyTrack(0));
+        Assert.False(tracks.HasAnyTrack(1));
+    }
+
+    [Fact]
+    public void SkinBinding_ConvertsUnityColumnMajorMatricesToRowVectorForm()
+    {
+        var unity = Matrix4x4.Translate(new Vector3(3f, 4f, 5f));
+
+        var converted = Scene3DSkinBinding.FromUnityMatrix(unity);
+
+        Assert.Equal(new System.Numerics.Vector3(3, 4, 5), converted.Translation);
+        Assert.Equal(new System.Numerics.Vector3(4, 4, 5), System.Numerics.Vector3.Transform(new System.Numerics.Vector3(1, 0, 0), converted));
+    }
+
+    private static SerializedFile CreateSerializedFile(string name)
+    {
+        var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        typeof(SerializedFile).GetField("objectCollectionLock", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(sf, new object());
+        sf.fileName = name;
+        sf.fullName = name;
+        sf.originalPath = name;
+        sf.Objects = new List<AssetStudio.Object>();
+        sf.ObjectsDic = new Dictionary<long, AssetStudio.Object>();
+        sf.ObjectInfoDic = new Dictionary<long, ObjectInfo>();
+        sf.m_Externals = new List<FileIdentifier>();
+        sf.version = new[] { 2022, 3, 10, 1 };
+        return sf;
+    }
+
+    private static GameObject CreateGameObject(SerializedFile sf, long pathId, string name, out Transform tr, Transform? parent)
+    {
+        var go = (GameObject)RuntimeHelpers.GetUninitializedObject(typeof(GameObject));
+        go.assetsFile = sf;
+        go.m_PathID = pathId;
+        go.m_Name = name;
+        go.m_IsActive = true;
+
+        tr = (Transform)RuntimeHelpers.GetUninitializedObject(typeof(Transform));
+        tr.assetsFile = sf;
+        tr.m_PathID = pathId + 1000;
+        tr.m_GameObject = new PPtr<GameObject>(0, pathId, sf);
+        tr.m_LocalPosition = Vector3.Zero;
+        tr.m_LocalRotation = new Quaternion(0, 0, 0, 1);
+        tr.m_LocalScale = Vector3.One;
+        tr.m_Father = parent != null ? new PPtr<Transform>(0, parent.m_PathID, sf) : new PPtr<Transform>(0, 0, sf);
+        tr.m_Children = Array.Empty<PPtr<Transform>>();
+        go.m_Transform = tr;
+        go.m_Components = new[] { new PPtr<Component>(0, tr.m_PathID, sf) };
+        sf.AddObject(go);
+        sf.AddObject(tr);
+        if (parent != null)
+        {
+            parent.m_Children = parent.m_Children.Append(new PPtr<Transform>(0, tr.m_PathID, sf)).ToArray();
+        }
+
+        return go;
+    }
+
+    private static Vector3Curve CreatePositionCurve(string path, params (float Time, Vector3 Value)[] keys)
+    {
+        var curve = (AnimationCurve<Vector3>)RuntimeHelpers.GetUninitializedObject(typeof(AnimationCurve<Vector3>));
+        curve.m_Curve = keys.Select(key =>
+        {
+            var keyframe = (Keyframe<Vector3>)RuntimeHelpers.GetUninitializedObject(typeof(Keyframe<Vector3>));
+            keyframe.time = key.Time;
+            keyframe.value = key.Value;
+            return keyframe;
+        }).ToArray();
+        var vectorCurve = (Vector3Curve)RuntimeHelpers.GetUninitializedObject(typeof(Vector3Curve));
+        vectorCurve.path = path;
+        vectorCurve.curve = curve;
+        return vectorCurve;
+    }
+
+    private static AnimationClip CreateClip(SerializedFile sf, long pathId, string name, Vector3Curve positionCurve)
+    {
+        var clip = (AnimationClip)RuntimeHelpers.GetUninitializedObject(typeof(AnimationClip));
+        clip.assetsFile = sf;
+        clip.m_PathID = pathId;
+        clip.m_Name = name;
+        clip.m_PositionCurves = new[] { positionCurve };
+        return clip;
+    }
+
+    private static Mesh CreateSkinnedTriangle(SerializedFile sf, long pathId)
+    {
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.assetsFile = sf;
+        mesh.m_PathID = pathId;
+        mesh.m_Name = "Body";
+        mesh.m_VertexCount = 3;
+        mesh.m_Vertices = new[] { 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f };
+        mesh.m_Normals = new[] { 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f };
+        mesh.m_UV0 = new[] { 0f, 0f, 1f, 0f, 0f, 1f };
+        mesh.m_Indices = new List<uint> { 0, 1, 2 };
+        var subMesh = (SubMesh)RuntimeHelpers.GetUninitializedObject(typeof(SubMesh));
+        subMesh.indexCount = 3;
+        subMesh.vertexCount = 3;
+        mesh.m_SubMeshes = new[] { subMesh };
+        mesh.m_BindPose = new[] { Matrix4x4.Scale(Vector3.One) };
+        mesh.m_Skin = Enumerable.Range(0, 3)
+            .Select(static _ => new BoneWeights4 { boneIndex = new[] { 0, 0, 0, 0 }, weight = new[] { 1f, 0f, 0f, 0f } })
+            .ToArray();
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
+        typeof(Mesh).GetField("m_ProcessLock", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, new object());
+        sf.AddObject(mesh);
+        return mesh;
+    }
+
+    private static Scene3DRenderItem CreateItem(int index, GameObject go, int meshIndex) => new()
+    {
+        Index = index,
+        MeshIndex = meshIndex,
+        Name = go.m_Name,
+        GameObjectPathId = go.m_PathID,
+        SourceFileName = go.assetsFile.fileName,
+        IsActive = true
+    };
+
+    private static Scene3DPreviewSnapshot CreateSnapshot(params Scene3DRenderItem[] items) => new()
+    {
+        UniqueMeshes = new[] { new Scene3DUniqueMesh { MeshIndex = 0, Name = "Mesh" } },
+        Items = items
+    };
+}

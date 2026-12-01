@@ -163,6 +163,7 @@ namespace AssetStudio.Avalonia
             pendingSessionTextureGpuSync = true;
             desiredSessionMeshOverrides.Clear();
             pendingSessionMeshGpuSync = true;
+            ResetSceneAnimationLocked();
         }
 
         private readonly Dictionary<Scene3DEditKey, SessionTextureRequest> desiredSessionTextureOverrides = new();
@@ -470,11 +471,10 @@ namespace AssetStudio.Avalonia
         {
             foreach (var mesh in slot.GpuMeshes.Values)
             {
-                if (mesh == null) continue;
-                if (mesh.Vao != 0) GL.DeleteVertexArray(mesh.Vao);
-                if (mesh.VertexVbo != 0) GL.DeleteBuffer(mesh.VertexVbo);
-                if (mesh.ElementEbo != 0) GL.DeleteBuffer(mesh.ElementEbo);
-                if (mesh.WireframeEbo != 0) GL.DeleteBuffer(mesh.WireframeEbo);
+                if (mesh != null)
+                {
+                    DeleteSceneGpuMesh(mesh);
+                }
             }
 
             slot.GpuMeshes.Clear();

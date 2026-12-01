@@ -1001,7 +1001,7 @@ void main()
             Scene3DLiveTransformOverride[] transformOverrides;
             lock (scene3DUploadLock)
             {
-                transformOverrides = activeSceneLiveTransformOverrides;
+                transformOverrides = EffectiveSceneTransformOverridesLocked();
             }
 
             return Scene3DRayPicker.PickClosestItem(
@@ -1662,6 +1662,7 @@ void main()
         private void CleanupScene3DMeshResources()
         {
             CleanupScene3DSessionMeshOverrides();
+            CleanupSceneAnimationMeshes();
             if (sceneUniqueGpuMeshes != null)
             {
                 for (int i = 0; i < sceneUniqueGpuMeshes.Length; i++)
@@ -2206,7 +2207,8 @@ void main()
         {
             SyncSessionTextureGpuOverrides();
             SyncSessionMeshGpuOverrides();
-            var gpuMeshes = ApplySessionMeshOverrides(sceneUniqueGpuMeshes);
+            SyncSceneAnimationMeshGpu();
+            var gpuMeshes = ApplySceneAnimationMeshes(ApplySessionMeshOverrides(sceneUniqueGpuMeshes));
             var snapshot = activeSceneSnapshot;
             var vm = activeSceneViewModel;
             bool isUnifiedSingle = isUnifiedAssetPreviewMode && !isScene3DMode;
@@ -2269,7 +2271,7 @@ void main()
             lock (scene3DUploadLock)
             {
                 liveOverride = activeSceneLiveMaterialOverride;
-                transformOverrides = activeSceneLiveTransformOverrides;
+                transformOverrides = EffectiveSceneTransformOverridesLocked();
             }
             var sessionSlots = sessionMaterialSlotsFrame;
 

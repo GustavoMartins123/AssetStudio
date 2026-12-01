@@ -135,6 +135,21 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 }
             },
             () => CanEditSelectedTransform);
+        AnimateSelectedCommand = new RelayCommand(
+            () =>
+            {
+                if (_selectedItem != null && CanEditSelectedTransform)
+                {
+                    AnimateRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => CanEditSelectedTransform);
+        ToggleAnimationPauseCommand = new RelayCommand(
+            () => AnimationPauseToggled?.Invoke(),
+            () => IsAnimationPlaying);
+        StopAnimationCommand = new RelayCommand(
+            () => StopAnimationRequested?.Invoke(),
+            () => IsAnimationPlaying);
         CancelLoadingCommand = new RelayCommand(() =>
         {
             IsLoading = false;
@@ -236,6 +251,87 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? EditTextureRequested;
     public event Action<Scene3DRenderItem>? EditScriptRequested;
     public event Action<Scene3DScriptChoice>? ScriptChoiceSelected;
+    public event Action<Scene3DRenderItem>? AnimateRequested;
+    public event Action<Scene3DAnimationChoice>? AnimationChoiceSelected;
+    public event Action? AnimationPauseToggled;
+    public event Action? StopAnimationRequested;
+
+    private Scene3DAnimationChoice? _selectedAnimationChoice;
+    private bool _isAnimationPlaying;
+    private bool _isAnimationPaused;
+    private string _animationStatusText = string.Empty;
+
+    public RelayCommand AnimateSelectedCommand { get; }
+
+    public RelayCommand ToggleAnimationPauseCommand { get; }
+
+    public RelayCommand StopAnimationCommand { get; }
+
+    public BulkObservableCollection<Scene3DAnimationChoice> AnimationChoices { get; } = new();
+
+    public bool HasAnimationChoices => AnimationChoices.Count > 0;
+
+    public Scene3DAnimationChoice? SelectedAnimationChoice
+    {
+        get => _selectedAnimationChoice;
+        set
+        {
+            if (SetProperty(ref _selectedAnimationChoice, value) && value != null)
+            {
+                AnimationChoiceSelected?.Invoke(value);
+            }
+        }
+    }
+
+    public void SetAnimationChoices(IReadOnlyList<Scene3DAnimationChoice> choices, Scene3DAnimationChoice? selected = null)
+    {
+        AnimationChoices.Clear();
+        foreach (var choice in choices ?? Array.Empty<Scene3DAnimationChoice>())
+        {
+            AnimationChoices.Add(choice);
+        }
+
+        _selectedAnimationChoice = selected;
+        OnPropertyChanged(nameof(SelectedAnimationChoice));
+        OnPropertyChanged(nameof(HasAnimationChoices));
+    }
+
+    public bool IsAnimationPlaying
+    {
+        get => _isAnimationPlaying;
+        set
+        {
+            if (SetProperty(ref _isAnimationPlaying, value))
+            {
+                if (!value)
+                {
+                    IsAnimationPaused = false;
+                }
+                ToggleAnimationPauseCommand.NotifyCanExecuteChanged();
+                StopAnimationCommand.NotifyCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool IsAnimationPaused
+    {
+        get => _isAnimationPaused;
+        set
+        {
+            if (SetProperty(ref _isAnimationPaused, value))
+            {
+                OnPropertyChanged(nameof(AnimationPauseButtonText));
+            }
+        }
+    }
+
+    public string AnimationPauseButtonText => _isAnimationPaused ? "Resume" : "Pause";
+
+    public string AnimationStatusText
+    {
+        get => _animationStatusText;
+        set => SetProperty(ref _animationStatusText, value ?? string.Empty);
+    }
 
     public RelayCommand EditSelectedMeshCommand { get; }
 
@@ -696,6 +792,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 EditSelectedMeshCommand.NotifyCanExecuteChanged();
                 EditSelectedTextureCommand.NotifyCanExecuteChanged();
                 EditSelectedScriptCommand.NotifyCanExecuteChanged();
+                AnimateSelectedCommand.NotifyCanExecuteChanged();
                 FocusSelectedInHierarchyCommand.NotifyCanExecuteChanged();
                 InspectSelectedMeshCommand.NotifyCanExecuteChanged();
                 InspectSelectedMaterialCommand.NotifyCanExecuteChanged();

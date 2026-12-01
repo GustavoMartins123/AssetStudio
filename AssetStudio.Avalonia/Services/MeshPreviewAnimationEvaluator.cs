@@ -14,6 +14,56 @@ internal sealed class AnimationTrackSet
 
     public int TotalTrackCount => PosTracks.Count + RotTracks.Count + ScaleTracks.Count;
 
+    public bool HasAnyTrack(int boneIdx) =>
+        PosTracks.ContainsKey(boneIdx) || RotTracks.ContainsKey(boneIdx) || ScaleTracks.ContainsKey(boneIdx);
+
+    public global::OpenTK.Mathematics.Vector3 SamplePosition(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback) =>
+        PosTracks.TryGetValue(boneIdx, out var track) && track.Count > 0
+            ? SampleTrack(track, time, global::OpenTK.Mathematics.Vector3.Lerp)
+            : fallback;
+
+    public global::OpenTK.Mathematics.Quaternion SampleRotation(int boneIdx, float time, global::OpenTK.Mathematics.Quaternion fallback) =>
+        RotTracks.TryGetValue(boneIdx, out var track) && track.Count > 0
+            ? SampleTrack(track, time, global::OpenTK.Mathematics.Quaternion.Slerp)
+            : fallback;
+
+    public global::OpenTK.Mathematics.Vector3 SampleScale(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 fallback) =>
+        ScaleTracks.TryGetValue(boneIdx, out var track) && track.Count > 0
+            ? SampleTrack(track, time, global::OpenTK.Mathematics.Vector3.Lerp)
+            : fallback;
+
+    private static T SampleTrack<T>(List<(float time, T value)> track, float t, Func<T, T, float, T> blend)
+    {
+        if (track.Count == 1 || t <= track[0].time)
+        {
+            return track[0].value;
+        }
+
+        if (t >= track[^1].time)
+        {
+            return track[^1].value;
+        }
+
+        int lo = 0;
+        int hi = track.Count - 2;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) >>> 1;
+            if (track[mid].time <= t)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        var span = track[lo + 1].time - track[lo].time;
+        var factor = span > 1e-6f ? (t - track[lo].time) / span : 0f;
+        return blend(track[lo].value, track[lo + 1].value, factor);
+    }
+
     public void AddPosition(int boneIdx, float time, global::OpenTK.Mathematics.Vector3 value)
     {
         if (time > MaxTime)
