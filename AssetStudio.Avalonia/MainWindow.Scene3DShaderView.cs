@@ -115,6 +115,7 @@ public partial class MainWindow
     private long _scene3DShaderRenderSequence;
     private long _scene3DShaderLastAppliedRenderSequence;
     private long _scene3DShaderLastCapturedDirtyVersion = -1;
+    private long _scene3DShaderLastObservedCameraMoveTimestamp;
     private long _scene3DShaderLastAnimatedRenderTimestamp;
     private long _scene3DShaderLastStatusUpdateTimestamp;
     private int _scene3DShaderLastRenderedSignature;
@@ -178,6 +179,7 @@ public partial class MainWindow
         _scene3DShaderClock.Restart();
         Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
         _scene3DShaderLastCapturedDirtyVersion = -1;
+        _scene3DShaderLastObservedCameraMoveTimestamp = 0;
         _scene3DShaderLastAnimatedRenderTimestamp = 0;
         _scene3DShaderLastStatusUpdateTimestamp = 0;
         _scene3DShaderNeedsSettledFrame = false;
@@ -275,6 +277,7 @@ public partial class MainWindow
         _scene3DShaderRenderSequence = 0;
         _scene3DShaderLastAppliedRenderSequence = 0;
         _scene3DShaderLastCapturedDirtyVersion = -1;
+        _scene3DShaderLastObservedCameraMoveTimestamp = 0;
         _scene3DShaderLastAnimatedRenderTimestamp = 0;
         _scene3DShaderLastStatusUpdateTimestamp = 0;
         Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
@@ -391,18 +394,17 @@ public partial class MainWindow
         if (cameraMoving)
         {
             // Never schedule interactive D3D11 frames or contend UI/GL capture locks while flying/dragging;
-            // schedule ONE crisp settled render immediately after SceneCameraSettleDelayMs elapses.
+            // CaptureScene3DShaderViewRequest() also returns null while IsSceneCameraMoving is true.
+            // Keep the timer active so the first tick after motion settles captures and renders one crisp 1x frame.
             _scene3DShaderNeedsSettledFrame = true;
-            if (_scene3DShaderSnapshot != null && _scene3DShaderWorker != null)
-            {
-                return;
-            }
+            return;
         }
 
         long dirtyVersion = GLPreviewControl.SceneShaderDirtyVersion;
-        bool needsSettledFrame = _scene3DShaderNeedsSettledFrame && !cameraMoving;
-        bool needsAnimatedRefresh = !cameraMoving
-            && _scene3DShaderHasAnimatedVisibleDraws
+        long cameraMoveTimestamp = GLPreviewControl.LastSceneCameraMoveTimestamp;
+        bool cameraMovedSinceLastSettled = cameraMoveTimestamp != _scene3DShaderLastObservedCameraMoveTimestamp;
+        bool needsSettledFrame = _scene3DShaderNeedsSettledFrame || cameraMovedSinceLastSettled;
+        bool needsAnimatedRefresh = _scene3DShaderHasAnimatedVisibleDraws
             && ElapsedMillisecondsSince(_scene3DShaderLastAnimatedRenderTimestamp) >= Scene3DShaderAnimatedIdleIntervalMs;
         bool needsMorePrep = _scene3DShaderHasMoreToPrepare && !_scene3DShaderPreparing;
 
@@ -424,13 +426,16 @@ public partial class MainWindow
         }
 
         var worker = _scene3DShaderWorker;
+        bool isNewSnapshot = false;
         if (worker == null || _scene3DShaderAssetSession == null || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot))
         {
+            isNewSnapshot = true;
             ResetWorkerForNewSnapshot(request.Snapshot);
             worker = _scene3DShaderWorker!;
         }
 
         var session = _scene3DShaderAssetSession!;
+        bool dirtyChanged = isNewSnapshot || dirtyVersion != _scene3DShaderLastCapturedDirtyVersion;
         _scene3DShaderLastCapturedDirtyVersion = dirtyVersion;
         var prepToken = _scene3DShaderPrepCts?.Token ?? CancellationToken.None;
         int generation = _scene3DShaderGeneration;
@@ -442,10 +447,18 @@ public partial class MainWindow
 
         SyncDynamicScene3DShaderMeshes(worker, request, generation, prepToken);
 
-        // Defer D3D11 frame rendering while the camera is actively moving or still in interactive settle window.
-        if (cameraMoving || request.IsInteractiveQuality)
+        // Defer D3D11 frame rendering if the capture somehow reported interactive quality.
+        if (request.IsInteractiveQuality)
         {
             _scene3DShaderNeedsSettledFrame = true;
+            return;
+        }
+
+        if (!dirtyChanged
+            && !_scene3DShaderAssetsChanged
+            && !needsSettledFrame
+            && !needsAnimatedRefresh)
+        {
             return;
         }
 
@@ -455,6 +468,7 @@ public partial class MainWindow
             Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
             _scene3DShaderAssetsChanged = false;
             _scene3DShaderNeedsSettledFrame = false;
+            _scene3DShaderLastObservedCameraMoveTimestamp = cameraMoveTimestamp;
             _scene3DShaderHasAnimatedVisibleDraws = false;
             if (_scene3DShaderLastRenderedCount != 0)
             {
@@ -465,8 +479,13 @@ public partial class MainWindow
         }
 
         bool forceRender = _scene3DShaderAssetsChanged || needsSettledFrame || needsAnimatedRefresh;
+        if (needsSettledFrame)
+        {
+            Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
+        }
         _scene3DShaderAssetsChanged = false;
         _scene3DShaderNeedsSettledFrame = false;
+        _scene3DShaderLastObservedCameraMoveTimestamp = cameraMoveTimestamp;
         if (needsAnimatedRefresh)
         {
             _scene3DShaderLastAnimatedRenderTimestamp = Stopwatch.GetTimestamp();
@@ -474,6 +493,7 @@ public partial class MainWindow
 
         long renderSequence = ++_scene3DShaderRenderSequence;
         float time = (float)_scene3DShaderClock.Elapsed.TotalSeconds;
+        var renderedViewProj = request.ViewRightHanded * request.ProjectionOpenGl;
 
         worker.ScheduleRender(
                 (renderer, renderToken) => BuildAndRenderScene3DShaderFrame(
@@ -528,7 +548,7 @@ public partial class MainWindow
                         }
 
                         _scene3DShaderLastAppliedRenderSequence = renderSequence;
-                        GLPreviewControl?.SetScene3DShaderFrame(outcome.Frame);
+                        GLPreviewControl?.SetScene3DShaderFrame(outcome.Frame, renderedViewProj);
                         UpdateScene3DShaderStatus(outcome.Frame?.RenderedItemIndices.Count ?? 0, force: false);
                     }
                     else if (task.Exception != null)
