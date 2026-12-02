@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace AssetStudio
 {
@@ -19,7 +20,7 @@ namespace AssetStudio
             set => s_enableXorInversionHeuristic = value;
         }
 
-        private readonly object _syncRoot = new();
+        private object? _syncRoot;
         private bool needSearch;
         private string path = string.Empty;
         private SerializedFile? assetsFile;
@@ -28,6 +29,11 @@ namespace AssetStudio
         private BinaryReader? reader;
         private readonly byte[]? rawData;
         private bool isEmbedded;
+
+        private object SyncRoot =>
+            Volatile.Read(ref _syncRoot)
+            ?? Interlocked.CompareExchange(ref _syncRoot, new object(), null)
+            ?? _syncRoot!;
 
         public int Size { get => (int)size; }
 
@@ -64,7 +70,7 @@ namespace AssetStudio
 
         private BinaryReader GetReader(out bool shouldDispose)
         {
-            lock (_syncRoot)
+            lock (SyncRoot)
             {
                 shouldDispose = false;
                 if (needSearch)
@@ -490,7 +496,7 @@ namespace AssetStudio
                 }
                 else
                 {
-                    lock (_syncRoot)
+                    lock (SyncRoot)
                     {
                         binaryReader.BaseStream.Position = offset;
                         data = binaryReader.ReadBytes((int)size);
@@ -546,7 +552,7 @@ namespace AssetStudio
                 }
                 else
                 {
-                    lock (_syncRoot)
+                    lock (SyncRoot)
                     {
                         binaryReader.BaseStream.Position = offset;
                         read = ReadExact(binaryReader, buff, 0, toRead);
