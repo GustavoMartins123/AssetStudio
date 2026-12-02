@@ -269,9 +269,15 @@ namespace AssetStudio.Avalonia
         protected override void OnPointerReleased(PointerReleasedEventArgs e)
         {
             base.OnPointerReleased(e);
+            bool wasCameraDragging = isSceneCameraPointerDragging;
             isSceneCameraPointerDragging = false;
             EndTransformGizmoDrag();
             e.Pointer.Capture(null);
+            if (wasCameraDragging && isScene3DMode && !scene3DSuspendedByHiddenTab)
+            {
+                MarkSceneShaderDirty();
+                RequestNextFrameRendering();
+            }
             e.Handled = true;
         }
 
@@ -479,6 +485,10 @@ namespace AssetStudio.Avalonia
             if (pressedFlyKeys.Remove(e.Key) && pressedFlyKeys.Count == 0)
             {
                 StopSceneFlyTimer();
+                if (isScene3DMode && !scene3DSuspendedByHiddenTab)
+                {
+                    MarkSceneShaderDirty();
+                }
             }
         }
 

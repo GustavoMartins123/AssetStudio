@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services;
 using OpenTK.Graphics.OpenGL;
@@ -28,8 +29,8 @@ namespace AssetStudio.Avalonia
     {
         public const int SceneCameraSettleDelayMs = 150;
         internal const int SceneShaderMaxSettledLongEdge = 1920;
-        internal const int SceneShaderMaxInteractiveLongEdge = 960;
-        internal const double SceneShaderInteractiveScale = 0.5;
+        internal const float SceneShaderPoseAbsoluteEpsilon = 1e-5f;
+        internal const float SceneShaderPoseRelativeEpsilon = 1e-6f;
 
         private const string vsSceneShaderComposite = @"
 out vec2 vUv;
@@ -49,7 +50,7 @@ void main()
 {
     vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     float depth = texture(uDepth, uv).r;
-    if (depth >= 1.0)
+    if (!(depth >= 0.0 && depth < 1.0))
     {
         discard;
     }
@@ -67,8 +68,12 @@ void main()
 {
     vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     float depth = texture(uDepth, uv).r;
+    if (!(depth >= 0.0 && depth < 1.0))
+    {
+        discard;
+    }
     vec4 color = texture(uColor, uv);
-    if (depth >= 1.0 || (color.a <= 0.002 && max(max(color.r, color.g), color.b) <= 0.002))
+    if (color.a <= 0.002 && max(max(color.r, color.g), color.b) <= 0.002)
     {
         discard;
     }
@@ -76,31 +81,177 @@ void main()
     gl_FragDepth = depth;
 }";
 
-        private readonly struct SceneShaderCaptureCandidate
+        internal static string SceneShaderCompositeFragmentShaderSource => fsSceneShaderComposite;
+        internal static string SceneShaderTransparentCompositeFragmentShaderSource => fsSceneShaderTransparentComposite;
+
+        internal static string BuildSceneShaderFragmentPrecisionHeader(bool isGlesContext) =>
+            isGlesContext
+                ? "precision highp float;\nprecision highp sampler2D;"
+                : string.Empty;
+
+        internal sealed class SceneOcclusionVisibilitySnapshot
         {
-            public SceneShaderCaptureCandidate(
-                Scene3DRenderItem item,
-                System.Numerics.Matrix4x4 world,
-                System.Numerics.Vector3 boundsCenter,
-                bool hasTransformOverride,
-                bool hasAnimatedMesh)
+            private const int MaxBitsetItemIndex = 1 << 20;
+
+            private readonly uint[] _occludedBits;
+            private readonly HashSet<int>? _overflowOccludedIndices;
+
+            private SceneOcclusionVisibilitySnapshot(
+                Scene3DPreviewSnapshot snapshot,
+                System.Numerics.Matrix4x4 viewProj,
+                float viewportWidth,
+                float viewportHeight,
+                int meshVersion,
+                uint[] occludedBits,
+                HashSet<int>? overflowOccludedIndices,
+                int occludedCount)
             {
-                Item = item;
-                World = world;
-                BoundsCenter = boundsCenter;
-                HasTransformOverride = hasTransformOverride;
-                HasAnimatedMesh = hasAnimatedMesh;
+                Snapshot = snapshot;
+                ViewProj = viewProj;
+                ViewportWidth = viewportWidth;
+                ViewportHeight = viewportHeight;
+                MeshVersion = meshVersion;
+                _occludedBits = occludedBits;
+                _overflowOccludedIndices = overflowOccludedIndices;
+                OccludedCount = occludedCount;
             }
 
-            public Scene3DRenderItem Item { get; }
-            public System.Numerics.Matrix4x4 World { get; }
-            public System.Numerics.Vector3 BoundsCenter { get; }
-            public bool HasTransformOverride { get; }
-            public bool HasAnimatedMesh { get; }
+            public Scene3DPreviewSnapshot Snapshot { get; }
+            public System.Numerics.Matrix4x4 ViewProj { get; }
+            public float ViewportWidth { get; }
+            public float ViewportHeight { get; }
+            public int MeshVersion { get; }
+            public int OccludedCount { get; }
+
+            public static SceneOcclusionVisibilitySnapshot Create(
+                Scene3DPreviewSnapshot snapshot,
+                in System.Numerics.Matrix4x4 viewProj,
+                float viewportWidth,
+                float viewportHeight,
+                int meshVersion,
+                IReadOnlyList<int>? occludedItemIndices)
+            {
+                if (occludedItemIndices == null || occludedItemIndices.Count == 0)
+                {
+                    return new SceneOcclusionVisibilitySnapshot(
+                        snapshot,
+                        viewProj,
+                        viewportWidth,
+                        viewportHeight,
+                        meshVersion,
+                        Array.Empty<uint>(),
+                        null,
+                        0);
+                }
+
+                int maxBitIndex = -1;
+                for (int i = 0; i < occludedItemIndices.Count; i++)
+                {
+                    int idx = occludedItemIndices[i];
+                    if (idx >= 0 && idx <= MaxBitsetItemIndex && idx > maxBitIndex)
+                    {
+                        maxBitIndex = idx;
+                    }
+                }
+
+                uint[] bits = maxBitIndex >= 0 ? new uint[(maxBitIndex >> 5) + 1] : Array.Empty<uint>();
+                HashSet<int>? overflow = null;
+                int uniqueCount = 0;
+
+                for (int i = 0; i < occludedItemIndices.Count; i++)
+                {
+                    int idx = occludedItemIndices[i];
+                    if (idx < 0)
+                    {
+                        continue;
+                    }
+
+                    if (idx <= MaxBitsetItemIndex)
+                    {
+                        int word = idx >> 5;
+                        uint mask = 1u << (idx & 31);
+                        if ((bits[word] & mask) == 0)
+                        {
+                            bits[word] |= mask;
+                            uniqueCount++;
+                        }
+                    }
+                    else
+                    {
+                        overflow ??= new HashSet<int>();
+                        if (overflow.Add(idx))
+                        {
+                            uniqueCount++;
+                        }
+                    }
+                }
+
+                return new SceneOcclusionVisibilitySnapshot(
+                    snapshot,
+                    viewProj,
+                    viewportWidth,
+                    viewportHeight,
+                    meshVersion,
+                    bits,
+                    overflow,
+                    uniqueCount);
+            }
+
+            public bool Matches(
+                Scene3DPreviewSnapshot snapshot,
+                in System.Numerics.Matrix4x4 viewProj,
+                float viewportWidth,
+                float viewportHeight,
+                int meshVersion)
+            {
+                return ReferenceEquals(Snapshot, snapshot)
+                    && MeshVersion == meshVersion
+                    && MathF.Abs(ViewportWidth - viewportWidth) <= 0.5f
+                    && MathF.Abs(ViewportHeight - viewportHeight) <= 0.5f
+                    && AreViewProjectionsApproximatelyEqual(ViewProj, viewProj);
+            }
+
+            public bool IsOccluded(int itemIndex)
+            {
+                if (itemIndex < 0)
+                {
+                    return false;
+                }
+
+                int word = itemIndex >> 5;
+                if ((uint)word < (uint)_occludedBits.Length)
+                {
+                    return (_occludedBits[word] & (1u << (itemIndex & 31))) != 0;
+                }
+
+                return _overflowOccludedIndices != null && _overflowOccludedIndices.Contains(itemIndex);
+            }
         }
 
-        private (System.Numerics.Matrix4x4 View, System.Numerics.Matrix4x4 Projection, System.Numerics.Vector3 Eye)? lastScene3DShaderCamera;
+        internal struct SceneShaderPboPair
+        {
+            public int Pbo0;
+            public int Pbo1;
+            public int NextSlot;
+
+            public int AdvanceAndGetBuffer()
+            {
+                int selected = NextSlot == 0 ? Pbo0 : Pbo1;
+                NextSlot ^= 1;
+                return selected;
+            }
+        }
+
+        private sealed record Scene3DShaderCameraSnapshot(
+            System.Numerics.Matrix4x4 View,
+            System.Numerics.Matrix4x4 Projection,
+            System.Numerics.Vector3 Eye,
+            System.Numerics.Matrix4x4 ViewProj);
+
+        private Scene3DShaderCameraSnapshot? lastScene3DShaderCamera;
+        private Scene3DShaderCameraSnapshot? lastCapturedScene3DShaderCamera;
         private Scene3DShaderFrame? pendingScene3DShaderFrame;
+        private System.Numerics.Matrix4x4? pendingScene3DShaderViewProj;
         private Scene3DShaderFrame? uploadedScene3DShaderFrame;
         private bool pendingReleaseSceneShaderTextures;
         private int sceneShaderCompositeProgram;
@@ -122,6 +273,13 @@ void main()
         private int sceneShaderTransparentDepthTexture;
         private int sceneShaderTransparentDepthTexWidth;
         private int sceneShaderTransparentDepthTexHeight;
+        private SceneShaderPboPair sceneShaderColorPbos;
+        private SceneShaderPboPair sceneShaderDepthPbos;
+        private SceneShaderPboPair sceneShaderTransparentColorPbos;
+        private SceneShaderPboPair sceneShaderTransparentDepthPbos;
+        private bool sceneShaderBytePboProbed;
+        private bool sceneShaderFloatPboProbed;
+        private bool sceneShaderPboDisabled;
         private bool sceneShaderCompositeFailed;
 
         private long sceneShaderDirtyVersion;
@@ -167,6 +325,24 @@ void main()
         internal void MarkSceneShaderDirty()
         {
             Interlocked.Increment(ref sceneShaderDirtyVersion);
+        }
+
+        internal void PublishSceneOcclusionVisibilitySnapshot(SceneOcclusionVisibilitySnapshot? snapshot)
+        {
+            Volatile.Write(ref latestSceneOcclusionSnapshot, snapshot);
+        }
+
+        private void ResetScene3DShaderCameraTracking()
+        {
+            Volatile.Write(ref lastScene3DShaderCamera, null);
+            Volatile.Write(ref lastCapturedScene3DShaderCamera, null);
+        }
+
+        private void ClearPendingScene3DShaderFrameLocked()
+        {
+            pendingScene3DShaderFrame = null;
+            pendingScene3DShaderViewProj = null;
+            pendingReleaseSceneShaderTextures = true;
         }
 
         private void NotifySceneCameraMoved(bool pointerDrag = false)
@@ -247,8 +423,9 @@ void main()
             double logicalWidth,
             double logicalHeight,
             double renderScaling,
-            bool isInteractiveQuality)
+            bool isInteractiveQuality = false)
         {
+            _ = isInteractiveQuality;
             double safeLogicalW = double.IsFinite(logicalWidth) && logicalWidth > 0 ? logicalWidth : 1.0;
             double safeLogicalH = double.IsFinite(logicalHeight) && logicalHeight > 0 ? logicalHeight : 1.0;
             double baseScale = double.IsFinite(renderScaling) && renderScaling > 0
@@ -258,20 +435,10 @@ void main()
             double targetW = safeLogicalW * baseScale;
             double targetH = safeLogicalH * baseScale;
 
-            if (isInteractiveQuality)
-            {
-                targetW *= SceneShaderInteractiveScale;
-                targetH *= SceneShaderInteractiveScale;
-            }
-
-            int maxLongEdge = isInteractiveQuality
-                ? SceneShaderMaxInteractiveLongEdge
-                : SceneShaderMaxSettledLongEdge;
-
             double longEdge = Math.Max(targetW, targetH);
-            if (longEdge > maxLongEdge)
+            if (longEdge > SceneShaderMaxSettledLongEdge)
             {
-                double clampFactor = maxLongEdge / longEdge;
+                double clampFactor = SceneShaderMaxSettledLongEdge / longEdge;
                 targetW *= clampFactor;
                 targetH *= clampFactor;
             }
@@ -281,11 +448,119 @@ void main()
             return (width, height);
         }
 
+        internal static bool AreViewProjectionsApproximatelyEqual(
+            in System.Numerics.Matrix4x4 a,
+            in System.Numerics.Matrix4x4 b)
+        {
+            return ComponentsClose(a.M11, b.M11)
+                && ComponentsClose(a.M12, b.M12)
+                && ComponentsClose(a.M13, b.M13)
+                && ComponentsClose(a.M14, b.M14)
+                && ComponentsClose(a.M21, b.M21)
+                && ComponentsClose(a.M22, b.M22)
+                && ComponentsClose(a.M23, b.M23)
+                && ComponentsClose(a.M24, b.M24)
+                && ComponentsClose(a.M31, b.M31)
+                && ComponentsClose(a.M32, b.M32)
+                && ComponentsClose(a.M33, b.M33)
+                && ComponentsClose(a.M34, b.M34)
+                && ComponentsClose(a.M41, b.M41)
+                && ComponentsClose(a.M42, b.M42)
+                && ComponentsClose(a.M43, b.M43)
+                && ComponentsClose(a.M44, b.M44);
+
+            static bool ComponentsClose(float lhs, float rhs)
+            {
+                if (!float.IsFinite(lhs) || !float.IsFinite(rhs))
+                {
+                    return false;
+                }
+
+                float diff = MathF.Abs(lhs - rhs);
+                float scale = MathF.Max(MathF.Abs(lhs), MathF.Abs(rhs));
+                float tolerance = MathF.Max(SceneShaderPoseAbsoluteEpsilon, scale * SceneShaderPoseRelativeEpsilon);
+                return diff <= tolerance;
+            }
+        }
+
+        internal static bool IsValidSceneShaderFrame(Scene3DShaderFrame? frame)
+        {
+            if (frame == null
+                || frame.RenderedItemIndices == null
+                || frame.RenderedItemIndices.Count == 0
+                || frame.Width <= 0
+                || frame.Height <= 0
+                || frame.RgbaPixels == null
+                || frame.Depth == null)
+            {
+                return false;
+            }
+
+            long pixelCount = (long)frame.Width * frame.Height;
+            if (pixelCount <= 0 || pixelCount > int.MaxValue / 4)
+            {
+                return false;
+            }
+
+            return frame.RgbaPixels.Length >= pixelCount * 4
+                && frame.Depth.Length >= pixelCount;
+        }
+
+        internal static bool HasValidTransparentLayer(Scene3DShaderFrame frame)
+        {
+            if (frame.TransparentRgbaPixels == null || frame.TransparentDepth == null)
+            {
+                return false;
+            }
+
+            long pixelCount = (long)frame.Width * frame.Height;
+            if (pixelCount <= 0 || pixelCount > int.MaxValue / 4)
+            {
+                return false;
+            }
+
+            return frame.TransparentRgbaPixels.Length >= pixelCount * 4
+                && frame.TransparentDepth.Length >= pixelCount;
+        }
+
+        internal static bool CanCompositeScene3DShaderFrame(
+            Scene3DShaderFrame? frame,
+            bool isCameraMoving,
+            System.Numerics.Matrix4x4? renderedViewProj,
+            in System.Numerics.Matrix4x4 currentViewProj)
+        {
+            if (isCameraMoving || !IsValidSceneShaderFrame(frame))
+            {
+                return false;
+            }
+
+            if (renderedViewProj.HasValue
+                && !AreViewProjectionsApproximatelyEqual(renderedViewProj.Value, currentViewProj))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
         public void SetScene3DShaderFrame(Scene3DShaderFrame? frame)
+        {
+            System.Numerics.Matrix4x4? inferredViewProj = null;
+            if (frame != null)
+            {
+                inferredViewProj = Volatile.Read(ref lastCapturedScene3DShaderCamera)?.ViewProj
+                    ?? Volatile.Read(ref lastScene3DShaderCamera)?.ViewProj;
+            }
+
+            SetScene3DShaderFrame(frame, inferredViewProj);
+        }
+
+        public void SetScene3DShaderFrame(Scene3DShaderFrame? frame, System.Numerics.Matrix4x4? renderedViewProj)
         {
             lock (scene3DUploadLock)
             {
                 pendingScene3DShaderFrame = frame;
+                pendingScene3DShaderViewProj = frame != null ? renderedViewProj : null;
                 pendingReleaseSceneShaderTextures = frame == null;
             }
 
@@ -296,15 +571,14 @@ void main()
         {
             var snapshot = activeSceneSnapshot;
             var vm = activeSceneViewModel;
-            var camera = lastScene3DShaderCamera;
-            if (snapshot == null || vm == null || camera == null || IsScene3DRenderingPaused)
+            var camera = Volatile.Read(ref lastScene3DShaderCamera);
+            if (snapshot == null || vm == null || camera == null || IsScene3DRenderingPaused || IsSceneCameraMoving)
             {
                 return null;
             }
 
             double scale = global::Avalonia.Controls.TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
-            bool isInteractiveQuality = IsSceneCameraMoving;
-            var (width, height) = ComputeSceneShaderTargetSize(Bounds.Width, Bounds.Height, scale, isInteractiveQuality);
+            var (width, height) = ComputeSceneShaderTargetSize(Bounds.Width, Bounds.Height, scale, isInteractiveQuality: false);
 
             Scene3DLiveTransformOverride[] overrides;
             int sessionVersion;
@@ -327,14 +601,28 @@ void main()
             }
 
             int overrideVersion = HashCode.Combine(sessionVersion, animationVersion, liveMaterial);
-            var (view, projection, eye) = camera.Value;
-            var viewProj = view * projection;
+            var view = camera.View;
+            var projection = camera.Projection;
+            var eye = camera.Eye;
+            var viewProj = camera.ViewProj;
             var frustum = ViewFrustum.FromViewProjection(viewProj);
             var filters = vm.CreateFilterOptions();
 
-            bool useOcclusion = filters.EnableOcclusionCulling;
-            var candidates = new List<SceneShaderCaptureCandidate>();
-            List<Scene3DRenderItem>? occluderCandidates = useOcclusion ? new List<Scene3DRenderItem>() : null;
+            // Reuse the lock-free occlusion snapshot published by the GL pass; never lock or rasterize on the UI thread.
+            var occlusionSnapshot = filters.EnableOcclusionCulling
+                ? Volatile.Read(ref latestSceneOcclusionSnapshot)
+                : null;
+            bool usePublishedOcclusion = occlusionSnapshot != null
+                && occlusionSnapshot.OccludedCount > 0
+                && occlusionSnapshot.Matches(
+                    snapshot,
+                    viewProj,
+                    (float)Math.Max(1.0, Bounds.Width),
+                    (float)Math.Max(1.0, Bounds.Height),
+                    Volatile.Read(ref sceneOccluderMeshVersion));
+
+            var visible = new List<Scene3DShaderViewItem>(Math.Min(snapshot.Items.Count, 1024));
+            HashSet<int>? liveEditedItems = null;
 
             foreach (var item in snapshot.Items)
             {
@@ -363,87 +651,25 @@ void main()
                     continue;
                 }
 
-                candidates.Add(new SceneShaderCaptureCandidate(
-                    item,
-                    world,
-                    (min + max) * 0.5f,
-                    hasTransformOverride,
-                    hasAnimatedMesh));
-                occluderCandidates?.Add(item);
-            }
-
-            var visible = new List<Scene3DShaderViewItem>(candidates.Count);
-            HashSet<int>? liveEditedItems = null;
-
-            if (useOcclusion && candidates.Count > 0)
-            {
-                float viewportW = (float)Math.Max(1.0, Bounds.Width);
-                float viewportH = (float)Math.Max(1.0, Bounds.Height);
-                int currentMeshVersion = Volatile.Read(ref sceneOccluderMeshVersion);
-                var occluders = sceneOccluderMeshes;
-                var texAlpha = sceneGpuTextureHasAlpha;
-
-                lock (sceneOcclusionCullerLock)
+                if (usePublishedOcclusion
+                    && !hasTransformOverride
+                    && !hasAnimatedMesh
+                    && occlusionSnapshot!.IsOccluded(item.Index))
                 {
-                    bool cullerMatches = sceneOcclusionCullerValid
-                        && ReferenceEquals(sceneOcclusionCullerSnapshot, snapshot)
-                        && sceneOcclusionCullerViewProj == viewProj
-                        && MathF.Abs(sceneOcclusionCullerViewportWidth - viewportW) <= 0.5f
-                        && MathF.Abs(sceneOcclusionCullerViewportHeight - viewportH) <= 0.5f
-                        && sceneOcclusionCullerMeshVersion == currentMeshVersion;
-
-                    if (!cullerMatches)
-                    {
-                        sceneOcclusionCuller.BeginFrame(viewProj, eye, sceneFreeCamera.NearPlane, viewportW, viewportH);
-                        if (occluders != null && occluderCandidates != null)
-                        {
-                            sceneOcclusionCuller.RasterizeOccluders(occluderCandidates, occluders, texAlpha);
-                        }
-
-                        sceneOcclusionCullerSnapshot = snapshot;
-                        sceneOcclusionCullerViewProj = viewProj;
-                        sceneOcclusionCullerViewportWidth = viewportW;
-                        sceneOcclusionCullerViewportHeight = viewportH;
-                        sceneOcclusionCullerMeshVersion = currentMeshVersion;
-                        sceneOcclusionCullerValid = true;
-                    }
-
-                    for (int i = 0; i < candidates.Count; i++)
-                    {
-                        var candidate = candidates[i];
-                        if (!candidate.HasTransformOverride
-                            && !candidate.HasAnimatedMesh
-                            && sceneOcclusionCuller.IsOccluded(candidate.Item, enableSmallFeatureCulling: true))
-                        {
-                            continue;
-                        }
-
-                        if (IsItemLiveEditedForShaderView(candidate.Item, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
-                        {
-                            liveEditedItems ??= new HashSet<int>();
-                            liveEditedItems.Add(candidate.Item.Index);
-                        }
-
-                        var center = System.Numerics.Vector3.Transform(candidate.BoundsCenter, view);
-                        visible.Add(new Scene3DShaderViewItem(candidate.Item, candidate.World, -center.Z));
-                    }
+                    continue;
                 }
-            }
-            else
-            {
-                for (int i = 0; i < candidates.Count; i++)
+
+                if (IsItemLiveEditedForShaderView(item, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
                 {
-                    var candidate = candidates[i];
-                    if (IsItemLiveEditedForShaderView(candidate.Item, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
-                    {
-                        liveEditedItems ??= new HashSet<int>();
-                        liveEditedItems.Add(candidate.Item.Index);
-                    }
-
-                    var center = System.Numerics.Vector3.Transform(candidate.BoundsCenter, view);
-                    visible.Add(new Scene3DShaderViewItem(candidate.Item, candidate.World, -center.Z));
+                    liveEditedItems ??= new HashSet<int>();
+                    liveEditedItems.Add(item.Index);
                 }
+
+                var center = System.Numerics.Vector3.Transform((min + max) * 0.5f, view);
+                visible.Add(new Scene3DShaderViewItem(item, world, -center.Z));
             }
+
+            Volatile.Write(ref lastCapturedScene3DShaderCamera, camera);
 
             return new Scene3DShaderViewRequest(
                 view,
@@ -457,7 +683,7 @@ void main()
                 liveEditedItems,
                 sessionMeshOverrides,
                 animatedMeshes.Count > 0 ? animatedMeshes : null,
-                isInteractiveQuality);
+                IsInteractiveQuality: false);
         }
 
         private static bool IsItemLiveEditedForShaderView(
@@ -489,30 +715,67 @@ void main()
             return false;
         }
 
+        internal Scene3DShaderFrame? TrySelectScene3DShaderFrameForComposite(
+            System.Numerics.Matrix4x4 view,
+            System.Numerics.Matrix4x4 projection,
+            System.Numerics.Vector3 eye)
+        {
+            var currentViewProj = view * projection;
+            var previousCamera = Volatile.Read(ref lastScene3DShaderCamera);
+            bool cameraChanged = previousCamera == null
+                || previousCamera.View != view
+                || previousCamera.Projection != projection
+                || previousCamera.Eye != eye;
+            if (cameraChanged)
+            {
+                Volatile.Write(
+                    ref lastScene3DShaderCamera,
+                    new Scene3DShaderCameraSnapshot(view, projection, eye, currentViewProj));
+                MarkSceneShaderDirty();
+            }
+
+            if (IsSceneCameraMoving)
+            {
+                return null;
+            }
+
+            Scene3DShaderFrame? frame;
+            System.Numerics.Matrix4x4? frameViewProj;
+            lock (scene3DUploadLock)
+            {
+                frame = pendingScene3DShaderFrame;
+                frameViewProj = pendingScene3DShaderViewProj;
+            }
+
+            if (!CanCompositeScene3DShaderFrame(frame, isCameraMoving: false, frameViewProj, currentViewProj))
+            {
+                return null;
+            }
+
+            if (!frameViewProj.HasValue)
+            {
+                lock (scene3DUploadLock)
+                {
+                    if (ReferenceEquals(pendingScene3DShaderFrame, frame) && !pendingScene3DShaderViewProj.HasValue)
+                    {
+                        pendingScene3DShaderViewProj = currentViewProj;
+                    }
+                }
+            }
+
+            return frame;
+        }
+
         private Scene3DShaderFrame? CompositeScene3DShaderFrame(
             System.Numerics.Matrix4x4 view,
             System.Numerics.Matrix4x4 projection,
             System.Numerics.Vector3 eye)
         {
-            bool cameraChanged = !lastScene3DShaderCamera.HasValue
-                || lastScene3DShaderCamera.Value.View != view
-                || lastScene3DShaderCamera.Value.Projection != projection
-                || lastScene3DShaderCamera.Value.Eye != eye;
-            if (cameraChanged)
-            {
-                lastScene3DShaderCamera = (view, projection, eye);
-                MarkSceneShaderDirty();
-            }
+            var frame = TrySelectScene3DShaderFrameForComposite(view, projection, eye);
 
             TryReleasePendingSceneShaderTextures();
 
-            Scene3DShaderFrame? frame;
-            lock (scene3DUploadLock)
-            {
-                frame = pendingScene3DShaderFrame;
-            }
-
-            if (frame == null || frame.RenderedItemIndices.Count == 0 || sceneShaderCompositeFailed || !EnsureSceneShaderCompositeProgram())
+            if (frame == null || sceneShaderCompositeFailed || !EnsureSceneShaderCompositeProgram())
             {
                 return null;
             }
@@ -523,50 +786,55 @@ void main()
                     ref sceneShaderColorTexture,
                     ref sceneShaderColorTexWidth,
                     ref sceneShaderColorTexHeight,
+                    ref sceneShaderColorPbos,
                     frame.Width,
                     frame.Height,
                     PixelInternalFormat.Rgba8,
                     PixelFormat.Rgba,
                     PixelType.UnsignedByte,
-                    linearFilter: true,
                     frame.RgbaPixels);
                 UploadSceneShaderTexture(
                     ref sceneShaderDepthTexture,
                     ref sceneShaderDepthTexWidth,
                     ref sceneShaderDepthTexHeight,
+                    ref sceneShaderDepthPbos,
                     frame.Width,
                     frame.Height,
                     PixelInternalFormat.R32f,
                     PixelFormat.Red,
                     PixelType.Float,
-                    linearFilter: false,
                     frame.Depth);
-                if (frame.TransparentRgbaPixels != null && frame.TransparentDepth != null)
+                if (HasValidTransparentLayer(frame))
                 {
                     UploadSceneShaderTexture(
                         ref sceneShaderTransparentColorTexture,
                         ref sceneShaderTransparentColorTexWidth,
                         ref sceneShaderTransparentColorTexHeight,
+                        ref sceneShaderTransparentColorPbos,
                         frame.Width,
                         frame.Height,
                         PixelInternalFormat.Rgba8,
                         PixelFormat.Rgba,
                         PixelType.UnsignedByte,
-                        linearFilter: true,
-                        frame.TransparentRgbaPixels);
+                        frame.TransparentRgbaPixels!);
                     UploadSceneShaderTexture(
                         ref sceneShaderTransparentDepthTexture,
                         ref sceneShaderTransparentDepthTexWidth,
                         ref sceneShaderTransparentDepthTexHeight,
+                        ref sceneShaderTransparentDepthPbos,
                         frame.Width,
                         frame.Height,
                         PixelInternalFormat.R32f,
                         PixelFormat.Red,
                         PixelType.Float,
-                        linearFilter: false,
-                        frame.TransparentDepth);
+                        frame.TransparentDepth!);
                 }
                 uploadedScene3DShaderFrame = frame;
+            }
+
+            if (sceneShaderColorTexture == 0 || sceneShaderDepthTexture == 0)
+            {
+                return null;
             }
 
             GL.UseProgram(sceneShaderCompositeProgram);
@@ -597,8 +865,7 @@ void main()
         private void CompositeScene3DShaderTransparentFrame(Scene3DShaderFrame? frame)
         {
             if (frame == null
-                || frame.TransparentRgbaPixels == null
-                || frame.TransparentDepth == null
+                || !HasValidTransparentLayer(frame)
                 || sceneShaderCompositeFailed
                 || sceneShaderTransparentCompositeProgram == 0
                 || sceneShaderTransparentColorTexture == 0
@@ -618,7 +885,12 @@ void main()
             GL.DepthFunc(DepthFunction.Lequal);
             GL.DepthMask(false);
             GL.Enable(EnableCap.Blend);
-            GL.BlendFunc(BlendingFactor.One, BlendingFactor.OneMinusSrcAlpha);
+            GL.BlendEquation(BlendEquationMode.FuncAdd);
+            GL.BlendFuncSeparate(
+                BlendingFactorSrc.One,
+                BlendingFactorDest.OneMinusSrcAlpha,
+                BlendingFactorSrc.Zero,
+                BlendingFactorDest.One);
             GL.Disable(EnableCap.CullFace);
             GL.BindVertexArray(sceneShaderCompositeVao);
             GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
@@ -642,7 +914,7 @@ void main()
             try
             {
                 string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
-                string precision = isGles ? "precision highp float;" : string.Empty;
+                string precision = BuildSceneShaderFragmentPrecisionHeader(isGles);
                 sceneShaderCompositeProgram = CreateShaderProgram(glslVersion, precision, vsSceneShaderComposite, fsSceneShaderComposite, nameof(sceneShaderCompositeProgram));
                 uniformSceneShaderColor = GL.GetUniformLocation(sceneShaderCompositeProgram, "uColor");
                 uniformSceneShaderDepth = GL.GetUniformLocation(sceneShaderCompositeProgram, "uDepth");
@@ -674,26 +946,38 @@ void main()
             }
         }
 
-        private static void UploadSceneShaderTexture<T>(
+        private void UploadSceneShaderTexture<T>(
             ref int texture,
             ref int allocatedWidth,
             ref int allocatedHeight,
+            ref SceneShaderPboPair pboPair,
             int width,
             int height,
             PixelInternalFormat internalFormat,
             PixelFormat format,
             PixelType type,
-            bool linearFilter,
             T[] pixels)
             where T : struct
         {
+            int components = format == PixelFormat.Rgba ? 4 : 1;
+            int requiredElements = checked(width * height * components);
+            if (pixels.Length < requiredElements)
+            {
+                return;
+            }
+
+            int byteSize = checked(requiredElements * Unsafe.SizeOf<T>());
             bool needsAllocation = texture == 0 || allocatedWidth != width || allocatedHeight != height;
+
+            GL.ActiveTexture(TextureUnit.Texture0);
             if (texture == 0)
             {
                 texture = GL.GenTexture();
                 GL.BindTexture(TextureTarget.Texture2D, texture);
-                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)(linearFilter ? TextureMinFilter.Linear : TextureMinFilter.Nearest));
-                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)(linearFilter ? TextureMagFilter.Linear : TextureMagFilter.Nearest));
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
                 GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
                 GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
             }
@@ -703,17 +987,129 @@ void main()
             }
 
             GL.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
-            if (needsAllocation)
+            try
             {
-                GL.TexImage2D(TextureTarget.Texture2D, 0, internalFormat, width, height, 0, format, type, pixels);
-                allocatedWidth = width;
-                allocatedHeight = height;
-            }
-            else
-            {
+                if (needsAllocation)
+                {
+                    GL.BindBuffer(BufferTarget.PixelUnpackBuffer, 0);
+                    GL.TexImage2D(TextureTarget.Texture2D, 0, internalFormat, width, height, 0, format, type, IntPtr.Zero);
+                    allocatedWidth = width;
+                    allocatedHeight = height;
+                }
+
+                if (TryUploadViaPingPongPbo(ref pboPair, width, height, format, type, byteSize, pixels))
+                {
+                    return;
+                }
+
+                GL.BindBuffer(BufferTarget.PixelUnpackBuffer, 0);
                 GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, height, format, type, pixels);
             }
-            GL.PixelStore(PixelStoreParameter.UnpackAlignment, 4);
+            finally
+            {
+                GL.BindBuffer(BufferTarget.PixelUnpackBuffer, 0);
+                GL.PixelStore(PixelStoreParameter.UnpackAlignment, 4);
+            }
+        }
+
+        private bool TryUploadViaPingPongPbo<T>(
+            ref SceneShaderPboPair pboPair,
+            int width,
+            int height,
+            PixelFormat format,
+            PixelType type,
+            int byteSize,
+            T[] pixels)
+            where T : struct
+        {
+            if (sceneShaderPboDisabled || byteSize <= 0)
+            {
+                return false;
+            }
+
+            bool isFloatUpload = type == PixelType.Float;
+            bool needsProbe = isFloatUpload ? !sceneShaderFloatPboProbed : !sceneShaderBytePboProbed;
+
+            try
+            {
+                if (pboPair.Pbo0 == 0 || pboPair.Pbo1 == 0)
+                {
+                    if (pboPair.Pbo0 == 0) pboPair.Pbo0 = GL.GenBuffer();
+                    if (pboPair.Pbo1 == 0) pboPair.Pbo1 = GL.GenBuffer();
+                    if (pboPair.Pbo0 == 0 || pboPair.Pbo1 == 0)
+                    {
+                        ReleaseSceneShaderPbos();
+                        sceneShaderPboDisabled = true;
+                        return false;
+                    }
+                }
+
+                if (needsProbe)
+                {
+                    while (GL.GetError() != ErrorCode.NoError) { }
+                }
+
+                int pbo = pboPair.AdvanceAndGetBuffer();
+                GL.BindBuffer(BufferTarget.PixelUnpackBuffer, pbo);
+                GL.BufferData(BufferTarget.PixelUnpackBuffer, (IntPtr)byteSize, IntPtr.Zero, BufferUsageHint.StreamDraw);
+                GL.BufferSubData(BufferTarget.PixelUnpackBuffer, IntPtr.Zero, (IntPtr)byteSize, pixels);
+                GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, width, height, format, type, IntPtr.Zero);
+                GL.BindBuffer(BufferTarget.PixelUnpackBuffer, 0);
+
+                if (needsProbe)
+                {
+                    var error = GL.GetError();
+                    if (error != ErrorCode.NoError)
+                    {
+                        ReleaseSceneShaderPbos();
+                        sceneShaderPboDisabled = true;
+                        return false;
+                    }
+
+                    if (isFloatUpload)
+                    {
+                        sceneShaderFloatPboProbed = true;
+                    }
+                    else
+                    {
+                        sceneShaderBytePboProbed = true;
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                GL.BindBuffer(BufferTarget.PixelUnpackBuffer, 0);
+                ReleaseSceneShaderPbos();
+                sceneShaderPboDisabled = true;
+                return false;
+            }
+        }
+
+        private static void DeleteSceneShaderPboPair(ref SceneShaderPboPair pair)
+        {
+            if (pair.Pbo0 != 0)
+            {
+                GL.DeleteBuffer(pair.Pbo0);
+                pair.Pbo0 = 0;
+            }
+
+            if (pair.Pbo1 != 0)
+            {
+                GL.DeleteBuffer(pair.Pbo1);
+                pair.Pbo1 = 0;
+            }
+
+            pair.NextSlot = 0;
+        }
+
+        private void ReleaseSceneShaderPbos()
+        {
+            DeleteSceneShaderPboPair(ref sceneShaderColorPbos);
+            DeleteSceneShaderPboPair(ref sceneShaderDepthPbos);
+            DeleteSceneShaderPboPair(ref sceneShaderTransparentColorPbos);
+            DeleteSceneShaderPboPair(ref sceneShaderTransparentDepthPbos);
         }
 
         private void TryReleasePendingSceneShaderTextures()
@@ -740,6 +1136,7 @@ void main()
             DeleteTextureIfCreated(ref sceneShaderDepthTexture);
             DeleteTextureIfCreated(ref sceneShaderTransparentColorTexture);
             DeleteTextureIfCreated(ref sceneShaderTransparentDepthTexture);
+            ReleaseSceneShaderPbos();
             sceneShaderColorTexWidth = 0;
             sceneShaderColorTexHeight = 0;
             sceneShaderDepthTexWidth = 0;
@@ -777,6 +1174,9 @@ void main()
             }
 
             ReleaseSceneShaderCompositeTextures();
+            sceneShaderBytePboProbed = false;
+            sceneShaderFloatPboProbed = false;
+            sceneShaderPboDisabled = false;
             sceneShaderCompositeFailed = false;
         }
     }
