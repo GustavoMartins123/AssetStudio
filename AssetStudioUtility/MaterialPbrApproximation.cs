@@ -186,6 +186,15 @@ namespace AssetStudio
 
     public static class MaterialPbrApproximationResolver
     {
+        private static readonly string[] BaseColorPropertyOrderWaterPriority =
+        {
+            "_ShallowColor",
+            "_DeepColor",
+            "_WaterColor",
+            "_TintColor",
+            "_SurfaceColor"
+        };
+
         private static readonly string[] BaseColorPropertyOrderDefault =
         {
             "_BaseColor",
@@ -345,7 +354,8 @@ namespace AssetStudio
         private static readonly HashSet<string> SurfaceIndicatorPropertyNames = new(StringComparer.OrdinalIgnoreCase)
         {
             "_BaseColor", "_Color", "_UnlitColor", "_TintColor", "_MainColor", "_AlbedoColor", "_Albedo",
-            "_DiffuseColor", "_BaseColor0", "_BaseMap", "_MainTex", "_BaseColorMap", "_UnlitColorMap",
+            "_DiffuseColor", "_BaseColor0", "_ShallowColor", "_DeepColor", "_WaterColor", "_SurfaceColor",
+            "_BaseMap", "_MainTex", "_BaseColorMap", "_UnlitColorMap",
             "_BaseColorMap0", "_AlbedoMap", "_Diffuse", "_DiffuseMap", "_BumpMap", "_NormalMap", "_Normal",
             "_MaskMap", "_MetallicGlossMap", "_MetallicMap", "_SpecGlossMap", "_RoughnessMap",
             "_Metallic", "_Smoothness", "_Glossiness", "_Roughness", "_EmissionColor", "_EmissiveColor",
@@ -382,17 +392,77 @@ namespace AssetStudio
                 || string.Equals(name, "Sprites/Mask", StringComparison.OrdinalIgnoreCase);
         }
 
-        public static (ShaderPreviewSubFamily SubFamily, string Label) ClassifySubFamily(string? shaderName)
+        public static bool IsWaterName(string? name)
         {
-            if (string.IsNullOrWhiteSpace(shaderName))
+            if (string.IsNullOrWhiteSpace(name))
             {
-                return (ShaderPreviewSubFamily.Unknown, "Unknown / Unresolved");
+                return false;
             }
 
-            var name = shaderName.Trim();
-            if (IsUtilityOrHiddenShader(name))
+            if (name.Contains("water", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("ocean", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("puddle", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return ContainsWaterWordToken(name, "river")
+                || ContainsWaterWordToken(name, "lake")
+                || ContainsWaterWordToken(name, "sea");
+        }
+
+        private static bool ContainsWaterWordToken(string text, string token)
+        {
+            int idx = text.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+            while (idx >= 0)
+            {
+                bool leftOk = idx == 0
+                    || !char.IsLetter(text[idx - 1])
+                    || (char.IsLower(text[idx - 1]) && char.IsUpper(text[idx]));
+
+                int end = idx + token.Length;
+                bool rightOk = end >= text.Length
+                    || !char.IsLetter(text[end])
+                    || char.IsUpper(text[end]);
+
+                if (!rightOk && end < text.Length && (text[end] == 's' || text[end] == 'S'))
+                {
+                    int afterS = end + 1;
+                    rightOk = afterS >= text.Length
+                        || !char.IsLetter(text[afterS])
+                        || char.IsUpper(text[afterS]);
+                }
+
+                if (leftOk && rightOk)
+                {
+                    return true;
+                }
+
+                idx = text.IndexOf(token, idx + 1, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
+        public static (ShaderPreviewSubFamily SubFamily, string Label) ClassifySubFamily(string? shaderName)
+            => ClassifySubFamily(shaderName, null);
+
+        public static (ShaderPreviewSubFamily SubFamily, string Label) ClassifySubFamily(string? shaderName, string? materialName)
+        {
+            var name = string.IsNullOrWhiteSpace(shaderName) ? string.Empty : shaderName.Trim();
+            if (!string.IsNullOrEmpty(name) && IsUtilityOrHiddenShader(name))
             {
                 return (ShaderPreviewSubFamily.UtilityHiddenOrPostProcess, "Hidden / Utility Shader");
+            }
+
+            if (IsWaterName(name) || IsWaterName(materialName))
+            {
+                return (ShaderPreviewSubFamily.CustomWaterOrGlass, "Custom Water / Glass");
+            }
+
+            if (string.IsNullOrEmpty(name))
+            {
+                return (ShaderPreviewSubFamily.Unknown, "Unknown / Unresolved");
             }
 
             if (string.Equals(name, "Standard", StringComparison.OrdinalIgnoreCase))
@@ -759,7 +829,7 @@ namespace AssetStudio
             bool hasAnySurfaceDefaultProp,
             bool shaderCullOff = false)
         {
-            var (subFamily, subLabel) = ClassifySubFamily(shaderName);
+            var (subFamily, subLabel) = ClassifySubFamily(shaderName, materialName);
             var shaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName);
 
             if (subFamily == ShaderPreviewSubFamily.UtilityHiddenOrPostProcess)
@@ -786,6 +856,8 @@ namespace AssetStudio
 
             bool isHdrp = IsHdrpSubFamily(subFamily);
             bool isUrp = IsUrpSubFamily(subFamily);
+            bool isWaterMaterial = subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass
+                && (IsWaterName(shaderName) || IsWaterName(materialName));
             bool isUnlit = subFamily is ShaderPreviewSubFamily.UrpUnlit
                 or ShaderPreviewSubFamily.UrpParticlesUnlit
                 or ShaderPreviewSubFamily.HdrpUnlit
@@ -794,11 +866,21 @@ namespace AssetStudio
                 or ShaderPreviewSubFamily.CustomUnlit;
 
             // Resolve Base Color
-            var baseColorOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
-                ? BaseColorPropertyOrderHdrpUnlit
-                : BaseColorPropertyOrderDefault;
+            bool hasExplicitBaseColor;
+            Color rawBaseColor;
+            string baseColorPropName;
+            if (isWaterMaterial)
+            {
+                hasExplicitBaseColor = TryGetFirstWaterColor(colors, out rawBaseColor, out baseColorPropName);
+            }
+            else
+            {
+                var baseColorOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
+                    ? BaseColorPropertyOrderHdrpUnlit
+                    : BaseColorPropertyOrderDefault;
+                hasExplicitBaseColor = TryGetFirstColor(colors, baseColorOrder, out rawBaseColor, out baseColorPropName);
+            }
 
-            bool hasExplicitBaseColor = TryGetFirstColor(colors, baseColorOrder, out var rawBaseColor, out var baseColorPropName);
             SysVec4 baseColor = hasExplicitBaseColor
                 ? new SysVec4(
                     Clamp01(rawBaseColor.R),
@@ -809,10 +891,8 @@ namespace AssetStudio
 
             if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass && !hasExplicitBaseColor)
             {
-                baseColor = new SysVec4(0.18f, 0.48f, 0.62f, 0.72f);
+                baseColor = new SysVec4(0.18f, 0.48f, 0.62f, 0.65f);
             }
-
-            preserved.Add(hasExplicitBaseColor ? $"baseColorFactor({baseColorPropName})" : "baseColorFactor");
 
             // Resolve Base Color Texture Slot
             var baseTexOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
@@ -820,11 +900,34 @@ namespace AssetStudio
                 : (isHdrp ? BaseColorTexSlotsHdrp : BaseColorTexSlotsDefault);
 
             var baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, baseTexOrder, MaskMapPackingKind.None, consumedSlotNames);
-            if (baseColorSlot == null)
+            if (baseColorSlot == null && !isWaterMaterial)
             {
                 // Custom/ShaderGraph fallback: first assigned non-auxiliary texture slot
                 baseColorSlot = FindFirstFallbackDiffuseSlot(texEnvs, resolvedTextures, consumedSlotNames);
             }
+
+            // Ensure OpenGL PBR fallback renders water as translucent tinted water rather than an opaque white block
+            if (isWaterMaterial && baseColorSlot == null)
+            {
+                bool isGenericOpaqueWhiteDefault = hasExplicitBaseColor
+                    && (string.Equals(baseColorPropName, "_BaseColor", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(baseColorPropName, "_Color", StringComparison.OrdinalIgnoreCase))
+                    && baseColor.X >= 0.96f
+                    && baseColor.Y >= 0.96f
+                    && baseColor.Z >= 0.96f
+                    && baseColor.W >= 0.99f;
+
+                if (isGenericOpaqueWhiteDefault)
+                {
+                    baseColor = new SysVec4(0.18f, 0.48f, 0.62f, 0.65f);
+                }
+                else if (baseColor.W >= 0.99f)
+                {
+                    baseColor = new SysVec4(baseColor.X, baseColor.Y, baseColor.Z, 0.65f);
+                }
+            }
+
+            preserved.Add(hasExplicitBaseColor ? $"baseColorFactor({baseColorPropName})" : "baseColorFactor");
 
             SysVec2 uvScale = SysVec2.One;
             SysVec2 uvOffset = SysVec2.Zero;
@@ -947,6 +1050,12 @@ namespace AssetStudio
             {
                 roughness = 0.38f;
                 smoothness = 0.62f;
+            }
+
+            if (isWaterMaterial && baseColorSlot == null && roughness > 0.22f)
+            {
+                roughness = 0.22f;
+                smoothness = 0.78f;
             }
 
             SysVec3 specularColor = new(0.2f, 0.2f, 0.2f);
@@ -1189,7 +1298,7 @@ namespace AssetStudio
                 transmission = 0.75f;
                 if (!floats.ContainsKey("_IOR") && !floats.ContainsKey("_Ior"))
                 {
-                    ior = shaderName.Contains("water", StringComparison.OrdinalIgnoreCase) ? 1.333f : 1.5f;
+                    ior = isWaterMaterial ? 1.333f : 1.5f;
                 }
             }
             else if (TryGetFirstFloat(floats, out var parsedTrans, "_Transmission", "_TransmissionFactor"))
@@ -1204,7 +1313,7 @@ namespace AssetStudio
                 alphaCutoff = Clamp01(parsedCutoff);
             }
 
-            MaterialPbrAlphaMode alphaMode = ResolveAlphaMode(floats, keywords, tags, renderQueue, baseColor.W, subFamily);
+            MaterialPbrAlphaMode alphaMode = ResolveAlphaMode(floats, keywords, tags, renderQueue, baseColor.W, subFamily, isWaterMaterial);
             if (alphaMode == MaterialPbrAlphaMode.Mask)
             {
                 preserved.Add("alphaClip");
@@ -1473,7 +1582,8 @@ namespace AssetStudio
             Dictionary<string, string> tags,
             int renderQueue,
             float baseColorAlpha,
-            ShaderPreviewSubFamily subFamily)
+            ShaderPreviewSubFamily subFamily,
+            bool isWaterMaterial = false)
         {
             if (floats.TryGetValue("_Mode", out var stdMode))
             {
@@ -1522,7 +1632,7 @@ namespace AssetStudio
                 return MaterialPbrAlphaMode.Mask;
             }
 
-            if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass && baseColorAlpha < 0.99f)
+            if (subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass && (baseColorAlpha < 0.99f || isWaterMaterial))
             {
                 return MaterialPbrAlphaMode.Blend;
             }
@@ -1979,6 +2089,50 @@ namespace AssetStudio
                 else break;
             }
             return 0;
+        }
+
+        private static bool TryGetFirstWaterColor(
+            Dictionary<string, Color> colors,
+            out Color color,
+            out string matchedKey)
+        {
+            if (TryGetFirstColor(colors, BaseColorPropertyOrderWaterPriority, out color, out matchedKey))
+            {
+                return true;
+            }
+
+            foreach (var kv in colors)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    continue;
+                }
+
+                bool looksLikeWaterTint = kv.Key.Contains("shallow", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("deep", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("water", StringComparison.OrdinalIgnoreCase);
+                if (!looksLikeWaterTint)
+                {
+                    continue;
+                }
+
+                if (kv.Key.Contains("foam", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("caustic", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("spec", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("edge", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("shadow", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("outline", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.Contains("fog", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                color = kv.Value;
+                matchedKey = kv.Key;
+                return true;
+            }
+
+            return TryGetFirstColor(colors, BaseColorPropertyOrderDefault, out color, out matchedKey);
         }
 
         private static bool TryGetFirstColor(

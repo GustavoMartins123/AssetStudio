@@ -122,9 +122,8 @@ public partial class MainWindow
             $"Selected 3D object: {hit.Item.Name} [{badge}]{matPart} ({hit.Distance:F1}m)"));
 
         if (!hit.Item.IsCollider
-            && hit.Item.MaterialPathId == 0
             && string.IsNullOrWhiteSpace(hit.Item.MaterialName)
-            && (hit.Item.GameObjectPathId != 0 || hit.Item.MeshPathId != 0))
+            && (hit.Item.MaterialPathId != 0 || hit.Item.GameObjectPathId != 0 || hit.Item.MeshPathId != 0))
         {
             _ = HydratePickedScene3DItemMaterialSummaryAsync(hit.Item);
         }
@@ -688,9 +687,7 @@ public partial class MainWindow
                                 && matPtr.m_FileID - 1 < renderer.assetsFile.m_Externals.Count)
                             {
                                 var ext = renderer.assetsFile.m_Externals[matPtr.m_FileID - 1];
-                                string? extFileName = !string.IsNullOrWhiteSpace(ext?.fileName)
-                                    ? ext!.fileName
-                                    : (!string.IsNullOrWhiteSpace(ext?.pathName) ? Path.GetFileName(ext!.pathName) : null);
+                                string extFileName = NormalizeScene3DExternalFileName(ext);
                                 if (!string.IsNullOrWhiteSpace(extFileName))
                                 {
                                     resolved = await ResolveScene3DAssetItemAsync(
@@ -846,13 +843,30 @@ public partial class MainWindow
         return null;
     }
 
+    internal static string NormalizeScene3DExternalFileName(FileIdentifier? ext)
+    {
+        if (ext == null)
+        {
+            return string.Empty;
+        }
+
+        string normalized = AssetIndexArena.NormalizeSerializedFileName(ext.fileName);
+        if (!string.IsNullOrWhiteSpace(normalized))
+        {
+            return normalized;
+        }
+
+        return AssetIndexArena.NormalizeSerializedFileName(ext.pathName);
+    }
+
     internal AssetItem? ResolveScene3DAssetItem(
         string? sourceFileName,
         long pathId,
         ClassIDType expectedType,
         string? displayName)
     {
-        string sfName = sourceFileName ?? string.Empty;
+        string normalizedSfName = AssetIndexArena.NormalizeSerializedFileName(sourceFileName);
+        string sfName = !string.IsNullOrWhiteSpace(normalizedSfName) ? normalizedSfName : (sourceFileName ?? string.Empty);
         string fallbackName = displayName ?? string.Empty;
 
         // 1. Already loaded in assetsManager.assetsFileList (zero I/O)
@@ -952,18 +966,23 @@ public partial class MainWindow
         ClassIDType expectedType,
         string? displayName)
     {
-        var immediate = ResolveScene3DAssetItem(sourceFileName, pathId, expectedType, displayName);
+        string normalizedSourceFileName = AssetIndexArena.NormalizeSerializedFileName(sourceFileName);
+        string effectiveSourceFileName = !string.IsNullOrWhiteSpace(normalizedSourceFileName)
+            ? normalizedSourceFileName
+            : (sourceFileName ?? string.Empty);
+
+        var immediate = ResolveScene3DAssetItem(effectiveSourceFileName, pathId, expectedType, displayName);
         if (immediate != null)
         {
             return immediate;
         }
 
-        if (string.IsNullOrWhiteSpace(sourceFileName) || pathId == 0)
+        if (string.IsNullOrWhiteSpace(effectiveSourceFileName) || pathId == 0)
         {
             return null;
         }
 
-        string? diskPath = ResolveSceneDependencyDiskPath(sourceFileName);
+        string? diskPath = ResolveSceneDependencyDiskPath(effectiveSourceFileName);
         if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
         {
             return null;
@@ -975,12 +994,12 @@ public partial class MainWindow
             {
                 RemovePendingFileFromProgressiveQueue(diskPath);
                 assetsManager.LoadFilesForPreview(diskPath);
-                assetsManager.WaitForAssetsFileLoaded(sourceFileName, 5000);
+                assetsManager.WaitForAssetsFileLoaded(effectiveSourceFileName, 5000);
             });
         }
         catch (Exception ex)
         {
-            logger.Log(LoggerEvent.Warning, $"Failed to load Scene 3D dependency '{sourceFileName}' from '{diskPath}': {ex.Message}");
+            logger.Log(LoggerEvent.Warning, $"Failed to load Scene 3D dependency '{effectiveSourceFileName}' from '{diskPath}': {ex.Message}");
             return null;
         }
 
@@ -989,7 +1008,7 @@ public partial class MainWindow
             return null;
         }
 
-        return ResolveScene3DAssetItem(sourceFileName, pathId, expectedType, displayName);
+        return ResolveScene3DAssetItem(effectiveSourceFileName, pathId, expectedType, displayName);
     }
 
     private AssetHandle? TryFindIndexedHandle(string serializedFileName, long pathId)

@@ -41,6 +41,11 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
             if (!string.IsNullOrWhiteSpace(sf.fileName))
             {
                 _byFileName.TryAdd(sf.fileName, sf);
+                var normalized = AssetIndexArena.NormalizeSerializedFileName(sf.fileName);
+                if (!string.IsNullOrWhiteSpace(normalized))
+                {
+                    _byFileName.TryAdd(normalized, sf);
+                }
             }
         }
     }
@@ -82,10 +87,19 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
             return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(serializedFileName)
-            && _byFileName.TryGetValue(serializedFileName, out var exact))
+        if (!string.IsNullOrWhiteSpace(serializedFileName))
         {
-            return exact;
+            if (_byFileName.TryGetValue(serializedFileName, out var exact))
+            {
+                return exact;
+            }
+
+            var normalized = AssetIndexArena.NormalizeSerializedFileName(serializedFileName);
+            if (!string.IsNullOrWhiteSpace(normalized)
+                && _byFileName.TryGetValue(normalized, out var normalizedMatch))
+            {
+                return normalizedMatch;
+            }
         }
 
         if (_serializedFiles.Count == 1)
@@ -102,6 +116,17 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
     /// is not stored in <see cref="SerializedFile.Objects"/> so GC can reclaim it immediately after use.
     /// </summary>
     public AssetStudio.Object? MaterializeObject(string? serializedFileName, long pathId, bool cacheInSerializedFile = false)
+        => MaterializeObjectCore(serializedFileName, pathId, cacheInSerializedFile, requiredType: null);
+
+    public T? MaterializeObject<T>(string? serializedFileName, long pathId, bool cacheInSerializedFile = false)
+        where T : AssetStudio.Object
+        => MaterializeObjectCore(serializedFileName, pathId, cacheInSerializedFile, typeof(T)) as T;
+
+    private AssetStudio.Object? MaterializeObjectCore(
+        string? serializedFileName,
+        long pathId,
+        bool cacheInSerializedFile,
+        Type? requiredType)
     {
         if (_disposed || pathId == 0)
         {
@@ -111,14 +136,15 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
         var sf = FindSerializedFile(serializedFileName);
         if (sf != null)
         {
-            var obj = MaterializeObjectFromFile(sf, pathId, cacheInSerializedFile);
+            var obj = MaterializeObjectFromFile(sf, pathId, cacheInSerializedFile, requiredType);
             if (obj != null)
             {
                 return obj;
             }
         }
 
-        // Fallback across sibling serialized files inside the same bundle when fileName differs or is omitted.
+        // Fallback across sibling serialized files inside the same bundle when fileName differs,
+        // is omitted, or has a same-PathID object of a different Unity class.
         for (int i = 0; i < _serializedFiles.Count; i++)
         {
             var candidate = _serializedFiles[i];
@@ -127,7 +153,7 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
                 continue;
             }
 
-            var obj = MaterializeObjectFromFile(candidate, pathId, cacheInSerializedFile);
+            var obj = MaterializeObjectFromFile(candidate, pathId, cacheInSerializedFile, requiredType);
             if (obj != null)
             {
                 return obj;
@@ -137,9 +163,58 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
         return null;
     }
 
-    public T? MaterializeObject<T>(string? serializedFileName, long pathId, bool cacheInSerializedFile = false)
-        where T : AssetStudio.Object
-        => MaterializeObject(serializedFileName, pathId, cacheInSerializedFile) as T;
+    internal static bool IsClassIdCompatibleWithType(ClassIDType classId, Type targetType)
+    {
+        if (targetType == typeof(AssetStudio.Object))
+        {
+            return true;
+        }
+
+        Type runtimeType = classId switch
+        {
+            ClassIDType.Animation => typeof(Animation),
+            ClassIDType.AnimationClip => typeof(AnimationClip),
+            ClassIDType.Animator => typeof(Animator),
+            ClassIDType.AnimatorController => typeof(AnimatorController),
+            ClassIDType.AnimatorOverrideController => typeof(AnimatorOverrideController),
+            ClassIDType.AssetBundle => typeof(AssetBundle),
+            ClassIDType.AudioClip => typeof(AudioClip),
+            ClassIDType.Avatar => typeof(Avatar),
+            ClassIDType.BuildSettings => typeof(BuildSettings),
+            ClassIDType.Camera => typeof(Camera),
+            ClassIDType.Font => typeof(Font),
+            ClassIDType.GameObject => typeof(GameObject),
+            ClassIDType.Light => typeof(Light),
+            ClassIDType.LODGroup => typeof(LODGroup),
+            ClassIDType.Material => typeof(Material),
+            ClassIDType.Mesh => typeof(Mesh),
+            ClassIDType.MeshFilter => typeof(MeshFilter),
+            ClassIDType.MeshRenderer => typeof(MeshRenderer),
+            ClassIDType.MonoBehaviour => typeof(MonoBehaviour),
+            ClassIDType.MonoScript => typeof(MonoScript),
+            ClassIDType.MovieTexture => typeof(MovieTexture),
+            ClassIDType.PlayerSettings => typeof(PlayerSettings),
+            ClassIDType.RectTransform => typeof(RectTransform),
+            ClassIDType.Shader => typeof(Shader),
+            ClassIDType.SkinnedMeshRenderer => typeof(SkinnedMeshRenderer),
+            ClassIDType.Sprite => typeof(Sprite),
+            ClassIDType.SpriteAtlas => typeof(SpriteAtlas),
+            ClassIDType.Terrain => typeof(Terrain),
+            ClassIDType.TerrainData => typeof(TerrainData),
+            ClassIDType.TerrainLayer => typeof(TerrainLayer),
+            ClassIDType.TextAsset => typeof(TextAsset),
+            ClassIDType.Texture2D => typeof(Texture2D),
+            ClassIDType.Texture2DArray => typeof(Texture2DArray),
+            ClassIDType.Cubemap => typeof(Cubemap),
+            ClassIDType.Transform => typeof(Transform),
+            ClassIDType.VideoClip => typeof(VideoClip),
+            ClassIDType.VideoPlayer => typeof(VideoPlayer),
+            ClassIDType.ResourceManager => typeof(ResourceManager),
+            _ => typeof(AssetStudio.Object)
+        };
+
+        return targetType.IsAssignableFrom(runtimeType);
+    }
 
     public void MaterializeTypes(
         SerializedFile sf,
@@ -158,14 +233,27 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
             cancellationToken);
     }
 
-    private AssetStudio.Object? MaterializeObjectFromFile(SerializedFile sf, long pathId, bool cacheInSerializedFile)
+    private AssetStudio.Object? MaterializeObjectFromFile(
+        SerializedFile sf,
+        long pathId,
+        bool cacheInSerializedFile,
+        Type? requiredType = null)
     {
         if (sf.TryGetObject(pathId, out var existing) && existing != null)
         {
-            return existing;
+            if (requiredType == null || requiredType.IsInstanceOfType(existing))
+            {
+                return existing;
+            }
+            return null;
         }
 
         if (sf.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(pathId, out var info) || info == null)
+        {
+            return null;
+        }
+
+        if (requiredType != null && !IsClassIdCompatibleWithType((ClassIDType)info.classID, requiredType))
         {
             return null;
         }
@@ -178,6 +266,10 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
             if (cacheInSerializedFile)
             {
                 sf.AddObject(obj);
+            }
+            if (requiredType != null && !requiredType.IsInstanceOfType(obj))
+            {
+                return null;
             }
             return obj;
         }

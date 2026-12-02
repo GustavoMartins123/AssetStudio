@@ -124,9 +124,43 @@ namespace AssetStudio
             _stringPool = new Utf8StringPool(initialStringCapacity: Math.Max(64, cap), initialByteCapacity: Math.Max(1024, cap * 24));
             _indexByKey = new Dictionary<AssetHandleKey, int>(cap);
             _indicesByOriginId = new List<List<int>>(32) { new List<int>(0) };
-            _originIdsByFileName = new Dictionary<string, List<int>>(32, StringComparer.Ordinal);
+            _originIdsByFileName = new Dictionary<string, List<int>>(32, StringComparer.OrdinalIgnoreCase);
 
             _pendingQueue = new int[cap];
+        }
+
+        /// <summary>
+        /// Normalizes Unity serialized file names (stripping any leading <c>archive:/.../</c> prefix,
+        /// extracting the file name leaf, and canonicalizing lowercase <c>cab-</c> prefixes to <c>CAB-</c>)
+        /// so external references match indexed bundle entries across Unity versions.
+        /// </summary>
+        public static string NormalizeSerializedFileName(string? fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return string.Empty;
+            }
+
+            string normalized = fileName.Trim().Replace('\\', '/');
+            if (normalized.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = normalized.Substring("archive:/".Length);
+            }
+
+            normalized = normalized.TrimEnd('/');
+            int lastSlash = normalized.LastIndexOf('/');
+            if (lastSlash >= 0 && lastSlash + 1 < normalized.Length)
+            {
+                normalized = normalized.Substring(lastSlash + 1);
+            }
+
+            if (normalized.StartsWith("cab-", StringComparison.OrdinalIgnoreCase)
+                && !normalized.StartsWith("CAB-", StringComparison.Ordinal))
+            {
+                normalized = string.Concat("CAB-", normalized.AsSpan(4));
+            }
+
+            return normalized;
         }
 
         public int Count
@@ -596,14 +630,14 @@ namespace AssetStudio
 
         public int[] GetIndicesForFile(string? fileName)
         {
-            if (string.IsNullOrEmpty(fileName))
+            if (string.IsNullOrWhiteSpace(fileName))
             {
                 return Array.Empty<int>();
             }
 
             lock (_syncRoot)
             {
-                if (!_originIdsByFileName.TryGetValue(fileName, out List<int>? originIds) || originIds.Count == 0)
+                if (!TryGetOriginIdsForFileNameUnlocked(fileName, out List<int>? originIds) || originIds == null || originIds.Count == 0)
                 {
                     return Array.Empty<int>();
                 }
@@ -1075,24 +1109,38 @@ namespace AssetStudio
         internal bool TryGetIndexByFileNameAndPathId(string? fileName, long pathId, out int index)
         {
             index = -1;
-            if (string.IsNullOrEmpty(fileName))
+            if (string.IsNullOrWhiteSpace(fileName))
             {
                 return false;
             }
 
             lock (_syncRoot)
             {
-                if (!_originIdsByFileName.TryGetValue(fileName, out List<int>? originIds) || originIds.Count == 0)
+                if (_originIdsByFileName.TryGetValue(fileName, out List<int>? originIds) && originIds.Count > 0)
                 {
-                    return false;
+                    for (int i = 0; i < originIds.Count; i++)
+                    {
+                        SourceOriginRecord origin = _origins[originIds[i]];
+                        if (_indexByKey.TryGetValue(new AssetHandleKey(origin.KeyOriginId, pathId), out index))
+                        {
+                            return true;
+                        }
+                    }
                 }
 
-                for (int i = 0; i < originIds.Count; i++)
+                string normalized = NormalizeSerializedFileName(fileName);
+                if (!string.IsNullOrEmpty(normalized)
+                    && !string.Equals(normalized, fileName, StringComparison.OrdinalIgnoreCase)
+                    && _originIdsByFileName.TryGetValue(normalized, out List<int>? normalizedOriginIds)
+                    && normalizedOriginIds.Count > 0)
                 {
-                    SourceOriginRecord origin = _origins[originIds[i]];
-                    if (_indexByKey.TryGetValue(new AssetHandleKey(origin.KeyOriginId, pathId), out index))
+                    for (int i = 0; i < normalizedOriginIds.Count; i++)
                     {
-                        return true;
+                        SourceOriginRecord origin = _origins[normalizedOriginIds[i]];
+                        if (_indexByKey.TryGetValue(new AssetHandleKey(origin.KeyOriginId, pathId), out index))
+                        {
+                            return true;
+                        }
                     }
                 }
 
@@ -1105,14 +1153,14 @@ namespace AssetStudio
             bool attachSourceFile,
             Func<string?, string?, bool> isSameSource)
         {
-            if (assetsFile == null || string.IsNullOrEmpty(assetsFile.fileName))
+            if (assetsFile == null || string.IsNullOrWhiteSpace(assetsFile.fileName))
             {
                 return false;
             }
 
             lock (_syncRoot)
             {
-                if (!_originIdsByFileName.TryGetValue(assetsFile.fileName, out List<int>? originIds) || originIds.Count == 0)
+                if (!TryGetOriginIdsForFileNameUnlocked(assetsFile.fileName, out List<int>? originIds) || originIds == null || originIds.Count == 0)
                 {
                     return false;
                 }
@@ -1173,7 +1221,7 @@ namespace AssetStudio
 
         internal void DetachSourceFile(SerializedFile? assetsFile)
         {
-            if (assetsFile == null || string.IsNullOrEmpty(assetsFile.fileName))
+            if (assetsFile == null || string.IsNullOrWhiteSpace(assetsFile.fileName))
             {
                 return;
             }
@@ -1181,7 +1229,7 @@ namespace AssetStudio
             List<IAssetHandleTag>? tagsToClear = null;
             lock (_syncRoot)
             {
-                if (!_originIdsByFileName.TryGetValue(assetsFile.fileName, out List<int>? originIds) || originIds.Count == 0)
+                if (!TryGetOriginIdsForFileNameUnlocked(assetsFile.fileName, out List<int>? originIds) || originIds == null || originIds.Count == 0)
                 {
                     return;
                 }
@@ -1531,16 +1579,62 @@ namespace AssetStudio
 
             if (!string.IsNullOrEmpty(normFile))
             {
-                if (!_originIdsByFileName.TryGetValue(normFile, out List<int>? fileOriginIds))
+                AddOriginByFileNameUnlocked(normFile, newOriginId);
+                string canonicalFile = NormalizeSerializedFileName(normFile);
+                if (!string.IsNullOrEmpty(canonicalFile)
+                    && !string.Equals(canonicalFile, normFile, StringComparison.OrdinalIgnoreCase))
                 {
-                    fileOriginIds = new List<int>(2);
-                    _originIdsByFileName[normFile] = fileOriginIds;
+                    AddOriginByFileNameUnlocked(canonicalFile, newOriginId);
                 }
-                fileOriginIds.Add(newOriginId);
             }
 
             _lastOrigin = record;
             return record;
+        }
+
+        private void AddOriginByFileNameUnlocked(string fileName, int originId)
+        {
+            if (string.IsNullOrEmpty(fileName))
+            {
+                return;
+            }
+
+            if (!_originIdsByFileName.TryGetValue(fileName, out List<int>? fileOriginIds))
+            {
+                fileOriginIds = new List<int>(2);
+                _originIdsByFileName[fileName] = fileOriginIds;
+            }
+
+            if (!fileOriginIds.Contains(originId))
+            {
+                fileOriginIds.Add(originId);
+            }
+        }
+
+        private bool TryGetOriginIdsForFileNameUnlocked(string? fileName, out List<int>? originIds)
+        {
+            originIds = null;
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return false;
+            }
+
+            if (_originIdsByFileName.TryGetValue(fileName, out originIds) && originIds.Count > 0)
+            {
+                return true;
+            }
+
+            string normalized = NormalizeSerializedFileName(fileName);
+            if (!string.IsNullOrEmpty(normalized)
+                && !string.Equals(normalized, fileName, StringComparison.OrdinalIgnoreCase)
+                && _originIdsByFileName.TryGetValue(normalized, out originIds)
+                && originIds.Count > 0)
+            {
+                return true;
+            }
+
+            originIds = null;
+            return false;
         }
 
         private int GetOrAddKeyOriginIdUnlocked(string prefix)

@@ -708,80 +708,17 @@ public partial class MainWindow
 
                         if (resolved == null && !string.IsNullOrWhiteSpace(cacheFolder) && !string.IsNullOrWhiteSpace(cacheSignature))
                         {
-                            // Fallback when the Material's source bundle is missing or encrypted: follow SQLite MaterialCache chain.
-                            var lookupId = matAssetId;
-                            for (int hop = 0; hop < 4 && !string.IsNullOrWhiteSpace(lookupId); hop++)
-                            {
-                                var cachedMat = _sqliteCache.LoadMaterialCacheEntry(cacheFolder, cacheSignature, lookupId);
-                                if (cachedMat == null) break;
-
-                                if (!string.IsNullOrWhiteSpace(cachedMat.MainTextureAssetId)
-                                    && !MaterialPreviewBuilder.IsNonDiffuseTextureSlot(cachedMat.MainTextureSlotName))
-                                {
-                                    var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
-                                    var slots = _sqliteCache.LoadMaterialTextureSlots(cacheFolder, cacheSignature, lookupId);
-                                    for (int s = 0; s < slots.Count; s++)
-                                    {
-                                        var sl = slots[s];
-                                        if (string.Equals(sl.SlotName, cachedMat.MainTextureSlotName, StringComparison.OrdinalIgnoreCase)
-                                            || string.Equals(sl.TextureAssetId, cachedMat.MainTextureAssetId, StringComparison.Ordinal))
-                                        {
-                                            float sx = float.IsFinite(sl.ScaleX) && MathF.Abs(sl.ScaleX) > 1e-5f ? sl.ScaleX : 1f;
-                                            float sy = float.IsFinite(sl.ScaleY) && MathF.Abs(sl.ScaleY) > 1e-5f ? sl.ScaleY : 1f;
-                                            float ox = float.IsFinite(sl.OffsetX) ? sl.OffsetX : 0f;
-                                            float oy = float.IsFinite(sl.OffsetY) ? sl.OffsetY : 0f;
-                                            uvScaleOffset = new System.Numerics.Vector4(sx, sy, ox, oy);
-                                            break;
-                                        }
-                                    }
-
-                                    var inferredAlpha = Scene3DSceneBuilder.InferSceneAlphaMode(
-                                        new MaterialPbrSurface(),
-                                        cachedMat.MaterialName,
-                                        cachedMat.ShaderName);
-                                    bool preserveAlpha = inferredAlpha != MaterialPbrAlphaMode.Opaque
-                                        || ShouldPreserveMaterialTextureAlpha(null, cachedMat.ShaderName);
-                                    var baseColor = new System.Numerics.Vector4(
-                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorR) ? cachedMat.BaseColorR : 1f, 0.05f, 1f),
-                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorG) ? cachedMat.BaseColorG : 1f, 0.05f, 1f),
-                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorB) ? cachedMat.BaseColorB : 1f, 0.05f, 1f),
-                                        Math.Clamp(float.IsFinite(cachedMat.BaseColorA) ? cachedMat.BaseColorA : 1f, 0.20f, 1f));
-
-                                    Scene3DSceneBuilder.TrySplitAssetUniqueId(matAssetId, out var cachedMatSfName, out var cachedMatPathId);
-                                    bool isUnlitCached = !string.IsNullOrWhiteSpace(cachedMat.ShaderName)
-                                        && cachedMat.ShaderName.Contains("unlit", StringComparison.OrdinalIgnoreCase);
-                                    bool isToonCached = !isUnlitCached && Scene3DSceneBuilder.InferIsToon(null, cachedMat.MaterialName, cachedMat.ShaderName);
-                                    var effectiveAlphaCached = preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
-                                        ? MaterialPbrAlphaMode.Mask
-                                        : inferredAlpha;
-                                    bool isDoubleSidedCached = Scene3DSceneBuilder.InferIsDoubleSided(null, effectiveAlphaCached, cachedMat.MaterialName, cachedMat.ShaderName);
-                                    var shadingModeCached = Scene3DSceneBuilder.ClassifyShadingMode(
-                                        isUnlitCached,
-                                        isToonCached,
-                                        hasDiffuseTexture: true,
-                                        hasSecondaryPbrMaps: false,
-                                        hasMaterialOrShaderIdentity: !string.IsNullOrWhiteSpace(cachedMat.ShaderName) || !string.IsNullOrWhiteSpace(cachedMat.MaterialName));
-
-                                    resolved = new Scene3DResolvedSurface(
-                                        BaseColor: baseColor,
-                                        TextureAssetId: cachedMat.MainTextureAssetId,
-                                        UvScaleOffset: uvScaleOffset,
-                                        PreserveAlpha: preserveAlpha,
-                                        MaterialName: cachedMat.MaterialName,
-                                        AlphaMode: (int)effectiveAlphaCached,
-                                        IsUnlit: isUnlitCached,
-                                        IsDoubleSided: isDoubleSidedCached,
-                                        IsToon: isToonCached,
-                                        ShadingMode: shadingModeCached,
-                                        ShaderName: cachedMat.ShaderName ?? string.Empty,
-                                        MaterialAssetId: matAssetId,
-                                        MaterialSourceFileName: cachedMatSfName,
-                                        MaterialPathId: cachedMatPathId);
-                                    break;
-                                }
-
-                                lookupId = cachedMat.ParentMaterialAssetId;
-                            }
+                            // Fallback when the Material's source bundle is missing or encrypted: follow SQLite MaterialCache chain
+                            // (including textureless/procedural/water materials that have no diffuse MainTextureAssetId).
+                            Scene3DSceneBuilder.TrySplitAssetUniqueId(matAssetId, out var cachedMatSfName, out var cachedMatPathId);
+                            resolved = Scene3DStreamingSceneAssembler.ResolveSurfaceFromSqliteMaterialCacheById(
+                                matAssetId,
+                                cachedMatSfName,
+                                cachedMatPathId,
+                                ShouldPreserveMaterialTextureAlpha,
+                                _sqliteCache,
+                                cacheFolder,
+                                cacheSignature);
                         }
 
                         surfaceByMatAssetId[matAssetId] = resolved;

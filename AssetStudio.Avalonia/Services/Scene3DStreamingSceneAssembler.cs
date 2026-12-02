@@ -38,7 +38,7 @@ public static class Scene3DStreamingSceneAssembler
     public const long DefaultMeshStreamBatchBytes = 6L * 1024 * 1024; // 6 MiB per GL upload batch
     public const long DefaultMaxPendingMeshUploadBytes = 24L * 1024 * 1024; // 24 MiB staging cap
 
-    private readonly record struct AssetRefKey(string FileName, long PathId)
+    internal readonly record struct AssetRefKey(string FileName, long PathId)
     {
         public bool IsValid => !string.IsNullOrWhiteSpace(FileName) && PathId != 0;
     }
@@ -340,6 +340,7 @@ public static class Scene3DStreamingSceneAssembler
         // =====================================================================
         progressCallback?.Invoke(88, 100, $"Assembling {pendingRenderers.Count:N0} scene instance(s)...");
         return AssembleSnapshotFromResolvedRecords(
+            mainAssetsManager,
             sceneTitle,
             pendingRenderers,
             pendingPrimitiveColliders,
@@ -957,7 +958,10 @@ public static class Scene3DStreamingSceneAssembler
                     {
                         mat = existingMat;
                     }
-                    else if (sf.reader != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info))
+                    else if (sf.reader != null
+                        && sf.ObjectInfoDic != null
+                        && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info)
+                        && (ClassIDType)info.classID == ClassIDType.Material)
                     {
                         using var localReader = sf.reader.Clone();
                         mat = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Material;
@@ -1045,7 +1049,10 @@ public static class Scene3DStreamingSceneAssembler
                     {
                         shader = existingShader;
                     }
-                    else if (sf.reader != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(sk.PathId, out var info))
+                    else if (sf.reader != null
+                        && sf.ObjectInfoDic != null
+                        && sf.ObjectInfoDic.TryGetValue(sk.PathId, out var info)
+                        && (ClassIDType)info.classID == ClassIDType.Shader)
                     {
                         using var localReader = sf.reader.Clone();
                         shader = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Shader;
@@ -1585,7 +1592,7 @@ public static class Scene3DStreamingSceneAssembler
             MaterialPathId: rootKey.PathId);
     }
 
-    private static Scene3DResolvedSurface? TryResolveSurfaceFromSqliteMaterialCache(
+    internal static Scene3DResolvedSurface? TryResolveSurfaceFromSqliteMaterialCache(
         AssetRefKey key,
         AssetsManager mainAssetsManager,
         Func<Material?, string?, bool> shouldPreserveMaterialTextureAlpha,
@@ -1598,26 +1605,118 @@ public static class Scene3DStreamingSceneAssembler
             return null;
         }
 
+        string normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(key.FileName);
+        string effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName;
         string? lookupId = null;
-        if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(key.FileName, key.PathId, out _, out _, out var indexedUid, out _))
+        if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(effectiveFileName, key.PathId, out _, out _, out var indexedUid, out var indexedOrigin))
         {
             lookupId = indexedUid;
+            if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
+            {
+                effectiveFileName = indexedOrigin.SerializedFileName;
+            }
+        }
+        if (string.IsNullOrWhiteSpace(lookupId)
+            && !string.Equals(effectiveFileName, key.FileName, StringComparison.OrdinalIgnoreCase)
+            && mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(key.FileName, key.PathId, out _, out _, out var rawIndexedUid, out var rawIndexedOrigin))
+        {
+            lookupId = rawIndexedUid;
+            if (!string.IsNullOrWhiteSpace(rawIndexedOrigin.SerializedFileName))
+            {
+                effectiveFileName = rawIndexedOrigin.SerializedFileName;
+            }
         }
         if (string.IsNullOrWhiteSpace(lookupId))
         {
-            lookupId = $"{key.FileName}#{key.PathId}";
+            lookupId = $"{effectiveFileName}#{key.PathId}";
         }
 
-        for (int hop = 0; hop < 4 && !string.IsNullOrWhiteSpace(lookupId); hop++)
+        return ResolveSurfaceFromSqliteMaterialCacheById(
+            lookupId,
+            effectiveFileName,
+            key.PathId,
+            shouldPreserveMaterialTextureAlpha,
+            sqliteCache,
+            cacheFolder,
+            cacheSignature);
+    }
+
+    internal static Scene3DResolvedSurface? ResolveSurfaceFromSqliteMaterialCacheById(
+        string materialAssetId,
+        string materialSourceFileName,
+        long materialPathId,
+        Func<Material?, string?, bool> shouldPreserveMaterialTextureAlpha,
+        SQLiteProjectIndexCache? sqliteCache,
+        string? cacheFolder,
+        string? cacheSignature)
+    {
+        if (sqliteCache == null
+            || string.IsNullOrWhiteSpace(cacheFolder)
+            || string.IsNullOrWhiteSpace(cacheSignature)
+            || string.IsNullOrWhiteSpace(materialAssetId))
+        {
+            return null;
+        }
+
+        string effectiveSourceFileName = AssetIndexArena.NormalizeSerializedFileName(materialSourceFileName);
+        if (string.IsNullOrWhiteSpace(effectiveSourceFileName))
+        {
+            effectiveSourceFileName = materialSourceFileName ?? string.Empty;
+        }
+
+        string? lookupId = materialAssetId;
+        var visitedIds = new HashSet<string>(StringComparer.Ordinal);
+        bool foundAnyEntry = false;
+        string materialName = string.Empty;
+        string shaderName = string.Empty;
+        bool hasFiniteColor = false;
+        float baseR = 1f;
+        float baseG = 1f;
+        float baseB = 1f;
+        float baseA = 1f;
+        string diffuseTexAssetId = string.Empty;
+        var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
+        string normalTexId = string.Empty;
+        string maskTexId = string.Empty;
+        int maskKind = 0;
+        string emissionTexId = string.Empty;
+
+        for (int hop = 0; hop < 4 && !string.IsNullOrWhiteSpace(lookupId) && visitedIds.Add(lookupId); hop++)
         {
             var cachedMat = sqliteCache.LoadMaterialCacheEntry(cacheFolder, cacheSignature, lookupId);
-            if (cachedMat == null) break;
+            if (cachedMat == null)
+            {
+                break;
+            }
 
-            if (!string.IsNullOrWhiteSpace(cachedMat.MainTextureAssetId)
+            foundAnyEntry = true;
+            if (string.IsNullOrWhiteSpace(materialName) && !string.IsNullOrWhiteSpace(cachedMat.MaterialName))
+            {
+                materialName = cachedMat.MaterialName.Trim();
+            }
+            if (string.IsNullOrWhiteSpace(shaderName) && !string.IsNullOrWhiteSpace(cachedMat.ShaderName))
+            {
+                shaderName = cachedMat.ShaderName.Trim();
+            }
+            if (!hasFiniteColor
+                && float.IsFinite(cachedMat.BaseColorR)
+                && float.IsFinite(cachedMat.BaseColorG)
+                && float.IsFinite(cachedMat.BaseColorB)
+                && float.IsFinite(cachedMat.BaseColorA))
+            {
+                baseR = cachedMat.BaseColorR;
+                baseG = cachedMat.BaseColorG;
+                baseB = cachedMat.BaseColorB;
+                baseA = cachedMat.BaseColorA;
+                hasFiniteColor = true;
+            }
+
+            var slots = sqliteCache.LoadMaterialTextureSlots(cacheFolder, cacheSignature, lookupId);
+            if (string.IsNullOrEmpty(diffuseTexAssetId)
+                && !string.IsNullOrWhiteSpace(cachedMat.MainTextureAssetId)
                 && !MaterialPreviewBuilder.IsNonDiffuseTextureSlot(cachedMat.MainTextureSlotName))
             {
-                var uvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f);
-                var slots = sqliteCache.LoadMaterialTextureSlots(cacheFolder, cacheSignature, lookupId);
+                diffuseTexAssetId = cachedMat.MainTextureAssetId;
                 for (int s = 0; s < slots.Count; s++)
                 {
                     var sl = slots[s];
@@ -1632,93 +1731,134 @@ public static class Scene3DStreamingSceneAssembler
                         break;
                     }
                 }
+            }
 
-                var inferredAlpha = Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), cachedMat.MaterialName, cachedMat.ShaderName);
-                bool preserveAlpha = inferredAlpha != MaterialPbrAlphaMode.Opaque || shouldPreserveMaterialTextureAlpha(null, cachedMat.ShaderName);
-                var effectiveAlpha = preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
-                    ? MaterialPbrAlphaMode.Mask
-                    : inferredAlpha;
-                var baseColor = new System.Numerics.Vector4(
-                    Math.Clamp(float.IsFinite(cachedMat.BaseColorR) ? cachedMat.BaseColorR : 1f, 0.05f, 1f),
-                    Math.Clamp(float.IsFinite(cachedMat.BaseColorG) ? cachedMat.BaseColorG : 1f, 0.05f, 1f),
-                    Math.Clamp(float.IsFinite(cachedMat.BaseColorB) ? cachedMat.BaseColorB : 1f, 0.05f, 1f),
-                    Math.Clamp(float.IsFinite(cachedMat.BaseColorA) ? cachedMat.BaseColorA : 1f, 0.20f, 1f));
-
-                string normalTexId = string.Empty;
-                string maskTexId = string.Empty;
-                int maskKind = 0;
-                string emissionTexId = string.Empty;
-                for (int s = 0; s < slots.Count; s++)
+            for (int s = 0; s < slots.Count; s++)
+            {
+                var sl = slots[s];
+                if (string.IsNullOrWhiteSpace(sl.SlotName) || string.IsNullOrWhiteSpace(sl.TextureAssetId)) continue;
+                if (string.IsNullOrEmpty(normalTexId) && Scene3DSceneBuilder.NormalTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
                 {
-                    var sl = slots[s];
-                    if (string.IsNullOrWhiteSpace(sl.SlotName) || string.IsNullOrWhiteSpace(sl.TextureAssetId)) continue;
-                    if (string.IsNullOrEmpty(normalTexId) && Scene3DSceneBuilder.NormalTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
-                    {
-                        normalTexId = sl.TextureAssetId;
-                    }
-                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.HdrpMaskTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
-                    {
-                        maskTexId = sl.TextureAssetId;
-                        maskKind = 2;
-                    }
-                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.GltfMetallicRoughnessSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
-                    {
-                        maskTexId = sl.TextureAssetId;
-                        maskKind = 3;
-                    }
-                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.UnityMetallicGlossSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
-                    {
-                        maskTexId = sl.TextureAssetId;
-                        maskKind = 1;
-                    }
-                    else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.OcclusionTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
-                    {
-                        maskTexId = sl.TextureAssetId;
-                        maskKind = 4;
-                    }
-                    else if (string.IsNullOrEmpty(emissionTexId) && Scene3DSceneBuilder.EmissionTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
-                    {
-                        emissionTexId = sl.TextureAssetId;
-                    }
+                    normalTexId = sl.TextureAssetId;
                 }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.HdrpMaskTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = sl.TextureAssetId;
+                    maskKind = 2;
+                }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.GltfMetallicRoughnessSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = sl.TextureAssetId;
+                    maskKind = 3;
+                }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.UnityMetallicGlossSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = sl.TextureAssetId;
+                    maskKind = 1;
+                }
+                else if (string.IsNullOrEmpty(maskTexId) && Scene3DSceneBuilder.OcclusionTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    maskTexId = sl.TextureAssetId;
+                    maskKind = 4;
+                }
+                else if (string.IsNullOrEmpty(emissionTexId) && Scene3DSceneBuilder.EmissionTextureSlotOrder.Contains(sl.SlotName, StringComparer.OrdinalIgnoreCase))
+                {
+                    emissionTexId = sl.TextureAssetId;
+                }
+            }
 
-                bool isUnlit = !string.IsNullOrWhiteSpace(cachedMat.ShaderName)
-                    && cachedMat.ShaderName.Contains("unlit", StringComparison.OrdinalIgnoreCase);
-                bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(null, cachedMat.MaterialName, cachedMat.ShaderName);
-                bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(null, effectiveAlpha, cachedMat.MaterialName, cachedMat.ShaderName);
-                var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
-                    isUnlit,
-                    isToon,
-                    hasDiffuseTexture: true,
-                    hasSecondaryPbrMaps: !string.IsNullOrEmpty(normalTexId) || !string.IsNullOrEmpty(maskTexId) || !string.IsNullOrEmpty(emissionTexId),
-                    hasMaterialOrShaderIdentity: !string.IsNullOrWhiteSpace(cachedMat.ShaderName) || !string.IsNullOrWhiteSpace(cachedMat.MaterialName));
-
-                return new Scene3DResolvedSurface(
-                    BaseColor: baseColor,
-                    TextureAssetId: cachedMat.MainTextureAssetId,
-                    UvScaleOffset: uvScaleOffset,
-                    PreserveAlpha: preserveAlpha,
-                    MaterialName: cachedMat.MaterialName,
-                    AlphaMode: (int)effectiveAlpha,
-                    IsUnlit: isUnlit,
-                    EmissionColor: !string.IsNullOrEmpty(emissionTexId) ? System.Numerics.Vector3.One : default,
-                    NormalTextureAssetId: normalTexId,
-                    MaskTextureAssetId: maskTexId,
-                    MaskPackingKind: maskKind,
-                    EmissionTextureAssetId: emissionTexId,
-                    IsDoubleSided: isDoubleSided,
-                    IsToon: isToon,
-                    ShadingMode: shadingMode,
-                    ShaderName: cachedMat.ShaderName ?? string.Empty,
-                    MaterialAssetId: lookupId ?? string.Empty,
-                    MaterialSourceFileName: key.FileName,
-                    MaterialPathId: key.PathId);
+            if (!string.IsNullOrEmpty(diffuseTexAssetId) && !string.IsNullOrEmpty(shaderName))
+            {
+                break;
             }
 
             lookupId = cachedMat.ParentMaterialAssetId;
         }
 
-        return null;
+        if (!foundAnyEntry)
+        {
+            return null;
+        }
+
+        bool hasIdentity = !string.IsNullOrWhiteSpace(materialName) || !string.IsNullOrWhiteSpace(shaderName);
+        bool hasSecondaryMaps = !string.IsNullOrEmpty(normalTexId)
+            || !string.IsNullOrEmpty(maskTexId)
+            || !string.IsNullOrEmpty(emissionTexId);
+        bool hasDiffuseTexture = !string.IsNullOrEmpty(diffuseTexAssetId);
+        if (!hasIdentity && !hasDiffuseTexture && !hasSecondaryMaps && !hasFiniteColor)
+        {
+            return null;
+        }
+
+        var (subFamily, _) = MaterialPbrApproximationResolver.ClassifySubFamily(shaderName, materialName);
+        bool isWaterMaterial = subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass
+            && (MaterialPbrApproximationResolver.IsWaterName(shaderName)
+                || MaterialPbrApproximationResolver.IsWaterName(materialName));
+
+        var baseColor = new System.Numerics.Vector4(
+            Math.Clamp(float.IsFinite(baseR) ? baseR : 1f, 0.05f, 1f),
+            Math.Clamp(float.IsFinite(baseG) ? baseG : 1f, 0.05f, 1f),
+            Math.Clamp(float.IsFinite(baseB) ? baseB : 1f, 0.05f, 1f),
+            Math.Clamp(float.IsFinite(baseA) ? baseA : 1f, 0.20f, 1f));
+
+        if (isWaterMaterial && !hasDiffuseTexture)
+        {
+            if (baseColor.X >= 0.96f && baseColor.Y >= 0.96f && baseColor.Z >= 0.96f && baseColor.W >= 0.99f)
+            {
+                baseColor = new System.Numerics.Vector4(0.18f, 0.48f, 0.62f, 0.65f);
+            }
+            else if (baseColor.W >= 0.99f)
+            {
+                baseColor = new System.Numerics.Vector4(baseColor.X, baseColor.Y, baseColor.Z, 0.65f);
+            }
+        }
+
+        var syntheticPbr = new MaterialPbrSurface
+        {
+            SubFamily = subFamily,
+            BaseColor = baseColor,
+            AlphaMode = isWaterMaterial ? MaterialPbrAlphaMode.Blend : MaterialPbrAlphaMode.Opaque,
+            Roughness = subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass ? 0.10f : 0.65f
+        };
+
+        var inferredAlpha = Scene3DSceneBuilder.InferSceneAlphaMode(syntheticPbr, materialName, shaderName);
+        bool preserveAlpha = inferredAlpha != MaterialPbrAlphaMode.Opaque || shouldPreserveMaterialTextureAlpha(null, shaderName);
+        var effectiveAlpha = preserveAlpha && inferredAlpha == MaterialPbrAlphaMode.Opaque
+            ? MaterialPbrAlphaMode.Mask
+            : inferredAlpha;
+
+        bool isUnlit = !string.IsNullOrWhiteSpace(shaderName)
+            && shaderName.Contains("unlit", StringComparison.OrdinalIgnoreCase);
+        bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(syntheticPbr, materialName, shaderName);
+        bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(syntheticPbr, effectiveAlpha, materialName, shaderName);
+        var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
+            isUnlit,
+            isToon,
+            hasDiffuseTexture: hasDiffuseTexture,
+            hasSecondaryPbrMaps: hasSecondaryMaps,
+            hasMaterialOrShaderIdentity: hasIdentity || hasFiniteColor);
+
+        return new Scene3DResolvedSurface(
+            BaseColor: baseColor,
+            TextureAssetId: diffuseTexAssetId,
+            UvScaleOffset: uvScaleOffset,
+            PreserveAlpha: preserveAlpha,
+            MaterialName: materialName,
+            Roughness: syntheticPbr.Roughness,
+            AlphaMode: (int)effectiveAlpha,
+            IsUnlit: isUnlit,
+            EmissionColor: !string.IsNullOrEmpty(emissionTexId) ? System.Numerics.Vector3.One : default,
+            NormalTextureAssetId: normalTexId,
+            MaskTextureAssetId: maskTexId,
+            MaskPackingKind: maskKind,
+            EmissionTextureAssetId: emissionTexId,
+            IsDoubleSided: isDoubleSided,
+            IsToon: isToon,
+            ShadingMode: shadingMode,
+            ShaderName: shaderName,
+            MaterialAssetId: materialAssetId,
+            MaterialSourceFileName: effectiveSourceFileName,
+            MaterialPathId: materialPathId);
     }
 
     private static void ResolveMeshMetadataAndCollidersEphemerally(
@@ -1857,7 +1997,10 @@ public static class Scene3DStreamingSceneAssembler
                 {
                     mesh = existingMesh;
                 }
-                else if (sf.reader != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info))
+                else if (sf.reader != null
+                    && sf.ObjectInfoDic != null
+                    && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info)
+                    && (ClassIDType)info.classID == ClassIDType.Mesh)
                 {
                     using var localReader = sf.reader.Clone();
                     mesh = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Mesh;
@@ -1964,6 +2107,7 @@ public static class Scene3DStreamingSceneAssembler
     }
 
     private static Scene3DPreviewSnapshot AssembleSnapshotFromResolvedRecords(
+        AssetsManager mainAssetsManager,
         string sceneTitle,
         List<PendingRendererRecord> pendingRenderers,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
@@ -2019,6 +2163,45 @@ public static class Scene3DStreamingSceneAssembler
             PreserveAlpha: false,
             MaterialName: string.Empty,
             ShadingMode: Scene3DShadingMode.BasicFallback);
+        var unresolvedFallbackMetaCache = new Dictionary<AssetRefKey, (string MaterialName, string SourceFileName)>(AssetRefKeyComparer.Instance);
+
+        (string MaterialName, string SourceFileName) ResolveUnresolvedMaterialMetadata(AssetRefKey matRef)
+        {
+            if (unresolvedFallbackMetaCache.TryGetValue(matRef, out var cached))
+            {
+                return cached;
+            }
+
+            string normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(matRef.FileName);
+            string effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : matRef.FileName;
+            string indexedMaterialName = string.Empty;
+
+            if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                effectiveFileName,
+                matRef.PathId,
+                out _,
+                out var indexedType,
+                out var indexedUid,
+                out var indexedOrigin))
+            {
+                if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
+                {
+                    effectiveFileName = indexedOrigin.SerializedFileName;
+                }
+                if (indexedType == ClassIDType.Material || indexedType == ClassIDType.UnknownType)
+                {
+                    var handleName = mainAssetsManager.ProjectIndex?.GetHandle(indexedUid)?.Name;
+                    if (!string.IsNullOrWhiteSpace(handleName))
+                    {
+                        indexedMaterialName = handleName.Trim();
+                    }
+                }
+            }
+
+            var meta = (indexedMaterialName, effectiveFileName);
+            unresolvedFallbackMetaCache[matRef] = meta;
+            return meta;
+        }
 
         for (int i = 0; i < pendingRenderers.Count; i++)
         {
@@ -2082,6 +2265,7 @@ public static class Scene3DStreamingSceneAssembler
                 Scene3DSceneBuilder.TransformAabb(uMesh.LocalMin, uMesh.LocalMax, rec.WorldMatrix, out var wMin, out var wMax);
 
                 Scene3DResolvedSurface surface = defaultSurface;
+                AssetRefKey unresolvedMatRef = default;
                 if (rec.MaterialRefs.Length > 0)
                 {
                     int matIdx = slice;
@@ -2098,13 +2282,34 @@ public static class Scene3DStreamingSceneAssembler
                     }
 
                     var matRef = rec.MaterialRefs[matIdx];
-                    if (matRef.IsValid && resolvedSurfaces.TryGetValue(matRef, out var foundSurface))
+                    if (matRef.IsValid)
                     {
-                        surface = foundSurface;
+                        if (resolvedSurfaces.TryGetValue(matRef, out var foundSurface))
+                        {
+                            surface = foundSurface;
+                        }
+                        else
+                        {
+                            unresolvedMatRef = matRef;
+                        }
                     }
                 }
 
-                bool isAuxiliary = !rec.RendererEnabled || Scene3DSceneBuilder.IsLikelyAuxiliaryHelper(rec.Name, rec.HierarchyPath, surface.MaterialName);
+                string effectiveMaterialName = surface.MaterialName ?? string.Empty;
+                string effectiveMaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty;
+                long effectiveMaterialPathId = surface.MaterialPathId;
+                if (unresolvedMatRef.IsValid)
+                {
+                    var fallbackMeta = ResolveUnresolvedMaterialMetadata(unresolvedMatRef);
+                    if (string.IsNullOrWhiteSpace(effectiveMaterialName))
+                    {
+                        effectiveMaterialName = fallbackMeta.MaterialName;
+                    }
+                    effectiveMaterialSourceFileName = fallbackMeta.SourceFileName;
+                    effectiveMaterialPathId = unresolvedMatRef.PathId;
+                }
+
+                bool isAuxiliary = !rec.RendererEnabled || Scene3DSceneBuilder.IsLikelyAuxiliaryHelper(rec.Name, rec.HierarchyPath, effectiveMaterialName);
                 if (isAuxiliary && !rendererCounted) skippedAuxCount++;
 
                 bool itemActive = rec.EffectiveActive && !isAuxiliary;
@@ -2150,10 +2355,10 @@ public static class Scene3DStreamingSceneAssembler
                     IsToon = surface.IsToon,
                     ShadingMode = shadingMode,
                     EmissionColor = surface.EmissionColor,
-                    MaterialName = surface.MaterialName ?? string.Empty,
+                    MaterialName = effectiveMaterialName,
                     ShaderName = surface.ShaderName ?? string.Empty,
-                    MaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty,
-                    MaterialPathId = surface.MaterialPathId,
+                    MaterialSourceFileName = effectiveMaterialSourceFileName,
+                    MaterialPathId = effectiveMaterialPathId,
                     MeshSourceFileName = uMesh.MeshSourceFileName,
                     MeshPathId = uMesh.MeshPathId,
                     SourceMesh = null,
@@ -2353,7 +2558,7 @@ public static class Scene3DStreamingSceneAssembler
         return result;
     }
 
-    private static AssetRefKey ResolvePPtrRef(
+    internal static AssetRefKey ResolvePPtrRef(
         SerializedFile? ownerSf,
         int fileId,
         long pathId,
@@ -2367,7 +2572,8 @@ public static class Scene3DStreamingSceneAssembler
 
         if (fileId == 0)
         {
-            return new AssetRefKey(ownerSf.fileName, pathId);
+            var normalizedOwner = AssetIndexArena.NormalizeSerializedFileName(ownerSf.fileName);
+            return new AssetRefKey(string.IsNullOrWhiteSpace(normalizedOwner) ? ownerSf.fileName : normalizedOwner, pathId);
         }
 
         if (fileId > 0 && ownerSf.m_Externals != null && fileId - 1 < ownerSf.m_Externals.Count)
@@ -2375,24 +2581,26 @@ public static class Scene3DStreamingSceneAssembler
             var ext = ownerSf.m_Externals[fileId - 1];
             if (ext == null) return default;
 
-            if (!string.IsNullOrWhiteSpace(ext.fileName)
-                && mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(ext.fileName, pathId, out _, out var type1, out _, out var origin1)
+            var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(ext.fileName);
+            if (!string.IsNullOrWhiteSpace(normalizedFileName)
+                && mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(normalizedFileName, pathId, out _, out var type1, out _, out var origin1)
                 && (expectedType == ClassIDType.UnknownType || type1 == expectedType))
             {
                 return new AssetRefKey(origin1.SerializedFileName, pathId);
             }
 
-            var pathFileName = !string.IsNullOrWhiteSpace(ext.pathName) ? Path.GetFileName(ext.pathName) : null;
-            if (!string.IsNullOrWhiteSpace(pathFileName)
-                && mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(pathFileName, pathId, out _, out var type2, out _, out var origin2)
+            var normalizedPathFileName = AssetIndexArena.NormalizeSerializedFileName(ext.pathName);
+            if (!string.IsNullOrWhiteSpace(normalizedPathFileName)
+                && !string.Equals(normalizedPathFileName, normalizedFileName, StringComparison.OrdinalIgnoreCase)
+                && mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(normalizedPathFileName, pathId, out _, out var type2, out _, out var origin2)
                 && (expectedType == ClassIDType.UnknownType || type2 == expectedType))
             {
                 return new AssetRefKey(origin2.SerializedFileName, pathId);
             }
 
-            var resolvedName = !string.IsNullOrWhiteSpace(ext.fileName)
-                ? ext.fileName
-                : (!string.IsNullOrWhiteSpace(ext.pathName) ? Path.GetFileName(ext.pathName) : string.Empty);
+            var resolvedName = !string.IsNullOrWhiteSpace(normalizedFileName)
+                ? normalizedFileName
+                : normalizedPathFileName;
             if (!string.IsNullOrWhiteSpace(resolvedName))
             {
                 return new AssetRefKey(resolvedName, pathId);
@@ -2402,7 +2610,7 @@ public static class Scene3DStreamingSceneAssembler
         return default;
     }
 
-    private static string ResolveTextureUniqueId(
+    internal static string ResolveTextureUniqueId(
         SerializedFile? ownerSf,
         int fileId,
         long pathId,
@@ -2413,13 +2621,15 @@ public static class Scene3DStreamingSceneAssembler
         var texRef = ResolvePPtrRef(ownerSf, fileId, pathId, mainAssetsManager, ClassIDType.Texture2D);
         if (!texRef.IsValid) return string.Empty;
 
-        if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(texRef.FileName, texRef.PathId, out _, out _, out var uniqueId, out _)
+        var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(texRef.FileName);
+        var effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : texRef.FileName;
+        if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(effectiveFileName, texRef.PathId, out _, out _, out var uniqueId, out _)
             && !string.IsNullOrWhiteSpace(uniqueId))
         {
             return uniqueId;
         }
 
-        return $"{texRef.FileName}#{texRef.PathId}";
+        return $"{effectiveFileName}#{texRef.PathId}";
     }
 
     private static string? ResolveExistingDiskPath(string? path)

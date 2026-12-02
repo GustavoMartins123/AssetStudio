@@ -2640,7 +2640,7 @@ public static class Scene3DSceneBuilder
         roughness = float.IsFinite(pbr.Roughness) ? Math.Clamp(pbr.Roughness, 0.08f, 1f) : 0.65f;
 
         bool drivenByMaskMap = pbr.MetallicRoughnessOrMaskSlot != null;
-        if (drivenByMaskMap)
+        if (drivenByMaskMap && pbr.SubFamily != ShaderPreviewSubFamily.CustomWaterOrGlass)
         {
             if (metallic >= 0.90f)
             {
@@ -2653,7 +2653,12 @@ public static class Scene3DSceneBuilder
 
             roughness = Math.Max(roughness, 0.68f);
         }
-        else if (pbr.SubFamily != ShaderPreviewSubFamily.CustomWaterOrGlass)
+        else if (pbr.SubFamily == ShaderPreviewSubFamily.CustomWaterOrGlass)
+        {
+            metallic = Math.Min(metallic, 0.15f);
+            roughness = Math.Min(roughness, 0.25f);
+        }
+        else
         {
             roughness = Math.Max(roughness, 0.28f);
         }
@@ -2725,7 +2730,8 @@ public static class Scene3DSceneBuilder
         if (string.IsNullOrWhiteSpace(name)) return false;
         return name.Contains("decal", StringComparison.OrdinalIgnoreCase)
             || name.Contains("transparent", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("glass", StringComparison.OrdinalIgnoreCase);
+            || name.Contains("glass", StringComparison.OrdinalIgnoreCase)
+            || MaterialPbrApproximationResolver.IsWaterName(name);
     }
 
     public static System.Numerics.Vector4 ExtractUvScaleOffset(UnityTexEnv? env)
