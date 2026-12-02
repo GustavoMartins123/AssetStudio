@@ -18,6 +18,17 @@ namespace AssetStudio.Avalonia.Services;
 
 public sealed record ShaderPreviewFrame(int Width, int Height, byte[] RgbaPixels);
 
+public sealed record Scene3DShaderPrepareOptions(
+    bool EnableShadows = true,
+    bool EnableAdditionalLights = true,
+    bool EnableLightmap = false,
+    bool EnableDirLightmap = false,
+    bool EnableShadowmask = false,
+    int FogMode = 0)
+{
+    public static Scene3DShaderPrepareOptions Default { get; } = new();
+}
+
 internal abstract record ShaderPreviewOperation;
 internal sealed record ShaderPreviewRenderTarget(string Name, int Size, int Filter = 1)
 {
@@ -101,6 +112,9 @@ internal sealed record ShaderPreviewScene(
     internal RenderPipelineKind PipelineKind { get; init; } = RenderPipelineKind.BuiltIn;
     internal IRenderPipelineProvider? PipelineProvider { get; init; }
     internal IReadOnlyDictionary<string, ShaderPreviewStructuredBufferData>? StructuredBuffers { get; init; }
+    internal bool LinearColorSpace { get; init; }
+    internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
+    internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
 }
 
 internal sealed record ShaderPreviewTexture(
@@ -169,7 +183,8 @@ internal static partial class ShaderPreviewService
         RenderPipelineRegistry? pipelineRegistry = null,
         CancellationToken cancellationToken = default,
         bool sceneCameraTextures = false,
-        ShaderPreviewSceneCache? cache = null)
+        ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         return PrepareCore(shader: null, reader, material,
@@ -179,7 +194,29 @@ internal static partial class ShaderPreviewService
             lights,
             pipelineRegistry,
             sceneCameraTextures,
-            cache ?? ShaderPreviewSceneCache.Shared);
+            cache ?? ShaderPreviewSceneCache.Shared,
+            sceneOptions,
+            forceLinearSkybox: false);
+    }
+
+    internal static ShaderPreviewScene PrepareSkyboxFromReader(ShaderPreviewReader reader,
+        Material? material = null,
+        IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null,
+        CancellationToken cancellationToken = default,
+        ShaderPreviewSceneCache? cache = null)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        return PrepareCore(shader: null, reader, material,
+            static (_, _) => { },
+            static _ => null,
+            cancellationToken,
+            lights,
+            pipelineRegistry ?? RenderPipelineRegistry.Default,
+            sceneCameraTextures: false,
+            cache ?? ShaderPreviewSceneCache.Shared,
+            sceneOptions: null,
+            forceLinearSkybox: true);
     }
 
     internal static ShaderPreviewScene Prepare(Shader shader, Material? material,
@@ -211,40 +248,70 @@ internal static partial class ShaderPreviewService
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
         var reader = effectiveCache.GetOrAddReader(shader);
         return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
-            lights, pipelineRegistry, sceneCameraTextures, effectiveCache);
+            lights, pipelineRegistry, sceneCameraTextures, effectiveCache, sceneOptions: null, forceLinearSkybox: false);
     }
 
     internal static ShaderPreviewScene PrepareForScene3D(Shader shader, Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null, ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(shader);
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateMaterialShaderReference(shader, material);
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache,
+            sceneOptions ?? Scene3DShaderPrepareOptions.Default, forceLinearSkybox: false);
+    }
+
+    /// <summary>
+    /// Prepares a Unity skybox shader (<c>Skybox/Procedural</c>, <c>Skybox/Cubemap</c>, <c>Skybox/6 Sided</c>,
+    /// <c>Skybox/Panoramic</c>, or custom skybox shader) for linear HDR rendering in Scene 3D,
+    /// omitting <c>UNITY_COLORSPACE_GAMMA</c> and preserving <see cref="ShaderPreviewDraw.SkyboxSide"/> for 6-sided skyboxes.
+    /// </summary>
+    internal static ShaderPreviewScene PrepareSkyboxForScene3D(Shader shader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
         RenderPipelineRegistry? pipelineRegistry = null, ShaderPreviewSceneCache? cache = null)
     {
         ArgumentNullException.ThrowIfNull(shader);
         cancellationToken.ThrowIfCancellationRequested();
-        if (material != null)
-        {
-            var reference = material.m_Shader;
-            if (reference.IsNull || reference.m_PathID != shader.m_PathID)
-            {
-                throw new InvalidOperationException("The selected material does not reference this shader.");
-            }
-            if (reference.TryGetAssetsFile(out var file) &&
-                AssetHandle.BuildUniqueID(file, reference.m_PathID) != AssetHandle.BuildUniqueID(shader.assetsFile, shader.m_PathID))
-            {
-                throw new InvalidOperationException("The selected material does not reference this shader.");
-            }
-        }
+        ValidateMaterialShaderReference(shader, material);
 
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
         var reader = effectiveCache.GetOrAddReader(shader);
         return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
-            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache);
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: false, effectiveCache,
+            sceneOptions: null, forceLinearSkybox: true);
+    }
+
+    private static void ValidateMaterialShaderReference(Shader shader, Material? material)
+    {
+        if (material == null)
+        {
+            return;
+        }
+        var reference = material.m_Shader;
+        if (reference.IsNull || reference.m_PathID != shader.m_PathID)
+        {
+            throw new InvalidOperationException("The selected material does not reference this shader.");
+        }
+        if (reference.TryGetAssetsFile(out var file) &&
+            AssetHandle.BuildUniqueID(file, reference.m_PathID) != AssetHandle.BuildUniqueID(shader.assetsFile, shader.m_PathID))
+        {
+            throw new InvalidOperationException("The selected material does not reference this shader.");
+        }
     }
 
     private static ShaderPreviewScene PrepareCore(Shader? shader, ShaderPreviewReader reader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights,
-        RenderPipelineRegistry? pipelineRegistry, bool sceneCameraTextures, ShaderPreviewSceneCache cache)
+        RenderPipelineRegistry? pipelineRegistry, bool sceneCameraTextures, ShaderPreviewSceneCache cache,
+        Scene3DShaderPrepareOptions? sceneOptions, bool forceLinearSkybox)
     {
         cancellationToken.ThrowIfCancellationRequested();
         bool unity2019_3 = shader?.version is [2019, 3, ..];
@@ -321,12 +388,13 @@ internal static partial class ShaderPreviewService
         }
         var detectedPipelineKind = RenderPipelineDetector.Detect(subShader, reader.Name);
         bool isBuiltInPipeline = pipelineProvider.Kind == RenderPipelineKind.BuiltIn;
-        bool linearColorSpace = detectedPipelineKind != RenderPipelineKind.BuiltIn;
+        bool linearColorSpace = forceLinearSkybox || detectedPipelineKind != RenderPipelineKind.BuiltIn;
         if (linearColorSpace)
         {
             ConvertMaterialColorsToLinear(shader, values);
         }
-        var geometry = lightingPass != BuiltInLightingPass.None ? ShaderPreviewGeometry.ScreenQuad :
+        var geometry = forceLinearSkybox ? ShaderPreviewGeometry.Skybox :
+            lightingPass != BuiltInLightingPass.None ? ShaderPreviewGeometry.ScreenQuad :
             subShader.Tags.GetValueOrDefault("PreviewType", "sphere").ToLowerInvariant() switch
         {
             "sphere" or "plane" when reader.Name.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase) ||
@@ -340,19 +408,22 @@ internal static partial class ShaderPreviewService
             var type => throw new NotSupportedException($"Unsupported ShaderLab PreviewType '{type}'.")
         };
         pipelineProvider.ConfigureInitialValues(reader, subShader, material, values);
-        if (textShader)
+        if (!forceLinearSkybox)
         {
-            geometry = ShaderPreviewGeometry.Text;
-            TextMeshProShaderPreview.SetDrawProperties(values);
-        }
-        if (guiShader)
-        {
-            geometry = ShaderPreviewGeometry.Plane;
-            SerializedGuiShaderPreview.SetProperties(reader.Name, values);
-        }
-        if (uiElements)
-        {
-            geometry = ShaderPreviewGeometry.UiElements;
+            if (textShader)
+            {
+                geometry = ShaderPreviewGeometry.Text;
+                TextMeshProShaderPreview.SetDrawProperties(values);
+            }
+            if (guiShader)
+            {
+                geometry = ShaderPreviewGeometry.Plane;
+                SerializedGuiShaderPreview.SetProperties(reader.Name, values);
+            }
+            if (uiElements)
+            {
+                geometry = ShaderPreviewGeometry.UiElements;
+            }
         }
         var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
         string? sampleFontName = null;
@@ -380,6 +451,10 @@ internal static partial class ShaderPreviewService
             enabled.UnionWith(reader.DefaultKeywords);
         }
         pipelineProvider.ConfigureKeywords(reader, subShader, material, enabled, values, textureSlots);
+        if (forceLinearSkybox)
+        {
+            enabled.Remove("UNITY_COLORSPACE_GAMMA");
+        }
         if (cameraPreview?.SceneKeyword is { } sceneKeyword)
         {
             enabled.Add(sceneKeyword);
@@ -431,13 +506,22 @@ internal static partial class ShaderPreviewService
             bool additive = isBuiltInPipeline && IsMode(definition, "ForwardAdd");
             try
             {
-                var passKeywords = serialized && isBuiltInPipeline
+                IReadOnlySet<string> passKeywords = serialized && isBuiltInPipeline
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
+                IReadOnlySet<string>? allowedRuntimeKeywords = null;
+                if (sceneOptions != null && !forceLinearSkybox)
+                {
+                    var (scenePassKeywords, sceneAllowed) = WithReaderLock(owner, () =>
+                        BuildScene3DPassKeywords(owner, definition, pipelineProvider.Kind, passKeywords, values, sceneOptions));
+                    passKeywords = scenePassKeywords;
+                    allowedRuntimeKeywords = sceneAllowed;
+                }
+
                 var pass = WithReaderLock(owner, () => pipelineProvider.Kind == RenderPipelineKind.Urp
-                    ? PrepareUniversalPassBestMatch(owner, ownerSub, definition, passKeywords, values)
+                    ? PrepareUniversalPassBestMatch(owner, ownerSub, definition, passKeywords, values, allowedRuntimeKeywords)
                     : RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                        owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching));
+                        owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching, allowedRuntimeKeywords));
                 if (additive)
                 {
                     for (int i = 1; i < lights.Count; i++)
@@ -774,10 +858,48 @@ internal static partial class ShaderPreviewService
             }
         }
 
+        ShaderPreviewDraw? shadowCasterDraw = null;
+        ShaderPreviewDraw? forwardAddDraw = null;
+        if (sceneOptions != null && !forceLinearSkybox && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane)
+        {
+            if (!IsShaderPassDisabled(material, "ShadowCaster"))
+            {
+                shadowCasterDraw = TryPrepareShadowCasterDraw(passes, pipelineProvider, enabled, values, lights[0], cancellationToken);
+            }
+            if (isBuiltInPipeline && sceneOptions.EnableAdditionalLights && !IsShaderPassDisabled(material, "ForwardAdd"))
+            {
+                forwardAddDraw = TryPrepareBuiltInForwardAddDraw(passes, pipelineProvider, enabled, values, lights[0], sceneOptions, cancellationToken);
+            }
+        }
+
         bool animated = ImageEffectPreview.HasAnimatedInput(imageEffect) || imageEffect is ImageEffectPass.SunShafts or ImageEffectPass.Noise
                 or ImageEffectPass.SkinDeformation or ImageEffectPass.PostProcessingGrain ||
             MotionPreview.UsesHistory(imageEffect) ||
             geometry == ShaderPreviewGeometry.Particles || HasAnimatedOperations(operations);
+
+        if (shadowCasterDraw != null)
+        {
+            try
+            {
+                PrepareInputs(shadowCasterDraw, output: null);
+            }
+            catch (Exception error) when (error is NotSupportedException or InvalidDataException)
+            {
+                shadowCasterDraw = null;
+            }
+        }
+        if (forwardAddDraw != null)
+        {
+            try
+            {
+                PrepareInputs(forwardAddDraw, output: null);
+            }
+            catch (Exception error) when (error is NotSupportedException or InvalidDataException)
+            {
+                forwardAddDraw = null;
+            }
+        }
+
         var structuredBuffers = pipelineProvider.CreateStructuredBuffers(lights, RenderSize);
         return new ShaderPreviewScene(reader.Name, geometry, animated, operations, PreviewAmbientLinear, lights, values, textures,
             unusedKeywords, lightingPass, imageEffect, cameraTextures)
@@ -788,7 +910,10 @@ internal static partial class ShaderPreviewService
             UniversalPipeline = detectedPipelineKind == RenderPipelineKind.Urp,
             RenderQueue = ResolveRenderQueue(material, subShader),
             PipelineKind = detectedPipelineKind, PipelineProvider = pipelineProvider,
-            StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null
+            StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
+            LinearColorSpace = linearColorSpace,
+            ShadowCasterDraw = shadowCasterDraw,
+            ForwardAddDraw = forwardAddDraw
         };
 
         T Resolve<T>(SerializedFile source, PPtr<T> reference) where T : AssetStudio.Object =>
@@ -886,7 +1011,7 @@ internal static partial class ShaderPreviewService
                     }
                     else
                     {
-                        texture = ReadTexture(asset, dimension, linearColorSpace: detectedPipelineKind != RenderPipelineKind.BuiltIn, cache: cache);
+                        texture = ReadTexture(asset, dimension, linearColorSpace: linearColorSpace, cache: cache);
                     }
                 }
                 catch (Exception ex) when (sceneCameraTextures && pipelineProvider.AllowSoftUniformFallbacks && ex is NotSupportedException or InvalidDataException)
@@ -960,6 +1085,374 @@ internal static partial class ShaderPreviewService
 
     private static bool IsMode(ShaderPreviewPassDefinition pass, string mode) =>
         pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsShaderPassDisabled(Material? material, string passName)
+    {
+        var disabled = material?.disabledShaderPasses;
+        if (disabled is null or { Length: 0 })
+        {
+            return false;
+        }
+        for (int i = 0; i < disabled.Length; i++)
+        {
+            if (string.Equals(disabled[i], passName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsShadowCasterPass(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass)
+    {
+        if (pass.Type != PassType.Normal || !pass.HasDirect3D11)
+        {
+            return false;
+        }
+        if (IsMode(pass, "ShadowCaster"))
+        {
+            return true;
+        }
+        if (IsMode(pass, "Always"))
+        {
+            bool any = false;
+            foreach (var variant in reader.GetVariantKeywords(pass, vertex: true))
+            {
+                any = true;
+                if (!variant.Contains("SHADOWS_DEPTH") && !variant.Contains("SHADOWS_CUBE"))
+                {
+                    return false;
+                }
+            }
+            return any;
+        }
+        return false;
+    }
+
+    private static (HashSet<string> Keywords, HashSet<string> AllowedRuntime) BuildScene3DPassKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewPassDefinition pass,
+        RenderPipelineKind pipelineKind,
+        IReadOnlySet<string> baseKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Scene3DShaderPrepareOptions options)
+    {
+        var passDeclared = new HashSet<string>(reader.GetKeywords(pass), StringComparer.Ordinal);
+        var keywords = new HashSet<string>(baseKeywords, StringComparer.Ordinal);
+        var allowed = new HashSet<string>(StringComparer.Ordinal);
+
+        bool materialDisablesReceiveShadows = keywords.Contains("_RECEIVE_SHADOWS_OFF")
+            || (values.TryGetValue("_ReceiveShadows", out var recv) && recv.X < 0.5f);
+
+        // 1. Shadows
+        if (options.EnableShadows && !materialDisablesReceiveShadows)
+        {
+            if (pipelineKind != RenderPipelineKind.BuiltIn)
+            {
+                keywords.Remove("_MAIN_LIGHT_SHADOWS_OFF");
+                keywords.Remove("SHADOWS_OFF");
+                if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS"))
+                {
+                    keywords.Add("_MAIN_LIGHT_SHADOWS");
+                    allowed.Add("_MAIN_LIGHT_SHADOWS");
+                    if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+                    {
+                        allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                    }
+                }
+                else if (passDeclared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+                {
+                    keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                    allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                }
+
+                string[] preferredSoft = ["_SHADOWS_SOFT", "_SHADOWS_SOFT_MEDIUM", "_SHADOWS_SOFT_LOW"];
+                bool pickedSoft = false;
+                foreach (string softKw in preferredSoft)
+                {
+                    if (passDeclared.Contains(softKw))
+                    {
+                        allowed.Add(softKw);
+                        if (!pickedSoft)
+                        {
+                            keywords.Add(softKw);
+                            pickedSoft = true;
+                        }
+                    }
+                }
+                if (passDeclared.Contains("_SHADOWS_SOFT_HIGH"))
+                {
+                    allowed.Add("_SHADOWS_SOFT_HIGH");
+                }
+            }
+            else if (IsMode(pass, "ForwardBase") && passDeclared.Contains("SHADOWS_SCREEN"))
+            {
+                keywords.Remove("SHADOWS_OFF");
+                keywords.Add("SHADOWS_SCREEN");
+                allowed.Add("SHADOWS_SCREEN");
+            }
+        }
+        else
+        {
+            keywords.Remove("_MAIN_LIGHT_SHADOWS");
+            keywords.Remove("_MAIN_LIGHT_SHADOWS_CASCADE");
+            keywords.Remove("_MAIN_LIGHT_SHADOWS_SCREEN");
+            keywords.Remove("_SHADOWS_SOFT");
+            keywords.Remove("_SHADOWS_SOFT_LOW");
+            keywords.Remove("_SHADOWS_SOFT_MEDIUM");
+            keywords.Remove("_SHADOWS_SOFT_HIGH");
+            keywords.Remove("SHADOWS_SCREEN");
+            if (pipelineKind != RenderPipelineKind.BuiltIn)
+            {
+                keywords.Add("_MAIN_LIGHT_SHADOWS_OFF");
+            }
+            keywords.Add("SHADOWS_OFF");
+        }
+
+        // 2. Additional Lights (+ clean Forward+ fallback when non-Forward+ is stripped)
+        if (options.EnableAdditionalLights)
+        {
+            if (pipelineKind != RenderPipelineKind.BuiltIn)
+            {
+                if (passDeclared.Contains("_FORWARD_PLUS"))
+                {
+                    allowed.Add("_FORWARD_PLUS");
+                }
+                if (passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
+                {
+                    allowed.Add("_CLUSTER_LIGHT_LOOP");
+                }
+
+                if (passDeclared.Contains("_ADDITIONAL_LIGHTS"))
+                {
+                    keywords.Add("_ADDITIONAL_LIGHTS");
+                    allowed.Add("_ADDITIONAL_LIGHTS");
+                }
+                else if (passDeclared.Contains("_FORWARD_PLUS"))
+                {
+                    keywords.Add("_FORWARD_PLUS");
+                }
+                else if (passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
+                {
+                    keywords.Add("_CLUSTER_LIGHT_LOOP");
+                }
+            }
+            else if (IsMode(pass, "ForwardBase") && passDeclared.Contains("VERTEXLIGHT_ON"))
+            {
+                keywords.Add("VERTEXLIGHT_ON");
+                allowed.Add("VERTEXLIGHT_ON");
+            }
+        }
+        else
+        {
+            keywords.Remove("_ADDITIONAL_LIGHTS");
+            keywords.Remove("_FORWARD_PLUS");
+            keywords.Remove("_CLUSTER_LIGHT_LOOP");
+            keywords.Remove("VERTEXLIGHT_ON");
+        }
+
+        // 3. Lightmaps
+        if (options.EnableLightmap)
+        {
+            keywords.Remove("LIGHTMAP_OFF");
+            keywords.Remove("DIRLIGHTMAP_OFF");
+            if (passDeclared.Contains("LIGHTMAP_ON"))
+            {
+                keywords.Add("LIGHTMAP_ON");
+                allowed.Add("LIGHTMAP_ON");
+            }
+            if (options.EnableDirLightmap && passDeclared.Contains("DIRLIGHTMAP_COMBINED"))
+            {
+                keywords.Add("DIRLIGHTMAP_COMBINED");
+                allowed.Add("DIRLIGHTMAP_COMBINED");
+            }
+            if (options.EnableShadowmask && passDeclared.Contains("SHADOWS_SHADOWMASK"))
+            {
+                keywords.Add("SHADOWS_SHADOWMASK");
+                allowed.Add("SHADOWS_SHADOWMASK");
+            }
+        }
+        else
+        {
+            keywords.Remove("LIGHTMAP_ON");
+            keywords.Remove("DYNAMICLIGHTMAP_ON");
+            keywords.Remove("DIRLIGHTMAP_COMBINED");
+            keywords.Remove("SHADOWS_SHADOWMASK");
+            keywords.Add("LIGHTMAP_OFF");
+            if (pipelineKind == RenderPipelineKind.BuiltIn)
+            {
+                keywords.Add("DIRLIGHTMAP_OFF");
+            }
+        }
+
+        // 4. Fog
+        keywords.Remove("FOG_LINEAR");
+        keywords.Remove("FOG_EXP");
+        keywords.Remove("FOG_EXP2");
+        string? fogKeyword = options.FogMode switch
+        {
+            1 => "FOG_LINEAR",
+            2 => "FOG_EXP",
+            3 => "FOG_EXP2",
+            _ => null
+        };
+        if (fogKeyword != null && passDeclared.Contains(fogKeyword))
+        {
+            keywords.Add(fogKeyword);
+            allowed.Add(fogKeyword);
+        }
+
+        return (keywords, allowed);
+    }
+
+    private static ShaderPreviewDraw? TryPrepareShadowCasterDraw(
+        (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)[] passes,
+        IRenderPipelineProvider pipelineProvider,
+        IReadOnlySet<string> baseEnabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        ShaderPreviewLight mainLight,
+        CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < passes.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (owner, ownerSub, definition) = passes[i];
+            if (!WithReaderLock(owner, () => IsShadowCasterPass(owner, definition)))
+            {
+                continue;
+            }
+
+            try
+            {
+                var shadowKeywords = new HashSet<string>(baseEnabledKeywords, StringComparer.Ordinal);
+                shadowKeywords.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
+                shadowKeywords.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
+                shadowKeywords.ExceptWith(RenderPipelineKeywordMatcher.EmulatedRuntimeKeywords);
+                shadowKeywords.Remove("_CASTING_PUNCTUAL_LIGHT_SHADOW");
+                shadowKeywords.Remove("SHADOWS_CUBE");
+                shadowKeywords.Remove("SHADOWS_SCREEN");
+                shadowKeywords.Remove("SHADOWS_OFF");
+                shadowKeywords.Remove("_MAIN_LIGHT_SHADOWS_OFF");
+                shadowKeywords.Remove("LIGHTMAP_OFF");
+                shadowKeywords.Remove("DIRLIGHTMAP_OFF");
+                shadowKeywords.Remove("DYNAMICLIGHTMAP_OFF");
+                shadowKeywords.Remove("DIRECTIONAL");
+                shadowKeywords.Remove("POINT");
+                shadowKeywords.Remove("SPOT");
+                shadowKeywords.Remove("_ADDITIONAL_LIGHTS");
+
+                var allowed = new HashSet<string>(StringComparer.Ordinal);
+                if (pipelineProvider.Kind == RenderPipelineKind.BuiltIn)
+                {
+                    shadowKeywords.Add("SHADOWS_DEPTH");
+                    allowed.Add("SHADOWS_DEPTH");
+                }
+
+                var pass = WithReaderLock(owner, () => pipelineProvider.Kind == RenderPipelineKind.Urp
+                    ? PrepareUniversalPassBestMatch(owner, ownerSub, definition, shadowKeywords, values, allowed)
+                    : RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                        owner, ownerSub, definition, shadowKeywords, values, allowRelaxed: true, allowed));
+
+                if (pass.Geometry != null || pass.Hull != null || pass.Domain != null
+                    || pass.Keywords.Any(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains))
+                {
+                    continue;
+                }
+
+                return new ShaderPreviewDraw(pass, mainLight);
+            }
+            catch (Exception error) when (error is NotSupportedException or InvalidDataException)
+            {
+                // Missing or stripped ShadowCaster variants cleanly fall back to built-in ShadowCaster in SceneRenderer.
+            }
+        }
+
+        return null;
+    }
+
+    private static ShaderPreviewDraw? TryPrepareBuiltInForwardAddDraw(
+        (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)[] passes,
+        IRenderPipelineProvider pipelineProvider,
+        IReadOnlySet<string> baseEnabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        ShaderPreviewLight mainLight,
+        Scene3DShaderPrepareOptions options,
+        CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < passes.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (owner, ownerSub, definition) = passes[i];
+            if (definition.Type != PassType.Normal || !definition.HasDirect3D11 || !IsMode(definition, "ForwardAdd"))
+            {
+                continue;
+            }
+
+            try
+            {
+                var passDeclared = WithReaderLock(owner, () => new HashSet<string>(owner.GetKeywords(definition), StringComparer.Ordinal));
+                var addKeywords = new HashSet<string>(baseEnabledKeywords, StringComparer.Ordinal);
+                addKeywords.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
+                addKeywords.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
+                addKeywords.Remove("DIRECTIONAL");
+                addKeywords.Remove("SHADOWS_SCREEN");
+                addKeywords.Remove("VERTEXLIGHT_ON");
+                addKeywords.Remove("LIGHTMAP_OFF");
+                addKeywords.Remove("DIRLIGHTMAP_OFF");
+                addKeywords.Remove("DYNAMICLIGHTMAP_OFF");
+                addKeywords.Remove("FOG_LINEAR");
+                addKeywords.Remove("FOG_EXP");
+                addKeywords.Remove("FOG_EXP2");
+                addKeywords.Add("SHADOWS_OFF");
+
+                var allowed = new HashSet<string>(StringComparer.Ordinal);
+                if (passDeclared.Contains("POINT"))
+                {
+                    addKeywords.Add("POINT");
+                    allowed.Add("POINT");
+                }
+                else if (passDeclared.Contains("SPOT"))
+                {
+                    addKeywords.Add("SPOT");
+                    allowed.Add("SPOT");
+                }
+                else if (passDeclared.Contains("DIRECTIONAL"))
+                {
+                    addKeywords.Add("DIRECTIONAL");
+                }
+
+                string? fogKeyword = options.FogMode switch
+                {
+                    1 => "FOG_LINEAR",
+                    2 => "FOG_EXP",
+                    3 => "FOG_EXP2",
+                    _ => null
+                };
+                if (fogKeyword != null && passDeclared.Contains(fogKeyword))
+                {
+                    addKeywords.Add(fogKeyword);
+                    allowed.Add(fogKeyword);
+                }
+
+                var pass = WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                    owner, ownerSub, definition, addKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching, allowed));
+
+                if (pass.Geometry != null || pass.Hull != null || pass.Domain != null
+                    || pass.Keywords.Any(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains))
+                {
+                    continue;
+                }
+
+                return new ShaderPreviewDraw(pass, mainLight);
+            }
+            catch (Exception error) when (error is NotSupportedException or InvalidDataException)
+            {
+                // Optional ForwardAdd pass; skip gracefully when unsupported.
+            }
+        }
+
+        return null;
+    }
 
     private static int GetSkyboxSide(LegacyShaderPreviewPass pass)
     {
@@ -1123,7 +1616,7 @@ internal static partial class ShaderPreviewService
             "black" => [0, 0, 0, 255],
             "red" => [255, 0, 0, 255],
             "green" => [0, 255, 0, 255],
-            "bump" when !cube => [128, 128, 255, 128],
+            "bump" when !cube => [128, 128, 255, 255],
             _ => throw new NotSupportedException($"Texture '{name}' has unsupported ShaderLab default '{declared}'.")
         };
         return CreateSolidTexture(value, cube ? 6 : 1);
@@ -1619,7 +2112,8 @@ internal static partial class ShaderPreviewService
                     return universal;
                 }
             }
-            if (TryVertexLight(name, arraySize, element, scene.Lights, view, out var vertexLight) ||
+            bool isForwardBase = draw.Pass.LightMode.Equals("ForwardBase", StringComparison.OrdinalIgnoreCase);
+            if (TryVertexLight(name, arraySize, element, scene.Lights, view, isForwardBase, out var vertexLight) ||
                 TryTerrainImposterLight(name, arraySize, element, scene.Lights, out vertexLight))
             {
                 return vertexLight;
@@ -1681,7 +2175,7 @@ internal static partial class ShaderPreviewService
             }
             float near = ShaderPreviewCamera.Near, far = ShaderPreviewCamera.Far;
             const float detailDistanceSquared = 100 * 100;
-            bool isLinear = scene.UniversalPipeline || scene.PipelineKind != RenderPipelineKind.BuiltIn;
+            bool isLinear = scene.LinearColorSpace || scene.UniversalPipeline || scene.PipelineKind != RenderPipelineKind.BuiltIn;
             NumericsVector4? builtInVector = name switch
             {
                 "_WorldSpaceCameraPos" => new NumericsVector4(eye, 1),
@@ -2357,7 +2851,7 @@ internal static partial class ShaderPreviewService
     }
 
     private static bool TryVertexLight(string name, int count, int element, IReadOnlyList<ShaderPreviewLight> lights,
-        NumericsMatrix4x4 view, out NumericsVector4 value)
+        NumericsMatrix4x4 view, bool isForwardBase, out NumericsVector4 value)
     {
         string[] uniforms = ["unity_LightColor", "unity_LightPosition", "unity_LightAtten", "unity_SpotDirection"];
         foreach (string uniform in uniforms)
@@ -2372,12 +2866,13 @@ internal static partial class ShaderPreviewService
             {
                 break;
             }
-            if (element >= lights.Count)
+            int lightIndex = isForwardBase ? element + 1 : element;
+            if (lightIndex >= lights.Count)
             {
                 value = NumericsVector4.Zero;
                 return true;
             }
-            ShaderPreviewLight light = lights[element];
+            ShaderPreviewLight light = lights[lightIndex];
             var viewDirection = NumericsVector3.TransformNormal(light.Direction, view);
             value = uniform switch
             {

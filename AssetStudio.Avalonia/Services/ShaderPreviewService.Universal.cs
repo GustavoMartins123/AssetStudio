@@ -47,7 +47,8 @@ internal static partial class ShaderPreviewService
         "LIGHTMAP_SHADOW_MIXING", "SHADOWS_SHADOWMASK", "USE_LEGACY_LIGHTMAPS",
         "DEBUG_DISPLAY", "EDITOR_VISUALIZATION",
         "FOG_LINEAR", "FOG_EXP", "FOG_EXP2", "LOD_FADE_CROSSFADE",
-        "EVALUATE_SH_MIXED", "EVALUATE_SH_VERTEX", "_RENDER_PASS_ENABLED"
+        "EVALUATE_SH_MIXED", "EVALUATE_SH_VERTEX", "_RENDER_PASS_ENABLED",
+        "_CASTING_PUNCTUAL_LIGHT_SHADOW"
     };
 
     internal static bool HasUniversalSubShader(Shader shader)
@@ -180,6 +181,7 @@ internal static partial class ShaderPreviewService
         {
             SerializedShader = true,
             UniversalPipeline = true,
+            LinearColorSpace = true,
             PipelineKind = RenderPipelineKind.Urp,
             StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
             RenderQueue = ResolveRenderQueue(material, subShader)
@@ -221,9 +223,10 @@ internal static partial class ShaderPreviewService
         ShaderPreviewSubShader subShader,
         ShaderPreviewPassDefinition pass,
         IReadOnlySet<string> materialKeywords,
-        IReadOnlyDictionary<string, NumericsVector4> values)
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        IReadOnlySet<string>? allowedRuntimeKeywords = null)
     {
-        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords);
+        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords, allowedRuntimeKeywords);
         Exception? lastError = null;
         foreach (var enabled in candidates)
         {
@@ -239,7 +242,8 @@ internal static partial class ShaderPreviewService
 
         try
         {
-            return RenderPipelineKeywordMatcher.PreparePassBestMatch(reader, subShader, pass, materialKeywords, values, allowRelaxed: true);
+            return RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                reader, subShader, pass, materialKeywords, values, allowRelaxed: true, allowedRuntimeKeywords);
         }
         catch (Exception) when (lastError != null)
         {
@@ -249,9 +253,13 @@ internal static partial class ShaderPreviewService
         }
     }
 
-    internal static IReadOnlySet<string> ChooseUniversalKeywords(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass, IReadOnlySet<string> materialKeywords)
+    internal static IReadOnlySet<string> ChooseUniversalKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewPassDefinition pass,
+        IReadOnlySet<string> materialKeywords,
+        IReadOnlySet<string>? allowedRuntimeKeywords = null)
     {
-        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords);
+        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords, allowedRuntimeKeywords);
         if (candidates.Count > 0)
         {
             return candidates[0];
@@ -263,7 +271,8 @@ internal static partial class ShaderPreviewService
     private static List<HashSet<string>> RankUniversalKeywordCandidates(
         ShaderPreviewReader reader,
         ShaderPreviewPassDefinition pass,
-        IReadOnlySet<string> materialKeywords)
+        IReadOnlySet<string> materialKeywords,
+        IReadOnlySet<string>? allowedRuntimeKeywords = null)
     {
         var setComparer = HashSet<string>.CreateSetComparer();
         var vertexSets = reader.GetVariantKeywords(pass, vertex: true)
@@ -285,21 +294,22 @@ internal static partial class ShaderPreviewService
         sharedKnown.IntersectWith(pixelKnown);
         var known = new HashSet<string>(vertexKnown.Concat(pixelKnown), StringComparer.Ordinal);
 
-        // Strip runtime-incompatible keywords (instancing, APV, shadows, Forward+ clusters, lightmaps, debug)
-        // from the wanted set so we never actively request broken preview variants.
+        // Strip runtime-incompatible keywords (instancing, APV, debug, and unrequested runtime features)
+        // from the wanted set, while honoring explicitly allowed Scene 3D runtime features (shadows, lights, lightmaps, fog).
         var wanted = new HashSet<string>(
-            materialKeywords.Where(kw => known.Contains(kw) && !IsDisfavoredUniversalKeyword(kw)),
+            materialKeywords.Where(kw => known.Contains(kw)
+                && (!IsDisfavoredUniversalKeyword(kw) || (allowedRuntimeKeywords != null && allowedRuntimeKeywords.Contains(kw)))),
             StringComparer.Ordinal);
         var wantedPixel = new HashSet<string>(wanted.Where(pixelKnown.Contains), StringComparer.Ordinal);
         var wantedVertex = new HashSet<string>(wanted.Where(vertexKnown.Contains), StringComparer.Ordinal);
 
         var scoredVertex = vertexSets
-            .Select(v => (Set: v, Score: ScoreUniversalVariant(v, wantedVertex)))
+            .Select(v => (Set: v, Score: ScoreUniversalVariant(v, wantedVertex, allowedRuntimeKeywords)))
             .OrderBy(item => item.Score)
             .ThenBy(item => item.Set.Count)
             .ToList();
         var scoredPixel = pixelSets
-            .Select(p => (Set: p, Score: ScoreUniversalVariant(p, wantedPixel)))
+            .Select(p => (Set: p, Score: ScoreUniversalVariant(p, wantedPixel, allowedRuntimeKeywords)))
             .OrderBy(item => item.Score)
             .ThenBy(item => item.Set.Count)
             .ToList();
@@ -359,7 +369,10 @@ internal static partial class ShaderPreviewService
         UnsupportedUniversalKeywordSet.Contains(keyword)
         || RenderPipelineKeywordMatcher.IsDisfavoredRuntimeKeyword(keyword);
 
-    internal static int ScoreUniversalVariant(IReadOnlySet<string> keywords, IReadOnlySet<string> wanted)
+    internal static int ScoreUniversalVariant(
+        IReadOnlySet<string> keywords,
+        IReadOnlySet<string> wanted,
+        IReadOnlySet<string>? allowedRuntimeKeywords = null)
     {
         int score = 0;
         foreach (string kw in wanted)
@@ -368,7 +381,10 @@ internal static partial class ShaderPreviewService
             {
                 // Structural surface keywords (_ALPHATEST_ON, _SURFACE_TYPE_TRANSPARENT, etc.) must NEVER
                 // be dropped to avoid safely-emulated runtime keywords (FOG_*, shadows, Forward+, etc.).
-                score += RenderPipelineKeywordMatcher.StructuralSurfaceKeywords.Contains(kw) ? 10000 : 100;
+                bool isAllowedRuntime = allowedRuntimeKeywords != null && allowedRuntimeKeywords.Contains(kw);
+                score += RenderPipelineKeywordMatcher.StructuralSurfaceKeywords.Contains(kw)
+                    ? 10000
+                    : (isAllowedRuntime ? 60 : 100);
             }
         }
 
@@ -379,6 +395,7 @@ internal static partial class ShaderPreviewService
                 continue;
             }
 
+            bool isAllowedRuntime = allowedRuntimeKeywords != null && allowedRuntimeKeywords.Contains(keyword);
             if (SevereUnsupportedUniversalKeywordSet.Contains(keyword) ||
                 RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains(keyword))
             {
@@ -386,11 +403,15 @@ internal static partial class ShaderPreviewService
             }
             else if (RenderPipelineKeywordMatcher.LightmapKeywords.Contains(keyword))
             {
-                score += 500;
+                score += isAllowedRuntime ? 2 : 500;
             }
             else if (RenderPipelineKeywordMatcher.StructuralSurfaceKeywords.Contains(keyword))
             {
                 score += 200;
+            }
+            else if (isAllowedRuntime)
+            {
+                score += 2;
             }
             else if (UnsupportedUniversalKeywordSet.Contains(keyword) ||
                      RenderPipelineKeywordMatcher.EmulatedRuntimeKeywords.Contains(keyword))
@@ -454,6 +475,11 @@ internal static partial class ShaderPreviewService
                 return CreateSolidTexture([128, 128, 128, 128], 1);
             }
 
+            if (name.Equals("urp_ReflProbes_Atlas", StringComparison.Ordinal))
+            {
+                return SoftUniformDefaults.CreateOctahedralReflectionAtlas(PreviewAmbientLinear, srgb: true);
+            }
+
             if (name.Contains("Shadowmap", StringComparison.OrdinalIgnoreCase))
             {
                 return CreateFarDepthTexture() with { Comparison = true };
@@ -504,6 +530,9 @@ internal static partial class ShaderPreviewService
         {
             "_MainLightPosition" => new NumericsVector4(light.Direction, 0),
             "_MainLightColor" => new NumericsVector4(light.Color, 1),
+            "_MainLightOcclusionProbes" or "_MainLightOcclusionProbesChannel" => UrpRenderPipelineProvider.DefaultOcclusionProbeChannel,
+            "_ShadowBias" => new NumericsVector4(-0.005f, -0.05f, 0f, 0f),
+            "_LightDirection" or "_LightPosition" => new NumericsVector4(light.Direction, 0f),
             "_MainLightShadowParams" => NumericsVector4.Zero,
             "_AmbientOcclusionParam" => NumericsVector4.Zero,
             "_FPParams0" or "_FPParams1" or "_FPParams2" => NumericsVector4.Zero,
@@ -537,6 +566,7 @@ internal static partial class ShaderPreviewService
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat),
             "_MainLightLayerMask" => new NumericsVector4(UrpRenderPipelineProvider.AllLightLayerMaskFloat, 0, 0, 0),
             "unity_WorldTransformParams" => new NumericsVector4(0f, 0f, 0f, UrpRenderPipelineProvider.ComputeWorldTransformSign(draw.Matrices)),
+            "_ProjectionParams" => new NumericsVector4(-1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, 1f / ShaderPreviewCamera.Far),
             "_ZBufferParams" => DepthParameters(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far),
             _ => null
         };

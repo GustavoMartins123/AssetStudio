@@ -1,11 +1,26 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using AssetStudio.Models;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services.Pipelines;
+
+internal readonly record struct PackedBuiltInVertexLights(
+    NumericsVector4 LightPosX0,
+    NumericsVector4 LightPosY0,
+    NumericsVector4 LightPosZ0,
+    NumericsVector4 LightAtten0,
+    NumericsVector4 LightColor0,
+    NumericsVector4 LightColor1,
+    NumericsVector4 LightColor2,
+    NumericsVector4 LightColor3,
+    int Count)
+{
+    internal NumericsVector4[] LightColors => [LightColor0, LightColor1, LightColor2, LightColor3];
+}
 
 internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
 {
@@ -129,6 +144,18 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         {
             return ShaderPreviewService.CreateClipMask();
         }
+        if (dimension == ShaderPreviewTextureDimension.Texture2D)
+        {
+            return name switch
+            {
+                "_ShadowMapTexture" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                "unity_Lightmap" or "unity_DynamicLightmap" => SoftUniformDefaults.CreateLinearSolid2D(ambientLinear),
+                "unity_LightmapInd" or "unity_DynamicDirectionality" => SoftUniformDefaults.CreateSolid2D([128, 128, 128, 128]),
+                "unity_ShadowMask" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                "_LightTexture0" or "_LightTextureB0" => CreatePointLightAttenuationLut(),
+                _ => null
+            };
+        }
         return null;
     }
 
@@ -144,6 +171,11 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         in PipelineUniformContext ctx,
         out NumericsMatrix4x4 value)
     {
+        if (arraySize == 4 && name == "unity_WorldToShadow")
+        {
+            value = default;
+            return true;
+        }
         if (arraySize != 1)
         {
             value = default;
@@ -161,6 +193,8 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 return true;
             case "unity_MatrixPreviousM":
             case "unity_MatrixPreviousMI":
+            case "unity_WorldToLight":
+            case "_LightMatrix0":
                 value = NumericsMatrix4x4.Identity;
                 return true;
             default:
@@ -238,6 +272,31 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             case "unity_IndirectSpecColor":
                 value = new NumericsVector4(ctx.Scene.AmbientLinear, 1);
                 return true;
+            case "unity_LightShadowBias":
+                value = new NumericsVector4(0.005f, 1f, 0.01f, 0f);
+                return true;
+            case "_LightShadowData":
+                // Unshadowed fallback when lighting == null in Scene 3D (x = 1 - shadowStrength).
+                value = new NumericsVector4(1f, 0f, 0f, 0f);
+                return true;
+            case "unity_ShadowFadeCenterAndType":
+            case "unity_LightmapFade":
+            case "unity_4LightPosX0":
+            case "unity_4LightPosY0":
+            case "unity_4LightPosZ0":
+            case "unity_4LightAtten0":
+                value = NumericsVector4.Zero;
+                return true;
+            case "_LightSplitsNear":
+                value = new NumericsVector4(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, ShaderPreviewCamera.Far, ShaderPreviewCamera.Far);
+                return true;
+            case "_LightSplitsFar":
+                value = new NumericsVector4(ShaderPreviewCamera.Far, 0f, 0f, 0f);
+                return true;
+            case "unity_Lightmap_HDR":
+            case "unity_DynamicLightmap_HDR":
+                value = new NumericsVector4(1f, 1f, 0f, 0f);
+                return true;
             default:
                 value = default;
                 return false;
@@ -252,6 +311,157 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         Dictionary<string, NumericsVector4> values,
         Dictionary<string, ShaderPreviewTexture> textures,
         int renderSize) => operations;
+
+    /// <summary>
+    /// Packs up to 4 highest-influence active Point/Spot lights (RH -> Unity LH) into Built-in
+    /// <c>ForwardBase</c> (<c>VERTEXLIGHT_ON</c>) registers: <c>unity_4LightPosX0/Y0/Z0</c>,
+    /// <c>unity_4LightAtten0</c> (<c>25 / range^2</c>), and <c>unity_LightColor[0..3]</c>.
+    /// </summary>
+    internal static PackedBuiltInVertexLights PackVertexLights(
+        IReadOnlyList<Scene3DLightInfo>? additionalLights,
+        NumericsVector3 worldCenterLH,
+        bool linearColorSpace = false)
+    {
+        if (additionalLights is null or { Count: 0 })
+        {
+            return new PackedBuiltInVertexLights(
+                NumericsVector4.Zero, NumericsVector4.Zero, NumericsVector4.Zero, NumericsVector4.Zero,
+                NumericsVector4.Zero, NumericsVector4.Zero, NumericsVector4.Zero, NumericsVector4.Zero,
+                Count: 0);
+        }
+
+        const int maxLights = 4;
+        Span<int> selected = stackalloc int[maxLights];
+        Span<float> scores = stackalloc float[maxLights];
+        int filled = 0;
+
+        for (int i = 0; i < additionalLights.Count; i++)
+        {
+            var light = additionalLights[i];
+            if (light == null
+                || !light.IsEnabled
+                || light.Kind is not (LightType.Point or LightType.Spot)
+                || !float.IsFinite(light.Intensity)
+                || light.Intensity <= 1e-5f)
+            {
+                continue;
+            }
+
+            var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
+            float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
+            float distSq = NumericsVector3.DistanceSquared(worldCenterLH, posLH);
+            float atten = 1f / (1f + distSq * (25f / (range * range)));
+            var rgb = light.EffectiveColorRgb;
+            float lum = MathF.Max(0f, 0.2126f * rgb.X + 0.7152f * rgb.Y + 0.0722f * rgb.Z) * Math.Clamp(light.Intensity, 0f, 64f);
+            float score = lum * atten;
+
+            if (filled < maxLights)
+            {
+                int insertAt = filled++;
+                while (insertAt > 0 && scores[insertAt - 1] < score)
+                {
+                    scores[insertAt] = scores[insertAt - 1];
+                    selected[insertAt] = selected[insertAt - 1];
+                    insertAt--;
+                }
+                scores[insertAt] = score;
+                selected[insertAt] = i;
+            }
+            else if (score > scores[maxLights - 1])
+            {
+                int insertAt = maxLights - 1;
+                while (insertAt > 0 && scores[insertAt - 1] < score)
+                {
+                    scores[insertAt] = scores[insertAt - 1];
+                    selected[insertAt] = selected[insertAt - 1];
+                    insertAt--;
+                }
+                scores[insertAt] = score;
+                selected[insertAt] = i;
+            }
+        }
+
+        Span<float> posX = stackalloc float[maxLights];
+        Span<float> posY = stackalloc float[maxLights];
+        Span<float> posZ = stackalloc float[maxLights];
+        Span<float> atten0 = stackalloc float[maxLights];
+        var colors = new NumericsVector4[maxLights];
+
+        for (int slot = 0; slot < filled; slot++)
+        {
+            var light = additionalLights[selected[slot]];
+            var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
+            float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
+            float intensity = Math.Clamp(light.Intensity, 0f, 64f);
+            var rawRgb = light.EffectiveColorRgb;
+            var rgb = linearColorSpace
+                ? new NumericsVector3(
+                    SoftUniformDefaults.SrgbToLinear(rawRgb.X),
+                    SoftUniformDefaults.SrgbToLinear(rawRgb.Y),
+                    SoftUniformDefaults.SrgbToLinear(rawRgb.Z))
+                : rawRgb;
+
+            posX[slot] = posLH.X;
+            posY[slot] = posLH.Y;
+            posZ[slot] = posLH.Z;
+            atten0[slot] = 25f / (range * range);
+            colors[slot] = new NumericsVector4(rgb * intensity, 1f);
+        }
+
+        return new PackedBuiltInVertexLights(
+            LightPosX0: new NumericsVector4(posX[0], posX[1], posX[2], posX[3]),
+            LightPosY0: new NumericsVector4(posY[0], posY[1], posY[2], posY[3]),
+            LightPosZ0: new NumericsVector4(posZ[0], posZ[1], posZ[2], posZ[3]),
+            LightAtten0: new NumericsVector4(atten0[0], atten0[1], atten0[2], atten0[3]),
+            LightColor0: colors[0],
+            LightColor1: colors[1],
+            LightColor2: colors[2],
+            LightColor3: colors[3],
+            Count: filled);
+    }
+
+    /// <summary>
+    /// Builds Unity's <c>unity_WorldToLight</c> transform for a Built-in <c>ForwardAdd</c> punctual light pass.
+    /// </summary>
+    internal static NumericsMatrix4x4 BuildWorldToLightMatrix(Scene3DLightInfo light)
+    {
+        ArgumentNullException.ThrowIfNull(light);
+        if (light.Kind == LightType.Directional)
+        {
+            return NumericsMatrix4x4.Identity;
+        }
+
+        var posLH = UrpRenderPipelineProvider.ConvertPointRhToLh(light.DirectionOrPositionRH);
+        float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
+        float invRange = 1f / range;
+        return NumericsMatrix4x4.CreateTranslation(-posLH) * NumericsMatrix4x4.CreateScale(invRange);
+    }
+
+    private static ShaderPreviewTexture CreatePointLightAttenuationLut()
+    {
+        const int width = 64;
+        var pixels = new byte[width * 4];
+        for (int i = 0; i < width; i++)
+        {
+            float distSqNorm = i / (float)(width - 1);
+            float atten = i == width - 1
+                ? 0f
+                : Math.Clamp((1f / (1f + 25f * distSqNorm)) * (1f - distSqNorm * distSqNorm), 0f, 1f);
+            byte value = (byte)Math.Clamp(MathF.Round(atten * 255f), 0f, 255f);
+            int offset = i * 4;
+            pixels[offset + 0] = value;
+            pixels[offset + 1] = value;
+            pixels[offset + 2] = value;
+            pixels[offset + 3] = value;
+        }
+
+        return new ShaderPreviewTexture(width, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels,
+            Filter: 1, Wrap: 1, Anisotropy: 1, MipBias: 0,
+            ArraySize: 1, Dimension: ShaderPreviewTextureDimension.Texture2D)
+        {
+            AssetCacheKey = "__builtin_point_atten_lut_64"
+        };
+    }
 
     private static bool IsMode(ShaderPreviewPassDefinition pass, string mode) =>
         pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);

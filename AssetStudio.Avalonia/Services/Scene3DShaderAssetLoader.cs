@@ -187,7 +187,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         Scene3DPreviewSnapshot snapshot,
         Scene3DRenderItem item,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(item);
@@ -219,6 +220,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                     item.MaterialPathId,
                     cache,
                     cancellationToken,
+                    options,
                     out materialLocated);
                 if (materialLocated)
                 {
@@ -233,6 +235,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                         item.MaterialPathId,
                         cache,
                         cancellationToken,
+                        options,
                         out materialLocated);
                     if (materialLocated)
                     {
@@ -249,6 +252,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                     slot,
                     cache,
                     cancellationToken,
+                    options,
                     out materialLocated);
                 if (materialLocated)
                 {
@@ -271,6 +275,308 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             {
                 TryTrimLruToCapacity(blocking: false);
             }
+        }
+    }
+
+    /// <summary>
+    /// On-demand linear HDR skybox preparation for <see cref="Scene3DEnvironmentInfo.SkyboxMaterial"/>.
+    /// Supports <c>Skybox/Procedural</c>, <c>Skybox/Cubemap</c>, <c>Skybox/6 Sided</c>, <c>Skybox/Panoramic</c>,
+    /// custom skybox shaders, and Material Variant chains.
+    /// </summary>
+    public ShaderPreviewScene? TryPrepareSkyboxMaterial(
+        Scene3DAssetRef skyboxRef,
+        CancellationToken cancellationToken,
+        ShaderPreviewSceneCache? cache = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed || !skyboxRef.IsValid)
+        {
+            return null;
+        }
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        _evictionLock.EnterReadLock();
+        try
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            string? effectiveFileName = skyboxRef.SourceFileName;
+            string? indexedOriginalPath = null;
+            TryResolveIndexedOriginForAsset(skyboxRef.SourceFileName, skyboxRef.PathId, ClassIDType.Material, out var originSf, out indexedOriginalPath);
+            if (!string.IsNullOrWhiteSpace(originSf))
+            {
+                effectiveFileName = originSf;
+            }
+
+            var mainMaterial = TryGetObjectReadOnly<Material>(_mainAssetsManager, effectiveFileName, skyboxRef.PathId, ClassIDType.Material);
+            if (mainMaterial == null && !string.Equals(skyboxRef.SourceFileName, effectiveFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                mainMaterial = TryGetObjectReadOnly<Material>(_mainAssetsManager, skyboxRef.SourceFileName, skyboxRef.PathId, ClassIDType.Material);
+            }
+
+            if (mainMaterial != null
+                && (mainMaterial.m_Parent == null || mainMaterial.m_Parent.IsNull)
+                && mainMaterial.m_Shader != null
+                && !mainMaterial.m_Shader.IsNull
+                && mainMaterial.assetsFile != null
+                && TryResolveShaderInMainReadOnly(mainMaterial, out var mainShader)
+                && mainShader != null
+                && AreAllExternalAssetsResolvableInMain(_mainAssetsManager, mainMaterial, mainShader))
+            {
+                return PrepareSkyboxMaterialCore(
+                    mainShader,
+                    mainMaterial,
+                    loadExternalSources: static (_, _) => { },
+                    resolveAsset: ResolveHandleReadOnlyFromMain,
+                    effectiveCache,
+                    cancellationToken);
+            }
+
+            var ephemeralMaterial = TryLoadObjectEphemerally<Material>(
+                effectiveFileName,
+                skyboxRef.PathId,
+                ClassIDType.Material,
+                cancellationToken,
+                preferredDiskPath: indexedOriginalPath);
+            if (ephemeralMaterial == null && !string.Equals(skyboxRef.SourceFileName, effectiveFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                ephemeralMaterial = TryLoadObjectEphemerally<Material>(
+                    skyboxRef.SourceFileName,
+                    skyboxRef.PathId,
+                    ClassIDType.Material,
+                    cancellationToken,
+                    preferredDiskPath: indexedOriginalPath);
+            }
+
+            if (ephemeralMaterial != null)
+            {
+                return PrepareSkyboxMaterialInEphemeralManager(ephemeralMaterial, effectiveCache, cancellationToken);
+            }
+
+            if (mainMaterial != null && TryResolveShaderInMainReadOnly(mainMaterial, out var fallbackShader) && fallbackShader != null)
+            {
+                return PrepareSkyboxMaterialCore(
+                    fallbackShader,
+                    mainMaterial,
+                    loadExternalSources: static (_, _) => { },
+                    resolveAsset: ResolveHandleReadOnlyFromMain,
+                    effectiveCache,
+                    cancellationToken);
+            }
+
+            return null;
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && Volatile.Read(ref _openBundleCount) > _maxOpenBundles)
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// On-demand texture loader supporting BOTH <see cref="Texture2D"/> (lightmaps, directionality, shadowmasks)
+    /// and <see cref="Cubemap"/> (reflection probes, custom/generated skybox reflections) via <see cref="ClassIDType.UnknownType"/>.
+    /// </summary>
+    public ShaderPreviewTexture? TryPrepareTexture(
+        Scene3DAssetRef textureRef,
+        bool linearColorSpace,
+        CancellationToken cancellationToken,
+        out TextureFormat sourceFormat) =>
+        TryPrepareTexture(textureRef, linearColorSpace, cache: null, cancellationToken, out sourceFormat);
+
+    public ShaderPreviewTexture? TryPrepareTexture(
+        Scene3DAssetRef textureRef,
+        bool linearColorSpace,
+        ShaderPreviewSceneCache? cache,
+        CancellationToken cancellationToken,
+        out TextureFormat sourceFormat)
+    {
+        sourceFormat = default;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed || !textureRef.IsValid)
+        {
+            return null;
+        }
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        _evictionLock.EnterReadLock();
+        try
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            string? effectiveFileName = textureRef.SourceFileName;
+            string? indexedOriginalPath = null;
+            TryResolveIndexedOriginForAsset(textureRef.SourceFileName, textureRef.PathId, ClassIDType.UnknownType, out var originSf, out indexedOriginalPath);
+            if (!string.IsNullOrWhiteSpace(originSf))
+            {
+                effectiveFileName = originSf;
+            }
+
+            // 1. Try read-only from main AssetsManager first (fall through to ephemeral if .resS data is unavailable).
+            var mainTex = TryGetObjectReadOnly<Texture>(_mainAssetsManager, effectiveFileName, textureRef.PathId, ClassIDType.UnknownType);
+            if (mainTex == null && !string.Equals(textureRef.SourceFileName, effectiveFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                mainTex = TryGetObjectReadOnly<Texture>(_mainAssetsManager, textureRef.SourceFileName, textureRef.PathId, ClassIDType.UnknownType);
+            }
+            if (mainTex != null && TryDecodeSceneTexture(mainTex, linearColorSpace, effectiveCache, out var fromMain, out sourceFormat))
+            {
+                return fromMain;
+            }
+
+            // 2. Load ephemerally from disk (opens the bundle and its .resS streams).
+            var ephemeralTex = TryLoadObjectEphemerally<Texture>(
+                effectiveFileName,
+                textureRef.PathId,
+                ClassIDType.UnknownType,
+                cancellationToken,
+                preferredDiskPath: indexedOriginalPath);
+            if (ephemeralTex == null && !string.Equals(textureRef.SourceFileName, effectiveFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                ephemeralTex = TryLoadObjectEphemerally<Texture>(
+                    textureRef.SourceFileName,
+                    textureRef.PathId,
+                    ClassIDType.UnknownType,
+                    cancellationToken,
+                    preferredDiskPath: indexedOriginalPath);
+            }
+
+            if (ephemeralTex != null && TryDecodeSceneTexture(ephemeralTex, linearColorSpace, effectiveCache, out var fromEphemeral, out sourceFormat))
+            {
+                return fromEphemeral;
+            }
+
+            sourceFormat = default;
+            return null;
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && Volatile.Read(ref _openBundleCount) > _maxOpenBundles)
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// On-demand loader for Unity <see cref="LightProbes"/> assets referenced by <see cref="Scene3DEnvironmentInfo.LightProbesAsset"/>.
+    /// </summary>
+    public LightProbes? TryLoadLightProbes(
+        Scene3DAssetRef probesRef,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed || !probesRef.IsValid)
+        {
+            return null;
+        }
+
+        _evictionLock.EnterReadLock();
+        try
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            string? effectiveFileName = probesRef.SourceFileName;
+            string? indexedOriginalPath = null;
+            TryResolveIndexedOriginForAsset(probesRef.SourceFileName, probesRef.PathId, ClassIDType.LightProbes, out var originSf, out indexedOriginalPath);
+            if (!string.IsNullOrWhiteSpace(originSf))
+            {
+                effectiveFileName = originSf;
+            }
+
+            var mainProbes = TryGetObjectReadOnly<LightProbes>(_mainAssetsManager, effectiveFileName, probesRef.PathId, ClassIDType.LightProbes);
+            if (mainProbes == null && !string.Equals(probesRef.SourceFileName, effectiveFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                mainProbes = TryGetObjectReadOnly<LightProbes>(_mainAssetsManager, probesRef.SourceFileName, probesRef.PathId, ClassIDType.LightProbes);
+            }
+            if (mainProbes != null)
+            {
+                return mainProbes;
+            }
+
+            var ephemeralProbes = TryLoadObjectEphemerally<LightProbes>(
+                effectiveFileName,
+                probesRef.PathId,
+                ClassIDType.LightProbes,
+                cancellationToken,
+                preferredDiskPath: indexedOriginalPath);
+            if (ephemeralProbes == null && !string.Equals(probesRef.SourceFileName, effectiveFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                ephemeralProbes = TryLoadObjectEphemerally<LightProbes>(
+                    probesRef.SourceFileName,
+                    probesRef.PathId,
+                    ClassIDType.LightProbes,
+                    cancellationToken,
+                    preferredDiskPath: indexedOriginalPath);
+            }
+
+            return ephemeralProbes;
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && Volatile.Read(ref _openBundleCount) > _maxOpenBundles)
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
+        }
+    }
+
+    private bool TryDecodeSceneTexture(
+        Texture texture,
+        bool linearColorSpace,
+        ShaderPreviewSceneCache cache,
+        out ShaderPreviewTexture? decoded,
+        out TextureFormat sourceFormat)
+    {
+        decoded = null;
+        sourceFormat = default;
+
+        ShaderPreviewTextureDimension dimension;
+        if (texture is Cubemap cubemap)
+        {
+            if (cubemap.IsTruncated || cubemap.Image == null)
+            {
+                return false;
+            }
+            dimension = ShaderPreviewTextureDimension.Cube;
+            sourceFormat = cubemap.Image.m_TextureFormat;
+        }
+        else if (texture is Texture2D tex2d)
+        {
+            dimension = ShaderPreviewTextureDimension.Texture2D;
+            sourceFormat = tex2d.m_TextureFormat;
+        }
+        else
+        {
+            return false;
+        }
+
+        try
+        {
+            decoded = ShaderPreviewService.ReadTexture(texture, dimension, linearColorSpace, cache);
+            return decoded != null;
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or IOException or ObjectDisposedException)
+        {
+            LogWarningOnce(
+                $"{texture.assetsFile?.fileName ?? string.Empty}#{texture.m_PathID}",
+                "scene-texture-decode-failed",
+                $"Real shader view: texture '{texture.m_Name}' ({sourceFormat}) could not be decoded: {ex.Message}");
+            decoded = null;
+            return false;
         }
     }
 
@@ -626,6 +932,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         long materialPathId,
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options,
         out bool materialLocated)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -650,7 +957,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         var mainMaterial = TryGetObjectReadOnly<Material>(_mainAssetsManager, effectiveFileName, materialPathId, ClassIDType.Material);
         if (mainMaterial != null)
         {
-            if (TryResolveMaterialInMainManagerReadOnly(mainMaterial, cache, cancellationToken, out var preparedFromMain))
+            if (TryResolveMaterialInMainManagerReadOnly(mainMaterial, cache, cancellationToken, options, out var preparedFromMain))
             {
                 materialLocated = true;
                 return preparedFromMain;
@@ -667,14 +974,14 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         if (ephemeralMaterial != null)
         {
             materialLocated = true;
-            return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken);
+            return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken, options);
         }
 
         // Final fallback for pure in-memory SerializedFiles (no disk path) where partial externals may exist in main.
         if (mainMaterial != null)
         {
             materialLocated = true;
-            return PrepareMaterialFromMainFallback(mainMaterial, cache, cancellationToken);
+            return PrepareMaterialFromMainFallback(mainMaterial, cache, cancellationToken, options);
         }
 
         return null;
@@ -686,6 +993,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         int materialSlot,
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options,
         out bool materialLocated)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -701,7 +1009,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             && TryExtractRendererMaterialRefReadOnly(mainGo, materialSlot, out var mainRendererFile, out var mainMatRef)
             && TryResolveMaterialRefFromSerializedFile(mainRendererFile, mainMatRef, out string? matFile, out long matPathId))
         {
-            var prepared = TryPrepareMaterialByRef(matFile, matPathId, cache, cancellationToken, out materialLocated);
+            var prepared = TryPrepareMaterialByRef(matFile, matPathId, cache, cancellationToken, options, out materialLocated);
             if (materialLocated)
             {
                 return prepared;
@@ -728,13 +1036,14 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         }
 
         materialLocated = true;
-        return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken);
+        return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken, options);
     }
 
     private bool TryResolveMaterialInMainManagerReadOnly(
         Material material,
         ShaderPreviewSceneCache cache,
         CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options,
         out PreparedScene3DShaderMaterial? result)
     {
         result = null;
@@ -765,14 +1074,16 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             loadExternalSources: static (_, _) => { },
             resolveAsset: ResolveHandleReadOnlyFromMain,
             cache,
-            cancellationToken);
+            cancellationToken,
+            options);
         return true;
     }
 
     private PreparedScene3DShaderMaterial? PrepareMaterialFromMainFallback(
         Material material,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options)
     {
         if (!TryResolveShaderInMainReadOnly(material, out var shader) || shader == null)
         {
@@ -790,13 +1101,15 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             loadExternalSources: static (_, _) => { },
             resolveAsset: ResolveHandleReadOnlyFromMain,
             cache,
-            cancellationToken);
+            cancellationToken,
+            options);
     }
 
     private PreparedScene3DShaderMaterial? PrepareMaterialInEphemeralManager(
         Material material,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (material.assetsFile == null)
@@ -863,7 +1176,88 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             loadExternalSources: static (_, _) => { },
             resolveAsset: ResolveHandleEphemerally,
             cache,
+            cancellationToken,
+            options);
+    }
+
+    private ShaderPreviewScene? PrepareSkyboxMaterialInEphemeralManager(
+        Material material,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (material.assetsFile == null)
+        {
+            return null;
+        }
+
+        SerializedFile shaderOwnerFile = material.assetsFile;
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners = null;
+        if (material.m_Parent != null && !material.m_Parent.IsNull)
+        {
+            MergeMaterialVariantInheritanceEphemeral(material, ref shaderOwnerFile, out texEnvOwners, cancellationToken);
+        }
+
+        if (material.m_Shader == null || material.m_Shader.IsNull)
+        {
+            return null;
+        }
+
+        var shader = ResolvePPtrEphemerally<Shader>(
+            shaderOwnerFile,
+            material.m_Shader,
+            ClassIDType.Shader,
+            cacheInFile: true,
             cancellationToken);
+        if (shader == null)
+        {
+            return null;
+        }
+
+        PreloadReferencedExternalsInEphemeral(material, shader, texEnvOwners, cancellationToken);
+        material.m_Shader.ResetCache();
+
+        return PrepareSkyboxMaterialCore(
+            shader,
+            material,
+            loadExternalSources: static (_, _) => { },
+            resolveAsset: ResolveHandleEphemerally,
+            cache,
+            cancellationToken);
+    }
+
+    private ShaderPreviewScene? PrepareSkyboxMaterialCore(
+        Shader shader,
+        Material material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!ShaderPreviewService.UsesShaderPreview(shader.version))
+        {
+            return null;
+        }
+
+        try
+        {
+            return ShaderPreviewService.PrepareSkyboxForScene3D(
+                shader,
+                material,
+                loadExternalSources,
+                resolveAsset,
+                cancellationToken,
+                cache: cache);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            LogWarningOnce(
+                BuildMaterialWarningKey(material),
+                "skybox-unsupported",
+                $"Real shader view: skybox material '{material.m_Name}' could not be prepared: {ex.Message}");
+            return null;
+        }
     }
 
     private void MergeMaterialVariantInheritanceEphemeral(
@@ -939,11 +1333,16 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         var stringTags = new Dictionary<string, string>(StringComparer.Ordinal);
         var mergedKeywords = new List<string>();
         var seenKeywords = new HashSet<string>(StringComparer.Ordinal);
+        var disabledKeywords = new HashSet<string>(StringComparer.Ordinal);
+        bool sawAnyKeywords = false;
 
         bool childHasShader = child.m_Shader != null && !child.m_Shader.IsNull;
         bool childHasQueue = child.m_CustomRenderQueue >= 0;
 
-        // Walk child -> root parent using TryAdd so child overrides parent while unioning valid keywords.
+        // Walk child -> root parent using TryAdd so child overrides parent.
+        // Respect m_InvalidKeywords so child Material Variants can disable inherited parent keywords
+        // (_NORMALMAP, _EMISSION, _ALPHATEST_ON, _SURFACE_TYPE_TRANSPARENT, etc.), while allowing closer
+        // descendants to re-enable a keyword disabled by an ancestor.
         for (int i = 0; i < chain.Count; i++)
         {
             var node = chain[i];
@@ -959,12 +1358,26 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
             if (node.m_ValidKeywords is { Length: > 0 } nodeKeywords)
             {
+                sawAnyKeywords = true;
                 for (int k = 0; k < nodeKeywords.Length; k++)
                 {
                     var kw = nodeKeywords[k];
-                    if (!string.IsNullOrWhiteSpace(kw) && seenKeywords.Add(kw))
+                    if (!string.IsNullOrWhiteSpace(kw) && !disabledKeywords.Contains(kw) && seenKeywords.Add(kw))
                     {
                         mergedKeywords.Add(kw);
+                    }
+                }
+            }
+
+            if (node.m_InvalidKeywords is { Length: > 0 } nodeInvalidKeywords)
+            {
+                sawAnyKeywords = true;
+                for (int k = 0; k < nodeInvalidKeywords.Length; k++)
+                {
+                    var kw = nodeInvalidKeywords[k];
+                    if (!string.IsNullOrWhiteSpace(kw) && !seenKeywords.Contains(kw))
+                    {
+                        disabledKeywords.Add(kw);
                     }
                 }
             }
@@ -1083,9 +1496,15 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             }
         }
 
-        if (mergedKeywords.Count > 0)
+        if (sawAnyKeywords)
         {
-            child.m_ValidKeywords = mergedKeywords.ToArray();
+            child.m_ValidKeywords = mergedKeywords.Count > 0 ? mergedKeywords.ToArray() : Array.Empty<string>();
+            if (disabledKeywords.Count > 0)
+            {
+                var disabledArray = new string[disabledKeywords.Count];
+                disabledKeywords.CopyTo(disabledArray);
+                child.m_InvalidKeywords = disabledArray;
+            }
         }
 
         if (stringTags.Count > 0)
@@ -1148,7 +1567,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         Action<SerializedFile, CancellationToken> loadExternalSources,
         Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!ShaderPreviewService.UsesShaderPreview(shader.version))
@@ -1168,7 +1588,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             loadExternalSources,
             resolveAsset,
             cancellationToken,
-            cache: cache);
+            cache: cache,
+            sceneOptions: options);
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
             Interlocked.Increment(ref _unsupportedShaderCount);
@@ -2635,6 +3056,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         or ClassIDType.Texture2DArray
         or ClassIDType.Texture3D
         or ClassIDType.RenderTexture
+        or ClassIDType.LightProbes
         or ClassIDType.Font
         or ClassIDType.MonoScript
         or ClassIDType.MonoBehaviour;

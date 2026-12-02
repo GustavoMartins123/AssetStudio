@@ -5,11 +5,46 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using AssetStudio.Models;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services.Pipelines;
+
+internal sealed record PackedUrpAdditionalLights(
+    int Count,
+    int DirectionalCount,
+    NumericsVector4[] Positions,
+    NumericsVector4[] Colors,
+    NumericsVector4[] Attenuations,
+    NumericsVector4[] SpotDirections,
+    NumericsVector4[] OcclusionProbes,
+    NumericsVector4[] LayerMasks,
+    byte[] StructuredBufferBytes,
+    int StructuredBufferStride,
+    byte[] ZBinBufferBytes,
+    byte[] TileBufferBytes,
+    NumericsVector4 FpParams0,
+    NumericsVector4 FpParams1,
+    NumericsVector4 FpParams2);
+
+internal readonly record struct PackedMainLightShadowUniforms(
+    NumericsMatrix4x4 WorldToShadow0,
+    NumericsMatrix4x4 WorldToShadow1,
+    NumericsMatrix4x4 WorldToShadow2,
+    NumericsMatrix4x4 WorldToShadow3,
+    NumericsVector4 CascadeSplitSphere0,
+    NumericsVector4 CascadeSplitSphere1,
+    NumericsVector4 CascadeSplitSphere2,
+    NumericsVector4 CascadeSplitSphere3,
+    NumericsVector4 CascadeSplitSphereRadii,
+    NumericsVector4 ShadowParams,
+    NumericsVector4 ShadowmapSize,
+    NumericsVector4 ShadowOffset0,
+    NumericsVector4 ShadowOffset1,
+    NumericsVector4 ShadowOffset2,
+    NumericsVector4 ShadowOffset3);
 
 /// <summary>
 /// Modular Universal Render Pipeline (URP 7-17 / Unity 6 + Shader Graph) runtime emulator.
@@ -20,9 +55,13 @@ namespace AssetStudio.Avalonia.Services.Pipelines;
 /// </summary>
 internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 {
+    internal const int MaxAdditionalLights = 32;
+    internal const int MaxPerObjectAdditionalLights = 8;
+    internal const int AdditionalLightBufferStride = AdditionalLightStructBytes;
     private const int AdditionalLightStructBytes = 80; // 5 * float4: position, color, attenuation, spotDir, occlusionProbeChannels
     private const int ForwardPlusZBinEntries = 1024;   // 1024 * uint4 (16 bytes each)
     private const int ForwardPlusTileEntries = 256;    // 256 * uint4 (16 bytes each)
+    internal static readonly NumericsVector4 DefaultOcclusionProbeChannel = new(-1f, 0f, 0f, 0f);
     // In URP UnityPerDraw, unity_RenderingLayer is float4 read via asuint(unity_RenderingLayer.x) (or uint4 in Unity 6),
     // while _MainLightLayerMask is uint (or float read via asuint). 0x3FFFFFFFu as IEEE-754 float (~1.99999988f) has
     // all lower 30 bits set (including bit 0) AND truncates to 1u if read as uint; PackConstantsInto also expands this
@@ -219,16 +258,39 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         bool wantsAlphaTest =
             (values.TryGetValue("_AlphaClip", out var alphaClip) && alphaClip.X >= 0.5f)
             || IsCutoutRenderType(subShader, material);
-        if (wantsAlphaTest && !enabledKeywords.Contains("_ALPHATEST_ON") && SubShaderDeclaresKeyword(reader, subShader, "_ALPHATEST_ON"))
+        if (wantsAlphaTest
+            && !HasInvalidKeyword(material, "_ALPHATEST_ON")
+            && !enabledKeywords.Contains("_ALPHATEST_ON")
+            && SubShaderDeclaresKeyword(reader, subShader, "_ALPHATEST_ON"))
         {
             enabledKeywords.Add("_ALPHATEST_ON");
         }
 
         bool wantsTransparent = values.TryGetValue("_Surface", out var surface) && surface.X >= 0.5f;
-        if (wantsTransparent && !enabledKeywords.Contains("_SURFACE_TYPE_TRANSPARENT") && SubShaderDeclaresKeyword(reader, subShader, "_SURFACE_TYPE_TRANSPARENT"))
+        if (wantsTransparent
+            && !HasInvalidKeyword(material, "_SURFACE_TYPE_TRANSPARENT")
+            && !enabledKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")
+            && SubShaderDeclaresKeyword(reader, subShader, "_SURFACE_TYPE_TRANSPARENT"))
         {
             enabledKeywords.Add("_SURFACE_TYPE_TRANSPARENT");
         }
+    }
+
+    private static bool HasInvalidKeyword(Material? material, string keyword)
+    {
+        var invalid = material?.m_InvalidKeywords;
+        if (invalid is null or { Length: 0 })
+        {
+            return false;
+        }
+        for (int i = 0; i < invalid.Length; i++)
+        {
+            if (string.Equals(invalid[i], keyword, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsCutoutRenderType(ShaderPreviewSubShader subShader, Material? material)
@@ -310,10 +372,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 "_DBufferTexture1" => SoftUniformDefaults.CreateSolid2D([128, 128, 255, 255]),
                 "_DBufferTexture2" => SoftUniformDefaults.CreateSolid2D([0, 0, 0, 255]),
                 "_BaseMap" or "_MainTex" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
-                "_BumpMap" => SoftUniformDefaults.CreateSolid2D([128, 128, 255, 128]),
+                "_BumpMap" => SoftUniformDefaults.CreateSolid2D([128, 128, 255, 255]),
                 "_OcclusionMap" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
-                "_EmissionMap" => SoftUniformDefaults.CreateSolid2D([0, 0, 0, 255]),
-                "_MetallicGlossMap" or "_SpecGlossMap" => SoftUniformDefaults.CreateSolid2D([0, 0, 0, 128]),
+                "_EmissionMap" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                "_MetallicGlossMap" or "_SpecGlossMap" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                "urp_ReflProbes_Atlas" => SoftUniformDefaults.CreateOctahedralReflectionAtlas(ambientLinear, srgb: true),
                 _ => null
             };
         }
@@ -356,11 +419,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             lightFloats[baseFloat + 13] = 0f;
             lightFloats[baseFloat + 14] = 1f;
             lightFloats[baseFloat + 15] = 0f;
-            // occlusionProbeChannels
-            lightFloats[baseFloat + 16] = 1f;
-            lightFloats[baseFloat + 17] = 1f;
-            lightFloats[baseFloat + 18] = 1f;
-            lightFloats[baseFloat + 19] = 1f;
+            // occlusionProbeChannels (-1, 0, 0, 0 indicates realtime / no shadowmask channel in URP)
+            lightFloats[baseFloat + 16] = -1f;
+            lightFloats[baseFloat + 17] = 0f;
+            lightFloats[baseFloat + 18] = 0f;
+            lightFloats[baseFloat + 19] = 0f;
         }
         if (extraLights == 0)
         {
@@ -368,10 +431,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             lightFloats[9] = 1f;
             lightFloats[11] = 1f;
             lightFloats[14] = 1f;
-            lightFloats[16] = 1f;
-            lightFloats[17] = 1f;
-            lightFloats[18] = 1f;
-            lightFloats[19] = 1f;
+            lightFloats[16] = -1f;
+            lightFloats[17] = 0f;
+            lightFloats[18] = 0f;
+            lightFloats[19] = 0f;
         }
         buffers["_AdditionalLightsBuffer"] = new ShaderPreviewStructuredBufferData(AdditionalLightStructBytes, lightBytes);
 
@@ -499,7 +562,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     return true;
                 case "_AdditionalLightsOcclusionProbes":
                 case "_AdditionalLightsOcclusionProbeChannels":
-                    value = NumericsVector4.One;
+                    value = DefaultOcclusionProbeChannel;
                     return true;
                 case "_AdditionalLightsLayerMasks":
                     value = new NumericsVector4(AllLightLayerMaskFloat, 0, 0, 0);
@@ -554,7 +617,14 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 return true;
             case "_MainLightOcclusionProbes":
             case "_MainLightOcclusionProbesChannel":
-                value = NumericsVector4.One;
+                value = DefaultOcclusionProbeChannel;
+                return true;
+            case "_ShadowBias":
+                value = new NumericsVector4(-0.005f, -0.05f, 0f, 0f);
+                return true;
+            case "_LightDirection":
+            case "_LightPosition":
+                value = new NumericsVector4(mainLight.Direction, 0f);
                 return true;
             case "_MainLightLayerMask":
                 value = new NumericsVector4(AllLightLayerMaskFloat, 0, 0, 0);
@@ -699,6 +769,20 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_ScreenSize":
                 value = new NumericsVector4(size, height, 1f / size, 1f / height);
                 return true;
+            case "_ProjectionParams":
+            {
+                var (near, far, _) = ResolveProjectionParameters(ctx.Projection);
+                value = new NumericsVector4(-1f, near, far, 1f / far);
+                return true;
+            }
+            case "_ZBufferParams":
+            {
+                var (near, far, reversedZ) = ResolveProjectionParameters(ctx.Projection);
+                value = reversedZ
+                    ? new NumericsVector4(far / near - 1f, 1f, (far / near - 1f) / far, 1f / far)
+                    : ShaderPreviewService.DepthParameters(near, far);
+                return true;
+            }
             case "_ScreenCoordScaleBias":
             case "_ScaleBiasRt":
             case "_ScaleBias":
@@ -1216,6 +1300,584 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return new NumericsVector4(l1.X, l1.Y, l1.Z, cDc);
         }
     }
+
+    internal static (float Near, float Far, bool ReversedZ) ResolveProjectionParameters(in NumericsMatrix4x4 projection)
+    {
+        // Perspective projection matrices have M34 == -1 (or +1). Identity / orthographic matrices fall back to preview camera planes.
+        if (MathF.Abs(MathF.Abs(projection.M34) - 1f) > 1e-3f)
+        {
+            return (ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, false);
+        }
+
+        bool reversedZ = projection.M33 >= 0f && projection.M43 > 0f;
+        double extractedNear;
+        double extractedFar;
+        if (reversedZ)
+        {
+            double m33Plus1 = (double)projection.M33 + 1.0;
+            extractedNear = Math.Abs(m33Plus1) > 1e-9 ? (double)projection.M43 / m33Plus1 : ShaderPreviewCamera.Near;
+            extractedFar = Math.Abs((double)projection.M33) > 1e-9 ? (double)projection.M43 / projection.M33 : ShaderPreviewCamera.Far;
+        }
+        else
+        {
+            extractedNear = Math.Abs((double)projection.M33) > 1e-9 ? (double)projection.M43 / projection.M33 : ShaderPreviewCamera.Near;
+            double m33Plus1 = (double)projection.M33 + 1.0;
+            extractedFar = Math.Abs(m33Plus1) > 1e-7 ? (double)projection.M43 / m33Plus1 : ShaderPreviewCamera.Far;
+        }
+
+        float near = double.IsFinite(extractedNear) && extractedNear > 0.0 ? (float)extractedNear : ShaderPreviewCamera.Near;
+        float far = double.IsFinite(extractedFar) && extractedFar > near ? (float)extractedFar : MathF.Max(near * 1000f, ShaderPreviewCamera.Far);
+        return (near, far, reversedZ);
+    }
+
+    /// <summary>
+    /// Packs up to 32 active scene lights (RH -> Unity LH) into both URP Forward uniform arrays
+    /// and URP Forward+ structured buffers (<c>_AdditionalLightsBuffer</c>, single-bin <c>urp_ZBinBuffer</c>,
+    /// <c>urp_TileBuffer</c>, and bit-packed <c>_FPParams0..2</c>).
+    /// Additional directional lights are placed first so Forward+ directional and cluster loops match Unity URP.
+    /// </summary>
+    internal static PackedUrpAdditionalLights PackAdditionalLights(
+        IReadOnlyList<Scene3DLightInfo>? lights,
+        bool linearColorSpace = true)
+    {
+        var positions = new NumericsVector4[MaxAdditionalLights];
+        var colors = new NumericsVector4[MaxAdditionalLights];
+        var attenuations = new NumericsVector4[MaxAdditionalLights];
+        var spotDirs = new NumericsVector4[MaxAdditionalLights];
+        var occlusionProbes = new NumericsVector4[MaxAdditionalLights];
+        var layerMasks = new NumericsVector4[MaxAdditionalLights];
+
+        for (int i = 0; i < MaxAdditionalLights; i++)
+        {
+            positions[i] = new NumericsVector4(0f, 1f, 0f, 0f);
+            colors[i] = NumericsVector4.Zero;
+            attenuations[i] = new NumericsVector4(0f, 1f, 0f, 1f);
+            spotDirs[i] = new NumericsVector4(0f, 0f, 1f, 0f);
+            occlusionProbes[i] = DefaultOcclusionProbeChannel;
+            layerMasks[i] = new NumericsVector4(AllLightLayerMaskFloat, 0f, 0f, 0f);
+        }
+
+        var ordered = new List<Scene3DLightInfo>(MaxAdditionalLights);
+        int directionalCount = 0;
+        if (lights is { Count: > 0 })
+        {
+            for (int i = 0; i < lights.Count && ordered.Count < MaxAdditionalLights; i++)
+            {
+                var light = lights[i];
+                if (IsPackableAdditionalLight(light) && light.Kind == LightType.Directional)
+                {
+                    ordered.Add(light);
+                    directionalCount++;
+                }
+            }
+            for (int i = 0; i < lights.Count && ordered.Count < MaxAdditionalLights; i++)
+            {
+                var light = lights[i];
+                if (IsPackableAdditionalLight(light) && light.Kind is LightType.Point or LightType.Spot)
+                {
+                    ordered.Add(light);
+                }
+            }
+        }
+
+        int count = ordered.Count;
+        int bufferEntries = Math.Max(1, count);
+        var sbBytes = new byte[bufferEntries * AdditionalLightStructBytes];
+        var sbFloats = MemoryMarshal.Cast<byte, float>(sbBytes.AsSpan());
+
+        for (int i = 0; i < count; i++)
+        {
+            var light = ordered[i];
+            var rawRgb = light.EffectiveColorRgb;
+            var rgb = linearColorSpace
+                ? new NumericsVector3(
+                    SoftUniformDefaults.SrgbToLinear(rawRgb.X),
+                    SoftUniformDefaults.SrgbToLinear(rawRgb.Y),
+                    SoftUniformDefaults.SrgbToLinear(rawRgb.Z))
+                : rawRgb;
+            float intensity = float.IsFinite(light.Intensity) ? Math.Clamp(light.Intensity, 0f, 64f) : 0f;
+            var color4 = new NumericsVector4(rgb * intensity, 1f);
+
+            NumericsVector4 pos4;
+            NumericsVector4 atten4;
+            NumericsVector4 spotDir4;
+
+            if (light.Kind == LightType.Directional)
+            {
+                var forwardLH = ConvertDirectionRhToLh(light.EffectiveDirectionRH, new NumericsVector3(0f, -1f, 0f));
+                pos4 = new NumericsVector4(-forwardLH, 0f);
+                atten4 = new NumericsVector4(0f, 1f, 0f, 1f);
+                spotDir4 = new NumericsVector4(0f, 0f, 1f, 0f);
+            }
+            else
+            {
+                var posLH = ConvertPointRhToLh(light.DirectionOrPositionRH);
+                float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
+                float invRangeSq = 1f / (range * range);
+                pos4 = new NumericsVector4(posLH, 1f);
+
+                if (light.Kind == LightType.Spot)
+                {
+                    var forwardLH = ConvertDirectionRhToLh(light.EffectiveDirectionRH, NumericsVector3.UnitZ);
+                    float outerDeg = float.IsFinite(light.SpotAngle) ? Math.Clamp(light.SpotAngle, 1f, 179f) : 30f;
+                    float innerDeg = float.IsFinite(light.InnerSpotAngle) && light.InnerSpotAngle > 0f
+                        ? Math.Clamp(light.InnerSpotAngle, 0.5f, MathF.Max(0.5f, outerDeg - 0.1f))
+                        : outerDeg * 0.8f;
+                    float cosOuter = MathF.Cos(outerDeg * 0.5f * (MathF.PI / 180f));
+                    float cosInner = MathF.Cos(innerDeg * 0.5f * (MathF.PI / 180f));
+                    float invAngleRange = 1f / MathF.Max(cosInner - cosOuter, 1e-3f);
+                    float angleOffset = -cosOuter * invAngleRange;
+                    atten4 = new NumericsVector4(invRangeSq, 1f, invAngleRange, angleOffset);
+                    spotDir4 = new NumericsVector4(-forwardLH, 0f);
+                }
+                else
+                {
+                    atten4 = new NumericsVector4(invRangeSq, 1f, 0f, 1f);
+                    spotDir4 = new NumericsVector4(0f, 0f, 1f, 0f);
+                }
+            }
+
+            positions[i] = pos4;
+            colors[i] = color4;
+            attenuations[i] = atten4;
+            spotDirs[i] = spotDir4;
+            occlusionProbes[i] = DefaultOcclusionProbeChannel;
+            layerMasks[i] = new NumericsVector4(AllLightLayerMaskFloat, 0f, 0f, 0f);
+
+            int baseFloat = i * 20;
+            sbFloats[baseFloat + 0] = pos4.X;
+            sbFloats[baseFloat + 1] = pos4.Y;
+            sbFloats[baseFloat + 2] = pos4.Z;
+            sbFloats[baseFloat + 3] = pos4.W;
+            sbFloats[baseFloat + 4] = color4.X;
+            sbFloats[baseFloat + 5] = color4.Y;
+            sbFloats[baseFloat + 6] = color4.Z;
+            sbFloats[baseFloat + 7] = color4.W;
+            sbFloats[baseFloat + 8] = atten4.X;
+            sbFloats[baseFloat + 9] = atten4.Y;
+            sbFloats[baseFloat + 10] = atten4.Z;
+            sbFloats[baseFloat + 11] = atten4.W;
+            sbFloats[baseFloat + 12] = spotDir4.X;
+            sbFloats[baseFloat + 13] = spotDir4.Y;
+            sbFloats[baseFloat + 14] = spotDir4.Z;
+            sbFloats[baseFloat + 15] = spotDir4.W;
+            sbFloats[baseFloat + 16] = DefaultOcclusionProbeChannel.X;
+            sbFloats[baseFloat + 17] = DefaultOcclusionProbeChannel.Y;
+            sbFloats[baseFloat + 18] = DefaultOcclusionProbeChannel.Z;
+            sbFloats[baseFloat + 19] = DefaultOcclusionProbeChannel.W;
+        }
+
+        if (count == 0)
+        {
+            sbFloats[9] = 1f;
+            sbFloats[11] = 1f;
+            sbFloats[14] = 1f;
+            sbFloats[16] = DefaultOcclusionProbeChannel.X;
+        }
+
+        var zBinBytes = new byte[ForwardPlusZBinEntries * 16];
+        var tileBytes = new byte[ForwardPlusTileEntries * 16];
+        NumericsVector4 fpParams0 = NumericsVector4.Zero;
+        NumericsVector4 fpParams1 = NumericsVector4.Zero;
+        NumericsVector4 fpParams2 = NumericsVector4.Zero;
+
+        if (count > 0)
+        {
+            int punctualCount = count - directionalCount;
+            uint lightsHeader = punctualCount > 0
+                ? ((uint)directionalCount & 0xFFFFu) | (((uint)(count - 1) & 0xFFFFu) << 16)
+                : 0x0000FFFFu;
+            const uint emptyRangeHeader = 0x0000FFFFu;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(0, 4), lightsHeader);
+            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(4, 4), emptyRangeHeader);
+            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(8, 4), emptyRangeHeader);
+            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(12, 4), emptyRangeHeader);
+
+            uint tileMask = 0u;
+            for (int i = directionalCount; i < count && i < 32; i++)
+            {
+                tileMask |= 1u << i;
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(tileBytes.AsSpan(0, 4), tileMask);
+
+            fpParams0 = new NumericsVector4(
+                0f, // zBinScale -> always bin 0
+                0f, // zBinOffset -> always bin 0
+                BitConverter.UInt32BitsToSingle((uint)count),
+                BitConverter.UInt32BitsToSingle((uint)directionalCount));
+            fpParams1 = new NumericsVector4(
+                0f, // tileScale.x -> tile 0
+                0f, // tileScale.y -> tile 0
+                BitConverter.UInt32BitsToSingle(1u), // tileWidth = 1
+                BitConverter.UInt32BitsToSingle(1u)); // wordsPerTile = 1
+            fpParams2 = new NumericsVector4(
+                BitConverter.UInt32BitsToSingle(1u), // zBinCount = 1
+                BitConverter.UInt32BitsToSingle(1u), // tileCount = 1
+                0f,
+                0f);
+        }
+
+        return new PackedUrpAdditionalLights(
+            Count: count,
+            DirectionalCount: directionalCount,
+            Positions: positions,
+            Colors: colors,
+            Attenuations: attenuations,
+            SpotDirections: spotDirs,
+            OcclusionProbes: occlusionProbes,
+            LayerMasks: layerMasks,
+            StructuredBufferBytes: sbBytes,
+            StructuredBufferStride: AdditionalLightStructBytes,
+            ZBinBufferBytes: zBinBytes,
+            TileBufferBytes: tileBytes,
+            FpParams0: fpParams0,
+            FpParams1: fpParams1,
+            FpParams2: fpParams2);
+    }
+
+    /// <summary>
+    /// Selects up to 8 highest-influence additional lights for a draw's Unity LH world center
+    /// and packs <c>unity_LightData</c> + <c>unity_LightIndices[0..1]</c>.
+    /// </summary>
+    internal static void ComputePerObjectLightIndices(
+        PackedUrpAdditionalLights packed,
+        NumericsVector3 worldCenterLH,
+        out NumericsVector4 lightData,
+        out NumericsVector4 lightIndices0,
+        out NumericsVector4 lightIndices1)
+    {
+        ArgumentNullException.ThrowIfNull(packed);
+
+        int count = Math.Min(packed.Count, MaxAdditionalLights);
+        if (count <= 0)
+        {
+            lightData = new NumericsVector4(0f, 0f, 1f, 0f);
+            lightIndices0 = NumericsVector4.Zero;
+            lightIndices1 = NumericsVector4.Zero;
+            return;
+        }
+
+        int selectedCount = Math.Min(count, MaxPerObjectAdditionalLights);
+        Span<int> indices = stackalloc int[MaxPerObjectAdditionalLights];
+        Span<float> scores = stackalloc float[MaxPerObjectAdditionalLights];
+        int filled = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            var pos = packed.Positions[i];
+            var col = packed.Colors[i];
+            float lum = MathF.Max(0f, 0.2126f * col.X + 0.7152f * col.Y + 0.0722f * col.Z);
+            float score;
+            if (pos.W < 0.5f)
+            {
+                score = lum * 1000f + 1f;
+            }
+            else
+            {
+                var lightPos = new NumericsVector3(pos.X, pos.Y, pos.Z);
+                float distSq = NumericsVector3.DistanceSquared(worldCenterLH, lightPos);
+                float invRangeSq = packed.Attenuations[i].X;
+                float rangeFactor = invRangeSq > 0f ? MathF.Max(0f, 1f - distSq * invRangeSq) : 1f;
+                score = rangeFactor > 0f
+                    ? (lum * rangeFactor * rangeFactor) / MathF.Max(distSq, 0.25f) + 1e-4f
+                    : (lum * 1e-6f) / (1f + distSq);
+            }
+
+            if (filled < selectedCount)
+            {
+                int insertAt = filled++;
+                while (insertAt > 0 && scores[insertAt - 1] < score)
+                {
+                    scores[insertAt] = scores[insertAt - 1];
+                    indices[insertAt] = indices[insertAt - 1];
+                    insertAt--;
+                }
+                scores[insertAt] = score;
+                indices[insertAt] = i;
+            }
+            else if (score > scores[selectedCount - 1])
+            {
+                int insertAt = selectedCount - 1;
+                while (insertAt > 0 && scores[insertAt - 1] < score)
+                {
+                    scores[insertAt] = scores[insertAt - 1];
+                    indices[insertAt] = indices[insertAt - 1];
+                    insertAt--;
+                }
+                scores[insertAt] = score;
+                indices[insertAt] = i;
+            }
+        }
+
+        lightData = new NumericsVector4(0f, filled, 1f, 0f);
+        lightIndices0 = new NumericsVector4(
+            filled > 0 ? indices[0] : 0f,
+            filled > 1 ? indices[1] : 0f,
+            filled > 2 ? indices[2] : 0f,
+            filled > 3 ? indices[3] : 0f);
+        lightIndices1 = new NumericsVector4(
+            filled > 4 ? indices[4] : 0f,
+            filled > 5 ? indices[5] : 0f,
+            filled > 6 ? indices[6] : 0f,
+            filled > 7 ? indices[7] : 0f);
+    }
+
+    internal static PackedMainLightShadowUniforms PackMainLightShadowUniforms(
+        in NumericsMatrix4x4 worldToShadow0,
+        NumericsVector3 splitSphereCenterLH,
+        float splitSphereRadiusSq,
+        float shadowStrength,
+        bool softShadows,
+        int shadowMapSize,
+        float shadowFadeScale = 0f,
+        float shadowFadeBias = 0f)
+    {
+        int safeSize = Math.Max(1, shadowMapSize);
+        float invSize = 1f / safeSize;
+        float halfTexel = 0.5f * invSize;
+        float clampedStrength = float.IsFinite(shadowStrength) ? Math.Clamp(shadowStrength, 0f, 1f) : 0f;
+        float clampedRadiusSq = float.IsFinite(splitSphereRadiusSq) && splitSphereRadiusSq > 0f ? splitSphereRadiusSq : 0f;
+
+        return new PackedMainLightShadowUniforms(
+            WorldToShadow0: worldToShadow0,
+            WorldToShadow1: default,
+            WorldToShadow2: default,
+            WorldToShadow3: default,
+            CascadeSplitSphere0: new NumericsVector4(splitSphereCenterLH, clampedRadiusSq),
+            CascadeSplitSphere1: NumericsVector4.Zero,
+            CascadeSplitSphere2: NumericsVector4.Zero,
+            CascadeSplitSphere3: NumericsVector4.Zero,
+            CascadeSplitSphereRadii: new NumericsVector4(clampedRadiusSq, 0f, 0f, 0f),
+            ShadowParams: clampedStrength > 0f
+                ? new NumericsVector4(clampedStrength, softShadows ? 1f : 0f, shadowFadeScale, shadowFadeBias)
+                : NumericsVector4.Zero,
+            ShadowmapSize: new NumericsVector4(invSize, invSize, safeSize, safeSize),
+            ShadowOffset0: new NumericsVector4(-halfTexel, -halfTexel, 0f, 0f),
+            ShadowOffset1: new NumericsVector4(halfTexel, -halfTexel, 0f, 0f),
+            ShadowOffset2: new NumericsVector4(-halfTexel, halfTexel, 0f, 0f),
+            ShadowOffset3: new NumericsVector4(halfTexel, halfTexel, 0f, 0f));
+    }
+
+    internal static bool IsHdrTextureFormat(TextureFormat format) => format is
+        TextureFormat.BC6H
+        or TextureFormat.RGBAHalf
+        or TextureFormat.RGBAFloat
+        or TextureFormat.RGBFloat
+        or TextureFormat.ARGBFloat
+        or TextureFormat.RGB9e5Float
+        or TextureFormat.ASTC_HDR_4x4
+        or TextureFormat.ASTC_HDR_5x5
+        or TextureFormat.ASTC_HDR_6x6
+        or TextureFormat.ASTC_HDR_8x8
+        or TextureFormat.ASTC_HDR_10x10
+        or TextureFormat.ASTC_HDR_12x12;
+
+    /// <summary>
+    /// Computes Unity's <c>unity_Lightmap_HDR</c> decode vector from the real lightmap texture format:
+    /// full HDR formats (<c>BC6H</c>, <c>RGBAHalf</c>, <c>RGBAFloat</c>, <c>RGB9e5Float</c>) use identity <c>(1, 1, 0, 0)</c>,
+    /// while RGBM/dLDR formats use Unity's exact linear <c>(34.493242, 2.2, 0, 1)</c> or gamma <c>(5, 1, 0, 0)</c> constants.
+    /// </summary>
+    internal static NumericsVector4 ComputeLightmapHdrParams(TextureFormat format, bool linearColorSpace = true)
+    {
+        if (IsHdrTextureFormat(format))
+        {
+            return new NumericsVector4(1f, 1f, 0f, 0f);
+        }
+
+        return linearColorSpace
+            ? new NumericsVector4(34.493242f, 2.2f, 0f, 1f)
+            : new NumericsVector4(5f, 1f, 0f, 0f);
+    }
+
+    internal static NumericsVector4 ComputeSpecCubeHdrParams(
+        TextureFormat format,
+        float reflectionIntensity = 1f,
+        bool isHdrProbe = false,
+        bool linearColorSpace = true)
+    {
+        float intensity = float.IsFinite(reflectionIntensity) ? Math.Clamp(reflectionIntensity, 0f, 8f) : 1f;
+        if (IsHdrTextureFormat(format) || !isHdrProbe)
+        {
+            return new NumericsVector4(intensity, 1f, 0f, 0f);
+        }
+
+        return linearColorSpace
+            ? new NumericsVector4(34.493242f * intensity, 2.2f, 0f, 1f)
+            : new NumericsVector4(5f * intensity, 1f, 0f, 0f);
+    }
+
+    /// <summary>
+    /// Computes exact Unity <c>unity_FogParams</c> and <c>unity_FogColor</c> uniforms.
+    /// When fog is disabled, returns <c>unity_FogParams = (0, 0, 0, 1)</c> (mathematical no-op across all 3 fog modes).
+    /// </summary>
+    internal static (NumericsVector4 FogParams, NumericsVector4 FogColor) ComputeUnityFogUniforms(
+        Scene3DEnvironmentInfo? environment,
+        bool fogEnabled,
+        bool linearColorSpace = true)
+    {
+        if (environment == null)
+        {
+            return (new NumericsVector4(0f, 0f, 0f, 1f), new NumericsVector4(0.18f, 0.18f, 0.18f, 1f));
+        }
+
+        return ComputeUnityFogUniforms(
+            fogEnabled && environment.FogEnabled,
+            environment.FogMode,
+            environment.FogDensity,
+            environment.LinearFogStart,
+            environment.LinearFogEnd,
+            environment.FogColor,
+            linearColorSpace);
+    }
+
+    internal static (NumericsVector4 FogParams, NumericsVector4 FogColor) ComputeUnityFogUniforms(
+        bool fogEnabled,
+        int fogMode,
+        float fogDensity,
+        float linearFogStart,
+        float linearFogEnd,
+        NumericsVector3 fogColorSrgb,
+        bool linearColorSpace = true)
+    {
+        var colorRgb = new NumericsVector3(
+            float.IsFinite(fogColorSrgb.X) ? Math.Clamp(fogColorSrgb.X, 0f, 4f) : 0.5f,
+            float.IsFinite(fogColorSrgb.Y) ? Math.Clamp(fogColorSrgb.Y, 0f, 4f) : 0.5f,
+            float.IsFinite(fogColorSrgb.Z) ? Math.Clamp(fogColorSrgb.Z, 0f, 4f) : 0.5f);
+
+        var fogColor = linearColorSpace
+            ? new NumericsVector4(
+                SoftUniformDefaults.SrgbToLinear(colorRgb.X),
+                SoftUniformDefaults.SrgbToLinear(colorRgb.Y),
+                SoftUniformDefaults.SrgbToLinear(colorRgb.Z),
+                1f)
+            : new NumericsVector4(colorRgb, 1f);
+
+        if (!fogEnabled || fogMode <= 0)
+        {
+            return (new NumericsVector4(0f, 0f, 0f, 1f), fogColor);
+        }
+
+        float d = float.IsFinite(fogDensity) ? MathF.Max(0f, fogDensity) : 0f;
+        float start = float.IsFinite(linearFogStart) ? linearFogStart : 0f;
+        float end = float.IsFinite(linearFogEnd) ? linearFogEnd : 300f;
+        float span = MathF.Max(end - start, 1e-4f);
+
+        var fogParams = new NumericsVector4(
+            d * 1.2011224f,  // density / sqrt(ln(2)) for FOG_EXP2
+            d * 1.4426950f,  // density / ln(2) for FOG_EXP
+            -1f / span,      // -1 / (end - start) for FOG_LINEAR
+            end / span);     // end / (end - start) for FOG_LINEAR
+
+        return (fogParams, fogColor);
+    }
+
+    /// <summary>
+    /// Packs Unity L0+L1+L2 Spherical Harmonics registers (<c>unity_SHAr/g/b</c>, <c>unity_SHBr/g/b</c>, <c>unity_SHC</c>)
+    /// from <see cref="Scene3DEnvironmentInfo"/> (Skybox L2 <c>AmbientProbeSh</c>, Trilight, or Flat) or calibrated studio SH.
+    /// </summary>
+    internal static UnityShaderShVectors ComputeSceneEnvironmentSh(
+        Scene3DEnvironmentInfo? environment,
+        NumericsVector3 fallbackAmbientLinear,
+        ShaderPreviewLight mainLight,
+        bool useSceneEnvironment)
+    {
+        if (useSceneEnvironment && environment is { HasRenderSettings: true })
+        {
+            float intensity = float.IsFinite(environment.AmbientIntensity)
+                ? Math.Clamp(environment.AmbientIntensity, 0f, 8f)
+                : 1f;
+
+            if (environment.AmbientMode is 0 or 4
+                && environment.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount } probeSh
+                && HasNonZeroShEnergy(probeSh))
+            {
+                return SphericalHarmonicsL2.ToUnityShaderVectors(probeSh);
+            }
+
+            if (environment.AmbientMode == 1)
+            {
+                var sky = SrgbVectorToLinear(environment.AmbientSkyColor) * intensity;
+                var equator = SrgbVectorToLinear(environment.AmbientEquatorColor) * intensity;
+                var ground = SrgbVectorToLinear(environment.AmbientGroundColor) * intensity;
+
+                var poleAvg = (sky + ground) * 0.5f;
+                var diff = equator - poleAvg;
+                var l0 = poleAvg + diff * 0.5f;
+                var l1Y = (sky - ground) * 0.5f;
+                var l2 = diff * 0.5f;
+
+                return new UnityShaderShVectors(
+                    ShAr: new NumericsVector4(0f, l1Y.X, 0f, l0.X),
+                    ShAg: new NumericsVector4(0f, l1Y.Y, 0f, l0.Y),
+                    ShAb: new NumericsVector4(0f, l1Y.Z, 0f, l0.Z),
+                    ShBr: new NumericsVector4(0f, 0f, l2.X, 0f),
+                    ShBg: new NumericsVector4(0f, 0f, l2.Y, 0f),
+                    ShBb: new NumericsVector4(0f, 0f, l2.Z, 0f),
+                    ShC: new NumericsVector4(l2.X, l2.Y, l2.Z, 1f));
+            }
+
+            var flat = SrgbVectorToLinear(environment.AmbientSkyColor) * intensity;
+            return new UnityShaderShVectors(
+                ShAr: new NumericsVector4(0f, 0f, 0f, flat.X),
+                ShAg: new NumericsVector4(0f, 0f, 0f, flat.Y),
+                ShAb: new NumericsVector4(0f, 0f, 0f, flat.Z),
+                ShBr: NumericsVector4.Zero,
+                ShBg: NumericsVector4.Zero,
+                ShBb: NumericsVector4.Zero,
+                ShC: new NumericsVector4(0f, 0f, 0f, 1f));
+        }
+
+        var (shAr, shAg, shAb) = ComputeHemisphereSh(fallbackAmbientLinear, mainLight);
+        return new UnityShaderShVectors(
+            ShAr: shAr,
+            ShAg: shAg,
+            ShAb: shAb,
+            ShBr: NumericsVector4.Zero,
+            ShBg: NumericsVector4.Zero,
+            ShBb: NumericsVector4.Zero,
+            ShC: new NumericsVector4(0f, 0f, 0f, 1f));
+
+        static bool HasNonZeroShEnergy(float[] sh)
+        {
+            for (int i = 0; i < SphericalHarmonicsL2.CoefficientCount; i++)
+            {
+                if (float.IsFinite(sh[i]) && MathF.Abs(sh[i]) > 1e-6f)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static NumericsVector3 SrgbVectorToLinear(NumericsVector3 srgb) => new(
+            SoftUniformDefaults.SrgbToLinear(float.IsFinite(srgb.X) ? MathF.Max(0f, srgb.X) : 0f),
+            SoftUniformDefaults.SrgbToLinear(float.IsFinite(srgb.Y) ? MathF.Max(0f, srgb.Y) : 0f),
+            SoftUniformDefaults.SrgbToLinear(float.IsFinite(srgb.Z) ? MathF.Max(0f, srgb.Z) : 0f));
+    }
+
+    internal static NumericsVector3 ConvertPointRhToLh(NumericsVector3 rh) =>
+        new(
+            float.IsFinite(rh.X) ? -rh.X : 0f,
+            float.IsFinite(rh.Y) ? rh.Y : 0f,
+            float.IsFinite(rh.Z) ? rh.Z : 0f);
+
+    internal static NumericsVector3 ConvertDirectionRhToLh(NumericsVector3 rh, NumericsVector3 fallbackLh)
+    {
+        var lh = new NumericsVector3(
+            float.IsFinite(rh.X) ? -rh.X : 0f,
+            float.IsFinite(rh.Y) ? rh.Y : 0f,
+            float.IsFinite(rh.Z) ? rh.Z : 0f);
+        float lenSq = lh.LengthSquared();
+        return float.IsFinite(lenSq) && lenSq > 1e-8f ? lh / MathF.Sqrt(lenSq) : fallbackLh;
+    }
+
+    private static bool IsPackableAdditionalLight(Scene3DLightInfo? light) =>
+        light != null
+        && light.IsEnabled
+        && float.IsFinite(light.Intensity)
+        && light.Intensity > 1e-5f
+        && light.Kind is LightType.Directional or LightType.Point or LightType.Spot;
 
     private static bool HasBoundTexture(IReadOnlyDictionary<string, UnityTexEnv> slots, string name) =>
         slots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull;
