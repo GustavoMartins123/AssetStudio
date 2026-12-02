@@ -4,6 +4,7 @@ using AssetStudio.Scripting;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Threading;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -1757,6 +1758,17 @@ public partial class MainWindow
         };
     }
 
+    private readonly record struct SceneDependencyDiskPathCacheEntry(
+        string? DiskPath,
+        int IndexCountAtNegative,
+        int LazyMapCountAtNegative);
+
+    private readonly ConcurrentDictionary<string, SceneDependencyDiskPathCacheEntry> _sceneDependencyDiskPathCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _sceneDependencyDiskPathCacheResetLock = new();
+    private string _sceneDependencyDiskPathCacheRoot = string.Empty;
+    private ProjectScanResult? _sceneDependencyCachedScan;
+    private string? _sceneDependencyCachedFolderSignature;
+
     private string? ResolveSceneDependencyDiskPath(string serializedFileName)
     {
         if (string.IsNullOrWhiteSpace(serializedFileName))
@@ -1764,32 +1776,243 @@ public partial class MainWindow
             return null;
         }
 
-        var direct = TryResolveExistingPath(serializedFileName);
+        string currentRoot = assetsManager.ProjectRoot ?? string.Empty;
+        if (!string.Equals(Volatile.Read(ref _sceneDependencyDiskPathCacheRoot), currentRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            lock (_sceneDependencyDiskPathCacheResetLock)
+            {
+                if (!string.Equals(_sceneDependencyDiskPathCacheRoot, currentRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    _sceneDependencyDiskPathCache.Clear();
+                    _sceneDependencyDiskPathCacheRoot = currentRoot;
+                    _sceneDependencyCachedScan = null;
+                    _sceneDependencyCachedFolderSignature = null;
+                }
+            }
+        }
+
+        string trimmed = serializedFileName.Trim();
+        int currentIndexCount = assetsManager.ProjectIndex.Count;
+        int currentLazyMapCount = lazySourcePathBySerializedFile.Count;
+
+        if (TryGetCachedSceneDependencyDiskPath(trimmed, currentIndexCount, currentLazyMapCount, out string? cachedPath))
+        {
+            return cachedPath;
+        }
+
+        var candidates = BuildSceneDependencyLookupCandidates(trimmed, out string leaf);
+        if (!string.IsNullOrEmpty(leaf)
+            && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase)
+            && TryGetCachedSceneDependencyDiskPath(leaf, currentIndexCount, currentLazyMapCount, out cachedPath))
+        {
+            StoreSceneDependencyDiskPathCache(trimmed, cachedPath, currentIndexCount, currentLazyMapCount);
+            return cachedPath;
+        }
+
+        string? resolved = ResolveSceneDependencyDiskPathUncached(trimmed, leaf, candidates, currentRoot);
+        StoreSceneDependencyDiskPathCache(trimmed, resolved, currentIndexCount, currentLazyMapCount);
+        if (!string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            StoreSceneDependencyDiskPathCache(leaf, resolved, currentIndexCount, currentLazyMapCount);
+        }
+
+        return resolved;
+    }
+
+    private bool TryGetCachedSceneDependencyDiskPath(
+        string key,
+        int currentIndexCount,
+        int currentLazyMapCount,
+        out string? diskPath)
+    {
+        if (_sceneDependencyDiskPathCache.TryGetValue(key, out var entry))
+        {
+            if (!string.IsNullOrEmpty(entry.DiskPath))
+            {
+                diskPath = entry.DiskPath;
+                return true;
+            }
+
+            if (entry.IndexCountAtNegative == currentIndexCount
+                && entry.LazyMapCountAtNegative == currentLazyMapCount)
+            {
+                diskPath = null;
+                return true;
+            }
+        }
+
+        diskPath = null;
+        return false;
+    }
+
+    private void StoreSceneDependencyDiskPathCache(
+        string key,
+        string? diskPath,
+        int currentIndexCount,
+        int currentLazyMapCount)
+    {
+        _sceneDependencyDiskPathCache[key] = !string.IsNullOrEmpty(diskPath)
+            ? new SceneDependencyDiskPathCacheEntry(diskPath, 0, 0)
+            : new SceneDependencyDiskPathCacheEntry(null, currentIndexCount, currentLazyMapCount);
+    }
+
+    private string? ResolveSceneDependencyDiskPathUncached(
+        string trimmed,
+        string leaf,
+        List<string> candidates,
+        string projectRoot)
+    {
+        var direct = TryResolveExistingPath(trimmed);
         if (!string.IsNullOrEmpty(direct))
         {
             return direct;
         }
 
-        if (lazySourcePathBySerializedFile.TryGetValue(serializedFileName, out var mapped))
+        for (int i = 0; i < candidates.Count; i++)
         {
-            direct = TryResolveExistingPath(mapped);
-            if (!string.IsNullOrEmpty(direct))
+            string candidate = candidates[i];
+            if (lazySourcePathBySerializedFile.TryGetValue(candidate, out var mapped))
             {
-                return direct;
+                direct = TryResolveExistingPath(mapped);
+                if (!string.IsNullOrEmpty(direct))
+                {
+                    return direct;
+                }
             }
         }
 
-        var indexedPath = assetsManager.ProjectIndex
-            .GetHandlesForFile(serializedFileName)
-            .Select(ResolveLazyHandleSourcePath)
-            .FirstOrDefault(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path));
-        if (!string.IsNullOrEmpty(indexedPath))
+        if (!string.IsNullOrEmpty(projectRoot))
         {
-            return indexedPath;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string candidate = candidates[i];
+                if (candidate.IndexOf(':') >= 0)
+                {
+                    continue;
+                }
+
+                direct = TryResolveExistingPath(Path.Combine(projectRoot, candidate));
+                if (!string.IsNullOrEmpty(direct))
+                {
+                    RememberLazySourcePathForSerializedFile(leaf, direct);
+                    return direct;
+                }
+            }
         }
 
-        return FindSourceFileByNameInProjectRoot(serializedFileName);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string candidate = candidates[i];
+            foreach (var handle in assetsManager.ProjectIndex.GetHandlesForFile(candidate))
+            {
+                string? indexedPath = ResolveLazyHandleSourcePath(handle);
+                if (!string.IsNullOrWhiteSpace(indexedPath) && File.Exists(indexedPath))
+                {
+                    RememberLazySourcePathForSerializedFile(leaf, indexedPath);
+                    return indexedPath;
+                }
+            }
+        }
+
+        var scan = currentScanResult;
+        if (scan != null)
+        {
+            string? cacheFolder = GetCurrentCacheFolderPath();
+            if (!string.IsNullOrWhiteSpace(cacheFolder))
+            {
+                string? signature = GetCachedSceneDependencyFolderSignature(scan);
+                if (!string.IsNullOrWhiteSpace(signature))
+                {
+                    var sqlitePaths = _sqliteCache.GetSourceFilePathsByNames(cacheFolder, signature, candidates);
+                    foreach (var kvp in sqlitePaths)
+                    {
+                        string? resolvedFromSqlite = TryResolveExistingPath(kvp.Value);
+                        if (!string.IsNullOrEmpty(resolvedFromSqlite))
+                        {
+                            RememberLazySourcePathForSerializedFile(leaf, resolvedFromSqlite);
+                            return resolvedFromSqlite;
+                        }
+                    }
+                }
+            }
+        }
+
+        // When currentScanResult already scanned the project folder, every file on disk is already registered
+        // in lazySourcePathBySerializedFile by filename, so avoid recursive directory scans across 19,000+ bundles.
+        bool skipRecursiveScan = IsBuiltInUnityVirtualResourceName(leaf)
+            || (scan != null && scan.Files.Count > 0);
+        if (!skipRecursiveScan && !string.IsNullOrEmpty(leaf))
+        {
+            string? found = FindSourceFileByNameInProjectRoot(leaf);
+            if (!string.IsNullOrEmpty(found))
+            {
+                RememberLazySourcePathForSerializedFile(leaf, found);
+                return found;
+            }
+        }
+
+        return null;
     }
+
+    private string? GetCachedSceneDependencyFolderSignature(ProjectScanResult scan)
+    {
+        if (ReferenceEquals(Volatile.Read(ref _sceneDependencyCachedScan), scan))
+        {
+            return Volatile.Read(ref _sceneDependencyCachedFolderSignature);
+        }
+
+        string signature = _sqliteCache.GetFolderSignature(scan);
+        lock (_sceneDependencyDiskPathCacheResetLock)
+        {
+            _sceneDependencyCachedScan = scan;
+            _sceneDependencyCachedFolderSignature = signature;
+        }
+        return signature;
+    }
+
+    private static List<string> BuildSceneDependencyLookupCandidates(string trimmed, out string leaf)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var list = new List<string>(4);
+
+        void Add(string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value) && seen.Add(value))
+            {
+                list.Add(value);
+            }
+        }
+
+        Add(trimmed);
+
+        string normalized = trimmed.Replace('\\', '/');
+        if (normalized.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized["archive:/".Length..];
+            Add(normalized);
+        }
+
+        int lastSlash = normalized.LastIndexOf('/');
+        leaf = lastSlash >= 0 && lastSlash + 1 < normalized.Length
+            ? normalized[(lastSlash + 1)..]
+            : normalized;
+        Add(leaf);
+
+        // AssetIndexArena indexes serialized file names with StringComparer.Ordinal; Unity m_Externals
+        // often uses lowercase "cab-..." while bundle entries are canonical uppercase "CAB-...".
+        if (leaf.StartsWith("cab-", StringComparison.OrdinalIgnoreCase)
+            && !leaf.StartsWith("CAB-", StringComparison.Ordinal))
+        {
+            Add("CAB-" + leaf[4..]);
+        }
+
+        return list;
+    }
+
+    private static bool IsBuiltInUnityVirtualResourceName(string? name) =>
+        !string.IsNullOrWhiteSpace(name)
+        && (string.Equals(name, "unity default resources", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase));
 
     private List<SerializedFile> EnsureSceneCandidateSerializedFilesLoaded(SceneCandidateBinding binding, CancellationToken cancellationToken)
     {

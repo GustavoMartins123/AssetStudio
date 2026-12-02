@@ -15,9 +15,10 @@ namespace AssetStudio.Avalonia;
 public partial class MainWindow
 {
     private const int Scene3DShaderViewIntervalMs = 60;
-    private const int Scene3DShaderPrepWaveLimit = 20;
+    private const int Scene3DShaderPrepWaveLimit = 24;
     private const int Scene3DShaderStatusThrottleMs = 250;
     private const int Scene3DShaderAnimatedIdleIntervalMs = 100;
+    private const int Scene3DShaderMaxLoggedWarningsPerSession = 12;
 
     private enum Scene3DShaderAssetState { Pending, Ready, Unsupported }
 
@@ -29,6 +30,7 @@ public partial class MainWindow
     private readonly record struct Scene3DShaderMeshPrepWork(
         int MeshIndex,
         string ItemName,
+        string MeshSourceFileName,
         Scene3DMeshGeometryPayload? FallbackPayload,
         bool HasAlreadyReadyMaterial,
         HashSet<int>? WaveMaterialKeys);
@@ -43,11 +45,51 @@ public partial class MainWindow
         Scene3DShaderAssetState State,
         bool Skipped = false);
 
+    private sealed class Scene3DShaderDrawStateSnapshot
+    {
+        public static readonly Scene3DShaderDrawStateSnapshot Empty = new(
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>());
+
+        public Scene3DShaderDrawStateSnapshot(
+            HashSet<int> readyMaterials,
+            HashSet<int> animatedMaterials,
+            HashSet<int> readyMeshes,
+            HashSet<int> uploadedSessionMeshes,
+            HashSet<int> uploadedAnimatedMeshes)
+        {
+            ReadyMaterials = readyMaterials;
+            AnimatedMaterials = animatedMaterials;
+            ReadyMeshes = readyMeshes;
+            UploadedSessionMeshes = uploadedSessionMeshes;
+            UploadedAnimatedMeshes = uploadedAnimatedMeshes;
+        }
+
+        public HashSet<int> ReadyMaterials { get; }
+        public HashSet<int> AnimatedMaterials { get; }
+        public HashSet<int> ReadyMeshes { get; }
+        public HashSet<int> UploadedSessionMeshes { get; }
+        public HashSet<int> UploadedAnimatedMeshes { get; }
+        public bool HasAnyRenderablePair =>
+            ReadyMaterials.Count > 0
+            && (ReadyMeshes.Count > 0 || UploadedSessionMeshes.Count > 0 || UploadedAnimatedMeshes.Count > 0);
+    }
+
+    private readonly record struct Scene3DShaderRenderOutcome(
+        bool Skipped,
+        Scene3DShaderFrame? Frame,
+        bool HasAnimatedDraw,
+        int Signature);
+
     private Scene3DShaderViewWorker? _scene3DShaderWorker;
+    private Scene3DShaderAssetSession? _scene3DShaderAssetSession;
     private DispatcherTimer? _scene3DShaderTimer;
     private CancellationTokenSource? _scene3DShaderPrepCts;
     private Scene3DPreviewSnapshot? _scene3DShaderSnapshot;
-    private readonly Dictionary<Scene3DEditKey, int> _scene3DShaderMaterialKeys = new();
+    private readonly ConcurrentDictionary<Scene3DEditKey, int> _scene3DShaderMaterialKeys = new();
     private readonly Dictionary<int, Scene3DShaderAssetState> _scene3DShaderMaterialStates = new();
     private readonly Dictionary<int, Scene3DShaderAssetState> _scene3DShaderMeshStates = new();
     private readonly HashSet<int> _scene3DShaderAnimatedMaterials = new();
@@ -56,22 +98,26 @@ public partial class MainWindow
     private readonly Dictionary<int, Scene3DAnimatedMeshFrame> _scene3DShaderDispatchedAnimatedMeshes = new();
     private readonly HashSet<int> _scene3DShaderUploadedAnimatedMeshKeys = new();
     private readonly ConcurrentDictionary<int, long> _scene3DShaderLatestDynamicMeshSeq = new();
+    private readonly ConcurrentDictionary<(string Key, string Reason), byte> _scene3DShaderLoggedWarnings = new();
     private readonly Stopwatch _scene3DShaderClock = new();
+    private Scene3DShaderDrawStateSnapshot _scene3DShaderDrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
+    private bool _scene3DShaderDrawStateDirty = true;
+    private int _scene3DShaderNextMaterialKey;
+    private int _scene3DShaderEmittedWarningCount;
     private long _scene3DShaderDynamicMeshSeq;
     private bool _scene3DShaderHooksAttached;
     private bool _scene3DShaderPreparing;
     private bool _scene3DShaderAssetsChanged;
     private bool _scene3DShaderHasMoreToPrepare;
     private bool _scene3DShaderHasAnimatedVisibleDraws;
-    private bool _scene3DShaderLastFrameWasInteractive;
-    private bool _scene3DShaderLastScheduledWasInteractive;
+    private bool _scene3DShaderNeedsSettledFrame;
     private int _scene3DShaderGeneration;
     private long _scene3DShaderRenderSequence;
     private long _scene3DShaderLastAppliedRenderSequence;
     private long _scene3DShaderLastCapturedDirtyVersion = -1;
     private long _scene3DShaderLastAnimatedRenderTimestamp;
     private long _scene3DShaderLastStatusUpdateTimestamp;
-    private int _scene3DShaderLastSignature;
+    private int _scene3DShaderLastRenderedSignature;
     private int _scene3DShaderLastRenderedCount;
 
     private static int Scene3DShaderMaxPrepConcurrency => Math.Max(1, Math.Min(4, Environment.ProcessorCount));
@@ -130,12 +176,11 @@ public partial class MainWindow
         }
 
         _scene3DShaderClock.Restart();
-        _scene3DShaderLastSignature = 0;
+        Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
         _scene3DShaderLastCapturedDirtyVersion = -1;
         _scene3DShaderLastAnimatedRenderTimestamp = 0;
         _scene3DShaderLastStatusUpdateTimestamp = 0;
-        _scene3DShaderLastFrameWasInteractive = false;
-        _scene3DShaderLastScheduledWasInteractive = false;
+        _scene3DShaderNeedsSettledFrame = false;
         _scene3DShaderHasMoreToPrepare = false;
         _scene3DShaderHasAnimatedVisibleDraws = false;
         _scene3DShaderTimer ??= CreateScene3DShaderTimer();
@@ -165,20 +210,38 @@ public partial class MainWindow
 
         var worker = _scene3DShaderWorker;
         _scene3DShaderWorker = null;
+        var session = _scene3DShaderAssetSession;
+        _scene3DShaderAssetSession = null;
+
         if (worker != null)
         {
             worker.ClearPendingWork();
-            if (synchronousDispose)
+        }
+
+        if (synchronousDispose)
+        {
+            if (worker != null)
             {
-                worker.Dispose();
+                try { worker.Dispose(); } catch { }
             }
-            else
+            if (session != null)
             {
-                _ = Task.Run(() =>
+                try { session.Dispose(); } catch { }
+            }
+        }
+        else if (worker != null || session != null)
+        {
+            _ = Task.Run(() =>
+            {
+                if (worker != null)
                 {
                     try { worker.Dispose(); } catch { }
-                });
-            }
+                }
+                if (session != null)
+                {
+                    try { session.Dispose(); } catch { }
+                }
+            });
         }
 
         ClearScene3DShaderSceneState();
@@ -199,18 +262,22 @@ public partial class MainWindow
         _scene3DShaderDispatchedAnimatedMeshes.Clear();
         _scene3DShaderUploadedAnimatedMeshKeys.Clear();
         _scene3DShaderLatestDynamicMeshSeq.Clear();
+        _scene3DShaderLoggedWarnings.Clear();
+        _scene3DShaderDrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
+        _scene3DShaderDrawStateDirty = true;
+        Volatile.Write(ref _scene3DShaderNextMaterialKey, 0);
+        Volatile.Write(ref _scene3DShaderEmittedWarningCount, 0);
         _scene3DShaderPreparing = false;
         _scene3DShaderAssetsChanged = false;
         _scene3DShaderHasMoreToPrepare = false;
         _scene3DShaderHasAnimatedVisibleDraws = false;
-        _scene3DShaderLastFrameWasInteractive = false;
-        _scene3DShaderLastScheduledWasInteractive = false;
+        _scene3DShaderNeedsSettledFrame = false;
         _scene3DShaderRenderSequence = 0;
         _scene3DShaderLastAppliedRenderSequence = 0;
         _scene3DShaderLastCapturedDirtyVersion = -1;
         _scene3DShaderLastAnimatedRenderTimestamp = 0;
         _scene3DShaderLastStatusUpdateTimestamp = 0;
-        _scene3DShaderLastSignature = 0;
+        Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
         _scene3DShaderLastRenderedCount = 0;
     }
 
@@ -255,9 +322,57 @@ public partial class MainWindow
             return;
         }
 
-        Logger.Warning($"Scene shader view device initialization failed: {reason}");
+        LogScene3DShaderWarningOnce("device-init", reason, $"Scene shader view device initialization failed: {reason}");
         StopScene3DShaderView();
         ViewModel.Scene3DPreview.ShaderViewStatusText = "Real shaders unavailable: GPU shader backend could not be initialized.";
+    }
+
+    private void LogScene3DShaderWarningOnce(string key, string reason, string message)
+    {
+        if (!_scene3DShaderLoggedWarnings.TryAdd((key ?? string.Empty, reason ?? string.Empty), 0))
+        {
+            return;
+        }
+
+        if (Interlocked.Increment(ref _scene3DShaderEmittedWarningCount) <= Scene3DShaderMaxLoggedWarningsPerSession)
+        {
+            Logger.Warning(message);
+        }
+    }
+
+    private Scene3DShaderDrawStateSnapshot GetOrBuildScene3DShaderDrawStateSnapshot()
+    {
+        if (!_scene3DShaderDrawStateDirty)
+        {
+            return _scene3DShaderDrawStateSnapshot;
+        }
+
+        var readyMaterials = new HashSet<int>();
+        foreach (var kvp in _scene3DShaderMaterialStates)
+        {
+            if (kvp.Value == Scene3DShaderAssetState.Ready)
+            {
+                readyMaterials.Add(kvp.Key);
+            }
+        }
+
+        var readyMeshes = new HashSet<int>();
+        foreach (var kvp in _scene3DShaderMeshStates)
+        {
+            if (kvp.Value == Scene3DShaderAssetState.Ready)
+            {
+                readyMeshes.Add(kvp.Key);
+            }
+        }
+
+        _scene3DShaderDrawStateSnapshot = new Scene3DShaderDrawStateSnapshot(
+            readyMaterials,
+            new HashSet<int>(_scene3DShaderAnimatedMaterials),
+            readyMeshes,
+            new HashSet<int>(_scene3DShaderUploadedSessionMeshKeys),
+            new HashSet<int>(_scene3DShaderUploadedAnimatedMeshKeys));
+        _scene3DShaderDrawStateDirty = false;
+        return _scene3DShaderDrawStateSnapshot;
     }
 
     private void TickScene3DShaderView()
@@ -272,10 +387,22 @@ public partial class MainWindow
             return;
         }
 
-        long dirtyVersion = GLPreviewControl.SceneShaderDirtyVersion;
         bool cameraMoving = GLPreviewControl.IsSceneCameraMoving;
-        bool needsSettledFrame = (_scene3DShaderLastFrameWasInteractive || _scene3DShaderLastScheduledWasInteractive) && !cameraMoving;
-        bool needsAnimatedRefresh = _scene3DShaderHasAnimatedVisibleDraws
+        if (cameraMoving)
+        {
+            // Never schedule interactive D3D11 frames or contend UI/GL capture locks while flying/dragging;
+            // schedule ONE crisp settled render immediately after SceneCameraSettleDelayMs elapses.
+            _scene3DShaderNeedsSettledFrame = true;
+            if (_scene3DShaderSnapshot != null && _scene3DShaderWorker != null)
+            {
+                return;
+            }
+        }
+
+        long dirtyVersion = GLPreviewControl.SceneShaderDirtyVersion;
+        bool needsSettledFrame = _scene3DShaderNeedsSettledFrame && !cameraMoving;
+        bool needsAnimatedRefresh = !cameraMoving
+            && _scene3DShaderHasAnimatedVisibleDraws
             && ElapsedMillisecondsSince(_scene3DShaderLastAnimatedRenderTimestamp) >= Scene3DShaderAnimatedIdleIntervalMs;
         bool needsMorePrep = _scene3DShaderHasMoreToPrepare && !_scene3DShaderPreparing;
 
@@ -297,90 +424,38 @@ public partial class MainWindow
         }
 
         var worker = _scene3DShaderWorker;
-        if (worker == null || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot))
+        if (worker == null || _scene3DShaderAssetSession == null || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot))
         {
             ResetWorkerForNewSnapshot(request.Snapshot);
             worker = _scene3DShaderWorker!;
         }
 
+        var session = _scene3DShaderAssetSession!;
         _scene3DShaderLastCapturedDirtyVersion = dirtyVersion;
         var prepToken = _scene3DShaderPrepCts?.Token ?? CancellationToken.None;
         int generation = _scene3DShaderGeneration;
 
         if (!_scene3DShaderPreparing)
         {
-            TryStartNextScene3DShaderPrepWave(worker, request, generation, prepToken);
+            TryStartNextScene3DShaderPrepWave(worker, session, request, generation, prepToken);
         }
 
         SyncDynamicScene3DShaderMeshes(worker, request, generation, prepToken);
 
-        var draws = new List<Scene3DShaderDraw>(request.Items.Count);
-        var hash = new HashCode();
-        hash.Add(request.ViewRightHanded);
-        hash.Add(request.ProjectionOpenGl);
-        hash.Add(request.PixelWidth);
-        hash.Add(request.PixelHeight);
-        hash.Add(request.OverrideVersion);
-        hash.Add(request.IsInteractiveQuality);
-        bool hasAnimatedDraw = false;
-
-        foreach (var visible in request.Items)
+        // Defer D3D11 frame rendering while the camera is actively moving or still in interactive settle window.
+        if (cameraMoving || request.IsInteractiveQuality)
         {
-            var item = visible.Item;
-            if (request.LiveEditedItemIndices != null && request.LiveEditedItemIndices.Contains(item.Index))
-            {
-                continue;
-            }
-
-            if (!TryGetScene3DShaderMaterialKey(item, out int materialKey)
-                || _scene3DShaderMaterialStates.GetValueOrDefault(materialKey) != Scene3DShaderAssetState.Ready)
-            {
-                continue;
-            }
-
-            int meshKey;
-            if (_scene3DShaderUploadedAnimatedMeshKeys.Contains(item.Index))
-            {
-                meshKey = AnimatedShaderMeshKey(item.Index);
-            }
-            else if (_scene3DShaderUploadedSessionMeshKeys.Contains(item.MeshIndex))
-            {
-                meshKey = SessionShaderMeshKey(item.MeshIndex);
-            }
-            else if (_scene3DShaderMeshStates.GetValueOrDefault(item.MeshIndex) == Scene3DShaderAssetState.Ready)
-            {
-                meshKey = item.MeshIndex;
-            }
-            else
-            {
-                continue;
-            }
-
-            draws.Add(new Scene3DShaderDraw(
-                item.Index,
-                materialKey,
-                meshKey,
-                Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(visible.WorldRightHanded),
-                visible.ViewDepth));
-            hash.Add(item.Index);
-            hash.Add(materialKey);
-            hash.Add(meshKey);
-            hash.Add(visible.WorldRightHanded);
-            if (_scene3DShaderAnimatedMaterials.Contains(materialKey))
-            {
-                hasAnimatedDraw = true;
-            }
+            _scene3DShaderNeedsSettledFrame = true;
+            return;
         }
 
-        _scene3DShaderHasAnimatedVisibleDraws = hasAnimatedDraw;
-        int signature = hash.ToHashCode();
-
-        if (draws.Count == 0)
+        var drawState = GetOrBuildScene3DShaderDrawStateSnapshot();
+        if (!drawState.HasAnyRenderablePair || request.Items.Count == 0)
         {
-            _scene3DShaderLastSignature = signature;
+            Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
             _scene3DShaderAssetsChanged = false;
-            _scene3DShaderLastFrameWasInteractive = false;
-            _scene3DShaderLastScheduledWasInteractive = false;
+            _scene3DShaderNeedsSettledFrame = false;
+            _scene3DShaderHasAnimatedVisibleDraws = false;
             if (_scene3DShaderLastRenderedCount != 0)
             {
                 GLPreviewControl.SetScene3DShaderFrame(null);
@@ -389,36 +464,25 @@ public partial class MainWindow
             return;
         }
 
-        bool signatureChanged = signature != _scene3DShaderLastSignature;
-        bool shouldRender = signatureChanged
-            || _scene3DShaderAssetsChanged
-            || needsSettledFrame
-            || (hasAnimatedDraw && ElapsedMillisecondsSince(_scene3DShaderLastAnimatedRenderTimestamp) >= Scene3DShaderAnimatedIdleIntervalMs);
-        if (!shouldRender)
-        {
-            return;
-        }
-
-        _scene3DShaderLastSignature = signature;
+        bool forceRender = _scene3DShaderAssetsChanged || needsSettledFrame || needsAnimatedRefresh;
         _scene3DShaderAssetsChanged = false;
-        _scene3DShaderLastScheduledWasInteractive = request.IsInteractiveQuality;
-        if (hasAnimatedDraw)
+        _scene3DShaderNeedsSettledFrame = false;
+        if (needsAnimatedRefresh)
         {
             _scene3DShaderLastAnimatedRenderTimestamp = Stopwatch.GetTimestamp();
         }
 
         long renderSequence = ++_scene3DShaderRenderSequence;
-        bool isInteractiveFrame = request.IsInteractiveQuality;
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
-            request.ViewRightHanded,
-            request.ProjectionOpenGl,
-            request.EyeRightHanded);
         float time = (float)_scene3DShaderClock.Elapsed.TotalSeconds;
-        int pixelWidth = request.PixelWidth;
-        int pixelHeight = request.PixelHeight;
 
         worker.ScheduleRender(
-                (renderer, renderToken) => renderer.Render(draws, view, projection, eye, pixelWidth, pixelHeight, time, renderToken),
+                (renderer, renderToken) => BuildAndRenderScene3DShaderFrame(
+                    renderer,
+                    request,
+                    drawState,
+                    forceRender,
+                    time,
+                    renderToken),
                 prepToken)
             .ContinueWith(task =>
             {
@@ -438,20 +502,34 @@ public partial class MainWindow
 
                     if (task.IsCompletedSuccessfully)
                     {
+                        var outcome = task.Result;
+                        _scene3DShaderHasAnimatedVisibleDraws = outcome.HasAnimatedDraw;
+                        if (outcome.HasAnimatedDraw && !outcome.Skipped)
+                        {
+                            _scene3DShaderLastAnimatedRenderTimestamp = Stopwatch.GetTimestamp();
+                        }
+
+                        if (outcome.Skipped)
+                        {
+                            return;
+                        }
+
                         if (renderSequence < _scene3DShaderLastAppliedRenderSequence)
                         {
                             return;
                         }
 
-                        _scene3DShaderLastAppliedRenderSequence = renderSequence;
-                        _scene3DShaderLastFrameWasInteractive = isInteractiveFrame;
-                        if (!isInteractiveFrame)
+                        // If the user resumed moving the camera while this settled frame was rendering,
+                        // skip uploading the stale pose and wait for the next settle point.
+                        if (GLPreviewControl?.IsSceneCameraMoving == true)
                         {
-                            _scene3DShaderLastScheduledWasInteractive = false;
+                            _scene3DShaderNeedsSettledFrame = true;
+                            return;
                         }
 
-                        GLPreviewControl?.SetScene3DShaderFrame(task.Result);
-                        UpdateScene3DShaderStatus(task.Result?.RenderedItemIndices.Count ?? 0, force: false);
+                        _scene3DShaderLastAppliedRenderSequence = renderSequence;
+                        GLPreviewControl?.SetScene3DShaderFrame(outcome.Frame);
+                        UpdateScene3DShaderStatus(outcome.Frame?.RenderedItemIndices.Count ?? 0, force: false);
                     }
                     else if (task.Exception != null)
                     {
@@ -467,11 +545,105 @@ public partial class MainWindow
                         }
                         else
                         {
-                            Logger.Warning($"Scene shader view frame skipped after transient error: {baseEx.Message}");
+                            LogScene3DShaderWarningOnce(
+                                "render-transient",
+                                baseEx.Message,
+                                $"Scene shader view frame skipped after transient error: {baseEx.Message}");
                         }
                     }
-                });
+                }, DispatcherPriority.Background);
             }, TaskScheduler.Default);
+    }
+
+    private Scene3DShaderRenderOutcome BuildAndRenderScene3DShaderFrame(
+        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
+        Scene3DShaderViewRequest request,
+        Scene3DShaderDrawStateSnapshot drawState,
+        bool forceRender,
+        float time,
+        CancellationToken renderToken)
+    {
+        renderToken.ThrowIfCancellationRequested();
+
+        var items = request.Items;
+        var draws = new List<Scene3DShaderDraw>(items.Count);
+        var hash = new HashCode();
+        hash.Add(request.ViewRightHanded);
+        hash.Add(request.ProjectionOpenGl);
+        hash.Add(request.PixelWidth);
+        hash.Add(request.PixelHeight);
+        hash.Add(request.OverrideVersion);
+        bool hasAnimatedDraw = false;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var visible = items[i];
+            var item = visible.Item;
+            if (request.LiveEditedItemIndices != null && request.LiveEditedItemIndices.Contains(item.Index))
+            {
+                continue;
+            }
+
+            if (!TryGetScene3DShaderMaterialKey(item, out int materialKey)
+                || !drawState.ReadyMaterials.Contains(materialKey))
+            {
+                continue;
+            }
+
+            int meshKey;
+            if (drawState.UploadedAnimatedMeshes.Contains(item.Index))
+            {
+                meshKey = AnimatedShaderMeshKey(item.Index);
+            }
+            else if (drawState.UploadedSessionMeshes.Contains(item.MeshIndex))
+            {
+                meshKey = SessionShaderMeshKey(item.MeshIndex);
+            }
+            else if (drawState.ReadyMeshes.Contains(item.MeshIndex))
+            {
+                meshKey = item.MeshIndex;
+            }
+            else
+            {
+                continue;
+            }
+
+            draws.Add(new Scene3DShaderDraw(
+                item.Index,
+                materialKey,
+                meshKey,
+                Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(visible.WorldRightHanded),
+                visible.ViewDepth));
+            hash.Add(item.Index);
+            hash.Add(materialKey);
+            hash.Add(meshKey);
+            hash.Add(visible.WorldRightHanded);
+            if (drawState.AnimatedMaterials.Contains(materialKey))
+            {
+                hasAnimatedDraw = true;
+            }
+        }
+
+        int signature = hash.ToHashCode();
+        if (draws.Count == 0)
+        {
+            Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
+            return new Scene3DShaderRenderOutcome(Skipped: false, Frame: null, HasAnimatedDraw: false, Signature: signature);
+        }
+
+        if (!forceRender && signature == Volatile.Read(ref _scene3DShaderLastRenderedSignature))
+        {
+            return new Scene3DShaderRenderOutcome(Skipped: true, Frame: null, HasAnimatedDraw: hasAnimatedDraw, Signature: signature);
+        }
+
+        renderToken.ThrowIfCancellationRequested();
+        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            request.ViewRightHanded,
+            request.ProjectionOpenGl,
+            request.EyeRightHanded);
+        var frame = renderer.Render(draws, view, projection, eye, request.PixelWidth, request.PixelHeight, time, renderToken);
+        Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
+        return new Scene3DShaderRenderOutcome(Skipped: false, Frame: frame, HasAnimatedDraw: hasAnimatedDraw, Signature: signature);
     }
 
     private void ResetWorkerForNewSnapshot(Scene3DPreviewSnapshot snapshot)
@@ -486,169 +658,248 @@ public partial class MainWindow
         }
 
         var oldWorker = _scene3DShaderWorker;
+        var oldSession = _scene3DShaderAssetSession;
         if (oldWorker != null)
         {
             oldWorker.ClearPendingWork();
+        }
+
+        if (oldWorker != null || oldSession != null)
+        {
             _ = Task.Run(() =>
             {
-                try { oldWorker.Dispose(); } catch { }
+                if (oldWorker != null)
+                {
+                    try { oldWorker.Dispose(); } catch { }
+                }
+                if (oldSession != null)
+                {
+                    try { oldSession.Dispose(); } catch { }
+                }
             });
         }
 
         ClearScene3DShaderSceneState();
         _scene3DShaderWorker = new Scene3DShaderViewWorker(CreateScene3DShaderRenderer);
+        _scene3DShaderAssetSession = new Scene3DShaderAssetSession(assetsManager, ResolveSceneDependencyDiskPath);
         _scene3DShaderSnapshot = snapshot;
         GLPreviewControl?.SetScene3DShaderFrame(null);
     }
 
     private void TryStartNextScene3DShaderPrepWave(
         Scene3DShaderViewWorker worker,
+        Scene3DShaderAssetSession session,
         Scene3DShaderViewRequest request,
         int generation,
         CancellationToken prepToken)
     {
-        var waveMaterials = new List<Scene3DShaderMaterialPrepWork>(Scene3DShaderPrepWaveLimit);
-        var waveMaterialKeys = new HashSet<int>();
-        var waveMeshes = new List<Scene3DShaderMeshPrepWork>(Scene3DShaderPrepWaveLimit);
-        var waveMeshIndexToSlot = new Dictionary<int, int>();
-        bool hasMoreAfterWave = false;
-
-        foreach (var visible in request.Items.OrderBy(static v => v.ViewDepth))
+        if (request.Items.Count == 0)
         {
-            var item = visible.Item;
-            bool hasMatKey = TryGetScene3DShaderMaterialKey(item, out int materialKey);
-            bool materialUnseen = hasMatKey && !_scene3DShaderMaterialStates.ContainsKey(materialKey) && !waveMaterialKeys.Contains(materialKey);
-
-            if (materialUnseen)
-            {
-                if (waveMaterials.Count < Scene3DShaderPrepWaveLimit)
-                {
-                    waveMaterialKeys.Add(materialKey);
-                    waveMaterials.Add(new Scene3DShaderMaterialPrepWork(materialKey, item));
-                }
-                else
-                {
-                    hasMoreAfterWave = true;
-                }
-            }
-
-            bool materialAlreadyReady = hasMatKey && _scene3DShaderMaterialStates.GetValueOrDefault(materialKey) == Scene3DShaderAssetState.Ready;
-            bool materialInWave = hasMatKey && waveMaterialKeys.Contains(materialKey);
-
-            if ((materialAlreadyReady || materialInWave)
-                && (uint)item.MeshIndex < (uint)request.Snapshot.UniqueMeshes.Count
-                && !_scene3DShaderMeshStates.ContainsKey(item.MeshIndex))
-            {
-                if (waveMeshIndexToSlot.TryGetValue(item.MeshIndex, out int existingSlot))
-                {
-                    var existingWork = waveMeshes[existingSlot];
-                    if (materialAlreadyReady && !existingWork.HasAlreadyReadyMaterial)
-                    {
-                        waveMeshes[existingSlot] = existingWork with { HasAlreadyReadyMaterial = true };
-                    }
-                    else if (materialInWave && !existingWork.HasAlreadyReadyMaterial)
-                    {
-                        existingWork.WaveMaterialKeys?.Add(materialKey);
-                    }
-                }
-                else if (waveMeshes.Count < Scene3DShaderPrepWaveLimit)
-                {
-                    var fallbackPayload = request.Snapshot.UniqueMeshes[item.MeshIndex].PreparedGeometry;
-                    HashSet<int>? depKeys = materialAlreadyReady ? null : new HashSet<int> { materialKey };
-                    waveMeshIndexToSlot[item.MeshIndex] = waveMeshes.Count;
-                    waveMeshes.Add(new Scene3DShaderMeshPrepWork(item.MeshIndex, item.Name, fallbackPayload, materialAlreadyReady, depKeys));
-                }
-                else
-                {
-                    hasMoreAfterWave = true;
-                }
-            }
-
-            if (hasMoreAfterWave
-                && waveMaterials.Count >= Scene3DShaderPrepWaveLimit
-                && waveMeshes.Count >= Scene3DShaderPrepWaveLimit)
-            {
-                break;
-            }
-        }
-
-        _scene3DShaderHasMoreToPrepare = hasMoreAfterWave;
-        if (waveMaterials.Count == 0 && waveMeshes.Count == 0)
-        {
+            _scene3DShaderHasMoreToPrepare = false;
             return;
         }
 
-        for (int i = 0; i < waveMaterials.Count; i++)
+        // Snapshot only the small known-state key sets on the UI thread; perform depth sorting,
+        // wave slicing, and source-bundle grouping completely off the UI thread.
+        var knownMaterialKeys = new HashSet<int>(_scene3DShaderMaterialStates.Keys);
+        var readyMaterialKeys = new HashSet<int>();
+        foreach (var kvp in _scene3DShaderMaterialStates)
         {
-            _scene3DShaderMaterialStates[waveMaterials[i].MaterialKey] = Scene3DShaderAssetState.Pending;
+            if (kvp.Value == Scene3DShaderAssetState.Ready)
+            {
+                readyMaterialKeys.Add(kvp.Key);
+            }
         }
-
-        for (int i = 0; i < waveMeshes.Count; i++)
-        {
-            _scene3DShaderMeshStates[waveMeshes[i].MeshIndex] = Scene3DShaderAssetState.Pending;
-        }
+        var knownMeshIndices = new HashSet<int>(_scene3DShaderMeshStates.Keys);
 
         _scene3DShaderPreparing = true;
         UpdateScene3DShaderStatus(_scene3DShaderLastRenderedCount, force: false);
-        _ = RunScene3DShaderPrepWaveAsync(worker, request.Snapshot, waveMaterials, waveMeshes, generation, prepToken);
+        _ = RunScene3DShaderPrepWaveAsync(
+            worker,
+            session,
+            request.Snapshot,
+            request.Items,
+            knownMaterialKeys,
+            readyMaterialKeys,
+            knownMeshIndices,
+            generation,
+            prepToken);
     }
 
     private async Task RunScene3DShaderPrepWaveAsync(
         Scene3DShaderViewWorker worker,
+        Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
-        List<Scene3DShaderMaterialPrepWork> waveMaterials,
-        List<Scene3DShaderMeshPrepWork> waveMeshes,
+        IReadOnlyList<Scene3DShaderViewItem> visibleItems,
+        HashSet<int> knownMaterialKeys,
+        HashSet<int> readyMaterialKeys,
+        HashSet<int> knownMeshIndices,
         int generation,
         CancellationToken prepToken)
     {
-        var materialOutcomes = new Scene3DShaderMaterialPrepOutcome[waveMaterials.Count];
-        var meshOutcomes = new Scene3DShaderMeshPrepOutcome[waveMeshes.Count];
+        Scene3DShaderMaterialPrepOutcome[] materialOutcomes = Array.Empty<Scene3DShaderMaterialPrepOutcome>();
+        Scene3DShaderMeshPrepOutcome[] meshOutcomes = Array.Empty<Scene3DShaderMeshPrepOutcome>();
+        bool hasMoreAfterWave = false;
         string? fatalDeviceError = null;
 
         try
         {
             await Task.Run(async () =>
             {
-                using var session = new Scene3DShaderAssetSession(assetsManager, ResolveSceneDependencyDiskPath);
+                prepToken.ThrowIfCancellationRequested();
+
+                // 1. Sort visible items by ViewDepth off the UI thread so closest objects load first.
+                var sortedVisible = new Scene3DShaderViewItem[visibleItems.Count];
+                for (int i = 0; i < visibleItems.Count; i++)
+                {
+                    sortedVisible[i] = visibleItems[i];
+                }
+                Array.Sort(sortedVisible, static (a, b) => a.ViewDepth.CompareTo(b.ViewDepth));
+
+                var waveMaterials = new List<Scene3DShaderMaterialPrepWork>(Scene3DShaderPrepWaveLimit);
+                var waveMaterialKeys = new HashSet<int>();
+                var waveMeshes = new List<Scene3DShaderMeshPrepWork>(Scene3DShaderPrepWaveLimit);
+                var waveMeshIndexToSlot = new Dictionary<int, int>();
+
+                for (int i = 0; i < sortedVisible.Length; i++)
+                {
+                    var item = sortedVisible[i].Item;
+                    bool hasMatKey = TryGetScene3DShaderMaterialKey(item, out int materialKey);
+                    bool materialUnseen = hasMatKey && !knownMaterialKeys.Contains(materialKey) && !waveMaterialKeys.Contains(materialKey);
+
+                    if (materialUnseen)
+                    {
+                        if (waveMaterials.Count < Scene3DShaderPrepWaveLimit)
+                        {
+                            waveMaterialKeys.Add(materialKey);
+                            waveMaterials.Add(new Scene3DShaderMaterialPrepWork(materialKey, item));
+                        }
+                        else
+                        {
+                            hasMoreAfterWave = true;
+                        }
+                    }
+
+                    bool materialAlreadyReady = hasMatKey && readyMaterialKeys.Contains(materialKey);
+                    bool materialInWave = hasMatKey && waveMaterialKeys.Contains(materialKey);
+
+                    if ((materialAlreadyReady || materialInWave)
+                        && (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
+                        && !knownMeshIndices.Contains(item.MeshIndex))
+                    {
+                        if (waveMeshIndexToSlot.TryGetValue(item.MeshIndex, out int existingSlot))
+                        {
+                            var existingWork = waveMeshes[existingSlot];
+                            if (materialAlreadyReady && !existingWork.HasAlreadyReadyMaterial)
+                            {
+                                waveMeshes[existingSlot] = existingWork with { HasAlreadyReadyMaterial = true };
+                            }
+                            else if (materialInWave && !existingWork.HasAlreadyReadyMaterial)
+                            {
+                                existingWork.WaveMaterialKeys?.Add(materialKey);
+                            }
+                        }
+                        else if (waveMeshes.Count < Scene3DShaderPrepWaveLimit)
+                        {
+                            var uniqueMesh = snapshot.UniqueMeshes[item.MeshIndex];
+                            HashSet<int>? depKeys = materialAlreadyReady ? null : new HashSet<int> { materialKey };
+                            waveMeshIndexToSlot[item.MeshIndex] = waveMeshes.Count;
+                            waveMeshes.Add(new Scene3DShaderMeshPrepWork(
+                                item.MeshIndex,
+                                item.Name,
+                                uniqueMesh.MeshSourceFileName,
+                                uniqueMesh.PreparedGeometry,
+                                materialAlreadyReady,
+                                depKeys));
+                        }
+                        else
+                        {
+                            hasMoreAfterWave = true;
+                        }
+                    }
+
+                    if (hasMoreAfterWave
+                        && waveMaterials.Count >= Scene3DShaderPrepWaveLimit
+                        && waveMeshes.Count >= Scene3DShaderPrepWaveLimit)
+                    {
+                        break;
+                    }
+                }
+
+                if (waveMaterials.Count == 0 && waveMeshes.Count == 0)
+                {
+                    return;
+                }
+
+                materialOutcomes = new Scene3DShaderMaterialPrepOutcome[waveMaterials.Count];
+                meshOutcomes = new Scene3DShaderMeshPrepOutcome[waveMeshes.Count];
+
                 using var gate = new SemaphoreSlim(Scene3DShaderMaxPrepConcurrency);
                 var cache = ShaderPreviewSceneCache.Shared;
 
-                var materialTasks = new Task[waveMaterials.Count];
+                // 2. Group material prep work by resolved source bundle path so each Addressables bundle
+                // is opened and indexed ONCE across all items sharing that bundle.
+                var indexedMaterials = new (int Index, Scene3DShaderMaterialPrepWork Work)[waveMaterials.Count];
                 for (int i = 0; i < waveMaterials.Count; i++)
                 {
-                    int idx = i;
-                    var work = waveMaterials[idx];
-                    materialTasks[idx] = Task.Run(async () =>
+                    indexedMaterials[i] = (i, waveMaterials[i]);
+                }
+
+                var materialBundleGroups = Scene3DShaderAssetSession.GroupWorkByBundle(
+                    indexedMaterials,
+                    entry => ResolveMaterialWaveBundleKey(session, entry.Work.Item));
+
+                var materialGroupTasks = new Task[materialBundleGroups.Count];
+                for (int g = 0; g < materialBundleGroups.Count; g++)
+                {
+                    var group = materialBundleGroups[g];
+                    materialGroupTasks[g] = Task.Run(async () =>
                     {
                         await gate.WaitAsync(prepToken).ConfigureAwait(false);
                         try
                         {
-                            prepToken.ThrowIfCancellationRequested();
-                            var prepared = session.TryPrepareMaterial(snapshot, work.Item, cache, prepToken);
-                            if (prepared == null)
+                            for (int i = 0; i < group.Count; i++)
                             {
-                                materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
-                                return;
-                            }
+                                prepToken.ThrowIfCancellationRequested();
+                                if (Volatile.Read(ref fatalDeviceError) != null)
+                                {
+                                    return;
+                                }
 
-                            await worker.EnqueueUploadAsync(
-                                renderer => renderer.AddMaterial(work.MaterialKey, prepared.Scene),
-                                prepToken).ConfigureAwait(false);
-                            materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Ready, prepared.IsAnimated);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                        {
-                            Volatile.Write(ref fatalDeviceError, ex.Message);
-                            materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Warning($"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
-                            materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
+                                var (idx, work) = group[i];
+                                try
+                                {
+                                    var prepared = session.TryPrepareMaterial(snapshot, work.Item, cache, prepToken);
+                                    if (prepared == null)
+                                    {
+                                        materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
+                                        continue;
+                                    }
+
+                                    await worker.EnqueueUploadAsync(
+                                        renderer => renderer.AddMaterial(work.MaterialKey, prepared.Scene),
+                                        prepToken).ConfigureAwait(false);
+                                    materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Ready, prepared.IsAnimated);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                                {
+                                    Volatile.Write(ref fatalDeviceError, ex.Message);
+                                    materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
+                                    return;
+                                }
+                                catch (Exception ex)
+                                {
+                                    LogScene3DShaderWarningOnce(
+                                        $"mat:{work.MaterialKey}",
+                                        ex.Message,
+                                        $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
+                                    materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
+                                }
+                            }
                         }
                         finally
                         {
@@ -657,9 +908,9 @@ public partial class MainWindow
                     }, prepToken);
                 }
 
-                if (materialTasks.Length > 0)
+                if (materialGroupTasks.Length > 0)
                 {
-                    await Task.WhenAll(materialTasks).ConfigureAwait(false);
+                    await Task.WhenAll(materialGroupTasks).ConfigureAwait(false);
                 }
 
                 if (Volatile.Read(ref fatalDeviceError) != null)
@@ -676,62 +927,93 @@ public partial class MainWindow
                     }
                 }
 
-                var meshTasks = new List<Task>(waveMeshes.Count);
+                // 3. Filter and group mesh prep work by MeshSourceFileName bundle path so each mesh bundle
+                // is opened ONCE across all submesh slices in the wave.
+                var eligibleMeshes = new List<(int Index, Scene3DShaderMeshPrepWork Work)>(waveMeshes.Count);
                 for (int i = 0; i < waveMeshes.Count; i++)
                 {
-                    int idx = i;
-                    var work = waveMeshes[idx];
+                    var work = waveMeshes[i];
                     bool hasReadyMaterial = work.HasAlreadyReadyMaterial
                         || (work.WaveMaterialKeys != null && work.WaveMaterialKeys.Overlaps(readyWaveMaterials));
                     if (!hasReadyMaterial)
                     {
-                        meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Pending, Skipped: true);
+                        meshOutcomes[i] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Pending, Skipped: true);
                         continue;
                     }
 
-                    meshTasks.Add(Task.Run(async () =>
+                    eligibleMeshes.Add((i, work));
+                }
+
+                var meshBundleGroups = Scene3DShaderAssetSession.GroupWorkByBundle(
+                    eligibleMeshes,
+                    entry => ResolveMeshWaveBundleKey(session, entry.Work.MeshSourceFileName));
+
+                var meshGroupTasks = new Task[meshBundleGroups.Count];
+                for (int g = 0; g < meshBundleGroups.Count; g++)
+                {
+                    var group = meshBundleGroups[g];
+                    meshGroupTasks[g] = Task.Run(async () =>
                     {
                         await gate.WaitAsync(prepToken).ConfigureAwait(false);
                         try
                         {
-                            prepToken.ThrowIfCancellationRequested();
-                            var preparedMesh = session.TryPrepareMesh(snapshot, work.MeshIndex, work.FallbackPayload, prepToken);
-                            if (preparedMesh == null)
+                            for (int i = 0; i < group.Count; i++)
                             {
-                                meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Unsupported);
-                                return;
-                            }
+                                prepToken.ThrowIfCancellationRequested();
+                                if (Volatile.Read(ref fatalDeviceError) != null)
+                                {
+                                    return;
+                                }
 
-                            await worker.EnqueueUploadAsync(
-                                renderer => renderer.AddMesh(work.MeshIndex, preparedMesh.Vertices, preparedMesh.Indices),
-                                prepToken).ConfigureAwait(false);
-                            meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Ready);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                        {
-                            Volatile.Write(ref fatalDeviceError, ex.Message);
-                            meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Unsupported);
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Warning($"Real shader mesh unavailable for '{work.ItemName}': {ex.Message}");
-                            meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Unsupported);
+                                var (idx, work) = group[i];
+                                try
+                                {
+                                    var preparedMesh = session.TryPrepareMesh(snapshot, work.MeshIndex, work.FallbackPayload, prepToken);
+                                    if (preparedMesh == null)
+                                    {
+                                        meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Unsupported);
+                                        continue;
+                                    }
+
+                                    await worker.EnqueueUploadAsync(
+                                        renderer => renderer.AddMesh(work.MeshIndex, preparedMesh.Vertices, preparedMesh.Indices),
+                                        prepToken).ConfigureAwait(false);
+                                    meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Ready);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                                {
+                                    Volatile.Write(ref fatalDeviceError, ex.Message);
+                                    meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Unsupported);
+                                    return;
+                                }
+                                catch (Exception ex)
+                                {
+                                    LogScene3DShaderWarningOnce(
+                                        $"mesh:{work.MeshIndex}",
+                                        ex.Message,
+                                        $"Real shader mesh unavailable for '{work.ItemName}': {ex.Message}");
+                                    meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderAssetState.Unsupported);
+                                }
+                            }
                         }
                         finally
                         {
                             gate.Release();
                         }
-                    }, prepToken));
+                    }, prepToken);
                 }
 
-                if (meshTasks.Count > 0)
+                if (meshGroupTasks.Length > 0)
                 {
-                    await Task.WhenAll(meshTasks).ConfigureAwait(false);
+                    await Task.WhenAll(meshGroupTasks).ConfigureAwait(false);
                 }
+
+                // Keep the persistent session LRU strictly bounded between waves while retaining the hottest bundles.
+                session.TrimToCapacity();
             }, prepToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -744,10 +1026,14 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Real shader wave preparation encountered an error: {ex.Message}");
+            LogScene3DShaderWarningOnce(
+                "prep-wave",
+                ex.Message,
+                $"Real shader wave preparation encountered an error: {ex.Message}");
         }
 
         string? capturedFatal = Volatile.Read(ref fatalDeviceError);
+        bool capturedHasMore = hasMoreAfterWave;
         Dispatcher.UIThread.Post(() =>
         {
             if (generation != _scene3DShaderGeneration || IsWindowClosingOrClosed)
@@ -756,6 +1042,7 @@ public partial class MainWindow
             }
 
             _scene3DShaderPreparing = false;
+            _scene3DShaderHasMoreToPrepare = capturedHasMore;
             if (capturedFatal != null)
             {
                 HandleFatalScene3DShaderDeviceFailure(generation, capturedFatal);
@@ -763,6 +1050,7 @@ public partial class MainWindow
             }
 
             bool anyReady = false;
+            bool stateChanged = false;
             for (int i = 0; i < materialOutcomes.Length; i++)
             {
                 var outcome = materialOutcomes[i];
@@ -772,6 +1060,7 @@ public partial class MainWindow
                 }
 
                 _scene3DShaderMaterialStates[outcome.MaterialKey] = outcome.State;
+                stateChanged = true;
                 if (outcome.State == Scene3DShaderAssetState.Ready && outcome.IsAnimated)
                 {
                     _scene3DShaderAnimatedMaterials.Add(outcome.MaterialKey);
@@ -792,7 +1081,6 @@ public partial class MainWindow
                 var outcome = meshOutcomes[i];
                 if (outcome.Skipped)
                 {
-                    _scene3DShaderMeshStates.Remove(outcome.MeshIndex);
                     continue;
                 }
 
@@ -802,10 +1090,16 @@ public partial class MainWindow
                 }
 
                 _scene3DShaderMeshStates[outcome.MeshIndex] = outcome.State;
+                stateChanged = true;
                 if (outcome.State == Scene3DShaderAssetState.Ready)
                 {
                     anyReady = true;
                 }
+            }
+
+            if (stateChanged)
+            {
+                _scene3DShaderDrawStateDirty = true;
             }
 
             _scene3DShaderAssetsChanged |= anyReady;
@@ -815,7 +1109,30 @@ public partial class MainWindow
             {
                 TickScene3DShaderView();
             }
-        });
+        }, DispatcherPriority.Background);
+    }
+
+    private static string ResolveMaterialWaveBundleKey(Scene3DShaderAssetSession session, Scene3DRenderItem item)
+    {
+        string? primary = !string.IsNullOrWhiteSpace(item.MaterialSourceFileName)
+            ? item.MaterialSourceFileName
+            : item.SourceFileName;
+        if (string.IsNullOrWhiteSpace(primary))
+        {
+            return string.Empty;
+        }
+
+        return session.ResolveDiskPathCached(primary) ?? primary;
+    }
+
+    private static string ResolveMeshWaveBundleKey(Scene3DShaderAssetSession session, string? meshSourceFileName)
+    {
+        if (string.IsNullOrWhiteSpace(meshSourceFileName))
+        {
+            return string.Empty;
+        }
+
+        return session.ResolveDiskPathCached(meshSourceFileName) ?? meshSourceFileName;
     }
 
     private bool IsDynamicMeshUploadCurrent(int meshKey, long expectedSeq) =>
@@ -848,6 +1165,7 @@ public partial class MainWindow
                 removals.Add((key, seq));
             }
 
+            _scene3DShaderDrawStateDirty = true;
             _scene3DShaderAssetsChanged = true;
             _ = worker.EnqueueUploadAsync(renderer =>
             {
@@ -939,7 +1257,10 @@ public partial class MainWindow
                     }
                     catch (Exception ex)
                     {
-                        Logger.Warning($"Real shader session mesh update skipped for mesh {meshIndex}: {ex.Message}");
+                        LogScene3DShaderWarningOnce(
+                            $"session-mesh:{meshIndex}",
+                            ex.Message,
+                            $"Real shader session mesh update skipped for mesh {meshIndex}: {ex.Message}");
                     }
                     finally
                     {
@@ -992,7 +1313,10 @@ public partial class MainWindow
                     }
                     catch (Exception ex)
                     {
-                        Logger.Warning($"Real shader animated mesh update skipped for item {itemIndex}: {ex.Message}");
+                        LogScene3DShaderWarningOnce(
+                            $"anim-mesh:{itemIndex}",
+                            ex.Message,
+                            $"Real shader animated mesh update skipped for item {itemIndex}: {ex.Message}");
                     }
                     finally
                     {
@@ -1040,9 +1364,10 @@ public partial class MainWindow
                     }
                 }
 
+                _scene3DShaderDrawStateDirty = true;
                 _scene3DShaderAssetsChanged = true;
                 TickScene3DShaderView();
-            });
+            }, DispatcherPriority.Background);
         }, prepToken);
     }
 
@@ -1130,15 +1455,15 @@ public partial class MainWindow
             return false;
         }
 
+        string materialFile = !string.IsNullOrWhiteSpace(item.MaterialSourceFileName)
+            ? item.MaterialSourceFileName
+            : item.SourceFileName;
         var editKey = item.MaterialPathId != 0
-            ? Scene3DEditKey.Create(item.MaterialSourceFileName, item.MaterialPathId)
+            ? Scene3DEditKey.Create(materialFile, item.MaterialPathId)
             : Scene3DEditKey.Create($"renderer:{item.SourceFileName}:{item.MeshIndex}", item.GameObjectPathId);
-        if (!_scene3DShaderMaterialKeys.TryGetValue(editKey, out key))
-        {
-            key = _scene3DShaderMaterialKeys.Count + 1;
-            _scene3DShaderMaterialKeys[editKey] = key;
-        }
-
+        key = _scene3DShaderMaterialKeys.GetOrAdd(
+            editKey,
+            _ => Interlocked.Increment(ref _scene3DShaderNextMaterialKey));
         return true;
     }
 

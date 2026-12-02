@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -13,32 +14,173 @@ internal sealed record PreparedScene3DShaderMaterial(ShaderPreviewScene Scene, b
 internal sealed record PreparedScene3DShaderMesh(ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices);
 
 /// <summary>
-/// Thread-safe, wave-scoped read-only asset loader for Scene 3D real shaders.
-/// Resolves materials, shaders, external textures, and meshes either read-only from already-loaded
-/// files in the main <see cref="AssetsManager"/> or from a disposable wave-local ephemeral
+/// Thread-safe, session-scoped read-only asset loader for Scene 3D real shaders with a bounded
+/// LRU cache of open bundles. Resolves materials (including Unity Material Variant chains),
+/// shaders, targeted cross-bundle textures, and meshes either read-only from already-loaded files
+/// in the main <see cref="AssetsManager"/> or from a persistent session-local ephemeral
 /// <see cref="AssetsManager"/> using lazy <see cref="UnityFsBlockStream"/> decompression.
-/// Never mutates the main <see cref="AssetsManager"/> collections, never retains bundles, and never
-/// triggers UI asset-list callbacks.
+/// Never mutates the main <see cref="AssetsManager"/> collections, never triggers UI asset-list
+/// callbacks, and never sweeps unrelated <c>m_Externals</c> bundles.
 /// </summary>
 internal sealed class Scene3DShaderAssetSession : IDisposable
 {
+    internal const int DefaultMaxOpenBundles = 24;
+    private const int MaxVariantParentDepth = 8;
+    private const int MaxShaderDependencyDepth = 4;
+    private const int MaxLoggedWarningsPerSession = 12;
+
+    private readonly record struct ResourceRegistration(BinaryReader Reader, string?[] Keys);
+
+    private sealed class CachedBundleEntry : IDisposable
+    {
+        public required string FullDiskPath { get; init; }
+        public List<SerializedFile> SerializedFiles { get; } = new(2);
+        public List<Stream> Streams { get; } = new(1);
+        public List<BinaryReader> ResourceReaders { get; } = new(2);
+        public List<ResourceRegistration> ResourceRegistrations { get; } = new(2);
+        public bool UsesWrapperManagerResources { get; set; }
+        public LinkedListNode<CachedBundleEntry>? LruNode { get; set; }
+
+        public void Dispose()
+        {
+            for (int i = 0; i < SerializedFiles.Count; i++)
+            {
+                var sf = SerializedFiles[i];
+                try
+                {
+                    sf.Objects?.Clear();
+                    sf.ObjectsDic?.Clear();
+                    sf.reader?.Close();
+                }
+                catch
+                {
+                    // Best-effort cleanup of ephemeral serialized file reader.
+                }
+            }
+
+            var closedReaders = new HashSet<BinaryReader>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < ResourceReaders.Count; i++)
+            {
+                var reader = ResourceReaders[i];
+                if (reader != null && closedReaders.Add(reader))
+                {
+                    try { reader.Close(); } catch { }
+                }
+            }
+
+            for (int i = 0; i < Streams.Count; i++)
+            {
+                try { Streams[i].Dispose(); } catch { }
+            }
+
+            SerializedFiles.Clear();
+            ResourceReaders.Clear();
+            ResourceRegistrations.Clear();
+            Streams.Clear();
+            LruNode = null;
+        }
+    }
+
     private readonly AssetsManager _mainAssetsManager;
     private readonly Func<string, string?> _resolveDiskPathByFileName;
-    private readonly object _ephemeralLock = new();
-    private readonly HashSet<string> _openedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _loadedDirectExternals = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, ManualResetEventSlim> _inFlightDirectExternals = new(StringComparer.OrdinalIgnoreCase);
-    private AssetsManager? _ephemeralManager;
-    private bool _disposed;
+    private readonly int _maxOpenBundles;
+    private readonly ReaderWriterLockSlim _evictionLock = new(LockRecursionPolicy.NoRecursion);
+    private readonly object _bundleTableLock = new();
+    private readonly Dictionary<string, CachedBundleEntry> _bundlesByDiskPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<CachedBundleEntry>> _bundlesByFileName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<CachedBundleEntry> _lruList = new();
+    private readonly Dictionary<string, ManualResetEventSlim> _inFlightOpens = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _failedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _diskPathCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<(string Key, string Reason), byte> _loggedWarnings = new();
+    private AssetsManager? _activeManager;
+    private int _openBundleCount;
+    private int _totalBundleOpenCount;
+    private int _totalEvictedBundleCount;
+    private int _emittedWarningCount;
+    private int _missingMaterialCount;
+    private int _missingShaderCount;
+    private int _unsupportedShaderCount;
+    private volatile bool _disposed;
 
     public Scene3DShaderAssetSession(
         AssetsManager mainAssetsManager,
         Func<string, string?> resolveDiskPathByFileName)
+        : this(mainAssetsManager, resolveDiskPathByFileName, DefaultMaxOpenBundles)
+    {
+    }
+
+    public Scene3DShaderAssetSession(
+        AssetsManager mainAssetsManager,
+        Func<string, string?> resolveDiskPathByFileName,
+        int maxOpenBundles)
     {
         ArgumentNullException.ThrowIfNull(mainAssetsManager);
         ArgumentNullException.ThrowIfNull(resolveDiskPathByFileName);
+        if (maxOpenBundles < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxOpenBundles), maxOpenBundles, "Max open bundles must be at least 1.");
+        }
+
         _mainAssetsManager = mainAssetsManager;
         _resolveDiskPathByFileName = resolveDiskPathByFileName;
+        _maxOpenBundles = maxOpenBundles;
+    }
+
+    internal int OpenBundleCount => Volatile.Read(ref _openBundleCount);
+    internal int TotalBundleOpenCount => Volatile.Read(ref _totalBundleOpenCount);
+    internal int TotalEvictedBundleCount => Volatile.Read(ref _totalEvictedBundleCount);
+    internal int UniqueWarningCount => _loggedWarnings.Count;
+    internal int MissingMaterialCount => Volatile.Read(ref _missingMaterialCount);
+    internal int MissingShaderCount => Volatile.Read(ref _missingShaderCount);
+    internal int UnsupportedShaderCount => Volatile.Read(ref _unsupportedShaderCount);
+
+    public string? ResolveDiskPathCached(string? serializedFileName)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(serializedFileName))
+        {
+            return null;
+        }
+
+        return ResolveDiskPathForSerializedFileName(serializedFileName);
+    }
+
+    public void TrimToCapacity()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        TryTrimLruToCapacity(blocking: true);
+    }
+
+    internal static List<List<T>> GroupWorkByBundle<T>(IReadOnlyList<T> items, Func<T, string?> bundleKeySelector)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(bundleKeySelector);
+
+        var groups = new List<List<T>>();
+        if (items.Count == 0)
+        {
+            return groups;
+        }
+
+        var groupByKey = new Dictionary<string, List<T>>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            string key = bundleKeySelector(item) ?? string.Empty;
+            if (!groupByKey.TryGetValue(key, out var group))
+            {
+                group = new List<T>(4);
+                groupByKey[key] = group;
+                groups.Add(group);
+            }
+            group.Add(item);
+        }
+
+        return groups;
     }
 
     public PreparedScene3DShaderMaterial? TryPrepareMaterial(
@@ -52,21 +194,84 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         ArgumentNullException.ThrowIfNull(cache);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (item.MaterialPathId != 0)
-        {
-            return TryPrepareMaterialByRef(item.MaterialSourceFileName, item.MaterialPathId, item.Name, cache, cancellationToken);
-        }
-
-        if (item.GameObjectPathId == 0)
+        if (_disposed)
         {
             return null;
         }
 
-        int slot = (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
-            ? Math.Max(0, snapshot.UniqueMeshes[item.MeshIndex].FirstSubMesh)
-            : 0;
+        _evictionLock.EnterReadLock();
+        try
+        {
+            if (_disposed)
+            {
+                return null;
+            }
 
-        return TryPrepareMaterialFromGameObject(item.SourceFileName, item.GameObjectPathId, slot, item.Name, cache, cancellationToken);
+            bool materialLocated = false;
+            int slot = (uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
+                ? Math.Max(0, snapshot.UniqueMeshes[item.MeshIndex].FirstSubMesh)
+                : 0;
+
+            if (item.MaterialPathId != 0)
+            {
+                var prepared = TryPrepareMaterialByRef(
+                    item.MaterialSourceFileName,
+                    item.MaterialPathId,
+                    cache,
+                    cancellationToken,
+                    out materialLocated);
+                if (materialLocated)
+                {
+                    return prepared;
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.SourceFileName)
+                    && !string.Equals(item.SourceFileName, item.MaterialSourceFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    prepared = TryPrepareMaterialByRef(
+                        item.SourceFileName,
+                        item.MaterialPathId,
+                        cache,
+                        cancellationToken,
+                        out materialLocated);
+                    if (materialLocated)
+                    {
+                        return prepared;
+                    }
+                }
+            }
+
+            if (item.GameObjectPathId != 0)
+            {
+                var prepared = TryPrepareMaterialFromGameObject(
+                    item.SourceFileName,
+                    item.GameObjectPathId,
+                    slot,
+                    cache,
+                    cancellationToken,
+                    out materialLocated);
+                if (materialLocated)
+                {
+                    return prepared;
+                }
+            }
+
+            Interlocked.Increment(ref _missingMaterialCount);
+            string warnKey = BuildMaterialFailureKey(item);
+            LogWarningOnce(
+                warnKey,
+                "missing-material",
+                $"Real shader view: material of '{item.Name}' could not be loaded.");
+            return null;
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && Volatile.Read(ref _openBundleCount) > _maxOpenBundles)
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
+        }
     }
 
     public PreparedScene3DShaderMesh? TryPrepareMesh(
@@ -77,40 +282,57 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         cancellationToken.ThrowIfCancellationRequested();
-        if ((uint)meshIndex >= (uint)snapshot.UniqueMeshes.Count)
+        if (_disposed || (uint)meshIndex >= (uint)snapshot.UniqueMeshes.Count)
         {
             return null;
         }
 
-        var unique = snapshot.UniqueMeshes[meshIndex];
-        Mesh? mesh = unique.SourceMesh;
-
-        if (mesh == null && unique.MeshPathId != 0)
+        _evictionLock.EnterReadLock();
+        try
         {
-            mesh = TryGetObjectReadOnly<Mesh>(_mainAssetsManager, unique.MeshSourceFileName, unique.MeshPathId);
-            if (mesh == null)
+            if (_disposed)
             {
-                mesh = TryLoadObjectEphemerally<Mesh>(unique.MeshSourceFileName, unique.MeshPathId, cancellationToken);
+                return null;
+            }
+
+            var unique = snapshot.UniqueMeshes[meshIndex];
+            Mesh? mesh = unique.SourceMesh;
+
+            if (mesh == null && unique.MeshPathId != 0)
+            {
+                mesh = TryGetObjectReadOnly<Mesh>(_mainAssetsManager, unique.MeshSourceFileName, unique.MeshPathId, ClassIDType.Mesh);
+                if (mesh == null)
+                {
+                    mesh = TryLoadObjectEphemerally<Mesh>(unique.MeshSourceFileName, unique.MeshPathId, ClassIDType.Mesh, cancellationToken);
+                }
+            }
+
+            if (mesh != null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+                    mesh,
+                    unique.FirstSubMesh,
+                    unique.SubMeshCount);
+                return new PreparedScene3DShaderMesh(vertices, indices);
+            }
+
+            var payload = capturedFallbackPayload ?? unique.PreparedGeometry;
+            if (payload != null && payload.IsValid)
+            {
+                return ConvertPayloadToVertices(payload);
+            }
+
+            return null;
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && Volatile.Read(ref _openBundleCount) > _maxOpenBundles)
+            {
+                TryTrimLruToCapacity(blocking: false);
             }
         }
-
-        if (mesh != null)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
-                mesh,
-                unique.FirstSubMesh,
-                unique.SubMeshCount);
-            return new PreparedScene3DShaderMesh(vertices, indices);
-        }
-
-        var payload = capturedFallbackPayload ?? unique.PreparedGeometry;
-        if (payload != null && payload.IsValid)
-        {
-            return ConvertPayloadToVertices(payload);
-        }
-
-        return null;
     }
 
     public static PreparedScene3DShaderMesh ConvertPayloadToVertices(Scene3DMeshGeometryPayload payload)
@@ -166,36 +388,59 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     private PreparedScene3DShaderMaterial? TryPrepareMaterialByRef(
         string? materialFileName,
         long materialPathId,
-        string itemName,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        out bool materialLocated)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        materialLocated = false;
+        if (materialPathId == 0)
+        {
+            return null;
+        }
 
-        // Fast path: check read-only if material AND its referenced externals are already in memory.
-        var mainMaterial = TryGetObjectReadOnly<Material>(_mainAssetsManager, materialFileName, materialPathId);
+        string? effectiveFileName = materialFileName;
+        string? indexedOriginalPath = null;
+        if (!string.IsNullOrWhiteSpace(materialFileName))
+        {
+            TryResolveIndexedOriginForAsset(materialFileName, materialPathId, ClassIDType.Material, out var originSf, out indexedOriginalPath);
+            if (!string.IsNullOrWhiteSpace(originSf))
+            {
+                effectiveFileName = originSf;
+            }
+        }
+
+        // Fast path: check read-only if material AND all referenced shaders/textures are already resolvable in main.
+        var mainMaterial = TryGetObjectReadOnly<Material>(_mainAssetsManager, effectiveFileName, materialPathId, ClassIDType.Material);
         if (mainMaterial != null)
         {
             if (TryResolveMaterialInMainManagerReadOnly(mainMaterial, cache, cancellationToken, out var preparedFromMain))
             {
+                materialLocated = true;
                 return preparedFromMain;
             }
         }
 
-        // Ephemeral disk path: open only the material file and its directly referenced shader/texture bundles.
-        var ephemeralMaterial = TryLoadObjectEphemerally<Material>(materialFileName, materialPathId, cancellationToken);
+        // Persistent session-scoped ephemeral disk path: open ONLY the material file and its directly referenced bundles.
+        var ephemeralMaterial = TryLoadObjectEphemerally<Material>(
+            effectiveFileName,
+            materialPathId,
+            ClassIDType.Material,
+            cancellationToken,
+            preferredDiskPath: indexedOriginalPath);
         if (ephemeralMaterial != null)
         {
+            materialLocated = true;
             return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken);
         }
 
         // Final fallback for pure in-memory SerializedFiles (no disk path) where partial externals may exist in main.
         if (mainMaterial != null)
         {
+            materialLocated = true;
             return PrepareMaterialFromMainFallback(mainMaterial, cache, cancellationToken);
         }
 
-        Logger.Warning($"Real shader view: material of '{itemName}' could not be loaded.");
         return null;
     }
 
@@ -203,42 +448,50 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         string? sourceFileName,
         long gameObjectPathId,
         int materialSlot,
-        string itemName,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        out bool materialLocated)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        materialLocated = false;
+        if (gameObjectPathId == 0)
+        {
+            return null;
+        }
 
         // Try read-only from main AssetsManager first (materializing only the single GameObject + its Renderer).
-        var mainGo = TryGetObjectReadOnly<GameObject>(_mainAssetsManager, sourceFileName, gameObjectPathId);
-        if (mainGo != null && TryExtractRendererMaterialRef(mainGo, materialSlot, out var mainMatRef))
+        var mainGo = TryGetObjectReadOnly<GameObject>(_mainAssetsManager, sourceFileName, gameObjectPathId, ClassIDType.GameObject);
+        if (mainGo != null
+            && TryExtractRendererMaterialRefReadOnly(mainGo, materialSlot, out var mainRendererFile, out var mainMatRef)
+            && TryResolveMaterialRefFromSerializedFile(mainRendererFile, mainMatRef, out string? matFile, out long matPathId))
         {
-            if (TryResolveMaterialRefFromSerializedFile(mainGo.assetsFile, mainMatRef, out string? matFile, out long matPathId))
+            var prepared = TryPrepareMaterialByRef(matFile, matPathId, cache, cancellationToken, out materialLocated);
+            if (materialLocated)
             {
-                return TryPrepareMaterialByRef(matFile, matPathId, itemName, cache, cancellationToken);
+                return prepared;
             }
         }
 
         // Otherwise load just the GameObject + its single Renderer component ephemerally from disk.
-        var ephemeralGo = TryLoadObjectEphemerally<GameObject>(sourceFileName, gameObjectPathId, cancellationToken);
-        if (ephemeralGo == null || !TryExtractRendererMaterialRef(ephemeralGo, materialSlot, out var ephemeralMatRef))
+        var ephemeralGo = TryLoadObjectEphemerally<GameObject>(sourceFileName, gameObjectPathId, ClassIDType.GameObject, cancellationToken);
+        if (ephemeralGo == null
+            || !TryExtractRendererMaterialRefEphemeral(ephemeralGo, materialSlot, cancellationToken, out var ephemeralRendererFile, out var ephemeralMatRef))
         {
-            Logger.Warning($"Real shader view: material of '{itemName}' could not be loaded.");
             return null;
         }
 
-        if (ephemeralMatRef.m_FileID > 0)
-        {
-            EnsureSpecificExternalLoadedInEphemeral(ephemeralGo.assetsFile, ephemeralMatRef.m_FileID, cancellationToken);
-        }
-
-        var ephemeralMaterial = ResolvePPtrEphemerally<Material>(ephemeralGo.assetsFile, ephemeralMatRef, cancellationToken);
+        var ephemeralMaterial = ResolvePPtrEphemerally<Material>(
+            ephemeralRendererFile,
+            ephemeralMatRef,
+            ClassIDType.Material,
+            cacheInFile: false,
+            cancellationToken);
         if (ephemeralMaterial == null)
         {
-            Logger.Warning($"Real shader view: material of '{itemName}' could not be loaded.");
             return null;
         }
 
+        materialLocated = true;
         return PrepareMaterialInEphemeralManager(ephemeralMaterial, cache, cancellationToken);
     }
 
@@ -249,7 +502,12 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         out PreparedScene3DShaderMaterial? result)
     {
         result = null;
-        if (material.m_Shader == null || material.m_Shader.IsNull || material.assetsFile == null)
+        // Material Variants with m_Parent are resolved in the ephemeral path so parent properties
+        // can be merged without mutating objects owned by the main AssetsManager.
+        if ((material.m_Parent != null && !material.m_Parent.IsNull)
+            || material.m_Shader == null
+            || material.m_Shader.IsNull
+            || material.assetsFile == null)
         {
             return false;
         }
@@ -259,8 +517,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return false;
         }
 
-        // Verify all non-null material textures and shader dependencies have their target files already loaded in main.
-        if (!AreAllExternalFilesLoadedInManager(material, shader))
+        // Verify all non-null material textures and shader dependencies have their target files loaded AND resolvable.
+        if (!AreAllExternalAssetsResolvableInMain(_mainAssetsManager, material, shader))
         {
             return false;
         }
@@ -282,7 +540,11 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     {
         if (!TryResolveShaderInMainReadOnly(material, out var shader) || shader == null)
         {
-            Logger.Warning($"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
+            Interlocked.Increment(ref _missingShaderCount);
+            LogWarningOnce(
+                BuildMaterialWarningKey(material),
+                "missing-shader",
+                $"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
             return null;
         }
 
@@ -301,43 +563,251 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (material.m_Shader == null || material.m_Shader.IsNull || material.assetsFile == null)
+        if (material.assetsFile == null)
         {
-            Logger.Warning($"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
+            Interlocked.Increment(ref _missingShaderCount);
+            LogWarningOnce(
+                BuildMaterialWarningKey(material),
+                "missing-shader",
+                $"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
             return null;
         }
 
-        if (material.m_Shader.m_FileID > 0)
+        SerializedFile shaderOwnerFile = material.assetsFile;
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners = null;
+        if (material.m_Parent != null && !material.m_Parent.IsNull)
         {
-            EnsureSpecificExternalLoadedInEphemeral(material.assetsFile, material.m_Shader.m_FileID, cancellationToken);
+            MergeMaterialVariantInheritanceEphemeral(material, ref shaderOwnerFile, out texEnvOwners, cancellationToken);
         }
 
-        var shader = ResolvePPtrEphemerally<Shader>(material.assetsFile, material.m_Shader, cancellationToken);
+        if (material.m_Shader == null || material.m_Shader.IsNull)
+        {
+            Interlocked.Increment(ref _missingShaderCount);
+            LogWarningOnce(
+                BuildMaterialWarningKey(material),
+                "missing-shader",
+                $"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
+            return null;
+        }
+
+        var shader = ResolvePPtrEphemerally<Shader>(
+            shaderOwnerFile,
+            material.m_Shader,
+            ClassIDType.Shader,
+            cacheInFile: true,
+            cancellationToken);
         if (shader == null)
         {
-            Logger.Warning($"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
+            Interlocked.Increment(ref _missingShaderCount);
+            LogWarningOnce(
+                BuildMaterialWarningKey(material),
+                "missing-shader",
+                $"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
             return null;
         }
 
         if (!ShaderPreviewService.UsesShaderPreview(shader.version))
         {
-            Logger.Warning($"Real shader view: Unity {string.Join(".", shader.version)} shaders are not supported yet.");
+            Interlocked.Increment(ref _unsupportedShaderCount);
+            string versionText = string.Join(".", shader.version);
+            LogWarningOnce(
+                versionText,
+                "unsupported-unity-version",
+                $"Real shader view: Unity {versionText} shaders are not supported yet.");
             return null;
         }
 
-        // Pre-open ONLY the specific external files referenced by this material's texture slots and shader dependencies.
-        PreloadReferencedExternalsInEphemeral(material, shader, cancellationToken);
+        // Pre-open ONLY the specific external files referenced by this material's texture slots and transitive shader dependencies.
+        PreloadReferencedExternalsInEphemeral(material, shader, texEnvOwners, cancellationToken);
+        material.m_Shader.ResetCache();
 
         return PrepareMaterialCore(
             shader,
             material,
-            loadExternalSources: EnsureDirectEphemeralExternalsLoaded,
+            loadExternalSources: static (_, _) => { },
             resolveAsset: ResolveHandleEphemerally,
             cache,
             cancellationToken);
     }
 
-    private static PreparedScene3DShaderMaterial? PrepareMaterialCore(
+    private void MergeMaterialVariantInheritanceEphemeral(
+        Material child,
+        ref SerializedFile shaderOwnerFile,
+        out Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners,
+        CancellationToken cancellationToken)
+    {
+        texEnvOwners = null;
+        if (child.assetsFile == null || child.m_Parent == null || child.m_Parent.IsNull)
+        {
+            return;
+        }
+
+        var chain = new List<Material>(4) { child };
+        var visited = new HashSet<(string FileName, long PathId)>
+        {
+            (child.assetsFile.fileName ?? string.Empty, child.m_PathID)
+        };
+
+        Material cursor = child;
+        for (int depth = 0; depth < MaxVariantParentDepth; depth++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (cursor.assetsFile == null || cursor.m_Parent == null || cursor.m_Parent.IsNull)
+            {
+                break;
+            }
+
+            var parent = ResolvePPtrEphemerally<Material>(
+                cursor.assetsFile,
+                cursor.m_Parent,
+                ClassIDType.Material,
+                cacheInFile: false,
+                cancellationToken);
+            if (parent == null || parent.assetsFile == null)
+            {
+                break;
+            }
+
+            if (!visited.Add((parent.assetsFile.fileName ?? string.Empty, parent.m_PathID)))
+            {
+                break;
+            }
+
+            chain.Add(parent);
+            cursor = parent;
+        }
+
+        if (chain.Count <= 1)
+        {
+            return;
+        }
+
+        var floats = new Dictionary<string, float>(StringComparer.Ordinal);
+        var ints = new Dictionary<string, int>(StringComparer.Ordinal);
+        var colors = new Dictionary<string, Color>(StringComparer.Ordinal);
+        var texEnvs = new Dictionary<string, UnityTexEnv>(StringComparer.Ordinal);
+        var owners = new Dictionary<UnityTexEnv, SerializedFile>(ReferenceEqualityComparer.Instance);
+
+        bool childHasShader = child.m_Shader != null && !child.m_Shader.IsNull;
+        bool childHasKeywords = child.m_ValidKeywords is { Length: > 0 };
+        bool childHasQueue = child.m_CustomRenderQueue >= 0;
+
+        // Walk child -> root parent using TryAdd so child overrides parent.
+        for (int i = 0; i < chain.Count; i++)
+        {
+            var node = chain[i];
+            if (!childHasShader && node.m_Shader != null && !node.m_Shader.IsNull && node.assetsFile != null)
+            {
+                child.m_Shader = node.m_Shader;
+                shaderOwnerFile = node.assetsFile;
+                childHasShader = true;
+            }
+
+            if (!childHasKeywords && node.m_ValidKeywords is { Length: > 0 })
+            {
+                child.m_ValidKeywords = node.m_ValidKeywords;
+                childHasKeywords = true;
+            }
+
+            if (!childHasQueue && node.m_CustomRenderQueue >= 0)
+            {
+                child.m_CustomRenderQueue = node.m_CustomRenderQueue;
+                childHasQueue = true;
+            }
+
+            var props = node.m_SavedProperties;
+            if (props == null)
+            {
+                continue;
+            }
+
+            if (props.m_Floats != null)
+            {
+                for (int f = 0; f < props.m_Floats.Length; f++)
+                {
+                    var kv = props.m_Floats[f];
+                    if (!string.IsNullOrEmpty(kv.Key))
+                    {
+                        floats.TryAdd(kv.Key, kv.Value);
+                    }
+                }
+            }
+
+            if (props.m_Ints != null)
+            {
+                for (int n = 0; n < props.m_Ints.Length; n++)
+                {
+                    var kv = props.m_Ints[n];
+                    if (!string.IsNullOrEmpty(kv.Key))
+                    {
+                        ints.TryAdd(kv.Key, kv.Value);
+                    }
+                }
+            }
+
+            if (props.m_Colors != null)
+            {
+                for (int c = 0; c < props.m_Colors.Length; c++)
+                {
+                    var kv = props.m_Colors[c];
+                    if (!string.IsNullOrEmpty(kv.Key))
+                    {
+                        colors.TryAdd(kv.Key, kv.Value);
+                    }
+                }
+            }
+
+            if (props.m_TexEnvs != null && node.assetsFile != null)
+            {
+                for (int t = 0; t < props.m_TexEnvs.Length; t++)
+                {
+                    var kv = props.m_TexEnvs[t];
+                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null)
+                    {
+                        continue;
+                    }
+
+                    if (!texEnvs.TryGetValue(kv.Key, out var existingEnv))
+                    {
+                        texEnvs[kv.Key] = kv.Value;
+                        owners[kv.Value] = node.assetsFile;
+                    }
+                    else if ((existingEnv.m_Texture == null || existingEnv.m_Texture.IsNull)
+                        && kv.Value.m_Texture != null && !kv.Value.m_Texture.IsNull)
+                    {
+                        var mergedEnv = new UnityTexEnv(kv.Value.m_Texture, existingEnv.m_Scale, existingEnv.m_Offset);
+                        texEnvs[kv.Key] = mergedEnv;
+                        owners[mergedEnv] = node.assetsFile;
+                    }
+                }
+            }
+        }
+
+        child.m_SavedProperties ??= new UnityPropertySheet();
+        child.m_SavedProperties.m_Floats = ToArray(floats);
+        child.m_SavedProperties.m_Ints = ToArray(ints);
+        child.m_SavedProperties.m_Colors = ToArray(colors);
+        child.m_SavedProperties.m_TexEnvs = ToArray(texEnvs);
+        texEnvOwners = owners;
+    }
+
+    private static KeyValuePair<string, T>[] ToArray<T>(Dictionary<string, T> dict)
+    {
+        if (dict.Count == 0)
+        {
+            return Array.Empty<KeyValuePair<string, T>>();
+        }
+
+        var result = new KeyValuePair<string, T>[dict.Count];
+        int i = 0;
+        foreach (var kvp in dict)
+        {
+            result[i++] = kvp;
+        }
+        return result;
+    }
+
+    private PreparedScene3DShaderMaterial? PrepareMaterialCore(
         Shader shader,
         Material material,
         Action<SerializedFile, CancellationToken> loadExternalSources,
@@ -348,7 +818,12 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (!ShaderPreviewService.UsesShaderPreview(shader.version))
         {
-            Logger.Warning($"Real shader view: Unity {string.Join(".", shader.version)} shaders are not supported yet.");
+            Interlocked.Increment(ref _unsupportedShaderCount);
+            string versionText = string.Join(".", shader.version);
+            LogWarningOnce(
+                versionText,
+                "unsupported-unity-version",
+                $"Real shader view: Unity {versionText} shaders are not supported yet.");
             return null;
         }
 
@@ -361,7 +836,11 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             cache: cache);
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
-            Logger.Warning($"Real shader view: '{prepared.ShaderName}' on '{material.m_Name}' stays approximate because {reason}.");
+            Interlocked.Increment(ref _unsupportedShaderCount);
+            LogWarningOnce(
+                prepared.ShaderName,
+                reason,
+                $"Real shader view: '{prepared.ShaderName}' on '{material.m_Name}' stays approximate because {reason}.");
             return null;
         }
 
@@ -385,19 +864,25 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         return shader != null;
     }
 
-    private static bool AreAllExternalFilesLoadedInManager(Material material, Shader shader)
+    private static bool AreAllExternalAssetsResolvableInMain(AssetsManager mainManager, Material material, Shader shader)
     {
         if (material.m_SavedProperties?.m_TexEnvs is { } texEnvs)
         {
             for (int i = 0; i < texEnvs.Length; i++)
             {
                 var texPtr = texEnvs[i].Value?.m_Texture;
-                if (texPtr == null || texPtr.IsNull || texPtr.m_FileID == 0)
+                if (texPtr == null || texPtr.IsNull)
                 {
                     continue;
                 }
 
-                if (!texPtr.TryGetAssetsFile(out _))
+                if (!texPtr.TryGetAssetsFile(out var targetFile) || targetFile == null)
+                {
+                    return false;
+                }
+
+                if (!targetFile.TryGetObject(texPtr.m_PathID, out _)
+                    && mainManager.ProjectIndex.GetHandle(targetFile, texPtr.m_PathID) == null)
                 {
                     return false;
                 }
@@ -409,12 +894,18 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             for (int i = 0; i < deps.Length; i++)
             {
                 var dep = deps[i];
-                if (dep == null || dep.IsNull || dep.m_FileID == 0)
+                if (dep == null || dep.IsNull)
                 {
                     continue;
                 }
 
-                if (!dep.TryGetAssetsFile(out _))
+                if (!dep.TryGetAssetsFile(out var depFile) || depFile == null)
+                {
+                    return false;
+                }
+
+                if (!depFile.TryGetObject(dep.m_PathID, out _)
+                    && mainManager.ProjectIndex.GetHandle(depFile, dep.m_PathID) == null)
                 {
                     return false;
                 }
@@ -424,39 +915,104 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         return true;
     }
 
-    private void PreloadReferencedExternalsInEphemeral(Material material, Shader shader, CancellationToken cancellationToken)
+    private void PreloadReferencedExternalsInEphemeral(
+        Material material,
+        Shader shader,
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners,
+        CancellationToken cancellationToken)
     {
         if (material.assetsFile != null && material.m_SavedProperties?.m_TexEnvs is { } texEnvs)
         {
-            var openedFileIds = new HashSet<int>();
+            var openedKeys = new HashSet<(SerializedFile Owner, int FileId)>();
             for (int i = 0; i < texEnvs.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var texPtr = texEnvs[i].Value?.m_Texture;
-                if (texPtr != null && !texPtr.IsNull && texPtr.m_FileID > 0 && openedFileIds.Add(texPtr.m_FileID))
+                var env = texEnvs[i].Value;
+                var texPtr = env?.m_Texture;
+                if (texPtr == null || texPtr.IsNull)
                 {
-                    EnsureSpecificExternalLoadedInEphemeral(material.assetsFile, texPtr.m_FileID, cancellationToken);
+                    continue;
                 }
+
+                SerializedFile ownerFile = (texEnvOwners != null && env != null && texEnvOwners.TryGetValue(env, out var inheritedOwner))
+                    ? inheritedOwner
+                    : material.assetsFile;
+                if (texPtr.m_FileID > 0 && openedKeys.Add((ownerFile, texPtr.m_FileID)))
+                {
+                    EnsureSpecificExternalLoadedInEphemeral(ownerFile, texPtr.m_FileID, cancellationToken);
+                }
+                texPtr.ResetCache();
             }
         }
 
-        if (shader.assetsFile != null && shader.m_Dependencies is { Length: > 0 } deps)
+        // Transitively preload shader.m_Dependencies (bounded depth) using targeted single-m_FileID lookups.
+        PreloadShaderDependenciesTransitively(shader, cancellationToken);
+    }
+
+    private void PreloadShaderDependenciesTransitively(Shader rootShader, CancellationToken cancellationToken)
+    {
+        if (rootShader.assetsFile == null || rootShader.m_Dependencies is not { Length: > 0 })
         {
-            var openedFileIds = new HashSet<int>();
+            return;
+        }
+
+        var visitedShaders = new HashSet<(SerializedFile File, long PathId)>
+        {
+            (rootShader.assetsFile, rootShader.m_PathID)
+        };
+        var openedFileIds = new HashSet<(SerializedFile File, int FileId)>();
+        var queue = new Queue<(Shader Shader, int Depth)>();
+        queue.Enqueue((rootShader, 0));
+
+        while (queue.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (currentShader, depth) = queue.Dequeue();
+            var ownerFile = currentShader.assetsFile;
+            var deps = currentShader.m_Dependencies;
+            if (ownerFile == null || deps == null || deps.Length == 0)
+            {
+                continue;
+            }
+
             for (int i = 0; i < deps.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var dep = deps[i];
-                if (dep != null && !dep.IsNull && dep.m_FileID > 0 && openedFileIds.Add(dep.m_FileID))
+                if (dep == null || dep.IsNull)
                 {
-                    EnsureSpecificExternalLoadedInEphemeral(shader.assetsFile, dep.m_FileID, cancellationToken);
+                    continue;
+                }
+
+                if (dep.m_FileID > 0 && openedFileIds.Add((ownerFile, dep.m_FileID)))
+                {
+                    EnsureSpecificExternalLoadedInEphemeral(ownerFile, dep.m_FileID, cancellationToken);
+                }
+
+                dep.ResetCache();
+
+                if (depth + 1 < MaxShaderDependencyDepth && dep.TryGetAssetsFile(out var depFile) && depFile != null)
+                {
+                    if (visitedShaders.Add((depFile, dep.m_PathID)))
+                    {
+                        var depShader = MaterializeFromEphemeralFile<Shader>(depFile, dep.m_PathID, cacheInFile: true);
+                        if (depShader?.m_Dependencies is { Length: > 0 })
+                        {
+                            queue.Enqueue((depShader, depth + 1));
+                        }
+                    }
                 }
             }
         }
     }
 
-    private bool TryExtractRendererMaterialRef(GameObject go, int materialSlot, out PPtr<Material> materialRef)
+    private bool TryExtractRendererMaterialRefReadOnly(
+        GameObject go,
+        int materialSlot,
+        out SerializedFile rendererFile,
+        out PPtr<Material> materialRef)
     {
+        rendererFile = null!;
         materialRef = null!;
         var sf = go.assetsFile;
         if (sf == null || go.m_Components == null || go.m_Components.Length == 0)
@@ -501,18 +1057,109 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             }
         }
 
-        var materials = renderer?.m_Materials;
-        if (materials == null || materials.Length == 0)
+        return TrySelectRendererMaterialSlot(renderer, materialSlot, out rendererFile, out materialRef);
+    }
+
+    private bool TryExtractRendererMaterialRefEphemeral(
+        GameObject go,
+        int materialSlot,
+        CancellationToken cancellationToken,
+        out SerializedFile rendererFile,
+        out PPtr<Material> materialRef)
+    {
+        rendererFile = null!;
+        materialRef = null!;
+        var sf = go.assetsFile;
+        if (sf == null || go.m_Components == null || go.m_Components.Length == 0)
         {
             return false;
         }
 
-        var selected = materials[Math.Min(Math.Max(0, materialSlot), materials.Length - 1)];
+        Renderer? renderer = (Renderer?)go.m_MeshRenderer ?? go.m_SkinnedMeshRenderer;
+        if (renderer == null)
+        {
+            for (int i = 0; i < go.m_Components.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var compPtr = go.m_Components[i];
+                if (compPtr == null || compPtr.IsNull)
+                {
+                    continue;
+                }
+
+                SerializedFile? compFile;
+                if (compPtr.m_FileID == 0)
+                {
+                    compFile = sf;
+                }
+                else
+                {
+                    var extEntry = EnsureSpecificExternalLoadedInEphemeral(sf, compPtr.m_FileID, cancellationToken);
+                    compPtr.ResetCache();
+                    if (!compPtr.TryGetAssetsFile(out compFile) || compFile == null)
+                    {
+                        compFile = extEntry != null
+                            ? TryFindSerializedFileInEntry(extEntry, null, compPtr.m_PathID, ClassIDType.UnknownType)
+                            : null;
+                    }
+                }
+
+                if (compFile == null || compFile.ObjectInfoDic == null)
+                {
+                    continue;
+                }
+
+                if (!compFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var info) || info == null)
+                {
+                    continue;
+                }
+
+                if (info.classID != (int)ClassIDType.MeshRenderer && info.classID != (int)ClassIDType.SkinnedMeshRenderer)
+                {
+                    continue;
+                }
+
+                renderer = MaterializeFromEphemeralFile<Renderer>(compFile, compPtr.m_PathID, cacheInFile: false);
+                if (renderer != null)
+                {
+                    break;
+                }
+            }
+        }
+
+        return TrySelectRendererMaterialSlot(renderer, materialSlot, out rendererFile, out materialRef);
+    }
+
+    internal static bool TrySelectRendererMaterialSlot(
+        Renderer? renderer,
+        int materialSlot,
+        out SerializedFile rendererFile,
+        out PPtr<Material> materialRef)
+    {
+        rendererFile = null!;
+        materialRef = null!;
+        var materials = renderer?.m_Materials;
+        if (renderer?.assetsFile == null || materials == null || materials.Length == 0)
+        {
+            return false;
+        }
+
+        int effectiveSlot = materialSlot;
+        if (renderer.m_StaticBatchInfo is { subMeshCount: > 0 } sbi
+            && effectiveSlot >= sbi.firstSubMesh
+            && effectiveSlot - sbi.firstSubMesh < materials.Length)
+        {
+            effectiveSlot -= sbi.firstSubMesh;
+        }
+
+        int clampedIndex = Math.Clamp(effectiveSlot, 0, materials.Length - 1);
+        var selected = materials[clampedIndex];
         if (selected == null || selected.IsNull)
         {
             return false;
         }
 
+        rendererFile = renderer.assetsFile;
         materialRef = selected;
         return true;
     }
@@ -540,7 +1187,9 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         if (sourceFile.m_Externals != null && matRef.m_FileID > 0 && matRef.m_FileID <= sourceFile.m_Externals.Count)
         {
             var ext = sourceFile.m_Externals[matRef.m_FileID - 1];
-            fileName = !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : Path.GetFileName(ext.pathName);
+            fileName = !string.IsNullOrWhiteSpace(ext.fileName)
+                ? ext.fileName
+                : ExtractLeafFileName(ext.pathName);
             return !string.IsNullOrWhiteSpace(fileName);
         }
 
@@ -562,7 +1211,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         var sf = handle.SourceFile;
         if (sf == null && !string.IsNullOrWhiteSpace(handle.SerializedFileName))
         {
-            _mainAssetsManager.TryFindSerializedFile(handle.SerializedFileName, handle.OriginalPath, out sf);
+            sf = FindSerializedFileReadOnly(_mainAssetsManager, handle.SerializedFileName, handle.PathID, handle.Type);
         }
 
         if (sf == null)
@@ -591,10 +1240,16 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
-        return MaterializeFromEphemeralFile<AssetStudio.Object>(sf, handle.PathID, cacheInFile: true);
+        bool cacheInFile = handle.Type != ClassIDType.Mesh && handle.Type != ClassIDType.Material;
+        return MaterializeFromEphemeralFile<AssetStudio.Object>(sf, handle.PathID, cacheInFile);
     }
 
-    private T? ResolvePPtrEphemerally<T>(SerializedFile sourceFile, PPtr<T> reference, CancellationToken cancellationToken)
+    private T? ResolvePPtrEphemerally<T>(
+        SerializedFile sourceFile,
+        PPtr<T> reference,
+        ClassIDType expectedClassId,
+        bool cacheInFile,
+        CancellationToken cancellationToken)
         where T : AssetStudio.Object
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -603,40 +1258,67 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
-        reference.ResetCache();
-        if (!reference.TryGetAssetsFile(out var target) || target == null)
+        CachedBundleEntry? loadedExternalEntry = null;
+        if (reference.m_FileID > 0)
         {
-            EnsureDirectEphemeralExternalsLoaded(sourceFile, cancellationToken);
-            reference.ResetCache();
-            if (!reference.TryGetAssetsFile(out target) || target == null)
+            loadedExternalEntry = EnsureSpecificExternalLoadedInEphemeral(sourceFile, reference.m_FileID, cancellationToken);
+        }
+
+        reference.ResetCache();
+        if (reference.TryGetAssetsFile(out var target) && target != null)
+        {
+            var resolved = MaterializeFromEphemeralFile<T>(target, reference.m_PathID, cacheInFile);
+            if (resolved != null)
             {
-                return null;
+                return resolved;
             }
         }
 
-        return MaterializeFromEphemeralFile<T>(target, reference.m_PathID, cacheInFile: true);
+        // If the target bundle had multiple SerializedFiles (e.g., CAB-* + sibling), locate the exact
+        // SerializedFile containing reference.m_PathID inside that opened bundle entry.
+        if (loadedExternalEntry != null)
+        {
+            var fallbackSf = TryFindSerializedFileInEntry(loadedExternalEntry, null, reference.m_PathID, expectedClassId);
+            if (fallbackSf != null)
+            {
+                return MaterializeFromEphemeralFile<T>(fallbackSf, reference.m_PathID, cacheInFile);
+            }
+        }
+
+        return null;
     }
 
-    private T? TryLoadObjectEphemerally<T>(string? serializedFileName, long pathId, CancellationToken cancellationToken)
+    private T? TryLoadObjectEphemerally<T>(
+        string? serializedFileName,
+        long pathId,
+        ClassIDType expectedClassId,
+        CancellationToken cancellationToken,
+        string? preferredDiskPath = null)
         where T : AssetStudio.Object
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_disposed || string.IsNullOrWhiteSpace(serializedFileName) || pathId == 0)
+        if (_disposed || pathId == 0)
         {
             return null;
         }
 
-        var ephemeral = GetOrCreateEphemeralManager();
-        if (!ephemeral.TryFindSerializedFile(serializedFileName, null, out var sf) || sf == null)
+        string leafName = ExtractLeafFileName(serializedFileName);
+        var sf = TryFindSerializedFileInSession(leafName, pathId, expectedClassId);
+        if (sf == null)
         {
-            string? diskPath = ResolveDiskPathForSerializedFileName(serializedFileName);
+            string? diskPath = !string.IsNullOrWhiteSpace(preferredDiskPath) && File.Exists(preferredDiskPath)
+                ? preferredDiskPath
+                : ResolveDiskPathForSerializedFileName(serializedFileName);
             if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
             {
                 return null;
             }
 
-            EnsureDiskFileLoadedInEphemeral(diskPath, cancellationToken);
-            ephemeral.TryFindSerializedFile(serializedFileName, diskPath, out sf);
+            var entry = EnsureDiskFileLoadedInSession(diskPath, cancellationToken);
+            if (entry != null)
+            {
+                sf = TryFindSerializedFileInEntry(entry, leafName, pathId, expectedClassId);
+            }
         }
 
         if (sf == null)
@@ -644,127 +1326,114 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
-        bool cacheInFile = typeof(T) != typeof(Mesh);
+        bool cacheInFile = typeof(T) != typeof(Mesh) && typeof(T) != typeof(Material);
         return MaterializeFromEphemeralFile<T>(sf, pathId, cacheInFile);
     }
 
-    private void EnsureSpecificExternalLoadedInEphemeral(SerializedFile sourceFile, int fileId, CancellationToken cancellationToken)
+    private CachedBundleEntry? EnsureSpecificExternalLoadedInEphemeral(
+        SerializedFile sourceFile,
+        int fileId,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_disposed || sourceFile.m_Externals == null || fileId <= 0 || fileId > sourceFile.m_Externals.Count)
         {
-            return;
+            return null;
         }
 
         var external = sourceFile.m_Externals[fileId - 1];
-        EnsureExternalIdentifierLoadedInEphemeral(external, sourceFile.originalPath, cancellationToken);
+        return EnsureExternalIdentifierLoadedInEphemeral(external, sourceFile.originalPath, cancellationToken);
     }
 
-    private void EnsureDirectEphemeralExternalsLoaded(SerializedFile sourceFile, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (_disposed || sourceFile == null || sourceFile.m_Externals == null || sourceFile.m_Externals.Count == 0)
-        {
-            return;
-        }
-
-        string fileKey = !string.IsNullOrWhiteSpace(sourceFile.originalPath)
-            ? $"{sourceFile.originalPath}|{sourceFile.fileName}"
-            : sourceFile.fileName ?? string.Empty;
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            ManualResetEventSlim? waitGate = null;
-            ManualResetEventSlim? ownedGate = null;
-
-            lock (_ephemeralLock)
-            {
-                if (_disposed || _loadedDirectExternals.Contains(fileKey))
-                {
-                    return;
-                }
-
-                if (!_inFlightDirectExternals.TryGetValue(fileKey, out waitGate))
-                {
-                    ownedGate = new ManualResetEventSlim(false);
-                    _inFlightDirectExternals[fileKey] = ownedGate;
-                }
-            }
-
-            if (waitGate != null)
-            {
-                waitGate.Wait(cancellationToken);
-                continue;
-            }
-
-            bool completed = false;
-            try
-            {
-                for (int i = 0; i < sourceFile.m_Externals.Count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    EnsureExternalIdentifierLoadedInEphemeral(sourceFile.m_Externals[i], sourceFile.originalPath, cancellationToken);
-                }
-
-                completed = true;
-                return;
-            }
-            finally
-            {
-                lock (_ephemeralLock)
-                {
-                    if (completed && !_disposed)
-                    {
-                        _loadedDirectExternals.Add(fileKey);
-                    }
-
-                    _inFlightDirectExternals.Remove(fileKey);
-                    ownedGate!.Set();
-                }
-            }
-        }
-    }
-
-    private void EnsureExternalIdentifierLoadedInEphemeral(
+    private CachedBundleEntry? EnsureExternalIdentifierLoadedInEphemeral(
         FileIdentifier? external,
         string? referrerOriginalPath,
         CancellationToken cancellationToken)
     {
         if (external == null || (string.IsNullOrWhiteSpace(external.fileName) && string.IsNullOrWhiteSpace(external.pathName)))
         {
-            return;
+            return null;
         }
 
-        var ephemeral = GetOrCreateEphemeralManager();
-        if (TryFindExternalInManager(ephemeral, external, out _))
+        var existingEntry = TryFindExternalEntryInSession(external);
+        if (existingEntry != null)
         {
-            return;
+            return existingEntry;
         }
 
         string? diskPath = ResolveExternalDiskPath(external, referrerOriginalPath);
         if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
         {
-            EnsureDiskFileLoadedInEphemeral(diskPath, cancellationToken);
+            return EnsureDiskFileLoadedInSession(diskPath, cancellationToken);
         }
+
+        return null;
     }
 
-    private string? ResolveDiskPathForSerializedFileName(string serializedFileName)
+    private string? ResolveDiskPathForSerializedFileName(string? serializedFileName)
     {
         if (string.IsNullOrWhiteSpace(serializedFileName))
         {
             return null;
         }
 
-        if (_mainAssetsManager.TryFindSerializedFile(serializedFileName, null, out var mainSf)
-            && mainSf != null
-            && !string.IsNullOrWhiteSpace(mainSf.originalPath)
-            && File.Exists(mainSf.originalPath))
+        string trimmed = serializedFileName.Trim();
+        if (_diskPathCache.TryGetValue(trimmed, out string? cached))
         {
-            return mainSf.originalPath;
+            return string.IsNullOrEmpty(cached) ? null : cached;
         }
 
-        return _resolveDiskPathByFileName(serializedFileName);
+        var candidates = BuildCandidateNames(trimmed, out string leaf);
+        if (!string.IsNullOrEmpty(leaf)
+            && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase)
+            && _diskPathCache.TryGetValue(leaf, out cached))
+        {
+            _diskPathCache[trimmed] = cached;
+            return string.IsNullOrEmpty(cached) ? null : cached;
+        }
+
+        string? resolved = ResolveDiskPathUncached(candidates);
+        string sentinel = resolved ?? string.Empty;
+        _diskPathCache[trimmed] = sentinel;
+        if (!string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            _diskPathCache[leaf] = sentinel;
+        }
+
+        return resolved;
+    }
+
+    private string? ResolveDiskPathUncached(List<string> candidates)
+    {
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string candidate = candidates[i];
+            if (TryFindMainLoadedFileDiskPath(candidate, out string? mainDiskPath))
+            {
+                return mainDiskPath;
+            }
+        }
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string candidate = candidates[i];
+            string? resolved = _resolveDiskPathByFileName(candidate);
+            if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+            {
+                return resolved;
+            }
+        }
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string candidate = candidates[i];
+            if (TryFindProjectIndexDiskPath(candidate, out string? indexDiskPath))
+            {
+                return indexDiskPath;
+            }
+        }
+
+        return null;
     }
 
     private string? ResolveExternalDiskPath(FileIdentifier external, string? referrerOriginalPath)
@@ -773,30 +1442,32 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             ? Path.GetDirectoryName(referrerOriginalPath)
             : null;
 
-        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        AddCandidateNames(candidates, external.fileName);
-        AddCandidateNames(candidates, external.pathName);
+        var candidates = new List<string>(6);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        AddCandidateNamesOrdered(candidates, seen, external.fileName);
+        AddCandidateNamesOrdered(candidates, seen, external.pathName);
 
-        foreach (string candidate in candidates)
+        if (!string.IsNullOrWhiteSpace(referrerDir))
         {
-            if (!string.IsNullOrWhiteSpace(referrerDir))
+            for (int i = 0; i < candidates.Count; i++)
             {
+                string candidate = candidates[i];
+                if (candidate.IndexOf(':') >= 0)
+                {
+                    continue;
+                }
+
                 string sibling = Path.Combine(referrerDir, candidate);
                 if (File.Exists(sibling))
                 {
                     return sibling;
                 }
             }
+        }
 
-            if (_mainAssetsManager.TryFindSerializedFile(candidate, null, out var mainSf)
-                && mainSf != null
-                && !string.IsNullOrWhiteSpace(mainSf.originalPath)
-                && File.Exists(mainSf.originalPath))
-            {
-                return mainSf.originalPath;
-            }
-
-            string? resolved = _resolveDiskPathByFileName(candidate);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string? resolved = ResolveDiskPathForSerializedFileName(candidates[i]);
             if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
             {
                 return resolved;
@@ -806,52 +1477,112 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         return null;
     }
 
-    private static void AddCandidateNames(HashSet<string> candidates, string? raw)
+    private bool TryFindMainLoadedFileDiskPath(string serializedFileName, out string? diskPath)
     {
-        if (string.IsNullOrWhiteSpace(raw))
+        diskPath = null;
+        if (string.IsNullOrWhiteSpace(serializedFileName))
         {
-            return;
+            return false;
         }
 
-        string normalized = raw.Trim().Replace('\\', '/');
-        if (normalized.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase))
+        if (_mainAssetsManager.TryFindSerializedFile(serializedFileName, null, out var mainSf)
+            && mainSf != null
+            && !string.IsNullOrWhiteSpace(mainSf.originalPath)
+            && File.Exists(mainSf.originalPath))
         {
-            normalized = normalized["archive:/".Length..];
+            diskPath = mainSf.originalPath;
+            return true;
         }
 
-        candidates.Add(normalized);
-        int lastSlash = normalized.LastIndexOf('/');
-        if (lastSlash >= 0 && lastSlash + 1 < normalized.Length)
-        {
-            candidates.Add(normalized[(lastSlash + 1)..]);
-        }
+        return false;
     }
 
-    private static bool TryFindExternalInManager(AssetsManager manager, FileIdentifier external, out SerializedFile? found)
+    private bool TryFindProjectIndexDiskPath(string serializedFileName, out string? diskPath)
     {
-        found = null;
-        if (!string.IsNullOrWhiteSpace(external.fileName))
+        diskPath = null;
+        if (string.IsNullOrWhiteSpace(serializedFileName))
         {
-            if (manager.TryFindSerializedFile(external.fileName, null, out var byName) && byName != null)
+            return false;
+        }
+
+        string? projectRoot = _mainAssetsManager.ProjectRoot;
+        foreach (var handle in _mainAssetsManager.ProjectIndex.GetHandlesForFile(serializedFileName))
+        {
+            string? candidatePath = handle.SourceFile?.originalPath;
+            if (!string.IsNullOrWhiteSpace(candidatePath) && File.Exists(candidatePath))
             {
-                found = byName;
+                diskPath = candidatePath;
                 return true;
             }
-            if (manager.TryFindSerializedFile(external.fileName, external.pathName, out var byNameAndPath) && byNameAndPath != null)
+
+            string? origPath = handle.OriginalPath;
+            if (string.IsNullOrWhiteSpace(origPath))
             {
-                found = byNameAndPath;
+                continue;
+            }
+
+            if (File.Exists(origPath))
+            {
+                diskPath = origPath;
                 return true;
+            }
+
+            if (!Path.IsPathRooted(origPath) && !string.IsNullOrWhiteSpace(projectRoot))
+            {
+                string combined = Path.Combine(projectRoot, origPath);
+                if (File.Exists(combined))
+                {
+                    diskPath = combined;
+                    return true;
+                }
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(external.pathName))
+        return false;
+    }
+
+    private bool TryResolveIndexedOriginForAsset(
+        string serializedFileName,
+        long pathId,
+        ClassIDType expectedType,
+        out string? originSerializedFileName,
+        out string? originDiskPath)
+    {
+        originSerializedFileName = null;
+        originDiskPath = null;
+        if (string.IsNullOrWhiteSpace(serializedFileName) || pathId == 0)
         {
-            string fileName = Path.GetFileName(external.pathName.Replace('\\', '/'));
-            if (!string.IsNullOrWhiteSpace(fileName)
-                && manager.TryFindSerializedFile(fileName, external.pathName, out var byPath)
-                && byPath != null)
+            return false;
+        }
+
+        var candidates = BuildCandidateNames(serializedFileName.Trim(), out _);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (_mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                candidates[i],
+                pathId,
+                out _,
+                out var foundType,
+                out _,
+                out var origin)
+                && (expectedType == ClassIDType.UnknownType || foundType == expectedType))
             {
-                found = byPath;
+                originSerializedFileName = origin.SerializedFileName;
+                if (!string.IsNullOrWhiteSpace(origin.OriginalPath))
+                {
+                    if (File.Exists(origin.OriginalPath))
+                    {
+                        originDiskPath = origin.OriginalPath;
+                    }
+                    else if (!Path.IsPathRooted(origin.OriginalPath) && !string.IsNullOrWhiteSpace(_mainAssetsManager.ProjectRoot))
+                    {
+                        string combined = Path.Combine(_mainAssetsManager.ProjectRoot, origin.OriginalPath);
+                        if (File.Exists(combined))
+                        {
+                            originDiskPath = combined;
+                        }
+                    }
+                }
                 return true;
             }
         }
@@ -859,118 +1590,350 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         return false;
     }
 
-    private AssetsManager GetOrCreateEphemeralManager()
+    private CachedBundleEntry? TryFindExternalEntryInSession(FileIdentifier external)
     {
-        var existing = Volatile.Read(ref _ephemeralManager);
-        if (existing != null)
-        {
-            return existing;
-        }
+        var candidates = new List<string>(6);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        AddCandidateNamesOrdered(candidates, seen, external.fileName);
+        AddCandidateNamesOrdered(candidates, seen, external.pathName);
 
-        lock (_ephemeralLock)
+        lock (_bundleTableLock)
         {
-            if (_ephemeralManager == null)
+            if (_disposed)
             {
-                _ephemeralManager = new AssetsManager
-                {
-                    LazyLoading = true,
-                    AutoLoadExternalDependencies = false,
-                    AutoLoadCatalogDependencies = false,
-                    ProjectRoot = _mainAssetsManager.ProjectRoot,
-                    SpecifyUnityVersion = _mainAssetsManager.SpecifyUnityVersion
-                };
+                return null;
             }
 
-            return _ephemeralManager;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string leaf = ExtractLeafFileName(candidates[i]);
+                if (string.IsNullOrEmpty(leaf))
+                {
+                    continue;
+                }
+
+                if (_bundlesByFileName.TryGetValue(leaf, out var entries) && entries.Count > 0)
+                {
+                    var match = entries[0];
+                    TouchLruLocked(match);
+                    return match;
+                }
+            }
         }
+
+        return null;
     }
 
-    private void EnsureDiskFileLoadedInEphemeral(string diskPath, CancellationToken cancellationToken)
+    private SerializedFile? TryFindSerializedFileInSession(string? leafFileName, long pathId, ClassIDType expectedClassId)
+    {
+        if (string.IsNullOrWhiteSpace(leafFileName))
+        {
+            return null;
+        }
+
+        lock (_bundleTableLock)
+        {
+            if (_disposed || !_bundlesByFileName.TryGetValue(leafFileName, out var entries) || entries.Count == 0)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                var sf = TryFindSerializedFileInEntry(entry, leafFileName, pathId, expectedClassId);
+                if (sf != null)
+                {
+                    TouchLruLocked(entry);
+                    return sf;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static SerializedFile? TryFindSerializedFileInEntry(
+        CachedBundleEntry entry,
+        string? requestedLeafFileName,
+        long pathId,
+        ClassIDType expectedClassId)
+    {
+        var files = entry.SerializedFiles;
+        if (files.Count == 0)
+        {
+            return null;
+        }
+
+        string leaf = ExtractLeafFileName(requestedLeafFileName);
+
+        // Pass 1: exact SerializedFile.fileName match that also owns the requested PathID/ClassID.
+        if (!string.IsNullOrEmpty(leaf))
+        {
+            for (int i = 0; i < files.Count; i++)
+            {
+                var sf = files[i];
+                if (string.Equals(sf.fileName, leaf, StringComparison.OrdinalIgnoreCase)
+                    && (pathId == 0 || MatchesObjectInfo(sf, pathId, expectedClassId)))
+                {
+                    return sf;
+                }
+            }
+        }
+
+        // Pass 2: sibling SerializedFile inside the same physical bundle that contains the PathID/ClassID.
+        if (pathId != 0)
+        {
+            for (int i = 0; i < files.Count; i++)
+            {
+                var sf = files[i];
+                if (MatchesObjectInfo(sf, pathId, expectedClassId))
+                {
+                    return sf;
+                }
+            }
+        }
+
+        // Pass 3: when PathID == 0, return exact name match or sole file.
+        if (pathId == 0)
+        {
+            if (!string.IsNullOrEmpty(leaf))
+            {
+                for (int i = 0; i < files.Count; i++)
+                {
+                    if (string.Equals(files[i].fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return files[i];
+                    }
+                }
+            }
+
+            if (files.Count == 1)
+            {
+                return files[0];
+            }
+        }
+
+        return null;
+    }
+
+    private static bool MatchesObjectInfo(SerializedFile sf, long pathId, ClassIDType expectedClassId)
+    {
+        if (sf.TryGetObject(pathId, out var existing) && existing != null)
+        {
+            return expectedClassId == ClassIDType.UnknownType || existing.type == expectedClassId;
+        }
+
+        if (sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(pathId, out var info) && info != null)
+        {
+            return expectedClassId == ClassIDType.UnknownType || info.classID == (int)expectedClassId;
+        }
+
+        return false;
+    }
+
+    private AssetsManager GetOrCreateActiveManagerLocked()
+    {
+        if (_activeManager == null)
+        {
+            _activeManager = CreateEphemeralAssetsManager();
+        }
+        return _activeManager;
+    }
+
+    private AssetsManager CreateEphemeralAssetsManager() => new()
+    {
+        LazyLoading = true,
+        AutoLoadExternalDependencies = false,
+        AutoLoadCatalogDependencies = false,
+        ProjectRoot = _mainAssetsManager.ProjectRoot,
+        SpecifyUnityVersion = _mainAssetsManager.SpecifyUnityVersion
+    };
+
+    private CachedBundleEntry? EnsureDiskFileLoadedInSession(string diskPath, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string fullPath = Path.GetFullPath(diskPath);
 
-        lock (_ephemeralLock)
+        while (true)
         {
-            if (_disposed || !_openedDiskPaths.Add(fullPath))
+            cancellationToken.ThrowIfCancellationRequested();
+            ManualResetEventSlim? waitGate = null;
+            ManualResetEventSlim? ownedGate = null;
+            AssetsManager activeManager;
+
+            lock (_bundleTableLock)
             {
-                return;
+                if (_disposed || _failedDiskPaths.Contains(fullPath))
+                {
+                    return null;
+                }
+
+                if (_bundlesByDiskPath.TryGetValue(fullPath, out var existing))
+                {
+                    TouchLruLocked(existing);
+                    return existing;
+                }
+
+                if (!_inFlightOpens.TryGetValue(fullPath, out waitGate))
+                {
+                    ownedGate = new ManualResetEventSlim(false);
+                    _inFlightOpens[fullPath] = ownedGate;
+                }
+
+                activeManager = GetOrCreateActiveManagerLocked();
             }
 
-            var ephemeral = GetOrCreateEphemeralManager();
-            var addedFiles = new List<SerializedFile>(2);
+            if (waitGate != null)
+            {
+                waitGate.Wait(cancellationToken);
+                continue;
+            }
+
+            CachedBundleEntry? openedEntry = null;
+            bool failed = false;
             try
             {
-                if (fullPath.EndsWith(".split0", StringComparison.OrdinalIgnoreCase))
-                {
-                    int before = ephemeral.assetsFileList.Count;
-                    ephemeral.LoadFilesForPreview(fullPath);
-                    CollectNewFilesLocked(ephemeral, before, addedFiles);
-                }
-                else
-                {
-                    var reader = new FileReader(fullPath);
-                    switch (reader.FileType)
-                    {
-                        case FileType.BundleFile:
-                            try
-                            {
-                                LoadBundleIntoEphemeralLocked(reader, fullPath, ephemeral, addedFiles);
-                            }
-                            finally
-                            {
-                                reader.Dispose();
-                            }
-                            break;
-
-                        case FileType.AssetsFile:
-                            try
-                            {
-                                var sf = new SerializedFile(reader, ephemeral);
-                                sf.originalPath = fullPath;
-                                ApplyVersionAndTypeTrees(sf, bundleUnityRevision: null);
-                                AddSerializedFileLocked(ephemeral, sf, addedFiles);
-                            }
-                            catch
-                            {
-                                reader.Dispose();
-                                throw;
-                            }
-                            break;
-
-                        case FileType.WebFile:
-                        case FileType.GZipFile:
-                        case FileType.BrotliFile:
-                        case FileType.ZipFile:
-                            reader.Dispose();
-                            int before = ephemeral.assetsFileList.Count;
-                            ephemeral.LoadFilesForPreview(fullPath);
-                            CollectNewFilesLocked(ephemeral, before, addedFiles);
-                            break;
-
-                        default:
-                            reader.Dispose();
-                            break;
-                    }
-                }
-
-                for (int i = 0; i < addedFiles.Count; i++)
-                {
-                    IndexRelevantObjectsForShaderResolution(ephemeral, addedFiles[i]);
-                }
+                openedEntry = OpenDiskFileIntoEntry(fullPath, activeManager);
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Real shader ephemeral open failed for '{Path.GetFileName(fullPath)}': {ex.Message}");
+                failed = true;
+                LogWarningOnce(
+                    fullPath,
+                    "ephemeral-open-failed",
+                    $"Real shader ephemeral open failed for '{Path.GetFileName(fullPath)}': {ex.Message}");
+            }
+            finally
+            {
+                lock (_bundleTableLock)
+                {
+                    if (_disposed)
+                    {
+                        openedEntry?.Dispose();
+                        openedEntry = null;
+                    }
+                    else if (openedEntry != null && openedEntry.SerializedFiles.Count > 0)
+                    {
+                        AttachOpenedEntryLocked(activeManager, openedEntry);
+                    }
+                    else
+                    {
+                        openedEntry?.Dispose();
+                        openedEntry = null;
+                        if (failed)
+                        {
+                            _failedDiskPaths.Add(fullPath);
+                        }
+                    }
+
+                    _inFlightOpens.Remove(fullPath);
+                    ownedGate!.Set();
+                }
+            }
+
+            return openedEntry;
+        }
+    }
+
+    private CachedBundleEntry? OpenDiskFileIntoEntry(string fullPath, AssetsManager activeManager)
+    {
+        var entry = new CachedBundleEntry { FullDiskPath = fullPath };
+        try
+        {
+            if (fullPath.EndsWith(".split0", StringComparison.OrdinalIgnoreCase))
+            {
+                LoadWrapperFileIntoEntry(fullPath, activeManager, entry);
+                return entry;
+            }
+
+            var reader = new FileReader(fullPath);
+            switch (reader.FileType)
+            {
+                case FileType.BundleFile:
+                    try
+                    {
+                        LoadBundleIntoEntry(reader, fullPath, activeManager, entry);
+                    }
+                    finally
+                    {
+                        reader.Dispose();
+                    }
+                    break;
+
+                case FileType.AssetsFile:
+                    try
+                    {
+                        var sf = new SerializedFile(reader, activeManager);
+                        sf.originalPath = fullPath;
+                        ApplyVersionAndTypeTrees(sf, bundleUnityRevision: null);
+                        entry.SerializedFiles.Add(sf);
+                    }
+                    catch
+                    {
+                        reader.Dispose();
+                        throw;
+                    }
+                    break;
+
+                case FileType.WebFile:
+                case FileType.GZipFile:
+                case FileType.BrotliFile:
+                case FileType.ZipFile:
+                    reader.Dispose();
+                    LoadWrapperFileIntoEntry(fullPath, activeManager, entry);
+                    break;
+
+                default:
+                    reader.Dispose();
+                    entry.Dispose();
+                    return null;
+            }
+
+            return entry;
+        }
+        catch
+        {
+            entry.Dispose();
+            throw;
+        }
+    }
+
+    private void LoadWrapperFileIntoEntry(string fullPath, AssetsManager activeManager, CachedBundleEntry entry)
+    {
+        entry.UsesWrapperManagerResources = true;
+        lock (_bundleTableLock)
+        {
+            int before;
+            lock (activeManager.loadLock)
+            {
+                before = activeManager.assetsFileList.Count;
+            }
+
+            activeManager.LoadFilesForPreview(fullPath);
+
+            lock (activeManager.loadLock)
+            {
+                for (int i = before; i < activeManager.assetsFileList.Count; i++)
+                {
+                    var sf = activeManager.assetsFileList[i];
+                    if (sf == null)
+                    {
+                        continue;
+                    }
+
+                    ApplyVersionAndTypeTrees(sf, bundleUnityRevision: null);
+                    entry.SerializedFiles.Add(sf);
+                }
             }
         }
     }
 
-    private void LoadBundleIntoEphemeralLocked(
+    private void LoadBundleIntoEntry(
         FileReader reader,
         string originalPath,
-        AssetsManager ephemeral,
-        List<SerializedFile> addedFiles)
+        AssetsManager activeManager,
+        CachedBundleEntry entry)
     {
         var bundleFile = new BundleFile(
             reader,
@@ -988,29 +1951,36 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
         if (bundleFile.BlocksStream != null)
         {
-            ephemeral.bundleStreams.Add(bundleFile.BlocksStream);
+            entry.Streams.Add(bundleFile.BlocksStream);
         }
 
         string baseDir = Path.GetDirectoryName(originalPath) ?? string.Empty;
         var seenFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < entry.SerializedFiles.Count; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(entry.SerializedFiles[i].fileName))
+            {
+                seenFileNames.Add(entry.SerializedFiles[i].fileName);
+            }
+        }
 
         for (int i = 0; i < bundleFile.fileList.Length; i++)
         {
-            var entry = bundleFile.fileList[i];
-            if (entry == null)
+            var fileEntry = bundleFile.fileList[i];
+            if (fileEntry == null)
             {
                 continue;
             }
 
-            string dummyPath = BuildSafeEntryPath(baseDir, entry.path);
+            string dummyPath = BuildSafeEntryPath(baseDir, fileEntry.path);
             FileReader subReader;
             try
             {
-                subReader = new FileReader(dummyPath, entry.stream);
+                subReader = new FileReader(dummyPath, fileEntry.stream);
             }
             catch
             {
-                entry.stream.Dispose();
+                fileEntry.stream.Dispose();
                 continue;
             }
 
@@ -1024,20 +1994,26 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
                 try
                 {
-                    var sf = new SerializedFile(subReader, ephemeral);
+                    var sf = new SerializedFile(subReader, activeManager);
                     sf.originalPath = originalPath;
                     ApplyVersionAndTypeTrees(sf, bundleFile.m_Header.unityRevision);
-                    AddSerializedFileLocked(ephemeral, sf, addedFiles);
+                    entry.SerializedFiles.Add(sf);
                 }
                 catch (Exception ex)
                 {
-                    Logger.Warning($"Real shader ephemeral bundle skipped entry '{entry.fileName}' in '{Path.GetFileName(originalPath)}': {ex.Message}");
+                    LogWarningOnce(
+                        $"{originalPath}|{fileEntry.fileName}",
+                        "bundle-entry-skipped",
+                        $"Real shader ephemeral bundle skipped entry '{fileEntry.fileName}' in '{Path.GetFileName(originalPath)}': {ex.Message}");
                     subReader.Dispose();
                 }
             }
             else
             {
-                ephemeral.RegisterResourceFileReader(subReader, entry.fileName, entry.path, subReader.FullPath);
+                entry.ResourceReaders.Add(subReader);
+                entry.ResourceRegistrations.Add(new ResourceRegistration(
+                    subReader,
+                    new[] { fileEntry.fileName, fileEntry.path, subReader.FullPath }));
             }
         }
 
@@ -1046,36 +2022,205 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             using var segReader = BundleFile.OpenSegmentReader(reader, segment);
             if (segReader.FileType == FileType.BundleFile)
             {
-                LoadBundleIntoEphemeralLocked(segReader, originalPath, ephemeral, addedFiles);
+                LoadBundleIntoEntry(segReader, originalPath, activeManager, entry);
             }
         }
     }
 
-    private void CollectNewFilesLocked(AssetsManager ephemeral, int startIndex, List<SerializedFile> addedFiles)
+    private void AttachOpenedEntryLocked(AssetsManager activeManager, CachedBundleEntry entry)
     {
-        lock (ephemeral.loadLock)
+        if (!entry.UsesWrapperManagerResources)
         {
-            for (int i = startIndex; i < ephemeral.assetsFileList.Count; i++)
+            lock (activeManager.loadLock)
             {
-                var sf = ephemeral.assetsFileList[i];
-                if (sf == null)
+                for (int i = 0; i < entry.SerializedFiles.Count; i++)
                 {
-                    continue;
+                    activeManager.assetsFileList.Add(entry.SerializedFiles[i]);
+                }
+            }
+
+            for (int i = 0; i < entry.ResourceRegistrations.Count; i++)
+            {
+                var reg = entry.ResourceRegistrations[i];
+                activeManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
+            }
+        }
+
+        for (int i = 0; i < entry.SerializedFiles.Count; i++)
+        {
+            var sf = entry.SerializedFiles[i];
+            IndexRelevantObjectsForShaderResolution(activeManager, sf);
+            RegisterFileNameMappingLocked(sf.fileName, entry);
+        }
+
+        entry.LruNode = _lruList.AddFirst(entry);
+        _bundlesByDiskPath[entry.FullDiskPath] = entry;
+        Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
+        Interlocked.Increment(ref _totalBundleOpenCount);
+    }
+
+    private void RegisterFileNameMappingLocked(string? fileName, CachedBundleEntry entry)
+    {
+        string leaf = ExtractLeafFileName(fileName);
+        if (string.IsNullOrEmpty(leaf))
+        {
+            return;
+        }
+
+        if (!_bundlesByFileName.TryGetValue(leaf, out var list))
+        {
+            list = new List<CachedBundleEntry>(1);
+            _bundlesByFileName[leaf] = list;
+        }
+
+        if (!list.Contains(entry))
+        {
+            list.Add(entry);
+        }
+    }
+
+    private void UnregisterFileNameMappingsLocked(CachedBundleEntry entry)
+    {
+        for (int i = 0; i < entry.SerializedFiles.Count; i++)
+        {
+            string leaf = ExtractLeafFileName(entry.SerializedFiles[i].fileName);
+            if (string.IsNullOrEmpty(leaf))
+            {
+                continue;
+            }
+
+            if (_bundlesByFileName.TryGetValue(leaf, out var list))
+            {
+                list.Remove(entry);
+                if (list.Count == 0)
+                {
+                    _bundlesByFileName.Remove(leaf);
+                }
+            }
+        }
+    }
+
+    private void TouchLruLocked(CachedBundleEntry entry)
+    {
+        if (entry.LruNode != null && !ReferenceEquals(_lruList.First, entry.LruNode))
+        {
+            _lruList.Remove(entry.LruNode);
+            _lruList.AddFirst(entry.LruNode);
+        }
+    }
+
+    private void TryTrimLruToCapacity(bool blocking)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        bool acquired = blocking
+            ? AcquireWriteLock()
+            : _evictionLock.TryEnterWriteLock(0);
+        if (!acquired)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_disposed || _bundlesByDiskPath.Count <= _maxOpenBundles)
+            {
+                return;
+            }
+
+            bool evictedAny = false;
+            while (_bundlesByDiskPath.Count > _maxOpenBundles && _lruList.Last != null)
+            {
+                var victim = _lruList.Last.Value;
+                _lruList.RemoveLast();
+                _bundlesByDiskPath.Remove(victim.FullDiskPath);
+                UnregisterFileNameMappingsLocked(victim);
+                victim.Dispose();
+                Interlocked.Increment(ref _totalEvictedBundleCount);
+                evictedAny = true;
+            }
+
+            if (!evictedAny)
+            {
+                return;
+            }
+
+            // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
+            // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
+            var wrapperEntries = new List<CachedBundleEntry>();
+            for (var node = _lruList.First; node != null; node = node.Next)
+            {
+                if (node.Value.UsesWrapperManagerResources)
+                {
+                    wrapperEntries.Add(node.Value);
+                }
+            }
+
+            for (int i = 0; i < wrapperEntries.Count; i++)
+            {
+                var wrapper = wrapperEntries[i];
+                if (wrapper.LruNode != null)
+                {
+                    _lruList.Remove(wrapper.LruNode);
+                }
+                _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
+                UnregisterFileNameMappingsLocked(wrapper);
+                wrapper.Dispose();
+                Interlocked.Increment(ref _totalEvictedBundleCount);
+            }
+
+            var oldManager = _activeManager;
+            var freshManager = CreateEphemeralAssetsManager();
+
+            for (var node = _lruList.First; node != null; node = node.Next)
+            {
+                var kept = node.Value;
+                for (int i = 0; i < kept.SerializedFiles.Count; i++)
+                {
+                    var sf = kept.SerializedFiles[i];
+                    sf.Objects?.Clear();
+                    sf.ObjectsDic?.Clear();
+                    sf.assetsManager = freshManager;
+                    freshManager.assetsFileList.Add(sf);
+                    IndexRelevantObjectsForShaderResolution(freshManager, sf);
                 }
 
-                ApplyVersionAndTypeTrees(sf, bundleUnityRevision: null);
-                addedFiles.Add(sf);
+                for (int i = 0; i < kept.ResourceRegistrations.Count; i++)
+                {
+                    var reg = kept.ResourceRegistrations[i];
+                    freshManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
+                }
             }
+
+            _activeManager = freshManager;
+            Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
+
+            if (oldManager != null)
+            {
+                // Detach metadata without calling oldManager.Dispose() so process-global
+                // decryption/source-hash caches stay intact and live kept readers stay open.
+                oldManager.assetsFileList.Clear();
+                oldManager.ProjectIndex.Clear();
+                oldManager.LruCache.Clear();
+                while (oldManager.bundleStreams.TryTake(out var wrapperStream))
+                {
+                    try { wrapperStream.Dispose(); } catch { }
+                }
+            }
+        }
+        finally
+        {
+            _evictionLock.ExitWriteLock();
         }
     }
 
-    private static void AddSerializedFileLocked(AssetsManager ephemeral, SerializedFile sf, List<SerializedFile> addedFiles)
+    private bool AcquireWriteLock()
     {
-        lock (ephemeral.loadLock)
-        {
-            ephemeral.assetsFileList.Add(sf);
-        }
-        addedFiles.Add(sf);
+        _evictionLock.EnterWriteLock();
+        return true;
     }
 
     private void ApplyVersionAndTypeTrees(SerializedFile sf, string? bundleUnityRevision)
@@ -1106,6 +2251,12 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return;
         }
 
+        // Match AssetHandleOrigin.Intern(SerializedFile) sourcePath selection so ProjectIndex.GetHandle(sf, pathId)
+        // always computes the exact same SourceHash even when originalPath is empty.
+        string effectiveOriginalPath = !string.IsNullOrWhiteSpace(sf.originalPath)
+            ? sf.originalPath
+            : (sf.fullName ?? string.Empty);
+
         for (int i = 0; i < sf.m_Objects.Count; i++)
         {
             var info = sf.m_Objects[i];
@@ -1116,7 +2267,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
             ephemeral.ProjectIndex.AddRecord(
                 serializedFileName: sf.fileName,
-                originalPath: sf.originalPath,
+                originalPath: effectiveOriginalPath,
                 pathId: info.m_PathID,
                 name: string.Empty,
                 type: (ClassIDType)info.classID,
@@ -1134,11 +2285,16 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         or ClassIDType.Cubemap
         or ClassIDType.Texture2DArray
         or ClassIDType.Texture3D
+        or ClassIDType.RenderTexture
         or ClassIDType.Font
         or ClassIDType.MonoScript
         or ClassIDType.MonoBehaviour;
 
-    private static T? TryGetObjectReadOnly<T>(AssetsManager manager, string? serializedFileName, long pathId)
+    private static T? TryGetObjectReadOnly<T>(
+        AssetsManager manager,
+        string? serializedFileName,
+        long pathId,
+        ClassIDType expectedClassId)
         where T : AssetStudio.Object
     {
         if (string.IsNullOrWhiteSpace(serializedFileName) || pathId == 0)
@@ -1146,12 +2302,77 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
-        if (!manager.TryFindSerializedFile(serializedFileName, null, out var sf) || sf == null)
+        var sf = FindSerializedFileReadOnly(manager, serializedFileName, pathId, expectedClassId);
+        if (sf == null)
         {
             return null;
         }
 
         return TryMaterializeFromSerializedFileReadOnly<T>(sf, pathId);
+    }
+
+    private static SerializedFile? FindSerializedFileReadOnly(
+        AssetsManager manager,
+        string serializedFileName,
+        long pathId,
+        ClassIDType expectedClassId)
+    {
+        string leaf = ExtractLeafFileName(serializedFileName);
+        if (string.IsNullOrEmpty(leaf))
+        {
+            return null;
+        }
+
+        SerializedFile? matchedByName = null;
+        string? matchedOriginalPath = null;
+
+        lock (manager.loadLock)
+        {
+            var list = manager.assetsFileList;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var candidate = list[i];
+                if (candidate == null)
+                {
+                    continue;
+                }
+
+                if (string.Equals(candidate.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pathId == 0 || MatchesObjectInfo(candidate, pathId, expectedClassId))
+                    {
+                        return candidate;
+                    }
+
+                    matchedByName ??= candidate;
+                    if (matchedOriginalPath == null && !string.IsNullOrWhiteSpace(candidate.originalPath))
+                    {
+                        matchedOriginalPath = candidate.originalPath;
+                    }
+                }
+            }
+
+            // Sibling serialized file fallback inside the same loaded bundle.
+            if (pathId != 0 && !string.IsNullOrWhiteSpace(matchedOriginalPath))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var sibling = list[i];
+                    if (sibling == null || ReferenceEquals(sibling, matchedByName))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(sibling.originalPath, matchedOriginalPath, StringComparison.OrdinalIgnoreCase)
+                        && MatchesObjectInfo(sibling, pathId, expectedClassId))
+                    {
+                        return sibling;
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     private static T? TryMaterializeFromSerializedFileReadOnly<T>(SerializedFile sf, long pathId)
@@ -1180,7 +2401,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         }
     }
 
-    private static T? MaterializeFromEphemeralFile<T>(SerializedFile sf, long pathId, bool cacheInFile)
+    private T? MaterializeFromEphemeralFile<T>(SerializedFile sf, long pathId, bool cacheInFile)
         where T : AssetStudio.Object
     {
         if (sf.TryGetObject(pathId, out var existing))
@@ -1207,8 +2428,98 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Real shader ephemeral read skipped PathID={pathId} in '{sf.fileName}': {ex.Message}");
+            LogWarningOnce(
+                $"{sf.fileName}#{pathId}",
+                "ephemeral-read-skipped",
+                $"Real shader ephemeral read skipped PathID={pathId} in '{sf.fileName}': {ex.Message}");
             return null;
+        }
+    }
+
+    private void LogWarningOnce(string key, string reason, string message)
+    {
+        if (!_loggedWarnings.TryAdd((key ?? string.Empty, reason ?? string.Empty), 0))
+        {
+            return;
+        }
+
+        if (Interlocked.Increment(ref _emittedWarningCount) <= MaxLoggedWarningsPerSession)
+        {
+            Logger.Warning(message);
+        }
+    }
+
+    private static string BuildMaterialFailureKey(Scene3DRenderItem item) =>
+        item.MaterialPathId != 0
+            ? $"{item.MaterialSourceFileName}#{item.MaterialPathId}"
+            : $"{item.SourceFileName}#{item.GameObjectPathId}:{item.MeshIndex}";
+
+    private static string BuildMaterialWarningKey(Material material) =>
+        $"{material.assetsFile?.fileName ?? string.Empty}#{material.m_PathID}:{material.m_Name}";
+
+    internal static string ExtractLeafFileName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string normalized = raw.Trim().Replace('\\', '/');
+        if (normalized.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized["archive:/".Length..];
+        }
+
+        int lastSlash = normalized.LastIndexOf('/');
+        return lastSlash >= 0 && lastSlash + 1 < normalized.Length
+            ? normalized[(lastSlash + 1)..]
+            : normalized;
+    }
+
+    private static List<string> BuildCandidateNames(string trimmed, out string leaf)
+    {
+        var list = new List<string>(4);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        AddCandidateNamesOrdered(list, seen, trimmed);
+        leaf = ExtractLeafFileName(trimmed);
+        return list;
+    }
+
+    private static void AddCandidateNamesOrdered(List<string> list, HashSet<string> seen, string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return;
+        }
+
+        void Add(string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value) && seen.Add(value))
+            {
+                list.Add(value);
+            }
+        }
+
+        string trimmed = raw.Trim();
+        Add(trimmed);
+
+        string normalized = trimmed.Replace('\\', '/');
+        if (normalized.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = normalized["archive:/".Length..];
+            Add(normalized);
+        }
+
+        int lastSlash = normalized.LastIndexOf('/');
+        string leaf = lastSlash >= 0 && lastSlash + 1 < normalized.Length
+            ? normalized[(lastSlash + 1)..]
+            : normalized;
+        Add(leaf);
+
+        if (leaf.StartsWith("cab-", StringComparison.OrdinalIgnoreCase)
+            && !leaf.StartsWith("CAB-", StringComparison.Ordinal))
+        {
+            Add("CAB-" + leaf[4..]);
         }
     }
 
@@ -1235,8 +2546,13 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
     public void Dispose()
     {
-        AssetsManager? toDispose;
-        lock (_ephemeralLock)
+        if (_disposed)
+        {
+            return;
+        }
+
+        _evictionLock.EnterWriteLock();
+        try
         {
             if (_disposed)
             {
@@ -1244,27 +2560,48 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             }
 
             _disposed = true;
-            _openedDiskPaths.Clear();
-            _loadedDirectExternals.Clear();
-            foreach (var gate in _inFlightDirectExternals.Values)
+            lock (_bundleTableLock)
             {
-                gate.Set();
-            }
-            _inFlightDirectExternals.Clear();
-            toDispose = _ephemeralManager;
-            _ephemeralManager = null;
-        }
+                foreach (var entry in _bundlesByDiskPath.Values)
+                {
+                    entry.Dispose();
+                }
 
-        if (toDispose != null)
+                _bundlesByDiskPath.Clear();
+                _bundlesByFileName.Clear();
+                _lruList.Clear();
+                _failedDiskPaths.Clear();
+                _diskPathCache.Clear();
+                foreach (var gate in _inFlightOpens.Values)
+                {
+                    gate.Set();
+                }
+                _inFlightOpens.Clear();
+                Volatile.Write(ref _openBundleCount, 0);
+            }
+
+            var manager = _activeManager;
+            _activeManager = null;
+            if (manager != null)
+            {
+                try
+                {
+                    // Clean up local manager resources without calling manager.Dispose(), which resets
+                    // process-global decryption and source-hash caches. ClearLoadedFilesKeepIndex closes
+                    // any wrapper resource readers/streams safely without touching global session caches.
+                    manager.assetsFileList.Clear();
+                    manager.ClearLoadedFilesKeepIndex();
+                    manager.ProjectIndex.Clear();
+                }
+                catch
+                {
+                    // Best-effort cleanup of session-local ephemeral streams.
+                }
+            }
+        }
+        finally
         {
-            try
-            {
-                toDispose.Dispose();
-            }
-            catch
-            {
-                // Best-effort cleanup of wave-local ephemeral bundle streams.
-            }
+            _evictionLock.ExitWriteLock();
         }
     }
 }
