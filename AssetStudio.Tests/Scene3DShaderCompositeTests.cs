@@ -138,22 +138,22 @@ public sealed class Scene3DShaderCompositeTests
         Assert.Same(frame1, control.TrySelectScene3DShaderFrameForComposite(view1, proj, eye1));
         Assert.Null(control.TrySelectScene3DShaderFrameForComposite(view2, proj, eye2));
 
-        // 2) Active pointer drag suppresses compositing even at the exact matching pose.
+        // 2) Active pointer drag suppresses legacy depth-composited frames, while live 60 FPS request capture stays active.
         SetPrivateField(control, "isSceneCameraPointerDragging", true);
         Assert.True(control.IsSceneCameraMoving);
         Assert.Null(control.TrySelectScene3DShaderFrameForComposite(view1, proj, eye1));
-        Assert.Null(control.CaptureScene3DShaderViewRequest());
+        Assert.NotNull(control.CaptureScene3DShaderViewRequest());
 
         // 3) Releasing pointer drag without recent timestamp restores settled compositing.
         SetPrivateField(control, "isSceneCameraPointerDragging", false);
         Assert.False(control.IsSceneCameraMoving);
         Assert.Same(frame1, control.TrySelectScene3DShaderFrameForComposite(view1, proj, eye1));
 
-        // 4) Active settle window suppresses compositing and capture.
+        // 4) Active settle window suppresses legacy depth-composited frames while allowing live 60 FPS capture.
         SetPrivateField(control, "lastSceneCameraMoveTimestamp", Stopwatch.GetTimestamp());
         Assert.True(control.IsSceneCameraMoving);
         Assert.Null(control.TrySelectScene3DShaderFrameForComposite(view1, proj, eye1));
-        Assert.Null(control.CaptureScene3DShaderViewRequest());
+        Assert.NotNull(control.CaptureScene3DShaderViewRequest());
 
         // Expired settle window restores settled state.
         long expiredTimestamp = Stopwatch.GetTimestamp() - (long)(Stopwatch.Frequency * 0.5);

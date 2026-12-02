@@ -261,9 +261,13 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<Scene3DRenderItem>? AnimateRequested;
     public event Action<bool>? ShaderViewToggled;
     public event Action? ShaderViewSceneResetRequested;
+    public event Action? ShaderOptionsChanged;
 
     private readonly Func<bool> _isShaderViewAvailable;
     private bool _isShaderViewEnabled;
+    private bool _enableShadows = true;
+    private bool _enableSkybox = true;
+    private bool _enableSceneFog = true;
     private string _shaderViewStatusText = string.Empty;
 
     public bool IsShaderViewAvailable => _isShaderViewAvailable();
@@ -281,6 +285,42 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                     ShaderViewStatusText = string.Empty;
                 }
                 ShaderViewToggled?.Invoke(coerced);
+            }
+        }
+    }
+
+    public bool EnableShadows
+    {
+        get => _enableShadows;
+        set
+        {
+            if (SetProperty(ref _enableShadows, value))
+            {
+                ShaderOptionsChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool EnableSkybox
+    {
+        get => _enableSkybox;
+        set
+        {
+            if (SetProperty(ref _enableSkybox, value))
+            {
+                ShaderOptionsChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool EnableSceneFog
+    {
+        get => _enableSceneFog;
+        set
+        {
+            if (SetProperty(ref _enableSceneFog, value))
+            {
+                ShaderOptionsChanged?.Invoke();
             }
         }
     }

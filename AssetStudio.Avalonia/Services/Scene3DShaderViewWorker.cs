@@ -35,6 +35,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     {
     }
 
+    public Scene3DShaderViewWorker(long? preferredAdapterLuid, bool enableSharedPresent)
+        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent), DefaultUploadBudgetMs)
+    {
+    }
+
     internal Scene3DShaderViewWorker(
         Func<D3D11ShaderPreviewRenderer.SceneRenderer> rendererFactory,
         double uploadBudgetMs = DefaultUploadBudgetMs)

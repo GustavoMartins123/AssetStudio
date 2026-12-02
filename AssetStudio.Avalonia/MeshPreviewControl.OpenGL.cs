@@ -676,6 +676,12 @@ void main()
         private int uniformSceneInstancedAlphaTest;
         private int uniformSceneInstancedCameraPos;
         private bool supportsBaseInstanceDraw;
+        private Services.D3D11AngleInterop? _d3d11AngleInterop;
+        private long? _preferredD3D11AdapterLuid;
+        private volatile bool _angleZeroCopyRuntimeDisabled;
+
+        public long? PreferredD3D11AdapterLuid => _preferredD3D11AdapterLuid;
+        public bool SupportsZeroCopyD3D11Interop => !_angleZeroCopyRuntimeDisabled && _d3d11AngleInterop?.IsAvailable == true;
 
         protected override void OnOpenGlInit(GlInterface gl)
         {
@@ -685,6 +691,17 @@ void main()
 
                 var version = gl.ContextInfo?.Version;
                 isGles = version.HasValue && version.Value.Type == GlProfileType.OpenGLES;
+                DisposeD3D11AngleInterop();
+                if (OperatingSystem.IsWindows() && isGles
+                    && Services.D3D11AngleInterop.TryCreate(out var angleInterop)
+                    && angleInterop != null)
+                {
+                    _d3d11AngleInterop = angleInterop;
+                    if (angleInterop.TryQueryAdapterLuid(out long adapterLuid) && adapterLuid != 0L)
+                    {
+                        _preferredD3D11AdapterLuid = adapterLuid;
+                    }
+                }
                 supportsBaseInstanceDraw = !isGles
                     && version.HasValue
                     && (version.Value.Major > 4 || (version.Value.Major == 4 && version.Value.Minor >= 2))
@@ -847,6 +864,7 @@ void main()
                 DeleteProgramIfCreated(ref pgmGreenID);
                 DeleteProgramIfCreated(ref pgmYellowID);
                 CleanupScene3DGpuResources();
+                DisposeD3D11AngleInterop();
                 supportsBaseInstanceDraw = false;
                 DeleteProgramIfCreated(ref pgmSceneInstancedID);
                 DeleteProgramIfCreated(ref pgmRedID);
@@ -856,6 +874,24 @@ void main()
             }
             catch
             {
+            }
+        }
+
+        private void DisposeD3D11AngleInterop()
+        {
+            var interop = _d3d11AngleInterop;
+            _d3d11AngleInterop = null;
+            _preferredD3D11AdapterLuid = null;
+            _angleZeroCopyRuntimeDisabled = false;
+            if (interop != null)
+            {
+                try
+                {
+                    interop.Dispose();
+                }
+                catch
+                {
+                }
             }
         }
 

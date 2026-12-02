@@ -275,8 +275,10 @@ namespace AssetStudio.Avalonia
             e.Pointer.Capture(null);
             if (wasCameraDragging && isScene3DMode && !scene3DSuspendedByHiddenTab)
             {
+                RefreshScene3DShaderCameraNow();
                 MarkSceneShaderDirty();
                 RequestNextFrameRendering();
+                SceneShaderLiveUpdateRequested?.Invoke();
             }
             e.Handled = true;
         }
@@ -487,7 +489,9 @@ namespace AssetStudio.Avalonia
                 StopSceneFlyTimer();
                 if (isScene3DMode && !scene3DSuspendedByHiddenTab)
                 {
+                    RefreshScene3DShaderCameraNow();
                     MarkSceneShaderDirty();
+                    SceneShaderLiveUpdateRequested?.Invoke();
                 }
             }
         }

@@ -10,7 +10,12 @@ using OpenTK.Graphics.OpenGL;
 
 namespace AssetStudio.Avalonia
 {
-    public sealed record Scene3DShaderViewItem(Scene3DRenderItem Item, System.Numerics.Matrix4x4 WorldRightHanded, float ViewDepth);
+    public sealed record Scene3DShaderViewItem(
+        Scene3DRenderItem Item,
+        System.Numerics.Matrix4x4 WorldRightHanded,
+        float ViewDepth,
+        System.Numerics.Vector3 EffectiveWorldMinRH = default,
+        System.Numerics.Vector3 EffectiveWorldMaxRH = default);
 
     public sealed record Scene3DShaderViewRequest(
         System.Numerics.Matrix4x4 ViewRightHanded,
@@ -27,7 +32,10 @@ namespace AssetStudio.Avalonia
         bool IsInteractiveQuality = false,
         float? NearPlane = null,
         float? FarPlane = null,
-        Scene3DEffectiveLighting? EffectiveLighting = null);
+        Scene3DEffectiveLighting? EffectiveLighting = null,
+        MaterialLivePreviewOverride? LiveMaterialOverride = null,
+        IReadOnlyDictionary<Scene3DEditKey, MaterialLivePreviewOverride>? SessionMaterialOverrides = null,
+        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? SessionTextureOverrides = null);
 
     public partial class MeshPreviewControl
     {
@@ -85,8 +93,19 @@ void main()
     gl_FragDepth = depth;
 }";
 
+        private const string fsSceneShaderUnifiedPresent = @"
+in vec2 vUv;
+uniform sampler2D uColor;
+out vec4 fragColor;
+void main()
+{
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    fragColor = vec4(texture(uColor, uv).rgb, 1.0);
+}";
+
         internal static string SceneShaderCompositeFragmentShaderSource => fsSceneShaderComposite;
         internal static string SceneShaderTransparentCompositeFragmentShaderSource => fsSceneShaderTransparentComposite;
+        internal static string SceneShaderUnifiedPresentFragmentShaderSource => fsSceneShaderUnifiedPresent;
 
         internal static string BuildSceneShaderFragmentPrecisionHeader(bool isGlesContext) =>
             isGlesContext
@@ -254,6 +273,8 @@ void main()
             float NearPlane,
             float FarPlane);
 
+        private readonly record struct SharedPresentSurfaceKey(nint Handle, int Width, int Height);
+
         private Scene3DShaderCameraSnapshot? lastScene3DShaderCamera;
         private Scene3DShaderCameraSnapshot? lastCapturedScene3DShaderCamera;
         private Scene3DShaderFrame? pendingScene3DShaderFrame;
@@ -262,10 +283,12 @@ void main()
         private bool pendingReleaseSceneShaderTextures;
         private int sceneShaderCompositeProgram;
         private int sceneShaderTransparentCompositeProgram;
+        private int sceneShaderUnifiedPresentProgram;
         private int uniformSceneShaderColor = -1;
         private int uniformSceneShaderDepth = -1;
         private int uniformSceneShaderTransparentColor = -1;
         private int uniformSceneShaderTransparentDepth = -1;
+        private int uniformSceneShaderUnifiedColor = -1;
         private int sceneShaderCompositeVao;
         private int sceneShaderColorTexture;
         private int sceneShaderColorTexWidth;
@@ -279,6 +302,8 @@ void main()
         private int sceneShaderTransparentDepthTexture;
         private int sceneShaderTransparentDepthTexWidth;
         private int sceneShaderTransparentDepthTexHeight;
+        private int sceneShaderAngleSharedTexture;
+        private readonly Dictionary<SharedPresentSurfaceKey, nint> sceneShaderAngleSurfaces = new();
         private SceneShaderPboPair sceneShaderColorPbos;
         private SceneShaderPboPair sceneShaderDepthPbos;
         private SceneShaderPboPair sceneShaderTransparentColorPbos;
@@ -297,8 +322,14 @@ void main()
         private bool lastSyncedVmUseSceneLights = true;
         private Scene3DDisplayMode lastObservedShaderDisplayMode = Scene3DDisplayMode.LitPbr;
         private bool lastObservedShaderUseSceneLights = true;
+        private bool lastObservedShaderEnableShadows = true;
+        private bool lastObservedShaderEnableSkybox = true;
+        private bool lastObservedShaderEnableSceneFog = true;
         private long lastSceneCameraMoveTimestamp;
+        private long lastSceneCameraLiveNotifyTimestamp;
         private volatile bool isSceneCameraPointerDragging;
+
+        internal event Action? SceneShaderLiveUpdateRequested;
 
         public long SceneShaderDirtyVersion
         {
@@ -355,6 +386,30 @@ void main()
             pendingReleaseSceneShaderTextures = true;
         }
 
+        public void NotifySceneShaderOptionsChanged()
+        {
+            MarkSceneShaderDirty();
+            if (isScene3DMode && !scene3DSuspendedByHiddenTab)
+            {
+                RequestNextFrameRendering();
+                SceneShaderLiveUpdateRequested?.Invoke();
+            }
+        }
+
+        private void RefreshScene3DShaderCameraNow()
+        {
+            var vm = activeSceneViewModel;
+            if (!isScene3DMode || vm == null || Bounds.Width <= 1.0 || Bounds.Height <= 1.0)
+            {
+                return;
+            }
+
+            float aspect = (float)(Bounds.Width / Bounds.Height);
+            ComputeActiveScene3DMatrices(vm, aspect, out var sysView, out var sysProj, out var activeCamPos);
+            GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane);
+            UpdateScene3DShaderCameraSnapshot(sysView, sysProj, activeCamPos, nearPlane, farPlane);
+        }
+
         private void NotifySceneCameraMoved(bool pointerDrag = false)
         {
             if (!isScene3DMode)
@@ -367,8 +422,17 @@ void main()
                 isSceneCameraPointerDragging = true;
             }
 
-            Volatile.Write(ref lastSceneCameraMoveTimestamp, Stopwatch.GetTimestamp());
+            long now = Stopwatch.GetTimestamp();
+            Volatile.Write(ref lastSceneCameraMoveTimestamp, now);
+            RefreshScene3DShaderCameraNow();
             MarkSceneShaderDirty();
+
+            long prevNotify = Volatile.Read(ref lastSceneCameraLiveNotifyTimestamp);
+            if (prevNotify == 0 || (now - prevNotify) * 1000.0 / Stopwatch.Frequency >= 12.0)
+            {
+                Volatile.Write(ref lastSceneCameraLiveNotifyTimestamp, now);
+                SceneShaderLiveUpdateRequested?.Invoke();
+            }
         }
 
         private void ResetSceneCameraMoveTimestamp()
@@ -448,6 +512,28 @@ void main()
             {
                 lastObservedShaderUseSceneLights = currentUseSceneLights;
                 changed = true;
+            }
+
+            var vm = activeSceneViewModel;
+            if (vm != null)
+            {
+                if (vm.EnableShadows != lastObservedShaderEnableShadows)
+                {
+                    lastObservedShaderEnableShadows = vm.EnableShadows;
+                    changed = true;
+                }
+
+                if (vm.EnableSkybox != lastObservedShaderEnableSkybox)
+                {
+                    lastObservedShaderEnableSkybox = vm.EnableSkybox;
+                    changed = true;
+                }
+
+                if (vm.EnableSceneFog != lastObservedShaderEnableSceneFog)
+                {
+                    lastObservedShaderEnableSceneFog = vm.EnableSceneFog;
+                    changed = true;
+                }
             }
 
             if (changed)
@@ -540,18 +626,28 @@ void main()
         internal static bool IsValidSceneShaderFrame(Scene3DShaderFrame? frame)
         {
             if (frame == null
-                || frame.RenderedItemIndices == null
-                || frame.RenderedItemIndices.Count == 0
                 || frame.Width <= 0
-                || frame.Height <= 0
-                || frame.RgbaPixels == null
-                || frame.Depth == null)
+                || frame.Height <= 0)
             {
                 return false;
             }
 
             long pixelCount = (long)frame.Width * frame.Height;
             if (pixelCount <= 0 || pixelCount > int.MaxValue / 4)
+            {
+                return false;
+            }
+
+            if (frame.IsUnifiedSceneFrame)
+            {
+                return frame.SharedPresentHandle != 0
+                    || (frame.RgbaPixels != null && frame.RgbaPixels.Length >= pixelCount * 4);
+            }
+
+            if (frame.RenderedItemIndices == null
+                || frame.RenderedItemIndices.Count == 0
+                || frame.RgbaPixels == null
+                || frame.Depth == null)
             {
                 return false;
             }
@@ -583,7 +679,19 @@ void main()
             System.Numerics.Matrix4x4? renderedViewProj,
             in System.Numerics.Matrix4x4 currentViewProj)
         {
-            if (isCameraMoving || !IsValidSceneShaderFrame(frame))
+            if (!IsValidSceneShaderFrame(frame))
+            {
+                return false;
+            }
+
+            // Unified GPU frames render the entire scene (skybox + real shaders + fallback PBR + shadows + transparents),
+            // so never suppress them during camera movement and never pop back to OpenGL while the next 60 FPS frame renders.
+            if (frame!.IsUnifiedSceneFrame)
+            {
+                return true;
+            }
+
+            if (isCameraMoving)
             {
                 return false;
             }
@@ -630,7 +738,6 @@ void main()
                 || vm == null
                 || camera == null
                 || IsScene3DRenderingPaused
-                || IsSceneCameraMoving
                 || !IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
             {
                 return null;
@@ -646,6 +753,8 @@ void main()
             HashSet<Scene3DEditKey>? sessionMaterialKeys;
             HashSet<int>? sessionTextureIndices;
             Dictionary<int, Scene3DMeshGeometryPayload>? sessionMeshOverrides;
+            Dictionary<Scene3DEditKey, MaterialLivePreviewOverride>? sessionMaterialOverrides = null;
+            Dictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides = null;
             IReadOnlyDictionary<int, Scene3DAnimatedMeshFrame> animatedMeshes;
             lock (scene3DUploadLock)
             {
@@ -656,6 +765,24 @@ void main()
                     out sessionMaterialKeys,
                     out sessionTextureIndices,
                     out sessionMeshOverrides);
+                if (desiredSessionMaterialOverrides.Count > 0)
+                {
+                    sessionMaterialOverrides = new Dictionary<Scene3DEditKey, MaterialLivePreviewOverride>(desiredSessionMaterialOverrides);
+                }
+                if (desiredSessionTextureOverrides.Count > 0)
+                {
+                    sessionTextureOverrides = new Dictionary<int, MaterialLiveTexturePayload>();
+                    foreach (var req in desiredSessionTextureOverrides.Values)
+                    {
+                        foreach (int idx in req.TextureIndices)
+                        {
+                            if (idx >= 0)
+                            {
+                                sessionTextureOverrides[idx] = req.Payload;
+                            }
+                        }
+                    }
+                }
                 SnapshotSceneAnimationMeshesLocked(out animationVersion, out animatedMeshes);
             }
 
@@ -667,7 +794,7 @@ void main()
             var frustum = ViewFrustum.FromViewProjection(viewProj);
             var filters = vm.CreateFilterOptions();
             bool useSceneLights = ResolveCurrentScene3DUseSceneLights(vm);
-            var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights);
+            var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights, snapshot.Environment);
 
             // Reuse the lock-free occlusion snapshot published by the GL pass; never lock or rasterize on the UI thread.
             var occlusionSnapshot = filters.EnableOcclusionCulling
@@ -684,6 +811,7 @@ void main()
 
             var visible = new List<Scene3DShaderViewItem>(Math.Min(snapshot.Items.Count, 1024));
             HashSet<int>? liveEditedItems = null;
+            const float ShadowOnlyMaxDistSq = 250f * 250f;
 
             foreach (var item in snapshot.Items)
             {
@@ -701,6 +829,29 @@ void main()
                 if (hasTransformOverride)
                 {
                     ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out world, out min, out max, out active);
+                }
+
+                if (item.IsShadowsOnly)
+                {
+                    bool passesShadow = hasTransformOverride
+                        ? PassesShadowCasterFilterWithOverride(item, filters, active)
+                        : Scene3DSceneBuilder.PassesShadowCasterFilter(item, filters);
+                    if (!passesShadow || !active)
+                    {
+                        continue;
+                    }
+
+                    var shadowCenterWorld = (min + max) * 0.5f;
+                    if (filters.EnableFrustumCulling
+                        && !frustum.IntersectsAabb(min, max)
+                        && System.Numerics.Vector3.DistanceSquared(shadowCenterWorld, eye) > ShadowOnlyMaxDistSq)
+                    {
+                        continue;
+                    }
+
+                    var shadowViewCenter = System.Numerics.Vector3.Transform(shadowCenterWorld, view);
+                    visible.Add(new Scene3DShaderViewItem(item, world, -shadowViewCenter.Z, min, max));
+                    continue;
                 }
 
                 bool passes = hasTransformOverride
@@ -727,7 +878,7 @@ void main()
                 }
 
                 var center = System.Numerics.Vector3.Transform((min + max) * 0.5f, view);
-                visible.Add(new Scene3DShaderViewItem(item, world, -center.Z));
+                visible.Add(new Scene3DShaderViewItem(item, world, -center.Z, min, max));
             }
 
             Volatile.Write(ref lastCapturedScene3DShaderCamera, camera);
@@ -747,7 +898,25 @@ void main()
                 IsInteractiveQuality: false,
                 NearPlane: camera.NearPlane,
                 FarPlane: camera.FarPlane,
-                EffectiveLighting: effectiveLighting);
+                EffectiveLighting: effectiveLighting,
+                LiveMaterialOverride: liveMaterial,
+                SessionMaterialOverrides: sessionMaterialOverrides,
+                SessionTextureOverrides: sessionTextureOverrides);
+        }
+
+        private static bool PassesShadowCasterFilterWithOverride(
+            Scene3DRenderItem item,
+            Scene3DFilterOptions filters,
+            bool effectiveIsActive)
+        {
+            if (item.IsCollider || item.CastShadows == Renderer.ShadowCastingModeOff) return false;
+            if (!filters.ShowRenderers) return false;
+            if (!effectiveIsActive && !filters.ShowInactiveObjects) return false;
+            if (filters.VisibleLayers != null && !filters.VisibleLayers.Contains(item.Layer))
+            {
+                return false;
+            }
+            return true;
         }
 
         private static bool IsItemLiveEditedForShaderView(
@@ -867,7 +1036,7 @@ void main()
         {
             var currentViewProj = UpdateScene3DShaderCameraSnapshot(view, projection, eye, nearPlane, farPlane);
 
-            if (IsSceneCameraMoving || !IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
+            if (!IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
             {
                 return null;
             }
@@ -880,12 +1049,12 @@ void main()
                 frameViewProj = pendingScene3DShaderViewProj;
             }
 
-            if (!CanCompositeScene3DShaderFrame(frame, isCameraMoving: false, frameViewProj, currentViewProj))
+            if (!CanCompositeScene3DShaderFrame(frame, IsSceneCameraMoving, frameViewProj, currentViewProj))
             {
                 return null;
             }
 
-            if (!frameViewProj.HasValue)
+            if (!frame!.IsUnifiedSceneFrame && !frameViewProj.HasValue)
             {
                 lock (scene3DUploadLock)
                 {
@@ -904,14 +1073,27 @@ void main()
             System.Numerics.Matrix4x4 projection,
             System.Numerics.Vector3 eye,
             float nearPlane,
-            float farPlane)
+            float farPlane,
+            out bool unifiedPresented)
         {
+            unifiedPresented = false;
             var frame = TrySelectScene3DShaderFrameForComposite(view, projection, eye, nearPlane, farPlane);
 
             TryReleasePendingSceneShaderTextures();
 
             if (frame == null || sceneShaderCompositeFailed || !EnsureSceneShaderCompositeProgram())
             {
+                return null;
+            }
+
+            if (frame.IsUnifiedSceneFrame)
+            {
+                if (TryPresentUnifiedScene3DShaderFrame(frame))
+                {
+                    unifiedPresented = true;
+                    return frame;
+                }
+
                 return null;
             }
 
@@ -997,6 +1179,210 @@ void main()
             return frame;
         }
 
+        private bool TryPresentUnifiedScene3DShaderFrame(Scene3DShaderFrame frame)
+        {
+            if (sceneShaderUnifiedPresentProgram == 0 || sceneShaderCompositeVao == 0)
+            {
+                return false;
+            }
+
+            // 1. Zero-copy ANGLE/D3D11 shared texture presentation when available.
+            if (frame.SharedPresentHandle != 0 && SupportsZeroCopyD3D11Interop && _d3d11AngleInterop != null)
+            {
+                if (TryGetOrWrapSceneShaderAngleSurface(frame.SharedPresentHandle, frame.Width, frame.Height, out nint eglSurface))
+                {
+                    if (sceneShaderAngleSharedTexture == 0)
+                    {
+                        sceneShaderAngleSharedTexture = GL.GenTexture();
+                        GL.ActiveTexture(TextureUnit.Texture0);
+                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleSharedTexture);
+                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
+                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
+                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+                    }
+                    else
+                    {
+                        GL.ActiveTexture(TextureUnit.Texture0);
+                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleSharedTexture);
+                    }
+
+                    if (_d3d11AngleInterop.BindTexImage(eglSurface))
+                    {
+                        try
+                        {
+                            DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: true);
+                        }
+                        finally
+                        {
+                            _d3d11AngleInterop.ReleaseTexImage(eglSurface);
+                            GL.ActiveTexture(TextureUnit.Texture0);
+                            GL.BindTexture(TextureTarget.Texture2D, 0);
+                        }
+                        return true;
+                    }
+
+                    GL.BindTexture(TextureTarget.Texture2D, 0);
+                    EvictSceneShaderAngleSurface(new SharedPresentSurfaceKey(frame.SharedPresentHandle, frame.Width, frame.Height));
+                }
+
+                // If ANGLE zero-copy failed and this frame has no CPU RGBA fallback, permanently switch to
+                // PBO readback for this GL session and request an immediate re-render so the viewport never blanks.
+                long minBytes = (long)frame.Width * frame.Height * 4;
+                if (frame.RgbaPixels == null || frame.RgbaPixels.Length < minBytes)
+                {
+                    _angleZeroCopyRuntimeDisabled = true;
+                    MarkSceneShaderDirty();
+                    SceneShaderLiveUpdateRequested?.Invoke();
+                    return false;
+                }
+            }
+
+            // 2. Clean single-texture PBO fallback (non-ANGLE WGL / Linux / macOS / runtime interop fallback).
+            long requiredBytes = (long)frame.Width * frame.Height * 4;
+            if (frame.RgbaPixels == null || frame.RgbaPixels.Length < requiredBytes)
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(uploadedScene3DShaderFrame, frame))
+            {
+                UploadSceneShaderTexture(
+                    ref sceneShaderColorTexture,
+                    ref sceneShaderColorTexWidth,
+                    ref sceneShaderColorTexHeight,
+                    ref sceneShaderColorPbos,
+                    frame.Width,
+                    frame.Height,
+                    PixelInternalFormat.Rgba8,
+                    PixelFormat.Rgba,
+                    PixelType.UnsignedByte,
+                    frame.RgbaPixels);
+                uploadedScene3DShaderFrame = frame;
+            }
+
+            if (sceneShaderColorTexture == 0)
+            {
+                return false;
+            }
+
+            DrawUnifiedFullscreenBlit(sceneShaderColorTexture, alreadyBoundOnUnit0: false);
+            return true;
+        }
+
+        private void DrawUnifiedFullscreenBlit(int glTextureId, bool alreadyBoundOnUnit0)
+        {
+            GL.UseProgram(sceneShaderUnifiedPresentProgram);
+            GL.ActiveTexture(TextureUnit.Texture0);
+            if (!alreadyBoundOnUnit0)
+            {
+                GL.BindTexture(TextureTarget.Texture2D, glTextureId);
+            }
+            if (uniformSceneShaderUnifiedColor >= 0) GL.Uniform1(uniformSceneShaderUnifiedColor, 0);
+            GL.Disable(EnableCap.Blend);
+            GL.Disable(EnableCap.DepthTest);
+            GL.DepthMask(false);
+            GL.Disable(EnableCap.CullFace);
+            GL.BindVertexArray(sceneShaderCompositeVao);
+            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            GL.BindVertexArray(0);
+            GL.DepthMask(true);
+            GL.Enable(EnableCap.DepthTest);
+            GL.Enable(EnableCap.Blend);
+            GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+            if (!alreadyBoundOnUnit0)
+            {
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+            }
+            GL.UseProgram(0);
+        }
+
+        private bool TryGetOrWrapSceneShaderAngleSurface(nint shareHandle, int width, int height, out nint eglSurface)
+        {
+            eglSurface = 0;
+            var interop = _d3d11AngleInterop;
+            if (interop == null || !interop.IsAvailable || shareHandle == 0 || width <= 0 || height <= 0)
+            {
+                return false;
+            }
+
+            var key = new SharedPresentSurfaceKey(shareHandle, width, height);
+            if (sceneShaderAngleSurfaces.TryGetValue(key, out eglSurface) && eglSurface != 0)
+            {
+                return true;
+            }
+
+            // Destroy stale surfaces from previous viewport sizes or old workers before wrapping a new one.
+            if (sceneShaderAngleSurfaces.Count > 0)
+            {
+                List<SharedPresentSurfaceKey>? staleKeys = null;
+                foreach (var existing in sceneShaderAngleSurfaces)
+                {
+                    if (existing.Key.Width != width || existing.Key.Height != height || sceneShaderAngleSurfaces.Count >= 4)
+                    {
+                        staleKeys ??= new List<SharedPresentSurfaceKey>(sceneShaderAngleSurfaces.Count);
+                        staleKeys.Add(existing.Key);
+                    }
+                }
+
+                if (staleKeys != null)
+                {
+                    for (int i = 0; i < staleKeys.Count; i++)
+                    {
+                        EvictSceneShaderAngleSurface(staleKeys[i]);
+                    }
+                }
+            }
+
+            if (!interop.TryWrapSharedTexture(shareHandle, width, height, out eglSurface) || eglSurface == 0)
+            {
+                return false;
+            }
+
+            sceneShaderAngleSurfaces[key] = eglSurface;
+            return true;
+        }
+
+        private void EvictSceneShaderAngleSurface(SharedPresentSurfaceKey key)
+        {
+            if (sceneShaderAngleSurfaces.Remove(key, out nint surface) && surface != 0)
+            {
+                try
+                {
+                    _d3d11AngleInterop?.DestroySurface(surface);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void ReleaseSceneShaderAngleSurfaces()
+        {
+            if (sceneShaderAngleSurfaces.Count > 0)
+            {
+                var interop = _d3d11AngleInterop;
+                foreach (var surface in sceneShaderAngleSurfaces.Values)
+                {
+                    if (surface != 0 && interop != null)
+                    {
+                        try
+                        {
+                            interop.DestroySurface(surface);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                sceneShaderAngleSurfaces.Clear();
+            }
+
+            DeleteTextureIfCreated(ref sceneShaderAngleSharedTexture);
+        }
+
         private void CompositeScene3DShaderTransparentFrame(Scene3DShaderFrame? frame)
         {
             if (frame == null
@@ -1041,7 +1427,9 @@ void main()
 
         private bool EnsureSceneShaderCompositeProgram()
         {
-            if (sceneShaderCompositeProgram != 0 && sceneShaderTransparentCompositeProgram != 0)
+            if (sceneShaderCompositeProgram != 0
+                && sceneShaderTransparentCompositeProgram != 0
+                && sceneShaderUnifiedPresentProgram != 0)
             {
                 return true;
             }
@@ -1056,6 +1444,8 @@ void main()
                 sceneShaderTransparentCompositeProgram = CreateShaderProgram(glslVersion, precision, vsSceneShaderComposite, fsSceneShaderTransparentComposite, nameof(sceneShaderTransparentCompositeProgram));
                 uniformSceneShaderTransparentColor = GL.GetUniformLocation(sceneShaderTransparentCompositeProgram, "uColor");
                 uniformSceneShaderTransparentDepth = GL.GetUniformLocation(sceneShaderTransparentCompositeProgram, "uDepth");
+                sceneShaderUnifiedPresentProgram = CreateShaderProgram(glslVersion, precision, vsSceneShaderComposite, fsSceneShaderUnifiedPresent, nameof(sceneShaderUnifiedPresentProgram));
+                uniformSceneShaderUnifiedColor = GL.GetUniformLocation(sceneShaderUnifiedPresentProgram, "uColor");
                 sceneShaderCompositeVao = GL.GenVertexArray();
                 return true;
             }
@@ -1072,10 +1462,16 @@ void main()
                     GL.DeleteProgram(sceneShaderTransparentCompositeProgram);
                     sceneShaderTransparentCompositeProgram = 0;
                 }
+                if (sceneShaderUnifiedPresentProgram != 0)
+                {
+                    GL.DeleteProgram(sceneShaderUnifiedPresentProgram);
+                    sceneShaderUnifiedPresentProgram = 0;
+                }
                 uniformSceneShaderColor = -1;
                 uniformSceneShaderDepth = -1;
                 uniformSceneShaderTransparentColor = -1;
                 uniformSceneShaderTransparentDepth = -1;
+                uniformSceneShaderUnifiedColor = -1;
                 GpuErrorOccurred?.Invoke($"Scene shader view could not start: {ex.Message}");
                 return false;
             }
@@ -1271,6 +1667,7 @@ void main()
             DeleteTextureIfCreated(ref sceneShaderDepthTexture);
             DeleteTextureIfCreated(ref sceneShaderTransparentColorTexture);
             DeleteTextureIfCreated(ref sceneShaderTransparentDepthTexture);
+            ReleaseSceneShaderAngleSurfaces();
             ReleaseSceneShaderPbos();
             sceneShaderColorTexWidth = 0;
             sceneShaderColorTexHeight = 0;
@@ -1297,10 +1694,17 @@ void main()
                 sceneShaderTransparentCompositeProgram = 0;
             }
 
+            if (sceneShaderUnifiedPresentProgram != 0)
+            {
+                GL.DeleteProgram(sceneShaderUnifiedPresentProgram);
+                sceneShaderUnifiedPresentProgram = 0;
+            }
+
             uniformSceneShaderColor = -1;
             uniformSceneShaderDepth = -1;
             uniformSceneShaderTransparentColor = -1;
             uniformSceneShaderTransparentDepth = -1;
+            uniformSceneShaderUnifiedColor = -1;
 
             if (sceneShaderCompositeVao != 0)
             {

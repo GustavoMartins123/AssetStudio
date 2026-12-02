@@ -630,6 +630,8 @@ void main()
         private int scene3DPointerClickCount;
 
         public event Action<Scene3DPickHit?>? Scene3DObjectPicked;
+        internal event Action<Scene3DPreviewSnapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>>? Scene3DMeshBatchReceived;
+        internal event Action<Scene3DPreviewSnapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? Scene3DTextureBatchReceived;
 
         private Scene3DPreviewSnapshot? activeSceneSnapshot;
         private Scene3DPreviewViewModel? activeSceneViewModel;
@@ -908,8 +910,10 @@ void main()
                 activeSceneViewModel.UpdateCameraReadout(sceneFreeCamera.Position);
             }
 
+            RefreshScene3DShaderCameraNow();
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
+            SceneShaderLiveUpdateRequested?.Invoke();
         }
 
         private void EnsureScene3DPickingHandlersAttached()
@@ -1302,6 +1306,16 @@ void main()
                 }
             }
 
+            if (initialInlineMeshes != null && initialInlineMeshes.Count > 0 && Scene3DMeshBatchReceived != null)
+            {
+                var inlinePairs = new (int MeshIndex, Scene3DMeshGeometryPayload Payload)[initialInlineMeshes.Count];
+                for (int i = 0; i < initialInlineMeshes.Count; i++)
+                {
+                    inlinePairs[i] = (initialInlineMeshes[i].MeshIndex, initialInlineMeshes[i].Payload);
+                }
+                Scene3DMeshBatchReceived.Invoke(snapshot, inlinePairs);
+            }
+
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
             MeshGeometryLoaded?.Invoke(false);
@@ -1559,6 +1573,7 @@ void main()
             {
                 if (isScene3DMode)
                 {
+                    Scene3DMeshBatchReceived?.Invoke(expectedSnapshot, batch);
                     MarkSceneShaderDirty();
                 }
 
@@ -1615,6 +1630,11 @@ void main()
                 }
             }
 
+            if (isScene3DMode)
+            {
+                Scene3DTextureBatchReceived?.Invoke(expectedSnapshot, batch);
+            }
+
             Dispatcher.UIThread.Post(() =>
             {
                 if (IsUnifiedSceneRendererActive && ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
@@ -1650,8 +1670,10 @@ void main()
             if (activeSceneSnapshot != null && activeSceneViewModel != null)
             {
                 ApplySceneCameraFocus(activeSceneSnapshot, activeSceneViewModel);
+                RefreshScene3DShaderCameraNow();
                 MarkSceneShaderDirty();
                 RequestNextFrameRendering();
+                SceneShaderLiveUpdateRequested?.Invoke();
             }
         }
 
@@ -1664,7 +1686,10 @@ void main()
             _scene3DDisplayMode = (Scene3DDisplayMode)modeIndex;
             lastSyncedVmUseSceneLights = activeSceneViewModel.UseSceneLights;
             _scene3DUseSceneLights = activeSceneViewModel.UseSceneLights;
-            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(activeSceneSnapshot?.SceneLights, _scene3DUseSceneLights);
+            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
+                activeSceneSnapshot?.SceneLights,
+                _scene3DUseSceneLights,
+                activeSceneSnapshot?.Environment);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
@@ -2346,6 +2371,7 @@ void main()
                 ? ViewFrustum.FromViewProjection(sysViewProj)
                 : null;
             Scene3DShaderFrame? sceneShaderFrame = null;
+            bool unifiedPresented = false;
             if (!isUnifiedSingle)
             {
                 var activeDisplayMode = ResolveCurrentScene3DDisplayMode();
@@ -2353,7 +2379,7 @@ void main()
                 GetEffectiveScene3DClipPlanes(out float activeNearPlane, out float activeFarPlane);
                 if (IsSceneShaderCompositeAllowed(activeDisplayMode))
                 {
-                    sceneShaderFrame = CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane);
+                    sceneShaderFrame = CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane, out unifiedPresented);
                 }
                 else
                 {
@@ -2363,7 +2389,7 @@ void main()
                     TryReleasePendingSceneShaderTextures();
                 }
             }
-            var sceneShaderHandled = sceneShaderFrame?.RenderedItemIndices;
+            var sceneShaderHandled = unifiedPresented ? null : sceneShaderFrame?.RenderedItemIndices;
 
             foreach (var list in sceneOpaqueCullableBuckets.Values) list.Clear();
             foreach (var list in sceneOpaqueDoubleSidedBuckets.Values) list.Clear();
@@ -2380,6 +2406,7 @@ void main()
             bool enableSceneTextures = !isUnifiedSingle || useTextures;
             int visibleOpaque = 0;
             int visibleOverlay = 0;
+            int visibleUnified = 0;
             int culledFrustum = 0;
             int culledOcclusion = 0;
             int culledFilter = 0;
@@ -2466,6 +2493,19 @@ void main()
                         continue;
                     }
 
+                    if (unifiedPresented)
+                    {
+                        if (item.IsCollider && filters is { ShowColliders: true })
+                        {
+                            sceneFrustumVisibleScratch[write++] = item;
+                        }
+                        else
+                        {
+                            visibleUnified++;
+                        }
+                        continue;
+                    }
+
                     if (isShaderHandled)
                     {
                         continue;
@@ -2491,7 +2531,25 @@ void main()
                     InvalidateSceneOcclusionCuller();
                 }
 
-                if (sceneShaderHandled != null && sceneFrustumVisibleScratch.Count > 0)
+                if (unifiedPresented && sceneFrustumVisibleScratch.Count > 0)
+                {
+                    int write = 0;
+                    for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
+                    {
+                        var item = sceneFrustumVisibleScratch[i];
+                        if (item.IsCollider && filters is { ShowColliders: true })
+                        {
+                            sceneFrustumVisibleScratch[write++] = item;
+                        }
+                        else
+                        {
+                            visibleUnified++;
+                        }
+                    }
+
+                    sceneFrustumVisibleScratch.RemoveRange(write, sceneFrustumVisibleScratch.Count - write);
+                }
+                else if (sceneShaderHandled != null && sceneFrustumVisibleScratch.Count > 0)
                 {
                     int write = 0;
                     for (int i = 0; i < sceneFrustumVisibleScratch.Count; i++)
@@ -2659,14 +2717,15 @@ void main()
             }
 
             int visibleTotal = visibleOpaque + visibleOverlay;
+            int telemetryVisible = unifiedPresented ? (visibleUnified + visibleOverlay) : visibleTotal;
             if (!isUnifiedSingle
                 && vm != null
-                && (visibleTotal != lastReportedVisible
+                && (telemetryVisible != lastReportedVisible
                     || culledFrustum != lastReportedFrustumCulled
                     || culledOcclusion != lastReportedOcclusionCulled
                     || culledFilter != lastReportedFilterCulled))
             {
-                lastReportedVisible = visibleTotal;
+                lastReportedVisible = telemetryVisible;
                 lastReportedFrustumCulled = culledFrustum;
                 lastReportedOcclusionCulled = culledOcclusion;
                 lastReportedFilterCulled = culledFilter;
@@ -2674,7 +2733,7 @@ void main()
                 var vmCopy = vm;
                 Dispatcher.UIThread.Post(() =>
                 {
-                    vmCopy.UpdateTelemetry(visibleTotal, culledFrustum, culledFilter, culledOcclusion);
+                    vmCopy.UpdateTelemetry(telemetryVisible, culledFrustum, culledFilter, culledOcclusion);
                     vmCopy.UpdateCameraReadout(camPosCopy);
                 }, DispatcherPriority.Background);
             }
@@ -2732,7 +2791,7 @@ void main()
                 : _scene3DDisplayMode;
             if (usePbrShader)
             {
-                var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, _scene3DUseSceneLights);
+                var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, _scene3DUseSceneLights, snapshot.Environment);
                 GL.UniformMatrix4(uniformViewMatrixScenePbr, false, ref glView);
                 GL.UniformMatrix4(uniformProjMatrixScenePbr, false, ref glProj);
                 if (uniformScenePbrCameraPos >= 0)
@@ -3061,7 +3120,7 @@ void main()
             }
             }
 
-            if (!isUnifiedSingle && IsSceneShaderCompositeAllowed(_scene3DDisplayMode) && sceneShaderFrame != null)
+            if (!isUnifiedSingle && !unifiedPresented && IsSceneShaderCompositeAllowed(_scene3DDisplayMode) && sceneShaderFrame != null)
             {
                 CompositeScene3DShaderTransparentFrame(sceneShaderFrame);
             }
