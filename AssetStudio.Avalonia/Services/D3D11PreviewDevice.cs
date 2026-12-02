@@ -1011,7 +1011,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     private GraphicsPipelineResource GetGraphicsPipeline(GpuGraphicsPipelineHandle handle) =>
         _graphicsPipelines.TryGetValue(handle.Id, out var resource) ? resource : throw new InvalidOperationException("Invalid graphics pipeline handle.");
 
-    internal void DestroyBuffer(GpuBufferHandle handle)
+    public void DestroyBuffer(GpuBufferHandle handle)
     {
         if (handle.IsValid && _buffers.Remove(handle.Id, out var resource))
         {
@@ -1020,7 +1020,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         }
     }
 
-    internal void DestroyTexture(GpuTextureHandle handle)
+    public void DestroyTexture(GpuTextureHandle handle)
     {
         if (handle.IsValid && _textures.Remove(handle.Id, out var resource))
         {
@@ -1032,7 +1032,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         }
     }
 
-    internal void DestroySampler(GpuSamplerHandle handle)
+    public void DestroySampler(GpuSamplerHandle handle)
     {
         if (handle.IsValid && _samplers.Remove(handle.Id, out nint sampler))
         {

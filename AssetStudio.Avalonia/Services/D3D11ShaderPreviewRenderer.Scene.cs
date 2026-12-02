@@ -1085,25 +1085,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void ReleaseBuffer(GpuBufferHandle handle)
         {
-            if (handle.IsValid && _device is D3D11PreviewDevice d3d11)
+            if (handle.IsValid)
             {
-                d3d11.DestroyBuffer(handle);
+                _device.DestroyBuffer(handle);
             }
         }
 
         private void ReleaseTexture(GpuTextureHandle handle)
         {
-            if (handle.IsValid && _device is D3D11PreviewDevice d3d11)
+            if (handle.IsValid)
             {
-                d3d11.DestroyTexture(handle);
+                _device.DestroyTexture(handle);
             }
         }
 
         private void ReleaseSampler(GpuSamplerHandle handle)
         {
-            if (handle.IsValid && _device is D3D11PreviewDevice d3d11)
+            if (handle.IsValid)
             {
-                d3d11.DestroySampler(handle);
+                _device.DestroySampler(handle);
             }
         }
 
@@ -1117,28 +1117,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _disposed = true;
             try
             {
-                if (_device is D3D11PreviewDevice)
+                using (_device.EnterContextScope())
                 {
-                    using (_device.EnterContextScope())
+                    foreach (var gpu in _sharedTextures.Values)
                     {
-                        foreach (var gpu in _sharedTextures.Values)
-                        {
-                            ReleaseTexture(gpu.Image);
-                            ReleaseSampler(gpu.Sampler);
-                        }
-                        foreach (var mesh in _meshes.Values)
-                        {
-                            ReleaseBuffer(mesh.Vertices);
-                            ReleaseBuffer(mesh.Indices);
-                        }
-                        foreach (var texture in _targetTextures)
-                        {
-                            ReleaseTexture(texture);
-                        }
-                        foreach (var sampler in _targetSamplers)
-                        {
-                            ReleaseSampler(sampler);
-                        }
+                        ReleaseTexture(gpu.Image);
+                        ReleaseSampler(gpu.Sampler);
+                    }
+                    foreach (var mesh in _meshes.Values)
+                    {
+                        ReleaseBuffer(mesh.Vertices);
+                        ReleaseBuffer(mesh.Indices);
+                    }
+                    foreach (var texture in _targetTextures)
+                    {
+                        ReleaseTexture(texture);
+                    }
+                    foreach (var sampler in _targetSamplers)
+                    {
+                        ReleaseSampler(sampler);
                     }
                 }
             }

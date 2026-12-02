@@ -1752,6 +1752,62 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     // Disposal
     // -------------------------------------------------------------------------
 
+    public void DestroyBuffer(GpuBufferHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_buffers.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_boundVertexBuffer, resource))
+        {
+            _boundVertexBuffer = null;
+        }
+        if (ReferenceEquals(_boundIndexBuffer, resource))
+        {
+            _boundIndexBuffer = null;
+        }
+
+        if (resource.TboTexture != 0)
+        {
+            _gl.DeleteTexture(resource.TboTexture);
+        }
+        if (resource.GlBuffer != 0)
+        {
+            _gl.DeleteBuffer(resource.GlBuffer);
+        }
+    }
+
+    public void DestroyTexture(GpuTextureHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_textures.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        if (resource.ShadowDepthMirror != 0)
+        {
+            _gl.DeleteTexture(resource.ShadowDepthMirror);
+        }
+        if (resource.GlTexture != 0)
+        {
+            _gl.DeleteTexture(resource.GlTexture);
+        }
+    }
+
+    public void DestroySampler(GpuSamplerHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_samplers.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        if (resource.GlSampler != 0)
+        {
+            _gl.DeleteSampler(resource.GlSampler);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)

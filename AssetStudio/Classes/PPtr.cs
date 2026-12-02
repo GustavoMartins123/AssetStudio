@@ -107,8 +107,20 @@ namespace AssetStudio
 
         public void ResetCache()
         {
-            index = -2;
-            cachedAssetsFileCount = -1;
+            var loadLock = assetsFile?.assetsManager?.loadLock;
+            if (loadLock != null)
+            {
+                lock (loadLock)
+                {
+                    index = -2;
+                    cachedAssetsFileCount = -1;
+                }
+            }
+            else
+            {
+                index = -2;
+                cachedAssetsFileCount = -1;
+            }
         }
 
         private bool TryGetObject<TObject>(SerializedFile sourceFile, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out TObject result) where TObject : Object

@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace AssetStudio.Avalonia.Services;
@@ -110,7 +111,7 @@ internal sealed class ShaderPreviewSceneCache
             : file.fullName;
         if (string.IsNullOrWhiteSpace(sourcePath))
         {
-            return fileName;
+            return $"{fileName}#mem:{RuntimeHelpers.GetHashCode(file):x8}";
         }
 
         return $"{fileName}#{AssetHandle.BuildSourceHash(fileName, sourcePath)}";

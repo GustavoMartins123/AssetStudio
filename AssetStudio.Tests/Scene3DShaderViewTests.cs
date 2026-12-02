@@ -592,6 +592,135 @@ public sealed class Scene3DShaderViewTests
         Assert.Empty(mainManager.assetsFileList);
     }
 
+    [Fact]
+    public void SceneRenderer_DestroysGpuResourcesOnResizeMeshReplaceRemoveAndDispose()
+    {
+        var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan");
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+
+        var pass = CreateTexturedDxbcPass("_MainTex");
+        var texture = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255], 1, 0, 1, 0f)
+        {
+            AssetCacheKey = "destroy-test:1:0:0"
+        };
+        var scene = CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = texture });
+        renderer.AddMaterial(1, scene);
+
+        float[] interleaved =
+        {
+            0f, 0f, 0f,  0f, 0f, 1f,  0f, 0f,
+            1f, 0f, 0f,  0f, 0f, 1f,  1f, 0f,
+            0f, 1f, 0f,  0f, 0f, 1f,  0f, 1f
+        };
+        renderer.AddMesh(10, interleaved, new[] { 0, 1, 2 });
+        Assert.Empty(device.DestroyedBuffers);
+
+        // Replacing an existing mesh destroys its previous vertex & index buffers.
+        renderer.AddMesh(10, interleaved, new[] { 0, 1, 2 });
+        Assert.Equal(2, device.DestroyedBuffers.Count);
+
+        var view = NMatrix.CreateLookAt(new NVector3(0, 0, 5), NVector3.Zero, NVector3.UnitY);
+        var proj = NMatrix.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 100f);
+        var draws = new[] { new Scene3DShaderDraw(ItemIndex: 1, MaterialKey: 1, MeshKey: 10, WorldUnity: NMatrix.Identity, ViewDepth: 5f) };
+
+        renderer.Render(draws, view, proj, new NVector3(0, 0, 5), width: 32, height: 24, time: 0f, token: CancellationToken.None);
+        Assert.Empty(device.DestroyedTextures);
+        Assert.Empty(device.DestroyedSamplers);
+
+        // Resizing destroys all 5 previous offscreen target textures and 2 target samplers across non-D3D11 devices too.
+        renderer.Render(draws, view, proj, new NVector3(0, 0, 5), width: 64, height: 48, time: 0.1f, token: CancellationToken.None);
+        Assert.Equal(5, device.DestroyedTextures.Count);
+        Assert.Equal(2, device.DestroyedSamplers.Count);
+
+        // Removing the mesh destroys its vertex & index buffers.
+        renderer.RemoveMesh(10);
+        Assert.Equal(4, device.DestroyedBuffers.Count);
+
+        // Disposing releases the remaining 5 target textures + 1 shared material texture and 2 target samplers + 1 shared material sampler.
+        renderer.Dispose();
+        Assert.Equal(11, device.DestroyedTextures.Count);
+        Assert.Equal(5, device.DestroyedSamplers.Count);
+        Assert.Equal(0, device.ActiveScopeDepth);
+        Assert.True(device.Disposed);
+    }
+
+    [Fact]
+    public void ShaderPreviewSceneCache_DisambiguatesInMemorySerializedFilesAndClearsCleanly()
+    {
+        var sfA = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        sfA.fileName = "sharedassets0.assets";
+        sfA.originalPath = string.Empty;
+        sfA.fullName = string.Empty;
+
+        var sfB = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        sfB.fileName = "sharedassets0.assets";
+        sfB.originalPath = string.Empty;
+        sfB.fullName = string.Empty;
+
+        string keyA = ShaderPreviewSceneCache.BuildSerializedFileKey(sfA);
+        string keyB = ShaderPreviewSceneCache.BuildSerializedFileKey(sfB);
+        Assert.NotEqual(keyA, keyB);
+
+        var shaderA = (Shader)RuntimeHelpers.GetUninitializedObject(typeof(Shader));
+        shaderA.assetsFile = sfA;
+        shaderA.m_PathID = 42;
+
+        var shaderB = (Shader)RuntimeHelpers.GetUninitializedObject(typeof(Shader));
+        shaderB.assetsFile = sfB;
+        shaderB.m_PathID = 42;
+
+        Assert.True(ShaderPreviewSceneCache.TryCreateReaderKey(shaderA, out var readerKeyA));
+        Assert.True(ShaderPreviewSceneCache.TryCreateReaderKey(shaderB, out var readerKeyB));
+        Assert.NotEqual(readerKeyA, readerKeyB);
+
+        var cache = new ShaderPreviewSceneCache();
+        var readerA = (ShaderPreviewReader)RuntimeHelpers.GetUninitializedObject(typeof(LegacyShaderPreview));
+        var readerB = (ShaderPreviewReader)RuntimeHelpers.GetUninitializedObject(typeof(LegacyShaderPreview));
+        Assert.Same(readerA, cache.GetOrAddReader(readerKeyA, () => readerA));
+        Assert.Same(readerB, cache.GetOrAddReader(readerKeyB, () => readerB));
+        Assert.Equal(2, cache.ReaderCount);
+
+        cache.Clear();
+        Assert.Equal(0, cache.ReaderCount);
+        Assert.False(cache.TryGetReader(readerKeyA, out _));
+        Assert.False(cache.TryGetReader(readerKeyB, out _));
+    }
+
+    [Fact]
+    public async Task PPtr_ResetCache_IsSafeUnderConcurrentTryGetAssetsFile()
+    {
+        using var manager = new AssetsManager { LazyLoading = true };
+        manager.LoadFiles(UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture"));
+        var material = manager.ProjectIndex.GetHandles()
+            .Where(static h => h.Type == ClassIDType.Material && h.Name == "fixture_mat")
+            .Select(h => Assert.IsType<Material>(manager.ResolveHandle(h)))
+            .First();
+
+        var shaderPtr = material.m_Shader;
+        Assert.True(shaderPtr.TryGetAssetsFile(out _));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var tasks = Enumerable.Range(0, 6).Select(workerId => Task.Run(() =>
+        {
+            for (int i = 0; i < 4000; i++)
+            {
+                cts.Token.ThrowIfCancellationRequested();
+                if ((workerId & 1) == 0)
+                {
+                    shaderPtr.ResetCache();
+                }
+                else
+                {
+                    shaderPtr.TryGetAssetsFile(out _);
+                }
+            }
+        }, cts.Token)).ToArray();
+
+        await Task.WhenAll(tasks);
+        Assert.True(shaderPtr.TryGetAssetsFile(out var resolvedFile));
+        Assert.NotNull(resolvedFile);
+    }
+
     private static LegacyShaderPreviewPass CreateTexturedDxbcPass(string textureName)
     {
         byte[] vs = BuildMinimalDxbc(ShaderPreviewProgramKind.Vertex, [("POSITION", 0, 15)], [("SV_Position", 0, 15)]);
@@ -687,6 +816,9 @@ public sealed class Scene3DShaderViewTests
         public int ScopeEnterCount { get; private set; }
         public int DrawIndexedCount { get; private set; }
         public List<PreviewTextureDesc> CreatedTextures { get; } = [];
+        public List<GpuBufferHandle> DestroyedBuffers { get; } = [];
+        public List<GpuTextureHandle> DestroyedTextures { get; } = [];
+        public List<GpuSamplerHandle> DestroyedSamplers { get; } = [];
         public List<(int Width, int Height, PreviewTextureFormat Format)> ReadPixelsCalls { get; } = [];
 
         public IDisposable EnterContextScope()
@@ -699,6 +831,7 @@ public sealed class Scene3DShaderViewTests
         public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind bufferKind, bool mutable = false, int structureStride = 0) =>
             new(_nextId++);
         public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data) { }
+        public void DestroyBuffer(GpuBufferHandle buffer) => DestroyedBuffers.Add(buffer);
         public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride) => new(_nextId++);
         public GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride) => new(_nextId++);
         public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
@@ -708,7 +841,9 @@ public sealed class Scene3DShaderViewTests
             return new(_nextId++);
         }
         public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0) { }
+        public void DestroyTexture(GpuTextureHandle texture) => DestroyedTextures.Add(texture);
         public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc) => new(_nextId++);
+        public void DestroySampler(GpuSamplerHandle sampler) => DestroyedSamplers.Add(sampler);
         public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc) => new(_nextId++);
         public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc) => new(_nextId++);
         public void ClearBindings() { }

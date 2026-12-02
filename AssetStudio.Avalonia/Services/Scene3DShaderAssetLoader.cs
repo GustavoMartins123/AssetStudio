@@ -27,6 +27,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     private readonly object _ephemeralLock = new();
     private readonly HashSet<string> _openedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _loadedDirectExternals = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, ManualResetEventSlim> _inFlightDirectExternals = new(StringComparer.OrdinalIgnoreCase);
     private AssetsManager? _ephemeralManager;
     private bool _disposed;
 
@@ -670,18 +671,58 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         string fileKey = !string.IsNullOrWhiteSpace(sourceFile.originalPath)
             ? $"{sourceFile.originalPath}|{sourceFile.fileName}"
             : sourceFile.fileName ?? string.Empty;
-        lock (_ephemeralLock)
-        {
-            if (!_loadedDirectExternals.Add(fileKey))
-            {
-                return;
-            }
-        }
 
-        for (int i = 0; i < sourceFile.m_Externals.Count; i++)
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            EnsureExternalIdentifierLoadedInEphemeral(sourceFile.m_Externals[i], sourceFile.originalPath, cancellationToken);
+            ManualResetEventSlim? waitGate = null;
+            ManualResetEventSlim? ownedGate = null;
+
+            lock (_ephemeralLock)
+            {
+                if (_disposed || _loadedDirectExternals.Contains(fileKey))
+                {
+                    return;
+                }
+
+                if (!_inFlightDirectExternals.TryGetValue(fileKey, out waitGate))
+                {
+                    ownedGate = new ManualResetEventSlim(false);
+                    _inFlightDirectExternals[fileKey] = ownedGate;
+                }
+            }
+
+            if (waitGate != null)
+            {
+                waitGate.Wait(cancellationToken);
+                continue;
+            }
+
+            bool completed = false;
+            try
+            {
+                for (int i = 0; i < sourceFile.m_Externals.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    EnsureExternalIdentifierLoadedInEphemeral(sourceFile.m_Externals[i], sourceFile.originalPath, cancellationToken);
+                }
+
+                completed = true;
+                return;
+            }
+            finally
+            {
+                lock (_ephemeralLock)
+                {
+                    if (completed && !_disposed)
+                    {
+                        _loadedDirectExternals.Add(fileKey);
+                    }
+
+                    _inFlightDirectExternals.Remove(fileKey);
+                    ownedGate!.Set();
+                }
+            }
         }
     }
 
@@ -1205,6 +1246,11 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             _disposed = true;
             _openedDiskPaths.Clear();
             _loadedDirectExternals.Clear();
+            foreach (var gate in _inFlightDirectExternals.Values)
+            {
+                gate.Set();
+            }
+            _inFlightDirectExternals.Clear();
             toDispose = _ephemeralManager;
             _ephemeralManager = null;
         }

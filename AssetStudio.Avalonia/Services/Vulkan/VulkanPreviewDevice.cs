@@ -3377,6 +3377,58 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     // Disposal
     // -------------------------------------------------------------------------
 
+    public void DestroyBuffer(GpuBufferHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_buffers.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_boundVertexBuffer, resource))
+        {
+            _boundVertexBuffer = null;
+        }
+        if (ReferenceEquals(_boundIndexBuffer, resource))
+        {
+            _boundIndexBuffer = null;
+        }
+
+        _ = _dev.DeviceWaitIdle(_context.Device);
+        if (resource.Buffer != 0)
+        {
+            _dev.DestroyBuffer(_context.Device, resource.Buffer, null);
+        }
+        if (resource.Memory != 0)
+        {
+            _dev.FreeMemory(_context.Device, resource.Memory, null);
+        }
+    }
+
+    public void DestroyTexture(GpuTextureHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_textures.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        _ = _dev.DeviceWaitIdle(_context.Device);
+        DestroyTextureResource(resource);
+    }
+
+    public void DestroySampler(GpuSamplerHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_samplers.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        _ = _dev.DeviceWaitIdle(_context.Device);
+        if (resource.Sampler != 0)
+        {
+            _dev.DestroySampler(_context.Device, resource.Sampler, null);
+        }
+    }
+
     private void DestroyTextureResource(VkTextureResource tex)
     {
         if (tex.AttachmentView != 0 && tex.AttachmentView != tex.SampledView)

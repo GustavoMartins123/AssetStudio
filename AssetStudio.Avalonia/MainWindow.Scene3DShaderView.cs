@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -54,7 +55,9 @@ public partial class MainWindow
     private readonly HashSet<int> _scene3DShaderUploadedSessionMeshKeys = new();
     private readonly Dictionary<int, Scene3DAnimatedMeshFrame> _scene3DShaderDispatchedAnimatedMeshes = new();
     private readonly HashSet<int> _scene3DShaderUploadedAnimatedMeshKeys = new();
+    private readonly ConcurrentDictionary<int, long> _scene3DShaderLatestDynamicMeshSeq = new();
     private readonly Stopwatch _scene3DShaderClock = new();
+    private long _scene3DShaderDynamicMeshSeq;
     private bool _scene3DShaderHooksAttached;
     private bool _scene3DShaderPreparing;
     private bool _scene3DShaderAssetsChanged;
@@ -195,6 +198,7 @@ public partial class MainWindow
         _scene3DShaderUploadedSessionMeshKeys.Clear();
         _scene3DShaderDispatchedAnimatedMeshes.Clear();
         _scene3DShaderUploadedAnimatedMeshKeys.Clear();
+        _scene3DShaderLatestDynamicMeshSeq.Clear();
         _scene3DShaderPreparing = false;
         _scene3DShaderAssetsChanged = false;
         _scene3DShaderHasMoreToPrepare = false;
@@ -814,6 +818,9 @@ public partial class MainWindow
         });
     }
 
+    private bool IsDynamicMeshUploadCurrent(int meshKey, long expectedSeq) =>
+        _scene3DShaderLatestDynamicMeshSeq.TryGetValue(meshKey, out long latest) && latest == expectedSeq;
+
     private void SyncDynamicScene3DShaderMeshes(
         Scene3DShaderViewWorker worker,
         Scene3DShaderViewRequest request,
@@ -825,16 +832,32 @@ public partial class MainWindow
 
         if (removedSessionMeshIndices.Count > 0 || removedAnimatedItemIndices.Count > 0)
         {
+            var removals = new List<(int MeshKey, long Seq)>(removedSessionMeshIndices.Count + removedAnimatedItemIndices.Count);
+            for (int i = 0; i < removedSessionMeshIndices.Count; i++)
+            {
+                int key = SessionShaderMeshKey(removedSessionMeshIndices[i]);
+                long seq = Interlocked.Increment(ref _scene3DShaderDynamicMeshSeq);
+                _scene3DShaderLatestDynamicMeshSeq[key] = seq;
+                removals.Add((key, seq));
+            }
+            for (int i = 0; i < removedAnimatedItemIndices.Count; i++)
+            {
+                int key = AnimatedShaderMeshKey(removedAnimatedItemIndices[i]);
+                long seq = Interlocked.Increment(ref _scene3DShaderDynamicMeshSeq);
+                _scene3DShaderLatestDynamicMeshSeq[key] = seq;
+                removals.Add((key, seq));
+            }
+
             _scene3DShaderAssetsChanged = true;
             _ = worker.EnqueueUploadAsync(renderer =>
             {
-                for (int i = 0; i < removedSessionMeshIndices.Count; i++)
+                for (int i = 0; i < removals.Count; i++)
                 {
-                    renderer.RemoveMesh(SessionShaderMeshKey(removedSessionMeshIndices[i]));
-                }
-                for (int i = 0; i < removedAnimatedItemIndices.Count; i++)
-                {
-                    renderer.RemoveMesh(AnimatedShaderMeshKey(removedAnimatedItemIndices[i]));
+                    var (meshKey, removalSeq) = removals[i];
+                    if (IsDynamicMeshUploadCurrent(meshKey, removalSeq))
+                    {
+                        renderer.RemoveMesh(meshKey);
+                    }
                 }
             }, prepToken);
         }
@@ -844,30 +867,71 @@ public partial class MainWindow
             return;
         }
 
+        var sequencedSessionUpdates = new (int MeshIndex, int MeshKey, long UploadSeq, Scene3DMeshGeometryPayload Payload)[sessionMeshUpdates.Count];
+        for (int i = 0; i < sessionMeshUpdates.Count; i++)
+        {
+            var (meshIndex, payload) = sessionMeshUpdates[i];
+            int meshKey = SessionShaderMeshKey(meshIndex);
+            long uploadSeq = Interlocked.Increment(ref _scene3DShaderDynamicMeshSeq);
+            _scene3DShaderLatestDynamicMeshSeq[meshKey] = uploadSeq;
+            sequencedSessionUpdates[i] = (meshIndex, meshKey, uploadSeq, payload);
+        }
+
+        var sequencedAnimatedUpdates = new (int ItemIndex, int MeshKey, long UploadSeq, Scene3DAnimatedMeshFrame Frame)[animatedMeshUpdates.Count];
+        for (int i = 0; i < animatedMeshUpdates.Count; i++)
+        {
+            var (itemIndex, frame) = animatedMeshUpdates[i];
+            int meshKey = AnimatedShaderMeshKey(itemIndex);
+            long uploadSeq = Interlocked.Increment(ref _scene3DShaderDynamicMeshSeq);
+            _scene3DShaderLatestDynamicMeshSeq[meshKey] = uploadSeq;
+            sequencedAnimatedUpdates[i] = (itemIndex, meshKey, uploadSeq, frame);
+        }
+
         _ = Task.Run(async () =>
         {
-            var uploadedSessionIndices = new List<int>(sessionMeshUpdates.Count);
-            var uploadedAnimatedIndices = new List<int>(animatedMeshUpdates.Count);
+            var uploadedSessionIndices = new List<int>(sequencedSessionUpdates.Length);
+            var uploadedAnimatedIndices = new List<int>(sequencedAnimatedUpdates.Length);
 
             using var gate = new SemaphoreSlim(Scene3DShaderMaxPrepConcurrency);
-            var uploadTasks = new List<Task>(sessionMeshUpdates.Count + animatedMeshUpdates.Count);
+            var uploadTasks = new List<Task>(sequencedSessionUpdates.Length + sequencedAnimatedUpdates.Length);
 
-            for (int i = 0; i < sessionMeshUpdates.Count; i++)
+            for (int i = 0; i < sequencedSessionUpdates.Length; i++)
             {
-                var (meshIndex, payload) = sessionMeshUpdates[i];
+                var (meshIndex, meshKey, uploadSeq, payload) = sequencedSessionUpdates[i];
                 uploadTasks.Add(Task.Run(async () =>
                 {
                     await gate.WaitAsync(prepToken).ConfigureAwait(false);
                     try
                     {
                         prepToken.ThrowIfCancellationRequested();
-                        var built = Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
-                        await worker.EnqueueUploadAsync(
-                            renderer => renderer.AddMesh(SessionShaderMeshKey(meshIndex), built.Vertices, built.Indices),
-                            prepToken).ConfigureAwait(false);
-                        lock (uploadedSessionIndices)
+                        if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq))
                         {
-                            uploadedSessionIndices.Add(meshIndex);
+                            return;
+                        }
+
+                        var built = Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
+                        if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq))
+                        {
+                            return;
+                        }
+
+                        bool applied = await worker.EnqueueUploadAsync(renderer =>
+                        {
+                            if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq))
+                            {
+                                return false;
+                            }
+
+                            renderer.AddMesh(meshKey, built.Vertices, built.Indices);
+                            return true;
+                        }, prepToken).ConfigureAwait(false);
+
+                        if (applied)
+                        {
+                            lock (uploadedSessionIndices)
+                            {
+                                uploadedSessionIndices.Add(meshIndex);
+                            }
                         }
                     }
                     catch (OperationCanceledException)
@@ -884,22 +948,43 @@ public partial class MainWindow
                 }, prepToken));
             }
 
-            for (int i = 0; i < animatedMeshUpdates.Count; i++)
+            for (int i = 0; i < sequencedAnimatedUpdates.Length; i++)
             {
-                var (itemIndex, frame) = animatedMeshUpdates[i];
+                var (itemIndex, meshKey, uploadSeq, frame) = sequencedAnimatedUpdates[i];
                 uploadTasks.Add(Task.Run(async () =>
                 {
                     await gate.WaitAsync(prepToken).ConfigureAwait(false);
                     try
                     {
                         prepToken.ThrowIfCancellationRequested();
-                        var built = Scene3DShaderAssetSession.BuildAnimatedMeshVertices(frame);
-                        await worker.EnqueueUploadAsync(
-                            renderer => renderer.AddMesh(AnimatedShaderMeshKey(itemIndex), built.Vertices, built.Indices),
-                            prepToken).ConfigureAwait(false);
-                        lock (uploadedAnimatedIndices)
+                        if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq))
                         {
-                            uploadedAnimatedIndices.Add(itemIndex);
+                            return;
+                        }
+
+                        var built = Scene3DShaderAssetSession.BuildAnimatedMeshVertices(frame);
+                        if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq))
+                        {
+                            return;
+                        }
+
+                        bool applied = await worker.EnqueueUploadAsync(renderer =>
+                        {
+                            if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq))
+                            {
+                                return false;
+                            }
+
+                            renderer.AddMesh(meshKey, built.Vertices, built.Indices);
+                            return true;
+                        }, prepToken).ConfigureAwait(false);
+
+                        if (applied)
+                        {
+                            lock (uploadedAnimatedIndices)
+                            {
+                                uploadedAnimatedIndices.Add(itemIndex);
+                            }
                         }
                     }
                     catch (OperationCanceledException)

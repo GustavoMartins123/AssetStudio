@@ -19,6 +19,7 @@ namespace AssetStudio
             set => s_enableXorInversionHeuristic = value;
         }
 
+        private readonly object _syncRoot = new();
         private bool needSearch;
         private string path = string.Empty;
         private SerializedFile? assetsFile;
@@ -63,78 +64,81 @@ namespace AssetStudio
 
         private BinaryReader GetReader(out bool shouldDispose)
         {
-            shouldDispose = false;
-            if (needSearch)
+            lock (_syncRoot)
             {
-                var normalizedPath = NormalizePath(path);
-                var resourceFileName = Path.GetFileName(normalizedPath);
-
-                if (assetsFile != null && (string.Equals(resourceFileName, assetsFile.fileName, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(normalizedPath, assetsFile.fileName, StringComparison.OrdinalIgnoreCase)))
+                shouldDispose = false;
+                if (needSearch)
                 {
-                    needSearch = false;
-                    reader = assetsFile.reader;
+                    var normalizedPath = NormalizePath(path);
+                    var resourceFileName = Path.GetFileName(normalizedPath);
+
+                    if (assetsFile != null && (string.Equals(resourceFileName, assetsFile.fileName, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(normalizedPath, assetsFile.fileName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        needSearch = false;
+                        reader = assetsFile.reader;
+                        return CloneIfFileReader(reader, out shouldDispose);
+                    }
+
+                    if (assetsFile?.assetsManager != null
+                        && assetsFile.assetsManager.resourceFileReaders.TryGetValue(normalizedPath, out var cachedReader)
+                        && CanReadRange(cachedReader))
+                    {
+                        needSearch = false;
+                        reader = cachedReader;
+                        return CloneIfFileReader(cachedReader, out shouldDispose);
+                    }
+                    if (TryGetResourceReaderBySuffix(normalizedPath, out var suffixReader))
+                    {
+                        needSearch = false;
+                        reader = suffixReader;
+                        return CloneIfFileReader(suffixReader, out shouldDispose);
+                    }
+                    if (!HasDirectory(normalizedPath)
+                        && assetsFile?.assetsManager != null
+                        && assetsFile.assetsManager.resourceFileReaders.TryGetValue(resourceFileName, out var fileNameReader)
+                        && CanReadRange(fileNameReader))
+                    {
+                        needSearch = false;
+                        reader = fileNameReader;
+                        return CloneIfFileReader(fileNameReader, out shouldDispose);
+                    }
+
+                    var resourceFilePath = ResolveResourceFilePath(resourceFileName, normalizedPath);
+                    if (resourceFilePath != null)
+                    {
+                        var resolvedKey = NormalizePath(Path.GetFullPath(resourceFilePath));
+                        needSearch = false;
+                        var fileReader = new FileReader(resourceFilePath);
+                        if (assetsFile?.assetsManager != null)
+                        {
+                            if (!HasDirectory(normalizedPath) && !assetsFile.assetsManager.resourceFileReaders.ContainsKey(resourceFileName))
+                            {
+                                assetsFile.assetsManager.RegisterResourceFileReader(fileReader, normalizedPath, resolvedKey, resourceFileName);
+                            }
+                            else
+                            {
+                                assetsFile.assetsManager.RegisterResourceFileReader(fileReader, normalizedPath, resolvedKey);
+                            }
+                        }
+                        reader = fileReader;
+                        return CloneIfFileReader(fileReader, out shouldDispose);
+                    }
+                    throw new FileNotFoundException($"Can't find the resource file {path}");
+                }
+                else
+                {
+                    if (isEmbedded && assetsFile != null)
+                    {
+                        shouldDispose = true;
+                        return assetsFile.reader.Clone();
+                    }
+                    if (reader == null)
+                    {
+                        throw new InvalidOperationException("Resource reader is not initialized.");
+                    }
                     return CloneIfFileReader(reader, out shouldDispose);
                 }
-
-                if (assetsFile?.assetsManager != null
-                    && assetsFile.assetsManager.resourceFileReaders.TryGetValue(normalizedPath, out var cachedReader)
-                    && CanReadRange(cachedReader))
-                {
-                    needSearch = false;
-                    reader = cachedReader;
-                    return CloneIfFileReader(cachedReader, out shouldDispose);
-                }
-                if (TryGetResourceReaderBySuffix(normalizedPath, out var suffixReader))
-                {
-                    needSearch = false;
-                    reader = suffixReader;
-                    return CloneIfFileReader(suffixReader, out shouldDispose);
-                }
-                if (!HasDirectory(normalizedPath)
-                    && assetsFile?.assetsManager != null
-                    && assetsFile.assetsManager.resourceFileReaders.TryGetValue(resourceFileName, out var fileNameReader)
-                    && CanReadRange(fileNameReader))
-                {
-                    needSearch = false;
-                    reader = fileNameReader;
-                    return CloneIfFileReader(fileNameReader, out shouldDispose);
-                }
-
-                var resourceFilePath = ResolveResourceFilePath(resourceFileName, normalizedPath);
-                if (resourceFilePath != null)
-                {
-                    var resolvedKey = NormalizePath(Path.GetFullPath(resourceFilePath));
-                    needSearch = false;
-                    var fileReader = new FileReader(resourceFilePath);
-                    if (assetsFile?.assetsManager != null)
-                    {
-                        if (!HasDirectory(normalizedPath) && !assetsFile.assetsManager.resourceFileReaders.ContainsKey(resourceFileName))
-                        {
-                            assetsFile.assetsManager.RegisterResourceFileReader(fileReader, normalizedPath, resolvedKey, resourceFileName);
-                        }
-                        else
-                        {
-                            assetsFile.assetsManager.RegisterResourceFileReader(fileReader, normalizedPath, resolvedKey);
-                        }
-                    }
-                    reader = fileReader;
-                    return CloneIfFileReader(fileReader, out shouldDispose);
-                }
-                throw new FileNotFoundException($"Can't find the resource file {path}");
-            }
-            else
-            {
-                if (isEmbedded && assetsFile != null)
-                {
-                    shouldDispose = true;
-                    return assetsFile.reader.Clone();
-                }
-                if (reader == null)
-                {
-                    throw new InvalidOperationException("Resource reader is not initialized.");
-                }
-                return CloneIfFileReader(reader, out shouldDispose);
             }
         }
 
@@ -478,8 +482,20 @@ namespace AssetStudio
             var binaryReader = GetReader(out var shouldDispose);
             try
             {
-                binaryReader.BaseStream.Position = offset;
-                var data = binaryReader.ReadBytes((int)size);
+                byte[] data;
+                if (shouldDispose)
+                {
+                    binaryReader.BaseStream.Position = offset;
+                    data = binaryReader.ReadBytes((int)size);
+                }
+                else
+                {
+                    lock (_syncRoot)
+                    {
+                        binaryReader.BaseStream.Position = offset;
+                        data = binaryReader.ReadBytes((int)size);
+                    }
+                }
                 if (data.Length != size)
                 {
                     throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} at offset {offset}. Read {data.Length} bytes.");
@@ -522,8 +538,20 @@ namespace AssetStudio
             var binaryReader = GetReader(out var shouldDispose);
             try
             {
-                binaryReader.BaseStream.Position = offset;
-                var read = ReadExact(binaryReader, buff, 0, toRead);
+                int read;
+                if (shouldDispose)
+                {
+                    binaryReader.BaseStream.Position = offset;
+                    read = ReadExact(binaryReader, buff, 0, toRead);
+                }
+                else
+                {
+                    lock (_syncRoot)
+                    {
+                        binaryReader.BaseStream.Position = offset;
+                        read = ReadExact(binaryReader, buff, 0, toRead);
+                    }
+                }
                 if (read != toRead)
                 {
                     throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} at offset {offset}. Read {read} bytes.");

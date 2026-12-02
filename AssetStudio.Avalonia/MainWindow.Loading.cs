@@ -23,6 +23,7 @@ namespace AssetStudio.Avalonia
         {
             _projectSessionCoordinator.TeardownCurrentSession();
             lazyIndexingSessionId = _projectSessionCoordinator.ActiveGeneration;
+            ShaderPreviewSceneCache.Shared.Clear();
         }
 
         private struct BuildAssetStructuresResult

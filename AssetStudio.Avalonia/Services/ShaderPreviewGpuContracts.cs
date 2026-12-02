@@ -311,6 +311,7 @@ internal interface IShaderPreviewDevice : IDisposable
 
     GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0);
     void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data);
+    void DestroyBuffer(GpuBufferHandle buffer) { }
 
     GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride);
     GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride);
@@ -318,8 +319,10 @@ internal interface IShaderPreviewDevice : IDisposable
     GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default);
     void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0);
+    void DestroyTexture(GpuTextureHandle texture) { }
 
     GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc);
+    void DestroySampler(GpuSamplerHandle sampler) { }
 
     GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc);
     GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc);
