@@ -46,7 +46,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         return new ShaderPreviewRenderer(scene, CreateDevice());
     }
 
-    internal IShaderPreviewDevice CreateDevice()
+    internal IShaderPreviewDevice CreateDevice(long? preferredAdapterLuid = null)
     {
         if (!TrySelectBackend(out var selected, out string? failureReason))
         {
@@ -54,13 +54,13 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
                 "No supported native shader preview backend is available on this host.");
         }
 
-        return selected.CreateDevice();
+        return CreateSelectedDevice(selected, preferredAdapterLuid);
     }
 
-    internal IShaderPreviewDevice? TryCreateDevice() =>
-        TryCreateDevice(out var device, out _) ? device : null;
+    internal IShaderPreviewDevice? TryCreateDevice(long? preferredAdapterLuid = null) =>
+        TryCreateDevice(out var device, out _, preferredAdapterLuid) ? device : null;
 
-    internal bool TryCreateDevice(out IShaderPreviewDevice? device, out string? failureReason)
+    internal bool TryCreateDevice(out IShaderPreviewDevice? device, out string? failureReason, long? preferredAdapterLuid = null)
     {
         if (!TrySelectBackend(out var selected, out failureReason))
         {
@@ -70,7 +70,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
 
         try
         {
-            device = selected.CreateDevice();
+            device = CreateSelectedDevice(selected, preferredAdapterLuid);
             failureReason = null;
             return true;
         }
@@ -80,6 +80,18 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             failureReason = ex.Message;
             return false;
         }
+    }
+
+    private static IShaderPreviewDevice CreateSelectedDevice(ShaderPreviewBackendRegistration selected, long? preferredAdapterLuid)
+    {
+        if (preferredAdapterLuid.HasValue
+            && selected.Kind == ShaderPreviewBackendKind.Direct3D11
+            && ReferenceEquals(selected, Direct3D11Registration))
+        {
+            return new D3D11PreviewDevice(preferredAdapterLuid);
+        }
+
+        return selected.CreateDevice();
     }
 
     private bool TrySelectBackend(out ShaderPreviewBackendRegistration selected) =>

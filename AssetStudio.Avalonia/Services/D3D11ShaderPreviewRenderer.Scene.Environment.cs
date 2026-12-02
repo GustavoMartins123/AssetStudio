@@ -1,0 +1,998 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal sealed partial class D3D11ShaderPreviewRenderer
+{
+    internal sealed partial class SceneRenderer
+    {
+        private const int SkyboxCubemapSize = 128;
+        private const int SkyboxCubemapMips = 6; // 128, 64, 32, 16, 8, 4
+
+        private sealed class CompiledSkyboxMaterial(
+            ShaderPreviewScene scene,
+            CompiledPass[] passes,
+            Dictionary<string, NumericsVector4> frameValues,
+            List<GpuBufferHandle> ownedConstantBuffers)
+        {
+            public ShaderPreviewScene Scene { get; } = scene;
+            public CompiledPass[] Passes { get; } = passes;
+            public Dictionary<string, NumericsVector4> FrameValues { get; } = frameValues;
+            public List<GpuBufferHandle> OwnedConstantBuffers { get; } = ownedConstantBuffers;
+        }
+
+        private sealed class CompiledReflectionProbe(
+            NumericsVector3 worldPositionUnity,
+            NumericsVector3 boxMinUnity,
+            NumericsVector3 boxMaxUnity,
+            float intensity,
+            float blendDistance,
+            bool boxProjection,
+            int importance,
+            bool isHdr,
+            ShaderPreviewRenderer.GpuTexture cubemap,
+            NumericsVector4 hdrLinear,
+            NumericsVector4 hdrGamma,
+            NumericsVector4 hdrFallback)
+        {
+            public NumericsVector3 WorldPositionUnity { get; } = worldPositionUnity;
+            public NumericsVector3 BoxMinUnity { get; } = boxMinUnity;
+            public NumericsVector3 BoxMaxUnity { get; } = boxMaxUnity;
+            public float Intensity { get; } = intensity;
+            public float BlendDistance { get; } = blendDistance;
+            public bool BoxProjection { get; } = boxProjection;
+            public int Importance { get; } = importance;
+            public bool IsHdr { get; } = isHdr;
+            public ShaderPreviewRenderer.GpuTexture Cubemap { get; } = cubemap;
+            public NumericsVector4 HdrLinear { get; } = hdrLinear;
+            public NumericsVector4 HdrGamma { get; } = hdrGamma;
+            public NumericsVector4 HdrFallback { get; } = hdrFallback;
+        }
+
+        private sealed class CompiledLightmap(
+            int index,
+            ShaderPreviewRenderer.GpuTexture color,
+            ShaderPreviewRenderer.GpuTexture dir,
+            ShaderPreviewRenderer.GpuTexture shadowMask,
+            NumericsVector4 hdrLinear,
+            NumericsVector4 hdrGamma,
+            float fallbackHdrScale)
+        {
+            public int Index { get; } = index;
+            public ShaderPreviewRenderer.GpuTexture Color { get; } = color;
+            public ShaderPreviewRenderer.GpuTexture Dir { get; } = dir;
+            public ShaderPreviewRenderer.GpuTexture ShadowMask { get; } = shadowMask;
+            public NumericsVector4 HdrLinear { get; } = hdrLinear;
+            public NumericsVector4 HdrGamma { get; } = hdrGamma;
+            public float FallbackHdrScale { get; } = fallbackHdrScale;
+        }
+
+        private readonly record struct CustomEnvReflectionEntry(
+            ShaderPreviewRenderer.GpuTexture Cubemap,
+            TextureFormat Format,
+            float Intensity,
+            bool IsHdr);
+
+        // Skybox cube mesh + compiled skybox material
+        private GpuBufferHandle _skyboxCubeVertices;
+        private GpuBufferHandle _skyboxCubeIndices;
+        private bool _skyboxCubeInitialized;
+        private CompiledSkyboxMaterial? _skyboxMaterial;
+        private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _skyboxPipelines = new();
+        private long _skyboxMaterialGeneration;
+
+        // Live Skybox-to-Cubemap IBL bake (128x128 6-mip Rgba16Float cubemap)
+        private GpuTextureHandle _skyboxRawCubemap;
+        private GpuTextureHandle _bakedSkyboxCubemap;
+        private GpuSamplerHandle _cubemapLinearClampSampler;
+        private GpuGraphicsPipelineHandle _cubemapPrefilterPipeline;
+        private GpuBufferHandle _cubemapPrefilterCb;
+        private bool _cubemapBakeResourcesInitialized;
+        private bool _skyboxCubemapBaked;
+        private long _bakedSkyboxGeneration = -1;
+        private NumericsVector3 _bakedSunDir;
+        private NumericsVector3 _bakedSunColor;
+
+        // Environment reflection, ReflectionProbes, and Lightmaps
+        private CustomEnvReflectionEntry? _customEnvReflection;
+        private readonly List<CompiledReflectionProbe> _reflectionProbes = new();
+        private readonly Dictionary<int, CompiledLightmap> _lightmaps = new();
+        private ShaderPreviewRenderer.GpuTexture _defaultEnvSpecCube;
+
+        public bool HasSkyboxMaterial => _skyboxMaterial != null;
+        public bool HasEnvironmentReflection => _customEnvReflection.HasValue || _skyboxCubemapBaked;
+        public int LightmapCount => _lightmaps.Count;
+        public int ReflectionProbeCount => _reflectionProbes.Count;
+
+        public void SetSkyboxMaterial(ShaderPreviewScene? skyboxScene)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            using (_device.EnterContextScope())
+            {
+                if (_skyboxMaterial != null)
+                {
+                    foreach (var cb in _skyboxMaterial.OwnedConstantBuffers)
+                    {
+                        ReleaseBuffer(cb);
+                    }
+                    _skyboxMaterial = null;
+                }
+
+                _skyboxMaterialGeneration++;
+                _skyboxCubemapBaked = false;
+
+                if (skyboxScene == null)
+                {
+                    return;
+                }
+
+                var draws = skyboxScene.Operations.OfType<ShaderPreviewDraw>().ToArray();
+                if (draws.Length == 0)
+                {
+                    return;
+                }
+
+                var frameValues = new Dictionary<string, NumericsVector4>(24, StringComparer.Ordinal);
+                PopulateLegacyFrameValues(frameValues, skyboxScene, isLinear: true, ProbeTargetSize, ProbeTargetSize, 0.05f, 10f, sceneLighting: null);
+                var ownedConstantBuffers = new List<GpuBufferHandle>();
+                var compiledPasses = new CompiledPass[draws.Length];
+                var materialTextures = new Dictionary<string, ShaderPreviewRenderer.GpuTexture>(StringComparer.Ordinal);
+
+                try
+                {
+                    for (int drawIndex = 0; drawIndex < draws.Length; drawIndex++)
+                    {
+                        var draw = draws[drawIndex];
+                        if (draw.Pass.Geometry != null || draw.Pass.Hull != null || draw.Pass.Domain != null)
+                        {
+                            throw new NotSupportedException($"Skybox pass '{draw.Pass.PassName}' uses unsupported geometry/tessellation stages.");
+                        }
+
+                        var gpu = GetPass(draw.Pass);
+                        Dictionary<string, NumericsVector4>? ownValuesTarget = null;
+                        IReadOnlyDictionary<string, NumericsVector4> effectiveFrameValues = frameValues;
+                        if (draw.Values is { Count: > 0 } ownValues)
+                        {
+                            ownValuesTarget = new Dictionary<string, NumericsVector4>(frameValues, StringComparer.Ordinal);
+                            foreach (var (vName, vVal) in ownValues)
+                            {
+                                ownValuesTarget[vName] = vVal;
+                            }
+                            effectiveFrameValues = ownValuesTarget;
+                        }
+
+                        var frameDraw = draw with { Values = effectiveFrameValues };
+                        var probeDraw = frameDraw with { Matrices = IdentityObjectMatrices };
+
+                        var compiledVertex = CompileStage(
+                            skyboxScene,
+                            draw,
+                            probeDraw,
+                            draw.Pass.Vertex,
+                            gpu.UnusedVertexParameter,
+                            gpu.VertexStructuredDecls,
+                            isSrp: true,
+                            materialTextures,
+                            ownedConstantBuffers,
+                            isForwardBase: false);
+                        var compiledFragment = CompileStage(
+                            skyboxScene,
+                            draw,
+                            probeDraw,
+                            draw.Pass.Fragment,
+                            unusedVertexParameter: null,
+                            gpu.FragmentStructuredDecls,
+                            isSrp: true,
+                            materialTextures,
+                            ownedConstantBuffers,
+                            isForwardBase: false);
+
+                        compiledPasses[drawIndex] = new CompiledPass(
+                            draw,
+                            frameDraw,
+                            ownValuesTarget,
+                            gpu,
+                            compiledVertex,
+                            compiledFragment);
+                    }
+                }
+                catch
+                {
+                    foreach (var cb in ownedConstantBuffers)
+                    {
+                        ReleaseBuffer(cb);
+                    }
+                    throw;
+                }
+
+                _skyboxMaterial = new CompiledSkyboxMaterial(skyboxScene, compiledPasses, frameValues, ownedConstantBuffers);
+            }
+        }
+
+        public void SetEnvironmentReflection(
+            ShaderPreviewTexture? cubemap,
+            TextureFormat format = TextureFormat.BC6H,
+            float intensity = 1f,
+            bool? isHdr = null)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (cubemap == null)
+            {
+                _customEnvReflection = null;
+                return;
+            }
+
+            if (cubemap.Dimension != ShaderPreviewTextureDimension.Cube)
+            {
+                throw new ArgumentException("Environment reflection texture must be a Cubemap.", nameof(cubemap));
+            }
+
+            using (_device.EnterContextScope())
+            {
+                var gpuTex = GetOrUploadSharedTexture(cubemap, "unity_SpecCube0");
+                float clampedIntensity = float.IsFinite(intensity) ? Math.Clamp(intensity, 0f, 8f) : 1f;
+                bool resolvedIsHdr = isHdr ?? UrpRenderPipelineProvider.IsHdrTextureFormat(format);
+                _customEnvReflection = new CustomEnvReflectionEntry(gpuTex, format, clampedIntensity, resolvedIsHdr);
+            }
+        }
+
+        public void SetReflectionProbes(IReadOnlyList<Scene3DReflectionProbeGpuEntry>? probes)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _reflectionProbes.Clear();
+            if (probes is null or { Count: 0 })
+            {
+                return;
+            }
+
+            using (_device.EnterContextScope())
+            {
+                for (int i = 0; i < probes.Count; i++)
+                {
+                    var probe = probes[i];
+                    if (probe?.Cubemap == null || probe.Cubemap.Dimension != ShaderPreviewTextureDimension.Cube)
+                    {
+                        continue;
+                    }
+
+                    var gpuTex = GetOrUploadSharedTexture(probe.Cubemap, $"unity_SpecCube_Probe_{i}");
+                    float intensity = float.IsFinite(probe.Intensity) ? Math.Clamp(probe.Intensity, 0f, 8f) : 1f;
+                    var hdrLinear = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(probe.SourceFormat, intensity, probe.IsHdr, linearColorSpace: true);
+                    var hdrGamma = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(probe.SourceFormat, intensity, probe.IsHdr, linearColorSpace: false);
+                    bool useRgbM = probe.IsHdr && !UrpRenderPipelineProvider.IsHdrTextureFormat(probe.SourceFormat);
+                    var hdrFallback = useRgbM
+                        ? new NumericsVector4(hdrLinear.X, hdrLinear.Y, 0f, 0f)
+                        : new NumericsVector4(intensity, 0f, 0f, 0f);
+
+                    _reflectionProbes.Add(new CompiledReflectionProbe(
+                        probe.WorldPositionUnity,
+                        probe.BoxMinUnity,
+                        probe.BoxMaxUnity,
+                        intensity,
+                        float.IsFinite(probe.BlendDistance) ? MathF.Max(0f, probe.BlendDistance) : 0f,
+                        probe.BoxProjection,
+                        probe.Importance,
+                        probe.IsHdr,
+                        gpuTex,
+                        hdrLinear,
+                        hdrGamma,
+                        hdrFallback));
+                }
+            }
+        }
+
+        public void SetLightmaps(IReadOnlyList<Scene3DLightmapGpuEntry>? lightmaps)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _lightmaps.Clear();
+            if (lightmaps is null or { Count: 0 })
+            {
+                return;
+            }
+
+            using (_device.EnterContextScope())
+            {
+                for (int i = 0; i < lightmaps.Count; i++)
+                {
+                    var entry = lightmaps[i];
+                    if (entry == null || entry.Index < 0 || entry.ColorLightmap == null)
+                    {
+                        continue;
+                    }
+
+                    var colorGpu = GetOrUploadSharedTexture(entry.ColorLightmap, $"unity_Lightmap_{entry.Index}");
+                    var dirGpu = entry.DirLightmap != null
+                        ? GetOrUploadSharedTexture(entry.DirLightmap, $"unity_LightmapInd_{entry.Index}")
+                        : default;
+                    var maskGpu = entry.ShadowMask != null
+                        ? GetOrUploadSharedTexture(entry.ShadowMask, $"unity_ShadowMask_{entry.Index}")
+                        : default;
+
+                    var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: true);
+                    var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: false);
+                    float fallbackScale = UrpRenderPipelineProvider.IsHdrTextureFormat(entry.ColorFormat) ? 1f : 2f;
+
+                    _lightmaps[entry.Index] = new CompiledLightmap(
+                        entry.Index,
+                        colorGpu,
+                        dirGpu,
+                        maskGpu,
+                        hdrLinear,
+                        hdrGamma,
+                        fallbackScale);
+                }
+            }
+        }
+
+        private void EnsureSkyboxCubeMesh()
+        {
+            if (_skyboxCubeInitialized)
+            {
+                return;
+            }
+
+            var (vertices, indices) = BuildSkyboxCubeGeometry();
+            _skyboxCubeVertices = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex);
+            _skyboxCubeIndices = _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index);
+            _skyboxCubeInitialized = true;
+        }
+
+        private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildSkyboxCubeGeometry()
+        {
+            (NumericsVector3 Forward, NumericsVector3 Right, NumericsVector3 Up)[] faces =
+            [
+                (NumericsVector3.UnitZ, -NumericsVector3.UnitX, NumericsVector3.UnitY),
+                (-NumericsVector3.UnitZ, NumericsVector3.UnitX, NumericsVector3.UnitY),
+                (NumericsVector3.UnitX, NumericsVector3.UnitZ, NumericsVector3.UnitY),
+                (-NumericsVector3.UnitX, -NumericsVector3.UnitZ, NumericsVector3.UnitY),
+                (NumericsVector3.UnitY, -NumericsVector3.UnitX, -NumericsVector3.UnitZ),
+                (-NumericsVector3.UnitY, -NumericsVector3.UnitX, NumericsVector3.UnitZ)
+            ];
+
+            (float X, float Y, float U, float V)[] corners =
+            [
+                (-1f, -1f, 0f, 0f),
+                (1f, -1f, 1f, 0f),
+                (1f, 1f, 1f, 1f),
+                (-1f, 1f, 0f, 1f)
+            ];
+            uint[] quadIndices = [0, 1, 2, 0, 2, 3];
+
+            var vertices = new ShaderPreviewRenderer.Vertex[24];
+            var indices = new uint[36];
+            for (int face = 0; face < faces.Length; face++)
+            {
+                var (forward, right, up) = faces[face];
+                for (int i = 0; i < 4; i++)
+                {
+                    var c = corners[i];
+                    var pos = forward + c.X * right + c.Y * up;
+                    vertices[face * 4 + i] = new ShaderPreviewRenderer.Vertex(
+                        new NumericsVector4(pos, 1f),
+                        new NumericsVector4(-forward, 0f),
+                        new NumericsVector4(right, 1f),
+                        NumericsVector4.One,
+                        new NumericsVector4(c.U, c.V, 0f, 0f),
+                        BlendWeights: NumericsVector4.UnitX);
+                }
+                for (int i = 0; i < 6; i++)
+                {
+                    indices[face * 6 + i] = (uint)(face * 4) + quadIndices[i];
+                }
+            }
+
+            return (vertices, indices);
+        }
+
+        private GpuGraphicsPipelineHandle GetSkyboxPipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu)
+        {
+            if (_skyboxPipelines.TryGetValue(pass, out var cached))
+            {
+                return cached;
+            }
+
+            var state = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false,
+                ZClip = true,
+                Blend = false
+            };
+            var pipeline = GetOrCreateGraphicsPipeline(
+                pass.Vertex,
+                pass.Fragment,
+                state,
+                gpu.VertexAttributes,
+                depthOnly: false,
+                frontCounterClockwise: true);
+            _skyboxPipelines.Add(pass, pipeline);
+            return pipeline;
+        }
+
+        private static NumericsMatrix4x4 BuildSkyboxViewMatrix(in NumericsMatrix4x4 cameraView)
+        {
+            var skyView = cameraView;
+            skyView.M41 = 0f;
+            skyView.M42 = 0f;
+            skyView.M43 = 0f;
+            skyView.M44 = 1f;
+            return skyView;
+        }
+
+        private static NumericsMatrix4x4 BuildSkyboxProjectionMatrix(in NumericsMatrix4x4 cameraProjection, int width, int height)
+        {
+            const float skyNear = 0.05f;
+            const float skyFar = 10f;
+            float m11, m22;
+            if (MathF.Abs(cameraProjection.M34) > 0.5f
+                && float.IsFinite(cameraProjection.M11) && MathF.Abs(cameraProjection.M11) > 1e-5f
+                && float.IsFinite(cameraProjection.M22) && MathF.Abs(cameraProjection.M22) > 1e-5f)
+            {
+                m11 = cameraProjection.M11;
+                m22 = cameraProjection.M22;
+            }
+            else
+            {
+                float aspect = Math.Max(1, width) / (float)Math.Max(1, height);
+                m22 = 1f / MathF.Tan(MathF.PI / 6f); // 60 deg fallback
+                m11 = m22 / MathF.Max(aspect, 1e-3f);
+            }
+
+            var skyProj = NumericsMatrix4x4.Identity;
+            skyProj.M11 = m11;
+            skyProj.M22 = m22;
+            skyProj.M33 = skyNear / (skyFar - skyNear);
+            skyProj.M34 = -1f;
+            skyProj.M43 = (skyNear * skyFar) / (skyFar - skyNear);
+            skyProj.M44 = 0f;
+            return skyProj;
+        }
+
+        private void EnsureCubemapBakeResources()
+        {
+            if (_cubemapBakeResourcesInitialized)
+            {
+                return;
+            }
+
+            _skyboxRawCubemap = _device.CreateTexture(new PreviewTextureDesc(
+                Width: SkyboxCubemapSize,
+                Height: SkyboxCubemapSize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube,
+                MipLevels: 1,
+                ArraySize: 6));
+
+            _bakedSkyboxCubemap = _device.CreateTexture(new PreviewTextureDesc(
+                Width: SkyboxCubemapSize,
+                Height: SkyboxCubemapSize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube,
+                MipLevels: SkyboxCubemapMips,
+                ArraySize: 6));
+
+            _cubemapLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 1));
+            _cubemapPrefilterPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.CubemapPrefilterVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.CubemapPrefilterPs),
+                State: new ShaderPreviewState
+                {
+                    Cull = ShaderPreviewCull.Off,
+                    ZTest = ShaderPreviewDepth.Always,
+                    ZWrite = false,
+                    Blend = false
+                },
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+            _cubemapPrefilterCb = _device.CreateBuffer<CubemapPrefilterCb>(
+                [CubemapPrefilterCb.CreateDefault()],
+                PreviewBufferKind.Constant,
+                mutable: true);
+            _cubemapBakeResourcesInitialized = true;
+        }
+
+        private void EnsureDefaultEnvironmentSpecCube()
+        {
+            if (_defaultEnvSpecCube.Image.IsValid)
+            {
+                return;
+            }
+
+            var studioCube = SoftUniformDefaults.CreateReflectionProbe(new NumericsVector3(0.18f, 0.20f, 0.24f), srgb: true);
+            _defaultEnvSpecCube = GetOrUploadSharedTexture(studioCube, "__scene_default_speccube");
+        }
+
+        private void ResolveFrameEnvironmentAndBakeIbl(SceneFrameContext frameCtx, CancellationToken token)
+        {
+            var lighting = frameCtx.SceneLighting;
+            var env = lighting?.Environment;
+            bool useSceneEnv = lighting != null && (lighting.UseSceneLights || lighting.UsingSceneLights);
+
+            // Real Fog uniforms (linear + gamma; (0,0,0,1) exact no-op when disabled)
+            bool fogEnabled = frameCtx.Options.EnableFog && env is { FogEnabled: true, FogMode: > 0 };
+            (frameCtx.FogParamsLinear, frameCtx.FogColorLinear) = UrpRenderPipelineProvider.ComputeUnityFogUniforms(env, fogEnabled, linearColorSpace: true);
+            (frameCtx.FogParamsGamma, frameCtx.FogColorGamma) = UrpRenderPipelineProvider.ComputeUnityFogUniforms(env, fogEnabled, linearColorSpace: false);
+            frameCtx.ActiveFogMode = fogEnabled && env != null ? env.FogMode : 0;
+
+            // Real L2 / Trilight / Flat / Studio SH
+            var fallbackAmbient = lighting != null
+                ? SanitizeColor(lighting.AmbientColor, maxChannel: 2f)
+                : new NumericsVector3(0.08f, 0.09f, 0.11f);
+            var mainLightForSh = new ShaderPreviewLight(frameCtx.MainLightDirLH, frameCtx.MainLightColorLinear);
+            frameCtx.AmbientSh = UrpRenderPipelineProvider.ComputeSceneEnvironmentSh(env, fallbackAmbient, mainLightForSh, useSceneEnv);
+
+            if (useSceneEnv && env is { HasRenderSettings: true })
+            {
+                float ambIntensity = float.IsFinite(env.AmbientIntensity) ? Math.Clamp(env.AmbientIntensity, 0f, 8f) : 1f;
+                frameCtx.AmbientSkyLinear = SrgbVectorToLinear(env.AmbientSkyColor) * ambIntensity;
+                frameCtx.AmbientEquatorLinear = SrgbVectorToLinear(env.AmbientEquatorColor) * ambIntensity;
+                frameCtx.AmbientGroundLinear = SrgbVectorToLinear(env.AmbientGroundColor) * ambIntensity;
+            }
+            else
+            {
+                frameCtx.AmbientSkyLinear = UrpRenderPipelineProvider.ComputeAmbientSky(fallbackAmbient);
+                frameCtx.AmbientEquatorLinear = UrpRenderPipelineProvider.ComputeAmbientEquator(fallbackAmbient);
+                frameCtx.AmbientGroundLinear = UrpRenderPipelineProvider.ComputeAmbientGround(fallbackAmbient);
+            }
+
+            float envReflIntensity = env is { HasRenderSettings: true } && float.IsFinite(env.ReflectionIntensity)
+                ? Math.Clamp(env.ReflectionIntensity, 0f, 8f)
+                : 1f;
+            frameCtx.ReflectionIntensity = envReflIntensity;
+
+            // Environment Reflection Priority:
+            // 1. Custom / Generated baked cubemap set via SetEnvironmentReflection
+            // 2. Live Skybox-to-Cubemap IBL bake when a real skybox material is set
+            // 3. Procedural studio reflection cubemap
+            if (_customEnvReflection is { } customEnv)
+            {
+                float effIntensity = customEnv.Intensity * envReflIntensity;
+                frameCtx.DefaultSpecCube = customEnv.Cubemap;
+                frameCtx.DefaultSpecCubeHdrLinear = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(customEnv.Format, effIntensity, customEnv.IsHdr, linearColorSpace: true);
+                frameCtx.DefaultSpecCubeHdrGamma = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(customEnv.Format, effIntensity, customEnv.IsHdr, linearColorSpace: false);
+                bool useRgbM = customEnv.IsHdr && !UrpRenderPipelineProvider.IsHdrTextureFormat(customEnv.Format);
+                frameCtx.DefaultSpecCubeHdrFallback = useRgbM
+                    ? new NumericsVector4(frameCtx.DefaultSpecCubeHdrLinear.X, frameCtx.DefaultSpecCubeHdrLinear.Y, 0f, 0f)
+                    : new NumericsVector4(effIntensity, 0f, 0f, 0f);
+                return;
+            }
+
+            if (_skyboxMaterial != null && frameCtx.Options.UnifiedMode)
+            {
+                EnsureSkyboxCubemapBaked(frameCtx, token);
+                if (_skyboxCubemapBaked)
+                {
+                    frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(_bakedSkyboxCubemap, _cubemapLinearClampSampler);
+                    frameCtx.DefaultSpecCubeHdrLinear = new NumericsVector4(envReflIntensity, 1f, 0f, 0f);
+                    frameCtx.DefaultSpecCubeHdrGamma = new NumericsVector4(envReflIntensity, 1f, 0f, 0f);
+                    frameCtx.DefaultSpecCubeHdrFallback = new NumericsVector4(envReflIntensity, 0f, 0f, 0f);
+                    return;
+                }
+            }
+
+            if (frameCtx.Options.UnifiedMode)
+            {
+                EnsureDefaultEnvironmentSpecCube();
+                frameCtx.DefaultSpecCube = _defaultEnvSpecCube;
+                frameCtx.DefaultSpecCubeHdrLinear = new NumericsVector4(envReflIntensity, 1f, 0f, 0f);
+                frameCtx.DefaultSpecCubeHdrGamma = new NumericsVector4(envReflIntensity, 1f, 0f, 0f);
+                frameCtx.DefaultSpecCubeHdrFallback = new NumericsVector4(envReflIntensity, 0f, 0f, 0f);
+            }
+        }
+
+        private void EnsureSkyboxCubemapBaked(SceneFrameContext frameCtx, CancellationToken token)
+        {
+            if (_skyboxMaterial == null)
+            {
+                return;
+            }
+
+            bool sunChanged = !_skyboxCubemapBaked
+                || _bakedSkyboxGeneration != _skyboxMaterialGeneration
+                || NumericsVector3.Dot(_bakedSunDir, frameCtx.MainLightDirLH) < 0.9995f
+                || NumericsVector3.DistanceSquared(_bakedSunColor, frameCtx.MainLightColorLinear) > 0.0004f;
+            if (!sunChanged)
+            {
+                return;
+            }
+
+            EnsureCubemapBakeResources();
+            EnsureSkyboxCubeMesh();
+
+            // 90-degree square Reversed-Z projection for all 6 cubemap faces.
+            const float faceNear = 0.05f;
+            const float faceFar = 10f;
+            var faceProj = NumericsMatrix4x4.Identity;
+            faceProj.M11 = 1f;
+            faceProj.M22 = 1f;
+            faceProj.M33 = faceNear / (faceFar - faceNear);
+            faceProj.M34 = -1f;
+            faceProj.M43 = (faceNear * faceFar) / (faceFar - faceNear);
+            faceProj.M44 = 0f;
+
+            // Exact D3D11 cubemap face bases matching CubemapUvToDir(face, uv) in SceneRendererBuiltinShaders.
+            (NumericsVector3 Forward, NumericsVector3 Right, NumericsVector3 Up)[] cubeFaceBases =
+            [
+                (new(1f, 0f, 0f),  new(0f, 0f, -1f), new(0f, 1f, 0f)),  // 0: +X
+                (new(-1f, 0f, 0f), new(0f, 0f, 1f),  new(0f, 1f, 0f)),  // 1: -X
+                (new(0f, 1f, 0f),  new(1f, 0f, 0f),  new(0f, 0f, -1f)), // 2: +Y
+                (new(0f, -1f, 0f), new(1f, 0f, 0f),  new(0f, 0f, 1f)),  // 3: -Y
+                (new(0f, 0f, 1f),  new(1f, 0f, 0f),  new(0f, 1f, 0f)),  // 4: +Z
+                (new(0f, 0f, -1f), new(-1f, 0f, 0f), new(0f, 1f, 0f))   // 5: -Z
+            ];
+
+            // Step 1: Render skybox shader into all 6 faces of _skyboxRawCubemap (mip 0).
+            bool anyFaceRendered = false;
+            for (int face = 0; face < 6; face++)
+            {
+                token.ThrowIfCancellationRequested();
+                var (f, r, u) = cubeFaceBases[face];
+                var faceView = new NumericsMatrix4x4(
+                    r.X, u.X, -f.X, 0f,
+                    r.Y, u.Y, -f.Y, 0f,
+                    r.Z, u.Z, -f.Z, 0f,
+                    0f, 0f, 0f, 1f);
+
+                _device.ClearColor(_skyboxRawCubemap, new NumericsVector4(0.08f, 0.10f, 0.14f, 1f), arraySlice: face, mipLevel: 0);
+                if (DrawSkyboxPasses(
+                    _skyboxRawCubemap,
+                    faceView,
+                    faceProj,
+                    SkyboxCubemapSize,
+                    SkyboxCubemapSize,
+                    frameCtx,
+                    arraySlice: face,
+                    mipSlice: 0,
+                    token))
+                {
+                    anyFaceRendered = true;
+                }
+            }
+
+            _device.ClearBindings();
+            if (!anyFaceRendered)
+            {
+                _skyboxCubemapBaked = false;
+                return;
+            }
+
+            // Step 2: Prefilter all 6 faces across 6 roughness mips (0 = crisp pass-through, 1..5 = GGX importance-sampled).
+            for (int mip = 0; mip < SkyboxCubemapMips; mip++)
+            {
+                int mipSize = Math.Max(1, SkyboxCubemapSize >> mip);
+                float roughness = mip == 0 ? 0f : mip / (float)(SkyboxCubemapMips - 1);
+                uint sampleCount = mip == 0 ? 1u : 32u;
+
+                for (int face = 0; face < 6; face++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var cb = CubemapPrefilterCb.CreateDefault((uint)face, roughness, SkyboxCubemapSize, sampleCount);
+                    _device.UpdateBuffer<CubemapPrefilterCb>(_cubemapPrefilterCb, [cb]);
+
+                    _device.SetRenderPass(new PreviewRenderPassDesc(
+                        ColorTarget: _bakedSkyboxCubemap,
+                        DepthTarget: default,
+                        Pipeline: _cubemapPrefilterPipeline,
+                        ViewportX: 0,
+                        ViewportY: 0,
+                        ViewportWidth: mipSize,
+                        ViewportHeight: mipSize,
+                        RenderTargetArraySlice: face,
+                        RenderTargetMipSlice: mip));
+                    _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, CubemapPrefilterCb.Slot, _cubemapPrefilterCb);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.CubemapPrefilterSourceSlot, _skyboxRawCubemap);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.CubemapPrefilterSamplerSlot, _cubemapLinearClampSampler);
+                    _device.DrawVertices(3);
+                }
+            }
+
+            _device.ClearBindings();
+            _skyboxCubemapBaked = true;
+            _bakedSkyboxGeneration = _skyboxMaterialGeneration;
+            _bakedSunDir = frameCtx.MainLightDirLH;
+            _bakedSunColor = frameCtx.MainLightColorLinear;
+        }
+
+        private bool DrawRealSkybox(GpuTextureHandle colorTarget, SceneFrameContext frameCtx, CancellationToken token)
+        {
+            if (_skyboxMaterial == null)
+            {
+                return false;
+            }
+
+            EnsureSkyboxCubeMesh();
+            var skyView = BuildSkyboxViewMatrix(in frameCtx.View);
+            var skyProj = BuildSkyboxProjectionMatrix(in frameCtx.RenderProjection, frameCtx.Width, frameCtx.Height);
+            return DrawSkyboxPasses(
+                colorTarget,
+                skyView,
+                skyProj,
+                frameCtx.Width,
+                frameCtx.Height,
+                frameCtx,
+                arraySlice: -1,
+                mipSlice: 0,
+                token);
+        }
+
+        private bool DrawSkyboxPasses(
+            GpuTextureHandle colorTarget,
+            NumericsMatrix4x4 skyView,
+            NumericsMatrix4x4 skyProj,
+            int width,
+            int height,
+            SceneFrameContext frameCtx,
+            int arraySlice,
+            int mipSlice,
+            CancellationToken token)
+        {
+            var skyMat = _skyboxMaterial;
+            if (skyMat == null)
+            {
+                return false;
+            }
+
+            UpdateSkyboxFrameValues(skyMat, width, height, frameCtx);
+            bool anyDrawn = false;
+            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+
+            // Force unique per-draw CB refresh id for each cubemap face pass.
+            long skyFrameId = ++_frameId;
+
+            for (int i = 0; i < skyMat.Passes.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var compiledPass = skyMat.Passes[i];
+                try
+                {
+                    var pipe = GetSkyboxPipeline(compiledPass.Operation.Pass, compiledPass.Gpu);
+                    _device.SetRenderPass(new PreviewRenderPassDesc(
+                        ColorTarget: colorTarget,
+                        DepthTarget: default,
+                        Pipeline: pipe,
+                        ViewportX: 0,
+                        ViewportY: 0,
+                        ViewportWidth: width,
+                        ViewportHeight: height,
+                        RenderTargetArraySlice: arraySlice,
+                        RenderTargetMipSlice: mipSlice));
+                    _device.SetGeometry(_skyboxCubeVertices, _skyboxCubeIndices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+
+                    var dummyDrawCtx = default(DrawContext);
+                    BindCompiledStageResourcesRaw(
+                        skyMat.Scene,
+                        compiledPass,
+                        compiledPass.Vertex,
+                        ShaderPreviewProgramKind.Vertex,
+                        compiledPass.Gpu.UnusedVertexParameter,
+                        skyView,
+                        skyProj,
+                        NumericsVector3.Zero,
+                        width,
+                        frameCtx.Time,
+                        skyFrameId,
+                        frameCtx,
+                        in dummyDrawCtx);
+                    BindCompiledStageResourcesRaw(
+                        skyMat.Scene,
+                        compiledPass,
+                        compiledPass.Fragment,
+                        ShaderPreviewProgramKind.Pixel,
+                        unusedVertexParameter: null,
+                        skyView,
+                        skyProj,
+                        NumericsVector3.Zero,
+                        width,
+                        frameCtx.Time,
+                        skyFrameId,
+                        frameCtx,
+                        in dummyDrawCtx);
+
+                    var matrixCache = new DrawMatrixCache
+                    {
+                        World = NumericsMatrix4x4.Identity,
+                        IsMirrored = false
+                    };
+                    if (compiledPass.Vertex.PerDrawBuffers.Length > 0)
+                    {
+                        UpdateStagePerDrawBuffers(compiledPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                            ref matrixCache, skyView, skyProj, rebindPerDrawCbSlot, frameCtx, ref dummyDrawCtx, isLinear: true);
+                    }
+                    if (compiledPass.Fragment.PerDrawBuffers.Length > 0)
+                    {
+                        UpdateStagePerDrawBuffers(compiledPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                            ref matrixCache, skyView, skyProj, rebindPerDrawCbSlot, frameCtx, ref dummyDrawCtx, isLinear: true);
+                    }
+
+                    int skyboxSide = compiledPass.Operation.SkyboxSide;
+                    if (skyboxSide is >= 0 and < 6)
+                    {
+                        _device.DrawIndexed(6, skyboxSide * 6);
+                    }
+                    else
+                    {
+                        _device.DrawIndexed(36, 0);
+                    }
+
+                    anyDrawn = true;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                {
+                    if (_warnedPassErrors.Add((-999, compiledPass.Operation.Pass.PassName)))
+                    {
+                        Logger.Warning($"Scene skybox pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                    }
+                }
+            }
+
+            return anyDrawn;
+        }
+
+        private static void UpdateSkyboxFrameValues(CompiledSkyboxMaterial skyMat, int width, int height, SceneFrameContext frameCtx)
+        {
+            var values = skyMat.FrameValues;
+            var screen = new NumericsVector4(width, height, 1f + 1f / width, 1f + 1f / height);
+            values["_ScreenParams"] = screen;
+            values["_ScaledScreenParams"] = screen;
+            values["_ScreenSize"] = new NumericsVector4(width, height, 1f / width, 1f / height);
+            values["_ProjectionParams"] = new NumericsVector4(-1f, 0.05f, 10f, 0.1f);
+            values["_ZBufferParams"] = ReversedDepthParameters(0.05f, 10f);
+            values["_MainLightPosition"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
+            values["_MainLightColor"] = new NumericsVector4(frameCtx.MainLightColorLinear, 1f);
+            values["_WorldSpaceLightPos0"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
+            values["_LightColor0"] = new NumericsVector4(frameCtx.MainLightColorLinear, 1f);
+            values["unity_FogParams"] = new NumericsVector4(0f, 0f, 0f, 1f);
+            values["unity_FogColor"] = frameCtx.FogColorLinear;
+
+            for (int i = 0; i < skyMat.Passes.Length; i++)
+            {
+                var compiledPass = skyMat.Passes[i];
+                if (compiledPass.OwnValuesTarget is { } ownTarget)
+                {
+                    foreach (var (k, v) in values)
+                    {
+                        ownTarget[k] = v;
+                    }
+                    if (compiledPass.Operation.Values is { Count: > 0 } ownValues)
+                    {
+                        foreach (var (vName, vVal) in ownValues)
+                        {
+                            ownTarget[vName] = vVal;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void ResolvePerDrawEnvironment(in Scene3DShaderDraw draw, SceneFrameContext frameCtx, ref DrawContext drawCtx)
+        {
+            drawCtx.Draw = draw;
+            drawCtx.WorldCenterLH = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                ? draw.WorldCenterUnity
+                : new NumericsVector3(draw.WorldUnity.M41, draw.WorldUnity.M42, draw.WorldUnity.M43);
+
+            // Lightmap resolution
+            if (draw.LightmapIndex >= 0 && _lightmaps.TryGetValue(draw.LightmapIndex, out var lightmap))
+            {
+                drawCtx.Lightmap = lightmap;
+                var st = draw.LightmapScaleOffset;
+                drawCtx.LightmapST = (st.X == 0f && st.Y == 0f)
+                    ? new NumericsVector4(1f, 1f, 0f, 0f)
+                    : st;
+            }
+            else
+            {
+                drawCtx.Lightmap = null;
+                drawCtx.LightmapST = new NumericsVector4(1f, 1f, 0f, 0f);
+            }
+
+            // ReflectionProbe selection
+            CompiledReflectionProbe? selectedProbe = null;
+            if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
+            {
+                selectedProbe = _reflectionProbes[draw.ReflectionProbeIndex];
+            }
+            else if (_reflectionProbes.Count > 0)
+            {
+                int bestImportance = int.MinValue;
+                float bestDistSq = float.PositiveInfinity;
+                var center = drawCtx.WorldCenterLH;
+                for (int i = 0; i < _reflectionProbes.Count; i++)
+                {
+                    var probe = _reflectionProbes[i];
+                    var pad = new NumericsVector3(probe.BlendDistance);
+                    var min = probe.BoxMinUnity - pad;
+                    var max = probe.BoxMaxUnity + pad;
+                    if (center.X >= min.X && center.X <= max.X
+                        && center.Y >= min.Y && center.Y <= max.Y
+                        && center.Z >= min.Z && center.Z <= max.Z)
+                    {
+                        float distSq = NumericsVector3.DistanceSquared(center, probe.WorldPositionUnity);
+                        if (probe.Importance > bestImportance || (probe.Importance == bestImportance && distSq < bestDistSq))
+                        {
+                            bestImportance = probe.Importance;
+                            bestDistSq = distSq;
+                            selectedProbe = probe;
+                        }
+                    }
+                }
+            }
+
+            if (selectedProbe != null)
+            {
+                drawCtx.SpecCube = selectedProbe.Cubemap;
+                drawCtx.SpecCubeHdrLinear = selectedProbe.HdrLinear;
+                drawCtx.SpecCubeHdrGamma = selectedProbe.HdrGamma;
+                drawCtx.SpecCubeHdrFallback = selectedProbe.HdrFallback;
+                drawCtx.SpecCubeBoxMin = new NumericsVector4(selectedProbe.BoxMinUnity, selectedProbe.BoxProjection ? 1f : 0f);
+                drawCtx.SpecCubeBoxMax = new NumericsVector4(selectedProbe.BoxMaxUnity, selectedProbe.BlendDistance);
+                drawCtx.SpecCubeProbePos = new NumericsVector4(selectedProbe.WorldPositionUnity, selectedProbe.BoxProjection ? 1f : 0f);
+            }
+            else
+            {
+                drawCtx.SpecCube = frameCtx.DefaultSpecCube;
+                drawCtx.SpecCubeHdrLinear = frameCtx.DefaultSpecCubeHdrLinear;
+                drawCtx.SpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrGamma;
+                drawCtx.SpecCubeHdrFallback = frameCtx.DefaultSpecCubeHdrFallback;
+                drawCtx.SpecCubeBoxMin = new NumericsVector4(-1000f, -1000f, -1000f, 0f);
+                drawCtx.SpecCubeBoxMax = new NumericsVector4(1000f, 1000f, 1000f, 0f);
+                drawCtx.SpecCubeProbePos = NumericsVector4.Zero;
+            }
+        }
+
+        private static NumericsVector3 SrgbVectorToLinear(NumericsVector3 srgb) => new(
+            SrgbToLinearChannel(float.IsFinite(srgb.X) ? srgb.X : 0f),
+            SrgbToLinearChannel(float.IsFinite(srgb.Y) ? srgb.Y : 0f),
+            SrgbToLinearChannel(float.IsFinite(srgb.Z) ? srgb.Z : 0f));
+
+        private void DisposeEnvironmentResources()
+        {
+            if (_skyboxMaterial != null)
+            {
+                foreach (var cb in _skyboxMaterial.OwnedConstantBuffers)
+                {
+                    ReleaseBuffer(cb);
+                }
+                _skyboxMaterial = null;
+            }
+
+            ReleaseBuffer(_skyboxCubeVertices);
+            ReleaseBuffer(_skyboxCubeIndices);
+            ReleaseTexture(_skyboxRawCubemap);
+            ReleaseTexture(_bakedSkyboxCubemap);
+            ReleaseSampler(_cubemapLinearClampSampler);
+            ReleaseBuffer(_cubemapPrefilterCb);
+
+            _skyboxCubeVertices = default;
+            _skyboxCubeIndices = default;
+            _skyboxCubeInitialized = false;
+            _skyboxRawCubemap = default;
+            _bakedSkyboxCubemap = default;
+            _cubemapLinearClampSampler = default;
+            _cubemapPrefilterCb = default;
+            _cubemapBakeResourcesInitialized = false;
+            _skyboxCubemapBaked = false;
+            _bakedSkyboxGeneration = -1;
+            _customEnvReflection = null;
+            _defaultEnvSpecCube = default;
+            _skyboxPipelines.Clear();
+            _reflectionProbes.Clear();
+            _lightmaps.Clear();
+        }
+    }
+}

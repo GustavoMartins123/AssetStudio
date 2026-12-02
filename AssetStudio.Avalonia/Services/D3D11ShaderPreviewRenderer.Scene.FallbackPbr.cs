@@ -1,0 +1,658 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal sealed partial class D3D11ShaderPreviewRenderer
+{
+    internal sealed partial class SceneRenderer
+    {
+        private sealed class FallbackSceneMaterial(
+            FallbackPbrMaterialData data,
+            ShaderPreviewRenderer.GpuTexture baseMap,
+            ShaderPreviewRenderer.GpuTexture normalMap,
+            ShaderPreviewRenderer.GpuTexture maskMap,
+            ShaderPreviewRenderer.GpuTexture emissionMap,
+            FallbackSurfaceFlags staticFlags,
+            bool transparent,
+            int renderQueue)
+        {
+            public FallbackPbrMaterialData Data { get; } = data;
+            public ShaderPreviewRenderer.GpuTexture BaseMap { get; } = baseMap;
+            public ShaderPreviewRenderer.GpuTexture NormalMap { get; } = normalMap;
+            public ShaderPreviewRenderer.GpuTexture MaskMap { get; } = maskMap;
+            public ShaderPreviewRenderer.GpuTexture EmissionMap { get; } = emissionMap;
+            public FallbackSurfaceFlags StaticFlags { get; } = staticFlags;
+            public bool Transparent { get; } = transparent;
+            public int RenderQueue { get; } = renderQueue;
+        }
+
+        private readonly Dictionary<int, FallbackSceneMaterial> _fallbackMaterials = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
+
+        private GpuBufferHandle _fallbackFrameCb;
+        private GpuBufferHandle _fallbackObjectCb;
+        private GpuSamplerHandle _fallbackLinearWrapSampler;
+        private GpuSamplerHandle _fallbackLinearClampSampler;
+        private GpuSamplerHandle _fallbackShadowCmpSampler;
+        private ShaderPreviewRenderer.GpuTexture _fallbackWhiteTex;
+        private ShaderPreviewRenderer.GpuTexture _fallbackNormalTex;
+        private ShaderPreviewRenderer.GpuTexture _fallbackDirLightmapTex;
+        private GpuTextureHandle _fallbackEmptyShadowMap;
+        private bool _fallbackResourcesInitialized;
+        private SceneFrameCb _cachedFallbackFrameCb;
+
+        // Post-resolve pipelines (GPU ACES tonemap + Built-in gamma merge)
+        private GpuGraphicsPipelineHandle _acesTonemapResolvePipeline;
+        private GpuGraphicsPipelineHandle _builtinGammaMergePipeline;
+        private bool _postPipelinesInitialized;
+
+        // Unified extra targets (rebuilt on resize)
+        private GpuTextureHandle _builtinGammaTarget;
+        private int _builtinGammaWidth;
+        private int _builtinGammaHeight;
+
+        private readonly GpuTextureHandle[] _presentSlots = new GpuTextureHandle[2];
+        private readonly nint[] _presentSlotHandles = new nint[2];
+        private GpuTextureHandle _presentReadbackTarget;
+        private int _presentWidth;
+        private int _presentHeight;
+        private bool _presentIsShared;
+        private int _nextPresentSlot;
+
+        public int FallbackMaterialCount => _fallbackMaterials.Count;
+
+        public bool HasFallbackMaterial(int key) => _fallbackMaterials.ContainsKey(key);
+
+        public void SetFallbackMaterial(int key, FallbackPbrMaterialData data)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            using (_device.EnterContextScope())
+            {
+                var baseTex = data.BaseMap != null ? GetOrUploadSharedTexture(data.BaseMap, "_FallbackBaseMap") : default;
+                var normalTex = data.NormalMap != null ? GetOrUploadSharedTexture(data.NormalMap, "_FallbackNormalMap") : default;
+                var maskTex = data.MaskMap != null ? GetOrUploadSharedTexture(data.MaskMap, "_FallbackMaskMap") : default;
+                var emissionTex = data.EmissionMap != null ? GetOrUploadSharedTexture(data.EmissionMap, "_FallbackEmissionMap") : default;
+
+                var flags = FallbackSurfaceFlags.None;
+                if (data.AlphaMode == 1) flags |= FallbackSurfaceFlags.AlphaClip;
+                if (normalTex.Image.IsValid) flags |= FallbackSurfaceFlags.HasNormalMap;
+                if (maskTex.Image.IsValid && data.MaskMode != FallbackMaskPackingMode.None) flags |= FallbackSurfaceFlags.HasMaskMap;
+                if (emissionTex.Image.IsValid) flags |= FallbackSurfaceFlags.HasEmissionMap;
+                if (data.IsUnlit) flags |= FallbackSurfaceFlags.Unlit;
+                if (data.IsToon) flags |= FallbackSurfaceFlags.Toon;
+                if (data.IsWater) flags |= FallbackSurfaceFlags.Water;
+                if (data.IsDoubleSided) flags |= FallbackSurfaceFlags.DoubleSided;
+
+                bool transparent = data.AlphaMode == 2;
+                int queue = data.RenderQueue > 0 ? data.RenderQueue : (transparent ? 3000 : (data.AlphaMode == 1 ? 2450 : 2000));
+                _fallbackMaterials[key] = new FallbackSceneMaterial(
+                    data, baseTex, normalTex, maskTex, emissionTex, flags, transparent, queue);
+            }
+        }
+
+        public void RemoveFallbackMaterial(int key)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _fallbackMaterials.Remove(key);
+        }
+
+        private void EnsureFallbackPbrResources()
+        {
+            if (_fallbackResourcesInitialized)
+            {
+                return;
+            }
+
+            _fallbackFrameCb = _device.CreateBuffer<SceneFrameCb>([SceneFrameCb.CreateDefault()], PreviewBufferKind.Constant, mutable: true);
+            _fallbackObjectCb = _device.CreateBuffer<FallbackObjectCb>([FallbackObjectCb.CreateDefault()], PreviewBufferKind.Constant, mutable: true);
+            _fallbackLinearWrapSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 0));
+            _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            _fallbackShadowCmpSampler = _device.CreateSampler(new PreviewSamplerDesc(
+                FilterMode: 1,
+                WrapMode: 1,
+                Anisotropy: 1,
+                MipBias: 0f,
+                Comparison: true,
+                ComparisonFunc: ShaderPreviewDepth.GEqual,
+                BorderZero: true));
+            _fallbackWhiteTex = CreateSolidInternalTexture2D(255, 255, 255, 255, wrapMode: 0);
+            _fallbackNormalTex = CreateSolidInternalTexture2D(128, 128, 255, 255, wrapMode: 0);
+            _fallbackDirLightmapTex = CreateSolidInternalTexture2D(128, 128, 128, 128, wrapMode: 1);
+            _fallbackEmptyShadowMap = _device.CreateTexture(new PreviewTextureDesc(
+                Width: 1,
+                Height: 1,
+                Format: PreviewTextureFormat.Depth32Float,
+                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+                IncludeStencil: false));
+            _device.ClearDepth(_fallbackEmptyShadowMap, 0f, clearStencil: false);
+            _fallbackResourcesInitialized = true;
+        }
+
+        private void EnsureFullscreenPostPipelines()
+        {
+            if (_postPipelinesInitialized)
+            {
+                return;
+            }
+
+            var fullscreenState = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false,
+                Blend = false
+            };
+
+            _acesTonemapResolvePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.AcesTonemapResolvePs),
+                State: fullscreenState,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+            _builtinGammaMergePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.BuiltinGammaMergePs),
+                State: fullscreenState,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+            if (!_fallbackLinearClampSampler.IsValid)
+            {
+                _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            }
+
+            _postPipelinesInitialized = true;
+        }
+
+        private void EnsureBuiltinGammaTarget(int width, int height)
+        {
+            if (_builtinGammaTarget.IsValid && _builtinGammaWidth == width && _builtinGammaHeight == height)
+            {
+                return;
+            }
+
+            ReleaseTexture(_builtinGammaTarget);
+            _builtinGammaTarget = _device.CreateTexture(new PreviewTextureDesc(
+                Width: width,
+                Height: height,
+                Format: PreviewTextureFormat.Rgba8Unorm,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
+                Srgb: false));
+            _builtinGammaWidth = width;
+            _builtinGammaHeight = height;
+        }
+
+        private void EnsureUnifiedPresentTargets(int width, int height, bool useSharedPresent)
+        {
+            bool effectiveShared = useSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            if (_presentWidth == width && _presentHeight == height && _presentIsShared == effectiveShared
+                && (effectiveShared ? (_presentSlots[0].IsValid && _presentSlots[1].IsValid) : _presentReadbackTarget.IsValid))
+            {
+                return;
+            }
+
+            ReleasePresentTargets();
+            _presentWidth = width;
+            _presentHeight = height;
+            _presentIsShared = effectiveShared;
+            _nextPresentSlot = 0;
+
+            if (effectiveShared)
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    var slotTex = _device.CreateTexture(new PreviewTextureDesc(
+                        Width: width,
+                        Height: height,
+                        Format: PreviewTextureFormat.Rgba8Unorm,
+                        Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
+                        SharedKeyedMutex: true,
+                        BgraOrder: true));
+                    _presentSlots[i] = slotTex;
+                    _presentSlotHandles[i] = _device.GetTextureSharedHandle(slotTex);
+                }
+            }
+            else
+            {
+                _presentReadbackTarget = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: width,
+                    Height: height,
+                    Format: PreviewTextureFormat.Rgba8Unorm,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            }
+        }
+
+        private void ReleasePresentTargets()
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                ReleaseTexture(_presentSlots[i]);
+                _presentSlots[i] = default;
+                _presentSlotHandles[i] = 0;
+            }
+            ReleaseTexture(_presentReadbackTarget);
+            _presentReadbackTarget = default;
+            _presentWidth = 0;
+            _presentHeight = 0;
+        }
+
+        private GpuGraphicsPipelineHandle GetFallbackPbrPipeline(bool doubleSided, bool transparent, bool frontCounterClockwise)
+        {
+            var key = (doubleSided, transparent, frontCounterClockwise);
+            if (_fallbackPbrPipelines.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
+            var state = transparent
+                ? new ShaderPreviewState
+                {
+                    Cull = doubleSided ? ShaderPreviewCull.Off : ShaderPreviewCull.Back,
+                    ZTest = ShaderPreviewDepth.GEqual,
+                    ZWrite = false,
+                    ZClip = true,
+                    Blend = true,
+                    Source = ShaderPreviewBlend.SrcAlpha,
+                    Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
+                    SourceAlpha = ShaderPreviewBlend.One,
+                    DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
+                    Operation = ShaderPreviewBlendOp.Add,
+                    AlphaOperation = ShaderPreviewBlendOp.Add
+                }
+                : new ShaderPreviewState
+                {
+                    Cull = doubleSided ? ShaderPreviewCull.Off : ShaderPreviewCull.Back,
+                    ZTest = ShaderPreviewDepth.GEqual,
+                    ZWrite = true,
+                    ZClip = true,
+                    Blend = false
+                };
+
+            var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+                State: state,
+                VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
+                VertexStride: ShaderPreviewRenderer.VertexStride,
+                DepthOnly: false,
+                FrontCounterClockwise: frontCounterClockwise));
+            _fallbackPbrPipelines.Add(key, pipeline);
+            return pipeline;
+        }
+
+        private void PrepareFallbackSceneFrameCb(SceneFrameContext frameCtx)
+        {
+            EnsureFallbackPbrResources();
+
+            var cb = SceneFrameCb.CreateDefault();
+            cb.ViewProj = frameCtx.ViewProj;
+            cb.CameraPos = new NumericsVector4(frameCtx.Eye, 1f);
+            cb.MainLightDir = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
+            cb.MainLightColor = new NumericsVector4(frameCtx.MainLightColorLinear, 1f);
+            cb.MainLightShadowParams = frameCtx.ShadowActive ? frameCtx.PackedShadows.ShadowParams : NumericsVector4.Zero;
+            cb.MainLightWorldToShadow = frameCtx.ShadowActive ? frameCtx.WorldToShadow0 : NumericsMatrix4x4.Identity;
+            cb.MainLightShadowmapSize = frameCtx.PackedShadows.ShadowmapSize;
+            cb.FogParams = frameCtx.FogParamsLinear;
+            cb.FogColor = frameCtx.FogColorLinear;
+            cb.SHAr = frameCtx.AmbientSh.ShAr;
+            cb.SHAg = frameCtx.AmbientSh.ShAg;
+            cb.SHAb = frameCtx.AmbientSh.ShAb;
+            cb.SHBr = frameCtx.AmbientSh.ShBr;
+            cb.SHBg = frameCtx.AmbientSh.ShBg;
+            cb.SHBb = frameCtx.AmbientSh.ShBb;
+            cb.SHC = frameCtx.AmbientSh.ShC;
+            cb.SpecCubeHdr = frameCtx.DefaultSpecCubeHdrFallback;
+
+            var packedAdd = frameCtx.PackedAdditionalLinear;
+            int addCount = Math.Min(packedAdd.Count, SceneFrameCb.MaxAdditionalLights);
+            cb.AdditionalLightCount = addCount;
+            for (int i = 0; i < addCount; i++)
+            {
+                cb.AdditionalLightPos[i] = packedAdd.Positions[i];
+                cb.AdditionalLightColor[i] = packedAdd.Colors[i];
+                cb.AdditionalLightAtten[i] = packedAdd.Attenuations[i];
+                cb.AdditionalLightSpotDir[i] = packedAdd.SpotDirections[i];
+            }
+
+            _cachedFallbackFrameCb = cb;
+            _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [cb]);
+        }
+
+        private void DrawFallbackPbrObject(
+            GpuTextureHandle colorTarget,
+            in Scene3DShaderDraw draw,
+            FallbackSceneMaterial material,
+            in SceneMesh mesh,
+            SceneFrameContext frameCtx,
+            in DrawContext drawCtx,
+            ref PassBindState bindState)
+        {
+            EnsureFallbackPbrResources();
+
+            bool isMirrored = IsMirroredTransform(draw.WorldUnity);
+            var pipeline = GetFallbackPbrPipeline(material.Data.IsDoubleSided, material.Transparent, frontCounterClockwise: !isMirrored);
+
+            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
+            if (pipelineChanged)
+            {
+                _device.SetRenderPass(new PreviewRenderPassDesc(
+                    ColorTarget: colorTarget,
+                    DepthTarget: _depthTexture,
+                    Pipeline: pipeline,
+                    ViewportX: 0,
+                    ViewportY: 0,
+                    ViewportWidth: frameCtx.Width,
+                    ViewportHeight: frameCtx.Height));
+                bindState.HasPipeline = true;
+                bindState.LastPipeline = pipeline;
+                bindState.LastStencilRef = 0;
+                bindState.LastMaterialPass = null;
+            }
+
+            if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices)
+            {
+                _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+                bindState.LastVertexBuffer = mesh.Vertices;
+                bindState.LastIndexBuffer = mesh.Indices;
+            }
+
+            // Refresh SceneFrameCb SpecCubeHdr only if a local reflection probe overrides it.
+            if (_cachedFallbackFrameCb.SpecCubeHdr != drawCtx.SpecCubeHdrFallback)
+            {
+                _cachedFallbackFrameCb.SpecCubeHdr = drawCtx.SpecCubeHdrFallback;
+                _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
+            }
+
+            if (!bindState.IsFallbackBound || pipelineChanged)
+            {
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, _fallbackObjectCb);
+
+                var shadowTex = frameCtx.ShadowActive && _shadowMap.IsValid ? _shadowMap : _fallbackEmptyShadowMap;
+                var shadowCmp = frameCtx.ShadowActive && _shadowComparisonSampler.IsValid ? _shadowComparisonSampler : _fallbackShadowCmpSampler;
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMapSlot, shadowTex);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, _fallbackLinearWrapSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmp);
+
+                bindState.IsFallbackBound = true;
+                bindState.LastFallbackMaterialKey = int.MinValue;
+                bindState.LastLightmapIndex = int.MinValue;
+                bindState.LastSpecCubeImage = default;
+            }
+
+            // Bind per-material textures only when material key changes.
+            if (bindState.LastFallbackMaterialKey != draw.MaterialKey)
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackBaseMapSlot,
+                    material.BaseMap.Image.IsValid ? material.BaseMap.Image : _fallbackWhiteTex.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalMapSlot,
+                    material.NormalMap.Image.IsValid ? material.NormalMap.Image : _fallbackNormalTex.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskMapSlot,
+                    material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
+                    material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
+                bindState.LastFallbackMaterialKey = draw.MaterialKey;
+            }
+
+            // Bind SpecCube0 only when probe/environment cubemap changes.
+            var specImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
+            if (specImg.IsValid && bindState.LastSpecCubeImage != specImg)
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSpecCubeSlot, specImg);
+                bindState.LastSpecCubeImage = specImg;
+            }
+
+            // Bind Lightmap textures only when lightmap index changes.
+            int effectiveLmIdx = drawCtx.Lightmap?.Index ?? -1;
+            if (bindState.LastLightmapIndex != effectiveLmIdx)
+            {
+                var lm = drawCtx.Lightmap;
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLightmapSlot,
+                    lm is { Color.Image.IsValid: true } ? lm.Color.Image : _fallbackWhiteTex.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLightmapDirSlot,
+                    lm is { Dir.Image.IsValid: true } ? lm.Dir.Image : _fallbackDirLightmapTex.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMaskSlot,
+                    lm is { ShadowMask.Image.IsValid: true } ? lm.ShadowMask.Image : _fallbackWhiteTex.Image);
+                bindState.LastLightmapIndex = effectiveLmIdx;
+            }
+
+            // Build per-object constant buffer.
+            var flags = material.StaticFlags;
+            if (frameCtx.ShadowActive && draw.ReceiveShadows != 0)
+            {
+                flags |= FallbackSurfaceFlags.ReceiveShadows;
+            }
+            if (drawCtx.Lightmap is { Color.Image.IsValid: true } activeLm)
+            {
+                flags |= FallbackSurfaceFlags.HasLightmap;
+                if (activeLm.Dir.Image.IsValid)
+                {
+                    flags |= FallbackSurfaceFlags.HasDirLightmap;
+                }
+                if (activeLm.ShadowMask.Image.IsValid)
+                {
+                    flags |= FallbackSurfaceFlags.HasShadowMask;
+                }
+            }
+            if (frameCtx.ActiveFogMode == 1) flags |= FallbackSurfaceFlags.FogLinear;
+            else if (frameCtx.ActiveFogMode == 2) flags |= FallbackSurfaceFlags.FogExp;
+            else if (frameCtx.ActiveFogMode == 3) flags |= FallbackSurfaceFlags.FogExp2;
+
+            if (!NumericsMatrix4x4.Invert(draw.WorldUnity, out var invWorld))
+            {
+                invWorld = NumericsMatrix4x4.Identity;
+            }
+
+            var data = material.Data;
+            var uvSt = (data.UvScaleOffset.X == 0f && data.UvScaleOffset.Y == 0f)
+                ? new NumericsVector4(1f, 1f, 0f, 0f)
+                : data.UvScaleOffset;
+
+            var objCb = new FallbackObjectCb
+            {
+                ObjectToWorld = draw.WorldUnity,
+                WorldToObject = invWorld,
+                WorldTransformParams = new NumericsVector4(0f, 0f, 0f, isMirrored ? -1f : 1f),
+                LightmapST = drawCtx.LightmapST,
+                BaseColor = data.BaseColorLinear,
+                EmissionColor = data.EmissionColorLinear,
+                UvScaleOffset = uvSt,
+                PbrParams = new NumericsVector4(
+                    Math.Clamp(data.Metallic, 0f, 1f),
+                    Math.Clamp(data.Smoothness, 0f, 1f),
+                    float.IsFinite(data.NormalScale) ? data.NormalScale : 1f,
+                    Math.Clamp(data.OcclusionStrength, 0f, 1f)),
+                AlphaCutoff = Math.Clamp(data.AlphaCutoff, 0f, 1f),
+                MaskMode = (uint)data.MaskMode,
+                SurfaceFlags = (uint)flags,
+                LightmapHdrScale = drawCtx.Lightmap?.FallbackHdrScale ?? 1f
+            };
+
+            _device.UpdateBuffer<FallbackObjectCb>(_fallbackObjectCb, [objCb]);
+            if (_device.BackendKind != ShaderPreviewBackendKind.Direct3D11)
+            {
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, _fallbackObjectCb);
+            }
+
+            _device.DrawIndexed(mesh.Count);
+        }
+
+        private void ExecuteBuiltinGammaMergePass(GpuTextureHandle hdrTarget, int width, int height)
+        {
+            EnsureFullscreenPostPipelines();
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: hdrTarget,
+                DepthTarget: default,
+                Pipeline: _builtinGammaMergePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: width,
+                ViewportHeight: height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, _builtinGammaTarget);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+        }
+
+        private byte[] ExecuteGpuAcesTonemapAndPresent(
+            GpuTextureHandle hdrTarget,
+            int width,
+            int height,
+            Scene3DShaderRenderOptions options,
+            out nint sharedHandle,
+            out int presentSlotIndex)
+        {
+            EnsureFullscreenPostPipelines();
+            bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            EnsureUnifiedPresentTargets(width, height, requestShared);
+
+            sharedHandle = 0;
+            presentSlotIndex = -1;
+
+            if (_presentIsShared)
+            {
+                int slot = _nextPresentSlot;
+                GpuTextureHandle targetSlot = _presentSlots[slot];
+                bool acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 100);
+                if (!acquired)
+                {
+                    slot ^= 1;
+                    targetSlot = _presentSlots[slot];
+                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 100);
+                }
+
+                if (acquired)
+                {
+                    _nextPresentSlot = slot ^ 1;
+                    try
+                    {
+                        RunAcesTonemapPass(hdrTarget, targetSlot, width, height);
+                        sharedHandle = _presentSlotHandles[slot];
+                        presentSlotIndex = slot;
+
+                        if (options.RequireCpuReadback)
+                        {
+                            byte[] bgra = _device.ReadPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm);
+                            SwizzleBgraToRgbaInPlace(bgra);
+                            return bgra;
+                        }
+
+                        return Array.Empty<byte>();
+                    }
+                    finally
+                    {
+                        _device.ReleaseSharedTexture(targetSlot);
+                        _device.Flush();
+                    }
+                }
+            }
+
+            // Standard RGBA8 present target (non-shared or fallback if keyed mutex acquisition timed out).
+            if (!_presentReadbackTarget.IsValid || _presentWidth != width || _presentHeight != height)
+            {
+                ReleaseTexture(_presentReadbackTarget);
+                _presentReadbackTarget = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: width,
+                    Height: height,
+                    Format: PreviewTextureFormat.Rgba8Unorm,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            }
+
+            RunAcesTonemapPass(hdrTarget, _presentReadbackTarget, width, height);
+            return options.RequireCpuReadback
+                ? _device.ReadPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm)
+                : Array.Empty<byte>();
+        }
+
+        private void RunAcesTonemapPass(GpuTextureHandle hdrSource, GpuTextureHandle presentDestination, int width, int height)
+        {
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: presentDestination,
+                DepthTarget: default,
+                Pipeline: _acesTonemapResolvePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: width,
+                ViewportHeight: height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, hdrSource);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+        }
+
+        private static void SwizzleBgraToRgbaInPlace(byte[] pixels)
+        {
+            for (int i = 0; i + 3 < pixels.Length; i += 4)
+            {
+                (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
+            }
+        }
+
+        private ShaderPreviewRenderer.GpuTexture CreateSolidInternalTexture2D(byte r, byte g, byte b, byte a, int wrapMode)
+        {
+            byte[] data = [r, g, b, a];
+            var sub = new PreviewTextureSubresource(0, 4, 4, 4);
+            var img = _device.CreateTexture(new PreviewTextureDesc(
+                Width: 1,
+                Height: 1,
+                Format: PreviewTextureFormat.Rgba8Unorm,
+                Usage: PreviewTextureUsage.ShaderResource,
+                MipLevels: 1,
+                ArraySize: 1),
+                data,
+                [sub]);
+            var sampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: wrapMode));
+            return new ShaderPreviewRenderer.GpuTexture(img, sampler);
+        }
+
+        private void DisposeFallbackPbrResources()
+        {
+            ReleaseBuffer(_fallbackFrameCb);
+            ReleaseBuffer(_fallbackObjectCb);
+            ReleaseSampler(_fallbackLinearWrapSampler);
+            ReleaseSampler(_fallbackLinearClampSampler);
+            ReleaseSampler(_fallbackShadowCmpSampler);
+            ReleaseTexture(_fallbackWhiteTex.Image);
+            ReleaseSampler(_fallbackWhiteTex.Sampler);
+            ReleaseTexture(_fallbackNormalTex.Image);
+            ReleaseSampler(_fallbackNormalTex.Sampler);
+            ReleaseTexture(_fallbackDirLightmapTex.Image);
+            ReleaseSampler(_fallbackDirLightmapTex.Sampler);
+            ReleaseTexture(_fallbackEmptyShadowMap);
+            ReleaseTexture(_builtinGammaTarget);
+            ReleasePresentTargets();
+
+            _fallbackFrameCb = default;
+            _fallbackObjectCb = default;
+            _fallbackLinearWrapSampler = default;
+            _fallbackLinearClampSampler = default;
+            _fallbackShadowCmpSampler = default;
+            _fallbackWhiteTex = default;
+            _fallbackNormalTex = default;
+            _fallbackDirLightmapTex = default;
+            _fallbackEmptyShadowMap = default;
+            _builtinGammaTarget = default;
+            _builtinGammaWidth = 0;
+            _builtinGammaHeight = 0;
+            _fallbackResourcesInitialized = false;
+            _postPipelinesInitialized = false;
+            _fallbackMaterials.Clear();
+            _fallbackPbrPipelines.Clear();
+        }
+    }
+}
