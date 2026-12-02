@@ -303,7 +303,21 @@ internal static partial class ShaderPreviewService
         var lightingPass = shadowFilter != null ? BuiltInLightingPass.CollectShadows :
             reader.Name == "Hidden/Internal-DeferredShading" ? BuiltInLightingPass.DeferredLighting : BuiltInLightingPass.None;
         var registry = pipelineRegistry ?? RenderPipelineRegistry.Default;
-        var pipelineProvider = registry.Resolve(reader, shadowFilter, out var subShader);
+        IRenderPipelineProvider pipelineProvider;
+        ShaderPreviewSubShader subShader;
+        if (ReferenceEquals(registry, RenderPipelineRegistry.Default) &&
+            RenderPipelineDetector.Detect(reader) == RenderPipelineKind.Urp &&
+            UrpRenderPipelineProvider.Instance.SelectSubShader(reader, shadowFilter) is { } urpSubShader)
+        {
+            // Respect Unity SubShader priority order: when the first executable SubShader is URP,
+            // do not let BuiltInRenderPipelineProvider skip past it to a fallback Built-in SubShader.
+            pipelineProvider = UrpRenderPipelineProvider.Instance;
+            subShader = urpSubShader;
+        }
+        else
+        {
+            pipelineProvider = registry.Resolve(reader, shadowFilter, out subShader);
+        }
         var detectedPipelineKind = RenderPipelineDetector.Detect(subShader, reader.Name);
         bool isBuiltInPipeline = pipelineProvider.Kind == RenderPipelineKind.BuiltIn;
         var geometry = lightingPass != BuiltInLightingPass.None ? ShaderPreviewGeometry.ScreenQuad :
@@ -414,8 +428,10 @@ internal static partial class ShaderPreviewService
                 var passKeywords = serialized && isBuiltInPipeline
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
-                var pass = WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                    owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching));
+                var pass = WithReaderLock(owner, () => pipelineProvider.Kind == RenderPipelineKind.Urp
+                    ? PrepareUniversalPassBestMatch(owner, ownerSub, definition, passKeywords, values)
+                    : RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                        owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching));
                 if (additive)
                 {
                     for (int i = 1; i < lights.Count; i++)
@@ -588,6 +604,25 @@ internal static partial class ShaderPreviewService
                 cameraTextures.Add(ImageEffectPreview.MainTexture);
             }
         }
+        if (sceneCameraTextures && !isBuiltInPipeline)
+        {
+            foreach (var draw in operations.OfType<ShaderPreviewDraw>())
+            {
+                foreach (var binding in draw.Pass.Stages.SelectMany(stage => stage.Textures))
+                {
+                    if (binding.Dimension != ShaderPreviewTextureDimension.Texture2D || draw.Inputs?.ContainsKey(binding.Name) == true)
+                    {
+                        continue;
+                    }
+
+                    string name = draw.TextureSource(binding.Name);
+                    if (!textures.ContainsKey(name) && (IsCameraDepthInput(name) || IsCameraColorInput(name, textureSlots, reader)))
+                    {
+                        cameraTextures.Add(name);
+                    }
+                }
+            }
+        }
         NoisePreviewSettings? noiseSettings = null;
         if (shader != null && imageEffect == ImageEffectPass.Noise)
         {
@@ -736,9 +771,7 @@ internal static partial class ShaderPreviewService
         bool animated = ImageEffectPreview.HasAnimatedInput(imageEffect) || imageEffect is ImageEffectPass.SunShafts or ImageEffectPass.Noise
                 or ImageEffectPass.SkinDeformation or ImageEffectPass.PostProcessingGrain ||
             MotionPreview.UsesHistory(imageEffect) ||
-            geometry == ShaderPreviewGeometry.Particles || operations.OfType<ShaderPreviewDraw>().Any(draw =>
-            draw.Billboard.HasValue || draw.Pass.Stages.SelectMany(stage => stage.Buffers).SelectMany(buffer => buffer.Parameters)
-                .Any(parameter => parameter.Name is "_Time" or "_SinTime" or "_CosTime" or "_TimeParameters" or "unity_DeltaTime" or "_WaveOffset"));
+            geometry == ShaderPreviewGeometry.Particles || HasAnimatedOperations(operations);
         var structuredBuffers = pipelineProvider.CreateStructuredBuffers(lights, RenderSize);
         return new ShaderPreviewScene(reader.Name, geometry, animated, operations, PreviewAmbientLinear, lights, values, textures,
             unusedKeywords, lightingPass, imageEffect, cameraTextures)
@@ -1198,13 +1231,24 @@ internal static partial class ShaderPreviewService
         float time, float deltaTime, BuiltInLightingPreview? lighting, IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
         MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform, ShaderPreviewParameter? unusedVertexParameter)
     {
+        var data = new byte[(buffer.Size + 15) & ~15];
+        BindConstantsInto(data, scene, draw, buffer, view, projection, eye, size, captures, time, deltaTime,
+            lighting, cameraTextures, motion, billboardTransform, unusedVertexParameter);
+        return data;
+    }
+
+    internal static void BindConstantsInto(Span<byte> destination, ShaderPreviewScene scene, ShaderPreviewDraw draw, ShaderPreviewBuffer buffer,
+        NumericsMatrix4x4 view, NumericsMatrix4x4 projection, NumericsVector3 eye, int size, IReadOnlySet<string> captures,
+        float time, float deltaTime, BuiltInLightingPreview? lighting, IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
+        MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform, ShaderPreviewParameter? unusedVertexParameter)
+    {
         var light = draw.Light;
         bool volumetric = scene.ImageEffect == ImageEffectPass.VolumetricCamera;
         var provider = scene.PipelineProvider;
         bool allowSoft = provider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline;
         var uniformCtx = new PipelineUniformContext(scene, draw, view, projection, eye, size, time, deltaTime,
             lighting, motion, billboardTransform);
-        return PackConstants(buffer, ResolveMatrix, ResolveVector, unusedVertexParameter, allowSoft);
+        PackConstantsInto(destination, buffer, ResolveMatrix, ResolveVector, unusedVertexParameter, allowSoft);
 
         NumericsMatrix4x4 ResolveMatrix(string name, int arraySize, int element)
         {
@@ -1498,6 +1542,12 @@ internal static partial class ShaderPreviewService
             {
                 return fallbackVector;
             }
+            if (provider?.Kind == RenderPipelineKind.Urp)
+            {
+                // All known URP globals are resolved above; unknown URP flags/factors default to zero
+                // rather than 1.0 so uninitialized darken/shadow/dissolve parameters never corrupt shading.
+                return NumericsVector4.Zero;
+            }
             if (allowSoft)
             {
                 return SoftUniformDefaults.ResolveVector(name, uniformCtx);
@@ -1533,13 +1583,29 @@ internal static partial class ShaderPreviewService
         ShaderPreviewParameter? unusedParameter = null, bool allowSoftConversions = false)
     {
         var data = new byte[(buffer.Size + 15) & ~15];
+        PackConstantsInto(data, buffer, resolveMatrix, resolveVector, unusedParameter, allowSoftConversions);
+        return data;
+    }
+
+    private static void PackConstantsInto(Span<byte> data, ShaderPreviewBuffer buffer,
+        Func<string, int, int, NumericsMatrix4x4> resolveMatrix, Func<string, int, int, NumericsVector4> resolveVector,
+        ShaderPreviewParameter? unusedParameter = null, bool allowSoftConversions = false)
+    {
+        int alignedSize = (buffer.Size + 15) & ~15;
+        if (data.Length < alignedSize)
+        {
+            throw new ArgumentException("Destination buffer is smaller than the aligned constant buffer size.", nameof(data));
+        }
+        data = data[..alignedSize];
+        data.Clear();
         foreach (var parameter in buffer.Parameters)
         {
             if (ReferenceEquals(parameter, unusedParameter))
             {
                 continue;
             }
-            if (parameter.Type is not (0 or 1 or 2 or 5) || parameter.ArraySize < 1 || parameter.Offset < 0)
+            // Unity ShaderParamType: 0=Float, 1=Int, 2=Bool, 3=Half (32-bit float in D3D11 CB), 4=Short (32-bit int), 5=UInt.
+            if (parameter.Type is not (0 or 1 or 2 or 3 or 4 or 5) || parameter.ArraySize < 1 || parameter.Offset < 0)
             {
                 if (allowSoftConversions)
                 {
@@ -1547,11 +1613,12 @@ internal static partial class ShaderPreviewService
                 }
                 throw new NotSupportedException($"Unsupported shader parameter format for '{parameter.Name}'.");
             }
+            bool isFloatType = parameter.Type is 0 or 3;
             if (parameter.IsMatrix)
             {
                 int rowBytes = parameter.Columns * sizeof(float);
                 int strideBytes = parameter.Rows * 16;
-                if (parameter.Type != 0 || parameter.Rows is < 1 or > 4 || parameter.Columns is < 1 or > 4 ||
+                if (!isFloatType || parameter.Rows is < 1 or > 4 || parameter.Columns is < 1 or > 4 ||
                     (!allowSoftConversions && (parameter.Rows != 4 || parameter.Columns != 4)) ||
                     parameter.Offset > data.Length - strideBytes ||
                     parameter.ArraySize > (data.Length - parameter.Offset) / strideBytes)
@@ -1568,14 +1635,14 @@ internal static partial class ShaderPreviewService
                     int elemOffset = parameter.Offset + strideBytes * element;
                     if (parameter.Rows == 4 && parameter.Columns == 4)
                     {
-                        MemoryMarshal.Write(data.AsSpan(elemOffset), in matrix);
+                        MemoryMarshal.Write(data[elemOffset..], in matrix);
                     }
                     else
                     {
                         var matrixBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in matrix, 1));
                         for (int r = 0; r < parameter.Rows; r++)
                         {
-                            matrixBytes.Slice(r * 16, rowBytes).CopyTo(data.AsSpan(elemOffset + r * 16, rowBytes));
+                            matrixBytes.Slice(r * 16, rowBytes).CopyTo(data.Slice(elemOffset + r * 16, rowBytes));
                         }
                     }
                 }
@@ -1595,9 +1662,9 @@ internal static partial class ShaderPreviewService
                 for (int element = 0; element < parameter.ArraySize; element++)
                 {
                     NumericsVector4 value = resolveVector(parameter.Name, parameter.ArraySize, element);
-                    var destination = data.AsSpan(parameter.Offset + 16 * element, length);
+                    var destination = data.Slice(parameter.Offset + 16 * element, length);
                     var components = MemoryMarshal.Cast<NumericsVector4, float>(MemoryMarshal.CreateReadOnlySpan(in value, 1));
-                    if (parameter.Type == 0)
+                    if (isFloatType)
                     {
                         MemoryMarshal.AsBytes(components)[..length].CopyTo(destination);
                     }
@@ -1636,8 +1703,328 @@ internal static partial class ShaderPreviewService
                 }
             }
         }
-        return data;
     }
+
+    internal static bool HasAnimatedOperations(IReadOnlyList<ShaderPreviewOperation> operations)
+    {
+        for (int i = 0; i < operations.Count; i++)
+        {
+            if (operations[i] is not ShaderPreviewDraw draw)
+            {
+                continue;
+            }
+            if (draw.Billboard.HasValue)
+            {
+                return true;
+            }
+            foreach (var stage in draw.Pass.Stages)
+            {
+                if (HasActiveTimeUniform(stage))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    internal static bool HasActiveTimeUniform(ShaderPreviewStage stage)
+    {
+        List<(uint Slot, uint Register, bool IsPerFrameBoilerplate)>? candidates = null;
+        foreach (var buffer in stage.Buffers)
+        {
+            bool perFrameBoilerplate = buffer.Name is "UnityPerFrame" or "UnityPerCamera";
+            foreach (var parameter in buffer.Parameters)
+            {
+                if (parameter.Name is "_Time" or "_SinTime" or "_CosTime" or "_TimeParameters" or "unity_DeltaTime" or "_WaveOffset")
+                {
+                    if (parameter.Offset < 0)
+                    {
+                        continue;
+                    }
+                    candidates ??= [];
+                    bool isBoilerplate = perFrameBoilerplate && parameter.Name is "_TimeParameters" or "unity_DeltaTime";
+                    candidates.Add(((uint)buffer.Slot, (uint)(parameter.Offset / 16), isBoilerplate));
+                }
+            }
+        }
+
+        if (candidates == null)
+        {
+            return false;
+        }
+
+        // Verify against the actual DXBC SM4/5 instruction stream when available:
+        // Unity 6 URP declares UnityPerFrame._TimeParameters in almost every static Lit/SimpleLit CB,
+        // even though FXC eliminates all unused reads. Only mark animated when an executable instruction reads it.
+        if (TryGetDxbcProgramChunk(stage.Bytecode, out var program) &&
+            TryCheckDxbcReadsAnyConstantRegister(program, candidates, out bool readsTime))
+        {
+            return readsTime;
+        }
+
+        // Non-DXBC / minimal stub fallback: ignore standard UnityPerFrame/UnityPerCamera boilerplate declarations.
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (!candidates[i].IsPerFrameBoilerplate)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetDxbcProgramChunk(ReadOnlySpan<byte> bytecode, out ReadOnlySpan<byte> program)
+    {
+        program = default;
+        if (bytecode.Length < 32 || !bytecode[..4].SequenceEqual("DXBC"u8))
+        {
+            return false;
+        }
+        uint totalSize = BinaryPrimitives.ReadUInt32LittleEndian(bytecode[24..]);
+        if (totalSize != (uint)bytecode.Length)
+        {
+            return false;
+        }
+        uint count = BinaryPrimitives.ReadUInt32LittleEndian(bytecode[28..]);
+        if (count > 64 || count * 4 > (uint)(bytecode.Length - 32))
+        {
+            return false;
+        }
+        for (uint i = 0; i < count; i++)
+        {
+            uint offset = BinaryPrimitives.ReadUInt32LittleEndian(bytecode[(int)(32 + i * 4)..]);
+            if (offset < 32 + count * 4 || offset > (uint)(bytecode.Length - 8))
+            {
+                return false;
+            }
+            var chunk = bytecode[(int)offset..];
+            uint length = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
+            if (length > (uint)(chunk.Length - 8))
+            {
+                return false;
+            }
+            if (chunk[..4].SequenceEqual("SHDR"u8) || chunk[..4].SequenceEqual("SHEX"u8))
+            {
+                if (length < 8 || (length & 3) != 0)
+                {
+                    return false;
+                }
+                program = chunk.Slice(8, (int)length);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryCheckDxbcReadsAnyConstantRegister(
+        ReadOnlySpan<byte> program,
+        List<(uint Slot, uint Register, bool IsPerFrameBoilerplate)> targets,
+        out bool readsTarget)
+    {
+        readsTarget = false;
+        int wordCount = program.Length / 4;
+        if (wordCount < 2 || BinaryPrimitives.ReadUInt32LittleEndian(program[4..]) != (uint)wordCount)
+        {
+            return false;
+        }
+
+        int pos = 2;
+        while (pos < wordCount)
+        {
+            uint token = ReadWord(program, pos);
+            uint opcode = token & 0x7FFu;
+            if (opcode == 53u) // D3D10_SB_OPCODE_CUSTOMDATA
+            {
+                if (pos + 1 >= wordCount)
+                {
+                    return false;
+                }
+                uint customLen = ReadWord(program, pos + 1);
+                if (customLen < 2 || customLen > (uint)(wordCount - pos))
+                {
+                    return false;
+                }
+                pos += (int)customLen;
+                continue;
+            }
+
+            uint instLen = (token >> 24) & 0x7Fu;
+            if (instLen == 0 || instLen > (uint)(wordCount - pos))
+            {
+                return false;
+            }
+
+            int instEnd = pos + (int)instLen;
+            // Skip declaration and no-operand control opcodes (dcl_*, hs_* phases, nop, ret).
+            bool isDeclaration = opcode is (>= 88u and <= 116u) or (>= 147u and <= 168u) or 60u or 62u;
+            if (!isDeclaration)
+            {
+                int idx = pos + 1;
+                uint prev = token;
+                while ((prev & 0x80000000u) != 0)
+                {
+                    if (idx >= instEnd)
+                    {
+                        return false;
+                    }
+                    prev = ReadWord(program, idx++);
+                }
+
+                while (idx < instEnd)
+                {
+                    if (!TryParseDxbcOperand(program, ref idx, instEnd, targets, ref readsTarget))
+                    {
+                        return false;
+                    }
+                    if (readsTarget)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            pos = instEnd;
+        }
+
+        return true;
+    }
+
+    private static bool TryParseDxbcOperand(
+        ReadOnlySpan<byte> program,
+        ref int idx,
+        int instEnd,
+        List<(uint Slot, uint Register, bool IsPerFrameBoilerplate)> targets,
+        ref bool readsTarget)
+    {
+        if (idx >= instEnd)
+        {
+            return false;
+        }
+
+        uint op = ReadWord(program, idx++);
+        uint numComps = op & 3u;
+        uint opType = (op >> 12) & 0xFFu;
+        uint indexDim = (op >> 20) & 3u;
+
+        bool extended = (op & 0x80000000u) != 0;
+        while (extended)
+        {
+            if (idx >= instEnd)
+            {
+                return false;
+            }
+            uint ext = ReadWord(program, idx++);
+            extended = (ext & 0x80000000u) != 0;
+        }
+
+        if (opType == 4u) // IMMEDIATE32
+        {
+            int immWords = numComps == 2u ? 4 : numComps == 1u ? 1 : 0;
+            if (idx + immWords > instEnd)
+            {
+                return false;
+            }
+            idx += immWords;
+            return true;
+        }
+        if (opType == 5u) // IMMEDIATE64
+        {
+            int immWords = numComps == 2u ? 8 : numComps == 1u ? 2 : 0;
+            if (idx + immWords > instEnd)
+            {
+                return false;
+            }
+            idx += immWords;
+            return true;
+        }
+
+        bool hasDim0Imm = false, hasDim1Imm = false;
+        uint dim0Val = 0, dim1Val = 0;
+
+        for (int d = 0; d < (int)indexDim; d++)
+        {
+            uint repr = (op >> (22 + d * 3)) & 7u;
+            switch (repr)
+            {
+                case 0u: // IMMEDIATE32
+                {
+                    if (idx >= instEnd)
+                    {
+                        return false;
+                    }
+                    uint v = ReadWord(program, idx++);
+                    if (d == 0) { hasDim0Imm = true; dim0Val = v; }
+                    else if (d == 1) { hasDim1Imm = true; dim1Val = v; }
+                    break;
+                }
+                case 1u: // IMMEDIATE64
+                {
+                    if (idx + 2 > instEnd)
+                    {
+                        return false;
+                    }
+                    idx += 2;
+                    break;
+                }
+                case 2u: // RELATIVE
+                {
+                    if (!TryParseDxbcOperand(program, ref idx, instEnd, targets, ref readsTarget))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                case 3u: // IMMEDIATE32_PLUS_RELATIVE
+                {
+                    if (idx >= instEnd)
+                    {
+                        return false;
+                    }
+                    uint v = ReadWord(program, idx++);
+                    if (d == 0) { hasDim0Imm = true; dim0Val = v; }
+                    else if (d == 1) { hasDim1Imm = true; dim1Val = v; }
+                    if (!TryParseDxbcOperand(program, ref idx, instEnd, targets, ref readsTarget))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                case 4u: // IMMEDIATE64_PLUS_RELATIVE
+                {
+                    if (idx + 2 > instEnd)
+                    {
+                        return false;
+                    }
+                    idx += 2;
+                    if (!TryParseDxbcOperand(program, ref idx, instEnd, targets, ref readsTarget))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                default:
+                    return false;
+            }
+        }
+
+        if (opType == 8u && indexDim == 2u && hasDim0Imm && hasDim1Imm) // CONSTANT_BUFFER
+        {
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (targets[i].Slot == dim0Val && targets[i].Register == dim1Val)
+                {
+                    readsTarget = true;
+                    break;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static uint ReadWord(ReadOnlySpan<byte> span, int wordIndex) =>
+        BinaryPrimitives.ReadUInt32LittleEndian(span[(wordIndex * 4)..]);
 
     private static NumericsMatrix4x4 FrustumCorners(NumericsMatrix4x4 view, NumericsMatrix4x4 projection)
     {

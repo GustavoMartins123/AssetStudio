@@ -23,6 +23,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     private const int AdditionalLightStructBytes = 80; // 5 * float4: position, color, attenuation, spotDir, occlusionProbeChannels
     private const int ForwardPlusZBinEntries = 1024;   // 1024 * uint4 (16 bytes each)
     private const int ForwardPlusTileEntries = 256;    // 256 * uint4 (16 bytes each)
+    // In URP UnityPerDraw, unity_RenderingLayer is float4 read via asuint(unity_RenderingLayer.x), while
+    // _MainLightLayerMask is uint. 0x3FFFFFFFu as IEEE-754 float (~1.99999988f) has all lower 30 bits set
+    // AND truncates to 1u if declared uint; 4294967296f packs to 0xFFFFFFFFu for uint and 0x4F800000 for float.
+    internal static readonly float AllRenderingLayerBitsFloat = BitConverter.UInt32BitsToSingle(0x3FFFFFFFu);
+    internal const float AllLightLayerMaskFloat = 4294967296f;
 
     private static readonly HashSet<string> AuxiliaryPassModes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -35,6 +40,9 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         "XRMotionVectors",
         "SceneSelectionPass",
         "ScenePickingPass",
+        "Picking",
+        "Selection",
+        "FullScreenDebug",
         "UniversalDecalGBufferMesh",
         "UniversalDecalGBufferProjector",
         "UniversalDecalScreenSpaceMesh",
@@ -135,9 +143,23 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         IReadOnlyDictionary<string, NumericsVector4> values,
         IReadOnlyDictionary<string, UnityTexEnv> textureSlots)
     {
+        // Strip runtime/scene-incompatible keywords (instancing, lightmaps, APV, shadows, Forward+ clusters,
+        // light layers, DBuffer, debug modes) so URP never actively requests broken preview variants.
+        enabledKeywords.ExceptWith(ShaderPreviewService.UnsupportedUniversalKeywordSet);
+        enabledKeywords.Remove("LIGHTMAP_ON");
+        enabledKeywords.Remove("DYNAMICLIGHTMAP_ON");
+        enabledKeywords.Remove("DIRLIGHTMAP_COMBINED");
+
         enabledKeywords.Add("_MAIN_LIGHT_SHADOWS_OFF");
         enabledKeywords.Add("SHADOWS_OFF");
         enabledKeywords.Add("LIGHTMAP_OFF");
+
+        // When a serialized Material is present, its m_ValidKeywords is Unity's authoritative feature set.
+        // Only infer surface keywords from default shader properties when previewing a bare Shader without a Material.
+        if (material != null)
+        {
+            return;
+        }
 
         if (values.TryGetValue("_Surface", out var surface) && surface.X >= 0.5f)
         {
@@ -188,12 +210,21 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return SoftUniformDefaults.CreateProbeVolume(ambientLinear);
         }
 
+        if (dimension == ShaderPreviewTextureDimension.Texture2DArray)
+        {
+            // Use ArraySize >= 2 so D3D11/OpenGL/Vulkan always create a true Texture2DArray SRV (never Texture2D).
+            return SoftUniformDefaults.CreateSolid2DArray(SoftUniformDefaults.SelectRgbaHintColor(name), arraySize: 2);
+        }
+
         if (dimension == ShaderPreviewTextureDimension.Texture2D)
         {
             return name switch
             {
-                // Critical: URP SSAO defaults to 1.0 (white) so indirect ambient lighting is never blackened.
+                // Critical: URP SSAO and screen-space shadowmap default to white 1.0 (non-comparison sampler).
                 "_ScreenSpaceOcclusionTexture" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                "_ScreenSpaceShadowmapTexture" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                "unity_ShadowMask" or "unity_Lightmap" or "unity_LightmapInd" or "unity_DynamicLightmap" or "unity_DynamicDirectionality" =>
+                    SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
                 "_CameraOpaqueTexture" => SoftUniformDefaults.CreateSolid2D([115, 122, 132, 255]),
                 "_CameraDepthTexture" or "_DepthTex" => SoftUniformDefaults.CreateDepthTexture(reversedZ ? 0f : 1f),
                 "_CameraNormalsTexture" => SoftUniformDefaults.CreateSolid2D([128, 255, 128, 255]),
@@ -285,7 +316,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     {
         if (arraySize > 1)
         {
-            if (name is "_MainLightWorldToShadow" or "_AdditionalLightsWorldToShadow" or "_AdditionalLightsWorldToLight")
+            if (name is "_MainLightWorldToShadow" or "_AdditionalLightsWorldToShadow")
+            {
+                // Zero shadow projection yields shadowCoord.z == 0 (BEYOND_SHADOW_FAR under reversed-Z -> unshadowed 1.0).
+                value = default;
+                return true;
+            }
+            if (name == "_AdditionalLightsWorldToLight")
             {
                 value = NumericsMatrix4x4.Identity;
                 return true;
@@ -305,25 +342,31 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsMatrix4x4.Identity;
                 return true;
             case "unity_MatrixV":
+            case "glstate_matrix_modelview0":
             case "unity_WorldToCamera":
+            case "_ViewMatrix":
                 value = ctx.View;
                 return true;
             case "unity_MatrixInvV":
             case "unity_CameraToWorld":
+            case "_InvViewMatrix":
                 value = PipelineUniformContext.SafeInverse(ctx.View);
                 return true;
             case "glstate_matrix_projection":
             case "unity_MatrixP":
             case "unity_CameraProjection":
+            case "_ProjMatrix":
                 value = ctx.Projection;
                 return true;
             case "unity_MatrixInvP":
             case "unity_CameraInvProjection":
+            case "_InvProjMatrix":
                 value = PipelineUniformContext.SafeInverse(ctx.Projection);
                 return true;
             case "unity_MatrixVP":
             case "glstate_matrix_mvp":
             case "unity_MatrixMVP":
+            case "_ViewProjMatrix":
             case "_NonJitteredViewProjMatrix":
             case "_PrevViewProjMatrix":
                 value = (ctx.Draw.Geometry ?? ctx.Scene.Geometry) == ShaderPreviewGeometry.ScreenQuad
@@ -331,6 +374,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     : ctx.View * ctx.Projection;
                 return true;
             case "unity_MatrixInvVP":
+            case "_InvViewProjMatrix":
                 value = (ctx.Draw.Geometry ?? ctx.Scene.Geometry) == ShaderPreviewGeometry.ScreenQuad
                     ? NumericsMatrix4x4.Identity
                     : PipelineUniformContext.SafeInverse(ctx.View * ctx.Projection);
@@ -378,7 +422,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     value = NumericsVector4.One;
                     return true;
                 case "_AdditionalLightsLayerMasks":
-                    value = new NumericsVector4(1, 0, 0, 0);
+                    value = new NumericsVector4(AllLightLayerMaskFloat, 0, 0, 0);
                     return true;
                 case "_AdditionalLightsShadowParams":
                 case "_AdditionalLightsShadowOffset0":
@@ -433,10 +477,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsVector4.One;
                 return true;
             case "_MainLightLayerMask":
-                value = new NumericsVector4(1, 0, 0, 0);
+                value = new NumericsVector4(AllLightLayerMaskFloat, 0, 0, 0);
                 return true;
             case "_MainLightShadowParams":
-                value = new NumericsVector4(0, 0, 0, 1);
+                // shadowStrength=0, softShadows=0, fadeScale=0, fadeBias=0 -> unshadowed 1.0 without forcing baked shadowmask.
+                value = NumericsVector4.Zero;
                 return true;
             case "_MainLightShadowmapSize":
                 value = new NumericsVector4(1f / 1024f, 1f / 1024f, 1024f, 1024f);
@@ -448,19 +493,16 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsVector4.Zero;
                 return true;
 
-            // URP Additional Lights & Forward+
+            // URP Additional Lights & Forward+ / Cluster Light Loop
             case "_AdditionalLightsCount":
                 value = new NumericsVector4(additionalCount, 0, 0, 0);
                 return true;
             case "_FPParams0":
-                // (zBinScale, zBinOffset, lightCount, reflProbeCount) = 0 -> zero cluster iterations.
-                value = NumericsVector4.Zero;
-                return true;
             case "_FPParams1":
-                value = new NumericsVector4(1f / size, 1f / height, 1f, 1f);
-                return true;
             case "_FPParams2":
-                value = new NumericsVector4(0, size, height, 0);
+                // CRITICAL: URP unpacks tile/word/light/probe counts from _FPParams0..2 via asuint()!
+                // Passing 1.0f here yields asuint(1.0f) = 0x3F800000 (~1 billion iterations). Zero cleanly terminates loops.
+                value = NumericsVector4.Zero;
                 return true;
 
             // SRP Batcher: UnityPerDraw
@@ -471,7 +513,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(0, 0, 0, 1);
                 return true;
             case "unity_RenderingLayer":
-                value = new NumericsVector4(1, 0, 0, 0);
+                value = new NumericsVector4(AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat);
                 return true;
             case "unity_LightData":
                 value = new NumericsVector4(0, additionalCount, 1, 0);
@@ -482,6 +524,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "unity_SpecCube0_HDR":
             case "unity_SpecCube1_HDR":
             case "_GlossyEnvironmentCubeMap_HDR":
+            case "unity_Lightmap_HDR":
+            case "unity_DynamicLightmap_HDR":
                 value = new NumericsVector4(1, 1, 0, 0);
                 return true;
             case "unity_SpecCube0_BoxMin":
@@ -559,14 +603,18 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(0.18f, 0.18f, 0.18f, 1f);
                 return true;
             case "_AmbientOcclusionParam":
-                value = new NumericsVector4(0, 0, 0, 1);
+                value = NumericsVector4.Zero;
                 return true;
             case "_SubtractiveShadowColor":
                 value = new NumericsVector4(0.42f, 0.48f, 0.63f, 1f);
                 return true;
             case "_GlossyEnvironmentColor":
+            case "glossyEnvironmentColor":
             case "unity_IndirectSpecColor":
                 value = new NumericsVector4(ctx.Scene.AmbientLinear, 1);
+                return true;
+            case "_RTHandleScale":
+                value = NumericsVector4.One;
                 return true;
             case "_BlitScaleBias":
                 value = new NumericsVector4(1, 1, 0, 0);

@@ -15,23 +15,40 @@ internal static partial class ShaderPreviewService
     internal const string CameraColorTexture = "_CameraColorTexture";
     internal const string CameraDepthTexture = "_CameraDepthTexture";
 
-    internal static bool IsCameraDepthInput(string name) => name is CameraDepthTexture or "_DepthTexture";
+    internal static bool IsCameraDepthInput(string name) => name is CameraDepthTexture or "_DepthTexture" or "_CameraDepthAttachment";
 
     internal static bool IsCameraColorInput(string name, IReadOnlyDictionary<string, UnityTexEnv> textureSlots, ShaderPreviewReader reader) =>
-        name is CameraOpaqueTexture or CameraColorTexture or "_GrabTexture"
+        name is CameraOpaqueTexture or CameraColorTexture or "_GrabTexture" or "_ColorPyramidTexture"
         || (!textureSlots.ContainsKey(name) && !reader.TextureDefaults.ContainsKey(name)
             && (name.Contains("Opaque", StringComparison.OrdinalIgnoreCase) || name.Contains("Refraction", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("PlaneReflection", StringComparison.OrdinalIgnoreCase)));
 
     private static readonly string[] UniversalColorModes = ["SRPDefaultUnlit", "Always", "UniversalForward", "UniversalForwardOnly"];
 
-    private static readonly string[] UnsupportedUniversalKeywords =
-    [
-        "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON", "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON",
-        "UNITY_SINGLE_PASS_STEREO", "_FORWARD_PLUS", "_CLUSTER_LIGHT_LOOP", "PROBE_VOLUMES_L1", "PROBE_VOLUMES_L2",
-        "_LIGHT_LAYERS", "_DBUFFER_MRT1", "_DBUFFER_MRT2", "_DBUFFER_MRT3", "_LIGHT_COOKIES", "_WRITE_RENDERING_LAYERS",
-        "_SPOT", "_POINT"
-    ];
+    private static readonly HashSet<string> SevereUnsupportedUniversalKeywordSet = new(StringComparer.Ordinal)
+    {
+        "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
+        "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "UNITY_SINGLE_PASS_STEREO",
+        "PROBE_VOLUMES_L1", "PROBE_VOLUMES_L2",
+        "DEBUG_DISPLAY", "EDITOR_VISUALIZATION"
+    };
+
+    internal static readonly HashSet<string> UnsupportedUniversalKeywordSet = new(StringComparer.Ordinal)
+    {
+        "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
+        "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "UNITY_SINGLE_PASS_STEREO",
+        "_FORWARD_PLUS", "_CLUSTER_LIGHT_LOOP",
+        "PROBE_VOLUMES_L1", "PROBE_VOLUMES_L2",
+        "_LIGHT_LAYERS", "_DBUFFER_MRT1", "_DBUFFER_MRT2", "_DBUFFER_MRT3",
+        "_LIGHT_COOKIES", "_WRITE_RENDERING_LAYERS",
+        "_SPOT", "_POINT",
+        "_MAIN_LIGHT_SHADOWS", "_MAIN_LIGHT_SHADOWS_CASCADE", "_MAIN_LIGHT_SHADOWS_SCREEN",
+        "_ADDITIONAL_LIGHT_SHADOWS", "_SHADOWS_SOFT", "_SHADOWS_SOFT_LOW", "_SHADOWS_SOFT_MEDIUM", "_SHADOWS_SOFT_HIGH",
+        "LIGHTMAP_SHADOW_MIXING", "SHADOWS_SHADOWMASK", "USE_LEGACY_LIGHTMAPS",
+        "DEBUG_DISPLAY", "EDITOR_VISUALIZATION",
+        "FOG_LINEAR", "FOG_EXP", "FOG_EXP2", "LOD_FADE_CROSSFADE",
+        "EVALUATE_SH_MIXED", "EVALUATE_SH_VERTEX", "_RENDER_PASS_ENABLED"
+    };
 
     internal static bool HasUniversalSubShader(Shader shader)
     {
@@ -106,8 +123,7 @@ internal static partial class ShaderPreviewService
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    var enabled = ChooseUniversalKeywords(reader, definition, materialKeywords);
-                    operations.Add(new ShaderPreviewDraw(reader.PreparePass(subShader, definition, enabled, values), light));
+                    operations.Add(new ShaderPreviewDraw(PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values), light));
                 }
                 catch (Exception error) when (error is NotSupportedException or System.IO.InvalidDataException)
                 {
@@ -152,8 +168,7 @@ internal static partial class ShaderPreviewService
             }
         }
 
-        bool animated = operations.OfType<ShaderPreviewDraw>().Any(draw => draw.Pass.Stages.SelectMany(stage => stage.Buffers)
-            .SelectMany(buffer => buffer.Parameters).Any(parameter => parameter.Name is "_Time" or "_TimeParameters" or "_SinTime" or "_CosTime"));
+        bool animated = HasAnimatedOperations(operations);
         var structuredBuffers = UrpRenderPipelineProvider.Instance.CreateStructuredBuffers(PreviewLights, RenderSize);
         return new ShaderPreviewScene(reader.Name, ShaderPreviewGeometry.Sphere, animated, operations, PreviewAmbientLinear, PreviewLights,
             values, textures, Array.Empty<string>(), BuiltInLightingPass.None, null, cameraTextures)
@@ -196,10 +211,64 @@ internal static partial class ShaderPreviewService
         return baseQueue + offset;
     }
 
+    internal static LegacyShaderPreviewPass PrepareUniversalPassBestMatch(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        ShaderPreviewPassDefinition pass,
+        IReadOnlySet<string> materialKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values)
+    {
+        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords);
+        Exception? lastError = null;
+        foreach (var enabled in candidates)
+        {
+            try
+            {
+                return reader.PreparePass(subShader, pass, enabled, values);
+            }
+            catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
+            {
+                lastError = ex;
+            }
+        }
+
+        try
+        {
+            return RenderPipelineKeywordMatcher.PreparePassBestMatch(reader, subShader, pass, materialKeywords, values, allowRelaxed: true);
+        }
+        catch (Exception) when (lastError != null)
+        {
+            throw new NotSupportedException(
+                $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant. {lastError.Message}",
+                lastError);
+        }
+    }
+
     internal static IReadOnlySet<string> ChooseUniversalKeywords(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass, IReadOnlySet<string> materialKeywords)
     {
-        var vertexSets = reader.GetVariantKeywords(pass, vertex: true).Select(set => new HashSet<string>(set, StringComparer.Ordinal)).ToList();
-        var pixelSets = reader.GetVariantKeywords(pass, vertex: false).Select(set => new HashSet<string>(set, StringComparer.Ordinal)).ToList();
+        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords);
+        if (candidates.Count > 0)
+        {
+            return candidates[0];
+        }
+
+        throw new NotSupportedException($"Pass '{pass.DisplayName}' has no matching Direct3D 11 vertex and pixel variant pair.");
+    }
+
+    private static List<HashSet<string>> RankUniversalKeywordCandidates(
+        ShaderPreviewReader reader,
+        ShaderPreviewPassDefinition pass,
+        IReadOnlySet<string> materialKeywords)
+    {
+        var setComparer = HashSet<string>.CreateSetComparer();
+        var vertexSets = reader.GetVariantKeywords(pass, vertex: true)
+            .Select(set => new HashSet<string>(set, StringComparer.Ordinal))
+            .Distinct(setComparer)
+            .ToList();
+        var pixelSets = reader.GetVariantKeywords(pass, vertex: false)
+            .Select(set => new HashSet<string>(set, StringComparer.Ordinal))
+            .Distinct(setComparer)
+            .ToList();
         if (vertexSets.Count == 0 || pixelSets.Count == 0)
         {
             throw new NotSupportedException($"Pass '{pass.DisplayName}' has no Direct3D 11 variants.");
@@ -207,28 +276,95 @@ internal static partial class ShaderPreviewService
 
         var vertexKnown = new HashSet<string>(vertexSets.SelectMany(set => set), StringComparer.Ordinal);
         var pixelKnown = new HashSet<string>(pixelSets.SelectMany(set => set), StringComparer.Ordinal);
+        var sharedKnown = new HashSet<string>(vertexKnown, StringComparer.Ordinal);
+        sharedKnown.IntersectWith(pixelKnown);
         var known = new HashSet<string>(vertexKnown.Concat(pixelKnown), StringComparer.Ordinal);
-        var wanted = new HashSet<string>(materialKeywords.Where(known.Contains), StringComparer.Ordinal);
 
-        foreach (var pixel in pixelSets.Distinct(HashSet<string>.CreateSetComparer()).OrderBy(set => ScoreUniversalVariant(set, wanted)).ThenBy(set => set.Count))
+        // Strip runtime-incompatible keywords (instancing, APV, shadows, Forward+ clusters, lightmaps, debug)
+        // from the wanted set so we never actively request broken preview variants.
+        var wanted = new HashSet<string>(
+            materialKeywords.Where(kw => known.Contains(kw) && !IsDisfavoredUniversalKeyword(kw)),
+            StringComparer.Ordinal);
+        var wantedPixel = new HashSet<string>(wanted.Where(pixelKnown.Contains), StringComparer.Ordinal);
+        var wantedVertex = new HashSet<string>(wanted.Where(vertexKnown.Contains), StringComparer.Ordinal);
+
+        var scoredVertex = vertexSets
+            .Select(v => (Set: v, Score: ScoreUniversalVariant(v, wantedVertex)))
+            .OrderBy(item => item.Score)
+            .ThenBy(item => item.Set.Count)
+            .ToList();
+        var scoredPixel = pixelSets
+            .Select(p => (Set: p, Score: ScoreUniversalVariant(p, wantedPixel)))
+            .OrderBy(item => item.Score)
+            .ThenBy(item => item.Set.Count)
+            .ToList();
+
+        var pairs = new List<(int Score, int Count, HashSet<string> Enabled)>();
+        var seen = new HashSet<HashSet<string>>(setComparer);
+
+        // Fast path: match each ranked pixel variant against the best compatible ranked vertex variant.
+        foreach (var p in scoredPixel)
         {
-            foreach (var enabled in new[] { new HashSet<string>(pixel.Concat(wanted), StringComparer.Ordinal), new HashSet<string>(pixel, StringComparer.Ordinal) })
+            foreach (var v in scoredVertex)
             {
-                var pixelExpected = new HashSet<string>(pixelKnown.Where(enabled.Contains), StringComparer.Ordinal);
-                var vertexExpected = new HashSet<string>(vertexKnown.Where(enabled.Contains), StringComparer.Ordinal);
-                if (pixelExpected.SetEquals(pixel) && vertexSets.Any(set => set.SetEquals(vertexExpected)))
+                if (!AreSharedKeywordsEqual(v.Set, p.Set, sharedKnown))
                 {
-                    return enabled;
+                    continue;
                 }
+
+                var enabled = new HashSet<string>(p.Set, StringComparer.Ordinal);
+                enabled.UnionWith(v.Set);
+                if (seen.Add(enabled))
+                {
+                    pairs.Add((p.Score + v.Score, enabled.Count, enabled));
+                }
+
+                // First compatible vertex variant for this pixel variant already has the lowest vertex score.
+                break;
             }
         }
 
-        throw new NotSupportedException($"Pass '{pass.DisplayName}' has no matching Direct3D 11 vertex and pixel variant pair.");
+        pairs.Sort(static (a, b) =>
+        {
+            int cmp = a.Score.CompareTo(b.Score);
+            return cmp != 0 ? cmp : a.Count.CompareTo(b.Count);
+        });
+
+        var result = new List<HashSet<string>>(pairs.Count);
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            result.Add(pairs[i].Enabled);
+        }
+        return result;
     }
+
+    private static bool AreSharedKeywordsEqual(HashSet<string> vertex, HashSet<string> pixel, HashSet<string> shared)
+    {
+        foreach (string kw in shared)
+        {
+            if (vertex.Contains(kw) != pixel.Contains(kw))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsDisfavoredUniversalKeyword(string keyword) =>
+        UnsupportedUniversalKeywordSet.Contains(keyword)
+        || keyword is "LIGHTMAP_ON" or "DYNAMICLIGHTMAP_ON" or "DIRLIGHTMAP_COMBINED";
 
     private static int ScoreUniversalVariant(IReadOnlySet<string> keywords, IReadOnlySet<string> wanted)
     {
-        int score = wanted.Count(keyword => !keywords.Contains(keyword)) * 100;
+        int score = 0;
+        foreach (string kw in wanted)
+        {
+            if (!keywords.Contains(kw))
+            {
+                score += 100;
+            }
+        }
+
         foreach (string keyword in keywords)
         {
             if (wanted.Contains(keyword))
@@ -236,8 +372,22 @@ internal static partial class ShaderPreviewService
                 continue;
             }
 
-            score += UnsupportedUniversalKeywords.Contains(keyword, StringComparer.Ordinal) ? 1000
-                : keyword is "LIGHTMAP_ON" or "DYNAMICLIGHTMAP_ON" or "DIRLIGHTMAP_COMBINED" ? 5 : 1;
+            if (SevereUnsupportedUniversalKeywordSet.Contains(keyword))
+            {
+                score += 2000;
+            }
+            else if (UnsupportedUniversalKeywordSet.Contains(keyword))
+            {
+                score += 1000;
+            }
+            else if (keyword is "LIGHTMAP_ON" or "DYNAMICLIGHTMAP_ON" or "DIRLIGHTMAP_COMBINED")
+            {
+                score += 50;
+            }
+            else
+            {
+                score += 1;
+            }
         }
 
         return score;
@@ -271,6 +421,11 @@ internal static partial class ShaderPreviewService
             catch (NotSupportedException)
             {
             }
+        }
+
+        if (name.Equals("_ScreenSpaceShadowmapTexture", StringComparison.OrdinalIgnoreCase) && dimension == ShaderPreviewTextureDimension.Texture2D)
+        {
+            return CreateSolidTexture([255, 255, 255, 255], 1);
         }
 
         if (name.Contains("Shadowmap", StringComparison.OrdinalIgnoreCase) && dimension == ShaderPreviewTextureDimension.Texture2D)
@@ -319,23 +474,29 @@ internal static partial class ShaderPreviewService
         {
             "_MainLightPosition" => new NumericsVector4(light.Direction, 0),
             "_MainLightColor" => new NumericsVector4(light.Color, 1),
+            "_MainLightShadowParams" => NumericsVector4.Zero,
+            "_AmbientOcclusionParam" => NumericsVector4.Zero,
+            "_FPParams0" or "_FPParams1" or "_FPParams2" => NumericsVector4.Zero,
             "unity_LightData" => new NumericsVector4(0, 0, 1, 0),
             "_AdditionalLightsCount" => NumericsVector4.Zero,
-            "_GlossyEnvironmentColor" => new NumericsVector4(scene.AmbientLinear, 1),
-            "_GlossyEnvironmentCubeMap_HDR" or "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR" => new NumericsVector4(1, 1, 0, 0),
+            "_GlossyEnvironmentColor" or "glossyEnvironmentColor" => new NumericsVector4(scene.AmbientLinear, 1),
+            "_GlossyEnvironmentCubeMap_HDR" or "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR"
+                or "unity_Lightmap_HDR" or "unity_DynamicLightmap_HDR" => new NumericsVector4(1, 1, 0, 0),
             "_TimeParameters" => new NumericsVector4(time, MathF.Sin(time), MathF.Cos(time), 0),
             "_ScaledScreenParams" => new NumericsVector4(size, size, 1f + 1f / size, 1f + 1f / size),
             "_ScreenSize" => new NumericsVector4(size, size, 1f / size, 1f / size),
             "_RTHandleScale" => NumericsVector4.One,
-            "unity_RenderingLayer" => new NumericsVector4(AllLayers, AllLayers, AllLayers, AllLayers),
-            "_MainLightLayerMask" => new NumericsVector4(AllLayers, 0, 0, 0),
+            "unity_RenderingLayer" => new NumericsVector4(
+                UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
+                UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
+                UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
+                UrpRenderPipelineProvider.AllRenderingLayerBitsFloat),
+            "_MainLightLayerMask" => new NumericsVector4(UrpRenderPipelineProvider.AllLightLayerMaskFloat, 0, 0, 0),
             "unity_WorldTransformParams" => new NumericsVector4(0, 0, 0, 1),
             "_ZBufferParams" => DepthParameters(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far),
             _ => null
         };
     }
-
-    private const float AllLayers = 65535f;
 
     internal static NumericsVector4 DepthParameters(float near, float far)
     {

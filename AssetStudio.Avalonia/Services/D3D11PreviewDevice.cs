@@ -35,6 +35,11 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     private readonly Dictionary<(int Width, int Height, int Format), nint> _stagingTextures = new();
     private int _nextHandleId = 1;
     private bool _disposed;
+    private nint _boundHull, _boundDomain, _boundGeometry;
+    private bool _hasBoundTargets, _hasBoundViewport;
+    private int _boundColorCount;
+    private nint _boundColor0, _boundDepth;
+    private int _boundVpX, _boundVpY, _boundVpW, _boundVpH;
 
     internal D3D11PreviewDevice()
     {
@@ -260,6 +265,10 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             {
                 shaderView = CreateCubeView(image, dxgiFormat, desc.MipLevels);
             }
+            else if (desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray)
+            {
+                shaderView = CreateTexture2DArrayView(image, dxgiFormat, desc.MipLevels, desc.ArraySize);
+            }
             else
             {
                 shaderView = CreateShaderView(image);
@@ -358,8 +367,18 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         return new GpuComputePipelineHandle(id);
     }
 
-    public void ClearBindings() =>
+    public void ClearBindings()
+    {
         ((delegate* unmanaged[Stdcall]<nint, void>)Slot(_context, 110))(_context);
+        _boundHull = 0;
+        _boundDomain = 0;
+        _boundGeometry = 0;
+        _hasBoundTargets = false;
+        _hasBoundViewport = false;
+        _boundColorCount = 0;
+        _boundColor0 = 0;
+        _boundDepth = 0;
+    }
 
     public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
         float background = 0.18f, float depthValue = 1f)
@@ -400,20 +419,37 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         nint depth = pass.DepthTarget.IsValid ? GetTexture(pass.DepthTarget).DepthView : 0;
 
         uint outputCount = checked((uint)colorCount);
-        ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
-            _context, outputCount, outputCount == 0 ? null : outputs, depth);
+        bool singleOrNoColorTarget = colorCount <= 1 && !pass.AppendTarget.IsValid;
+        if (!singleOrNoColorTarget || !_hasBoundTargets || _boundColorCount != colorCount || _boundColor0 != surface || _boundDepth != depth)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
+                _context, outputCount, outputCount == 0 ? null : outputs, depth);
+            _hasBoundTargets = singleOrNoColorTarget;
+            _boundColorCount = colorCount;
+            _boundColor0 = surface;
+            _boundDepth = depth;
+        }
         ((delegate* unmanaged[Stdcall]<nint, nint, float*, uint, void>)Slot(_context, 35))(_context, pipeline.Blend, null, uint.MaxValue);
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 36))(_context, pipeline.Depth, pass.StencilReference);
         ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 43))(_context, pipeline.Rasterizer);
-        var viewport = new Viewport
+        if (!_hasBoundViewport || _boundVpX != pass.ViewportX || _boundVpY != pass.ViewportY ||
+            _boundVpW != pass.ViewportWidth || _boundVpH != pass.ViewportHeight)
         {
-            X = pass.ViewportX,
-            Y = pass.ViewportY,
-            Width = pass.ViewportWidth,
-            Height = pass.ViewportHeight,
-            MaxDepth = 1
-        };
-        ((delegate* unmanaged[Stdcall]<nint, uint, Viewport*, void>)Slot(_context, 44))(_context, 1, &viewport);
+            var viewport = new Viewport
+            {
+                X = pass.ViewportX,
+                Y = pass.ViewportY,
+                Width = pass.ViewportWidth,
+                Height = pass.ViewportHeight,
+                MaxDepth = 1
+            };
+            ((delegate* unmanaged[Stdcall]<nint, uint, Viewport*, void>)Slot(_context, 44))(_context, 1, &viewport);
+            _hasBoundViewport = true;
+            _boundVpX = pass.ViewportX;
+            _boundVpY = pass.ViewportY;
+            _boundVpW = pass.ViewportWidth;
+            _boundVpH = pass.ViewportHeight;
+        }
 
         if (pass.AppendTarget.IsValid)
         {
@@ -421,14 +457,28 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             uint resetCount = 0;
             ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
                 _context, 1, &surface, depth, 1, 1, &appendView, &resetCount);
+            _hasBoundTargets = false;
         }
 
         ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 17))(_context, pipeline.Layout);
         SetShaderRaw(pipeline.Vertex, ShaderPreviewProgramKind.Vertex);
-        if (pipeline.Pixel != 0) SetShaderRaw(pipeline.Pixel, ShaderPreviewProgramKind.Pixel);
-        if (pipeline.Hull != 0) SetShaderRaw(pipeline.Hull, ShaderPreviewProgramKind.Hull);
-        if (pipeline.Domain != 0) SetShaderRaw(pipeline.Domain, ShaderPreviewProgramKind.Domain);
-        if (pipeline.Geometry != 0) SetShaderRaw(pipeline.Geometry, ShaderPreviewProgramKind.Geometry);
+        // Always bind/unbind Pixel shader explicitly so depth-only passes clear any previously bound pixel shader without ClearState().
+        SetShaderRaw(pipeline.Pixel, ShaderPreviewProgramKind.Pixel);
+        if (pipeline.Hull != _boundHull)
+        {
+            SetShaderRaw(pipeline.Hull, ShaderPreviewProgramKind.Hull);
+            _boundHull = pipeline.Hull;
+        }
+        if (pipeline.Domain != _boundDomain)
+        {
+            SetShaderRaw(pipeline.Domain, ShaderPreviewProgramKind.Domain);
+            _boundDomain = pipeline.Domain;
+        }
+        if (pipeline.Geometry != _boundGeometry)
+        {
+            SetShaderRaw(pipeline.Geometry, ShaderPreviewProgramKind.Geometry);
+            _boundGeometry = pipeline.Geometry;
+        }
     }
 
     public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology)
@@ -578,7 +628,23 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
     {
+        int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
+        var result = new byte[checked(width * bytesPerPixel * height)];
+        ReadPixelsInto(source, width, height, format, result);
+        return result;
+    }
+
+    internal void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
+    {
         var src = GetTexture(source);
+        int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
+        int rowBytes = checked(width * bytesPerPixel);
+        int totalBytes = checked(rowBytes * height);
+        if (destination.Length < totalBytes)
+        {
+            throw new ArgumentException("Destination buffer is smaller than the requested pixel region.", nameof(destination));
+        }
+
         int stagingFormat = format == PreviewTextureFormat.Depth32Float
             ? DxgiR32Float
             : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format);
@@ -591,19 +657,22 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         Check(hr, "read the rendered pixels");
         try
         {
-            int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
-            int rowBytes = checked(width * bytesPerPixel);
             if (mapped.Data == null || mapped.RowPitch < rowBytes || mapped.RowPitch > int.MaxValue / height)
             {
                 throw new InvalidDataException("Direct3D 11 returned an invalid staging row pitch.");
             }
-            var result = new byte[checked(rowBytes * height)];
-            for (int row = 0; row < height; row++)
+            if (mapped.RowPitch == rowBytes)
             {
-                new ReadOnlySpan<byte>((byte*)mapped.Data + row * (int)mapped.RowPitch, rowBytes)
-                    .CopyTo(result.AsSpan(row * rowBytes, rowBytes));
+                new ReadOnlySpan<byte>(mapped.Data, totalBytes).CopyTo(destination[..totalBytes]);
             }
-            return result;
+            else
+            {
+                for (int row = 0; row < height; row++)
+                {
+                    new ReadOnlySpan<byte>((byte*)mapped.Data + row * (int)mapped.RowPitch, rowBytes)
+                        .CopyTo(destination.Slice(row * rowBytes, rowBytes));
+                }
+            }
         }
         finally
         {
@@ -851,6 +920,20 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         var desc = new ShaderViewDesc { Format = format, Dimension = 9, MipLevels = (uint)mips }; // D3D11_SRV_DIMENSION_TEXTURECUBE
         return CreateView(7, texture, "create a cubemap shader resource view", &desc);
     }
+    private nint CreateTexture2DArrayView(nint texture, int format, int mips, int arraySize)
+    {
+        // D3D11_SRV_DIMENSION_TEXTURE2DARRAY = 5; Reserved0 = FirstArraySlice, Reserved1 = ArraySize.
+        var desc = new ShaderViewDesc
+        {
+            Format = format,
+            Dimension = 5,
+            MostDetailedMip = 0,
+            MipLevels = (uint)Math.Max(1, mips),
+            Reserved0 = 0,
+            Reserved1 = (uint)Math.Max(1, arraySize)
+        };
+        return CreateView(7, texture, "create a 2D array shader resource view", &desc);
+    }
     private nint CreateRenderView(nint texture) => CreateView(9, texture, "create the render target view");
     private nint CreateDepthView(nint texture) => CreateView(10, texture, "create the depth view");
     private nint CreateUnorderedTextureView(nint texture) => CreateView(8, texture, "create the unordered texture view");
@@ -1024,6 +1107,14 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     {
         if (handle.IsValid && _textures.Remove(handle.Id, out var resource))
         {
+            if ((resource.RenderView != 0 && resource.RenderView == _boundColor0) ||
+                (resource.DepthView != 0 && resource.DepthView == _boundDepth))
+            {
+                _hasBoundTargets = false;
+                _boundColorCount = 0;
+                _boundColor0 = 0;
+                _boundDepth = 0;
+            }
             ReleaseTracked(resource.UnorderedView);
             ReleaseTracked(resource.DepthView);
             ReleaseTracked(resource.RenderView);
