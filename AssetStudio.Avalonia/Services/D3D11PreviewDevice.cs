@@ -9,7 +9,9 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 {
-    private const int DxgiRgba32Float = 2, DxgiRgba16Float = 10, DxgiRgba8 = 28, DxgiRgba8Srgb = 29, DxgiRg16Float = 34,
+    private const int DxgiRgba32Float = 2, DxgiRgba16Float = 10,
+        DxgiR32G8X24Typeless = 19, DxgiD32FloatS8X24Uint = 20, DxgiR32FloatX8X24Typeless = 21,
+        DxgiRgba8 = 28, DxgiRgba8Srgb = 29, DxgiRg16Float = 34,
         DxgiR32Typeless = 39, DxgiD32Float = 40, DxgiR32Float = 41, DxgiD24UnormS8Uint = 45,
         DxgiRg8Unorm = 49, DxgiR16Float = 54, DxgiR16Unorm = 56, DxgiR8Unorm = 61, DxgiA8Unorm = 65,
         DxgiBc1Unorm = 71, DxgiBc1UnormSrgb = 72, DxgiBc3Unorm = 77, DxgiBc3UnormSrgb = 78, DxgiBc4Unorm = 80, DxgiBc5Unorm = 83,
@@ -217,7 +219,8 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default)
     {
-        int dxgiFormat = ToDxgiFormat(desc.Format, desc.Srgb);
+        bool depth32Stencil8 = desc.Format == PreviewTextureFormat.Depth32Float && desc.IncludeStencil;
+        int dxgiFormat = depth32Stencil8 ? DxgiR32G8X24Typeless : ToDxgiFormat(desc.Format, desc.Srgb);
         uint bindFlags = 0;
         if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0) bindFlags |= BindShaderResource;
         if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0) bindFlags |= BindRenderTarget;
@@ -257,7 +260,11 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         nint shaderView = 0;
         if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0)
         {
-            if (desc.Format == PreviewTextureFormat.Depth32Float)
+            if (depth32Stencil8)
+            {
+                shaderView = CreateDepth32Stencil8ShaderView(image, checked((uint)desc.SampleCount));
+            }
+            else if (desc.Format == PreviewTextureFormat.Depth32Float)
             {
                 shaderView = CreateDepth32ShaderView(image, checked((uint)desc.SampleCount));
             }
@@ -279,9 +286,11 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         nint depthView = 0;
         if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0)
         {
-            depthView = desc.Format == PreviewTextureFormat.Depth32Float
-                ? CreateDepth32View(image, checked((uint)desc.SampleCount))
-                : CreateDepthView(image);
+            depthView = depth32Stencil8
+                ? CreateDepth32Stencil8View(image, checked((uint)desc.SampleCount))
+                : desc.Format == PreviewTextureFormat.Depth32Float
+                    ? CreateDepth32View(image, checked((uint)desc.SampleCount))
+                    : CreateDepthView(image);
         }
         nint unorderedView = (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? CreateUnorderedTextureView(image) : 0;
 
@@ -347,7 +356,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         {
             FillMode = 3,
             CullMode = (int)desc.State.Cull,
-            FrontCounterClockwise = 1,
+            FrontCounterClockwise = desc.FrontCounterClockwise ? 1 : 0,
             DepthClipEnable = desc.State.ZClip ? 1 : 0,
             DepthBias = desc.State.OffsetUnits,
             SlopeScaledDepthBias = desc.State.OffsetFactor,
@@ -645,9 +654,15 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             throw new ArgumentException("Destination buffer is smaller than the requested pixel region.", nameof(destination));
         }
 
-        int stagingFormat = format == PreviewTextureFormat.Depth32Float
-            ? DxgiR32Float
-            : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format);
+        bool unpackDepth32Stencil8 = format == PreviewTextureFormat.Depth32Float
+            && src.Desc.Format == PreviewTextureFormat.Depth32Float
+            && src.Desc.IncludeStencil;
+        int stagingFormat = unpackDepth32Stencil8
+            ? DxgiR32G8X24Typeless
+            : format == PreviewTextureFormat.Depth32Float
+                ? DxgiR32Float
+                : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format);
+        int expectedMinPitch = unpackDepth32Stencil8 ? checked(width * 8) : rowBytes;
         nint staging = GetOrCreateStagingTexture(width, height, stagingFormat);
         ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, staging, src.Image);
 
@@ -657,11 +672,24 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         Check(hr, "read the rendered pixels");
         try
         {
-            if (mapped.Data == null || mapped.RowPitch < rowBytes || mapped.RowPitch > int.MaxValue / height)
+            if (mapped.Data == null || mapped.RowPitch < expectedMinPitch || mapped.RowPitch > int.MaxValue / height)
             {
                 throw new InvalidDataException("Direct3D 11 returned an invalid staging row pitch.");
             }
-            if (mapped.RowPitch == rowBytes)
+            if (unpackDepth32Stencil8)
+            {
+                var dstFloats = MemoryMarshal.Cast<byte, float>(destination[..totalBytes]);
+                for (int row = 0; row < height; row++)
+                {
+                    byte* srcRow = (byte*)mapped.Data + row * (int)mapped.RowPitch;
+                    int dstOffset = row * width;
+                    for (int col = 0; col < width; col++)
+                    {
+                        dstFloats[dstOffset + col] = *(float*)(srcRow + col * 8);
+                    }
+                }
+            }
+            else if (mapped.RowPitch == rowBytes)
             {
                 new ReadOnlySpan<byte>(mapped.Data, totalBytes).CopyTo(destination[..totalBytes]);
             }
@@ -944,6 +972,12 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         return CreateView(10, texture, "create the 32-bit depth view", &desc);
     }
 
+    private nint CreateDepth32Stencil8View(nint texture, uint samples)
+    {
+        var desc = new DepthViewDesc { Format = DxgiD32FloatS8X24Uint, Dimension = samples == 1 ? 3 : 5 }; // TEXTURE2D or TEXTURE2DMS
+        return CreateView(10, texture, "create the 32-bit depth-stencil view", &desc);
+    }
+
     private nint CreateDepth32ShaderView(nint texture, uint samples)
     {
         var desc = new ShaderViewDesc
@@ -953,6 +987,17 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             MipLevels = samples == 1 ? 1u : 0u
         }; // TEXTURE2D or TEXTURE2DMS
         return CreateView(7, texture, "create the depth shader resource view", &desc);
+    }
+
+    private nint CreateDepth32Stencil8ShaderView(nint texture, uint samples)
+    {
+        var desc = new ShaderViewDesc
+        {
+            Format = DxgiR32FloatX8X24Typeless,
+            Dimension = samples == 1 ? 4 : 6,
+            MipLevels = samples == 1 ? 1u : 0u
+        }; // TEXTURE2D or TEXTURE2DMS
+        return CreateView(7, texture, "create the depth-stencil shader resource view", &desc);
     }
 
     private nint CreateView(int slot, nint texture, string operation, void* desc = null)

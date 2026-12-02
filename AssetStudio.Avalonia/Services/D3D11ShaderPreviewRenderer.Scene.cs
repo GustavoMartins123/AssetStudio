@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
@@ -27,6 +28,14 @@ internal readonly record struct Scene3DShaderDraw(int ItemIndex, int MaterialKey
 internal sealed partial class D3D11ShaderPreviewRenderer
 {
     private static readonly IReadOnlySet<string> NoCapturedTextures = new HashSet<string>(StringComparer.Ordinal);
+    private static readonly HashSet<string> UnsupportedScenePassKeywords = new(StringComparer.Ordinal)
+    {
+        "INSTANCING_ON",
+        "DOTS_INSTANCING_ON",
+        "PROCEDURAL_INSTANCING_ON",
+        "PROBE_VOLUMES_L1",
+        "PROBE_VOLUMES_L2"
+    };
 
     internal static bool SupportsSceneRendering(ShaderPreviewScene scene, out string reason)
     {
@@ -62,6 +71,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return false;
             }
 
+            if (HasUnsupportedScenePassVariant(draw.Pass, out string variantReason))
+            {
+                reason = variantReason;
+                return false;
+            }
+
             foreach (var stage in draw.Pass.Stages)
             {
                 if (stage.StructuredBuffers.Length != 0 && !isSrp)
@@ -88,6 +103,181 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         return drawCount > 0;
     }
 
+    private static bool HasUnsupportedScenePassVariant(LegacyShaderPreviewPass pass, out string reason)
+    {
+        foreach (string keyword in pass.Keywords)
+        {
+            if (UnsupportedScenePassKeywords.Contains(keyword))
+            {
+                reason = $"pass '{pass.PassName}' requires unsupported variant keyword '{keyword}'";
+                return true;
+            }
+        }
+
+        foreach (var stage in pass.Stages)
+        {
+            foreach (var buffer in stage.Buffers)
+            {
+                foreach (var param in buffer.Parameters)
+                {
+                    if (param.IsMatrix && param.ArraySize > 1
+                        && param.Name is "unity_ObjectToWorld" or "_Object2World")
+                    {
+                        reason = $"pass '{pass.PassName}' uses instanced transform array '{param.Name}[{param.ArraySize}]'";
+                        return true;
+                    }
+                }
+            }
+        }
+
+        reason = string.Empty;
+        return false;
+    }
+
+    internal static bool HasColorBlending(ShaderPreviewState state) =>
+        state.Blend && (state.Source != ShaderPreviewBlend.One
+            || state.Destination != ShaderPreviewBlend.Zero
+            || state.Operation != ShaderPreviewBlendOp.Add);
+
+    internal static bool IsMirroredTransform(in NumericsMatrix4x4 world)
+    {
+        float det3 = world.M11 * (world.M22 * world.M33 - world.M23 * world.M32)
+            - world.M12 * (world.M21 * world.M33 - world.M23 * world.M31)
+            + world.M13 * (world.M21 * world.M32 - world.M22 * world.M31);
+        return det3 < 0f;
+    }
+
+    internal static bool IsReversedZProjection(in NumericsMatrix4x4 projection) =>
+        projection.M33 >= 0f && projection.M43 > 0f;
+
+    internal static (float Near, float Far) ResolveProjectionNearFar(
+        in NumericsMatrix4x4 projection,
+        float? explicitNear = null,
+        float? explicitFar = null)
+    {
+        bool hasExplicitNear = explicitNear.HasValue && float.IsFinite(explicitNear.Value) && explicitNear.Value > 0f;
+        bool hasExplicitFar = explicitFar.HasValue && float.IsFinite(explicitFar.Value) && explicitFar.Value > 0f;
+        if (hasExplicitNear && hasExplicitFar && explicitFar!.Value > explicitNear!.Value)
+        {
+            return (explicitNear.Value, explicitFar.Value);
+        }
+
+        double extractedNear;
+        double extractedFar;
+        if (IsReversedZProjection(in projection))
+        {
+            double m33Plus1 = (double)projection.M33 + 1.0;
+            extractedNear = Math.Abs(m33Plus1) > 1e-9
+                ? (double)projection.M43 / m33Plus1
+                : ShaderPreviewCamera.Near;
+            extractedFar = Math.Abs((double)projection.M33) > 1e-9
+                ? (double)projection.M43 / projection.M33
+                : extractedNear * 10000.0;
+        }
+        else
+        {
+            extractedNear = Math.Abs((double)projection.M33) > 1e-9
+                ? (double)projection.M43 / projection.M33
+                : ShaderPreviewCamera.Near;
+            double m33Plus1 = (double)projection.M33 + 1.0;
+            extractedFar = Math.Abs(m33Plus1) > 1e-7
+                ? (double)projection.M43 / m33Plus1
+                : extractedNear * 10000.0;
+        }
+
+        float near = hasExplicitNear
+            ? explicitNear!.Value
+            : (double.IsFinite(extractedNear) && extractedNear > 0.0 ? (float)extractedNear : ShaderPreviewCamera.Near);
+        float far = hasExplicitFar
+            ? explicitFar!.Value
+            : (double.IsFinite(extractedFar) && extractedFar > near ? (float)extractedFar : MathF.Max(near * 1000f, ShaderPreviewCamera.Far));
+        if (!float.IsFinite(far) || far <= near)
+        {
+            far = MathF.Max(near * 1000f, near + 1f);
+        }
+
+        return (near, far);
+    }
+
+    internal static NumericsMatrix4x4 ConvertProjectionToReversedZ(
+        NumericsMatrix4x4 projection,
+        float? cameraNear = null,
+        float? cameraFar = null)
+    {
+        if (IsReversedZProjection(in projection))
+        {
+            return projection;
+        }
+
+        // For standard perspective projections with explicit (near, far), construct reversed-Z directly in double
+        // precision to eliminate catastrophic cancellation in (-1 - M33) when far/near is very large.
+        if (cameraNear.HasValue && cameraFar.HasValue
+            && float.IsFinite(cameraNear.Value) && float.IsFinite(cameraFar.Value)
+            && cameraNear.Value > 0f && cameraFar.Value > cameraNear.Value
+            && MathF.Abs(projection.M34 + 1f) < 1e-5f
+            && MathF.Abs(projection.M44) < 1e-5f
+            && projection.M13 == 0f
+            && projection.M23 == 0f)
+        {
+            double extractedNear = Math.Abs((double)projection.M33) > 1e-9
+                ? (double)projection.M43 / projection.M33
+                : cameraNear.Value;
+            if (Math.Abs(extractedNear - cameraNear.Value) <= Math.Max(1e-4, cameraNear.Value * 0.05))
+            {
+                double n = cameraNear.Value;
+                double f = cameraFar.Value;
+                double range = f - n;
+                var exact = projection;
+                exact.M33 = (float)(n / range);
+                exact.M43 = (float)((n * f) / range);
+                return exact;
+            }
+        }
+
+        // General z_rev = w - z transform (column 3 becomes column 4 - column 3).
+        var reversed = projection;
+        reversed.M13 = (float)((double)projection.M14 - projection.M13);
+        reversed.M23 = (float)((double)projection.M24 - projection.M23);
+        reversed.M33 = (float)((double)projection.M34 - projection.M33);
+        reversed.M43 = (float)((double)projection.M44 - projection.M43);
+        return reversed;
+    }
+
+    internal static NumericsVector4 ReversedDepthParameters(float near, float far)
+    {
+        double n = Math.Max(1e-5, near);
+        double f = Math.Max(n + 1e-4, far);
+        double x = f / n - 1.0;
+        return new NumericsVector4((float)x, 1f, (float)(x / f), (float)(1.0 / f));
+    }
+
+    internal static ShaderPreviewDepth InvertDepthTestForReversedZ(ShaderPreviewDepth depth) => depth switch
+    {
+        ShaderPreviewDepth.Less => ShaderPreviewDepth.Greater,
+        ShaderPreviewDepth.LEqual => ShaderPreviewDepth.GEqual,
+        ShaderPreviewDepth.Greater => ShaderPreviewDepth.Less,
+        ShaderPreviewDepth.GEqual => ShaderPreviewDepth.LEqual,
+        _ => depth
+    };
+
+    internal static ShaderPreviewState AdaptStateForReversedZ(ShaderPreviewState state)
+    {
+        var invertedTest = InvertDepthTestForReversedZ(state.ZTest);
+        float invertedFactor = state.OffsetFactor == 0f ? 0f : -state.OffsetFactor;
+        int invertedUnits = -state.OffsetUnits;
+        if (invertedTest == state.ZTest && invertedFactor == state.OffsetFactor && invertedUnits == state.OffsetUnits)
+        {
+            return state;
+        }
+
+        return state with
+        {
+            ZTest = invertedTest,
+            OffsetFactor = invertedFactor,
+            OffsetUnits = invertedUnits
+        };
+    }
+
     internal static (NumericsMatrix4x4 View, NumericsMatrix4x4 Projection, NumericsVector3 Eye) ConvertSceneCamera(
         NumericsMatrix4x4 viewRightHanded,
         NumericsMatrix4x4 openGlProjection,
@@ -99,6 +289,127 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         depthRemap.M43 = 0.5f;
         return (mirror * viewRightHanded, openGlProjection * depthRemap, new NumericsVector3(-eyeRightHanded.X, eyeRightHanded.Y, eyeRightHanded.Z));
     }
+
+    internal static (NumericsMatrix4x4 View, NumericsMatrix4x4 Projection, NumericsVector3 Eye) ConvertSceneCameraReversedZ(
+        NumericsMatrix4x4 viewRightHanded,
+        NumericsMatrix4x4 openGlProjection,
+        NumericsVector3 eyeRightHanded,
+        float? cameraNear = null,
+        float? cameraFar = null)
+    {
+        var (view, forwardProjection, eye) = ConvertSceneCamera(viewRightHanded, openGlProjection, eyeRightHanded);
+        return (view, ConvertProjectionToReversedZ(forwardProjection, cameraNear, cameraFar), eye);
+    }
+
+    internal static float AcesToneMap(float x)
+    {
+        if (!float.IsFinite(x) || x <= 0f)
+        {
+            return 0f;
+        }
+        float mapped = (x * (2.51f * x + 0.03f)) / MathF.Max(x * (2.43f * x + 0.59f) + 0.14f, 1e-5f);
+        return Math.Clamp(mapped, 0f, 1f);
+    }
+
+    internal static float LinearToSrgbChannel(float linear)
+    {
+        if (!float.IsFinite(linear) || linear <= 0f)
+        {
+            return 0f;
+        }
+        if (linear >= 1f)
+        {
+            return 1f;
+        }
+        return linear <= 0.0031308f
+            ? 12.92f * linear
+            : 1.055f * MathF.Pow(linear, 1f / 2.4f) - 0.055f;
+    }
+
+    internal static float SrgbToLinearChannel(float srgb)
+    {
+        if (!float.IsFinite(srgb) || srgb <= 0f)
+        {
+            return 0f;
+        }
+        if (srgb >= 1f)
+        {
+            return 1f;
+        }
+        return srgb <= 0.04045f
+            ? srgb / 12.92f
+            : MathF.Pow((srgb + 0.055f) / 1.055f, 2.4f);
+    }
+
+    internal static byte[] ResolveHdrToRgba8(
+        ReadOnlySpan<Half> hdrRgba,
+        int pixelCount,
+        bool transparent,
+        ReadOnlySpan<float> unblendedDepth = default)
+    {
+        var output = new byte[checked(pixelCount * 4)];
+        int count = Math.Min(pixelCount, hdrRgba.Length / 4);
+        bool hasUnblendedMask = transparent && unblendedDepth.Length >= count;
+
+        for (int i = 0; i < count; i++)
+        {
+            int o = i * 4;
+            float r = (float)hdrRgba[o];
+            float g = (float)hdrRgba[o + 1];
+            float b = (float)hdrRgba[o + 2];
+            float a = (float)hdrRgba[o + 3];
+            if (!float.IsFinite(r)) r = 0f;
+            if (!float.IsFinite(g)) g = 0f;
+            if (!float.IsFinite(b)) b = 0f;
+            if (!float.IsFinite(a)) a = 0f;
+
+            if (!transparent)
+            {
+                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                output[o + 3] = ToByte(Math.Clamp(a, 0f, 1f));
+                continue;
+            }
+
+            bool isUnblendedPixel = hasUnblendedMask && unblendedDepth[i] < 1f
+                && (r > 1e-6f || g > 1e-6f || b > 1e-6f || a > 1e-6f);
+            if (isUnblendedPixel)
+            {
+                // Unblended refractive shaders (e.g. Blend Off URP water) write direct linear radiance,
+                // not premultiplied RGB; promote alpha to 1.0 so OpenGL composites without additive blowout.
+                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                output[o + 3] = 255;
+            }
+            else if (a > 1e-4f)
+            {
+                float alphaClamped = Math.Clamp(a, 0f, 1f);
+                float invA = 1f / alphaClamped;
+                float sr = LinearToSrgbChannel(AcesToneMap(r * invA)) * alphaClamped;
+                float sg = LinearToSrgbChannel(AcesToneMap(g * invA)) * alphaClamped;
+                float sb = LinearToSrgbChannel(AcesToneMap(b * invA)) * alphaClamped;
+                output[o] = ToByte(sr);
+                output[o + 1] = ToByte(sg);
+                output[o + 2] = ToByte(sb);
+                output[o + 3] = ToByte(alphaClamped);
+            }
+            else if (r > 1e-6f || g > 1e-6f || b > 1e-6f)
+            {
+                // Pure additive glow (alpha == 0): tonemap HDR radiance while keeping alpha 0.
+                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                output[o + 3] = 0;
+            }
+        }
+
+        return output;
+    }
+
+    private static byte ToByte(float value) =>
+        (byte)Math.Clamp((int)MathF.Round(Math.Clamp(value, 0f, 1f) * 255f), 0, 255);
 
     internal static Dictionary<string, NumericsMatrix4x4> BuildObjectMatrices(NumericsMatrix4x4 world, NumericsMatrix4x4 view, NumericsMatrix4x4 projection)
     {
@@ -262,16 +573,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         return state;
     }
 
-    internal static void PromoteUnblendedTransparentAlpha(byte[] rgbaPixels, float[] transparentDepth)
+    internal static void PromoteUnblendedTransparentAlpha(byte[] rgbaPixels, float[] transparentDepth) =>
+        PromoteUnblendedTransparentAlpha(rgbaPixels, transparentDepth, promotePartialAlpha: false);
+
+    internal static void PromoteUnblendedTransparentAlpha(byte[] rgbaPixels, float[] transparentDepth, bool promotePartialAlpha)
     {
         int pixelCount = Math.Min(rgbaPixels.Length / 4, transparentDepth.Length);
         for (int i = 0; i < pixelCount; i++)
         {
             int o = i * 4;
-            if (transparentDepth[i] < 1f && rgbaPixels[o + 3] == 0
-                && (rgbaPixels[o] != 0 || rgbaPixels[o + 1] != 0 || rgbaPixels[o + 2] != 0))
+            if (transparentDepth[i] < 1f
+                && (promotePartialAlpha ? rgbaPixels[o + 3] < 255 : rgbaPixels[o + 3] == 0)
+                && (rgbaPixels[o] != 0 || rgbaPixels[o + 1] != 0 || rgbaPixels[o + 2] != 0 || (promotePartialAlpha && rgbaPixels[o + 3] != 0)))
             {
                 rgbaPixels[o + 3] = 255;
+            }
+        }
+    }
+
+    internal static void CullOccludedTransparentDepth(float[] transparentDepth, float[] opaqueDepth)
+    {
+        int pixelCount = Math.Min(transparentDepth.Length, opaqueDepth.Length);
+        for (int i = 0; i < pixelCount; i++)
+        {
+            float td = transparentDepth[i];
+            if (td < 1f && td > opaqueDepth[i] + 1e-5f)
+            {
+                transparentDepth[i] = 1f;
             }
         }
     }
@@ -279,18 +607,46 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed class SceneRenderer : IDisposable
     {
         private const int ProbeTargetSize = 128;
-        private static readonly NumericsMatrix4x4 ProbeProjection =
-            NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far);
+        private static readonly NumericsMatrix4x4 ProbeProjection = ConvertProjectionToReversedZ(
+            NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far),
+            ShaderPreviewCamera.Near,
+            ShaderPreviewCamera.Far);
         private static readonly IReadOnlyDictionary<string, NumericsMatrix4x4> IdentityObjectMatrices =
             BuildObjectMatrices(NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity);
+        private static readonly Lazy<(byte[] Vertex, byte[] Pixel)> SkyBackdropBytecode = new(BuildSkyBackdropDxbc);
+        private static readonly string[] DynamicLightingKeys =
+        [
+            "_MainLightPosition",
+            "_MainLightColor",
+            "_WorldSpaceLightPos0",
+            "_LightColor0",
+            "unity_SHAr",
+            "unity_SHAg",
+            "unity_SHAb",
+            "unity_SHBr",
+            "unity_SHBg",
+            "unity_SHBb",
+            "unity_SHC",
+            "unity_AmbientSky",
+            "unity_AmbientEquator",
+            "unity_AmbientGround",
+            "glstate_lightmodel_ambient",
+            "UNITY_LIGHTMODEL_AMBIENT",
+            "_GlossyEnvironmentColor",
+            "glossyEnvironmentColor",
+            "unity_IndirectSpecColor"
+        ];
 
         private readonly IShaderPreviewDevice _device;
         private readonly Dictionary<int, SceneMaterial> _materials = new();
         private readonly Dictionary<int, (GpuBufferHandle Vertices, GpuBufferHandle Indices, int Count)> _meshes = new();
         private readonly Dictionary<LegacyShaderPreviewPass, SceneGpuPass> _passes = new();
         private readonly Dictionary<PipelineCacheKey, GpuGraphicsPipelineHandle> _pipelines = new();
+        private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _mirroredOpaquePipelines = new();
         private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _transparentPipelines = new();
+        private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _mirroredTransparentPipelines = new();
         private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _depthOnlyPipelines = new();
+        private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _mirroredDepthOnlyPipelines = new();
         private readonly Dictionary<(int Filter, int Wrap, bool Comparison), GpuSamplerHandle> _inlineSamplers = new();
         private readonly Dictionary<string, GpuBufferHandle> _namedStructuredBuffers = new(StringComparer.Ordinal);
         private readonly Dictionary<int, GpuBufferHandle> _defaultStructuredBuffers = new();
@@ -300,17 +656,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly List<GpuSamplerHandle> _targetSamplers = new();
         private readonly List<Scene3DShaderDraw> _visibleScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueScratch = new();
+        private readonly List<Scene3DShaderDraw> _opaqueLinearScratch = new();
+        private readonly List<Scene3DShaderDraw> _opaqueGammaScratch = new();
         private readonly List<Scene3DShaderDraw> _transparentScratch = new();
         private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnTransparentsScratch = new();
+        private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnUnblendedTransparentsScratch = new();
+        private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnBlendedTransparentsScratch = new();
         private readonly HashSet<(int MaterialKey, string PassName)> _warnedPassErrors = new();
         private readonly Comparison<Scene3DShaderDraw> _opaqueSortComparison;
         private readonly Comparison<Scene3DShaderDraw> _transparentSortComparison;
+        private Half[]? _hdrReadbackScratch;
         private int _targetWidth, _targetHeight;
         private bool _linearTargets, _linearMaterials;
         private bool _disposed;
         private long _frameId;
         private GpuTextureHandle _target, _depthTexture, _transparentDepthTexture;
         private ShaderPreviewRenderer.GpuTexture _opaqueCopy, _depthCopy;
+        private GpuGraphicsPipelineHandle _skyPipeline;
+        private GpuBufferHandle _skyVertexBuffer, _skyIndexBuffer, _skyConstantBuffer;
+        private bool _skyInitialized;
 
         private readonly record struct SceneGpuPass(
             GpuGraphicsPipelineHandle Pipeline,
@@ -335,7 +699,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             InverseTransposeModelView
         }
 
+        private enum PerDrawVectorKind : byte
+        {
+            WorldTransformParams
+        }
+
         private readonly record struct PerDrawMatrixSlot(int Offset, byte Rows, byte Columns, PerDrawMatrixKind Kind);
+        private readonly record struct PerDrawVectorSlot(int Offset, byte Columns, PerDrawVectorKind Kind);
 
         private readonly record struct CompiledTextureBinding(
             int Slot,
@@ -357,6 +727,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             byte[]? baseData,
             byte[]? scratchData,
             PerDrawMatrixSlot[]? perDrawMatrices,
+            PerDrawVectorSlot[]? perDrawVectors,
             bool needsInverseWorld,
             bool needsModelView,
             bool needsInverseTransposeModelView)
@@ -369,6 +740,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public byte[]? BaseData { get; } = baseData;
             public byte[]? ScratchData { get; } = scratchData;
             public PerDrawMatrixSlot[]? PerDrawMatrices { get; } = perDrawMatrices;
+            public PerDrawVectorSlot[]? PerDrawVectors { get; } = perDrawVectors;
             public bool NeedsInverseWorld { get; } = needsInverseWorld;
             public bool NeedsModelView { get; } = needsModelView;
             public bool NeedsInverseTransposeModelView { get; } = needsInverseTransposeModelView;
@@ -434,6 +806,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsMatrix4x4 ModelView;
             public NumericsMatrix4x4 ModelViewProjection;
             public NumericsMatrix4x4 InverseTransposeModelView;
+            public bool IsMirrored;
             public bool HasInverseWorld;
             public bool HasModelView;
             public bool HasModelViewProjection;
@@ -464,7 +837,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ShaderPreviewState State,
             BytecodeDigest Vertex,
             BytecodeDigest Fragment,
-            bool DepthOnly);
+            bool DepthOnly,
+            bool FrontCounterClockwise);
 
         private readonly record struct SharedTextureKey(
             string? AssetCacheKey,
@@ -534,12 +908,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ShaderPreviewScene scene,
                 CompiledPass[] passes,
                 bool transparent,
+                bool isLinear,
                 Dictionary<string, NumericsVector4> frameValues,
                 List<GpuBufferHandle> ownedConstantBuffers)
             {
                 Scene = scene;
                 Passes = passes;
                 Transparent = transparent;
+                IsLinear = isLinear;
                 FrameValues = frameValues;
                 OwnedConstantBuffers = ownedConstantBuffers;
                 HasCameraTextures = scene.CameraTextures.Count > 0;
@@ -548,6 +924,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public ShaderPreviewScene Scene { get; }
             public CompiledPass[] Passes { get; }
             public bool Transparent { get; }
+            public bool IsLinear { get; }
             public bool HasCameraTextures { get; }
             public Dictionary<string, NumericsVector4> FrameValues { get; }
             public List<GpuBufferHandle> OwnedConstantBuffers { get; }
@@ -626,10 +1003,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool transparent = isSrp
-                ? (scene.RenderQueue > 2500 || scene.CameraTextures.Count > 0 || draws.Any(static d => d.Pass.State.Blend))
-                : draws.Any(static d => d.Pass.State.Blend);
-            var frameValues = new Dictionary<string, NumericsVector4>(8 + scene.CameraTextures.Count * 2, StringComparer.Ordinal);
-            PopulateFrameValues(frameValues, scene, ProbeTargetSize, ProbeTargetSize, ProbeProjection);
+                ? (scene.RenderQueue > 2500 || draws.Any(static d => HasColorBlending(d.Pass.State)))
+                : draws.Any(static d => HasColorBlending(d.Pass.State));
+            var frameValues = new Dictionary<string, NumericsVector4>(24 + scene.CameraTextures.Count * 2, StringComparer.Ordinal);
+            PopulateFrameValues(frameValues, scene, isSrp, ProbeTargetSize, ProbeTargetSize, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, sceneLighting: null);
             var ownedConstantBuffers = new List<GpuBufferHandle>();
             var compiledPasses = new CompiledPass[draws.Length];
             var materialTextures = new Dictionary<string, ShaderPreviewRenderer.GpuTexture>(StringComparer.Ordinal);
@@ -647,6 +1024,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             || draw.Pass.Geometry != null || draw.Pass.Hull != null || draw.Pass.Domain != null)
                         {
                             throw new NotSupportedException($"pass '{draw.Pass.PassName}' needs a special preview setup");
+                        }
+
+                        if (HasUnsupportedScenePassVariant(draw.Pass, out string variantReason))
+                        {
+                            throw new NotSupportedException(variantReason);
                         }
 
                         var gpu = GetPass(draw.Pass);
@@ -716,7 +1098,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 throw;
             }
 
-            var material = new SceneMaterial(scene, compiledPasses, transparent, frameValues, ownedConstantBuffers);
+            var material = new SceneMaterial(scene, compiledPasses, transparent, isSrp, frameValues, ownedConstantBuffers);
             foreach (var kv in materialTextures)
             {
                 material.Textures.Add(kv.Key, kv.Value);
@@ -794,7 +1176,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int width,
             int height,
             float time,
-            CancellationToken token)
+            CancellationToken token,
+            Scene3DEffectiveLighting? sceneLighting = null,
+            float? cameraNear = null,
+            float? cameraFar = null)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             token.ThrowIfCancellationRequested();
@@ -806,14 +1191,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 EnsureTargets(width, height);
                 long frameId = ++_frameId;
 
-                _device.ClearBindings();
-                _device.ClearColor(_target, new NumericsVector4(0.20f, 0.22f, 0.26f, 0f));
-                _device.ClearDepth(_depthTexture, 1f);
+                var (near, far) = ResolveProjectionNearFar(in projection, cameraNear, cameraFar);
+                var renderProjection = ConvertProjectionToReversedZ(projection, near, far);
+                bool useHdrTarget = _linearTargets && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
 
                 _visibleScratch.Clear();
                 _opaqueScratch.Clear();
+                _opaqueLinearScratch.Clear();
+                _opaqueGammaScratch.Clear();
                 _transparentScratch.Clear();
                 _drawnTransparentsScratch.Clear();
+                _drawnUnblendedTransparentsScratch.Clear();
+                _drawnBlendedTransparentsScratch.Clear();
+
+                bool anyOpaqueSamplesCamera = false;
+                bool anyTransparentSamplesCamera = false;
+                bool anyBuiltinOpaque = false;
 
                 for (int i = 0; i < draws.Count; i++)
                 {
@@ -824,10 +1217,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         if (mat.Transparent)
                         {
                             _transparentScratch.Add(d);
+                            if (mat.HasCameraTextures)
+                            {
+                                anyTransparentSamplesCamera = true;
+                            }
                         }
                         else
                         {
                             _opaqueScratch.Add(d);
+                            if (mat.HasCameraTextures)
+                            {
+                                anyOpaqueSamplesCamera = true;
+                            }
+                            if (!mat.IsLinear)
+                            {
+                                anyBuiltinOpaque = true;
+                            }
                         }
                     }
                 }
@@ -841,53 +1246,228 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _transparentScratch.Sort(_transparentSortComparison);
                 }
 
-                var rendered = new HashSet<int>(_visibleScratch.Count);
-                DrawList(_opaqueScratch, transparentPass: false, out _, out _);
-
                 _device.ClearBindings();
-                if (_transparentScratch.Count == 0)
-                {
-                    var colors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
-                    var depth = ReadDepthPixels(_depthTexture, width, height);
-                    return new Scene3DShaderFrame(width, height, colors, depth, rendered);
-                }
+                _device.ClearDepth(_depthTexture, 0f, clearStencil: true);
 
-                bool anyTransparentSamplesCamera = false;
-                for (int i = 0; i < _transparentScratch.Count; i++)
+                bool drawSkyBackdrop = anyTransparentSamplesCamera || anyOpaqueSamplesCamera;
+                if (drawSkyBackdrop)
                 {
-                    if (_materials[_transparentScratch[i].MaterialKey].HasCameraTextures)
+                    DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, _linearTargets);
+                    if (anyOpaqueSamplesCamera)
                     {
-                        anyTransparentSamplesCamera = true;
-                        break;
+                        _device.ClearBindings();
+                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                        _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
                     }
                 }
-                if (anyTransparentSamplesCamera)
+                else
                 {
-                    _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-                    _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                    _device.ClearColor(_target, new NumericsVector4(0.20f, 0.22f, 0.26f, 0f));
                 }
-                var opaqueColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
-                var opaqueDepth = ReadDepthPixels(_depthTexture, width, height);
+
+                var rendered = new HashSet<int>(_visibleScratch.Count);
+                byte[] opaqueColors;
+                float[] opaqueDepth;
+
+                if (useHdrTarget && anyBuiltinOpaque)
+                {
+                    for (int i = 0; i < _opaqueScratch.Count; i++)
+                    {
+                        var d = _opaqueScratch[i];
+                        if (_materials[d.MaterialKey].IsLinear)
+                        {
+                            _opaqueLinearScratch.Add(d);
+                        }
+                        else
+                        {
+                            _opaqueGammaScratch.Add(d);
+                        }
+                    }
+
+                    DrawList(_opaqueLinearScratch, transparentPass: false);
+                    _device.ClearBindings();
+
+                    int pixelCount = checked(width * height);
+                    var srpHdr = ReadRawHdrPixelsCopy(_target, width, height);
+                    var srpDepth = ReadDepthPixels(_depthTexture, width, height);
+                    opaqueColors = ResolveHdrToRgba8(srpHdr, pixelCount, transparent: false);
+
+                    // Draw Built-in (UNITY_COLORSPACE_GAMMA) opaque passes into cleared target against the
+                    // same reversed-Z depth buffer so they depth-occlude with SRP opaques without double-gamma.
+                    _device.ClearColor(_target, NumericsVector4.Zero);
+                    DrawList(_opaqueGammaScratch, transparentPass: false);
+                    _device.ClearBindings();
+
+                    var builtinHdr = ReadRawHdrPixelsView(_target, width, height);
+                    opaqueDepth = ReadDepthPixels(_depthTexture, width, height);
+
+                    for (int i = 0; i < pixelCount; i++)
+                    {
+                        if (opaqueDepth[i] < srpDepth[i] - 1e-6f)
+                        {
+                            int o = i * 4;
+                            float r = Math.Clamp((float)builtinHdr[o], 0f, 1f);
+                            float g = Math.Clamp((float)builtinHdr[o + 1], 0f, 1f);
+                            float b = Math.Clamp((float)builtinHdr[o + 2], 0f, 1f);
+                            float a = Math.Clamp((float)builtinHdr[o + 3], 0f, 1f);
+                            opaqueColors[o] = ToByte(r);
+                            opaqueColors[o + 1] = ToByte(g);
+                            opaqueColors[o + 2] = ToByte(b);
+                            opaqueColors[o + 3] = ToByte(a);
+
+                            if (anyTransparentSamplesCamera)
+                            {
+                                srpHdr[o] = (Half)SrgbToLinearChannel(r);
+                                srpHdr[o + 1] = (Half)SrgbToLinearChannel(g);
+                                srpHdr[o + 2] = (Half)SrgbToLinearChannel(b);
+                                srpHdr[o + 3] = (Half)1f;
+                            }
+                        }
+                    }
+
+                    if (anyTransparentSamplesCamera)
+                    {
+                        _device.UpdateTexture2D(_opaqueCopy.Image, MemoryMarshal.AsBytes(srpHdr.AsSpan()), checked(width * 8));
+                        _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                    }
+
+                    if (_transparentScratch.Count == 0)
+                    {
+                        return new Scene3DShaderFrame(width, height, opaqueColors, opaqueDepth, rendered);
+                    }
+                }
+                else
+                {
+                    DrawList(_opaqueScratch, transparentPass: false);
+                    _device.ClearBindings();
+
+                    if (_transparentScratch.Count == 0)
+                    {
+                        var colors = useHdrTarget
+                            ? ReadHdrColorPixels(_target, width, height, transparent: false)
+                            : _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                        var depth = ReadDepthPixels(_depthTexture, width, height);
+                        return new Scene3DShaderFrame(width, height, colors, depth, rendered);
+                    }
+
+                    if (anyTransparentSamplesCamera)
+                    {
+                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                        _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                    }
+
+                    opaqueColors = useHdrTarget
+                        ? ReadHdrColorPixels(_target, width, height, transparent: false)
+                        : _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                    opaqueDepth = ReadDepthPixels(_depthTexture, width, height);
+                }
 
                 // Render transparent materials into a separate premultiplied overlay so OpenGL can composite
                 // them after approximate opaque geometry with exact depth testing and alpha/additive blending.
                 _device.ClearBindings();
                 _device.ClearColor(_target, NumericsVector4.Zero);
-                DrawList(_transparentScratch, transparentPass: true, out bool drewUnblendedTransparent, out bool drewAdditiveTransparent);
+                DrawList(_transparentScratch, transparentPass: true);
 
                 byte[]? transparentColors = null;
                 float[]? transparentDepth = null;
                 if (_drawnTransparentsScratch.Count > 0)
                 {
-                    _device.ClearBindings();
-                    _device.ClearDepth(_transparentDepthTexture, 1f);
-                    DrawTransparentDepthOnly(_drawnTransparentsScratch);
-                    _device.ClearBindings();
-                    transparentColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
-                    transparentDepth = ReadDepthPixels(_transparentDepthTexture, width, height);
-                    if (drewUnblendedTransparent && !drewAdditiveTransparent)
+                    bool anyLinearTransparent = false;
+                    bool anyUnblendedSkipsDepth = false;
+                    bool anyTransparentSkipsDepth = false;
+
+                    for (int i = 0; i < _drawnTransparentsScratch.Count; i++)
                     {
-                        PromoteUnblendedTransparentAlpha(transparentColors, transparentDepth);
+                        var entry = _drawnTransparentsScratch[i];
+                        var state = entry.Pass.Operation.Pass.State;
+                        bool skipsDepth = state.ZTest is ShaderPreviewDepth.Always or ShaderPreviewDepth.Off;
+                        anyLinearTransparent |= entry.Material.IsLinear;
+                        anyTransparentSkipsDepth |= skipsDepth;
+
+                        if (!HasColorBlending(state))
+                        {
+                            _drawnUnblendedTransparentsScratch.Add(entry);
+                            anyUnblendedSkipsDepth |= skipsDepth;
+                        }
+                        else
+                        {
+                            _drawnBlendedTransparentsScratch.Add(entry);
+                        }
+                    }
+
+                    _device.ClearBindings();
+                    _device.ClearDepth(_transparentDepthTexture, 0f);
+
+                    float[]? unblendedDepth = null;
+                    if (_drawnUnblendedTransparentsScratch.Count > 0)
+                    {
+                        DrawTransparentDepthOnly(_drawnUnblendedTransparentsScratch);
+                        _device.ClearBindings();
+                        unblendedDepth = ReadDepthPixels(_transparentDepthTexture, width, height);
+                        if (!anyUnblendedSkipsDepth)
+                        {
+                            CullOccludedTransparentDepth(unblendedDepth, opaqueDepth);
+                        }
+
+                        if (_drawnBlendedTransparentsScratch.Count > 0)
+                        {
+                            DrawTransparentDepthOnly(_drawnBlendedTransparentsScratch);
+                            _device.ClearBindings();
+                            transparentDepth = ReadDepthPixels(_transparentDepthTexture, width, height);
+                            if (!anyTransparentSkipsDepth)
+                            {
+                                CullOccludedTransparentDepth(transparentDepth, opaqueDepth);
+                            }
+                        }
+                        else
+                        {
+                            transparentDepth = unblendedDepth;
+                        }
+                    }
+                    else
+                    {
+                        DrawTransparentDepthOnly(_drawnBlendedTransparentsScratch);
+                        _device.ClearBindings();
+                        transparentDepth = ReadDepthPixels(_transparentDepthTexture, width, height);
+                        if (!anyTransparentSkipsDepth)
+                        {
+                            CullOccludedTransparentDepth(transparentDepth, opaqueDepth);
+                        }
+                    }
+
+                    if (useHdrTarget)
+                    {
+                        if (anyLinearTransparent)
+                        {
+                            transparentColors = ReadHdrColorPixels(_target, width, height, transparent: true, unblendedDepth: unblendedDepth);
+                        }
+                        else
+                        {
+                            // All drawn transparents are Built-in gamma shaders inside an HDR target: clamp without double-gamma.
+                            var gammaHdr = ReadRawHdrPixelsView(_target, width, height);
+                            int pixelCount = checked(width * height);
+                            transparentColors = new byte[checked(pixelCount * 4)];
+                            for (int i = 0; i < pixelCount; i++)
+                            {
+                                int o = i * 4;
+                                transparentColors[o] = ToByte((float)gammaHdr[o]);
+                                transparentColors[o + 1] = ToByte((float)gammaHdr[o + 1]);
+                                transparentColors[o + 2] = ToByte((float)gammaHdr[o + 2]);
+                                transparentColors[o + 3] = ToByte((float)gammaHdr[o + 3]);
+                            }
+                            if (unblendedDepth != null)
+                            {
+                                PromoteUnblendedTransparentAlpha(transparentColors, unblendedDepth, promotePartialAlpha: true);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        transparentColors = _device.ReadPixels(_target, width, height, PreviewTextureFormat.Rgba8Unorm);
+                        if (unblendedDepth != null)
+                        {
+                            PromoteUnblendedTransparentAlpha(transparentColors, unblendedDepth, promotePartialAlpha: true);
+                        }
                     }
                 }
 
@@ -895,12 +1475,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 void DrawList(
                     List<Scene3DShaderDraw> list,
-                    bool transparentPass,
-                    out bool drewUnblended,
-                    out bool drewAdditive)
+                    bool transparentPass)
                 {
-                    drewUnblended = false;
-                    drewAdditive = false;
                     var bindState = default(PassBindState);
 
                     for (int i = 0; i < list.Count; i++)
@@ -910,7 +1486,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         var material = _materials[item.MaterialKey];
                         var mesh = _meshes[item.MeshKey];
                         bool drawn = false;
-                        var matrixCache = new DrawMatrixCache { World = item.WorldUnity };
+                        var matrixCache = new DrawMatrixCache
+                        {
+                            World = item.WorldUnity,
+                            IsMirrored = IsMirroredTransform(item.WorldUnity)
+                        };
 
                         for (int passIdx = 0; passIdx < material.Passes.Length; passIdx++)
                         {
@@ -918,20 +1498,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             try
                             {
                                 DrawObject(material, compiledPass, mesh, ref matrixCache, ref bindState,
-                                    view, projection, eye, width, height, time, frameId, transparentPass);
+                                    view, renderProjection, eye, width, height, near, far, time, frameId, transparentPass, sceneLighting);
                                 drawn = true;
                                 if (transparentPass)
                                 {
                                     _drawnTransparentsScratch.Add((item, material, compiledPass));
-                                    var state = compiledPass.Operation.Pass.State;
-                                    if (!state.Blend)
-                                    {
-                                        drewUnblended = true;
-                                    }
-                                    else if (state.Destination == ShaderPreviewBlend.One && state.Operation == ShaderPreviewBlendOp.Add)
-                                    {
-                                        drewAdditive = true;
-                                    }
                                 }
                             }
                             catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
@@ -962,7 +1533,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         token.ThrowIfCancellationRequested();
                         var (item, material, compiledPass) = drawnOperations[i];
                         var pass = compiledPass.Operation.Pass;
-                        var depthPipeline = GetDepthOnlyPipeline(pass, compiledPass.Gpu);
+                        bool isMirrored = IsMirroredTransform(item.WorldUnity);
+                        var depthPipeline = GetDepthOnlyPipeline(pass, compiledPass.Gpu, frontCounterClockwise: !isMirrored);
                         var mesh = _meshes[item.MeshKey];
 
                         if (!bindState.HasPipeline || bindState.LastPipeline != depthPipeline)
@@ -988,16 +1560,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                         if (!ReferenceEquals(bindState.LastMaterialPass, compiledPass))
                         {
-                            EnsureMaterialFrameValues(material, width, height, projection, frameId);
+                            EnsureMaterialFrameValues(material, width, height, near, far, frameId, sceneLighting);
                             BindCompiledStageResources(material, compiledPass, compiledPass.Vertex, ShaderPreviewProgramKind.Vertex,
-                                compiledPass.Gpu.UnusedVertexParameter, view, projection, eye, width, time, frameId);
+                                compiledPass.Gpu.UnusedVertexParameter, view, renderProjection, eye, width, time, frameId);
                             bindState.LastMaterialPass = compiledPass;
                         }
 
                         if (compiledPass.Vertex.PerDrawBuffers.Length > 0)
                         {
-                            var matrixCache = new DrawMatrixCache { World = item.WorldUnity };
-                            UpdateStagePerDrawBuffers(compiledPass.Vertex, ShaderPreviewProgramKind.Vertex, ref matrixCache, view, projection, rebindPerDrawCbSlot);
+                            var matrixCache = new DrawMatrixCache
+                            {
+                                World = item.WorldUnity,
+                                IsMirrored = isMirrored
+                            };
+                            UpdateStagePerDrawBuffers(compiledPass.Vertex, ShaderPreviewProgramKind.Vertex, ref matrixCache, view, renderProjection, rebindPerDrawCbSlot);
                         }
 
                         _device.DrawIndexed(mesh.Count);
@@ -1006,57 +1582,193 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private float[] ReadDepthPixels(GpuTextureHandle depthTarget, int width, int height)
+        private ReadOnlySpan<Half> ReadRawHdrPixelsView(GpuTextureHandle colorTarget, int width, int height)
         {
+            int halfCount = checked(width * height * 4);
             if (_device is D3D11PreviewDevice d3d11)
             {
-                var depth = new float[checked(width * height)];
-                d3d11.ReadPixelsInto(depthTarget, width, height, PreviewTextureFormat.Depth32Float, MemoryMarshal.AsBytes(depth.AsSpan()));
-                return depth;
+                if (_hdrReadbackScratch == null || _hdrReadbackScratch.Length < halfCount)
+                {
+                    _hdrReadbackScratch = new Half[halfCount];
+                }
+                var span = _hdrReadbackScratch.AsSpan(0, halfCount);
+                d3d11.ReadPixelsInto(colorTarget, width, height, PreviewTextureFormat.Rgba16Float, MemoryMarshal.AsBytes(span));
+                return span;
             }
 
-            var depthBytes = _device.ReadPixels(depthTarget, width, height, PreviewTextureFormat.Depth32Float);
-            return MemoryMarshal.Cast<byte, float>(depthBytes).ToArray();
+            var bytes = _device.ReadPixels(colorTarget, width, height, PreviewTextureFormat.Rgba16Float);
+            return MemoryMarshal.Cast<byte, Half>(bytes);
+        }
+
+        private Half[] ReadRawHdrPixelsCopy(GpuTextureHandle colorTarget, int width, int height)
+        {
+            int halfCount = checked(width * height * 4);
+            var copy = new Half[halfCount];
+            if (_device is D3D11PreviewDevice d3d11)
+            {
+                d3d11.ReadPixelsInto(colorTarget, width, height, PreviewTextureFormat.Rgba16Float, MemoryMarshal.AsBytes(copy.AsSpan()));
+                return copy;
+            }
+
+            var bytes = _device.ReadPixels(colorTarget, width, height, PreviewTextureFormat.Rgba16Float);
+            MemoryMarshal.Cast<byte, Half>(bytes).CopyTo(copy);
+            return copy;
+        }
+
+        private byte[] ReadHdrColorPixels(
+            GpuTextureHandle colorTarget,
+            int width,
+            int height,
+            bool transparent,
+            float[]? unblendedDepth = null)
+        {
+            var hdr = ReadRawHdrPixelsView(colorTarget, width, height);
+            return ResolveHdrToRgba8(hdr, checked(width * height), transparent, unblendedDepth);
+        }
+
+        private float[] ReadDepthPixels(GpuTextureHandle depthTarget, int width, int height)
+        {
+            float[] depth;
+            if (_device is D3D11PreviewDevice d3d11)
+            {
+                depth = new float[checked(width * height)];
+                d3d11.ReadPixelsInto(depthTarget, width, height, PreviewTextureFormat.Depth32Float, MemoryMarshal.AsBytes(depth.AsSpan()));
+            }
+            else
+            {
+                var depthBytes = _device.ReadPixels(depthTarget, width, height, PreviewTextureFormat.Depth32Float);
+                depth = MemoryMarshal.Cast<byte, float>(depthBytes).ToArray();
+            }
+
+            // Convert reversed-Z GPU depth (near=1, far=0) back to standard [0..1] OpenGL depth (near=0, far=1)
+            // so OpenGL GL_LEQUAL compositing and existing depth consumers stay 100% compatible.
+            for (int i = 0; i < depth.Length; i++)
+            {
+                float rev = depth[i];
+                depth[i] = float.IsFinite(rev) ? Math.Clamp(1f - rev, 0f, 1f) : 1f;
+            }
+
+            return depth;
         }
 
         private static void PopulateFrameValues(
             Dictionary<string, NumericsVector4> values,
             ShaderPreviewScene scene,
+            bool isLinear,
             int width,
             int height,
-            NumericsMatrix4x4 projection)
+            float near,
+            float far,
+            Scene3DEffectiveLighting? sceneLighting)
         {
-            float near = MathF.Abs(projection.M33) > 1e-6f ? projection.M43 / projection.M33 : ShaderPreviewCamera.Near;
-            float far = MathF.Abs(projection.M33 + 1f) > 1e-6f ? projection.M43 / (projection.M33 + 1f) : ShaderPreviewCamera.Far;
-            if (!float.IsFinite(near) || near <= 0f)
-            {
-                near = ShaderPreviewCamera.Near;
-            }
-
-            if (!float.IsFinite(far) || far <= near)
-            {
-                far = near * 1000f;
-            }
-
             var screen = new NumericsVector4(width, height, 1f + 1f / width, 1f + 1f / height);
             values["_ScreenParams"] = screen;
             values["_ScaledScreenParams"] = screen;
             values["_ScreenSize"] = new NumericsVector4(width, height, 1f / width, 1f / height);
-            values["_ProjectionParams"] = new NumericsVector4(1f, near, far, 1f / far);
-            values["_ZBufferParams"] = ShaderPreviewService.DepthParameters(near, far);
+            values["_ProjectionParams"] = new NumericsVector4(-1f, near, far, 1f / far);
+            values["_ZBufferParams"] = ReversedDepthParameters(near, far);
             foreach (string name in scene.CameraTextures)
             {
                 values[name + "_TexelSize"] = new NumericsVector4(1f / width, 1f / height, width, height);
                 values[name + "_ST"] = new NumericsVector4(1f, 1f, 0f, 0f);
             }
+
+            if (sceneLighting != null)
+            {
+                ApplyDynamicLightingValues(values, sceneLighting, isLinear);
+            }
+            else
+            {
+                for (int i = 0; i < DynamicLightingKeys.Length; i++)
+                {
+                    values.Remove(DynamicLightingKeys[i]);
+                }
+            }
         }
+
+        private static void ApplyDynamicLightingValues(
+            Dictionary<string, NumericsVector4> values,
+            Scene3DEffectiveLighting lighting,
+            bool isLinear)
+        {
+            // Mirror X from right-handed OpenGL light directions into Unity left-handed world space.
+            var keyDirUnity = NormalizeDirectionOrDefault(
+                new NumericsVector3(-lighting.KeyLightDirection.X, lighting.KeyLightDirection.Y, lighting.KeyLightDirection.Z),
+                NumericsVector3.Normalize(new NumericsVector3(-0.50f, 0.78f, 0.38f)));
+            var fillDirUnity = NormalizeDirectionOrDefault(
+                new NumericsVector3(-lighting.FillLightDirection.X, lighting.FillLightDirection.Y, lighting.FillLightDirection.Z),
+                NumericsVector3.Normalize(new NumericsVector3(0.62f, 0.45f, -0.58f)));
+
+            // Studio key light (2.25) is calibrated for OpenGL PBR's 1/PI Lambert term; scale to match Unity's
+            // direct radiance convention while preserving Scene Lights' native Unity intensity 1:1.
+            float keyScale = lighting.UsingSceneLights ? 1f : 0.55f;
+            var mainLightColor = SanitizeColor(lighting.KeyLightColor * keyScale, maxChannel: 4f);
+            var fillColor = SanitizeColor(lighting.FillLightColor * 0.55f, maxChannel: 2f);
+            var ambient = SanitizeColor(lighting.AmbientColor, maxChannel: 2f);
+
+            // Build non-negative hemisphere L1 SH (sky top vs warm ground bounce + directional fill wrap).
+            var skyLinear = ambient * new NumericsVector3(1.05f, 1.15f, 1.32f);
+            var groundLinear = ambient * new NumericsVector3(0.55f, 0.52f, 0.48f);
+            var equatorLinear = (skyLinear + groundLinear) * 0.5f;
+            var shL0 = equatorLinear;
+            var shL1Y = (skyLinear - groundLinear) * 0.5f;
+            var fillSh = fillColor * 0.18f;
+
+            values["_MainLightPosition"] = new NumericsVector4(keyDirUnity, 0f);
+            values["_MainLightColor"] = new NumericsVector4(mainLightColor, 1f);
+            values["_WorldSpaceLightPos0"] = new NumericsVector4(keyDirUnity, 0f);
+            values["_LightColor0"] = new NumericsVector4(mainLightColor, 1f);
+
+            values["unity_SHAr"] = new NumericsVector4(fillDirUnity.X * fillSh.X, shL1Y.X + fillDirUnity.Y * fillSh.X, fillDirUnity.Z * fillSh.X, shL0.X + fillSh.X);
+            values["unity_SHAg"] = new NumericsVector4(fillDirUnity.X * fillSh.Y, shL1Y.Y + fillDirUnity.Y * fillSh.Y, fillDirUnity.Z * fillSh.Y, shL0.Y + fillSh.Y);
+            values["unity_SHAb"] = new NumericsVector4(fillDirUnity.X * fillSh.Z, shL1Y.Z + fillDirUnity.Y * fillSh.Z, fillDirUnity.Z * fillSh.Z, shL0.Z + fillSh.Z);
+            values["unity_SHBr"] = NumericsVector4.Zero;
+            values["unity_SHBg"] = NumericsVector4.Zero;
+            values["unity_SHBb"] = NumericsVector4.Zero;
+            values["unity_SHC"] = NumericsVector4.Zero;
+
+            var skyUniform = isLinear ? skyLinear : ToSrgbVector(skyLinear);
+            var equatorUniform = isLinear ? equatorLinear : ToSrgbVector(equatorLinear);
+            var groundUniform = isLinear ? groundLinear : ToSrgbVector(groundLinear);
+
+            values["unity_AmbientSky"] = new NumericsVector4(skyUniform, 1f);
+            values["unity_AmbientEquator"] = new NumericsVector4(equatorUniform, 1f);
+            values["unity_AmbientGround"] = new NumericsVector4(groundUniform, 1f);
+            values["glstate_lightmodel_ambient"] = new NumericsVector4(equatorUniform, 1f);
+            values["UNITY_LIGHTMODEL_AMBIENT"] = new NumericsVector4(equatorUniform, 1f);
+            values["_GlossyEnvironmentColor"] = new NumericsVector4(equatorLinear, 1f);
+            values["glossyEnvironmentColor"] = new NumericsVector4(equatorLinear, 1f);
+            values["unity_IndirectSpecColor"] = new NumericsVector4(equatorLinear, 1f);
+        }
+
+        private static NumericsVector3 NormalizeDirectionOrDefault(NumericsVector3 dir, NumericsVector3 fallback)
+        {
+            float lenSq = dir.LengthSquared();
+            if (!float.IsFinite(lenSq) || lenSq <= 1e-8f)
+            {
+                return fallback;
+            }
+            return dir / MathF.Sqrt(lenSq);
+        }
+
+        private static NumericsVector3 SanitizeColor(NumericsVector3 color, float maxChannel) => new(
+            float.IsFinite(color.X) ? Math.Clamp(color.X, 0f, maxChannel) : 0f,
+            float.IsFinite(color.Y) ? Math.Clamp(color.Y, 0f, maxChannel) : 0f,
+            float.IsFinite(color.Z) ? Math.Clamp(color.Z, 0f, maxChannel) : 0f);
+
+        private static NumericsVector3 ToSrgbVector(NumericsVector3 linear) => new(
+            LinearToSrgbChannel(linear.X),
+            LinearToSrgbChannel(linear.Y),
+            LinearToSrgbChannel(linear.Z));
 
         private static void EnsureMaterialFrameValues(
             SceneMaterial material,
             int width,
             int height,
-            NumericsMatrix4x4 projection,
-            long frameId)
+            float near,
+            float far,
+            long frameId,
+            Scene3DEffectiveLighting? sceneLighting)
         {
             if (material.LastFrameValuesId == frameId)
             {
@@ -1064,13 +1776,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             material.LastFrameValuesId = frameId;
-            PopulateFrameValues(material.FrameValues, material.Scene, width, height, projection);
+            PopulateFrameValues(material.FrameValues, material.Scene, material.IsLinear, width, height, near, far, sceneLighting);
             for (int i = 0; i < material.Passes.Length; i++)
             {
                 var compiledPass = material.Passes[i];
                 if (compiledPass.OwnValuesTarget is { } ownTarget)
                 {
-                    PopulateFrameValues(ownTarget, material.Scene, width, height, projection);
+                    PopulateFrameValues(ownTarget, material.Scene, material.IsLinear, width, height, near, far, sceneLighting);
                     if (compiledPass.Operation.Values is { Count: > 0 } ownValues)
                     {
                         foreach (var (vName, vVal) in ownValues)
@@ -1093,12 +1805,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             NumericsVector3 eye,
             int width,
             int height,
+            float near,
+            float far,
             float time,
             long frameId,
-            bool transparentPass)
+            bool transparentPass,
+            Scene3DEffectiveLighting? sceneLighting)
         {
             var pass = compiledPass.Operation.Pass;
-            var pipeline = transparentPass ? GetTransparentPipeline(pass, compiledPass.Gpu) : compiledPass.Gpu.Pipeline;
+            bool frontCounterClockwise = !matrixCache.IsMirrored;
+            var pipeline = transparentPass
+                ? GetTransparentPipeline(pass, compiledPass.Gpu, frontCounterClockwise)
+                : GetOpaquePipeline(pass, compiledPass.Gpu, frontCounterClockwise);
             byte stencilRef = pass.State.Stencil?.Reference ?? 0;
 
             if (!bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef)
@@ -1128,7 +1846,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 if (compiledPass.AnyNeedsFrameRefresh)
                 {
-                    EnsureMaterialFrameValues(material, width, height, projection, frameId);
+                    EnsureMaterialFrameValues(material, width, height, near, far, frameId, sceneLighting);
                 }
 
                 BindCompiledStageResources(material, compiledPass, compiledPass.Vertex, ShaderPreviewProgramKind.Vertex,
@@ -1151,24 +1869,45 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawIndexed(mesh.Count);
         }
 
-        private GpuGraphicsPipelineHandle GetTransparentPipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu)
+        private GpuGraphicsPipelineHandle GetOpaquePipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu, bool frontCounterClockwise)
         {
-            if (_transparentPipelines.TryGetValue(pass, out var cached))
+            if (frontCounterClockwise)
+            {
+                return gpu.Pipeline;
+            }
+
+            if (_mirroredOpaquePipelines.TryGetValue(pass, out var cached))
+            {
+                return cached;
+            }
+
+            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, pass.State, gpu.VertexAttributes,
+                depthOnly: false, frontCounterClockwise: false);
+            _mirroredOpaquePipelines.Add(pass, pipeline);
+            return pipeline;
+        }
+
+        private GpuGraphicsPipelineHandle GetTransparentPipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu, bool frontCounterClockwise)
+        {
+            var cache = frontCounterClockwise ? _transparentPipelines : _mirroredTransparentPipelines;
+            if (cache.TryGetValue(pass, out var cached))
             {
                 return cached;
             }
 
             var adjusted = AdjustTransparentOverlayBlend(pass.State);
-            var pipeline = adjusted == pass.State
+            var pipeline = frontCounterClockwise && adjusted == pass.State
                 ? gpu.Pipeline
-                : GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, adjusted, gpu.VertexAttributes, depthOnly: false);
-            _transparentPipelines.Add(pass, pipeline);
+                : GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, adjusted, gpu.VertexAttributes,
+                    depthOnly: false, frontCounterClockwise: frontCounterClockwise);
+            cache.Add(pass, pipeline);
             return pipeline;
         }
 
-        private GpuGraphicsPipelineHandle GetDepthOnlyPipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu)
+        private GpuGraphicsPipelineHandle GetDepthOnlyPipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu, bool frontCounterClockwise)
         {
-            if (_depthOnlyPipelines.TryGetValue(pass, out var cached))
+            var cache = frontCounterClockwise ? _depthOnlyPipelines : _mirroredDepthOnlyPipelines;
+            if (cache.TryGetValue(pass, out var cached))
             {
                 return cached;
             }
@@ -1182,8 +1921,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 OffsetFactor = pass.State.OffsetFactor,
                 OffsetUnits = pass.State.OffsetUnits
             };
-            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, fragment: null, depthState, gpu.VertexAttributes, depthOnly: true);
-            _depthOnlyPipelines.Add(pass, pipeline);
+            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, fragment: null, depthState, gpu.VertexAttributes,
+                depthOnly: true, frontCounterClockwise: frontCounterClockwise);
+            cache.Add(pass, pipeline);
             return pipeline;
         }
 
@@ -1298,23 +2038,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var dest = cb.ScratchData!.AsSpan();
                 cb.BaseData!.AsSpan().CopyTo(dest);
 
-                var slots = cb.PerDrawMatrices!;
-                for (int s = 0; s < slots.Length; s++)
+                if (cb.PerDrawMatrices is { Length: > 0 } matrixSlots)
                 {
-                    var slot = slots[s];
-                    NumericsMatrix4x4 matrix = ResolvePerDrawMatrix(slot.Kind, ref cache, view, projection);
-                    if (slot.Rows == 4 && slot.Columns == 4)
+                    for (int s = 0; s < matrixSlots.Length; s++)
                     {
-                        MemoryMarshal.Write(dest[slot.Offset..], in matrix);
-                    }
-                    else
-                    {
-                        var matrixBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in matrix, 1));
-                        int rowBytes = slot.Columns * sizeof(float);
-                        for (int r = 0; r < slot.Rows; r++)
+                        var slot = matrixSlots[s];
+                        NumericsMatrix4x4 matrix = ResolvePerDrawMatrix(slot.Kind, ref cache, view, projection);
+                        if (slot.Rows == 4 && slot.Columns == 4)
                         {
-                            matrixBytes.Slice(r * 16, rowBytes).CopyTo(dest.Slice(slot.Offset + r * 16, rowBytes));
+                            MemoryMarshal.Write(dest[slot.Offset..], in matrix);
                         }
+                        else
+                        {
+                            var matrixBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in matrix, 1));
+                            int rowBytes = slot.Columns * sizeof(float);
+                            for (int r = 0; r < slot.Rows; r++)
+                            {
+                                matrixBytes.Slice(r * 16, rowBytes).CopyTo(dest.Slice(slot.Offset + r * 16, rowBytes));
+                            }
+                        }
+                    }
+                }
+
+                if (cb.PerDrawVectors is { Length: > 0 } vectorSlots)
+                {
+                    for (int s = 0; s < vectorSlots.Length; s++)
+                    {
+                        var slot = vectorSlots[s];
+                        var vec = slot.Kind switch
+                        {
+                            PerDrawVectorKind.WorldTransformParams => new NumericsVector4(0f, 0f, 0f, cache.IsMirrored ? -1f : 1f),
+                            _ => NumericsVector4.Zero
+                        };
+                        int byteLength = slot.Columns * sizeof(float);
+                        var vecBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(in vec, 1));
+                        vecBytes[..byteLength].CopyTo(dest.Slice(slot.Offset, byteLength));
                     }
                 }
 
@@ -1409,6 +2167,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var buffer = stage.Buffers[i];
                 int alignedSize = (buffer.Size + 15) & ~15;
                 List<PerDrawMatrixSlot>? matrixSlots = null;
+                List<PerDrawVectorSlot>? vectorSlots = null;
                 bool needsFrameRefresh = false;
                 bool needsInverseWorld = false;
                 bool needsModelView = false;
@@ -1429,6 +2188,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         needsModelView |= matrixKind is PerDrawMatrixKind.ModelView or PerDrawMatrixKind.ModelViewProjection or PerDrawMatrixKind.InverseTransposeModelView;
                         needsItmv |= matrixKind == PerDrawMatrixKind.InverseTransposeModelView;
                     }
+                    else if (TryClassifyPerDrawVector(param, alignedSize, out var vectorKind))
+                    {
+                        vectorSlots ??= [];
+                        vectorSlots.Add(new PerDrawVectorSlot(param.Offset, (byte)param.Columns, vectorKind));
+                    }
                     else if (IsFrameDependentParameter(param, scene, draw))
                     {
                         needsFrameRefresh = true;
@@ -1436,7 +2200,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 CompiledConstantBuffer compiled;
-                if (matrixSlots is { Count: > 0 })
+                if (matrixSlots is { Count: > 0 } || vectorSlots is { Count: > 0 })
                 {
                     var baseData = new byte[alignedSize];
                     var scratchData = new byte[alignedSize];
@@ -1471,7 +2235,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         gpuBuf,
                         baseData,
                         scratchData,
-                        matrixSlots.ToArray(),
+                        matrixSlots?.ToArray(),
+                        vectorSlots?.ToArray(),
                         needsInverseWorld,
                         needsModelView,
                         needsItmv);
@@ -1491,6 +2256,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         baseData: null,
                         scratchData,
                         perDrawMatrices: null,
+                        perDrawVectors: null,
                         needsInverseWorld: false,
                         needsModelView: false,
                         needsInverseTransposeModelView: false);
@@ -1524,6 +2290,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         baseData: null,
                         scratchData: null,
                         perDrawMatrices: null,
+                        perDrawVectors: null,
                         needsInverseWorld: false,
                         needsModelView: false,
                         needsInverseTransposeModelView: false);
@@ -1691,6 +2458,32 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private static bool TryClassifyPerDrawVector(
+            ShaderPreviewParameter param,
+            int alignedBufferSize,
+            out PerDrawVectorKind kind)
+        {
+            kind = default;
+            if (param.IsMatrix || param.ArraySize != 1 || param.Type is not (0 or 3) || param.Rows != 1 || param.Columns is < 1 or > 4)
+            {
+                return false;
+            }
+
+            int byteLength = param.Columns * sizeof(float);
+            if (param.Offset < 0 || param.Offset > alignedBufferSize - byteLength)
+            {
+                return false;
+            }
+
+            if (param.Name == "unity_WorldTransformParams")
+            {
+                kind = PerDrawVectorKind.WorldTransformParams;
+                return true;
+            }
+
+            return false;
+        }
+
         private static bool IsFrameDependentParameter(ShaderPreviewParameter param, ShaderPreviewScene scene, ShaderPreviewDraw draw)
         {
             string name = param.Name;
@@ -1716,6 +2509,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "_ScreenSize"
                 or "_ProjectionParams"
                 or "_ZBufferParams"
+                or "_MainLightPosition"
+                or "_MainLightColor"
+                or "_WorldSpaceLightPos0"
+                or "_LightColor0"
+                or "unity_SHAr"
+                or "unity_SHAg"
+                or "unity_SHAb"
+                or "unity_SHBr"
+                or "unity_SHBg"
+                or "unity_SHBb"
+                or "unity_SHC"
+                or "unity_AmbientSky"
+                or "unity_AmbientEquator"
+                or "unity_AmbientGround"
+                or "glstate_lightmodel_ambient"
+                or "UNITY_LIGHTMODEL_AMBIENT"
+                or "_GlossyEnvironmentColor"
+                or "glossyEnvironmentColor"
+                or "unity_IndirectSpecColor"
                 or "_Time"
                 or "_TimeParameters"
                 or "_LastTimeParameters"
@@ -1932,7 +2744,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var attributes = ShaderPreviewRenderer.ExtractVertexAttributes(pass.Vertex.Bytecode, usesSecondaryUv: true, uiElements: false);
-            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, pass.State, attributes, depthOnly: false);
+            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, pass.State, attributes, depthOnly: false, frontCounterClockwise: true);
             var vertexDecls = ExtractStructuredBufferStrides(pass.Vertex.Bytecode);
             var fragmentDecls = ExtractStructuredBufferStrides(pass.Fragment.Bytecode);
             gpu = new SceneGpuPass(pipeline, attributes, ShaderPreviewRenderer.FindUnusedVertexTransform(pass), vertexDecls, fragmentDecls);
@@ -1945,13 +2757,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ShaderPreviewStage? fragment,
             ShaderPreviewState state,
             PreviewVertexAttribute[] attributes,
-            bool depthOnly)
+            bool depthOnly,
+            bool frontCounterClockwise = true)
         {
+            var reversedState = AdaptStateForReversedZ(state);
             var key = new PipelineCacheKey(
-                state,
+                reversedState,
                 BytecodeDigest.Compute(vertex.Bytecode),
                 depthOnly ? default : BytecodeDigest.Compute(fragment?.Bytecode),
-                depthOnly);
+                depthOnly,
+                frontCounterClockwise);
             if (_pipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -1960,10 +2775,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: vertex,
                 Fragment: depthOnly ? null : fragment,
-                State: state,
+                State: reversedState,
                 VertexAttributes: attributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
-                DepthOnly: depthOnly));
+                DepthOnly: depthOnly,
+                FrontCounterClockwise: frontCounterClockwise));
             _pipelines.Add(key, pipeline);
             return pipeline;
         }
@@ -1990,17 +2806,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _targetHeight = height;
             _linearTargets = _linearMaterials;
 
+            bool isD3D11 = _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            bool useHdrTarget = _linearTargets && isD3D11;
+            var colorFormat = useHdrTarget ? PreviewTextureFormat.Rgba16Float : PreviewTextureFormat.Rgba8Unorm;
+            bool colorSrgb = _linearTargets && !useHdrTarget;
+
             _target = TrackTexture(_device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
-                Format: PreviewTextureFormat.Rgba8Unorm,
+                Format: colorFormat,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource,
-                Srgb: _linearTargets)));
+                Srgb: colorSrgb)));
             _depthTexture = TrackTexture(_device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
                 Format: PreviewTextureFormat.Depth32Float,
-                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource)));
+                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource,
+                IncludeStencil: isD3D11)));
             _transparentDepthTexture = TrackTexture(_device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
@@ -2010,16 +2832,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var opaque = TrackTexture(_device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
-                Format: PreviewTextureFormat.Rgba8Unorm,
+                Format: colorFormat,
                 Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
-                Srgb: _linearTargets)));
+                Srgb: colorSrgb)));
             _opaqueCopy = new ShaderPreviewRenderer.GpuTexture(opaque, TrackSampler(_device.CreateSampler(new PreviewSamplerDesc(1, 1, 1, 0))));
 
             var depthCopy = TrackTexture(_device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
                 Height: height,
                 Format: PreviewTextureFormat.Depth32Float,
-                Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination)));
+                Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
+                IncludeStencil: isD3D11)));
             _depthCopy = new ShaderPreviewRenderer.GpuTexture(depthCopy, TrackSampler(_device.CreateSampler(new PreviewSamplerDesc(0, 1, 1, 0))));
 
             GpuTextureHandle TrackTexture(GpuTextureHandle handle)
@@ -2033,6 +2856,247 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _targetSamplers.Add(handle);
                 return handle;
             }
+        }
+
+        private void EnsureSkyBackdropResources()
+        {
+            if (_skyInitialized)
+            {
+                return;
+            }
+
+            var (vsBytes, psBytes) = SkyBackdropBytecode.Value;
+            var vsStage = new ShaderPreviewStage(vsBytes, [], []);
+            var psStage = new ShaderPreviewStage(psBytes, [], []);
+            var state = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false,
+                Blend = false
+            };
+            PreviewVertexAttribute[] attributes =
+            [
+                new("POSITION", 0, 0, 4),
+                new("TEXCOORD", 0, 64, 4)
+            ];
+
+            _skyPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: vsStage,
+                Fragment: psStage,
+                State: state,
+                VertexAttributes: attributes,
+                VertexStride: ShaderPreviewRenderer.VertexStride));
+
+            ShaderPreviewRenderer.Vertex[] vertices =
+            [
+                new(new(-1f, -1f, 0f, 1f), NumericsVector4.UnitZ, NumericsVector4.UnitX, NumericsVector4.One, new(-1f, -1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX),
+                new(new(3f, -1f, 0f, 1f), NumericsVector4.UnitZ, NumericsVector4.UnitX, NumericsVector4.One, new(3f, -1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX),
+                new(new(-1f, 3f, 0f, 1f), NumericsVector4.UnitZ, NumericsVector4.UnitX, NumericsVector4.One, new(-1f, 3f, 0f, 0f), BlendWeights: NumericsVector4.UnitX)
+            ];
+            uint[] indices = [0, 1, 2];
+            _skyVertexBuffer = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex);
+            _skyIndexBuffer = _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index);
+            _skyConstantBuffer = _device.CreateBuffer<NumericsVector4>(stackalloc NumericsVector4[5], PreviewBufferKind.Constant, mutable: true);
+            _skyInitialized = true;
+        }
+
+        private void DrawSkyBackdrop(
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            int width,
+            int height,
+            Scene3DEffectiveLighting? sceneLighting,
+            bool linearOutput)
+        {
+            EnsureSkyBackdropResources();
+
+            float invM11 = MathF.Abs(projection.M11) > 1e-5f ? 1f / projection.M11 : 1f;
+            float invM22 = MathF.Abs(projection.M22) > 1e-5f ? 1f / projection.M22 : 1f;
+
+            // Calibrate sky-horizon-ground backdrop radiance to match scene/studio lighting cohesively.
+            var ambientTint = sceneLighting != null
+                ? SanitizeColor(sceneLighting.AmbientColor, maxChannel: 1.5f)
+                : new NumericsVector3(0.34f, 0.38f, 0.44f);
+            float ambientScale = Math.Clamp((ambientTint.X + ambientTint.Y + ambientTint.Z) / 1.16f, 0.55f, 1.45f);
+            var zenith = new NumericsVector3(0.14f, 0.30f, 0.62f) * ambientScale;
+            var horizon = new NumericsVector3(0.48f, 0.58f, 0.72f) * ambientScale;
+            var ground = new NumericsVector3(0.14f, 0.16f, 0.19f) * ambientScale;
+
+            if (!linearOutput)
+            {
+                zenith = ToSrgbVector(new NumericsVector3(AcesToneMap(zenith.X), AcesToneMap(zenith.Y), AcesToneMap(zenith.Z)));
+                horizon = ToSrgbVector(new NumericsVector3(AcesToneMap(horizon.X), AcesToneMap(horizon.Y), AcesToneMap(horizon.Z)));
+                ground = ToSrgbVector(new NumericsVector3(AcesToneMap(ground.X), AcesToneMap(ground.Y), AcesToneMap(ground.Z)));
+            }
+
+            Span<NumericsVector4> cb = stackalloc NumericsVector4[5];
+            cb[0] = new NumericsVector4(invM11, invM22, 0f, 0f);
+            cb[1] = new NumericsVector4(view.M21, view.M22, view.M23, 0f);
+            cb[2] = new NumericsVector4(horizon, 1f);
+            cb[3] = new NumericsVector4(zenith - horizon, 0f);
+            cb[4] = new NumericsVector4(ground - horizon, 0f);
+
+            _device.UpdateBuffer<NumericsVector4>(_skyConstantBuffer, cb);
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: _skyPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: width,
+                ViewportHeight: height));
+            _device.SetGeometry(_skyVertexBuffer, _skyIndexBuffer, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _skyConstantBuffer);
+            _device.DrawVertices(3);
+        }
+
+        private static (byte[] Vertex, byte[] Pixel) BuildSkyBackdropDxbc()
+        {
+            byte[] vsIsgn = BuildSkySignatureChunk([("POSITION", 0, 0, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+            byte[] vsOsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+            uint[] vsWords =
+            [
+                ((uint)ShaderPreviewProgramKind.Vertex << 16) | 0x0040u, 0u,
+                (3u << 24) | 95u, EncodeDst(1, 0xF), 0u,
+                (3u << 24) | 95u, EncodeDst(1, 0xF), 1u,
+                (4u << 24) | 103u, EncodeDst(2, 0xF), 0u, 1u,
+                (3u << 24) | 101u, EncodeDst(2, 0xF), 1u,
+                (5u << 24) | 54u, EncodeDst(2, 0xF), 0u, EncodeSrc(1, 0xE4), 0u,
+                (5u << 24) | 54u, EncodeDst(2, 0xF), 1u, EncodeSrc(1, 0xE4), 1u,
+                (1u << 24) | 62u
+            ];
+            vsWords[1] = (uint)vsWords.Length;
+            byte[] vs = PackSkyDxbc([("ISGN", vsIsgn), ("OSGN", vsOsgn), ("SHDR", ToBytes(vsWords))]);
+
+            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
+            uint zeroF = 0u;
+            uint oneF = BitConverter.SingleToUInt32Bits(1.0f);
+            uint negOneF = BitConverter.SingleToUInt32Bits(-1.0f);
+            uint skyScaleF = BitConverter.SingleToUInt32Bits(1.6f);
+            uint gndScaleF = BitConverter.SingleToUInt32Bits(-2.2f);
+            const uint satBit = 1u << 13;
+
+            uint[] psWords =
+            [
+                ((uint)ShaderPreviewProgramKind.Pixel << 16) | 0x0040u, 0u,
+                // dcl_constantbuffer cb0[5], immediateIndexed
+                (4u << 24) | 89u, (2u << 20) | (8u << 12), 0u, 5u,
+                // dcl_input_ps linear v1.xy
+                (3u << 24) | (2u << 11) | 98u, EncodeDst(1, 0x3), 1u,
+                // dcl_output o0.xyzw
+                (3u << 24) | 101u, EncodeDst(2, 0xF), 0u,
+                // dcl_temps 4
+                (2u << 24) | 104u, 4u,
+                // mul r0.xy, v1.xyxx, cb0[0].xyxx
+                (8u << 24) | 56u, EncodeDst(0, 0x3), 0u, EncodeSrc(1, 0x04), 1u, EncodeCbSrc(0x04), 0u, 0u,
+                // mov r0.z, l(-1.0)
+                (5u << 24) | 54u, EncodeDst(0, 0x4), 0u, (1u << 0) | (4u << 12), negOneF,
+                // dp3 r1.x, r0.xyzx, r0.xyzx
+                (7u << 24) | 16u, EncodeDst(0, 0x1), 1u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 0u,
+                // rsq r1.x, r1.xxxx
+                (5u << 24) | 68u, EncodeDst(0, 0x1), 1u, EncodeSrc(0, 0x00), 1u,
+                // dp3 r1.y, r0.xyzx, cb0[1].xyzx
+                (8u << 24) | 16u, EncodeDst(0, 0x2), 1u, EncodeSrc(0, 0x24), 0u, EncodeCbSrc(0x24), 0u, 1u,
+                // mul r1.y, r1.yyyy, r1.xxxx
+                (7u << 24) | 56u, EncodeDst(0, 0x2), 1u, EncodeSrc(0, 0x55), 1u, EncodeSrc(0, 0x00), 1u,
+                // mul_sat r1.z, r1.yyyy, l(1.6)
+                (7u << 24) | satBit | 56u, EncodeDst(0, 0x4), 1u, EncodeSrc(0, 0x55), 1u, (1u << 0) | (4u << 12), skyScaleF,
+                // mul_sat r1.w, r1.yyyy, l(-2.2)
+                (7u << 24) | satBit | 56u, EncodeDst(0, 0x8), 1u, EncodeSrc(0, 0x55), 1u, (1u << 0) | (4u << 12), gndScaleF,
+                // mad r2.xyz, r1.zzzz, cb0[3].xyzx, cb0[2].xyzx
+                (11u << 24) | 50u, EncodeDst(0, 0x7), 2u, EncodeSrc(0, 0xAA), 1u, EncodeCbSrc(0x24), 0u, 3u, EncodeCbSrc(0x24), 0u, 2u,
+                // mad r3.xyz, r1.wwww, cb0[4].xyzx, cb0[2].xyzx
+                (11u << 24) | 50u, EncodeDst(0, 0x7), 3u, EncodeSrc(0, 0xFF), 1u, EncodeCbSrc(0x24), 0u, 4u, EncodeCbSrc(0x24), 0u, 2u,
+                // ge r0.x, r1.yyyy, l(0.0)
+                (7u << 24) | 29u, EncodeDst(0, 0x1), 0u, EncodeSrc(0, 0x55), 1u, (1u << 0) | (4u << 12), zeroF,
+                // movc o0.xyz, r0.xxxx, r2.xyzx, r3.xyzx
+                (9u << 24) | 55u, EncodeDst(2, 0x7), 0u, EncodeSrc(0, 0x00), 0u, EncodeSrc(0, 0x24), 2u, EncodeSrc(0, 0x24), 3u,
+                // mov o0.w, l(1.0)
+                (5u << 24) | 54u, EncodeDst(2, 0x8), 0u, (1u << 0) | (4u << 12), oneF,
+                // ret
+                (1u << 24) | 62u
+            ];
+            psWords[1] = (uint)psWords.Length;
+            byte[] ps = PackSkyDxbc([("ISGN", psIsgn), ("OSGN", psOsgn), ("SHDR", ToBytes(psWords))]);
+
+            return (vs, ps);
+
+            static uint EncodeDst(uint regType, uint writeMask) =>
+                (1u << 20) | (regType << 12) | (writeMask << 4) | 2u;
+
+            static uint EncodeSrc(uint regType, uint swizzle) =>
+                (1u << 20) | (regType << 12) | (swizzle << 4) | (1u << 2) | 2u;
+
+            static uint EncodeCbSrc(uint swizzle) =>
+                (2u << 20) | (8u << 12) | (swizzle << 4) | (1u << 2) | 2u;
+
+            static byte[] ToBytes(uint[] words)
+            {
+                var bytes = new byte[words.Length * 4];
+                for (int i = 0; i < words.Length; i++)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4), words[i]);
+                }
+                return bytes;
+            }
+        }
+
+        private static byte[] BuildSkySignatureChunk((string Semantic, uint Index, uint SysVal, uint CompType, uint Reg, byte Mask)[] entries)
+        {
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
+            bw.Write((uint)entries.Length);
+            bw.Write(8u);
+            int stringBase = 8 + entries.Length * 24;
+            var strings = new List<byte>();
+            var offsets = new uint[entries.Length];
+            for (int i = 0; i < entries.Length; i++)
+            {
+                offsets[i] = (uint)(stringBase + strings.Count);
+                strings.AddRange(Encoding.ASCII.GetBytes(entries[i].Semantic));
+                strings.Add(0);
+            }
+            for (int i = 0; i < entries.Length; i++)
+            {
+                bw.Write(offsets[i]);
+                bw.Write(entries[i].Index);
+                bw.Write(entries[i].SysVal);
+                bw.Write(entries[i].CompType);
+                bw.Write(entries[i].Reg);
+                bw.Write(entries[i].Mask);
+                bw.Write(entries[i].Mask);
+                bw.Write((ushort)0);
+            }
+            bw.Write(strings.ToArray());
+            while (ms.Length % 4 != 0)
+            {
+                bw.Write((byte)0);
+            }
+            return ms.ToArray();
+        }
+
+        private static byte[] PackSkyDxbc((string FourCc, byte[] Data)[] chunks)
+        {
+            int headerSize = 32 + chunks.Length * 4;
+            int totalSize = headerSize + chunks.Sum(c => 8 + c.Data.Length);
+            var bytes = new byte[totalSize];
+            Encoding.ASCII.GetBytes("DXBC", bytes.AsSpan(0, 4));
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(24), (uint)totalSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(28), (uint)chunks.Length);
+            int offset = headerSize;
+            for (int i = 0; i < chunks.Length; i++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(32 + i * 4), (uint)offset);
+                Encoding.ASCII.GetBytes(chunks[i].FourCc, bytes.AsSpan(offset, 4));
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(offset + 4), (uint)chunks[i].Data.Length);
+                chunks[i].Data.CopyTo(bytes.AsSpan(offset + 8));
+                offset += 8 + chunks[i].Data.Length;
+            }
+            UrpRenderPipelineProvider.ComputeDxbcChecksum(bytes, bytes.AsSpan(4, 16));
+            return bytes;
         }
 
         private void ReleaseBuffer(GpuBufferHandle handle)
@@ -2071,6 +3135,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 using (_device.EnterContextScope())
                 {
+                    ReleaseBuffer(_skyVertexBuffer);
+                    ReleaseBuffer(_skyIndexBuffer);
+                    ReleaseBuffer(_skyConstantBuffer);
                     foreach (var gpu in _sharedTextures.Values)
                     {
                         ReleaseTexture(gpu.Image);
@@ -2118,8 +3185,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _meshes.Clear();
                 _passes.Clear();
                 _pipelines.Clear();
+                _mirroredOpaquePipelines.Clear();
                 _transparentPipelines.Clear();
+                _mirroredTransparentPipelines.Clear();
                 _depthOnlyPipelines.Clear();
+                _mirroredDepthOnlyPipelines.Clear();
                 _inlineSamplers.Clear();
                 _namedStructuredBuffers.Clear();
                 _defaultStructuredBuffers.Clear();
@@ -2127,9 +3197,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _targetSamplers.Clear();
                 _visibleScratch.Clear();
                 _opaqueScratch.Clear();
+                _opaqueLinearScratch.Clear();
+                _opaqueGammaScratch.Clear();
                 _transparentScratch.Clear();
                 _drawnTransparentsScratch.Clear();
+                _drawnUnblendedTransparentsScratch.Clear();
+                _drawnBlendedTransparentsScratch.Clear();
                 _warnedPassErrors.Clear();
+                _hdrReadbackScratch = null;
+                _skyInitialized = false;
                 _device.Dispose();
             }
         }

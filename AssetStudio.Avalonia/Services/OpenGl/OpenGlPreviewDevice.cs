@@ -1095,7 +1095,8 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.Disable(GlDispatchTable.GL_SCISSOR_TEST);
         _gl.Viewport(pass.ViewportX, pass.ViewportY, pass.ViewportWidth, pass.ViewportHeight);
         ApplyGraphicsState(pipeline.Desc.State, pipeline.Desc.ColorTargetBlends,
-            pipeline.Desc.Multisampled || pipeline.Desc.DepthBlitSamples > 1, pass.StencilReference);
+            pipeline.Desc.Multisampled || pipeline.Desc.DepthBlitSamples > 1, pass.StencilReference,
+            pipeline.Desc.FrontCounterClockwise);
 
         if (pass.AppendTarget.IsValid)
         {
@@ -1936,10 +1937,11 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     }
 
     private void ApplyGraphicsState(ShaderPreviewState state, IReadOnlyList<PreviewRenderTargetBlendDesc>? targetBlends,
-        bool multisample, byte stencilReference)
+        bool multisample, byte stencilReference, bool frontCounterClockwise = true)
     {
         // Y-negation in clip space reverses screen-space winding; flip FrontFace to GL_CW so FrontCounterClockwise=1 matches D3D11.
-        _gl.FrontFace(_profile.FlipClipY ? GlDispatchTable.GL_CW : GlDispatchTable.GL_CCW);
+        bool ccw = _profile.FlipClipY ? !frontCounterClockwise : frontCounterClockwise;
+        _gl.FrontFace(ccw ? GlDispatchTable.GL_CCW : GlDispatchTable.GL_CW);
 
         if (state.Cull == ShaderPreviewCull.Off)
         {

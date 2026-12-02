@@ -191,7 +191,8 @@ internal readonly record struct PreviewTextureDesc(
     int Depth = 1,
     int SampleCount = 1,
     bool Mutable = false,
-    bool Srgb = false);
+    bool Srgb = false,
+    bool IncludeStencil = false);
 
 internal readonly record struct PreviewTextureSubresource(
     int Offset,
@@ -246,7 +247,8 @@ internal sealed record PreviewGraphicsPipelineDesc(
     PreviewNativeShaderStage? NativeFragment = null,
     PreviewNativeShaderStage? NativeGeometry = null,
     PreviewNativeShaderStage? NativeHull = null,
-    PreviewNativeShaderStage? NativeDomain = null)
+    PreviewNativeShaderStage? NativeDomain = null,
+    bool FrontCounterClockwise = true)
 {
     internal int EffectiveColorTargetCount => DepthOnly
         ? 0

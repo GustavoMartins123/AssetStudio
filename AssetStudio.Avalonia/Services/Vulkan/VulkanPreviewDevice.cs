@@ -2125,7 +2125,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     ShaderPreviewCull.Front => VK_CULL_MODE_FRONT_BIT,
                     _ => VK_CULL_MODE_BACK_BIT
                 },
-                FrontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                FrontFace = pipeline.Desc.FrontCounterClockwise
+                    ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                    : VK_FRONT_FACE_CLOCKWISE,
                 DepthBiasEnable = (state.OffsetFactor != 0f || state.OffsetUnits != 0) ? VK_TRUE : VK_FALSE,
                 DepthBiasConstantFactor = state.OffsetUnits,
                 DepthBiasSlopeFactor = state.OffsetFactor,
