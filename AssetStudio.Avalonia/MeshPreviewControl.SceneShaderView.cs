@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.ViewModels;
 using OpenTK.Graphics.OpenGL;
 
 namespace AssetStudio.Avalonia
@@ -23,12 +24,15 @@ namespace AssetStudio.Avalonia
         IReadOnlySet<int>? LiveEditedItemIndices = null,
         IReadOnlyDictionary<int, Scene3DMeshGeometryPayload>? SessionMeshOverrides = null,
         IReadOnlyDictionary<int, Scene3DAnimatedMeshFrame>? AnimatedMeshes = null,
-        bool IsInteractiveQuality = false);
+        bool IsInteractiveQuality = false,
+        float? NearPlane = null,
+        float? FarPlane = null,
+        Scene3DEffectiveLighting? EffectiveLighting = null);
 
     public partial class MeshPreviewControl
     {
         public const int SceneCameraSettleDelayMs = 150;
-        internal const int SceneShaderMaxSettledLongEdge = 1920;
+        internal const int SceneShaderMaxSettledLongEdge = 2560;
         internal const float SceneShaderPoseAbsoluteEpsilon = 1e-5f;
         internal const float SceneShaderPoseRelativeEpsilon = 1e-6f;
 
@@ -246,7 +250,9 @@ void main()
             System.Numerics.Matrix4x4 View,
             System.Numerics.Matrix4x4 Projection,
             System.Numerics.Vector3 Eye,
-            System.Numerics.Matrix4x4 ViewProj);
+            System.Numerics.Matrix4x4 ViewProj,
+            float NearPlane,
+            float FarPlane);
 
         private Scene3DShaderCameraSnapshot? lastScene3DShaderCamera;
         private Scene3DShaderCameraSnapshot? lastCapturedScene3DShaderCamera;
@@ -287,6 +293,10 @@ void main()
         private int lastObservedAnimationMeshVersion;
         private Scene3DLiveTransformOverride[]? lastObservedLiveTransformOverrides;
         private Scene3DLiveTransformOverride[]? lastObservedAnimationTransformOverrides;
+        private int lastSyncedVmDisplayModeIndex;
+        private bool lastSyncedVmUseSceneLights = true;
+        private Scene3DDisplayMode lastObservedShaderDisplayMode = Scene3DDisplayMode.LitPbr;
+        private bool lastObservedShaderUseSceneLights = true;
         private long lastSceneCameraMoveTimestamp;
         private volatile bool isSceneCameraPointerDragging;
 
@@ -366,6 +376,36 @@ void main()
             Volatile.Write(ref lastSceneCameraMoveTimestamp, 0);
         }
 
+        internal static bool IsSceneShaderCompositeAllowed(Scene3DDisplayMode displayMode) =>
+            displayMode == Scene3DDisplayMode.LitPbr;
+
+        internal Scene3DDisplayMode ResolveCurrentScene3DDisplayMode()
+        {
+            var vm = activeSceneViewModel;
+            if (vm != null)
+            {
+                int vmModeIndex = Math.Clamp(vm.SelectedDisplayModeIndex, 0, (int)Scene3DDisplayMode.ShadingHeatmap);
+                if (vmModeIndex != lastSyncedVmDisplayModeIndex)
+                {
+                    lastSyncedVmDisplayModeIndex = vmModeIndex;
+                    _scene3DDisplayMode = (Scene3DDisplayMode)vmModeIndex;
+                }
+            }
+
+            return _scene3DDisplayMode;
+        }
+
+        internal bool ResolveCurrentScene3DUseSceneLights(Scene3DPreviewViewModel? vm)
+        {
+            if (vm != null && vm.UseSceneLights != lastSyncedVmUseSceneLights)
+            {
+                lastSyncedVmUseSceneLights = vm.UseSceneLights;
+                _scene3DUseSceneLights = vm.UseSceneLights;
+            }
+
+            return _scene3DUseSceneLights;
+        }
+
         private void SyncExternalSceneShaderDirtyState()
         {
             bool changed = false;
@@ -394,6 +434,20 @@ void main()
                     lastObservedAnimationTransformOverrides = activeSceneAnimationTransformOverrides;
                     changed = true;
                 }
+            }
+
+            var currentDisplayMode = ResolveCurrentScene3DDisplayMode();
+            if (currentDisplayMode != lastObservedShaderDisplayMode)
+            {
+                lastObservedShaderDisplayMode = currentDisplayMode;
+                changed = true;
+            }
+
+            bool currentUseSceneLights = ResolveCurrentScene3DUseSceneLights(activeSceneViewModel);
+            if (currentUseSceneLights != lastObservedShaderUseSceneLights)
+            {
+                lastObservedShaderUseSceneLights = currentUseSceneLights;
+                changed = true;
             }
 
             if (changed)
@@ -429,7 +483,7 @@ void main()
             double safeLogicalW = double.IsFinite(logicalWidth) && logicalWidth > 0 ? logicalWidth : 1.0;
             double safeLogicalH = double.IsFinite(logicalHeight) && logicalHeight > 0 ? logicalHeight : 1.0;
             double baseScale = double.IsFinite(renderScaling) && renderScaling > 0
-                ? Math.Min(1.0, renderScaling)
+                ? renderScaling
                 : 1.0;
 
             double targetW = safeLogicalW * baseScale;
@@ -572,7 +626,12 @@ void main()
             var snapshot = activeSceneSnapshot;
             var vm = activeSceneViewModel;
             var camera = Volatile.Read(ref lastScene3DShaderCamera);
-            if (snapshot == null || vm == null || camera == null || IsScene3DRenderingPaused || IsSceneCameraMoving)
+            if (snapshot == null
+                || vm == null
+                || camera == null
+                || IsScene3DRenderingPaused
+                || IsSceneCameraMoving
+                || !IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
             {
                 return null;
             }
@@ -607,6 +666,8 @@ void main()
             var viewProj = camera.ViewProj;
             var frustum = ViewFrustum.FromViewProjection(viewProj);
             var filters = vm.CreateFilterOptions();
+            bool useSceneLights = ResolveCurrentScene3DUseSceneLights(vm);
+            var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights);
 
             // Reuse the lock-free occlusion snapshot published by the GL pass; never lock or rasterize on the UI thread.
             var occlusionSnapshot = filters.EnableOcclusionCulling
@@ -683,7 +744,10 @@ void main()
                 liveEditedItems,
                 sessionMeshOverrides,
                 animatedMeshes.Count > 0 ? animatedMeshes : null,
-                IsInteractiveQuality: false);
+                IsInteractiveQuality: false,
+                NearPlane: camera.NearPlane,
+                FarPlane: camera.FarPlane,
+                EffectiveLighting: effectiveLighting);
         }
 
         private static bool IsItemLiveEditedForShaderView(
@@ -715,26 +779,95 @@ void main()
             return false;
         }
 
-        internal Scene3DShaderFrame? TrySelectScene3DShaderFrameForComposite(
+        internal static bool TryExtractOpenGlPerspectiveClipPlanes(
+            in System.Numerics.Matrix4x4 projectionOpenGl,
+            out float nearPlane,
+            out float farPlane)
+        {
+            nearPlane = 0f;
+            farPlane = 0f;
+            if (!float.IsFinite(projectionOpenGl.M33)
+                || !float.IsFinite(projectionOpenGl.M43)
+                || MathF.Abs(projectionOpenGl.M34 + 1f) > 1e-3f)
+            {
+                return false;
+            }
+
+            float denomNear = projectionOpenGl.M33 - 1f;
+            float denomFar = projectionOpenGl.M33 + 1f;
+            if (MathF.Abs(denomNear) <= 1e-6f || MathF.Abs(denomFar) <= 1e-7f)
+            {
+                return false;
+            }
+
+            float near = projectionOpenGl.M43 / denomNear;
+            float far = projectionOpenGl.M43 / denomFar;
+            if (!float.IsFinite(near) || !float.IsFinite(far) || near <= 0f || far <= near)
+            {
+                return false;
+            }
+
+            nearPlane = near;
+            farPlane = far;
+            return true;
+        }
+
+        private System.Numerics.Matrix4x4 UpdateScene3DShaderCameraSnapshot(
             System.Numerics.Matrix4x4 view,
             System.Numerics.Matrix4x4 projection,
-            System.Numerics.Vector3 eye)
+            System.Numerics.Vector3 eye,
+            float nearPlane,
+            float farPlane)
         {
             var currentViewProj = view * projection;
             var previousCamera = Volatile.Read(ref lastScene3DShaderCamera);
             bool cameraChanged = previousCamera == null
                 || previousCamera.View != view
                 || previousCamera.Projection != projection
-                || previousCamera.Eye != eye;
+                || previousCamera.Eye != eye
+                || previousCamera.NearPlane != nearPlane
+                || previousCamera.FarPlane != farPlane;
             if (cameraChanged)
             {
                 Volatile.Write(
                     ref lastScene3DShaderCamera,
-                    new Scene3DShaderCameraSnapshot(view, projection, eye, currentViewProj));
+                    new Scene3DShaderCameraSnapshot(view, projection, eye, currentViewProj, nearPlane, farPlane));
                 MarkSceneShaderDirty();
             }
 
-            if (IsSceneCameraMoving)
+            return currentViewProj;
+        }
+
+        internal Scene3DShaderFrame? TrySelectScene3DShaderFrameForComposite(
+            System.Numerics.Matrix4x4 view,
+            System.Numerics.Matrix4x4 projection,
+            System.Numerics.Vector3 eye)
+        {
+            GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane);
+            if (TryExtractOpenGlPerspectiveClipPlanes(projection, out float extractedNear, out float extractedFar))
+            {
+                bool nearDiffers = MathF.Abs(extractedNear - nearPlane) > MathF.Max(1e-3f, nearPlane * 0.02f);
+                bool farDiffers = MathF.Abs(extractedFar - farPlane) > MathF.Max(1f, farPlane * 0.05f);
+                if (nearDiffers || farDiffers)
+                {
+                    nearPlane = extractedNear;
+                    farPlane = extractedFar;
+                }
+            }
+
+            return TrySelectScene3DShaderFrameForComposite(view, projection, eye, nearPlane, farPlane);
+        }
+
+        internal Scene3DShaderFrame? TrySelectScene3DShaderFrameForComposite(
+            System.Numerics.Matrix4x4 view,
+            System.Numerics.Matrix4x4 projection,
+            System.Numerics.Vector3 eye,
+            float nearPlane,
+            float farPlane)
+        {
+            var currentViewProj = UpdateScene3DShaderCameraSnapshot(view, projection, eye, nearPlane, farPlane);
+
+            if (IsSceneCameraMoving || !IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
             {
                 return null;
             }
@@ -769,9 +902,11 @@ void main()
         private Scene3DShaderFrame? CompositeScene3DShaderFrame(
             System.Numerics.Matrix4x4 view,
             System.Numerics.Matrix4x4 projection,
-            System.Numerics.Vector3 eye)
+            System.Numerics.Vector3 eye,
+            float nearPlane,
+            float farPlane)
         {
-            var frame = TrySelectScene3DShaderFrameForComposite(view, projection, eye);
+            var frame = TrySelectScene3DShaderFrameForComposite(view, projection, eye, nearPlane, farPlane);
 
             TryReleasePendingSceneShaderTextures();
 

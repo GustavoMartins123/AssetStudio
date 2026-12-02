@@ -296,34 +296,143 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             }
 
             var unique = snapshot.UniqueMeshes[meshIndex];
-            Mesh? mesh = unique.SourceMesh;
 
-            if (mesh == null && unique.MeshPathId != 0)
+            // 1. Prefer the retained Unity Mesh directly when available so tangents, vertex colors,
+            //    and UV1 are preserved without disk I/O.
+            if (unique.SourceMesh != null
+                && TryBuildSceneMeshVertices(unique.SourceMesh, unique.FirstSubMesh, unique.SubMeshCount, out var fromUniqueSource))
             {
-                mesh = TryGetObjectReadOnly<Mesh>(_mainAssetsManager, unique.MeshSourceFileName, unique.MeshPathId, ClassIDType.Mesh);
-                if (mesh == null)
+                return fromUniqueSource;
+            }
+
+            // Locate fallback metadata (SourceMesh / MeshSourceFileName / SourceFileName / MeshPathId)
+            // from any render item referencing this unique mesh slice if the unique entry was stripped.
+            Mesh? itemSourceMesh = null;
+            string? fallbackItemMeshFile = null;
+            string? fallbackItemSceneFile = null;
+            long fallbackItemMeshPathId = 0;
+            for (int i = 0; i < snapshot.Items.Count; i++)
+            {
+                var candidate = snapshot.Items[i];
+                if (candidate == null || candidate.MeshIndex != meshIndex)
                 {
-                    mesh = TryLoadObjectEphemerally<Mesh>(unique.MeshSourceFileName, unique.MeshPathId, ClassIDType.Mesh, cancellationToken);
+                    continue;
+                }
+
+                if (itemSourceMesh == null && candidate.SourceMesh != null)
+                {
+                    itemSourceMesh = candidate.SourceMesh;
+                }
+                if (string.IsNullOrWhiteSpace(fallbackItemMeshFile) && !string.IsNullOrWhiteSpace(candidate.MeshSourceFileName))
+                {
+                    fallbackItemMeshFile = candidate.MeshSourceFileName;
+                }
+                if (string.IsNullOrWhiteSpace(fallbackItemSceneFile) && !string.IsNullOrWhiteSpace(candidate.SourceFileName))
+                {
+                    fallbackItemSceneFile = candidate.SourceFileName;
+                }
+                if (fallbackItemMeshPathId == 0 && candidate.MeshPathId != 0)
+                {
+                    fallbackItemMeshPathId = candidate.MeshPathId;
+                }
+
+                if (itemSourceMesh != null)
+                {
+                    break;
                 }
             }
 
-            if (mesh != null)
+            if (itemSourceMesh != null
+                && !ReferenceEquals(itemSourceMesh, unique.SourceMesh)
+                && TryBuildSceneMeshVertices(itemSourceMesh, unique.FirstSubMesh, unique.SubMeshCount, out var fromItemSource))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
-                    mesh,
-                    unique.FirstSubMesh,
-                    unique.SubMeshCount);
-                return new PreparedScene3DShaderMesh(vertices, indices);
+                return fromItemSource;
             }
 
-            var payload = capturedFallbackPayload ?? unique.PreparedGeometry;
-            if (payload != null && payload.IsValid)
+            long meshPathId = unique.MeshPathId != 0 ? unique.MeshPathId : fallbackItemMeshPathId;
+            if (meshPathId != 0)
             {
-                return ConvertPayloadToVertices(payload);
+                string? rawMeshFile = !string.IsNullOrWhiteSpace(unique.MeshSourceFileName)
+                    ? unique.MeshSourceFileName
+                    : (!string.IsNullOrWhiteSpace(fallbackItemMeshFile) ? fallbackItemMeshFile : fallbackItemSceneFile);
+
+                string? effectiveMeshFile = rawMeshFile;
+                string? indexedOriginalPath = null;
+                if (!string.IsNullOrWhiteSpace(rawMeshFile))
+                {
+                    TryResolveIndexedOriginForAsset(rawMeshFile, meshPathId, ClassIDType.Mesh, out var originSf, out indexedOriginalPath);
+                    if (!string.IsNullOrWhiteSpace(originSf))
+                    {
+                        effectiveMeshFile = originSf;
+                    }
+                }
+
+                // 2. Try read-only from main AssetsManager first (if stream data is unavailable in main,
+                //    fall through to the ephemeral disk loader which opens the bundle and its .resS).
+                var mainMesh = TryGetObjectReadOnly<Mesh>(_mainAssetsManager, effectiveMeshFile, meshPathId, ClassIDType.Mesh);
+                if (mainMesh == null
+                    && !string.IsNullOrWhiteSpace(rawMeshFile)
+                    && !string.Equals(rawMeshFile, effectiveMeshFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    mainMesh = TryGetObjectReadOnly<Mesh>(_mainAssetsManager, rawMeshFile, meshPathId, ClassIDType.Mesh);
+                }
+
+                if (mainMesh != null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (TryBuildSceneMeshVertices(mainMesh, unique.FirstSubMesh, unique.SubMeshCount, out var fromMain))
+                    {
+                        return fromMain;
+                    }
+                }
+
+                // 3. Load ephemerally from disk (with indexed original path and .resS readers) so real
+                //    Unity Mesh attributes (m_Tangents, m_Colors, m_UV1) are preserved instead of dropping
+                //    to the 8-float interleaved OpenGL payload.
+                var ephemeralMesh = TryLoadObjectEphemerally<Mesh>(
+                    effectiveMeshFile,
+                    meshPathId,
+                    ClassIDType.Mesh,
+                    cancellationToken,
+                    preferredDiskPath: indexedOriginalPath);
+                if (ephemeralMesh == null
+                    && !string.IsNullOrWhiteSpace(rawMeshFile)
+                    && !string.Equals(rawMeshFile, effectiveMeshFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    ephemeralMesh = TryLoadObjectEphemerally<Mesh>(
+                        rawMeshFile,
+                        meshPathId,
+                        ClassIDType.Mesh,
+                        cancellationToken,
+                        preferredDiskPath: indexedOriginalPath);
+                }
+                if (ephemeralMesh == null
+                    && !string.IsNullOrWhiteSpace(fallbackItemSceneFile)
+                    && !string.Equals(fallbackItemSceneFile, effectiveMeshFile, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(fallbackItemSceneFile, rawMeshFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    ephemeralMesh = TryLoadObjectEphemerally<Mesh>(
+                        fallbackItemSceneFile,
+                        meshPathId,
+                        ClassIDType.Mesh,
+                        cancellationToken);
+                }
+
+                if (ephemeralMesh != null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (TryBuildSceneMeshVertices(ephemeralMesh, unique.FirstSubMesh, unique.SubMeshCount, out var fromEphemeral))
+                    {
+                        return fromEphemeral;
+                    }
+                }
             }
 
-            return null;
+            return PrepareMeshVertices(
+                sourceMesh: null,
+                unique.FirstSubMesh,
+                unique.SubMeshCount,
+                capturedFallbackPayload ?? unique.PreparedGeometry);
         }
         finally
         {
@@ -332,6 +441,48 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             {
                 TryTrimLruToCapacity(blocking: false);
             }
+        }
+    }
+
+    internal static PreparedScene3DShaderMesh? PrepareMeshVertices(
+        Mesh? sourceMesh,
+        int firstSubMesh,
+        int subMeshCount,
+        Scene3DMeshGeometryPayload? fallbackPayload)
+    {
+        if (sourceMesh != null
+            && TryBuildSceneMeshVertices(sourceMesh, firstSubMesh, subMeshCount, out var builtFromMesh))
+        {
+            return builtFromMesh;
+        }
+
+        if (fallbackPayload != null && fallbackPayload.IsValid)
+        {
+            return ConvertPayloadToVertices(fallbackPayload);
+        }
+
+        return null;
+    }
+
+    private static bool TryBuildSceneMeshVertices(
+        Mesh mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        out PreparedScene3DShaderMesh? prepared)
+    {
+        try
+        {
+            var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+                mesh,
+                firstSubMesh,
+                subMeshCount);
+            prepared = new PreparedScene3DShaderMesh(vertices, indices);
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or ObjectDisposedException)
+        {
+            prepared = null;
+            return false;
         }
     }
 
@@ -354,7 +505,16 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return new PreparedScene3DShaderMesh(vertices, indices);
         }
 
-        return ConvertInterleavedToVertices(frame.Vertices, frame.Indices);
+        if (frame.SourceMesh != null && (frame.Vertices == null || frame.Vertices.Length == 0))
+        {
+            var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+                frame.SourceMesh,
+                frame.FirstSubMesh,
+                frame.SubMeshCount);
+            return new PreparedScene3DShaderMesh(vertices, indices);
+        }
+
+        return ConvertInterleavedToVertices(frame.Vertices!, frame.Indices);
     }
 
     public static PreparedScene3DShaderMesh ConvertInterleavedToVertices(float[] interleavedRightHanded, int[] indicesRightHanded)
@@ -363,23 +523,99 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         ArgumentNullException.ThrowIfNull(indicesRightHanded);
 
         int vertexCount = interleavedRightHanded.Length / Scene3DMeshGeometryPayload.VertexFloatStride;
-        var vertices = new ShaderPreviewRenderer.Vertex[vertexCount];
+        var indices = D3D11ShaderPreviewRenderer.ConvertSceneIndices(indicesRightHanded);
+        if (vertexCount == 0 || indices.Length < 3)
+        {
+            throw new InvalidDataException("The scene mesh has no triangles.");
+        }
+
+        var positions = new System.Numerics.Vector3[vertexCount];
+        var normals = new System.Numerics.Vector3[vertexCount];
+        var uvs = new System.Numerics.Vector2[vertexCount];
         for (int v = 0; v < vertexCount; v++)
         {
             int o = v * Scene3DMeshGeometryPayload.VertexFloatStride;
-            vertices[v] = new ShaderPreviewRenderer.Vertex(
-                new NumericsVector4(-interleavedRightHanded[o], interleavedRightHanded[o + 1], interleavedRightHanded[o + 2], 1f),
-                new NumericsVector4(-interleavedRightHanded[o + 3], interleavedRightHanded[o + 4], interleavedRightHanded[o + 5], 0f),
-                new NumericsVector4(1f, 0f, 0f, 1f),
-                NumericsVector4.One,
-                new NumericsVector4(interleavedRightHanded[o + 6], interleavedRightHanded[o + 7], 0f, 0f),
-                BlendWeights: NumericsVector4.UnitX);
+            positions[v] = new System.Numerics.Vector3(
+                -interleavedRightHanded[o],
+                interleavedRightHanded[o + 1],
+                interleavedRightHanded[o + 2]);
+            var n = new System.Numerics.Vector3(
+                -interleavedRightHanded[o + 3],
+                interleavedRightHanded[o + 4],
+                interleavedRightHanded[o + 5]);
+            float nLenSq = n.LengthSquared();
+            normals[v] = nLenSq > 1e-8f ? n / MathF.Sqrt(nLenSq) : System.Numerics.Vector3.UnitY;
+            uvs[v] = new System.Numerics.Vector2(
+                interleavedRightHanded[o + 6],
+                interleavedRightHanded[o + 7]);
         }
 
-        var indices = D3D11ShaderPreviewRenderer.ConvertSceneIndices(indicesRightHanded);
-        if (vertices.Length == 0 || indices.Length < 3)
+        // Synthesize orthogonal UV-space tangents so normal-mapped fallback meshes never collapse to
+        // a degenerate tangent frame parallel to (+/-1, 0, 0) normals.
+        var tan1 = new System.Numerics.Vector3[vertexCount];
+        var tan2 = new System.Numerics.Vector3[vertexCount];
+        for (int i = 0; i + 2 < indices.Length; i += 3)
         {
-            throw new InvalidDataException("The scene mesh has no triangles.");
+            uint i0 = indices[i];
+            uint i1 = indices[i + 1];
+            uint i2 = indices[i + 2];
+            if (i0 >= (uint)vertexCount || i1 >= (uint)vertexCount || i2 >= (uint)vertexCount)
+            {
+                continue;
+            }
+
+            var e1 = positions[i1] - positions[i0];
+            var e2 = positions[i2] - positions[i0];
+            var dUv1 = uvs[i1] - uvs[i0];
+            var dUv2 = uvs[i2] - uvs[i0];
+            float det = dUv1.X * dUv2.Y - dUv2.X * dUv1.Y;
+            if (!float.IsFinite(det) || MathF.Abs(det) <= 1e-8f)
+            {
+                continue;
+            }
+
+            float invDet = 1f / det;
+            var sDir = (e1 * dUv2.Y - e2 * dUv1.Y) * invDet;
+            var tDir = (e2 * dUv1.X - e1 * dUv2.X) * invDet;
+            if (!float.IsFinite(sDir.X) || !float.IsFinite(sDir.Y) || !float.IsFinite(sDir.Z))
+            {
+                continue;
+            }
+
+            tan1[i0] += sDir;
+            tan1[i1] += sDir;
+            tan1[i2] += sDir;
+            tan2[i0] += tDir;
+            tan2[i1] += tDir;
+            tan2[i2] += tDir;
+        }
+
+        var vertices = new ShaderPreviewRenderer.Vertex[vertexCount];
+        for (int v = 0; v < vertexCount; v++)
+        {
+            var n = normals[v];
+            var t = tan1[v];
+            t -= n * System.Numerics.Vector3.Dot(n, t);
+            float tLenSq = t.LengthSquared();
+            float handedness = 1f;
+            if (tLenSq > 1e-8f)
+            {
+                t /= MathF.Sqrt(tLenSq);
+                handedness = System.Numerics.Vector3.Dot(System.Numerics.Vector3.Cross(n, t), tan2[v]) < 0f ? -1f : 1f;
+            }
+            else
+            {
+                var axis = MathF.Abs(n.X) < 0.9f ? System.Numerics.Vector3.UnitX : System.Numerics.Vector3.UnitY;
+                t = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(n, axis));
+            }
+
+            vertices[v] = new ShaderPreviewRenderer.Vertex(
+                new NumericsVector4(positions[v].X, positions[v].Y, positions[v].Z, 1f),
+                new NumericsVector4(n.X, n.Y, n.Z, 0f),
+                new NumericsVector4(t.X, t.Y, t.Z, handedness),
+                NumericsVector4.One,
+                new NumericsVector4(uvs[v].X, uvs[v].Y, 0f, 0f),
+                BlendWeights: NumericsVector4.UnitX);
         }
 
         return new PreparedScene3DShaderMesh(vertices, indices);
@@ -682,37 +918,73 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return;
         }
 
+        texEnvOwners = MergeMaterialVariantChain(chain, ref shaderOwnerFile);
+    }
+
+    internal static Dictionary<UnityTexEnv, SerializedFile> MergeMaterialVariantChain(
+        IReadOnlyList<Material> chain,
+        ref SerializedFile shaderOwnerFile)
+    {
+        var owners = new Dictionary<UnityTexEnv, SerializedFile>(ReferenceEqualityComparer.Instance);
+        if (chain == null || chain.Count <= 1)
+        {
+            return owners;
+        }
+
+        var child = chain[0];
         var floats = new Dictionary<string, float>(StringComparer.Ordinal);
         var ints = new Dictionary<string, int>(StringComparer.Ordinal);
         var colors = new Dictionary<string, Color>(StringComparer.Ordinal);
         var texEnvs = new Dictionary<string, UnityTexEnv>(StringComparer.Ordinal);
-        var owners = new Dictionary<UnityTexEnv, SerializedFile>(ReferenceEqualityComparer.Instance);
+        var stringTags = new Dictionary<string, string>(StringComparer.Ordinal);
+        var mergedKeywords = new List<string>();
+        var seenKeywords = new HashSet<string>(StringComparer.Ordinal);
 
         bool childHasShader = child.m_Shader != null && !child.m_Shader.IsNull;
-        bool childHasKeywords = child.m_ValidKeywords is { Length: > 0 };
         bool childHasQueue = child.m_CustomRenderQueue >= 0;
 
-        // Walk child -> root parent using TryAdd so child overrides parent.
+        // Walk child -> root parent using TryAdd so child overrides parent while unioning valid keywords.
         for (int i = 0; i < chain.Count; i++)
         {
             var node = chain[i];
-            if (!childHasShader && node.m_Shader != null && !node.m_Shader.IsNull && node.assetsFile != null)
+            if (!childHasShader && node.m_Shader != null && !node.m_Shader.IsNull)
             {
                 child.m_Shader = node.m_Shader;
-                shaderOwnerFile = node.assetsFile;
+                if (node.assetsFile != null)
+                {
+                    shaderOwnerFile = node.assetsFile;
+                }
                 childHasShader = true;
             }
 
-            if (!childHasKeywords && node.m_ValidKeywords is { Length: > 0 })
+            if (node.m_ValidKeywords is { Length: > 0 } nodeKeywords)
             {
-                child.m_ValidKeywords = node.m_ValidKeywords;
-                childHasKeywords = true;
+                for (int k = 0; k < nodeKeywords.Length; k++)
+                {
+                    var kw = nodeKeywords[k];
+                    if (!string.IsNullOrWhiteSpace(kw) && seenKeywords.Add(kw))
+                    {
+                        mergedKeywords.Add(kw);
+                    }
+                }
             }
 
             if (!childHasQueue && node.m_CustomRenderQueue >= 0)
             {
                 child.m_CustomRenderQueue = node.m_CustomRenderQueue;
                 childHasQueue = true;
+            }
+
+            if (node.stringTagMap is { Length: > 0 } nodeTags)
+            {
+                for (int s = 0; s < nodeTags.Length; s++)
+                {
+                    var kv = nodeTags[s];
+                    if (!string.IsNullOrEmpty(kv.Key))
+                    {
+                        stringTags.TryAdd(kv.Key, kv.Value);
+                    }
+                }
             }
 
             var props = node.m_SavedProperties;
@@ -757,7 +1029,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 }
             }
 
-            if (props.m_TexEnvs != null && node.assetsFile != null)
+            if (props.m_TexEnvs != null)
             {
                 for (int t = 0; t < props.m_TexEnvs.Length; t++)
                 {
@@ -770,17 +1042,55 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                     if (!texEnvs.TryGetValue(kv.Key, out var existingEnv))
                     {
                         texEnvs[kv.Key] = kv.Value;
-                        owners[kv.Value] = node.assetsFile;
+                        if (node.assetsFile != null)
+                        {
+                            owners[kv.Value] = node.assetsFile;
+                        }
                     }
-                    else if ((existingEnv.m_Texture == null || existingEnv.m_Texture.IsNull)
-                        && kv.Value.m_Texture != null && !kv.Value.m_Texture.IsNull)
+                    else if (existingEnv.m_Texture == null || existingEnv.m_Texture.IsNull)
                     {
-                        var mergedEnv = new UnityTexEnv(kv.Value.m_Texture, existingEnv.m_Scale, existingEnv.m_Offset);
-                        texEnvs[kv.Key] = mergedEnv;
-                        owners[mergedEnv] = node.assetsFile;
+                        bool parentHasTexture = kv.Value.m_Texture != null && !kv.Value.m_Texture.IsNull;
+                        var mergedScale = HasExplicitNonDefaultTexScale(existingEnv.m_Scale)
+                            ? existingEnv.m_Scale
+                            : (IsNonZeroTexScale(kv.Value.m_Scale) ? kv.Value.m_Scale : existingEnv.m_Scale);
+                        var mergedOffset = HasExplicitNonDefaultTexOffset(existingEnv.m_Offset)
+                            ? existingEnv.m_Offset
+                            : kv.Value.m_Offset;
+
+                        bool transformChanged = !AreVector2Close(mergedScale, existingEnv.m_Scale)
+                            || !AreVector2Close(mergedOffset, existingEnv.m_Offset);
+
+                        if (parentHasTexture || transformChanged)
+                        {
+                            var mergedTexture = parentHasTexture ? kv.Value.m_Texture : existingEnv.m_Texture;
+                            var mergedEnv = new UnityTexEnv(mergedTexture!, mergedScale, mergedOffset);
+                            texEnvs[kv.Key] = mergedEnv;
+                            if (parentHasTexture && node.assetsFile != null)
+                            {
+                                owners[mergedEnv] = node.assetsFile;
+                            }
+                            else if (owners.TryGetValue(existingEnv, out var prevOwner))
+                            {
+                                owners[mergedEnv] = prevOwner;
+                            }
+                            else if (node.assetsFile != null)
+                            {
+                                owners[mergedEnv] = node.assetsFile;
+                            }
+                        }
                     }
                 }
             }
+        }
+
+        if (mergedKeywords.Count > 0)
+        {
+            child.m_ValidKeywords = mergedKeywords.ToArray();
+        }
+
+        if (stringTags.Count > 0)
+        {
+            child.stringTagMap = ToArray(stringTags);
         }
 
         child.m_SavedProperties ??= new UnityPropertySheet();
@@ -788,8 +1098,33 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         child.m_SavedProperties.m_Ints = ToArray(ints);
         child.m_SavedProperties.m_Colors = ToArray(colors);
         child.m_SavedProperties.m_TexEnvs = ToArray(texEnvs);
-        texEnvOwners = owners;
+        return owners;
     }
+
+    private static bool HasExplicitNonDefaultTexScale(Vector2 scale)
+    {
+        if (!float.IsFinite(scale.X) || !float.IsFinite(scale.Y))
+        {
+            return false;
+        }
+
+        bool isZero = MathF.Abs(scale.X) <= 1e-6f && MathF.Abs(scale.Y) <= 1e-6f;
+        bool isIdentity = MathF.Abs(scale.X - 1f) <= 1e-6f && MathF.Abs(scale.Y - 1f) <= 1e-6f;
+        return !isZero && !isIdentity;
+    }
+
+    private static bool IsNonZeroTexScale(Vector2 scale) =>
+        float.IsFinite(scale.X)
+        && float.IsFinite(scale.Y)
+        && (MathF.Abs(scale.X) > 1e-6f || MathF.Abs(scale.Y) > 1e-6f);
+
+    private static bool HasExplicitNonDefaultTexOffset(Vector2 offset) =>
+        float.IsFinite(offset.X)
+        && float.IsFinite(offset.Y)
+        && (MathF.Abs(offset.X) > 1e-6f || MathF.Abs(offset.Y) > 1e-6f);
+
+    private static bool AreVector2Close(Vector2 a, Vector2 b) =>
+        MathF.Abs(a.X - b.X) <= 1e-6f && MathF.Abs(a.Y - b.Y) <= 1e-6f;
 
     private static KeyValuePair<string, T>[] ToArray<T>(Dictionary<string, T> dict)
     {
@@ -1156,7 +1491,21 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         var selected = materials[clampedIndex];
         if (selected == null || selected.IsNull)
         {
-            return false;
+            selected = null;
+            for (int i = 0; i < materials.Length; i++)
+            {
+                var candidate = materials[i];
+                if (candidate != null && !candidate.IsNull)
+                {
+                    selected = candidate;
+                    break;
+                }
+            }
+
+            if (selected == null)
+            {
+                return false;
+            }
         }
 
         rendererFile = renderer.assetsFile;

@@ -1125,6 +1125,12 @@ void main()
             }
         }
 
+        internal void GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane)
+        {
+            nearPlane = Math.Max(0.02f, sceneFreeCamera.NearPlane);
+            farPlane = Math.Max(nearPlane + 10f, sceneFreeCamera.FarPlane);
+        }
+
         public void LoadFullScene3D(Scene3DPreviewSnapshot snapshot, Scene3DPreviewViewModel viewModel)
         {
             ArgumentNullException.ThrowIfNull(snapshot);
@@ -1654,7 +1660,9 @@ void main()
             if (!isScene3DMode || activeSceneViewModel == null) return;
             sceneFreeCamera.MoveSpeed = (float)activeSceneViewModel.CameraMoveSpeed;
             int modeIndex = Math.Clamp(activeSceneViewModel.SelectedDisplayModeIndex, 0, (int)Scene3DDisplayMode.ShadingHeatmap);
+            lastSyncedVmDisplayModeIndex = modeIndex;
             _scene3DDisplayMode = (Scene3DDisplayMode)modeIndex;
+            lastSyncedVmUseSceneLights = activeSceneViewModel.UseSceneLights;
             _scene3DUseSceneLights = activeSceneViewModel.UseSceneLights;
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(activeSceneSnapshot?.SceneLights, _scene3DUseSceneLights);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
@@ -2337,7 +2345,24 @@ void main()
             ViewFrustum? frustum = (!isUnifiedSingle && vm!.EnableFrustumCulling)
                 ? ViewFrustum.FromViewProjection(sysViewProj)
                 : null;
-            var sceneShaderFrame = isUnifiedSingle ? null : CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos);
+            Scene3DShaderFrame? sceneShaderFrame = null;
+            if (!isUnifiedSingle)
+            {
+                var activeDisplayMode = ResolveCurrentScene3DDisplayMode();
+                _ = ResolveCurrentScene3DUseSceneLights(vm);
+                GetEffectiveScene3DClipPlanes(out float activeNearPlane, out float activeFarPlane);
+                if (IsSceneShaderCompositeAllowed(activeDisplayMode))
+                {
+                    sceneShaderFrame = CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane);
+                }
+                else
+                {
+                    // Diagnostic modes (Wireframe / Albedo / Normals / Shading Heatmap) render 100% via
+                    // OpenGL without compositing or hiding real-shader items, while keeping camera state fresh.
+                    UpdateScene3DShaderCameraSnapshot(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane);
+                    TryReleasePendingSceneShaderTextures();
+                }
+            }
             var sceneShaderHandled = sceneShaderFrame?.RenderedItemIndices;
 
             foreach (var list in sceneOpaqueCullableBuckets.Values) list.Clear();
@@ -3036,7 +3061,7 @@ void main()
             }
             }
 
-            if (!isUnifiedSingle && sceneShaderFrame != null)
+            if (!isUnifiedSingle && IsSceneShaderCompositeAllowed(_scene3DDisplayMode) && sceneShaderFrame != null)
             {
                 CompositeScene3DShaderTransparentFrame(sceneShaderFrame);
             }

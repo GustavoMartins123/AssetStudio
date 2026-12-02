@@ -120,6 +120,7 @@ public partial class MainWindow
     private long _scene3DShaderLastStatusUpdateTimestamp;
     private int _scene3DShaderLastRenderedSignature;
     private int _scene3DShaderLastRenderedCount;
+    private Scene3DDisplayMode _scene3DShaderLastDisplayMode = Scene3DDisplayMode.LitPbr;
 
     private static int Scene3DShaderMaxPrepConcurrency => Math.Max(1, Math.Min(4, Environment.ProcessorCount));
 
@@ -185,6 +186,7 @@ public partial class MainWindow
         _scene3DShaderNeedsSettledFrame = false;
         _scene3DShaderHasMoreToPrepare = false;
         _scene3DShaderHasAnimatedVisibleDraws = false;
+        _scene3DShaderLastDisplayMode = GetActiveScene3DDisplayMode();
         _scene3DShaderTimer ??= CreateScene3DShaderTimer();
         _scene3DShaderTimer.Start();
         ViewModel.Scene3DPreview.ShaderViewStatusText = "Preparing real shaders...";
@@ -282,6 +284,21 @@ public partial class MainWindow
         _scene3DShaderLastStatusUpdateTimestamp = 0;
         Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
         _scene3DShaderLastRenderedCount = 0;
+        _scene3DShaderLastDisplayMode = Scene3DDisplayMode.LitPbr;
+    }
+
+    private Scene3DDisplayMode GetActiveScene3DDisplayMode()
+    {
+        if (GLPreviewControl != null)
+        {
+            return GLPreviewControl.ResolveCurrentScene3DDisplayMode();
+        }
+
+        int modeIndex = Math.Clamp(
+            ViewModel.Scene3DPreview.SelectedDisplayModeIndex,
+            0,
+            (int)Scene3DDisplayMode.ShadingHeatmap);
+        return (Scene3DDisplayMode)modeIndex;
     }
 
     private DispatcherTimer CreateScene3DShaderTimer()
@@ -388,6 +405,28 @@ public partial class MainWindow
             || GLPreviewControl.IsScene3DRenderingPaused)
         {
             return;
+        }
+
+        var activeDisplayMode = GetActiveScene3DDisplayMode();
+        bool displayModeChanged = activeDisplayMode != _scene3DShaderLastDisplayMode;
+        if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(activeDisplayMode))
+        {
+            _scene3DShaderLastDisplayMode = activeDisplayMode;
+            _scene3DShaderNeedsSettledFrame = true;
+            Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
+            if (displayModeChanged || _scene3DShaderLastRenderedCount != 0)
+            {
+                GLPreviewControl.SetScene3DShaderFrame(null);
+                UpdateScene3DShaderStatus(0, force: false);
+            }
+            return;
+        }
+
+        if (displayModeChanged)
+        {
+            _scene3DShaderLastDisplayMode = activeDisplayMode;
+            _scene3DShaderNeedsSettledFrame = true;
+            Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
         }
 
         bool cameraMoving = GLPreviewControl.IsSceneCameraMoving;
@@ -500,6 +539,7 @@ public partial class MainWindow
                     renderer,
                     request,
                     drawState,
+                    activeDisplayMode,
                     forceRender,
                     time,
                     renderToken),
@@ -539,9 +579,10 @@ public partial class MainWindow
                             return;
                         }
 
-                        // If the user resumed moving the camera while this settled frame was rendering,
-                        // skip uploading the stale pose and wait for the next settle point.
-                        if (GLPreviewControl?.IsSceneCameraMoving == true)
+                        // If the user resumed moving the camera or switched to a diagnostic display mode
+                        // while this settled frame was rendering, skip uploading the stale frame.
+                        if (GLPreviewControl?.IsSceneCameraMoving == true
+                            || !MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode()))
                         {
                             _scene3DShaderNeedsSettledFrame = true;
                             return;
@@ -575,10 +616,57 @@ public partial class MainWindow
             }, TaskScheduler.Default);
     }
 
+    internal static int ComputeScene3DShaderRenderSignature(
+        Scene3DShaderViewRequest request,
+        Scene3DDisplayMode displayMode,
+        IReadOnlyList<Scene3DShaderDraw> draws)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(draws);
+
+        var hash = new HashCode();
+        hash.Add(request.ViewRightHanded);
+        hash.Add(request.ProjectionOpenGl);
+        hash.Add(request.PixelWidth);
+        hash.Add(request.PixelHeight);
+        hash.Add(request.OverrideVersion);
+        hash.Add(displayMode);
+        hash.Add(request.NearPlane);
+        hash.Add(request.FarPlane);
+
+        var lighting = request.EffectiveLighting;
+        if (lighting != null)
+        {
+            hash.Add(1);
+            hash.Add(lighting.UsingSceneLights);
+            hash.Add(lighting.KeyLightDirection);
+            hash.Add(lighting.KeyLightColor);
+            hash.Add(lighting.FillLightDirection);
+            hash.Add(lighting.FillLightColor);
+            hash.Add(lighting.AmbientColor);
+        }
+        else
+        {
+            hash.Add(0);
+        }
+
+        for (int i = 0; i < draws.Count; i++)
+        {
+            var draw = draws[i];
+            hash.Add(draw.ItemIndex);
+            hash.Add(draw.MaterialKey);
+            hash.Add(draw.MeshKey);
+            hash.Add(draw.WorldUnity);
+        }
+
+        return hash.ToHashCode();
+    }
+
     private Scene3DShaderRenderOutcome BuildAndRenderScene3DShaderFrame(
         D3D11ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderViewRequest request,
         Scene3DShaderDrawStateSnapshot drawState,
+        Scene3DDisplayMode displayMode,
         bool forceRender,
         float time,
         CancellationToken renderToken)
@@ -587,12 +675,6 @@ public partial class MainWindow
 
         var items = request.Items;
         var draws = new List<Scene3DShaderDraw>(items.Count);
-        var hash = new HashCode();
-        hash.Add(request.ViewRightHanded);
-        hash.Add(request.ProjectionOpenGl);
-        hash.Add(request.PixelWidth);
-        hash.Add(request.PixelHeight);
-        hash.Add(request.OverrideVersion);
         bool hasAnimatedDraw = false;
 
         for (int i = 0; i < items.Count; i++)
@@ -634,17 +716,13 @@ public partial class MainWindow
                 meshKey,
                 Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(visible.WorldRightHanded),
                 visible.ViewDepth));
-            hash.Add(item.Index);
-            hash.Add(materialKey);
-            hash.Add(meshKey);
-            hash.Add(visible.WorldRightHanded);
             if (drawState.AnimatedMaterials.Contains(materialKey))
             {
                 hasAnimatedDraw = true;
             }
         }
 
-        int signature = hash.ToHashCode();
+        int signature = ComputeScene3DShaderRenderSignature(request, displayMode, draws);
         if (draws.Count == 0)
         {
             Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
@@ -661,6 +739,8 @@ public partial class MainWindow
             request.ViewRightHanded,
             request.ProjectionOpenGl,
             request.EyeRightHanded);
+        // request.EffectiveLighting, request.NearPlane, and request.FarPlane are captured on the request
+        // for integration with SceneRenderer.Render's scene lighting and explicit clip-plane parameters.
         var frame = renderer.Render(draws, view, projection, eye, request.PixelWidth, request.PixelHeight, time, renderToken);
         Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
         return new Scene3DShaderRenderOutcome(Skipped: false, Frame: frame, HasAnimatedDraw: hasAnimatedDraw, Signature: signature);
