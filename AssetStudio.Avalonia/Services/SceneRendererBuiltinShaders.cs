@@ -1,0 +1,1815 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+/// <summary>
+/// Surface feature flag bitmask packed into <see cref="FallbackObjectCb.SurfaceFlags"/>.
+/// </summary>
+[Flags]
+internal enum FallbackSurfaceFlags : uint
+{
+    None = 0u,
+    AlphaClip = 1u << 0,
+    HasNormalMap = 1u << 1,
+    HasMaskMap = 1u << 2,
+    HasEmissionMap = 1u << 3,
+    HasLightmap = 1u << 4,
+    Unlit = 1u << 5,
+    Toon = 1u << 6,
+    ReceiveShadows = 1u << 7,
+    Water = 1u << 8,
+    HasDirLightmap = 1u << 9,
+    HasShadowMask = 1u << 10,
+    FogLinear = 1u << 11,
+    FogExp = 1u << 12,
+    FogExp2 = 1u << 13,
+    DoubleSided = 1u << 14
+}
+
+/// <summary>
+/// Channel packing modes supported by <see cref="FallbackObjectCb.MaskMode"/> for <c>_MaskMap</c> (<c>t2</c>).
+/// Matches <c>Scene3DRenderItem.MaskPackingKind</c>.
+/// </summary>
+internal enum FallbackMaskPackingMode : uint
+{
+    None = 0u,
+    UnityMetallicSmoothness = 1u,
+    HdrpUrpMaskMap = 2u,
+    GltfMetallicRoughness = 3u,
+    OcclusionOnly = 4u,
+    OrmRoughnessMetallic = 5u
+}
+
+/// <summary>
+/// Fixed-length sequential array of 16 <see cref="NumericsVector4"/> elements (256 bytes),
+/// compatible with <see cref="Marshal.SizeOf{T}()"/>, <see cref="Unsafe.SizeOf{T}()"/>,
+/// and <see cref="MemoryMarshal.AsBytes{T}(Span{T})"/>.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct Vector4Array16
+{
+    public const int Length = 16;
+    public const int SizeInBytes = 256;
+
+    public NumericsVector4 E0;
+    public NumericsVector4 E1;
+    public NumericsVector4 E2;
+    public NumericsVector4 E3;
+    public NumericsVector4 E4;
+    public NumericsVector4 E5;
+    public NumericsVector4 E6;
+    public NumericsVector4 E7;
+    public NumericsVector4 E8;
+    public NumericsVector4 E9;
+    public NumericsVector4 E10;
+    public NumericsVector4 E11;
+    public NumericsVector4 E12;
+    public NumericsVector4 E13;
+    public NumericsVector4 E14;
+    public NumericsVector4 E15;
+
+    public NumericsVector4 this[int index]
+    {
+        readonly get
+        {
+            if ((uint)index >= Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(index), index, "Index must be in [0, 15].");
+            }
+            return Unsafe.Add(ref Unsafe.AsRef(in E0), index);
+        }
+        set
+        {
+            if ((uint)index >= Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(index), index, "Index must be in [0, 15].");
+            }
+            Unsafe.Add(ref E0, index) = value;
+        }
+    }
+}
+
+/// <summary>
+/// Per-frame constant buffer (<c>cb0</c>, 1408 bytes / 88 float4 registers) shared by
+/// <see cref="SceneRendererBuiltinShaders.FallbackPbrVs"/> and
+/// <see cref="SceneRendererBuiltinShaders.FallbackPbrPs"/>.
+/// All matrices are stored in row-major <see cref="NumericsMatrix4x4"/> memory order
+/// (upload directly with zero transpose).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct SceneFrameCb
+{
+    public const int Slot = 0;
+    public const int SizeInBytes = 1408;
+    public const int MaxAdditionalLights = 16;
+
+    /// <summary>Offset 0 (64B): Row-major Unity LH View * Reversed-Z Projection matrix.</summary>
+    public NumericsMatrix4x4 ViewProj;
+
+    /// <summary>Offset 64 (16B): xyz = camera world position (Unity LH), w = unused.</summary>
+    public NumericsVector4 CameraPos;
+
+    /// <summary>Offset 80 (16B): xyz = unit vector pointing toward main directional light (Unity LH).</summary>
+    public NumericsVector4 MainLightDir;
+
+    /// <summary>Offset 96 (16B): rgb = linear main directional light color * intensity.</summary>
+    public NumericsVector4 MainLightColor;
+
+    /// <summary>Offset 112 (16B): (strength [0..1], soft [&gt;0.5 = 9-tap tent PCF], fadeScale, fadeBias).</summary>
+    public NumericsVector4 MainLightShadowParams;
+
+    /// <summary>Offset 128 (64B): Row-major world-to-shadow-texture matrix mapping posWS to (u, v, depth, w).</summary>
+    public NumericsMatrix4x4 MainLightWorldToShadow;
+
+    /// <summary>Offset 192 (16B): (1/width, 1/height, width, height) of the shadow map.</summary>
+    public NumericsVector4 MainLightShadowmapSize;
+
+    /// <summary>Offset 208 (16B): Unity unity_FogParams = (density/sqrt(ln2), density/ln2, -1/(end-start), end/(end-start)). (0,0,0,1) is an exact no-op.</summary>
+    public NumericsVector4 FogParams;
+
+    /// <summary>Offset 224 (16B): rgb = linear scene fog color.</summary>
+    public NumericsVector4 FogColor;
+
+    /// <summary>Offset 240 (16B): Unity L0+L1 red SH coefficients (unity_SHAr).</summary>
+    public NumericsVector4 SHAr;
+
+    /// <summary>Offset 256 (16B): Unity L0+L1 green SH coefficients (unity_SHAg).</summary>
+    public NumericsVector4 SHAg;
+
+    /// <summary>Offset 272 (16B): Unity L0+L1 blue SH coefficients (unity_SHAb).</summary>
+    public NumericsVector4 SHAb;
+
+    /// <summary>Offset 288 (16B): Unity L2 red SH coefficients (unity_SHBr).</summary>
+    public NumericsVector4 SHBr;
+
+    /// <summary>Offset 304 (16B): Unity L2 green SH coefficients (unity_SHBg).</summary>
+    public NumericsVector4 SHBg;
+
+    /// <summary>Offset 320 (16B): Unity L2 blue SH coefficients (unity_SHBb).</summary>
+    public NumericsVector4 SHBb;
+
+    /// <summary>Offset 336 (16B): Unity L2 final SH coefficients (unity_SHC).</summary>
+    public NumericsVector4 SHC;
+
+    /// <summary>Offset 352 (16B): (intensity, exponent [0 = direct linear scale], 0, 0) for unity_SpecCube0.</summary>
+    public NumericsVector4 SpecCubeHdr;
+
+    /// <summary>Offset 368 (4B): Active additional light count clamped to [0, 16].</summary>
+    public int AdditionalLightCount;
+
+    /// <summary>Offset 372 (4B): Padding to 16-byte alignment.</summary>
+    public int AdditionalLightPad0;
+
+    /// <summary>Offset 376 (4B): Padding to 16-byte alignment.</summary>
+    public int AdditionalLightPad1;
+
+    /// <summary>Offset 380 (4B): Padding to 16-byte alignment.</summary>
+    public int AdditionalLightPad2;
+
+    /// <summary>Offset 384 (256B): xyz = direction toward light (w=0) or world position (w=1).</summary>
+    public Vector4Array16 AdditionalLightPos;
+
+    /// <summary>Offset 640 (256B): rgb = linear color * intensity for each additional light.</summary>
+    public Vector4Array16 AdditionalLightColor;
+
+    /// <summary>Offset 896 (256B): (invRangeSq, 1, spotAngleScale, spotAngleOffset) matching URP attenuation.</summary>
+    public Vector4Array16 AdditionalLightAtten;
+
+    /// <summary>Offset 1152 (256B): xyz = -forwardLH (direction toward spot light) matching URP _AdditionalLightsSpotDir.</summary>
+    public Vector4Array16 AdditionalLightSpotDir;
+
+    public static SceneFrameCb CreateDefault() => new()
+    {
+        ViewProj = NumericsMatrix4x4.Identity,
+        MainLightDir = new NumericsVector4(0f, 1f, 0f, 0f),
+        MainLightWorldToShadow = NumericsMatrix4x4.Identity,
+        MainLightShadowmapSize = new NumericsVector4(1f / 2048f, 1f / 2048f, 2048f, 2048f),
+        FogParams = new NumericsVector4(0f, 0f, 0f, 1f),
+        SpecCubeHdr = new NumericsVector4(1f, 0f, 0f, 0f)
+    };
+}
+
+/// <summary>
+/// Per-object constant buffer (<c>cb1</c>, 240 bytes / 15 float4 registers) shared by
+/// <see cref="SceneRendererBuiltinShaders.FallbackPbrVs"/> and
+/// <see cref="SceneRendererBuiltinShaders.FallbackPbrPs"/>.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct FallbackObjectCb
+{
+    public const int Slot = 1;
+    public const int SizeInBytes = 240;
+
+    /// <summary>Offset 0 (64B): Row-major Unity LH object-to-world transform.</summary>
+    public NumericsMatrix4x4 ObjectToWorld;
+
+    /// <summary>Offset 64 (64B): Row-major inverse of ObjectToWorld (used for normal transform without transpose).</summary>
+    public NumericsMatrix4x4 WorldToObject;
+
+    /// <summary>Offset 128 (16B): w = handedness sign (+1 normal, -1 mirrored transform).</summary>
+    public NumericsVector4 WorldTransformParams;
+
+    /// <summary>Offset 144 (16B): (scale.x, scale.y, offset.x, offset.y) applied to TEXCOORD1.</summary>
+    public NumericsVector4 LightmapST;
+
+    /// <summary>Offset 160 (16B): Linear RGBA base albedo multiplier.</summary>
+    public NumericsVector4 BaseColor;
+
+    /// <summary>Offset 176 (16B): rgb = linear emission color, w = emission strength multiplier.</summary>
+    public NumericsVector4 EmissionColor;
+
+    /// <summary>Offset 192 (16B): (scale.x, scale.y, offset.x, offset.y) applied to TEXCOORD0.</summary>
+    public NumericsVector4 UvScaleOffset;
+
+    /// <summary>Offset 208 (16B): (metallic [0..1], smoothness [0..1], normalScale, occlusionStrength [0..1]).</summary>
+    public NumericsVector4 PbrParams;
+
+    /// <summary>Offset 224 (4B): Alpha test cutoff threshold when <see cref="FallbackSurfaceFlags.AlphaClip"/> is set.</summary>
+    public float AlphaCutoff;
+
+    /// <summary>Offset 228 (4B): <see cref="FallbackMaskPackingMode"/> value for _MaskMap (t2).</summary>
+    public uint MaskMode;
+
+    /// <summary>Offset 232 (4B): <see cref="FallbackSurfaceFlags"/> bitmask.</summary>
+    public uint SurfaceFlags;
+
+    /// <summary>Offset 236 (4B): Linear HDR multiplier applied to unity_Lightmap (values &lt;= 0 default to 1.0).</summary>
+    public float LightmapHdrScale;
+
+    public static FallbackObjectCb CreateDefault() => new()
+    {
+        ObjectToWorld = NumericsMatrix4x4.Identity,
+        WorldToObject = NumericsMatrix4x4.Identity,
+        WorldTransformParams = new NumericsVector4(0f, 0f, 0f, 1f),
+        LightmapST = new NumericsVector4(1f, 1f, 0f, 0f),
+        BaseColor = NumericsVector4.One,
+        EmissionColor = NumericsVector4.Zero,
+        UvScaleOffset = new NumericsVector4(1f, 1f, 0f, 0f),
+        PbrParams = new NumericsVector4(0f, 0.5f, 1f, 1f),
+        AlphaCutoff = 0.5f,
+        MaskMode = 0u,
+        SurfaceFlags = 0u,
+        LightmapHdrScale = 1f
+    };
+}
+
+/// <summary>
+/// Constant buffer (<c>cb0</c>, 192 bytes / 12 float4 registers) for
+/// <see cref="SceneRendererBuiltinShaders.ShadowCasterOpaqueVs"/> and
+/// <see cref="SceneRendererBuiltinShaders.ShadowCasterAlphaClipPs"/>.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct ShadowCasterCb
+{
+    public const int Slot = 0;
+    public const int SizeInBytes = 192;
+
+    /// <summary>Offset 0 (64B): Row-major directional light View * Reversed-Z Ortho Projection matrix.</summary>
+    public NumericsMatrix4x4 LightViewProj;
+
+    /// <summary>Offset 64 (64B): Row-major Unity LH object-to-world transform.</summary>
+    public NumericsMatrix4x4 ObjectToWorld;
+
+    /// <summary>Offset 128 (16B): (depthBias, normalBias, 0, 0) following Unity _ShadowBias sign convention (negative pushes away from light).</summary>
+    public NumericsVector4 ShadowBias;
+
+    /// <summary>Offset 144 (16B): xyz = unit direction toward directional light (Unity LH).</summary>
+    public NumericsVector4 LightDir;
+
+    /// <summary>Offset 160 (16B): (scale.x, scale.y, offset.x, offset.y) applied to TEXCOORD0.</summary>
+    public NumericsVector4 UvScaleOffset;
+
+    /// <summary>Offset 176 (16B): (alphaCutoff, optionalAlphaScale [&lt;= 0 defaults to 1.0], 0, 0).</summary>
+    public NumericsVector4 Cutoff;
+
+    public static ShadowCasterCb CreateDefault() => new()
+    {
+        LightViewProj = NumericsMatrix4x4.Identity,
+        ObjectToWorld = NumericsMatrix4x4.Identity,
+        ShadowBias = NumericsVector4.Zero,
+        LightDir = new NumericsVector4(0f, 1f, 0f, 0f),
+        UvScaleOffset = new NumericsVector4(1f, 1f, 0f, 0f),
+        Cutoff = new NumericsVector4(0.5f, 1f, 0f, 0f)
+    };
+}
+
+/// <summary>
+/// Constant buffer (<c>cb0</c>, 176 bytes / 11 float4 registers) for
+/// <see cref="SceneRendererBuiltinShaders.ScreenSpaceShadowCollectPs"/>.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct ScreenSpaceShadowCb
+{
+    public const int Slot = 0;
+    public const int SizeInBytes = 176;
+
+    /// <summary>Offset 0 (64B): Row-major inverse of (View * Reversed-Z Projection) to reconstruct world position from depth.</summary>
+    public NumericsMatrix4x4 InvViewProj;
+
+    /// <summary>Offset 64 (64B): Row-major world-to-shadow-texture matrix mapping posWS to (u, v, depth, w).</summary>
+    public NumericsMatrix4x4 MainLightWorldToShadow;
+
+    /// <summary>Offset 128 (16B): xyz = camera world position (Unity LH) for shadow distance fade.</summary>
+    public NumericsVector4 CameraPos;
+
+    /// <summary>Offset 144 (16B): (strength [0..1], soft [&gt;0.5 = 9-tap tent PCF], fadeScale, fadeBias).</summary>
+    public NumericsVector4 MainLightShadowParams;
+
+    /// <summary>Offset 160 (16B): (1/width, 1/height, width, height) of the shadow map.</summary>
+    public NumericsVector4 MainLightShadowmapSize;
+
+    public static ScreenSpaceShadowCb CreateDefault() => new()
+    {
+        InvViewProj = NumericsMatrix4x4.Identity,
+        MainLightWorldToShadow = NumericsMatrix4x4.Identity,
+        MainLightShadowParams = new NumericsVector4(1f, 1f, 0f, 0f),
+        MainLightShadowmapSize = new NumericsVector4(1f / 2048f, 1f / 2048f, 2048f, 2048f)
+    };
+}
+
+/// <summary>
+/// Constant buffer (<c>cb0</c>, 16 bytes / 1 float4 register) for
+/// <see cref="SceneRendererBuiltinShaders.CubemapPrefilterPs"/>.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct CubemapPrefilterCb
+{
+    public const int Slot = 0;
+    public const int SizeInBytes = 16;
+
+    /// <summary>Offset 0 (4B): Cubemap face index (0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z).</summary>
+    public uint FaceIndex;
+
+    /// <summary>Offset 4 (4B): Perceptual roughness in [0..1] (&lt;= 0.001 executes crisp mip-0 pass-through).</summary>
+    public float Roughness;
+
+    /// <summary>Offset 8 (4B): Resolution in pixels of one source cubemap face (e.g. 128).</summary>
+    public float SourceSize;
+
+    /// <summary>Offset 12 (4B): Importance-sampling tap count (0 defaults to 32; clamped to [1..64]).</summary>
+    public uint SampleCount;
+
+    public static CubemapPrefilterCb CreateDefault(uint faceIndex = 0u, float roughness = 0f, float sourceSize = 128f, uint sampleCount = 32u) => new()
+    {
+        FaceIndex = faceIndex,
+        Roughness = roughness,
+        SourceSize = sourceSize,
+        SampleCount = sampleCount
+    };
+}
+
+/// <summary>
+/// Metadata entry describing one precompiled SM 4.0 DXBC shader blob.
+/// </summary>
+internal readonly record struct BuiltinDxbcShaderInfo(
+    string Name,
+    ShaderPreviewProgramKind Stage,
+    byte[] Bytecode);
+
+/// <summary>
+/// Metadata entry describing a paired built-in graphics pipeline (vertex + fragment stages and vertex layout).
+/// </summary>
+internal readonly record struct BuiltinDxbcPipelineInfo(
+    string Name,
+    byte[] VertexBytecode,
+    byte[] FragmentBytecode,
+    IReadOnlyList<PreviewVertexAttribute> VertexAttributes,
+    int VertexStride,
+    bool DepthOnly);
+
+/// <summary>
+/// Precompiled SM 4.0 DXBC built-in shaders for the unified GPU SceneRenderer.
+/// Executed natively by Direct3D 11 on Windows and transpiled via <c>DxbcToGlslTranslator</c>
+/// on Linux/macOS OpenGL with zero runtime shader compiler dependency.
+/// </summary>
+internal static class SceneRendererBuiltinShaders
+{
+    // --- Texture and sampler slot bindings ---
+
+    // Pass 1: Fallback PBR Uber-Shader (cb0 = SceneFrameCb, cb1 = FallbackObjectCb)
+    public const int FallbackBaseMapSlot = 0;
+    public const int FallbackNormalMapSlot = 1;
+    public const int FallbackMaskMapSlot = 2;
+    public const int FallbackEmissionMapSlot = 3;
+    public const int FallbackShadowMapSlot = 4;
+    public const int FallbackSpecCubeSlot = 5;
+    public const int FallbackLightmapSlot = 6;
+    public const int FallbackLightmapDirSlot = 7;
+    public const int FallbackShadowMaskSlot = 8;
+    public const int FallbackLinearSamplerSlot = 0;
+    public const int FallbackShadowCmpSamplerSlot = 1;
+
+    // Pass 2: Fallback ShadowCaster (cb0 = ShadowCasterCb)
+    public const int ShadowCasterBaseMapSlot = 0;
+    public const int ShadowCasterLinearSamplerSlot = 0;
+
+    // Pass 3: GPU ACES Tonemap Resolve & Built-in Gamma Merge (no CB required)
+    public const int ResolveSourceTexSlot = 0;
+    public const int ResolveLinearSamplerSlot = 0;
+
+    // Pass 4: Built-in Screen-Space Shadow Collector (cb0 = ScreenSpaceShadowCb)
+    public const int ScreenSpaceDepthTexSlot = 0;
+    public const int ScreenSpaceShadowMapSlot = 1;
+    public const int ScreenSpacePointSamplerSlot = 0;
+    public const int ScreenSpaceShadowCmpSamplerSlot = 1;
+
+    // Pass 5: Skybox-to-Cubemap Mip Prefilter (cb0 = CubemapPrefilterCb)
+    public const int CubemapPrefilterSourceSlot = 0;
+    public const int CubemapPrefilterSamplerSlot = 0;
+
+    /// <summary>
+    /// Input layout matching <see cref="ShaderPreviewRenderer.Vertex"/> for <see cref="FallbackPbrVs"/>.
+    /// </summary>
+    internal static readonly PreviewVertexAttribute[] FallbackPbrVertexAttributes =
+    [
+        new("POSITION", 0, 0, 4),
+        new("NORMAL", 0, 16, 4),
+        new("TANGENT", 0, 32, 4),
+        new("COLOR", 0, 48, 4),
+        new("TEXCOORD", 0, 64, 4),
+        new("TEXCOORD", 1, 80, 4)
+    ];
+
+    /// <summary>
+    /// Input layout matching <see cref="ShaderPreviewRenderer.Vertex"/> for <see cref="ShadowCasterOpaqueVs"/>.
+    /// </summary>
+    internal static readonly PreviewVertexAttribute[] ShadowCasterVertexAttributes =
+    [
+        new("POSITION", 0, 0, 4),
+        new("NORMAL", 0, 16, 4),
+        new("TEXCOORD", 0, 64, 4)
+    ];
+
+    /// <summary>
+    /// Empty vertex layout for procedural <c>SV_VertexID</c> fullscreen triangle passes.
+    /// </summary>
+    internal static readonly PreviewVertexAttribute[] FullscreenVertexAttributes = [];
+
+    // --- Embedded verified SM 4.0 DXBC bytecode ---
+
+    // Precompiled SM 4.0 DXBC (1572 bytes)
+    private static readonly byte[] _FallbackPbrVs = Convert.FromBase64String(
+        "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");
+
+    // Precompiled SM 4.0 DXBC (17368 bytes)
+    private static readonly byte[] _FallbackPbrPs = Convert.FromBase64String(
+        "RFhCQ3NWdHXAEOqc2YjDOUiqERcBAAAA2EMAAAMAAAAsAAAACAEAADwBAABJU0dO1AAAAAcAAAAIAAAAsAAAAAAAAAABAAAAAwAA" +
+        "AAAAAAAPAAAAvAAAAAAAAAAAAAAAAwAAAAEAAAAHBwAAvAAAAAEAAAAAAAAAAwAAAAIAAAAHBwAAvAAAAAIAAAAAAAAAAwAAAAMA" +
+        "AAAPDwAAvAAAAAMAAAAAAAAAAwAAAAQAAAAPDwAAvAAAAAQAAAAAAAAAAwAAAAUAAAAPDwAAxQAAAAAAAAAJAAAAAQAAAAYAAAAB" +
+        "AQAAU1ZfUG9zaXRpb24AVEVYQ09PUkQAU1ZfSXNGcm9udEZhY2UAT1NHTiwAAAABAAAACAAAACAAAAAAAAAAAAAAAAMAAAAAAAAA" +
+        "DwAAAFNWX1RhcmdldACrq1NIRFKUQgAAQAAAAKUQAABZCAAERo4gAAAAAABYAAAAWQAABEaOIAABAAAADwAAAFoAAAMAYBAAAAAA" +
+        "AFoIAAMAYBAAAQAAAFgYAAQAcBAAAAAAAFVVAABYGAAEAHAQAAEAAABVVQAAWBgABABwEAACAAAAVVUAAFgYAAQAcBAAAwAAAFVV" +
+        "AABYGAAEAHAQAAQAAABVVQAAWDAABABwEAAFAAAAVVUAAFgYAAQAcBAABgAAAFVVAABYGAAEAHAQAAcAAABVVQAAWBgABABwEAAI" +
+        "AAAAVVUAAGIQAANyEBAAAQAAAGIQAANyEBAAAgAAAGIQAAPyEBAAAwAAAGIQAAPyEBAABAAAAGIQAAPyEBAABQAAAGMIAAQSEBAA" +
+        "BgAAAAkAAABlAAAD8iAQAAAAAABoAAACDwAAAAsAAAUyABAAAAAAAEYQEAAFAAAADAAABcIAEAAAAAAABhQQAAUAAABJAAAN8gAQ" +
+        "AAEAAABGEBAABQAAAEZ+EAAAAAAAAGAQAAAAAABGABAAAAAAAOYKEAAAAAAAOAAACPIAEAABAAAARg4QAAEAAABGjiAAAQAAAAoA" +
+        "AAA4AAAH8gAQAAEAAABGDhAAAQAAAEYeEAAEAAAANAAACnIAEAABAAAARgIQAAEAAAACQAAAAAAAAAAAAAAAAAAAAAAAADYgAAWC" +
+        "ABAAAQAAADoAEAABAAAAAQAAC3IAEAACAAAApoogAAEAAAAOAAAAAkAAAAEAAAAIAAAAIAAAAAAAAAAnAAAHEgAQAAIAAAAKABAA" +
+        "AgAAAAFAAAAAAAAAAAAACYIAEAACAAAAOgAQAAEAAAAKgCCAQQAAAAEAAAAOAAAAMQAAB4IAEAACAAAAOgAQAAIAAAABQAAAAAAA" +
+        "AAEAAAcSABAAAgAAAAoAEAACAAAAOgAQAAIAAAANAAQDCgAQAAIAAAA0AAAL8gAQAAMAAABGjiAAAQAAAAsAAAACQAAAAAAAAAAA" +
+        "AAAAAAAAAAAAADgAAAdyABAABAAAAPYPEAADAAAARgIQAAMAAAAfAAQDGgAQAAIAAABJAAAN8gAQAAUAAABGEBAABQAAAEZ+EAAD" +
+        "AAAAAGAQAAAAAABGABAAAAAAAOYKEAAAAAAANAAACrIAEAACAAAARggQAAUAAAACQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcSABAA" +
+        "AwAAABoAEAAEAAAACgAQAAQAAAAyAAAJEgAQAAMAAAAqABAAAwAAADoAEAADAAAACgAQAAMAAAAxAAAHEgAQAAMAAAABQAAArMUn" +
+        "NwoAEAADAAAAOAAAB+IAEAADAAAABg0QAAIAAAAGCRAABAAAADcAAAlyABAABAAAAAYAEAADAAAAlgcQAAMAAABGAxAAAgAAABUA" +
+        "AAEfAAQDKgAQAAIAAAAAAAAHcgAQAAIAAABGAhAAAQAAAEYCEAAEAAAAAQAAC3IAEAADAAAApoogAAEAAAAOAAAAAkAAAAAIAAAA" +
+        "EAAAACAAAAAAAAAgAAAKcgAQAAUAAABGAhAAAwAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAAQAAB4IAEAACAAAAGgAQAAUAAAAKABAA" +
+        "BQAAAAEAAAeCABAAAgAAACoAEAAFAAAAOgAQAAIAAAAAAAAJcgAQAAUAAABGEhAAAQAAAEaCIIBBAAAAAAAAAAQAAAAQAAAHQgAQ" +
+        "AAMAAABGAhAABQAAAEYCEAAFAAAASwAABUIAEAADAAAAKgAQAAMAAAA4AAAIggAQAAMAAAAqABAAAwAAAAqAIAAAAAAADQAAADIg" +
+        "AAuCABAABAAAACoAEAADAAAAKoAgAAAAAAANAAAAOoAgAAAAAAANAAAAOAAACUIAEAADAAAAKgAQAAMAAAAagCCAQQAAAAAAAAAN" +
+        "AAAAGQAABUIAEAADAAAAKgAQAAMAAAAzAAAHQgAQAAMAAAAqABAAAwAAAAFAAAAAAIA/OAAAB4IAEAADAAAAOgAQAAMAAAA6ABAA" +
+        "AwAAABkAAAaCABAAAwAAADoAEIBBAAAAAwAAADcAAAkiABAAAwAAABoAEAADAAAAKgAQAAMAAAA6ABAAAwAAADcAAAkSABAAAwAA" +
+        "AAoAEAADAAAAOgAQAAQAAAAaABAAAwAAAAAAAAniABAAAwAAAAYJEAACAAAABokggEEAAAAAAAAADgAAADIAAApyABAAAwAAAAYA" +
+        "EAADAAAAlgcQAAMAAABGgiAAAAAAAA4AAAA3AAAJcgAQAAIAAAD2DxAAAgAAAEYCEAACAAAARgIQAAMAAAA0AAAKciAQAAAAAABG" +
+        "AhAAAgAAAAJAAAAAAAAAAAAAAAAAAAAAAAAANgAABYIgEAAAAAAAOgAQAAEAAAA+AAABFQAAAQsAAAUyABAAAgAAAOYaEAAFAAAA" +
+        "DAAABcIAEAACAAAAph4QAAUAAAAAAAAJcgAQAAMAAABGEhCAQQAAAAEAAABGgiAAAAAAAAQAAAAQAAAHggAQAAMAAABGAhAAAwAA" +
+        "AEYCEAADAAAAMQAAB4IAEAAEAAAAAUAAAHfMKzI6ABAAAwAAAEQAAAUSABAABQAAADoAEAADAAAAOAAAB3IAEAADAAAARgIQAAMA" +
+        "AAAGABAABQAAADcAAAxyABAAAwAAAPYPEAAEAAAARgIQAAMAAAACQAAAAAAAAAAAAAAAAIA/AAAAABAAAAeCABAABAAAAEYSEAAC" +
+        "AAAARhIQAAIAAAAxAAAHEgAQAAUAAAABQAAAd8wrMjoAEAAEAAAARAAABYIAEAAEAAAAOgAQAAQAAAA4AAAH4gAQAAUAAAD2DxAA" +
+        "BAAAAAYZEAACAAAANwAADHIAEAAFAAAABgAQAAUAAACWBxAABQAAAAJAAAAAAAAAAACAPwAAAAAAAAAAAQAAC/IAEAAGAAAApoog" +
+        "AAEAAAAOAAAAAkAAAABAAAACAAAABAAAAIAAAAAnAAAKkgAQAAYAAAAGDBAABgAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAOwAABYIA" +
+        "EAAEAAAAChAQAAYAAAABAAAHggAQAAQAAAA6ABAABAAAAAoAEAAGAAAANwAACnIAEAAFAAAA9g8QAAQAAABGAhCAQQAAAAUAAABG" +
+        "AhAABQAAAB8ABAMaABAABgAAAAsAAAVyABAABwAAAJYUEAABAAAADAAABXIAEAAIAAAAJhkQAAEAAABJAAAN8gAQAAkAAABGEBAA" +
+        "BQAAAEZ+EAABAAAAAGAQAAAAAABGABAAAAAAAOYKEAAAAAAAMgAADzIAEAAGAAAARgAQAAkAAAACQAAAAAAAQAAAAEAAAAAAAAAA" +
+        "AAJAAAAAAIC/AACAvwAAAAAAAAAAOAAACDIAEAAJAAAARgAQAAYAAACmiiAAAQAAAA0AAAAPAAAHggAQAAQAAABGABAACQAAAEYA" +
+        "EAAJAAAAAAAACIIAEAAEAAAAOgAQgEEAAAAEAAAAAUAAAAAAgD80AAAHggAQAAQAAAA6ABAABAAAAAFAAAAAAAAASwAABYIAEAAE" +
+        "AAAAOgAQAAQAAAA0AAAHQgAQAAkAAAA6ABAABAAAAAFAAABvEoM6EAAAB4IAEAAEAAAARgIQAAkAAABGAhAACQAAAEQAAAWCABAA" +
+        "BAAAADoAEAAEAAAAOAAAB3IAEAAJAAAA9g8QAAQAAABGAhAACQAAABAAAAeCABAABAAAAEYCEAAFAAAARhIQAAMAAAAyAAAKcgAQ" +
+        "AAoAAABGAhCAQQAAAAUAAAD2DxAABAAAAEYSEAADAAAAEAAAB4IAEAAEAAAARgIQAAoAAABGAhAACgAAADEAAAcSABAABgAAAAFA" +
+        "AACsxSc3OgAQAAQAAABEAAAFggAQAAQAAAA6ABAABAAAADgAAAdyABAACgAAAPYPEAAEAAAARgIQAAoAAAAxAAAHggAQAAQAAAA6" +
+        "EBAAAwAAAAFAAAAAAAAANwAACYIAEAAEAAAAOgAQAAQAAAABQAAAAACAvwFAAAAAAIA/MQAACCIAEAAGAAAAOoAgAAEAAAAIAAAA" +
+        "AUAAAAAAAAA3AAAJIgAQAAYAAAAaABAABgAAAAFAAAAAAIC/AUAAAAAAgD84AAAHcgAQAAsAAAAmCRAABQAAAJYEEAAKAAAAMgAA" +
+        "CnIAEAALAAAAlgQQAAUAAAAmCRAACgAAAEYCEIBBAAAACwAAADgAAAeCABAABAAAADoAEAAEAAAAGgAQAAYAAAA4AAAHcgAQAAsA" +
+        "AAD2DxAABAAAAEYCEAALAAAAOAAAB3IAEAALAAAAVgUQAAkAAABGAhAACwAAADIAAAlyABAACgAAAEYCEAAKAAAABgAQAAkAAABG" +
+        "AhAACwAAADIAAAlyABAACgAAAEYCEAAFAAAApgoQAAkAAABGAhAACgAAABAAAAeCABAABAAAAEYCEAAKAAAARgIQAAoAAAAxAAAH" +
+        "IgAQAAYAAAABQAAAd8wrMjoAEAAEAAAARAAABYIAEAAEAAAAOgAQAAQAAAA4AAAHcgAQAAoAAAD2DxAABAAAAEYCEAAKAAAANwAA" +
+        "CXIAEAAKAAAAVgUQAAYAAABGAhAACgAAAEYCEAAFAAAAOAAAB3IAEAALAAAAlgQQAAUAAABGAhAACAAAADIAAApyABAACAAAACYJ" +
+        "EAAIAAAAJgkQAAUAAABGAhCAQQAAAAsAAAA4AAAHcgAQAAsAAAAmCRAABQAAAEYCEAAHAAAAMgAACnIAEAAHAAAAlgQQAAUAAACW" +
+        "BBAABwAAAEYCEIBBAAAACwAAADgAAAdyABAACwAAAKYKEAAAAAAARgIQAAcAAAAyAAAJcgAQAAsAAABGAhAACAAAAAYAEAAAAAAA" +
+        "RgIQAAsAAAA4AAAHcgAQAAcAAAD2DxAAAAAAAEYCEAAHAAAAMgAACXIAEAAHAAAARgIQAAgAAABWBRAAAAAAAEYCEAAHAAAAEAAA" +
+        "B4IAEAAEAAAARgIQAAsAAABGAhAACwAAABAAAAciABAABgAAAEYCEAAHAAAARgIQAAcAAAA0AAAHggAQAAQAAAA6ABAABAAAABoA" +
+        "EAAGAAAANAAAB4IAEAAEAAAAOgAQAAQAAAABQAAA/+bbLkQAAAWCABAABAAAADoAEAAEAAAAOAAABzIAEAAIAAAA9g8QAAQAAABG" +
+        "ABAACQAAADgAAAdyABAABwAAAEYCEAAHAAAAVgUQAAgAAAAyAAAJcgAQAAcAAABGAhAACwAAAAYAEAAIAAAARgIQAAcAAAAyAAAJ" +
+        "cgAQAAcAAABGAhAABQAAAKYKEAAJAAAARgIQAAcAAAAQAAAHggAQAAQAAABGAhAABwAAAEYCEAAHAAAAMQAAByIAEAAGAAAAAUAA" +
+        "AHfMKzI6ABAABAAAAEQAAAWCABAABAAAADoAEAAEAAAAOAAAB3IAEAAHAAAA9g8QAAQAAABGAhAABwAAADcAAAlyABAABwAAAFYF" +
+        "EAAGAAAARgIQAAcAAABGAhAABQAAADcAAAlyABAABQAAAAYAEAAGAAAARgIQAAoAAABGAhAABwAAABUAAAE2IAAGcgAQAAcAAABG" +
+        "gyAAAQAAAA0AAAAfAAQDKgAQAAYAAABJAAAN8gAQAAAAAABGEBAABQAAAEZ7EAACAAAAAGAQAAAAAABGABAAAAAAAOYKEAAAAAAA" +
+        "IAAACIIAEAAEAAAAGoAgAAEAAAAOAAAAAUAAAAEAAAAfAAQDOgAQAAQAAAA2IAAFMgAQAAcAAACGABAAAAAAADYAAAUSABAABgAA" +
+        "AAFAAAAAAIA/EgAAAQAgAAgSABAACAAAABoAEIBBAAAAAAAAAAFAAAAAAIA/NiAABfIAEAAAAAAARg4QAAAAAAAgAAAL8gAQAAkA" +
+        "AABWhSAAAQAAAA4AAAACQAAAAgAAAAMAAAAEAAAABQAAADYAAAViABAACAAAAPYMEAAAAAAANgAABYIAEAAHAAAAAUAAAAAAgD83" +
+        "AAAJcgAQAAoAAAD2DxAACQAAABYGEAAIAAAARgMQAAcAAAA2AAAFMgAQAAsAAABGABAABwAAADYAAAVCABAACwAAABoAEAAAAAAA" +
+        "NwAACXIAEAAKAAAApgoQAAkAAABGAhAACwAAAEYCEAAKAAAANgAABYIAEAAIAAAAAUAAAAAAgD83AAAJcgAQAAgAAABWBRAACQAA" +
+        "ABYHEAAIAAAARgIQAAoAAAA3AAAJcgAQAAYAAAAGABAACQAAABYGEAAAAAAAJgkQAAgAAAA2AAAFMgAQAAcAAACWBRAABgAAABUA" +
+        "AAESAAABNgAABRIAEAAGAAAAAUAAAAAAgD8VAAABAAAABxIAEAAAAAAACgAQAAYAAAABQAAAAACAvzIAAAkSABAAAAAAACoAEAAH" +
+        "AAAACgAQAAAAAAABQAAAAACAPxAAAAciABAAAAAAAEYCEAAFAAAARgIQAAMAAAA0AAAHIgAQAAAAAAAaABAAAAAAAAFAAAAXt9E4" +
+        "EAAACUIAEAAAAAAARoIgAAAAAAAFAAAARoIgAAAAAAAFAAAAMQAAB4IAEAAAAAAAAUAAAHfMKzIqABAAAAAAAEQAAAVCABAAAAAA" +
+        "ACoAEAAAAAAAOAAACHIAEAAGAAAApgoQAAAAAABGgiAAAAAAAAUAAAA3AAAMcgAQAAYAAAD2DxAAAAAAAEYCEAAGAAAAAkAAAAAA" +
+        "AAAAAIA/AAAAAAAAAAA0AAALcgAQAAgAAABGgiAAAAAAAAYAAAACQAAAAAAAAAAAAAAAAAAAAAAAADIgAAtCABAAAAAAADoAEAAD" +
+        "AAAAKoAgAAAAAAAHAAAAOoAgAAAAAAAHAAAANiAABoIAEAAAAAAACoAgAAAAAAAHAAAAMQAAB4IAEAADAAAAAUAAABe30Tg6ABAA" +
+        "AAAAAAEAAAeCABAAAwAAADoAEAADAAAAOgAQAAYAAAAfAAQDOgAQAAMAAAA4AAAI8gAQAAkAAABWFRAAAQAAAEaOIAAAAAAACQAA" +
+        "ADIAAAryABAACQAAAAYQEAABAAAARo4gAAAAAAAIAAAARg4QAAkAAAAyAAAK8gAQAAkAAACmGhAAAQAAAEaOIAAAAAAACgAAAEYO" +
+        "EAAJAAAAAAAACPIAEAAJAAAARg4QAAkAAABGjiAAAAAAAAsAAAA0AAAIggAQAAQAAAA6ABCAgQAAAAkAAAABQAAAvTeGNQ4AAAdy" +
+        "ABAACQAAAEYCEAAJAAAA9g8QAAQAAAAxAAAKwgAQAAcAAAAGBBAACQAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAMQAACjIAEAAKAAAA" +
+        "AkAAAAAAgD8AAIA/AAAAAAAAAABGABAACQAAADwAAAeCABAABAAAACoAEAAHAAAACgAQAAoAAAA8AAAHggAQAAQAAAA6ABAABwAA" +
+        "ADoAEAAEAAAAPAAAB4IAEAAEAAAAGgAQAAoAAAA6ABAABAAAAB0AAAeCABAABgAAAAFAAAAAAAAAKgAQAAkAAAA8AAAHggAQAAQA" +
+        "AAA6ABAABAAAADoAEAAGAAAAHQAAB4IAEAAGAAAAKgAQAAkAAAABQAAAAACAPzwAAAeCABAABAAAADoAEAAEAAAAOgAQAAYAAAAf" +
+        "AAADOgAQAAQAAAAdAAAIggAQAAQAAAABQAAAAAAAPxqAIAAAAAAABwAAAB8ABAM6ABAABAAAAEcAAAuCABAABgAAAEYAEAAJAAAA" +
+        "BnAQAAQAAAAAYBAAAQAAACoAEAAJAAAAEgAAATYAAAWCABAABgAAAAFAAAAAAIA/FQAAAR8AAAM6ABAABAAAADYAAAeyABAACgAA" +
+        "AEaEIIBBAAAAAAAAAAwAAAAAAAAHwgAQAAcAAAAGBBAACQAAAAYEEAAKAAAARwAAC4IAEAAEAAAA5goQAAcAAAAGcBAABAAAAABg" +
+        "EAABAAAAKgAQAAkAAAA2AAAFQgAQAAoAAAABQAAAAAAAAAAAAAfCABAABwAAAAYEEAAJAAAApg4QAAoAAABHAAALQgAQAAcAAADm" +
+        "ChAABwAAAAZwEAAEAAAAAGAQAAEAAAAqABAACQAAADIAAAmCABAABAAAACoAEAAHAAAAAUAAAAAAAEA6ABAABAAAADIAAA3yABAA" +
+        "CgAAAEaEIAAAAAAADAAAAAJAAAAAAIA/AACAvwAAgL8AAIA/RgQQAAkAAABHAAALQgAQAAcAAABGABAACgAAAAZwEAAEAAAAAGAQ" +
+        "AAEAAAAqABAACQAAAAAAAAeCABAABAAAADoAEAAEAAAAKgAQAAcAAAA2AAAHEgAQAAsAAAAKgCCAQQAAAAAAAAAMAAAANgAACKIA" +
+        "EAALAAAAAkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHwgAQAAcAAAAGBBAACQAAAAYEEAALAAAARwAAC0IAEAAHAAAA5goQAAcAAAAG" +
+        "cBAABAAAAABgEAABAAAAKgAQAAkAAAAyAAAJggAQAAQAAAAqABAABwAAAAFAAAAAAABAOgAQAAQAAABHAAALQgAQAAcAAABGABAA" +
+        "CQAAAAZwEAAEAAAAAGAQAAEAAAAqABAACQAAADIAAAmCABAABAAAACoAEAAHAAAAAUAAAAAAgEA6ABAABAAAADYAAAZCABAACwAA" +
+        "AAqAIAAAAAAADAAAAAAAAAfCABAABwAAAAYEEAAJAAAApg4QAAsAAABHAAALQgAQAAcAAADmChAABwAAAAZwEAAEAAAAAGAQAAEA" +
+        "AAAqABAACQAAADIAAAmCABAABAAAACoAEAAHAAAAAUAAAAAAAEA6ABAABAAAAEcAAAtCABAABwAAAOYKEAAKAAAABnAQAAQAAAAA" +
+        "YBAAAQAAACoAEAAJAAAAAAAAB4IAEAAEAAAAOgAQAAQAAAAqABAABwAAADYAAAUSABAACgAAAAFAAAAAAAAANgAABiIAEAAKAAAA" +
+        "GoAgAAAAAAAMAAAAAAAAB8IAEAAHAAAABgQQAAkAAAAGBBAACgAAAEcAAAtCABAABwAAAOYKEAAHAAAABnAQAAQAAAAAYBAAAQAA" +
+        "ACoAEAAJAAAAMgAACYIAEAAEAAAAKgAQAAcAAAABQAAAAAAAQDoAEAAEAAAAAAAACMIAEAAHAAAABgQQAAkAAAAGhCAAAAAAAAwA" +
+        "AABHAAALQgAQAAcAAADmChAABwAAAAZwEAAEAAAAAGAQAAEAAAAqABAACQAAAAAAAAeCABAABAAAADoAEAAEAAAAKgAQAAcAAAA4" +
+        "AAAHggAQAAYAAAA6ABAABAAAAAFAAAAAAIA9FQAAARIAAAE2AAAFggAQAAYAAAABQAAAAACAPxUAAAEAAAAHggAQAAQAAAA6ABAA" +
+        "BgAAAAFAAAAAAIC/MgAACYIAEAAEAAAAOgAQAAAAAAA6ABAABAAAAAFAAAAAAIA/AAAACIIAEAAGAAAAOgAQgEEAAAAEAAAAAUAA" +
+        "AAAAgD8yAAAJggAQAAQAAAAqABAAAAAAADoAEAAGAAAAOgAQAAQAAAASAAABNgAABYIAEAAEAAAAAUAAAAAAgD8VAAABAQAAC3IA" +
+        "EAAJAAAApoogAAEAAAAOAAAAAkAAAAAEAAAQAAAAQAAAAAAAAAAfAAQDCgAQAAkAAABJAAAN8gAQAAoAAADmGhAABQAAAEZ+EAAI" +
+        "AAAAAGAQAAAAAABGABAAAgAAAOYKEAACAAAAAAAAB4IAEAAGAAAACgAQAAoAAAABQAAAAACAvzIAAAmCABAAAAAAADoAEAAAAAAA" +
+        "OgAQAAYAAAABQAAAAACAPzMAAAeCABAABgAAADoAEAAAAAAAOgAQAAQAAAAAAAAIQgAQAAcAAAA6ABAAAAAAADoAEIBBAAAABgAA" +
+        "ADIAAAlCABAAAAAAACoAEAAAAAAAKgAQAAcAAAA6ABAABgAAADcAAAmCABAABAAAADoAEAADAAAAKgAQAAAAAAA6ABAAAAAAABUA" +
+        "AAEfAAQDGgAQAAkAAAAxAAAIQgAQAAAAAAABQAAArMUnNzqAIAABAAAADgAAADcAAApCABAAAAAAACoAEAAAAAAAOoAgAAEAAAAO" +
+        "AAAAAUAAAAAAgD9JAAAN8gAQAAoAAADmGhAABQAAAEZ+EAAGAAAAAGAQAAAAAABGABAAAgAAAOYKEAACAAAANAAACrIAEAAJAAAA" +
+        "RggQAAoAAAACQAAAAAAAAAAAAAAAAAAAAAAAADgAAAeyABAACQAAAKYKEAAAAAAARgwQAAkAAAABAAAIQgAQAAAAAAAqgCAAAQAA" +
+        "AA4AAAABQAAAAAIAAB8ABAMqABAAAAAAAEkAAA3yABAAAgAAAOYaEAAFAAAARn4QAAcAAAAAYBAAAAAAAEYAEAACAAAA5goQAAIA" +
+        "AAAyAAAPcgAQAAIAAABGAhAAAgAAAAJAAAAAAABAAAAAQAAAAEAAAAAAAkAAAAAAgL8AAIC/AACAvwAAAAAQAAAHQgAQAAAAAABG" +
+        "AhAABQAAAEYCEAACAAAAMgAACUIAEAAAAAAAKgAQAAAAAAABQAAAAAAAPwFAAAAAAAA/NAAAB4IAEAAAAAAAOgAQAAIAAAABQAAA" +
+        "F7fROA4AAAdCABAAAAAAACoAEAAAAAAAOgAQAAAAAAA4AAAHsgAQAAkAAACmChAAAAAAAEYMEAAJAAAAFQAAARIAAAE2AAAFggAQ" +
+        "AAUAAAABQAAAAACAPxEAAAgSABAAAgAAAEaOIAAAAAAADwAAAEYOEAAFAAAAEQAACCIAEAACAAAARo4gAAAAAAAQAAAARg4QAAUA" +
+        "AAARAAAIQgAQAAIAAABGjiAAAAAAABEAAABGDhAABQAAADgAAAfyABAACgAAAJYCEAAFAAAARgoQAAUAAAARAAAIEgAQAAsAAABG" +
+        "jiAAAAAAABIAAABGDhAACgAAABEAAAgiABAACwAAAEaOIAAAAAAAEwAAAEYOEAAKAAAAEQAACEIAEAALAAAARo4gAAAAAAAUAAAA" +
+        "Rg4QAAoAAAA4AAAHQgAQAAAAAAAaABAABQAAABoAEAAFAAAAMgAACkIAEAAAAAAACgAQAAUAAAAKABAABQAAACoAEIBBAAAAAAAA" +
+        "AAAAAAdyABAAAgAAAEYCEAACAAAARgIQAAsAAAAyAAAKcgAQAAIAAABGgiAAAAAAABUAAACmChAAAAAAAEYCEAACAAAANAAACrIA" +
+        "EAAJAAAARggQAAIAAAACQAAAAAAAAAAAAAAAAAAAAAAAABUAAAEfAAQDKgAQAAkAAAAQAAAHQgAQAAAAAABGAhAABQAAAEYCEAAG" +
+        "AAAAAAAACsIAEAAAAAAApgoQAAAAAAACQAAAAAAAAAAAAAAK16O8MzOzPjggAArCABAAAAAAAKYOEAAAAAAAAkAAAAAAAAAAAAAA" +
+        "AQAgQeQ4DkAyAAAPMgAQAAIAAADmChAAAAAAAAJAAAAAAADAAAAAwAAAAAAAAAAAAkAAAAAAQEAAAEBAAAAAAAAAAAA4AAAHwgAQ" +
+        "AAAAAACmDhAAAAAAAKYOEAAAAAAAOAAAB8IAEAAAAAAApg4QAAAAAAAGBBAAAgAAADgAAAdCABAAAAAAADoAEAAEAAAAKgAQAAAA" +
+        "AAA4AAAHcgAQAAIAAABGAhAAAQAAAEYCEAAIAAAAOAAAB3IAEAACAAAApgoQAAAAAABGAhAAAgAAACQAAAhCABAAAAAAAAqAIAAA" +
+        "AAAAFwAAAAFAAAAAAAAAJQAAB0IAEAAAAAAAKgAQAAAAAAABQAAAEAAAADYAAAWCABAACgAAAAFAAAAAAIA/NgAABXIAEAALAAAA" +
+        "RgIQAAIAAAA2AAAFggAQAAIAAAABQAAAAAAAADAAAAEhAAAHggAQAAMAAAA6ABAAAgAAACoAEAAAAAAAAwAEAzoAEAADAAAAMQAA" +
+        "CoIAEAADAAAAAUAAAAAAAD86gCAGAAAAABgAAAA6ABAAAgAAAAAAAAtyABAADAAAAEYSEIBBAAAAAQAAAEaCIAYAAAAAGAAAADoA" +
+        "EAACAAAAEAAAB4IAEAAFAAAARgIQAAwAAABGAhAADAAAADQAAAeCABAABQAAADoAEAAFAAAAAUAAAKzFJzdEAAAFggAQAAYAAAA6" +
+        "ABAABQAAADgAAAdyABAADAAAAPYPEAAGAAAARgIQAAwAAAA4AAAKggAQAAYAAAA6ABAABQAAAAqAIAYAAAAAOAAAADoAEAACAAAA" +
+        "MgAACoIAEAAGAAAAOgAQgEEAAAAGAAAAOgAQAAYAAAABQAAAAACAPzQAAAeCABAABgAAADoAEAAGAAAAAUAAAAAAAAA4AAAHggAQ" +
+        "AAYAAAA6ABAABgAAADoAEAAGAAAADgAAB4IAEAAMAAAAOgAQAAYAAAA6ABAABQAAABAAAA2CABAABQAAAEaCIAYAAAAAGAAAADoA" +
+        "EAACAAAARoIgBgAAAAAYAAAAOgAQAAIAAAAxAAAHggAQAAYAAAABQAAAd8wrMjoAEAAFAAAARAAABYIAEAAFAAAAOgAQAAUAAAA4" +
+        "AAAKcgAQAA0AAAD2DxAABQAAAEaCIAYAAAAAGAAAADoAEAACAAAANwAADHIAEAAKAAAA9g8QAAYAAABGAhAADQAAAAJAAAAAAAAA" +
+        "AACAPwAAAAAAAAAANwAACfIAEAAMAAAA9g8QAAMAAABGDhAADAAAAEYOEAAKAAAAMQAACoIAEAADAAAAAUAAAAAAAAAqgCAGAAAA" +
+        "ADgAAAA6ABAAAgAAADkAAAqCABAABQAAAAFAAAAAAAAAOoAgBgAAAAA4AAAAOgAQAAIAAAA8AAAHggAQAAMAAAA6ABAAAwAAADoA" +
+        "EAAFAAAAEAAACoIAEAAFAAAARoIgBgAAAABIAAAAOgAQAAIAAABGAhAADAAAADIgAA+CABAABQAAADoAEAAFAAAAKoAgBgAAAAA4" +
+        "AAAAOgAQAAIAAAA6gCAGAAAAADgAAAA6ABAAAgAAADgAAAeCABAABQAAADoAEAAFAAAAOgAQAAUAAAA4AAAHggAQAAUAAAA6ABAA" +
+        "BQAAADoAEAAMAAAANwAACYIAEAADAAAAOgAQAAMAAAA6ABAABQAAADoAEAAMAAAAEAAAB4IAEAAFAAAARgIQAAUAAABGAhAADAAA" +
+        "AAAAAAeCABAABQAAADoAEAAFAAAAAUAAAArXo7w4IAAHggAQAAUAAAA6ABAABQAAAAFAAAABACBBMgAACYIAEAAGAAAAOgAQAAUA" +
+        "AAABQAAAAAAAwAFAAAAAAEBAOAAAB4IAEAAFAAAAOgAQAAUAAAA6ABAABQAAADgAAAeCABAABQAAADoAEAAFAAAAOgAQAAYAAAA0" +
+        "AAANcgAQAAoAAAACQAAAAAAAAAAAAAAAAAAAAAAAAEaCIAYAAAAAKAAAADoAEAACAAAAOAAAB3IAEAAKAAAARgIQAAEAAABGAhAA" +
+        "CgAAADgAAAeCABAAAwAAADoAEAADAAAAOgAQAAUAAAAyAAAJcgAQAAsAAABGAhAACgAAAPYPEAADAAAARgIQAAsAAAAeAAAHggAQ" +
+        "AAIAAAA6ABAAAgAAAAFAAAABAAAAFgAAAQAAAAhCABAAAAAAABoAEIBBAAAAAAAAAAFAAAAAAIA/NAAAB0IAEAAAAAAAKgAQAAAA" +
+        "AAABQAAAAAAAAC8AAAVCABAAAAAAACoAEAAAAAAAOAAAB0IAEAAAAAAAKgAQAAAAAAABQAAAzcxMQBkAAAVCABAAAAAAACoAEAAA" +
+        "AAAAOAAAB0IAEAAAAAAAOgAQAAAAAAAqABAAAAAAADgAAAdCABAAAAAAACoAEAAAAAAAAUAAAK5HYT4yAAAJcgAQAAIAAABGAhAA" +
+        "AQAAAEYDEAAJAAAARgIQAAsAAAA4AAAHcgAQAAoAAACmChAAAAAAAEYCEAABAAAAMgAACXIAEAACAAAARgIQAAIAAAAGABAAAAAA" +
+        "AEYCEAAKAAAAAAAAB3IAEAACAAAARgIQAAQAAABGAhAAAgAAAAEAAAtyABAACgAAAKaKIAABAAAADgAAAAJAAAAACAAAABAAAAAg" +
+        "AAAAAAAAIAAACnIAEAALAAAARgIQAAoAAAACQAAAAAAAAAAAAAAAAAAAAAAAAAEAAAdCABAAAAAAABoAEAALAAAACgAQAAsAAAAB" +
+        "AAAHQgAQAAAAAAAqABAACwAAACoAEAAAAAAAAAAACXIAEAALAAAARhIQAAEAAABGgiCAQQAAAAAAAAAEAAAAEAAAB4IAEAAAAAAA" +
+        "RgIQAAsAAABGAhAACwAAAEsAAAWCABAAAAAAADoAEAAAAAAAOAAACIIAEAACAAAAOgAQAAAAAAAKgCAAAAAAAA0AAAAyIAALggAQ" +
+        "AAMAAAA6ABAAAAAAACqAIAAAAAAADQAAADqAIAAAAAAADQAAADgAAAmCABAAAAAAADoAEAAAAAAAGoAggEEAAAAAAAAADQAAABkA" +
+        "AAWCABAAAAAAADoAEAAAAAAAMwAAB4IAEAAAAAAAOgAQAAAAAAABQAAAAACAPzgAAAeCABAAAgAAADoAEAACAAAAOgAQAAIAAAAZ" +
+        "AAAGggAQAAIAAAA6ABCAQQAAAAIAAAA3AAAJggAQAAAAAAAaABAACgAAADoAEAAAAAAAOgAQAAIAAAA3AAAJggAQAAAAAAAKABAA" +
+        "CgAAADoAEAADAAAAOgAQAAAAAAAAAAAJcgAQAAoAAABGAhAAAgAAAEaCIIBBAAAAAAAAAA4AAAAyAAAKcgAQAAoAAAD2DxAAAAAA" +
+        "AEYCEAAKAAAARoIgAAAAAAAOAAAANwAACXIAEAACAAAApgoQAAAAAABGAhAAAgAAAEYCEAAKAAAANAAACnIgEAAAAAAARgIQAAIA" +
+        "AAACQAAAAAAAAAAAAAAAAAAAAAAAADYAAAWCIBAAAAAAADoAEAABAAAAPgAAARUAAAEBAAAL8gAQAAIAAACmiiAAAQAAAA4AAAAC" +
+        "QAAAAAEAAAAIAAAAEAAAACAAADQAAAcSABAACgAAABoAEAAHAAAAAUAAAK5HYT82AAAFIgAQAAoAAAABQAAAAAAAADcAAAnCABAA" +
+        "AAAAAAYAEAACAAAABgQQAAoAAABWARAABwAAAAAAAAsyABAABwAAAOYKEIBBAAAAAAAAAAJAAAAAAIA/AACAPwAAAAAAAAAANAAA" +
+        "B4IAEAADAAAACgAQAAcAAAABQAAACtcjPTgAAAeCABAABQAAADoAEAADAAAAOgAQAAMAAAA0AAAHggAQAAUAAAA6ABAABQAAAAFA" +
+        "AABvEgM7OAAAB4IAEAAGAAAAOgAQAAUAAAA6ABAABQAAADcAAA9SABAABwAAAAYAEAACAAAAAkAAAArXozwAAAAACtejvAAAAAAC" +
+        "QAAACtcjPQAAAAAK1yO9AAAAAAAAAAdyABAACgAAAEYCEAABAAAApgoQAAcAAAAyAAAJ0gAQAAcAAAD2DxAAAAAAAAYJEAAKAAAA" +
+        "BgAQAAcAAAA4AAAHcgAQAAEAAABGAhAAAQAAAFYFEAAHAAAAEAAAB4IAEAAAAAAARgIQAAgAAABGAhAACAAAADEAAAeCABAAAAAA" +
+        "AAFAAAB3zCsyOgAQAAAAAAAfAAQDOgAQAAAAAAA4AAAHcgAQAAgAAAD2DxAABAAAAEYCEAAIAAAAECAAB4IAEAAAAAAARgIQAAUA" +
+        "AABGAhAABgAAADEAAAeCABAABAAAAAFAAAAAAAAAOgAQAAAAAAAAAAAHcgAQAAYAAABGAhAAAwAAAEYCEAAGAAAAEAAAByIAEAAH" +
+        "AAAARgIQAAYAAABGAhAABgAAADEAAAeCABAACAAAAAFAAAB3zCsyGgAQAAcAAABEAAAFIgAQAAcAAAAaABAABwAAADgAAAdyABAA" +
+        "BgAAAEYCEAAGAAAAVgUQAAcAAAA3AAAJcgAQAAYAAAD2DxAACAAAAEYCEAAGAAAARgIQAAUAAAAQIAAHIgAQAAcAAABGAhAABQAA" +
+        "AEYCEAAGAAAAECAABxIAEAAGAAAARgIQAAYAAABGAhAAAwAAADgAAAciABAABgAAABoAEAAHAAAAGgAQAAcAAAAyAAAJQgAQAAYA" +
+        "AAA6ABAABQAAADoAEAAFAAAAAUAAAAAAgL8yAAAJIgAQAAYAAAAaABAABgAAACoAEAAGAAAAAUAAAAAAgD84AAAHIgAQAAYAAAAa" +
+        "ABAABgAAABoAEAAGAAAAOAAAByIAEAAGAAAAGgAQAAYAAAABQAAA2w9JQDQAAAciABAABgAAABoAEAAGAAAAAUAAAKzFJzcOAAAH" +
+        "IgAQAAYAAAA6ABAABgAAABoAEAAGAAAAOAAAB0IAEAAGAAAAGgAQAAAAAAAaABAAAAAAADIAAAoiABAABwAAADoAEIBBAAAABQAA" +
+        "ADoAEAAFAAAAAUAAAAAAgD8yAAAJQgAQAAYAAAAqABAABgAAABoAEAAHAAAAOgAQAAYAAABLAAAFQgAQAAYAAAAqABAABgAAADgA" +
+        "AAeCABAACAAAADoAEAAAAAAAOgAQAAAAAAAyAAAJIgAQAAcAAAA6ABAACAAAABoAEAAHAAAAOgAQAAYAAABLAAAFIgAQAAcAAAAa" +
+        "ABAABwAAADgAAAciABAABwAAABoAEAAAAAAAGgAQAAcAAAAyAAAJQgAQAAYAAAA6ABAAAAAAACoAEAAGAAAAGgAQAAcAAAA0AAAH" +
+        "QgAQAAYAAAAqABAABgAAAAFAAACsxSc3DgAAB0IAEAAGAAAAAUAAAAAAAD8qABAABgAAAAAAAAgSABAABgAAAAoAEIBBAAAABgAA" +
+        "AAFAAAAAAIA/OAAAByIAEAAHAAAACgAQAAYAAAAKABAABgAAADgAAAciABAABwAAABoAEAAHAAAAGgAQAAcAAAA4AAAHEgAQAAYA" +
+        "AAAKABAABgAAABoAEAAHAAAAAAAAC3IAEAAKAAAAhgMQgEEAAAAHAAAAAkAAAAAAgD8AAIA/AACAPwAAAAAyAAAJcgAQAAoAAABG" +
+        "AhAACgAAAAYAEAAGAAAAhgMQAAcAAAAAAAALcgAQAAsAAABGAhCAQQAAAAoAAAACQAAAAACAPwAAgD8AAIA/AAAAADgAAAdyABAA" +
+        "CwAAAEYCEAABAAAARgIQAAsAAAA4AAAHEgAQAAYAAAAqABAABgAAABoAEAAGAAAAOAAAB3IAEAAGAAAARgIQAAoAAAAGABAABgAA" +
+        "ADIAAAxyABAABgAAAEYCEAALAAAAAkAAAIP5oj6D+aI+g/miPgAAAABGAhAABgAAADgAAAdyABAABgAAAEYCEAAIAAAARgIQAAYA" +
+        "AAA4AAAHcgAQAAYAAAD2DxAAAAAAAEYCEAAGAAAAAQAAB3IAEAAGAAAA9g8QAAQAAABGAhAABgAAABIAAAE2AAAIcgAQAAYAAAAC" +
+        "QAAAAAAAAAAAAAAAAAAAAAAAABUAAAEkAAAIggAQAAAAAAAKgCAAAAAAABcAAAABQAAAAAAAACUAAAeCABAAAAAAADoAEAAAAAAA" +
+        "AUAAABAAAAAyAAAMMgAQAAgAAAD2DxAABQAAAPYPEAAFAAAAAkAAAAAAgL8AAIA/AAAAAAAAAAA4AAAHggAQAAQAAAAaABAAAAAA" +
+        "ABoAEAAAAAAAMgAACoIAEAAFAAAAOgAQgEEAAAAFAAAAOgAQAAUAAAABQAAAAACAPzIAAAmCABAABAAAADoAEAAEAAAAOgAQAAUA" +
+        "AAA6ABAABgAAAEsAAAWCABAABAAAADoAEAAEAAAAAAAAC3IAEAAKAAAAhgMQgEEAAAAHAAAAAkAAAAAAgD8AAIA/AACAPwAAAAA2" +
+        "AAAFggAQAAsAAAABQAAAAACAPzYAAAVyABAADAAAAEYCEAAGAAAANgAABSIAEAAHAAAAAUAAAAAAAAAwAAABIQAAB0IAEAAIAAAA" +
+        "GgAQAAcAAAA6ABAAAAAAAAMABAMqABAACAAAADEAAApCABAACAAAAAFAAAAAAAA/OoAgBgAAAAAYAAAAGgAQAAcAAAAAAAALcgAQ" +
+        "AA0AAABGEhCAQQAAAAEAAABGgiAGAAAAABgAAAAaABAABwAAABAAAAeCABAACAAAAEYCEAANAAAARgIQAA0AAAA0AAAHggAQAAgA" +
+        "AAA6ABAACAAAAAFAAACsxSc3RAAABUIAEAAJAAAAOgAQAAgAAAA4AAAHcgAQAA0AAACmChAACQAAAEYCEAANAAAAOAAACkIAEAAJ" +
+        "AAAAOgAQAAgAAAAKgCAGAAAAADgAAAAaABAABwAAADIAAApCABAACQAAACoAEIBBAAAACQAAACoAEAAJAAAAAUAAAAAAgD80AAAH" +
+        "QgAQAAkAAAAqABAACQAAAAFAAAAAAAAAOAAAB0IAEAAJAAAAKgAQAAkAAAAqABAACQAAAA4AAAeCABAADQAAACoAEAAJAAAAOgAQ" +
+        "AAgAAAAQAAANggAQAAgAAABGgiAGAAAAABgAAAAaABAABwAAAEaCIAYAAAAAGAAAABoAEAAHAAAAMQAAB0IAEAAJAAAAAUAAAHfM" +
+        "KzI6ABAACAAAAEQAAAWCABAACAAAADoAEAAIAAAAOAAACnIAEAAOAAAA9g8QAAgAAABGgiAGAAAAABgAAAAaABAABwAAADcAAAxy" +
+        "ABAACwAAAKYKEAAJAAAARgIQAA4AAAACQAAAAAAAAAAAgD8AAAAAAAAAADcAAAnyABAADQAAAKYKEAAIAAAARg4QAA0AAABGDhAA" +
+        "CwAAADEAAApCABAACAAAAAFAAAAAAAAAKoAgBgAAAAA4AAAAGgAQAAcAAAA5AAAKggAQAAgAAAABQAAAAAAAADqAIAYAAAAAOAAA" +
+        "ABoAEAAHAAAAPAAAB0IAEAAIAAAAOgAQAAgAAAAqABAACAAAABAAAAqCABAACAAAAEaCIAYAAAAASAAAABoAEAAHAAAARgIQAA0A" +
+        "AAAyIAAPggAQAAgAAAA6ABAACAAAACqAIAYAAAAAOAAAABoAEAAHAAAAOoAgBgAAAAA4AAAAGgAQAAcAAAA4AAAHggAQAAgAAAA6" +
+        "ABAACAAAADoAEAAIAAAAOAAAB4IAEAAIAAAAOgAQAAgAAAA6ABAADQAAADcAAAlCABAACAAAACoAEAAIAAAAOgAQAAgAAAA6ABAA" +
+        "DQAAADQAAA1yABAACwAAAAJAAAAAAAAAAAAAAAAAAAAAAAAARoIgBgAAAAAoAAAAGgAQAAcAAAA4AAAHcgAQAAsAAACmChAACAAA" +
+        "AEYCEAALAAAAECAAB0IAEAAIAAAARgIQAAUAAABGAhAADQAAADEAAAeCABAACAAAAAFAAAAAAAAAKgAQAAgAAAAAAAAHcgAQAA0A" +
+        "AABGAhAAAwAAAEYCEAANAAAAEAAAB0IAEAAJAAAARgIQAA0AAABGAhAADQAAADEAAAeCABAACgAAAAFAAAB3zCsyKgAQAAkAAABE" +
+        "AAAFQgAQAAkAAAAqABAACQAAADgAAAdyABAADQAAAKYKEAAJAAAARgIQAA0AAAA3AAAJcgAQAA0AAAD2DxAACgAAAEYCEAANAAAA" +
+        "RgIQAAUAAAAQIAAHQgAQAAkAAABGAhAABQAAAEYCEAANAAAAECAAB4IAEAAKAAAARgIQAA0AAABGAhAAAwAAADgAAAdCABAACQAA" +
+        "ACoAEAAJAAAAKgAQAAkAAAAyAAAJQgAQAAkAAAAqABAACQAAAAoAEAAIAAAAAUAAAAAAgD84AAAHQgAQAAkAAAAqABAACQAAACoA" +
+        "EAAJAAAAOAAAB0IAEAAJAAAAKgAQAAkAAAABQAAA2w9JQDQAAAdCABAACQAAACoAEAAJAAAAAUAAAKzFJzcOAAAHQgAQAAkAAAA6" +
+        "ABAABgAAACoAEAAJAAAAOAAAB4IAEAAMAAAAKgAQAAgAAAAqABAACAAAADIAAAmCABAADAAAADoAEAAMAAAAOgAQAAUAAAA6ABAA" +
+        "BgAAAEsAAAWCABAADAAAADoAEAAMAAAAOAAAB4IAEAAMAAAAGgAQAAAAAAA6ABAADAAAADIAAAmCABAADAAAACoAEAAIAAAAOgAQ" +
+        "AAQAAAA6ABAADAAAADQAAAeCABAADAAAADoAEAAMAAAAAUAAAKzFJzcOAAAHggAQAAwAAAABQAAAAAAAPzoAEAAMAAAAAAAACIIA" +
+        "EAAKAAAAOgAQgEEAAAAKAAAAAUAAAAAAgD84AAAHEgAQAA0AAAA6ABAACgAAADoAEAAKAAAAOAAABxIAEAANAAAACgAQAA0AAAAK" +
+        "ABAADQAAADgAAAeCABAACgAAADoAEAAKAAAACgAQAA0AAAAyAAAJcgAQAA0AAABGAhAACgAAAPYPEAAKAAAAhgMQAAcAAAAAAAAL" +
+        "cgAQAA4AAABGAhCAQQAAAA0AAAACQAAAAACAPwAAgD8AAIA/AAAAADgAAAdyABAADgAAAEYCEAABAAAARgIQAA4AAAA4AAAHQgAQ" +
+        "AAkAAAAqABAACQAAADoAEAAMAAAAOAAAB3IAEAANAAAARgIQAA0AAACmChAACQAAADIAAAxyABAADQAAAEYCEAAOAAAAAkAAAIP5" +
+        "oj6D+aI+g/miPgAAAABGAhAADQAAADgAAAdyABAACwAAAEYCEAALAAAARgIQAA0AAAA4AAAHcgAQAAsAAACmChAACAAAAEYCEAAL" +
+        "AAAAAQAAB3IAEAALAAAA9g8QAAgAAABGAhAACwAAAAAAAAdyABAADAAAAEYCEAALAAAARgIQAAwAAAAeAAAHIgAQAAcAAAAaABAA" +
+        "BwAAAAFAAAABAAAAFgAAARAAAAiCABAAAAAAAEYCEIBBAAAAAwAAAEYCEAAFAAAAAAAAB4IAEAAAAAAAOgAQAAAAAAA6ABAAAAAA" +
+        "ADIAAAtyABAAAwAAAEYCEAAFAAAA9g8QgEEAAAAAAAAARgIQgEEAAAADAAAAMgAACoIAEAAAAAAAOgAQgEEAAAADAAAAAUAAADMz" +
+        "Mz8BQAAAmpnZPzgAAAeCABAAAAAAADoAEAAAAAAAOgAQAAMAAAA4AAAHggAQAAAAAAA6ABAAAAAAAAFAAAAAAKBASAAAC/IAEAAD" +
+        "AAAARgIQAAMAAABGfhAABQAAAABgEAAAAAAAOgAQAAAAAAA0AAAIggAQAAAAAAAKgCAAAAAAABYAAAABQAAAAAAAADEAAAiCABAA" +
+        "BAAAAAFAAAAXt9E4GoAgAAAAAAAWAAAANAAACvIAEAADAAAANgkQAAMAAAACQAAAF7fROAAAAAAAAAAAAAAAAC8AAAUSABAAAwAA" +
+        "AAoAEAADAAAAOAAACBIAEAADAAAACgAQAAMAAAAagCAAAAAAABYAAAAZAAAFEgAQAAMAAAAKABAAAwAAADgAAAcSABAAAwAAADoA" +
+        "EAAAAAAACgAQAAMAAAA3AAAJggAQAAAAAAA6ABAABAAAAAoAEAADAAAAOgAQAAAAAAA4AAAHcgAQAAMAAAD2DxAAAAAAAJYHEAAD" +
+        "AAAADgAACoIAEAAAAAAAAkAAAAAAgD8AAIA/AACAPwAAgD8aABAACAAAADQAAAeCABAAAwAAADoAEAAHAAAAKgAQAAcAAAA0AAAH" +
+        "ggAQAAMAAAA6ABAAAwAAAAoAEAAHAAAAACAAB0IAEAAAAAAAKgAQAAAAAAA6ABAAAwAAAAAAAAgiABAAAAAAABoAEIBBAAAAAAAA" +
+        "AAFAAAAAAIA/NAAAByIAEAAAAAAAGgAQAAAAAAABQAAAAAAAADgAAAeCABAAAwAAABoAEAAAAAAAGgAQAAAAAAA4AAAHggAQAAMA" +
+        "AAA6ABAAAwAAADoAEAADAAAAAAAACHIAEAAFAAAAhgMQgEEAAAAHAAAApgoQAAAAAAAyAAAJcgAQAAUAAAD2DxAAAwAAAEYCEAAF" +
+        "AAAAhgMQAAcAAAA4AAAHcgAQAAUAAAD2DxAAAAAAAEYCEAAFAAAAOAAAB3IAEAADAAAARgIQAAMAAABGAhAABQAAADIAAAlyABAA" +
+        "AQAAAEYCEAABAAAARgMQAAkAAABGAhAAAwAAADIAAAnSABAAAAAAAAYJEAABAAAABgAQAAAAAAAGCRAADAAAAAAAAAfSABAAAAAA" +
+        "AAYJEAAEAAAABg4QAAAAAAA4AAAHIgAQAAAAAAAaABAAAAAAADoAEAADAAAAMgAACSIAEAAAAAAAGgAQAAAAAAABQAAASOF6PwFA" +
+        "AAAK16M8OAAAByIAEAAAAAAAGgAQAAAAAAABQAAAmplZPzQAAAciABAAAAAAABoAEAAAAAAAOgAQAAEAAAA3AAAJgiAQAAAAAAAK" +
+        "ABAAAgAAABoAEAAAAAAAOgAQAAEAAAAgAAAKcgAQAAEAAACWBxAAAgAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAAQAAByIAEAAAAAAA" +
+        "GgAQAAEAAAAKABAAAQAAAAEAAAciABAAAAAAACoAEAABAAAAGgAQAAAAAAAAAAAJcgAQAAEAAABGEhAAAQAAAEaCIIBBAAAAAAAA" +
+        "AAQAAAAQAAAHEgAQAAEAAABGAhAAAQAAAEYCEAABAAAASwAABRIAEAABAAAACgAQAAEAAAA4AAAIIgAQAAEAAAAKABAAAQAAAAqA" +
+        "IAAAAAAADQAAADIgAAtCABAAAQAAAAoAEAABAAAAKoAgAAAAAAANAAAAOoAgAAAAAAANAAAAOAAACRIAEAABAAAACgAQAAEAAAAa" +
+        "gCCAQQAAAAAAAAANAAAAGQAABRIAEAABAAAACgAQAAEAAAAzAAAHEgAQAAEAAAAKABAAAQAAAAFAAAAAAIA/OAAAByIAEAABAAAA" +
+        "GgAQAAEAAAAaABAAAQAAABkAAAYiABAAAQAAABoAEIBBAAAAAQAAADcAAAkSABAAAQAAACoAEAACAAAACgAQAAEAAAAaABAAAQAA" +
+        "ADcAAAkSABAAAQAAABoAEAACAAAAKgAQAAEAAAAKABAAAQAAAAAAAAniABAAAQAAAAYOEAAAAAAABokggEEAAAAAAAAADgAAADIA" +
+        "AApyABAAAQAAAAYAEAABAAAAlgcQAAEAAABGgiAAAAAAAA4AAAA3AAAJcgAQAAAAAABWBRAAAAAAAIYDEAAAAAAARgIQAAEAAAA0" +
+        "AAAKciAQAAAAAABGAhAAAAAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAPgAAAQ==");
+
+    // Precompiled SM 4.0 DXBC (1284 bytes)
+    private static readonly byte[] _ShadowCasterOpaqueVs = Convert.FromBase64String(
+        "RFhCQ1oz9K1vHG//70DE/zLg4JwBAAAABAUAAAMAAAAsAAAAoAAAAPgAAABJU0dObAAAAAMAAAAIAAAAUAAAAAAAAAAAAAAAAwAA" +
+        "AAAAAAAPBwAAWQAAAAAAAAAAAAAAAwAAAAEAAAAPBwAAYAAAAAAAAAAAAAAAAwAAAAIAAAAPAwAAUE9TSVRJT04ATk9STUFMAFRF" +
+        "WENPT1JEAKurq09TR05QAAAAAgAAAAgAAAA4AAAAAAAAAAEAAAADAAAAAAAAAA8AAABEAAAAAAAAAAAAAAADAAAAAQAAAAMMAABT" +
+        "Vl9Qb3NpdGlvbgBURVhDT09SRACrq6tTSERSBAQAAEAAAQABAQAAWQAABEaOIAAAAAAACwAAAF8AAANyEBAAAAAAAF8AAANyEBAA" +
+        "AQAAAF8AAAMyEBAAAgAAAGcAAATyIBAAAAAAAAEAAABlAAADMiAQAAEAAABoAAACAwAAADgAAAhyABAAAAAAAFYVEAABAAAARoIg" +
+        "AAAAAAAFAAAAMgAACnIAEAAAAAAABhAQAAEAAABGgiAAAAAAAAQAAABGAhAAAAAAADIAAApyABAAAAAAAKYaEAABAAAARoIgAAAA" +
+        "AAAGAAAARgIQAAAAAAAQAAAHggAQAAAAAABGAhAAAAAAAEYCEAAAAAAARAAABRIAEAABAAAAOgAQAAAAAAAxAAAHggAQAAAAAAAB" +
+        "QAAAd8wrMjoAEAAAAAAAOAAAB3IAEAAAAAAARgIQAAAAAAAGABAAAQAAADcAAAxyABAAAAAAAPYPEAAAAAAARgIQAAAAAAACQAAA" +
+        "AAAAAAAAgD8AAAAAAAAAABAAAAmCABAAAAAAAEaCIAAAAAAACQAAAEaCIAAAAAAACQAAAEQAAAUSABAAAQAAADoAEAAAAAAAMQAA" +
+        "B4IAEAAAAAAAAUAAAHfMKzI6ABAAAAAAADgAAAhyABAAAQAAAAYAEAABAAAARoIgAAAAAAAJAAAANwAADHIAEAABAAAA9g8QAAAA" +
+        "AABGAhAAAQAAAAJAAAAAAAAAAACAPwAAAAAAAAAAECAAB4IAEAAAAAAARgIQAAEAAABGAhAAAAAAAAAAAAiCABAAAAAAADoAEIBB" +
+        "AAAAAAAAAAFAAAAAAIA/OAAACIIAEAAAAAAAOgAQAAAAAAAagCAAAAAAAAgAAAA4AAAIcgAQAAIAAABWFRAAAAAAAEaCIAAAAAAA" +
+        "BQAAADIAAApyABAAAgAAAAYQEAAAAAAARoIgAAAAAAAEAAAARgIQAAIAAAAyAAAKcgAQAAIAAACmGhAAAAAAAEaCIAAAAAAABgAA" +
+        "AEYCEAACAAAAAAAACHIAEAACAAAARgIQAAIAAABGgiAAAAAAAAcAAAAyAAAKcgAQAAEAAABGAhAAAQAAAAaAIAAAAAAACAAAAEYC" +
+        "EAACAAAAMgAACXIAEAAAAAAARgIQAAAAAAD2DxAAAAAAAEYCEAABAAAAOAAACPIAEAABAAAAVgUQAAAAAABGjiAAAAAAAAEAAAAy" +
+        "AAAK8gAQAAEAAAAGABAAAAAAAEaOIAAAAAAAAAAAAEYOEAABAAAAMgAACvIAEAAAAAAApgoQAAAAAABGjiAAAAAAAAIAAABGDhAA" +
+        "AQAAAAAAAAjyIBAAAAAAAEYOEAAAAAAARo4gAAAAAAADAAAAMgAACzIgEAABAAAARhAQAAIAAABGgCAAAAAAAAoAAADmiiAAAAAA" +
+        "AAoAAAA+AAAB");
+
+    // Precompiled SM 4.0 DXBC (168 bytes)
+    private static readonly byte[] _ShadowCasterOpaquePs = Convert.FromBase64String(
+        "RFhCQyQs9auIc0dosAOa7cFBdJABAAAAqAAAAAMAAAAsAAAAhAAAAJQAAABJU0dOUAAAAAIAAAAIAAAAOAAAAAAAAAABAAAAAwAA" +
+        "AAAAAAAPAAAARAAAAAAAAAAAAAAAAwAAAAEAAAADAAAAU1ZfUG9zaXRpb24AVEVYQ09PUkQAq6urT1NHTggAAAAAAAAACAAAAFNI" +
+        "RFIMAAAAQAAAAAMAAAA+AAAB");
+
+    // Precompiled SM 4.0 DXBC (424 bytes)
+    private static readonly byte[] _ShadowCasterAlphaClipPs = Convert.FromBase64String(
+        "RFhCQ5nSPpZA5UpwpT1URNQVgqYBAAAAqAEAAAMAAAAsAAAAhAAAAJQAAABJU0dOUAAAAAIAAAAIAAAAOAAAAAAAAAABAAAAAwAA" +
+        "AAAAAAAPAAAARAAAAAAAAAAAAAAAAwAAAAEAAAADAwAAU1ZfUG9zaXRpb24AVEVYQ09PUkQAq6urT1NHTggAAAAAAAAACAAAAFNI" +
+        "RFIMAQAAQAAAAEMAAABZAAAERo4gAAAAAAAMAAAAWgAAAwBgEAAAAAAAWBgABABwEAAAAAAAVVUAAGIQAAMyEBAAAQAAAGgAAAIC" +
+        "AAAAMQAACBIAEAAAAAAAAUAAAAAAAAAagCAAAAAAAAsAAAA3AAAKEgAQAAAAAAAKABAAAAAAABqAIAAAAAAACwAAAAFAAAAAAIA/" +
+        "RQAACfIAEAABAAAARhAQAAEAAABGfhAAAAAAAABgEAAAAAAAMgAACxIAEAAAAAAAOgAQAAEAAAAKABAAAAAAAAqAIIBBAAAAAAAA" +
+        "AAsAAAAxAAAHEgAQAAAAAAAKABAAAAAAAAFAAAAAAAAADQAEAwoAEAAAAAAAPgAAAQ==");
+
+    // Precompiled SM 4.0 DXBC (508 bytes)
+    private static readonly byte[] _FullscreenVs = Convert.FromBase64String(
+        "RFhCQ2A+3twZMghmOOoQSVaexrcBAAAA/AEAAAMAAAAsAAAAYAAAALgAAABJU0dOLAAAAAEAAAAIAAAAIAAAAAAAAAAGAAAAAQAA" +
+        "AAAAAAABAQAAU1ZfVmVydGV4SUQAT1NHTlAAAAACAAAACAAAADgAAAAAAAAAAQAAAAMAAAAAAAAADwAAAEQAAAAAAAAAAAAAAAMA" +
+        "AAABAAAAAwwAAFNWX1Bvc2l0aW9uAFRFWENPT1JEAKurq1NIRFI8AQAAQAABAE8AAABgAAAEEhAQAAAAAAAGAAAAZwAABPIgEAAA" +
+        "AAAAAQAAAGUAAAMyIBAAAQAAAGgAAAIBAAAAKQAABxIAEAAAAAAAChAQAAAAAAABQAAAAQAAAAEAAAcSABAAAAAAAAoAEAAAAAAA" +
+        "AUAAAAIAAABWAAAFEgAQAAAAAAAKABAAAAAAADIAAAkSIBAAAAAAAAoAEAAAAAAAAUAAAAAAAEABQAAAAACAvwEAAAdCABAAAAAA" +
+        "AAoQEAAAAAAAAUAAAAIAAABWAAAFIgAQAAAAAAAqABAAAAAAADIAAAoiIBAAAAAAABoAEIBBAAAAAAAAAAFAAAAAAABAAUAAAAAA" +
+        "gD82AAAFMiAQAAEAAABGABAAAAAAADYAAAjCIBAAAAAAAAJAAAAAAAAAAAAAAAAAAAAAAIA/PgAAAQ==");
+
+    // Precompiled SM 4.0 DXBC (968 bytes)
+    private static readonly byte[] _AcesTonemapResolvePs = Convert.FromBase64String(
+        "RFhCQzEBb8ezGSs6EmdoWWtS/rQBAAAAyAMAAAMAAAAsAAAAhAAAALgAAABJU0dOUAAAAAIAAAAIAAAAOAAAAAAAAAABAAAAAwAA" +
+        "AAAAAAAPAAAARAAAAAAAAAAAAAAAAwAAAAEAAAADAwAAU1ZfUG9zaXRpb24AVEVYQ09PUkQAq6urT1NHTiwAAAABAAAACAAAACAA" +
+        "AAAAAAAAAAAAAAMAAAAAAAAADwAAAFNWX1RhcmdldACrq1NIRFIIAwAAQAAAAMIAAABaAAADAGAQAAAAAABYGAAEAHAQAAAAAABV" +
+        "VQAAYhAAAzIQEAABAAAAZQAAA/IgEAAAAAAAaAAAAgMAAABIAAAL8gAQAAAAAABGEBAAAQAAAEZ+EAAAAAAAAGAQAAAAAAABQAAA" +
+        "AAAAADQAAApyABAAAAAAAEYCEAAAAAAAAkAAAAAAAAAAAAAAAAAAAAAAAAAzAAAKcgAQAAAAAABGAhAAAAAAAAJAAAAA4H9HAOB/" +
+        "RwDgf0cAAAAAMgAAD3IAEAABAAAARgIQAAAAAAACQAAA16MgQNejIEDXoyBAAAAAAAJAAACPwvU8j8L1PI/C9TwAAAAAOAAAB3IA" +
+        "EAABAAAARgIQAAAAAABGAhAAAQAAADIAAA9yABAAAgAAAEYCEAAAAAAAAkAAAB+FG0AfhRtAH4UbQAAAAAACQAAAPQoXPz0KFz89" +
+        "Chc/AAAAADIAAAxyABAAAAAAAEYCEAAAAAAARgIQAAIAAAACQAAAKVwPPilcDz4pXA8+AAAAAA4AAAdyABAAAAAAAEYCEAABAAAA" +
+        "RgIQAAAAAAAzAAAKcgAQAAAAAABGAhAAAAAAAAJAAAAAAIA/AACAPwAAgD8AAAAANAAACnIAEAABAAAARgIQAAAAAAACQAAAvTeG" +
+        "Nb03hjW9N4Y1AAAAAC8AAAVyABAAAQAAAEYCEAABAAAAOAAACnIAEAABAAAARgIQAAEAAAACQAAAVVXVPlVV1T5VVdU+AAAAABkA" +
+        "AAVyABAAAQAAAEYCEAABAAAAMgAAD3IAEAABAAAARgIQAAEAAAACQAAAPQqHPz0Khz89Coc/AAAAAAJAAACuR2G9rkdhva5HYb0A" +
+        "AAAAOAAACnIAEAACAAAARgIQAAAAAAACQAAAUrhOQVK4TkFSuE5BAAAAAB0AAApyABAAAAAAAAJAAAAcLk07HC5NOxwuTTsAAAAA" +
+        "RgIQAAAAAAA3AAAJciAQAAAAAABGAhAAAAAAAEYCEAACAAAARgIQAAEAAAA2AAAFgiAQAAAAAAABQAAAAACAPz4AAAE=");
+
+    // Precompiled SM 4.0 DXBC (792 bytes)
+    private static readonly byte[] _BuiltinGammaMergePs = Convert.FromBase64String(
+        "RFhCQyFQAcvq2BQhCGphN9YiiDkBAAAAGAMAAAMAAAAsAAAAhAAAALgAAABJU0dOUAAAAAIAAAAIAAAAOAAAAAAAAAABAAAAAwAA" +
+        "AAAAAAAPAAAARAAAAAAAAAAAAAAAAwAAAAEAAAADAwAAU1ZfUG9zaXRpb24AVEVYQ09PUkQAq6urT1NHTiwAAAABAAAACAAAACAA" +
+        "AAAAAAAAAAAAAAMAAAAAAAAADwAAAFNWX1RhcmdldACrq1NIRFJYAgAAQAAAAJYAAABaAAADAGAQAAAAAABYGAAEAHAQAAAAAABV" +
+        "VQAAYhAAAzIQEAABAAAAZQAAA/IgEAAAAAAAaAAAAgMAAABIAAAL8gAQAAAAAABGEBAAAQAAAEZ+EAAAAAAAAGAQAAAAAAABQAAA" +
+        "AAAAAB0AAAcSABAAAQAAAAFAAABvEoM6OgAQAAAAAAAQAAAHIgAQAAEAAABGAhAAAAAAAEYCEAAAAAAAHQAAByIAEAABAAAAAUAA" +
+        "AL03hjUaABAAAQAAAAEAAAcSABAAAQAAABoAEAABAAAACgAQAAEAAAANAAQDCgAQAAEAAAA2IAAF8gAQAAEAAABGDhAAAAAAADgA" +
+        "AApyABAAAAAAAEYCEAABAAAAAkAAAJGDnj2Rg549kYOePQAAAAAAAAAKcgAQAAIAAABGAhAAAQAAAAJAAACuR2E9rkdhPa5HYT0A" +
+        "AAAAOAAACnIAEAACAAAARgIQAAIAAAACQAAAb6dyP2+ncj9vp3I/AAAAAC8AAAVyABAAAgAAAEYCEAACAAAAOAAACnIAEAACAAAA" +
+        "RgIQAAIAAAACQAAAmpkZQJqZGUCamRlAAAAAABkAAAVyABAAAgAAAEYCEAACAAAAHQAACnIAEAABAAAAAkAAAOauJT3mriU95q4l" +
+        "PQAAAABGAhAAAQAAADcAAAlyIBAAAAAAAEYCEAABAAAARgIQAAAAAABGAhAAAgAAADEAAAcSABAAAAAAAAFAAABvEoM6OgAQAAAA" +
+        "AAA3AAAJgiAQAAAAAAAKABAAAAAAADoAEAABAAAAAUAAAAAAgD8+AAAB");
+
+    // Precompiled SM 4.0 DXBC (2900 bytes)
+    private static readonly byte[] _ScreenSpaceShadowCollectPs = Convert.FromBase64String(
+        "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" +
+        "AEYAEAACAAAARoAgAAAAAAAKAAAARwAAC4IAEAABAAAARgAQAAIAAAAGcBAAAQAAAABgEAABAAAAKgAQAAIAAAAAAAAHQgAQAAAA" +
+        "AAAqABAAAAAAADoAEAABAAAAOAAAB4IAEAAAAAAAKgAQAAAAAAABQAAAAACAPRUAAAESAAABNgAABYIAEAAAAAAAAUAAAAAAgD8V" +
+        "AAABAAAAB0IAEAAAAAAAOgAQAAAAAAABQAAAAACAvzIAAAkiABAAAAAAABoAEAAAAAAAKgAQAAAAAAABQAAAAACAPzIAAAvSABAA" +
+        "AAAAAAYJEAABAAAABgAQAAAAAAAGiSCAQQAAAAAAAAAIAAAAEAAABxIAEAAAAAAAhgMQAAAAAACGAxAAAAAAADIgAAsSABAAAAAA" +
+        "AAoAEAAAAAAAKoAgAAAAAAAJAAAAOoAgAAAAAAAJAAAAAAAACEIAEAAAAAAAGgAQgEEAAAAAAAAAAUAAAAAAgD8yAAAJciAQAAAA" +
+        "AAAGABAAAAAAAKYKEAAAAAAAVgUQAAAAAAA2AAAFgiAQAAAAAAABQAAAAACAPz4AAAE=");
+
+    // Precompiled SM 4.0 DXBC (508 bytes)
+    private static readonly byte[] _CubemapPrefilterVs = Convert.FromBase64String(
+        "RFhCQ2A+3twZMghmOOoQSVaexrcBAAAA/AEAAAMAAAAsAAAAYAAAALgAAABJU0dOLAAAAAEAAAAIAAAAIAAAAAAAAAAGAAAAAQAA" +
+        "AAAAAAABAQAAU1ZfVmVydGV4SUQAT1NHTlAAAAACAAAACAAAADgAAAAAAAAAAQAAAAMAAAAAAAAADwAAAEQAAAAAAAAAAAAAAAMA" +
+        "AAABAAAAAwwAAFNWX1Bvc2l0aW9uAFRFWENPT1JEAKurq1NIRFI8AQAAQAABAE8AAABgAAAEEhAQAAAAAAAGAAAAZwAABPIgEAAA" +
+        "AAAAAQAAAGUAAAMyIBAAAQAAAGgAAAIBAAAAKQAABxIAEAAAAAAAChAQAAAAAAABQAAAAQAAAAEAAAcSABAAAAAAAAoAEAAAAAAA" +
+        "AUAAAAIAAABWAAAFEgAQAAAAAAAKABAAAAAAADIAAAkSIBAAAAAAAAoAEAAAAAAAAUAAAAAAAEABQAAAAACAvwEAAAdCABAAAAAA" +
+        "AAoQEAAAAAAAAUAAAAIAAABWAAAFIgAQAAAAAAAqABAAAAAAADIAAAoiIBAAAAAAABoAEIBBAAAAAAAAAAFAAAAAAABAAUAAAAAA" +
+        "gD82AAAFMiAQAAEAAABGABAAAAAAADYAAAjCIBAAAAAAAAJAAAAAAAAAAAAAAAAAAAAAAIA/PgAAAQ==");
+
+    // Precompiled SM 4.0 DXBC (4168 bytes)
+    private static readonly byte[] _CubemapPrefilterPs = Convert.FromBase64String(
+        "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");
+
+    /// <summary>Fallback PBR vertex shader (vs_4_0). Inputs: POSITION, NORMAL, TANGENT, COLOR, TEXCOORD0, TEXCOORD1.</summary>
+    internal static byte[] FallbackPbrVs => _FallbackPbrVs;
+
+    /// <summary>Fallback PBR pixel shader (ps_4_0). Outputs linear HDR RGBA into Rgba16Float.</summary>
+    internal static byte[] FallbackPbrPs => _FallbackPbrPs;
+
+    /// <summary>Fallback ShadowCaster vertex shader (vs_4_0). Applies Unity-style depth and normal bias.</summary>
+    internal static byte[] ShadowCasterOpaqueVs => _ShadowCasterOpaqueVs;
+
+    /// <summary>Fallback ShadowCaster opaque pixel shader (ps_4_0, zero render targets).</summary>
+    internal static byte[] ShadowCasterOpaquePs => _ShadowCasterOpaquePs;
+
+    /// <summary>Fallback ShadowCaster alpha-clip pixel shader (ps_4_0, clips t0 alpha against Cutoff.x).</summary>
+    internal static byte[] ShadowCasterAlphaClipPs => _ShadowCasterAlphaClipPs;
+
+    /// <summary>Procedural SV_VertexID fullscreen triangle vertex shader (vs_4_0, draw 3 vertices).</summary>
+    internal static byte[] FullscreenVs => _FullscreenVs;
+
+    /// <summary>GPU ACES filmic tonemap + exact linear-to-sRGB resolve pixel shader (ps_4_0).</summary>
+    internal static byte[] AcesTonemapResolvePs => _AcesTonemapResolvePs;
+
+    /// <summary>Built-in gamma-to-linear HDR merge pixel shader (ps_4_0, discards untouched zero-alpha pixels).</summary>
+    internal static byte[] BuiltinGammaMergePs => _BuiltinGammaMergePs;
+
+    /// <summary>Built-in screen-space reversed-Z 9-tap PCF directional shadow collector pixel shader (ps_4_0).</summary>
+    internal static byte[] ScreenSpaceShadowCollectPs => _ScreenSpaceShadowCollectPs;
+
+    /// <summary>Procedural SV_VertexID fullscreen triangle vertex shader for cubemap mip prefiltering (vs_4_0).</summary>
+    internal static byte[] CubemapPrefilterVs => _CubemapPrefilterVs;
+
+    /// <summary>GGX importance-sampled cubemap face prefilter pixel shader (ps_4_0, crisp pass-through at mip 0).</summary>
+    internal static byte[] CubemapPrefilterPs => _CubemapPrefilterPs;
+
+    /// <summary>Wraps a precompiled built-in DXBC blob as a <see cref="ShaderPreviewStage"/>.</summary>
+    internal static ShaderPreviewStage CreateStage(byte[] bytecode) => new(bytecode, [], []);
+
+    /// <summary>All 11 embedded SM 4.0 DXBC shader blobs with stage metadata.</summary>
+    internal static IReadOnlyList<BuiltinDxbcShaderInfo> AllShaders { get; } =
+    [
+        new(nameof(FallbackPbrVs), ShaderPreviewProgramKind.Vertex, _FallbackPbrVs),
+        new(nameof(FallbackPbrPs), ShaderPreviewProgramKind.Pixel, _FallbackPbrPs),
+        new(nameof(ShadowCasterOpaqueVs), ShaderPreviewProgramKind.Vertex, _ShadowCasterOpaqueVs),
+        new(nameof(ShadowCasterOpaquePs), ShaderPreviewProgramKind.Pixel, _ShadowCasterOpaquePs),
+        new(nameof(ShadowCasterAlphaClipPs), ShaderPreviewProgramKind.Pixel, _ShadowCasterAlphaClipPs),
+        new(nameof(FullscreenVs), ShaderPreviewProgramKind.Vertex, _FullscreenVs),
+        new(nameof(AcesTonemapResolvePs), ShaderPreviewProgramKind.Pixel, _AcesTonemapResolvePs),
+        new(nameof(BuiltinGammaMergePs), ShaderPreviewProgramKind.Pixel, _BuiltinGammaMergePs),
+        new(nameof(ScreenSpaceShadowCollectPs), ShaderPreviewProgramKind.Pixel, _ScreenSpaceShadowCollectPs),
+        new(nameof(CubemapPrefilterVs), ShaderPreviewProgramKind.Vertex, _CubemapPrefilterVs),
+        new(nameof(CubemapPrefilterPs), ShaderPreviewProgramKind.Pixel, _CubemapPrefilterPs)
+    ];
+
+    /// <summary>All 7 paired VS+PS built-in graphics pipelines with matching vertex layouts.</summary>
+    internal static IReadOnlyList<BuiltinDxbcPipelineInfo> AllPipelines { get; } =
+    [
+        new("FallbackPbr", _FallbackPbrVs, _FallbackPbrPs, FallbackPbrVertexAttributes, ShaderPreviewRenderer.VertexStride, DepthOnly: false),
+        new("ShadowCasterOpaque", _ShadowCasterOpaqueVs, _ShadowCasterOpaquePs, ShadowCasterVertexAttributes, ShaderPreviewRenderer.VertexStride, DepthOnly: true),
+        new("ShadowCasterAlphaClip", _ShadowCasterOpaqueVs, _ShadowCasterAlphaClipPs, ShadowCasterVertexAttributes, ShaderPreviewRenderer.VertexStride, DepthOnly: true),
+        new("AcesTonemapResolve", _FullscreenVs, _AcesTonemapResolvePs, FullscreenVertexAttributes, 0, DepthOnly: false),
+        new("BuiltinGammaMerge", _FullscreenVs, _BuiltinGammaMergePs, FullscreenVertexAttributes, 0, DepthOnly: false),
+        new("ScreenSpaceShadowCollect", _FullscreenVs, _ScreenSpaceShadowCollectPs, FullscreenVertexAttributes, 0, DepthOnly: false),
+        new("CubemapPrefilter", _CubemapPrefilterVs, _CubemapPrefilterPs, FullscreenVertexAttributes, 0, DepthOnly: false)
+    ];
+
+    // --- Canonical HLSL SM 4.0 reference sources matching the precompiled DXBC bytecode above ---
+
+    internal const string FallbackPbrHlslSource = """
+static const float PI = 3.14159265359;
+static const float INV_PI = 0.31830988618;
+
+static const uint FLAG_ALPHA_CLIP      = 1u << 0;
+static const uint FLAG_HAS_NORMAL      = 1u << 1;
+static const uint FLAG_HAS_MASK        = 1u << 2;
+static const uint FLAG_HAS_EMISSION    = 1u << 3;
+static const uint FLAG_HAS_LIGHTMAP    = 1u << 4;
+static const uint FLAG_UNLIT           = 1u << 5;
+static const uint FLAG_TOON            = 1u << 6;
+static const uint FLAG_RECEIVE_SHADOWS = 1u << 7;
+static const uint FLAG_WATER           = 1u << 8;
+static const uint FLAG_HAS_DIR_LM      = 1u << 9;
+static const uint FLAG_HAS_SHADOWMASK  = 1u << 10;
+static const uint FLAG_FOG_LINEAR      = 1u << 11;
+static const uint FLAG_FOG_EXP         = 1u << 12;
+static const uint FLAG_FOG_EXP2        = 1u << 13;
+static const uint FLAG_DOUBLE_SIDED    = 1u << 14;
+
+cbuffer SceneFrameCb : register(b0)
+{
+    row_major float4x4 ViewProj;
+    float4 CameraPos;
+    float4 MainLightDir;
+    float4 MainLightColor;
+    float4 MainLightShadowParams;
+    row_major float4x4 MainLightWorldToShadow;
+    float4 MainLightShadowmapSize;
+    float4 FogParams;
+    float4 FogColor;
+    float4 SHAr;
+    float4 SHAg;
+    float4 SHAb;
+    float4 SHBr;
+    float4 SHBg;
+    float4 SHBb;
+    float4 SHC;
+    float4 SpecCubeHdr;
+    int4   AdditionalLightCount;
+    float4 AdditionalLightPos[16];
+    float4 AdditionalLightColor[16];
+    float4 AdditionalLightAtten[16];
+    float4 AdditionalLightSpotDir[16];
+};
+
+cbuffer FallbackObjectCb : register(b1)
+{
+    row_major float4x4 ObjectToWorld;
+    row_major float4x4 WorldToObject;
+    float4 WorldTransformParams;
+    float4 LightmapST;
+    float4 BaseColor;
+    float4 EmissionColor;
+    float4 UvScaleOffset;
+    float4 PbrParams;
+    float  AlphaCutoff;
+    uint   MaskMode;
+    uint   SurfaceFlags;
+    float  LightmapHdrScale;
+};
+
+Texture2D    BaseMap            : register(t0);
+Texture2D    NormalMap          : register(t1);
+Texture2D    MaskMap            : register(t2);
+Texture2D    EmissionMap        : register(t3);
+Texture2D    MainLightShadowmap : register(t4);
+TextureCube  SpecCube0          : register(t5);
+Texture2D    LightmapTex        : register(t6);
+Texture2D    LightmapDirTex     : register(t7);
+Texture2D    ShadowMaskTex      : register(t8);
+
+SamplerState           LinearSampler    : register(s0);
+SamplerComparisonState ShadowCmpSampler : register(s1);
+
+struct VsIn
+{
+    float4 posOS     : POSITION;
+    float4 normalOS  : NORMAL;
+    float4 tangentOS : TANGENT;
+    float4 color     : COLOR;
+    float4 uv0       : TEXCOORD0;
+    float4 uv1       : TEXCOORD1;
+};
+
+struct VsOut
+{
+    float4 posCS     : SV_Position;
+    float3 posWS     : TEXCOORD0;
+    float3 normalWS  : TEXCOORD1;
+    float4 tangentWS : TEXCOORD2;
+    float4 color     : TEXCOORD3;
+    float4 uvs       : TEXCOORD4;
+};
+
+VsOut FallbackPbrVs(VsIn input)
+{
+    VsOut o;
+    float4 posWS = mul(float4(input.posOS.xyz, 1.0), ObjectToWorld);
+    o.posCS = mul(posWS, ViewProj);
+    o.posWS = posWS.xyz;
+
+    // Row-vector normal transform: n_row * (M^-1)^T == M^-1 * n_col
+    float3 nWS = mul((float3x3)WorldToObject, input.normalOS.xyz);
+    float nLenSq = dot(nWS, nWS);
+    o.normalWS = (nLenSq > 1e-8) ? (nWS * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+
+    float3 tWS = mul(input.tangentOS.xyz, (float3x3)ObjectToWorld);
+    float tLenSq = dot(tWS, tWS);
+    o.tangentWS = float4((tLenSq > 1e-8) ? (tWS * rsqrt(tLenSq)) : float3(0.0, 0.0, 0.0), input.tangentOS.w);
+
+    o.color = input.color;
+    o.uvs = float4(
+        input.uv0.xy * UvScaleOffset.xy + UvScaleOffset.zw,
+        input.uv1.xy * LightmapST.xy + LightmapST.zw);
+    return o;
+}
+
+float3 EvaluateAmbientSH(float3 normalWS)
+{
+    float4 n = float4(normalWS, 1.0);
+    float3 x1;
+    x1.r = dot(SHAr, n);
+    x1.g = dot(SHAg, n);
+    x1.b = dot(SHAb, n);
+
+    float4 vB = n.xyzz * n.yzzx;
+    float3 x2;
+    x2.r = dot(SHBr, vB);
+    x2.g = dot(SHBg, vB);
+    x2.b = dot(SHBb, vB);
+
+    float vC = n.x * n.x - n.y * n.y;
+    float3 x3 = SHC.rgb * vC;
+    return max(x1 + x2 + x3, float3(0.0, 0.0, 0.0));
+}
+
+float3 PerturbNormalCotangent(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv2, float3 tsNormal)
+{
+    float3 dp2perp = cross(dp2, N);
+    float3 dp1perp = cross(N, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invMax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-10));
+    float3 n = T * (tsNormal.x * invMax) + B * (tsNormal.y * invMax) + N * tsNormal.z;
+    float nLenSq = dot(n, n);
+    return (nLenSq > 1e-8) ? (n * rsqrt(nLenSq)) : N;
+}
+
+float SampleShadow9TapTent(float3 shadowCoord, float2 texelSize, bool soft)
+{
+    if (shadowCoord.x < 0.0 || shadowCoord.x > 1.0 ||
+        shadowCoord.y < 0.0 || shadowCoord.y > 1.0 ||
+        shadowCoord.z <= 0.0 || shadowCoord.z >= 1.0)
+    {
+        return 1.0;
+    }
+
+    if (!soft)
+    {
+        return MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy, shadowCoord.z);
+    }
+
+    float s = 0.0;
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(-texelSize.x, -texelSize.y), shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(         0.0, -texelSize.y), shadowCoord.z);
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2( texelSize.x, -texelSize.y), shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(-texelSize.x,          0.0), shadowCoord.z);
+    s += 4.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy,                                       shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2( texelSize.x,          0.0), shadowCoord.z);
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(-texelSize.x,  texelSize.y), shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(         0.0,  texelSize.y), shadowCoord.z);
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2( texelSize.x,  texelSize.y), shadowCoord.z);
+    return s * (1.0 / 16.0);
+}
+
+float3 EvaluateDirectPbr(float3 N, float3 V, float3 L, float3 lightColor, float3 diffuseColor, float3 f0, float a2, float NdotV)
+{
+    float NdotL = saturate(dot(N, L));
+    if (NdotL <= 0.0)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 H = L + V;
+    float hLenSq = dot(H, H);
+    H = (hLenSq > 1e-8) ? (H * rsqrt(hLenSq)) : N;
+
+    float NdotH = saturate(dot(N, H));
+    float HdotV = saturate(dot(H, V));
+
+    // GGX NDF
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * denom * denom, 1e-5);
+
+    // Height-correlated Smith-GGX visibility term V = G / (4 * NdotL * NdotV)
+    float lambdaV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float lambdaL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    float Vis = 0.5 / max(lambdaV + lambdaL, 1e-5);
+
+    // Fresnel Schlick
+    float oneMinusHdotV = 1.0 - HdotV;
+    float fresnelPow = oneMinusHdotV * oneMinusHdotV;
+    fresnelPow = fresnelPow * fresnelPow * oneMinusHdotV;
+    float3 F = f0 + (1.0 - f0) * fresnelPow;
+
+    float3 kd = (1.0 - F) * diffuseColor * INV_PI;
+    float3 spec = D * Vis * F;
+    return (kd + spec) * lightColor * NdotL;
+}
+
+float3 ApplyFog(float3 color, float3 posWS)
+{
+    bool fogLinear = (SurfaceFlags & FLAG_FOG_LINEAR) != 0u;
+    bool fogExp    = (SurfaceFlags & FLAG_FOG_EXP) != 0u;
+    bool fogExp2   = (SurfaceFlags & FLAG_FOG_EXP2) != 0u;
+    if (!fogLinear && !fogExp && !fogExp2)
+    {
+        return color;
+    }
+
+    float viewDist = length(posWS - CameraPos.xyz);
+    float fogFactor = 1.0;
+    if (fogLinear)
+    {
+        fogFactor = saturate(viewDist * FogParams.z + FogParams.w);
+    }
+    else if (fogExp)
+    {
+        fogFactor = saturate(exp2(-FogParams.y * viewDist));
+    }
+    else
+    {
+        float f = FogParams.x * viewDist;
+        fogFactor = saturate(exp2(-(f * f)));
+    }
+    return lerp(FogColor.rgb, color, fogFactor);
+}
+
+float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
+{
+    float2 uv = input.uvs.xy;
+    float2 uvLm = input.uvs.zw;
+
+    // Precompute screen-space gradients outside dynamic branches
+    float2 uvDx = ddx(uv);
+    float2 uvDy = ddy(uv);
+    float2 lmDx = ddx(uvLm);
+    float2 lmDy = ddy(uvLm);
+    float3 dp1  = ddx(input.posWS);
+    float3 dp2  = ddy(input.posWS);
+
+    float4 baseTex = BaseMap.SampleGrad(LinearSampler, uv, uvDx, uvDy);
+    float3 albedo = max(baseTex.rgb * BaseColor.rgb * input.color.rgb, float3(0.0, 0.0, 0.0));
+    float alpha = saturate(baseTex.a * BaseColor.a * input.color.a);
+
+    if ((SurfaceFlags & FLAG_ALPHA_CLIP) != 0u)
+    {
+        clip(alpha - AlphaCutoff);
+    }
+
+    float3 emission = max(EmissionColor.rgb, float3(0.0, 0.0, 0.0)) * max(EmissionColor.w, 0.0);
+    if ((SurfaceFlags & FLAG_HAS_EMISSION) != 0u)
+    {
+        float3 emTex = max(EmissionMap.SampleGrad(LinearSampler, uv, uvDx, uvDy).rgb, float3(0.0, 0.0, 0.0));
+        float emSum = emission.r + emission.g + emission.b;
+        emission = (emSum > 1e-5) ? (emission * emTex) : emTex;
+    }
+
+    if ((SurfaceFlags & FLAG_UNLIT) != 0u)
+    {
+        float3 unlitHdr = ApplyFog(albedo + emission, input.posWS);
+        return float4(max(unlitHdr, float3(0.0, 0.0, 0.0)), alpha);
+    }
+
+    float3 toCam = CameraPos.xyz - input.posWS;
+    float camDistSq = dot(toCam, toCam);
+    float3 V = (camDistSq > 1e-8) ? (toCam * rsqrt(camDistSq)) : float3(0.0, 0.0, 1.0);
+
+    float nLenSq = dot(input.normalWS, input.normalWS);
+    float3 N = (nLenSq > 1e-8) ? (input.normalWS * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+    if (((SurfaceFlags & FLAG_DOUBLE_SIDED) != 0u) && !isFrontFace)
+    {
+        N = -N;
+    }
+
+    if ((SurfaceFlags & FLAG_HAS_NORMAL) != 0u)
+    {
+        float4 ns = NormalMap.SampleGrad(LinearSampler, uv, uvDx, uvDy);
+        float2 nxy = (ns.rg * 2.0 - 1.0) * PbrParams.z;
+        float nz = sqrt(saturate(1.0 - dot(nxy, nxy)));
+        float3 tsNormal = normalize(float3(nxy, max(nz, 1e-3)));
+
+        float3 T = input.tangentWS.xyz - N * dot(N, input.tangentWS.xyz);
+        float tLenSq = dot(T, T);
+        if (tLenSq > 1e-5)
+        {
+            T *= rsqrt(tLenSq);
+            float tSign = (input.tangentWS.w < 0.0) ? -1.0 : 1.0;
+            float mSign = (WorldTransformParams.w < 0.0) ? -1.0 : 1.0;
+            float3 B = cross(N, T) * (tSign * mSign);
+            float3 perturbed = T * tsNormal.x + B * tsNormal.y + N * tsNormal.z;
+            float pLenSq = dot(perturbed, perturbed);
+            N = (pLenSq > 1e-8) ? (perturbed * rsqrt(pLenSq)) : N;
+        }
+        else
+        {
+            N = PerturbNormalCotangent(N, dp1, dp2, uvDx, uvDy, tsNormal);
+        }
+    }
+
+    float metallic = saturate(PbrParams.x);
+    float smoothness = saturate(PbrParams.y);
+    float ao = 1.0;
+    if ((SurfaceFlags & FLAG_HAS_MASK) != 0u)
+    {
+        float4 mask = MaskMap.SampleGrad(LinearSampler, uv, uvDx, uvDy);
+        if (MaskMode == 1u)
+        {
+            // Standard / URP MetallicGlossMap: R = Metallic, A = Smoothness
+            metallic = saturate(mask.r);
+            smoothness = saturate(mask.a);
+        }
+        else if (MaskMode == 2u)
+        {
+            // HDRP / URP MaskMap: R = Metallic, G = AO, A = Smoothness
+            metallic = saturate(mask.r);
+            ao = saturate(mask.g);
+            smoothness = saturate(mask.a);
+        }
+        else if (MaskMode == 3u)
+        {
+            // glTF / Roughness-Metallic: G = Roughness, B = Metallic
+            smoothness = saturate(1.0 - mask.g);
+            metallic = saturate(mask.b);
+        }
+        else if (MaskMode == 4u)
+        {
+            // Occlusion / Roughness-AO: G = AO
+            ao = saturate(mask.g);
+        }
+        else if (MaskMode == 5u)
+        {
+            // ORM / RMAO: R = AO, G = Roughness, B = Metallic
+            ao = saturate(mask.r);
+            smoothness = saturate(1.0 - mask.g);
+            metallic = saturate(mask.b);
+        }
+    }
+    ao = lerp(1.0, ao, saturate(PbrParams.w));
+
+    bool isWater = (SurfaceFlags & FLAG_WATER) != 0u;
+    if (isWater)
+    {
+        metallic = 0.0;
+        smoothness = max(smoothness, 0.88);
+    }
+
+    float perceptualRoughness = clamp(1.0 - smoothness, 0.04, 1.0);
+    float roughness = max(perceptualRoughness * perceptualRoughness, 0.002);
+    float a2 = roughness * roughness;
+    float NdotV = max(dot(N, V), 1e-4);
+
+    // Main directional light & shadow attenuation
+    float3 mainL = MainLightDir.xyz;
+    float mainLLenSq = dot(mainL, mainL);
+    mainL = (mainLLenSq > 1e-8) ? (mainL * rsqrt(mainLLenSq)) : float3(0.0, 1.0, 0.0);
+    float3 mainColor = max(MainLightColor.rgb, float3(0.0, 0.0, 0.0));
+
+    float mainShadow = 1.0;
+    float shadowFade = saturate(camDistSq * MainLightShadowParams.z + MainLightShadowParams.w);
+    float shadowStrength = saturate(MainLightShadowParams.x);
+    bool hasRealtimeShadow = ((SurfaceFlags & FLAG_RECEIVE_SHADOWS) != 0u) && (shadowStrength > 1e-4);
+    if (hasRealtimeShadow)
+    {
+        float4 shadowH = mul(float4(input.posWS, 1.0), MainLightWorldToShadow);
+        float3 shadowCoord = shadowH.xyz / max(abs(shadowH.w), 1e-6);
+        float rawShadow = SampleShadow9TapTent(shadowCoord, MainLightShadowmapSize.xy, MainLightShadowParams.y > 0.5);
+        mainShadow = lerp(1.0, rawShadow, shadowStrength);
+        mainShadow = lerp(mainShadow, 1.0, shadowFade);
+    }
+    if ((SurfaceFlags & FLAG_HAS_SHADOWMASK) != 0u)
+    {
+        float bakedShadow = ShadowMaskTex.SampleGrad(LinearSampler, uvLm, lmDx, lmDy).r;
+        float bakedAtten = lerp(1.0, bakedShadow, shadowStrength);
+        mainShadow = hasRealtimeShadow ? lerp(min(mainShadow, bakedAtten), bakedAtten, shadowFade) : bakedAtten;
+    }
+
+    // Indirect diffuse GI: baked Lightmap or L2 Ambient SH
+    float3 indirectDiffuse;
+    if ((SurfaceFlags & FLAG_HAS_LIGHTMAP) != 0u)
+    {
+        float lmScale = (LightmapHdrScale > 1e-5) ? LightmapHdrScale : 1.0;
+        indirectDiffuse = max(LightmapTex.SampleGrad(LinearSampler, uvLm, lmDx, lmDy).rgb, float3(0.0, 0.0, 0.0)) * lmScale;
+        if ((SurfaceFlags & FLAG_HAS_DIR_LM) != 0u)
+        {
+            float4 dirTex = LightmapDirTex.SampleGrad(LinearSampler, uvLm, lmDx, lmDy);
+            float3 lmDir = dirTex.xyz * 2.0 - 1.0;
+            float halfLambert = dot(N, lmDir) * 0.5 + 0.5;
+            indirectDiffuse *= halfLambert / max(dirTex.w, 1e-4);
+        }
+    }
+    else
+    {
+        indirectDiffuse = EvaluateAmbientSH(N);
+    }
+
+    // Toon shading path
+    if ((SurfaceFlags & FLAG_TOON) != 0u)
+    {
+        float mainNdotL = dot(N, mainL);
+        float cel = smoothstep(0.02, 0.12, mainNdotL) * mainShadow;
+        float3 directToon = albedo * mainColor * cel;
+
+        int addCount = clamp(AdditionalLightCount.x, 0, 16);
+        [loop]
+        for (int i = 0; i < addCount; i++)
+        {
+            float4 lp = AdditionalLightPos[i];
+            float4 lc = AdditionalLightColor[i];
+            float4 la = AdditionalLightAtten[i];
+            float4 sd = AdditionalLightSpotDir[i];
+
+            float3 L;
+            float atten = 1.0;
+            if (lp.w > 0.5)
+            {
+                float3 lv = lp.xyz - input.posWS;
+                float d2 = max(dot(lv, lv), 1e-5);
+                L = lv * rsqrt(d2);
+                float factor = d2 * la.x;
+                float sm = saturate(1.0 - factor * factor);
+                atten = (sm * sm) / d2;
+            }
+            else
+            {
+                float l2 = dot(lp.xyz, lp.xyz);
+                L = (l2 > 1e-8) ? (lp.xyz * rsqrt(l2)) : float3(0.0, 1.0, 0.0);
+            }
+            if (la.z > 0.0 || la.w != 0.0)
+            {
+                float spot = saturate(dot(sd.xyz, L) * la.z + la.w);
+                atten *= spot * spot;
+            }
+            float addCel = smoothstep(0.02, 0.12, dot(N, L));
+            directToon += albedo * max(lc.rgb, float3(0.0, 0.0, 0.0)) * (addCel * atten);
+        }
+
+        float rim = pow(saturate(1.0 - NdotV), 3.2) * smoothstep(0.0, 0.45, mainNdotL + 0.35) * 0.22;
+        float3 toonHdr = (albedo * indirectDiffuse + directToon) * ao + albedo * rim + emission;
+        toonHdr = ApplyFog(toonHdr, input.posWS);
+        return float4(max(toonHdr, float3(0.0, 0.0, 0.0)), alpha);
+    }
+
+    // Standard GGX Cook-Torrance PBR path
+    float3 baseF0 = isWater ? float3(0.02, 0.02, 0.02) : float3(0.04, 0.04, 0.04);
+    float3 f0 = lerp(baseF0, albedo, metallic);
+    float3 diffuseColor = albedo * (1.0 - metallic);
+
+    float3 direct = float3(0.0, 0.0, 0.0);
+    if (dot(mainColor, mainColor) > 1e-8)
+    {
+        direct += EvaluateDirectPbr(N, V, mainL, mainColor * mainShadow, diffuseColor, f0, a2, NdotV);
+    }
+
+    int lightCount = clamp(AdditionalLightCount.x, 0, 16);
+    [loop]
+    for (int i = 0; i < lightCount; i++)
+    {
+        float4 lp = AdditionalLightPos[i];
+        float4 lc = AdditionalLightColor[i];
+        float4 la = AdditionalLightAtten[i];
+        float4 sd = AdditionalLightSpotDir[i];
+
+        float3 L;
+        float atten = 1.0;
+        if (lp.w > 0.5)
+        {
+            float3 lv = lp.xyz - input.posWS;
+            float d2 = max(dot(lv, lv), 1e-5);
+            L = lv * rsqrt(d2);
+            float factor = d2 * la.x;
+            float sm = saturate(1.0 - factor * factor);
+            atten = (sm * sm) / d2;
+        }
+        else
+        {
+            float l2 = dot(lp.xyz, lp.xyz);
+            L = (l2 > 1e-8) ? (lp.xyz * rsqrt(l2)) : float3(0.0, 1.0, 0.0);
+        }
+
+        if (la.z > 0.0 || la.w != 0.0)
+        {
+            float spot = saturate(dot(sd.xyz, L) * la.z + la.w);
+            atten *= spot * spot;
+        }
+
+        direct += EvaluateDirectPbr(N, V, L, max(lc.rgb, float3(0.0, 0.0, 0.0)) * atten, diffuseColor, f0, a2, NdotV);
+    }
+
+    // Indirect specular IBL from unity_SpecCube0
+    float3 R = reflect(-V, N);
+    float mip = perceptualRoughness * (1.7 - 0.7 * perceptualRoughness) * 5.0;
+    float4 envSample = SpecCube0.SampleLevel(LinearSampler, R, mip);
+    float hdrMul = max(SpecCubeHdr.x, 0.0);
+    if (SpecCubeHdr.y > 1e-4)
+    {
+        hdrMul *= pow(max(envSample.a, 1e-4), SpecCubeHdr.y);
+    }
+    float3 envSpec = max(envSample.rgb, float3(0.0, 0.0, 0.0)) * hdrMul;
+
+    float surfaceReduction = 1.0 / (a2 + 1.0);
+    float reflectivity = max(f0.r, max(f0.g, f0.b));
+    float grazingTerm = saturate(smoothness + reflectivity);
+    float fresnelIbl = pow(saturate(1.0 - NdotV), 4.0);
+    float3 fIbl = lerp(f0, float3(grazingTerm, grazingTerm, grazingTerm), fresnelIbl);
+
+    float3 indirectSpec = surfaceReduction * fIbl * envSpec;
+    float3 ambient = (diffuseColor * indirectDiffuse + indirectSpec) * ao;
+
+    float3 hdrColor = ambient + direct + emission;
+    if (isWater)
+    {
+        float waterFresnel = 0.02 + 0.98 * pow(saturate(1.0 - NdotV), 5.0);
+        alpha = saturate(max(alpha, waterFresnel * 0.85));
+    }
+
+    hdrColor = ApplyFog(hdrColor, input.posWS);
+    return float4(max(hdrColor, float3(0.0, 0.0, 0.0)), alpha);
+}
+""";
+
+    internal const string ShadowCasterHlslSource = """
+cbuffer ShadowCasterCb : register(b0)
+{
+    row_major float4x4 LightViewProj;
+    row_major float4x4 ObjectToWorld;
+    float4 ShadowBias;      // (depthBias, normalBias, 0, 0) - Unity _ShadowBias convention (negative pushes away from light)
+    float4 LightDir;        // xyz = direction toward light (Unity LH)
+    float4 UvScaleOffset;   // (scale.x, scale.y, offset.x, offset.y)
+    float4 Cutoff;          // (alphaCutoff, optionalAlphaScale [<=0 -> 1], 0, 0)
+};
+
+Texture2D    BaseMap       : register(t0);
+SamplerState LinearSampler : register(s0);
+
+struct VsIn
+{
+    float4 posOS    : POSITION;
+    float4 normalOS : NORMAL;
+    float4 uv0      : TEXCOORD0;
+};
+
+struct VsOut
+{
+    float4 posCS : SV_Position;
+    float2 uv    : TEXCOORD0;
+};
+
+VsOut ShadowCasterOpaqueVs(VsIn input)
+{
+    VsOut o;
+    float3 posWS = mul(float4(input.posOS.xyz, 1.0), ObjectToWorld).xyz;
+    float3 nWS = mul(input.normalOS.xyz, (float3x3)ObjectToWorld);
+    float nLenSq = dot(nWS, nWS);
+    nWS = (nLenSq > 1e-8) ? (nWS * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+
+    float3 lightDirWS = LightDir.xyz;
+    float lLenSq = dot(lightDirWS, lightDirWS);
+    lightDirWS = (lLenSq > 1e-8) ? (lightDirWS * rsqrt(lLenSq)) : float3(0.0, 1.0, 0.0);
+
+    float invNdotL = 1.0 - saturate(dot(lightDirWS, nWS));
+    posWS += lightDirWS * ShadowBias.x;
+    posWS += nWS * (ShadowBias.y * invNdotL);
+
+    o.posCS = mul(float4(posWS, 1.0), LightViewProj);
+    o.uv = input.uv0.xy * UvScaleOffset.xy + UvScaleOffset.zw;
+    return o;
+}
+
+void ShadowCasterOpaquePs(VsOut input)
+{
+}
+
+void ShadowCasterAlphaClipPs(VsOut input)
+{
+    float alphaScale = (Cutoff.y > 0.0) ? Cutoff.y : 1.0;
+    float a = BaseMap.Sample(LinearSampler, input.uv).a * alphaScale;
+    clip(a - Cutoff.x);
+}
+""";
+
+    internal const string FullscreenResolveHlslSource = """
+Texture2D    SourceTex     : register(t0);
+SamplerState LinearSampler : register(s0);
+
+struct FsVsOut
+{
+    float4 posCS : SV_Position;
+    float2 uv    : TEXCOORD0;
+};
+
+FsVsOut FullscreenVs(uint vid : SV_VertexID)
+{
+    FsVsOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.posCS = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float3 AcesToneMap(float3 x)
+{
+    x = max(x, float3(0.0, 0.0, 0.0));
+    float3 num = x * (2.51 * x + 0.03);
+    float3 den = max(x * (2.43 * x + 0.59) + 0.14, float3(1e-5, 1e-5, 1e-5));
+    return saturate(num / den);
+}
+
+float3 LinearToSrgb(float3 linearRgb)
+{
+    float3 c = saturate(linearRgb);
+    float3 lo = 12.92 * c;
+    float3 hi = 1.055 * pow(max(c, float3(1e-6, 1e-6, 1e-6)), 1.0 / 2.4) - 0.055;
+    return (c <= 0.0031308) ? lo : hi;
+}
+
+float3 SrgbToLinear(float3 srgb)
+{
+    float3 c = saturate(srgb);
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, float3(0.0, 0.0, 0.0)), 2.4);
+    return (c <= 0.04045) ? lo : hi;
+}
+
+float4 AcesTonemapResolvePs(FsVsOut input) : SV_Target
+{
+    float3 hdr = SourceTex.SampleLevel(LinearSampler, input.uv, 0.0).rgb;
+    hdr = (hdr == hdr) ? clamp(hdr, float3(0.0, 0.0, 0.0), float3(65504.0, 65504.0, 65504.0)) : float3(0.0, 0.0, 0.0);
+    float3 srgb = LinearToSrgb(AcesToneMap(hdr));
+    return float4(srgb, 1.0);
+}
+
+float4 BuiltinGammaMergePs(FsVsOut input) : SV_Target
+{
+    float4 src = SourceTex.SampleLevel(LinearSampler, input.uv, 0.0);
+    if (src.a <= 0.001 && dot(src.rgb, src.rgb) <= 1e-6)
+    {
+        discard;
+    }
+    float3 lin = SrgbToLinear(src.rgb);
+    float outAlpha = (src.a > 0.001) ? saturate(src.a) : 1.0;
+    return float4(lin, outAlpha);
+}
+""";
+
+    internal const string ScreenSpaceShadowHlslSource = """
+cbuffer ScreenSpaceShadowCb : register(b0)
+{
+    row_major float4x4 InvViewProj;
+    row_major float4x4 MainLightWorldToShadow;
+    float4 CameraPos;
+    float4 MainLightShadowParams;  // (strength, soft, fadeScale, fadeBias)
+    float4 MainLightShadowmapSize; // (invW, invH, W, H)
+};
+
+Texture2D<float> DepthTexture       : register(t0);
+Texture2D        MainLightShadowmap : register(t1);
+SamplerState           PointSampler     : register(s0);
+SamplerComparisonState ShadowCmpSampler : register(s1);
+
+struct FsVsOut
+{
+    float4 posCS : SV_Position;
+    float2 uv    : TEXCOORD0;
+};
+
+float SampleShadow9TapTent(float3 shadowCoord, float2 texelSize, bool soft)
+{
+    if (shadowCoord.x < 0.0 || shadowCoord.x > 1.0 ||
+        shadowCoord.y < 0.0 || shadowCoord.y > 1.0 ||
+        shadowCoord.z <= 0.0 || shadowCoord.z >= 1.0)
+    {
+        return 1.0;
+    }
+
+    if (!soft)
+    {
+        return MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy, shadowCoord.z);
+    }
+
+    float s = 0.0;
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(-texelSize.x, -texelSize.y), shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(         0.0, -texelSize.y), shadowCoord.z);
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2( texelSize.x, -texelSize.y), shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(-texelSize.x,          0.0), shadowCoord.z);
+    s += 4.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy,                                       shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2( texelSize.x,          0.0), shadowCoord.z);
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(-texelSize.x,  texelSize.y), shadowCoord.z);
+    s += 2.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2(         0.0,  texelSize.y), shadowCoord.z);
+    s += 1.0 * MainLightShadowmap.SampleCmpLevelZero(ShadowCmpSampler, shadowCoord.xy + float2( texelSize.x,  texelSize.y), shadowCoord.z);
+    return s * (1.0 / 16.0);
+}
+
+float4 ScreenSpaceShadowCollectPs(FsVsOut input) : SV_Target
+{
+    float rawDepth = DepthTexture.SampleLevel(PointSampler, input.uv, 0.0).r;
+    if (rawDepth <= 1e-6)
+    {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+
+    float strength = saturate(MainLightShadowParams.x);
+    if (strength <= 1e-4)
+    {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+
+    float2 ndc = float2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
+    float4 worldH = mul(float4(ndc, rawDepth, 1.0), InvViewProj);
+    float invW = (abs(worldH.w) > 1e-6) ? (1.0 / worldH.w) : 1.0;
+    float3 posWS = worldH.xyz * invW;
+
+    float4 shadowH = mul(float4(posWS, 1.0), MainLightWorldToShadow);
+    float3 shadowCoord = shadowH.xyz / max(abs(shadowH.w), 1e-6);
+
+    float rawShadow = SampleShadow9TapTent(shadowCoord, MainLightShadowmapSize.xy, MainLightShadowParams.y > 0.5);
+    float atten = lerp(1.0, rawShadow, strength);
+
+    float3 delta = posWS - CameraPos.xyz;
+    float fade = saturate(dot(delta, delta) * MainLightShadowParams.z + MainLightShadowParams.w);
+    atten = lerp(atten, 1.0, fade);
+
+    return float4(atten, atten, atten, 1.0);
+}
+""";
+
+    internal const string CubemapPrefilterHlslSource = """
+static const float PI = 3.14159265359;
+
+cbuffer CubemapPrefilterCb : register(b0)
+{
+    uint  FaceIndex;   // 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+    float Roughness;   // [0..1] (<=0.001 = crisp mip 0 pass-through)
+    float SourceSize;  // Source cubemap face width in pixels
+    uint  SampleCount; // 0 -> default 32, clamped [1..64]
+};
+
+TextureCube  SourceCubemap      : register(t0);
+SamplerState LinearClampSampler : register(s0);
+
+struct FsVsOut
+{
+    float4 posCS : SV_Position;
+    float2 uv    : TEXCOORD0;
+};
+
+FsVsOut CubemapPrefilterVs(uint vid : SV_VertexID)
+{
+    FsVsOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.posCS = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float3 CubemapUvToDir(uint face, float2 uv)
+{
+    float uc = uv.x * 2.0 - 1.0;
+    float vc = 1.0 - uv.y * 2.0;
+    float3 dir;
+    if (face == 0u)      dir = float3( 1.0,  vc, -uc);
+    else if (face == 1u) dir = float3(-1.0,  vc,  uc);
+    else if (face == 2u) dir = float3(  uc, 1.0, -vc);
+    else if (face == 3u) dir = float3(  uc,-1.0,  vc);
+    else if (face == 4u) dir = float3(  uc,  vc, 1.0);
+    else                 dir = float3( -uc,  vc,-1.0);
+    return normalize(dir);
+}
+
+float RadicalInverseVdC(uint bits)
+{
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;
+}
+
+float4 CubemapPrefilterPs(FsVsOut input) : SV_Target
+{
+    float3 N = CubemapUvToDir(FaceIndex, input.uv);
+    if (Roughness <= 0.001)
+    {
+        float3 crisp = max(SourceCubemap.SampleLevel(LinearClampSampler, N, 0.0).rgb, float3(0.0, 0.0, 0.0));
+        return float4(crisp, 1.0);
+    }
+
+    float3 up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    float3 T = normalize(cross(up, N));
+    float3 B = cross(N, T);
+
+    uint count = (SampleCount == 0u) ? 32u : min(SampleCount, 64u);
+    float invCount = 1.0 / float(count);
+    float a = clamp(Roughness, 0.01, 1.0);
+    a = a * a;
+    float a2 = a * a;
+    float faceSize = max(SourceSize, 1.0);
+    float saTexel = 4.0 * PI / (6.0 * faceSize * faceSize);
+
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float totalWeight = 0.0;
+
+    [loop]
+    for (uint i = 0u; i < count; i++)
+    {
+        float u1 = (float(i) + 0.5) * invCount;
+        float u2 = RadicalInverseVdC(i);
+
+        float phi = 2.0 * PI * u1;
+        float cosTheta = sqrt(saturate((1.0 - u2) / max(1.0 + (a2 - 1.0) * u2, 1e-5)));
+        float sinTheta = sqrt(saturate(1.0 - cosTheta * cosTheta));
+
+        float3 H = normalize(T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + N * cosTheta);
+        float NdotH = saturate(dot(N, H));
+        float3 L = normalize(2.0 * NdotH * H - N);
+        float NdotL = saturate(dot(N, L));
+
+        if (NdotL > 0.0)
+        {
+            float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+            float D = a2 / max(PI * dDenom * dDenom, 1e-5);
+            float pdf = max(D * 0.25, 1e-4);
+            float saSample = 1.0 / max(float(count) * pdf, 1e-4);
+            float mipLevel = clamp(0.5 * log2(saSample / saTexel), 0.0, 6.0);
+
+            float3 sampleColor = max(SourceCubemap.SampleLevel(LinearClampSampler, L, mipLevel).rgb, float3(0.0, 0.0, 0.0));
+            acc += sampleColor * NdotL;
+            totalWeight += NdotL;
+        }
+    }
+
+    float3 result = (totalWeight > 1e-4) ? (acc / totalWeight) : max(SourceCubemap.SampleLevel(LinearClampSampler, N, 0.0).rgb, float3(0.0, 0.0, 0.0));
+    return float4(result, 1.0);
+}
+""";
+}
