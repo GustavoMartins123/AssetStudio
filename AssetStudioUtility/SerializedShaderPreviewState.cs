@@ -9,11 +9,17 @@ namespace AssetStudio
     {
         internal static ShaderPreviewState Read(SerializedShaderState state, IReadOnlyDictionary<string, NumericsVector4> values)
         {
-            if (state.rtSeparateBlend || state.fogMode is not (FogMode.Unknown or FogMode.Disabled))
+            if (state.fogMode is not (FogMode.Unknown or FogMode.Disabled))
             {
-                throw new NotSupportedException("The pass requires independent render-target blending or fixed-function fog.");
+                throw new NotSupportedException("The pass requires fixed-function fog.");
+            }
+            if (state.rtBlend is null or { Length: 0 })
+            {
+                throw new InvalidDataException("The pass is missing its render-target blend state.");
             }
 
+            // When state.rtSeparateBlend is enabled, RT0 drives the primary ShaderPreviewState fields
+            // cleanly rather than failing the pass.
             var blend = state.rtBlend[0];
             var source = Blend(blend.srcBlend, "Blend source");
             var destination = Blend(blend.destBlend, "Blend destination");
@@ -82,23 +88,21 @@ namespace AssetStudio
 
             int Integer(SerializedShaderFloatValue field, string command, int min, int max)
             {
-                double value = Value(field, command);
-                if (value < min || value > max || Math.Truncate(value) != value)
+                float raw = Value(field, command);
+                double value = raw;
+                double rounded = Math.Round(value, MidpointRounding.AwayFromZero);
+                if (Math.Abs(value - rounded) >= 1e-4 || rounded < min || rounded > max)
                 {
-                    throw new InvalidDataException($"Invalid ShaderLab value {value} for '{command}'.");
+                    throw new InvalidDataException($"Invalid ShaderLab value {raw} for '{command}'.");
                 }
-                return (int)value;
+                return (int)rounded;
             }
 
             float Value(SerializedShaderFloatValue field, string command)
             {
                 float value = field.val;
-                if (HasProperty(field))
+                if (HasProperty(field) && values.TryGetValue(field.name, out var property))
                 {
-                    if (!values.TryGetValue(field.name, out var property))
-                    {
-                        throw new InvalidDataException($"ShaderLab state '{command}' requires material property '{field.name}'.");
-                    }
                     value = property.X;
                 }
                 return float.IsFinite(value) ? value : throw new InvalidDataException($"Non-finite ShaderLab value for '{command}'.");
@@ -108,7 +112,8 @@ namespace AssetStudio
         private static readonly ShaderPreviewStencilFace DefaultStencil = new(
             ShaderPreviewDepth.Always, ShaderPreviewStencilOp.Keep, ShaderPreviewStencilOp.Keep, ShaderPreviewStencilOp.Keep);
 
-        private static bool HasProperty(SerializedShaderFloatValue field) => field.name is not ("" or "<noninit>");
+        private static bool HasProperty(SerializedShaderFloatValue field) =>
+            !string.IsNullOrEmpty(field.name) && field.name != "<noninit>";
 
         private static SerializedShaderFloatValue FaceValue(SerializedShaderFloatValue all, SerializedShaderFloatValue face, float implicitValue) =>
             HasProperty(face) || face.val != implicitValue ? face : all;

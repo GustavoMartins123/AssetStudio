@@ -23,11 +23,12 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     private const int AdditionalLightStructBytes = 80; // 5 * float4: position, color, attenuation, spotDir, occlusionProbeChannels
     private const int ForwardPlusZBinEntries = 1024;   // 1024 * uint4 (16 bytes each)
     private const int ForwardPlusTileEntries = 256;    // 256 * uint4 (16 bytes each)
-    // In URP UnityPerDraw, unity_RenderingLayer is float4 read via asuint(unity_RenderingLayer.x), while
-    // _MainLightLayerMask is uint. 0x3FFFFFFFu as IEEE-754 float (~1.99999988f) has all lower 30 bits set
-    // AND truncates to 1u if declared uint; 4294967296f packs to 0xFFFFFFFFu for uint and 0x4F800000 for float.
+    // In URP UnityPerDraw, unity_RenderingLayer is float4 read via asuint(unity_RenderingLayer.x) (or uint4 in Unity 6),
+    // while _MainLightLayerMask is uint (or float read via asuint). 0x3FFFFFFFu as IEEE-754 float (~1.99999988f) has
+    // all lower 30 bits set (including bit 0) AND truncates to 1u if read as uint; PackConstantsInto also expands this
+    // sentinel to 0xFFFFFFFFu for uint/int parameters so every uint/float combination overlaps on all layers.
     internal static readonly float AllRenderingLayerBitsFloat = BitConverter.UInt32BitsToSingle(0x3FFFFFFFu);
-    internal const float AllLightLayerMaskFloat = 4294967296f;
+    internal static readonly float AllLightLayerMaskFloat = AllRenderingLayerBitsFloat;
 
     private static readonly HashSet<string> AuxiliaryPassModes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -133,6 +134,16 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         values.TryAdd("_EmissionColor", NumericsVector4.Zero);
         values.TryAdd("_BlitScaleBias", new NumericsVector4(1, 1, 0, 0));
         values.TryAdd("_BlitMipLevel", NumericsVector4.Zero);
+
+        // Safe URP ShaderLab render-state property defaults (never overwriting serialized material values).
+        values.TryAdd("_Cull", new NumericsVector4(2f, 0, 0, 0));          // Back
+        values.TryAdd("_ZWrite", new NumericsVector4(1f, 0, 0, 0));        // On
+        values.TryAdd("_ZTest", new NumericsVector4(4f, 0, 0, 0));         // LEqual
+        values.TryAdd("_SrcBlend", new NumericsVector4(1f, 0, 0, 0));      // One
+        values.TryAdd("_DstBlend", new NumericsVector4(0f, 0, 0, 0));      // Zero
+        values.TryAdd("_SrcBlendAlpha", new NumericsVector4(1f, 0, 0, 0)); // One
+        values.TryAdd("_DstBlendAlpha", new NumericsVector4(0f, 0, 0, 0)); // Zero
+        values.TryAdd("_AlphaToMask", NumericsVector4.Zero);               // Off
     }
 
     public void ConfigureKeywords(
@@ -154,8 +165,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         enabledKeywords.Add("SHADOWS_OFF");
         enabledKeywords.Add("LIGHTMAP_OFF");
 
-        // When a serialized Material is present, its m_ValidKeywords is Unity's authoritative feature set.
-        // Only infer surface keywords from default shader properties when previewing a bare Shader without a Material.
+        // Even when a serialized Material is present, infer structural surface keywords (_ALPHATEST_ON /
+        // _SURFACE_TYPE_TRANSPARENT) from _AlphaClip / RenderType=TransparentCutout / _Surface when
+        // declared by the SubShader so cutout foliage and transparent water never silently turn opaque.
+        InferStructuralSurfaceKeywords(reader, subShader, material, enabledKeywords, values);
+
+        // When a serialized Material is present, its m_ValidKeywords is Unity's authoritative optional feature set
+        // (e.g. _EMISSION must not be inferred solely from a non-zero _EmissionColor).
         if (material != null)
         {
             return;
@@ -193,6 +209,62 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         }
     }
 
+    internal static void InferStructuralSurfaceKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        Material? material,
+        HashSet<string> enabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values)
+    {
+        bool wantsAlphaTest =
+            (values.TryGetValue("_AlphaClip", out var alphaClip) && alphaClip.X >= 0.5f)
+            || IsCutoutRenderType(subShader, material);
+        if (wantsAlphaTest && !enabledKeywords.Contains("_ALPHATEST_ON") && SubShaderDeclaresKeyword(reader, subShader, "_ALPHATEST_ON"))
+        {
+            enabledKeywords.Add("_ALPHATEST_ON");
+        }
+
+        bool wantsTransparent = values.TryGetValue("_Surface", out var surface) && surface.X >= 0.5f;
+        if (wantsTransparent && !enabledKeywords.Contains("_SURFACE_TYPE_TRANSPARENT") && SubShaderDeclaresKeyword(reader, subShader, "_SURFACE_TYPE_TRANSPARENT"))
+        {
+            enabledKeywords.Add("_SURFACE_TYPE_TRANSPARENT");
+        }
+    }
+
+    private static bool IsCutoutRenderType(ShaderPreviewSubShader subShader, Material? material)
+    {
+        if (material?.stringTagMap is { Length: > 0 } tagMap)
+        {
+            for (int i = 0; i < tagMap.Length; i++)
+            {
+                if (string.Equals(tagMap[i].Key, "RenderType", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(tagMap[i].Value))
+                {
+                    return string.Equals(tagMap[i].Value.Trim(), "TransparentCutout", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+        }
+
+        return subShader.Tags.TryGetValue("RenderType", out string? renderType) &&
+            string.Equals(renderType.Trim(), "TransparentCutout", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool SubShaderDeclaresKeyword(ShaderPreviewReader reader, ShaderPreviewSubShader subShader, string keyword)
+    {
+        foreach (var pass in subShader.Passes)
+        {
+            if (pass.Type != PassType.Normal || !pass.HasDirect3D11)
+            {
+                continue;
+            }
+            if (reader.GetKeywords(pass).Contains(keyword, StringComparer.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public ShaderPreviewTexture? TryProvideDefaultTexture(
         string name,
         ShaderPreviewTextureDimension dimension,
@@ -202,7 +274,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         if (dimension == ShaderPreviewTextureDimension.Cube &&
             name is "unity_SpecCube0" or "unity_SpecCube1" or "_GlossyEnvironmentCubeMap")
         {
-            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear);
+            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: true);
         }
 
         if (dimension == ShaderPreviewTextureDimension.Texture3D && name == "unity_ProbeVolumeSH")
@@ -223,8 +295,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 // Critical: URP SSAO and screen-space shadowmap default to white 1.0 (non-comparison sampler).
                 "_ScreenSpaceOcclusionTexture" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
                 "_ScreenSpaceShadowmapTexture" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
-                "unity_ShadowMask" or "unity_Lightmap" or "unity_LightmapInd" or "unity_DynamicLightmap" or "unity_DynamicDirectionality" =>
-                    SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                "unity_ShadowMask" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+                // Baked/dynamic lightmaps default to linear ambient (never 1.0 white, which washes static geometry flat grey).
+                "unity_Lightmap" or "unity_DynamicLightmap" => SoftUniformDefaults.CreateLinearSolid2D(ambientLinear),
+                // Neutral directionality (xyz=0.5 -> zero bias, w=0.5 -> halfLambert/w == 1.0).
+                "unity_LightmapInd" or "unity_DynamicDirectionality" => SoftUniformDefaults.CreateSolid2D([128, 128, 128, 128]),
                 "_CameraOpaqueTexture" => SoftUniformDefaults.CreateSolid2D([115, 122, 132, 255]),
                 "_CameraDepthTexture" or "_DepthTex" => SoftUniformDefaults.CreateDepthTexture(reversedZ ? 0f : 1f),
                 "_CameraNormalsTexture" => SoftUniformDefaults.CreateSolid2D([128, 255, 128, 255]),
@@ -343,14 +418,19 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 return true;
             case "unity_MatrixV":
             case "glstate_matrix_modelview0":
-            case "unity_WorldToCamera":
             case "_ViewMatrix":
                 value = ctx.View;
                 return true;
+            case "unity_WorldToCamera":
+                // Unity's unity_WorldToCamera uses +Z forward (opposite of unity_MatrixV's -Z forward).
+                value = ctx.View * NumericsMatrix4x4.CreateScale(1f, 1f, -1f);
+                return true;
             case "unity_MatrixInvV":
-            case "unity_CameraToWorld":
             case "_InvViewMatrix":
                 value = PipelineUniformContext.SafeInverse(ctx.View);
+                return true;
+            case "unity_CameraToWorld":
+                value = NumericsMatrix4x4.CreateScale(1f, 1f, -1f) * PipelineUniformContext.SafeInverse(ctx.View);
                 return true;
             case "glstate_matrix_projection":
             case "unity_MatrixP":
@@ -510,7 +590,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(1, 1, 0, 0);
                 return true;
             case "unity_WorldTransformParams":
-                value = new NumericsVector4(0, 0, 0, 1);
+                value = new NumericsVector4(0f, 0f, 0f, ComputeWorldTransformSign(ctx.Draw.Matrices));
                 return true;
             case "unity_RenderingLayer":
                 value = new NumericsVector4(AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat);
@@ -545,13 +625,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(1, 1, 0, 0);
                 return true;
             case "unity_SHAr":
-                value = new NumericsVector4(0, 0, 0, ctx.Scene.AmbientLinear.X);
+                value = ComputeHemisphereSh(ctx.Scene.AmbientLinear, mainLight).ShAr;
                 return true;
             case "unity_SHAg":
-                value = new NumericsVector4(0, 0, 0, ctx.Scene.AmbientLinear.Y);
+                value = ComputeHemisphereSh(ctx.Scene.AmbientLinear, mainLight).ShAg;
                 return true;
             case "unity_SHAb":
-                value = new NumericsVector4(0, 0, 0, ctx.Scene.AmbientLinear.Z);
+                value = ComputeHemisphereSh(ctx.Scene.AmbientLinear, mainLight).ShAb;
                 return true;
             case "unity_SHBr":
             case "unity_SHBg":
@@ -578,9 +658,39 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsVector4.Zero;
                 return true;
 
+            // Unity 6 URP 17 Linear Color Space & Ambient Globals
+            case "unity_ColorSpaceDielectricSpec":
+                value = new NumericsVector4(0.04f, 0.04f, 0.04f, 0.96f);
+                return true;
+            case "unity_ColorSpaceDouble":
+                value = new NumericsVector4(4.5947938f, 4.5947938f, 4.5947938f, 2.0f);
+                return true;
+            case "unity_ColorSpaceGrey":
+                value = new NumericsVector4(0.214041144f, 0.214041144f, 0.214041144f, 0.5f);
+                return true;
+            case "unity_ColorSpaceLuminance":
+                value = new NumericsVector4(0.2126729f, 0.7151522f, 0.0721750f, 0f);
+                return true;
+            case "unity_AmbientSky":
+                value = new NumericsVector4(ComputeAmbientSky(ctx.Scene.AmbientLinear), 1f);
+                return true;
+            case "unity_AmbientEquator":
+                value = new NumericsVector4(ComputeAmbientEquator(ctx.Scene.AmbientLinear), 1f);
+                return true;
+            case "unity_AmbientGround":
+                value = new NumericsVector4(ComputeAmbientGround(ctx.Scene.AmbientLinear), 1f);
+                return true;
+            case "glstate_lightmodel_ambient":
+            case "UNITY_LIGHTMODEL_AMBIENT":
+                value = new NumericsVector4(ctx.Scene.AmbientLinear, 1f);
+                return true;
+
             // UnityPerCamera / UnityPerFrame / UnityPerView
             case "_WorldSpaceCameraPos":
                 value = new NumericsVector4(ctx.Eye, 1);
+                return true;
+            case "_CameraDirection":
+                value = new NumericsVector4(-ctx.View.M13, -ctx.View.M23, -ctx.View.M33, 0f);
                 return true;
             case "_ScaledScreenParams":
             case "_ScreenParams":
@@ -588,6 +698,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 return true;
             case "_ScreenSize":
                 value = new NumericsVector4(size, height, 1f / size, 1f / height);
+                return true;
+            case "_ScreenCoordScaleBias":
+            case "_ScaleBiasRt":
+            case "_ScaleBias":
+                value = new NumericsVector4(1f, 1f, 0f, 0f);
                 return true;
             case "_TimeParameters":
             case "_LastTimeParameters":
@@ -597,7 +712,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsVector4.Zero;
                 return true;
             case "unity_FogParams":
-                value = NumericsVector4.Zero;
+                // Exact no-fog factor (1.0) across FOG_LINEAR, FOG_EXP, and FOG_EXP2.
+                value = new NumericsVector4(0f, 0f, 0f, 1f);
                 return true;
             case "unity_FogColor":
                 value = new NumericsVector4(0.18f, 0.18f, 0.18f, 1f);
@@ -1036,6 +1152,70 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         IsMode(pass, "Always") && pass.HasDirect3D11 &&
         reader.GetVariantKeywords(pass, vertex: true)
             .All(keywords => keywords.Contains("SHADOWS_DEPTH") || keywords.Contains("SHADOWS_CUBE"));
+
+    internal static float ComputeWorldTransformSign(IReadOnlyDictionary<string, NumericsMatrix4x4>? matrices)
+    {
+        if (matrices != null &&
+            (matrices.TryGetValue("unity_ObjectToWorld", out var world) ||
+             matrices.TryGetValue("_Object2World", out world)))
+        {
+            return world.GetDeterminant() < 0f ? -1f : 1f;
+        }
+        return 1f;
+    }
+
+    internal static NumericsVector3 ComputeAmbientSky(NumericsVector3 ambientLinear) =>
+        ambientLinear * new NumericsVector3(1.25f, 1.40f, 1.65f);
+
+    internal static NumericsVector3 ComputeAmbientEquator(NumericsVector3 ambientLinear) =>
+        ambientLinear * new NumericsVector3(1.05f, 1.05f, 1.05f);
+
+    internal static NumericsVector3 ComputeAmbientGround(NumericsVector3 ambientLinear) =>
+        ambientLinear * new NumericsVector3(0.45f, 0.42f, 0.38f);
+
+    /// <summary>
+    /// Computes Unity L0+L1 spherical harmonics (<c>unity_SHAr/g/b</c>) representing a cool-sky / darker-ground
+    /// hemisphere gradient with a subtle directional light fill lobe. Strictly non-negative for all unit normals.
+    /// </summary>
+    internal static (NumericsVector4 ShAr, NumericsVector4 ShAg, NumericsVector4 ShAb) ComputeHemisphereSh(
+        NumericsVector3 ambientLinear,
+        ShaderPreviewLight mainLight)
+    {
+        if (ambientLinear.LengthSquared() <= 1e-10f)
+        {
+            return (NumericsVector4.Zero, NumericsVector4.Zero, NumericsVector4.Zero);
+        }
+
+        var sky = ComputeAmbientSky(ambientLinear);
+        var ground = ComputeAmbientGround(ambientLinear);
+        var dc = (sky + ground) * 0.5f;
+        var verticalL1 = (sky - ground) * 0.5f;
+
+        var lightDir = mainLight.Direction.LengthSquared() > 1e-6f
+            ? NumericsVector3.Normalize(mainLight.Direction)
+            : new NumericsVector3(0f, 1f, 0f);
+        float lightStrength = Math.Clamp(
+            0.2126f * mainLight.Color.X + 0.7152f * mainLight.Color.Y + 0.0722f * mainLight.Color.Z,
+            0f, 2f);
+        float bounceScale = 0.12f * lightStrength;
+
+        return (
+            BuildChannelSh(dc.X, verticalL1.X, lightDir, bounceScale * ambientLinear.X),
+            BuildChannelSh(dc.Y, verticalL1.Y, lightDir, bounceScale * ambientLinear.Y),
+            BuildChannelSh(dc.Z, verticalL1.Z, lightDir, bounceScale * ambientLinear.Z));
+
+        static NumericsVector4 BuildChannelSh(float cDc, float cDy, NumericsVector3 lDir, float bounce)
+        {
+            var l1 = new NumericsVector3(lDir.X * bounce, cDy + MathF.Max(0f, lDir.Y) * bounce * 0.5f, lDir.Z * bounce);
+            float maxL1 = cDc * 0.75f;
+            float len = l1.Length();
+            if (len > maxL1 && len > 1e-6f)
+            {
+                l1 *= maxL1 / len;
+            }
+            return new NumericsVector4(l1.X, l1.Y, l1.Z, cDc);
+        }
+    }
 
     private static bool HasBoundTexture(IReadOnlyDictionary<string, UnityTexEnv> slots, string name) =>
         slots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull;

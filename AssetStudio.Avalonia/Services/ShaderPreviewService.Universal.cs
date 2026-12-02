@@ -100,18 +100,23 @@ internal static partial class ShaderPreviewService
             }
         }
 
+        ConvertMaterialColorsToLinear(shader, values);
+
         foreach (string name in reader.TextureDefaults.Keys.Concat(textureSlots.Keys).Distinct(StringComparer.Ordinal))
         {
             values[name + "_ST"] = textureSlots.TryGetValue(name, out var slot)
-                ? new NumericsVector4(slot.m_Scale.X, slot.m_Scale.Y, slot.m_Offset.X, slot.m_Offset.Y)
+                ? BuildTextureScaleOffset(slot)
                 : new NumericsVector4(1, 1, 0, 0);
         }
+
+        UrpRenderPipelineProvider.Instance.ConfigureInitialValues(reader, subShader, material, values);
 
         var materialKeywords = new HashSet<string>(material?.m_ValidKeywords ?? [], StringComparer.Ordinal);
         if (material == null)
         {
             materialKeywords.UnionWith(reader.DefaultKeywords);
         }
+        UrpRenderPipelineProvider.InferStructuralSurfaceKeywords(reader, subShader, material, materialKeywords, values);
 
         var light = PreviewLights[0];
         var operations = new List<ShaderPreviewOperation>();
@@ -352,16 +357,18 @@ internal static partial class ShaderPreviewService
 
     private static bool IsDisfavoredUniversalKeyword(string keyword) =>
         UnsupportedUniversalKeywordSet.Contains(keyword)
-        || keyword is "LIGHTMAP_ON" or "DYNAMICLIGHTMAP_ON" or "DIRLIGHTMAP_COMBINED";
+        || RenderPipelineKeywordMatcher.IsDisfavoredRuntimeKeyword(keyword);
 
-    private static int ScoreUniversalVariant(IReadOnlySet<string> keywords, IReadOnlySet<string> wanted)
+    internal static int ScoreUniversalVariant(IReadOnlySet<string> keywords, IReadOnlySet<string> wanted)
     {
         int score = 0;
         foreach (string kw in wanted)
         {
             if (!keywords.Contains(kw))
             {
-                score += 100;
+                // Structural surface keywords (_ALPHATEST_ON, _SURFACE_TYPE_TRANSPARENT, etc.) must NEVER
+                // be dropped to avoid safely-emulated runtime keywords (FOG_*, shadows, Forward+, etc.).
+                score += RenderPipelineKeywordMatcher.StructuralSurfaceKeywords.Contains(kw) ? 10000 : 100;
             }
         }
 
@@ -372,17 +379,23 @@ internal static partial class ShaderPreviewService
                 continue;
             }
 
-            if (SevereUnsupportedUniversalKeywordSet.Contains(keyword))
+            if (SevereUnsupportedUniversalKeywordSet.Contains(keyword) ||
+                RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains(keyword))
             {
-                score += 2000;
+                score += 5000;
             }
-            else if (UnsupportedUniversalKeywordSet.Contains(keyword))
+            else if (RenderPipelineKeywordMatcher.LightmapKeywords.Contains(keyword))
             {
-                score += 1000;
+                score += 500;
             }
-            else if (keyword is "LIGHTMAP_ON" or "DYNAMICLIGHTMAP_ON" or "DIRLIGHTMAP_COMBINED")
+            else if (RenderPipelineKeywordMatcher.StructuralSurfaceKeywords.Contains(keyword))
             {
-                score += 50;
+                score += 200;
+            }
+            else if (UnsupportedUniversalKeywordSet.Contains(keyword) ||
+                     RenderPipelineKeywordMatcher.EmulatedRuntimeKeywords.Contains(keyword))
+            {
+                score += 20;
             }
             else
             {
@@ -416,26 +429,40 @@ internal static partial class ShaderPreviewService
         {
             try
             {
-                return CreateDeclaredTexture(name, declared, cube);
+                return CreateDeclaredTexture(name, declared, cube, linearColorSpace: true);
             }
             catch (NotSupportedException)
             {
             }
         }
 
-        if (name.Equals("_ScreenSpaceShadowmapTexture", StringComparison.OrdinalIgnoreCase) && dimension == ShaderPreviewTextureDimension.Texture2D)
+        if (dimension == ShaderPreviewTextureDimension.Texture2D)
         {
-            return CreateSolidTexture([255, 255, 255, 255], 1);
-        }
+            if (name.Equals("_ScreenSpaceShadowmapTexture", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("unity_ShadowMask", StringComparison.OrdinalIgnoreCase))
+            {
+                return CreateSolidTexture([255, 255, 255, 255], 1);
+            }
 
-        if (name.Contains("Shadowmap", StringComparison.OrdinalIgnoreCase) && dimension == ShaderPreviewTextureDimension.Texture2D)
-        {
-            return CreateFarDepthTexture() with { Comparison = true };
+            if (name is "unity_Lightmap" or "unity_DynamicLightmap")
+            {
+                return SoftUniformDefaults.CreateLinearSolid2D(PreviewAmbientLinear);
+            }
+
+            if (name is "unity_LightmapInd" or "unity_DynamicDirectionality")
+            {
+                return CreateSolidTexture([128, 128, 128, 128], 1);
+            }
+
+            if (name.Contains("Shadowmap", StringComparison.OrdinalIgnoreCase))
+            {
+                return CreateFarDepthTexture() with { Comparison = true };
+            }
         }
 
         return dimension switch
         {
-            ShaderPreviewTextureDimension.Cube => CreateReflectionProbe(PreviewAmbientLinear),
+            ShaderPreviewTextureDimension.Cube => CreateReflectionProbe(PreviewAmbientLinear, srgb: true),
             ShaderPreviewTextureDimension.Texture3D => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255], 1, 1, 1, 0,
                 VolumeDepth: 1, Dimension: ShaderPreviewTextureDimension.Texture3D),
             ShaderPreviewTextureDimension.Texture2DArray => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255, 255, 255, 255, 255], 1, 1, 1, 0,
@@ -458,8 +485,10 @@ internal static partial class ShaderPreviewService
         var viewProjection = view * projection;
         return name switch
         {
-            "unity_MatrixV" or "glstate_matrix_modelview0" or "unity_WorldToCamera" or "_ViewMatrix" => view,
-            "unity_MatrixInvV" or "unity_CameraToWorld" or "_InvViewMatrix" => Inverse(view),
+            "unity_MatrixV" or "glstate_matrix_modelview0" or "_ViewMatrix" => view,
+            "unity_WorldToCamera" => view * NumericsMatrix4x4.CreateScale(1f, 1f, -1f),
+            "unity_MatrixInvV" or "_InvViewMatrix" => Inverse(view),
+            "unity_CameraToWorld" => NumericsMatrix4x4.CreateScale(1f, 1f, -1f) * Inverse(view),
             "unity_MatrixP" or "glstate_matrix_projection" or "unity_CameraProjection" or "_ProjMatrix" => projection,
             "unity_MatrixInvP" or "unity_CameraInvProjection" or "_InvProjMatrix" => Inverse(projection),
             "unity_MatrixVP" or "glstate_matrix_mvp" or "unity_MatrixMVP" or "_ViewProjMatrix" or "_NonJitteredViewProjMatrix" or "_PrevViewProjMatrix" => viewProjection,
@@ -468,7 +497,8 @@ internal static partial class ShaderPreviewService
         };
     }
 
-    private static NumericsVector4? ResolveUniversalVector(string name, ShaderPreviewScene scene, ShaderPreviewLight light, int size, float time)
+    private static NumericsVector4? ResolveUniversalVector(string name, ShaderPreviewScene scene, ShaderPreviewDraw draw,
+        ShaderPreviewLight light, NumericsMatrix4x4 view, int size, float time)
     {
         return name switch
         {
@@ -485,14 +515,28 @@ internal static partial class ShaderPreviewService
             "_TimeParameters" => new NumericsVector4(time, MathF.Sin(time), MathF.Cos(time), 0),
             "_ScaledScreenParams" => new NumericsVector4(size, size, 1f + 1f / size, 1f + 1f / size),
             "_ScreenSize" => new NumericsVector4(size, size, 1f / size, 1f / size),
+            "_ScreenCoordScaleBias" or "_ScaleBiasRt" or "_ScaleBias" => new NumericsVector4(1f, 1f, 0f, 0f),
+            "_CameraDirection" => new NumericsVector4(-view.M13, -view.M23, -view.M33, 0f),
             "_RTHandleScale" => NumericsVector4.One,
+            "unity_FogParams" => new NumericsVector4(0f, 0f, 0f, 1f),
+            "unity_ColorSpaceDielectricSpec" => new NumericsVector4(0.04f, 0.04f, 0.04f, 0.96f),
+            "unity_ColorSpaceDouble" => new NumericsVector4(4.5947938f, 4.5947938f, 4.5947938f, 2.0f),
+            "unity_ColorSpaceGrey" => new NumericsVector4(0.214041144f, 0.214041144f, 0.214041144f, 0.5f),
+            "unity_ColorSpaceLuminance" => new NumericsVector4(0.2126729f, 0.7151522f, 0.0721750f, 0f),
+            "unity_AmbientSky" => new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientSky(scene.AmbientLinear), 1f),
+            "unity_AmbientEquator" => new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientEquator(scene.AmbientLinear), 1f),
+            "unity_AmbientGround" => new NumericsVector4(UrpRenderPipelineProvider.ComputeAmbientGround(scene.AmbientLinear), 1f),
+            "glstate_lightmodel_ambient" or "UNITY_LIGHTMODEL_AMBIENT" => new NumericsVector4(scene.AmbientLinear, 1f),
+            "unity_SHAr" => UrpRenderPipelineProvider.ComputeHemisphereSh(scene.AmbientLinear, light).ShAr,
+            "unity_SHAg" => UrpRenderPipelineProvider.ComputeHemisphereSh(scene.AmbientLinear, light).ShAg,
+            "unity_SHAb" => UrpRenderPipelineProvider.ComputeHemisphereSh(scene.AmbientLinear, light).ShAb,
             "unity_RenderingLayer" => new NumericsVector4(
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat),
             "_MainLightLayerMask" => new NumericsVector4(UrpRenderPipelineProvider.AllLightLayerMaskFloat, 0, 0, 0),
-            "unity_WorldTransformParams" => new NumericsVector4(0, 0, 0, 1),
+            "unity_WorldTransformParams" => new NumericsVector4(0f, 0f, 0f, UrpRenderPipelineProvider.ComputeWorldTransformSign(draw.Matrices)),
             "_ZBufferParams" => DepthParameters(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far),
             _ => null
         };

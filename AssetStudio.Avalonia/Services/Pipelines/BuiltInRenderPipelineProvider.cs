@@ -115,7 +115,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         if (dimension == ShaderPreviewTextureDimension.Cube &&
             name is "unity_SpecCube0" or "unity_SpecCube1")
         {
-            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear);
+            return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: false);
         }
         if (dimension == ShaderPreviewTextureDimension.Texture3D && name == "unity_ProbeVolumeSH")
         {
@@ -208,7 +208,8 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(1, 1, 0, 0);
                 return true;
             case "unity_FogParams":
-                value = NumericsVector4.Zero;
+                // Exact no-fog factor (1.0) across FOG_LINEAR, FOG_EXP, and FOG_EXP2.
+                value = new NumericsVector4(0f, 0f, 0f, 1f);
                 return true;
             case "unity_FogColor":
                 value = new NumericsVector4(0.18f, 0.18f, 0.18f, 1f);

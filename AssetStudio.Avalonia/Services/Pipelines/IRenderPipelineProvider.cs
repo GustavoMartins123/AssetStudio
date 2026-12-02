@@ -259,7 +259,16 @@ internal sealed class RenderPipelineRegistry
 
 internal static class RenderPipelineKeywordMatcher
 {
-    private static readonly HashSet<string> PenalizedKeywords = new(StringComparer.Ordinal)
+    internal static readonly HashSet<string> StructuralSurfaceKeywords = new(StringComparer.Ordinal)
+    {
+        "_ALPHATEST_ON",
+        "_SURFACE_TYPE_TRANSPARENT",
+        "_ALPHAPREMULTIPLY_ON",
+        "_ALPHAMODULATE_ON",
+        "_ALPHABLEND_ON"
+    };
+
+    internal static readonly HashSet<string> SevereIncompatibleKeywords = new(StringComparer.Ordinal)
     {
         "INSTANCING_ON",
         "PROCEDURAL_INSTANCING_ON",
@@ -267,28 +276,24 @@ internal static class RenderPipelineKeywordMatcher
         "STEREO_INSTANCING_ON",
         "STEREO_MULTIVIEW_ON",
         "UNITY_SINGLE_PASS_STEREO",
-        "EDITOR_VISUALIZATION",
+        "PROBE_VOLUMES_L1",
+        "PROBE_VOLUMES_L2",
         "DEBUG_DISPLAY",
+        "EDITOR_VISUALIZATION"
+    };
+
+    internal static readonly HashSet<string> LightmapKeywords = new(StringComparer.Ordinal)
+    {
         "LIGHTMAP_ON",
-        "DIRLIGHTMAP_COMBINED",
         "DYNAMICLIGHTMAP_ON",
-        "LIGHTMAP_SHADOW_MIXING",
-        "SHADOWS_SHADOWMASK",
+        "DIRLIGHTMAP_COMBINED"
+    };
+
+    internal static readonly HashSet<string> EmulatedRuntimeKeywords = new(StringComparer.Ordinal)
+    {
         "FOG_LINEAR",
         "FOG_EXP",
         "FOG_EXP2",
-        "LOD_FADE_CROSSFADE",
-        "USE_LEGACY_LIGHTMAPS",
-        "EVALUATE_SH_MIXED",
-        "EVALUATE_SH_VERTEX",
-        "_WRITE_RENDERING_LAYERS",
-        "_LIGHT_LAYERS",
-        "_DBUFFER_MRT1",
-        "_DBUFFER_MRT2",
-        "_DBUFFER_MRT3",
-        "_RENDER_PASS_ENABLED",
-        "PROBE_VOLUMES_L1",
-        "PROBE_VOLUMES_L2",
         "_MAIN_LIGHT_SHADOWS",
         "_MAIN_LIGHT_SHADOWS_CASCADE",
         "_MAIN_LIGHT_SHADOWS_SCREEN",
@@ -297,11 +302,32 @@ internal static class RenderPipelineKeywordMatcher
         "_SHADOWS_SOFT_LOW",
         "_SHADOWS_SOFT_MEDIUM",
         "_SHADOWS_SOFT_HIGH",
+        "_CLUSTER_LIGHT_LOOP",
+        "_FORWARD_PLUS",
+        "_LIGHT_LAYERS",
         "_LIGHT_COOKIES",
+        "_WRITE_RENDERING_LAYERS",
+        "EVALUATE_SH_MIXED",
+        "EVALUATE_SH_VERTEX",
+        "_DBUFFER_MRT1",
+        "_DBUFFER_MRT2",
+        "_DBUFFER_MRT3",
+        "LIGHTMAP_SHADOW_MIXING",
+        "SHADOWS_SHADOWMASK",
+        "USE_LEGACY_LIGHTMAPS",
+        "LOD_FADE_CROSSFADE",
+        "_RENDER_PASS_ENABLED",
+        "_SPOT",
+        "_POINT",
         "SHADOWS_DEPTH",
         "SHADOWS_CUBE",
         "SHADOWS_SCREEN"
     };
+
+    internal static bool IsDisfavoredRuntimeKeyword(string keyword) =>
+        SevereIncompatibleKeywords.Contains(keyword)
+        || LightmapKeywords.Contains(keyword)
+        || EmulatedRuntimeKeywords.Contains(keyword);
 
     internal static LegacyShaderPreviewPass PreparePassBestMatch(
         ShaderPreviewReader reader,
@@ -346,12 +372,12 @@ internal static class RenderPipelineKeywordMatcher
 
         // Rank vertex and pixel variants individually first to keep combinatorial cost bounded on large uber-shaders.
         var topVertex = vertexVariants
-            .Select(v => (Set: v, Score: ScoreVariant(v, desiredKeywords)))
+            .Select(v => (Set: v, Score: ScoreVariant(v, desiredKeywords, allVertexKeywords)))
             .OrderByDescending(item => item.Score)
             .Take(24)
             .ToArray();
         var topPixel = pixelVariants
-            .Select(p => (Set: p, Score: ScoreVariant(p, desiredKeywords)))
+            .Select(p => (Set: p, Score: ScoreVariant(p, desiredKeywords, allPixelKeywords)))
             .OrderByDescending(item => item.Score)
             .Take(24)
             .ToArray();
@@ -379,7 +405,7 @@ internal static class RenderPipelineKeywordMatcher
         {
             foreach (var v in vertexVariants)
             {
-                int vScore = ScoreVariant(v, desiredKeywords);
+                int vScore = ScoreVariant(v, desiredKeywords, allVertexKeywords);
                 foreach (var p in pixelVariants)
                 {
                     if (!AreCompatible(v, p, sharedKeywords))
@@ -391,7 +417,7 @@ internal static class RenderPipelineKeywordMatcher
                     string key = string.Join('\0', combined.Order(StringComparer.Ordinal));
                     if (seen.Add(key))
                     {
-                        scoredCandidates.Add((vScore + ScoreVariant(p, desiredKeywords), combined));
+                        scoredCandidates.Add((vScore + ScoreVariant(p, desiredKeywords, allPixelKeywords), combined));
                     }
                 }
             }
@@ -454,24 +480,60 @@ internal static class RenderPipelineKeywordMatcher
         return true;
     }
 
-    private static int ScoreVariant(HashSet<string> variant, IReadOnlySet<string> desired)
+    internal static int ScoreVariant(
+        IReadOnlySet<string> variant,
+        IReadOnlySet<string> desired,
+        IReadOnlySet<string>? stageKnown = null)
     {
         int score = 0;
+
+        // Tiered penalties for missing desired material keywords:
+        // Structural surface keywords (_ALPHATEST_ON, _SURFACE_TYPE_TRANSPARENT, etc.) must NEVER
+        // be dropped to dodge safely-emulated runtime keywords (FOG_*, shadows, Forward+, etc.).
+        foreach (string kw in desired)
+        {
+            if (IsDisfavoredRuntimeKeyword(kw))
+            {
+                continue;
+            }
+            if (stageKnown != null && !stageKnown.Contains(kw))
+            {
+                continue;
+            }
+            if (!variant.Contains(kw))
+            {
+                score -= StructuralSurfaceKeywords.Contains(kw) ? 10000 : 100;
+            }
+        }
+
         foreach (string kw in variant)
         {
-            if (desired.Contains(kw))
+            if (SevereIncompatibleKeywords.Contains(kw))
+            {
+                score -= 5000;
+            }
+            else if (LightmapKeywords.Contains(kw))
+            {
+                score -= 500;
+            }
+            else if (EmulatedRuntimeKeywords.Contains(kw))
+            {
+                score -= 20;
+            }
+            else if (desired.Contains(kw))
             {
                 score += 25;
             }
-            else if (PenalizedKeywords.Contains(kw))
+            else if (StructuralSurfaceKeywords.Contains(kw))
             {
-                score -= 1000;
+                score -= 200;
             }
             else
             {
                 score -= 3;
             }
         }
+
         return score;
     }
 }
@@ -557,24 +619,35 @@ internal static class SoftUniformDefaults
         {
             return new NumericsVector4(ctx.Time / 20f, ctx.Time, ctx.Time * 2f, ctx.Time * 3f);
         }
-        if (ContainsIgnoreCase(name, "Exposure") ||
-            ContainsIgnoreCase(name, "Scale") ||
-            ContainsIgnoreCase(name, "Intensity") ||
-            ContainsIgnoreCase(name, "Alpha") ||
-            ContainsIgnoreCase(name, "Opacity") ||
-            ContainsIgnoreCase(name, "Strength") ||
-            ContainsIgnoreCase(name, "Brightness") ||
-            ContainsIgnoreCase(name, "Gain") ||
-            ContainsIgnoreCase(name, "Weight") ||
-            ContainsIgnoreCase(name, "Factor") ||
-            ContainsIgnoreCase(name, "Multiplier") ||
-            ContainsIgnoreCase(name, "Color") ||
-            ContainsIgnoreCase(name, "Tint") ||
-            ContainsIgnoreCase(name, "Albedo") ||
-            ContainsIgnoreCase(name, "Diffuse"))
+        if (name.Equals("unity_FogParams", StringComparison.OrdinalIgnoreCase))
+        {
+            return new NumericsVector4(0f, 0f, 0f, 1f);
+        }
+        if (name.Equals("_ScaleBias", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_ScaleBiasRt", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_ScreenCoordScaleBias", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_BlitScaleBias", StringComparison.OrdinalIgnoreCase))
+        {
+            return new NumericsVector4(1f, 1f, 0f, 0f);
+        }
+        if (name.Equals("_RTHandleScale", StringComparison.OrdinalIgnoreCase) ||
+            ContainsIgnoreCase(name, "Exposure"))
         {
             return NumericsVector4.One;
         }
+        if (name.Equals("_Color", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_BaseColor", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_MainColor", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_Albedo", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_AlbedoColor", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_Diffuse", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("_DiffuseColor", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("unity_SpriteColor", StringComparison.OrdinalIgnoreCase))
+        {
+            return NumericsVector4.One;
+        }
+        // Unknown fog/foam/caustics/emission/mask/intensity/factor/color/tint uniforms default to zero
+        // rather than (1,1,1,1) so unserialized effect terms never blow surfaces out to solid white.
         return NumericsVector4.Zero;
     }
 
@@ -713,17 +786,130 @@ internal static class SoftUniformDefaults
             ArraySize: 1, Dimension: ShaderPreviewTextureDimension.Texture2D);
     }
 
-    internal static ShaderPreviewTexture CreateReflectionProbe(NumericsVector3 ambient)
+    internal static float SrgbToLinear(float srgb)
     {
-        static byte Encode(float value) => (byte)Math.Clamp(MathF.Round(MathF.Pow(Math.Max(0f, value), 1f / 2.2f) * 255f), 0, 255);
-        byte[] color = [Encode(ambient.X), Encode(ambient.Y), Encode(ambient.Z), 255];
-        var pixels = new byte[4 * 6];
+        if (srgb <= 0f)
+        {
+            return 0f;
+        }
+        return srgb <= 0.04045f ? srgb / 12.92f : MathF.Pow((srgb + 0.055f) / 1.055f, 2.4f);
+    }
+
+    internal static float LinearToSrgb(float linear)
+    {
+        float c = Math.Clamp(linear, 0f, 1f);
+        return c <= 0.0031308f ? c * 12.92f : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
+    }
+
+    internal static byte LinearToSrgbByte(float linear) =>
+        (byte)Math.Clamp(MathF.Round(LinearToSrgb(linear) * 255f), 0f, 255f);
+
+    internal static byte LinearToUnormByte(float linear) =>
+        (byte)Math.Clamp(MathF.Round(Math.Clamp(linear, 0f, 1f) * 255f), 0f, 255f);
+
+    internal static ShaderPreviewTexture CreateLinearSolid2D(NumericsVector3 linearColor) =>
+        CreateSolid2D([LinearToUnormByte(linearColor.X), LinearToUnormByte(linearColor.Y), LinearToUnormByte(linearColor.Z), 255]);
+
+    internal static ShaderPreviewTexture CreateReflectionProbe(NumericsVector3 ambient, bool srgb = true)
+    {
+        // Procedural sky/horizon/ground radiance cubemap with roughness prefiltering across 6 mips (32..1).
+        // Encodes linear radiance via exact sRGB transfer with Srgb=true when linearColorSpace is active
+        // (eliminating the 5.4x double-gamma glare from reading sRGB bytes through an unorm non-sRGB SRV).
+        const int baseSize = 32;
+        const int mipCount = 6; // 32, 16, 8, 4, 2, 1
+
+        int pixelsPerFace = 0;
+        for (int mip = 0; mip < mipCount; mip++)
+        {
+            int dim = baseSize >> mip;
+            pixelsPerFace += dim * dim;
+        }
+
+        var pixels = new byte[pixelsPerFace * 6 * 4];
+        float lum = MathF.Max(0f, 0.2126f * ambient.X + 0.7152f * ambient.Y + 0.0722f * ambient.Z);
+        float scale = lum < 1e-4f ? 0f : Math.Clamp(lum / 0.05f, 0.25f, 3.0f);
+
+        // Preserve any chromatic tint in the requested ambient while building a realistic outdoor studio dome.
+        NumericsVector3 ambientTint = lum > 1e-4f
+            ? new NumericsVector3(
+                Math.Clamp(ambient.X / lum, 0.65f, 1.35f),
+                Math.Clamp(ambient.Y / lum, 0.65f, 1.35f),
+                Math.Clamp(ambient.Z / lum, 0.65f, 1.35f))
+            : NumericsVector3.One;
+
+        var skyZenith = new NumericsVector3(0.11f, 0.21f, 0.42f) * ambientTint * scale;
+        var horizonColor = new NumericsVector3(0.24f, 0.28f, 0.35f) * ambientTint * scale;
+        var groundNadir = new NumericsVector3(0.032f, 0.030f, 0.028f) * ambientTint * scale;
+        var averageRadiance = (skyZenith * 0.35f) + (horizonColor * 0.35f) + (groundNadir * 0.30f);
+        var sunDir = NumericsVector3.Normalize(new NumericsVector3(-0.45f, 0.70f, 0.65f));
+        var sunGlowColor = new NumericsVector3(0.55f, 0.50f, 0.42f) * scale;
+
+        int offset = 0;
         for (int face = 0; face < 6; face++)
         {
-            color.CopyTo(pixels, face * 4);
+            for (int mip = 0; mip < mipCount; mip++)
+            {
+                int dim = baseSize >> mip;
+                float roughness = mip / (float)(mipCount - 1);
+                float horizonPower = 3.0f - 2.2f * roughness;
+                float sunPower = 24.0f * (1f - roughness) + 2.0f;
+                float sunWeight = (1f - roughness) * (1f - roughness) * 0.45f;
+
+                for (int y = 0; y < dim; y++)
+                {
+                    float v = ((y + 0.5f) / dim) * 2f - 1f;
+                    for (int x = 0; x < dim; x++)
+                    {
+                        float u = ((x + 0.5f) / dim) * 2f - 1f;
+                        var dir = CubeFaceDirection(face, u, v);
+
+                        NumericsVector3 sharp;
+                        if (dir.Y >= 0f)
+                        {
+                            float horizonBlend = MathF.Pow(1f - dir.Y, horizonPower);
+                            sharp = NumericsVector3.Lerp(skyZenith, horizonColor, horizonBlend);
+                        }
+                        else
+                        {
+                            float groundBlend = MathF.Pow(Math.Clamp(-dir.Y, 0f, 1f), 0.75f);
+                            sharp = NumericsVector3.Lerp(horizonColor * 0.55f, groundNadir, groundBlend);
+                        }
+
+                        if (sunWeight > 0.001f)
+                        {
+                            float sunDot = MathF.Max(0f, NumericsVector3.Dot(dir, sunDir));
+                            sharp += sunGlowColor * (MathF.Pow(sunDot, sunPower) * sunWeight);
+                        }
+
+                        // Prefilter toward hemisphere average as roughness increases.
+                        float blur = roughness * roughness * 0.85f;
+                        NumericsVector3 linear = NumericsVector3.Lerp(sharp, averageRadiance, blur);
+
+                        pixels[offset++] = LinearToSrgbByte(linear.X);
+                        pixels[offset++] = LinearToSrgbByte(linear.Y);
+                        pixels[offset++] = LinearToSrgbByte(linear.Z);
+                        pixels[offset++] = 255;
+                    }
+                }
+            }
         }
-        return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 0, 1, 1, 0,
-            ArraySize: 6, Dimension: ShaderPreviewTextureDimension.Cube);
+
+        return new ShaderPreviewTexture(baseSize, baseSize, mipCount, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels,
+            Filter: 2, Wrap: 1, Anisotropy: 1, MipBias: 0,
+            ArraySize: 6, Dimension: ShaderPreviewTextureDimension.Cube, Srgb: srgb)
+        {
+            AssetCacheKey = $"__procedural_spec_cube_{srgb}_{ambient.X:F4}_{ambient.Y:F4}_{ambient.Z:F4}"
+        };
+
+        static NumericsVector3 CubeFaceDirection(int face, float u, float v) => NumericsVector3.Normalize(face switch
+        {
+            0 => new NumericsVector3(1f, -v, -u),   // +X
+            1 => new NumericsVector3(-1f, -v, u),   // -X
+            2 => new NumericsVector3(u, 1f, v),     // +Y (sky)
+            3 => new NumericsVector3(u, -1f, -v),   // -Y (ground)
+            4 => new NumericsVector3(u, -v, 1f),    // +Z
+            _ => new NumericsVector3(-u, -v, -1f)   // -Z
+        });
     }
 
     internal static ShaderPreviewTexture CreateProbeVolume(NumericsVector3 ambient)
