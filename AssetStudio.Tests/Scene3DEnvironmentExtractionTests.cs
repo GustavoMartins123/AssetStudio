@@ -1,0 +1,1166 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using AssetStudio;
+using AssetStudio.Avalonia.Services;
+using AssetStudio.Indexing;
+using AssetStudio.Models;
+using Xunit;
+
+namespace AssetStudio.Tests;
+
+public sealed class Scene3DEnvironmentExtractionTests
+{
+    private static SerializedFile CreateSyntheticSerializedFile(
+        AssetsManager manager,
+        string fileName,
+        int[]? version = null,
+        SerializedFileFormatVersion formatVersion = SerializedFileFormatVersion.LargeFilesSupport)
+    {
+        var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        sf.assetsManager = manager;
+        sf.fileName = fileName;
+        sf.fullName = fileName;
+        sf.originalPath = string.Empty;
+        sf.Objects = new List<AssetStudio.Object>();
+        sf.ObjectsDic = new Dictionary<long, AssetStudio.Object>();
+        sf.m_Externals = new List<FileIdentifier>();
+        sf.m_Objects = new List<ObjectInfo>();
+        sf.ObjectInfoDic = new Dictionary<long, ObjectInfo>();
+        sf.version = version ?? new[] { 2022, 3, 56, 1 };
+        sf.m_TargetPlatform = BuildTarget.StandaloneWindows64;
+        sf.header = new SerializedFileHeader { m_Version = formatVersion };
+        typeof(SerializedFile)
+            .GetField("objectCollectionLock", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.SetValue(sf, new object());
+        manager.assetsFileList.Add(sf);
+        return sf;
+    }
+
+    private static ObjectReader CreateObjectReader(
+        SerializedFile sf,
+        ClassIDType classId,
+        long pathId,
+        byte[] payload,
+        TypeTree? typeTree = null)
+    {
+        var ms = new MemoryStream(payload);
+        var binReader = new EndianBinaryReader(ms, EndianType.LittleEndian);
+        var objInfo = new ObjectInfo
+        {
+            byteStart = 0,
+            byteSize = (uint)payload.Length,
+            classID = (int)classId,
+            typeID = (int)classId,
+            m_PathID = pathId,
+            serializedType = typeTree != null ? new SerializedType { classID = (int)classId, m_Type = typeTree } : null
+        };
+        return new ObjectReader(binReader, sf, objInfo);
+    }
+
+    private static void WriteAligned(BinaryWriter bw)
+    {
+        long mod = bw.BaseStream.Position % 4;
+        if (mod != 0)
+        {
+            for (long i = 0; i < 4 - mod; i++)
+            {
+                bw.Write((byte)0);
+            }
+        }
+    }
+
+    private static void WriteAlignedString(BinaryWriter bw, string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value);
+        bw.Write(bytes.Length);
+        bw.Write(bytes);
+        WriteAligned(bw);
+    }
+
+    private static void WritePPtr(BinaryWriter bw, int fileId, long pathId)
+    {
+        bw.Write(fileId);
+        bw.Write(pathId);
+    }
+
+    private static void WriteColor(BinaryWriter bw, float r, float g, float b, float a)
+    {
+        bw.Write(r);
+        bw.Write(g);
+        bw.Write(b);
+        bw.Write(a);
+    }
+
+    private static void WriteVec3(BinaryWriter bw, float x, float y, float z)
+    {
+        bw.Write(x);
+        bw.Write(y);
+        bw.Write(z);
+    }
+
+    private static void WriteVec4(BinaryWriter bw, float x, float y, float z, float w)
+    {
+        bw.Write(x);
+        bw.Write(y);
+        bw.Write(z);
+        bw.Write(w);
+    }
+
+    private static TypeTreeNode Node(int level, string type, string name, int metaFlag = 0) => new()
+    {
+        m_Level = level,
+        m_Type = type,
+        m_Name = name,
+        m_MetaFlag = metaFlag
+    };
+
+    private static void AddColorNodes(List<TypeTreeNode> nodes, int level, string name)
+    {
+        nodes.Add(Node(level, "ColorRGBA", name));
+        nodes.Add(Node(level + 1, "float", "r"));
+        nodes.Add(Node(level + 1, "float", "g"));
+        nodes.Add(Node(level + 1, "float", "b"));
+        nodes.Add(Node(level + 1, "float", "a"));
+    }
+
+    private static void AddPPtrNodes(List<TypeTreeNode> nodes, int level, string type, string name)
+    {
+        nodes.Add(Node(level, type, name));
+        nodes.Add(Node(level + 1, "int", "m_FileID"));
+        nodes.Add(Node(level + 1, "SInt64", "m_PathID"));
+    }
+
+    private static void AddShNodes(List<TypeTreeNode> nodes, int level, string name)
+    {
+        nodes.Add(Node(level, "SphericalHarmonicsL2", name));
+        for (int i = 0; i < 27; i++)
+        {
+            string key = i < 10 ? $"sh[ {i}]" : $"sh[{i}]";
+            nodes.Add(Node(level + 1, "float", key));
+        }
+    }
+
+    private static void AddVec3Nodes(List<TypeTreeNode> nodes, int level, string name)
+    {
+        nodes.Add(Node(level, "Vector3f", name));
+        nodes.Add(Node(level + 1, "float", "x"));
+        nodes.Add(Node(level + 1, "float", "y"));
+        nodes.Add(Node(level + 1, "float", "z"));
+    }
+
+    private static void AddVec4Nodes(List<TypeTreeNode> nodes, int level, string name)
+    {
+        nodes.Add(Node(level, "Vector4f", name));
+        nodes.Add(Node(level + 1, "float", "x"));
+        nodes.Add(Node(level + 1, "float", "y"));
+        nodes.Add(Node(level + 1, "float", "z"));
+        nodes.Add(Node(level + 1, "float", "w"));
+    }
+
+    private static Mesh CreateUnitCubeMesh(SerializedFile sf, long pathId, string name)
+    {
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.assetsFile = sf;
+        mesh.version = sf.version;
+        mesh.m_PathID = pathId;
+        mesh.type = ClassIDType.Mesh;
+        mesh.m_Name = name;
+        typeof(Mesh)
+            .GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.SetValue(mesh, true);
+        mesh.m_VertexCount = 8;
+        mesh.m_Vertices =
+        [
+            -0.5f, -0.5f, -0.5f,  0.5f, -0.5f, -0.5f,  0.5f,  0.5f, -0.5f, -0.5f,  0.5f, -0.5f,
+            -0.5f, -0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f
+        ];
+        mesh.m_Normals =
+        [
+            0f, 0f, -1f, 0f, 0f, -1f, 0f, 0f, -1f, 0f, 0f, -1f,
+            0f, 0f,  1f, 0f, 0f,  1f, 0f, 0f,  1f, 0f, 0f,  1f
+        ];
+        mesh.m_Indices =
+        [
+            0, 1, 2, 0, 2, 3,
+            4, 6, 5, 4, 7, 6,
+            0, 4, 5, 0, 5, 1,
+            2, 6, 7, 2, 7, 3,
+            0, 3, 7, 0, 7, 4,
+            1, 5, 6, 1, 6, 2
+        ];
+        mesh.m_SubMeshes = new[]
+        {
+            new SubMesh
+            {
+                firstByte = 0,
+                indexCount = (uint)mesh.m_Indices.Count,
+                topology = GfxPrimitiveType.Triangles,
+                localAABB = new AABB
+                {
+                    m_Center = new AssetStudio.Vector3(0f, 0f, 0f),
+                    m_Extent = new AssetStudio.Vector3(0.5f, 0.5f, 0.5f)
+                }
+            }
+        };
+        sf.AddObject(mesh);
+        return mesh;
+    }
+
+    [Fact]
+    public void SphericalHarmonicsL2_ToUnityShaderVectors_MatchesExactUnityConstantsAndEvaluatesConstantAmbient()
+    {
+        var sh = new float[27];
+        for (int i = 0; i < 27; i++)
+        {
+            sh[i] = (i + 1) * 0.1f;
+        }
+
+        var probe = new SphericalHarmonicsL2(sh);
+        Assert.True(probe.IsValid);
+        Assert.Equal(0.1f, probe[0], 5);
+        Assert.Equal(1.0f, probe[1, 0], 5);
+        Assert.Equal(2.7f, probe[2, 8], 5);
+
+        var vecs = probe.ToUnityShaderVectors();
+        Assert.Equal(SphericalHarmonicsL2.C1 * sh[3], vecs.ShAr.X, 5);
+        Assert.Equal(SphericalHarmonicsL2.C1 * sh[1], vecs.ShAr.Y, 5);
+        Assert.Equal(SphericalHarmonicsL2.C1 * sh[2], vecs.ShAr.Z, 5);
+        Assert.Equal(SphericalHarmonicsL2.C0 * sh[0] - SphericalHarmonicsL2.C3 * sh[6], vecs.ShAr.W, 5);
+
+        Assert.Equal(SphericalHarmonicsL2.C2 * sh[4], vecs.ShBr.X, 5);
+        Assert.Equal(SphericalHarmonicsL2.C2 * sh[5], vecs.ShBr.Y, 5);
+        Assert.Equal(3f * SphericalHarmonicsL2.C3 * sh[6], vecs.ShBr.Z, 5);
+        Assert.Equal(SphericalHarmonicsL2.C2 * sh[7], vecs.ShBr.W, 5);
+
+        Assert.Equal(SphericalHarmonicsL2.C4 * sh[8], vecs.ShC.X, 5);
+        Assert.Equal(SphericalHarmonicsL2.C4 * sh[17], vecs.ShC.Y, 5);
+        Assert.Equal(SphericalHarmonicsL2.C4 * sh[26], vecs.ShC.Z, 5);
+        Assert.Equal(1f, vecs.ShC.W, 5);
+
+        // Constant ambient color (0.4, 0.5, 0.6) encoded in L0 must evaluate back to (0.4, 0.5, 0.6) for any normal
+        var flat = new float[27];
+        flat[0] = 0.4f / SphericalHarmonicsL2.C0;
+        flat[9] = 0.5f / SphericalHarmonicsL2.C0;
+        flat[18] = 0.6f / SphericalHarmonicsL2.C0;
+        var flatVecs = SphericalHarmonicsL2.ToUnityShaderVectors(flat);
+        var n = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.3f, 0.8f, -0.5f));
+        var n4 = new System.Numerics.Vector4(n, 1f);
+        Assert.Equal(0.4f, System.Numerics.Vector4.Dot(flatVecs.ShAr, n4), 4);
+        Assert.Equal(0.5f, System.Numerics.Vector4.Dot(flatVecs.ShAg, n4), 4);
+        Assert.Equal(0.6f, System.Numerics.Vector4.Dot(flatVecs.ShAb, n4), 4);
+    }
+
+    [Fact]
+    public void RenderSettings_BinaryAndTypeTreeParsing_ExtractsFullEnvironmentAndCustomReflectionAliases()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "level0", version: [2022, 3, 20, 1]);
+
+        // 1) Binary fallback (Unity 2022.3 player build with runtime SH tail + generated skybox reflection)
+        byte[] binaryBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(true); WriteAligned(bw); // m_Fog
+            WriteColor(bw, 0.25f, 0.35f, 0.45f, 1f); // m_FogColor
+            bw.Write(1); // m_FogMode = Linear
+            bw.Write(0.025f); // m_FogDensity
+            bw.Write(15f); // m_LinearFogStart
+            bw.Write(240f); // m_LinearFogEnd
+            WriteColor(bw, 0.4f, 0.5f, 0.8f, 1f); // m_AmbientSkyColor
+            WriteColor(bw, 0.3f, 0.35f, 0.4f, 1f); // m_AmbientEquatorColor
+            WriteColor(bw, 0.1f, 0.08f, 0.06f, 1f); // m_AmbientGroundColor
+            bw.Write(1.35f); // m_AmbientIntensity
+            bw.Write(0); // m_AmbientMode = Skybox
+            WriteColor(bw, 0.22f, 0.28f, 0.44f, 1f); // m_SubtractiveShadowColor
+            WritePPtr(bw, 0, 501); // m_SkyboxMaterial
+            bw.Write(0.6f); // m_HaloStrength
+            bw.Write(1.2f); // m_FlareStrength
+            bw.Write(3.5f); // m_FlareFadeSpeed
+            WritePPtr(bw, 0, 502); // m_HaloTexture
+            WritePPtr(bw, 0, 503); // m_SpotCookie
+            bw.Write(1); // m_DefaultReflectionMode = Custom
+            bw.Write(256); // m_DefaultReflectionResolution
+            bw.Write(2); // m_ReflectionBounces
+            bw.Write(0.85f); // m_ReflectionIntensity
+            WritePPtr(bw, 0, 504); // m_CustomReflectionTexture
+            WritePPtr(bw, 0, 505); // m_Sun
+            WriteColor(bw, 0.33f, 0.44f, 0.55f, 1f); // m_IndirectSpecularColor
+            bw.Write(true); WriteAligned(bw); // m_UseRadianceAmbientProbe
+            for (int i = 0; i < 27; i++) bw.Write((i + 1) * 0.05f); // m_AmbientProbe
+            WritePPtr(bw, 0, 506); // m_GeneratedSkyboxReflection
+            binaryBytes = ms.ToArray();
+        }
+
+        var obj = AssetsManager.CreateObjectFromReader(CreateObjectReader(sf, ClassIDType.RenderSettings, 104, binaryBytes));
+        var rs = Assert.IsType<RenderSettings>(obj);
+        Assert.False(rs.IsTruncated);
+        Assert.True(rs.m_Fog);
+        Assert.Equal(1, rs.m_FogMode);
+        Assert.Equal(0.25f, rs.m_FogColor.R, 4);
+        Assert.Equal(15f, rs.m_LinearFogStart, 4);
+        Assert.Equal(240f, rs.m_LinearFogEnd, 4);
+        Assert.Equal(1.35f, rs.m_AmbientIntensity, 4);
+        Assert.Equal(501L, rs.m_SkyboxMaterial!.m_PathID);
+        Assert.Equal(1, rs.m_DefaultReflectionMode);
+        Assert.Equal(256, rs.m_DefaultReflectionResolution);
+        Assert.Equal(2, rs.m_ReflectionBounces);
+        Assert.Equal(0.85f, rs.m_ReflectionIntensity, 4);
+        Assert.Equal(504L, rs.m_CustomReflection!.m_PathID);
+        Assert.Equal(505L, rs.m_Sun!.m_PathID);
+        Assert.True(rs.m_UseRadianceAmbientProbe);
+        Assert.True(rs.m_AmbientProbe.HasValue && rs.m_AmbientProbe.Value.IsValid);
+        Assert.Equal(1.35f, rs.m_AmbientProbe.Value[26], 4);
+        Assert.Equal(506L, rs.m_GeneratedSkyboxReflection!.m_PathID);
+
+        // 2) TypeTree path with Unity 2022.1+ m_CustomReflectionTexture + sh[ 0]..sh[26]
+        var ttNodes = new List<TypeTreeNode>
+        {
+            Node(0, "RenderSettings", "Base"),
+            Node(1, "bool", "m_Fog", 0x4000)
+        };
+        AddColorNodes(ttNodes, 1, "m_FogColor");
+        ttNodes.Add(Node(1, "int", "m_FogMode"));
+        ttNodes.Add(Node(1, "float", "m_FogDensity"));
+        AddPPtrNodes(ttNodes, 1, "PPtr<Material>", "m_SkyboxMaterial");
+        AddPPtrNodes(ttNodes, 1, "PPtr<Texture>", "m_CustomReflectionTexture");
+        AddPPtrNodes(ttNodes, 1, "PPtr<Light>", "m_Sun");
+        AddShNodes(ttNodes, 1, "m_AmbientProbe");
+        var typeTree = new TypeTree { m_Nodes = ttNodes };
+
+        byte[] ttBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(true); WriteAligned(bw);
+            WriteColor(bw, 0.7f, 0.6f, 0.5f, 1f);
+            bw.Write(3);
+            bw.Write(0.04f);
+            WritePPtr(bw, 0, 777);
+            WritePPtr(bw, 0, 888);
+            WritePPtr(bw, 0, 999);
+            for (int i = 0; i < 27; i++) bw.Write((i + 1) * 0.25f);
+            ttBytes = ms.ToArray();
+        }
+
+        var rsTt = new RenderSettings(CreateObjectReader(sf, ClassIDType.RenderSettings, 105, ttBytes, typeTree));
+        Assert.False(rsTt.IsTruncated);
+        Assert.True(rsTt.m_Fog);
+        Assert.Equal(0.7f, rsTt.m_FogColor.R, 4);
+        Assert.Equal(777L, rsTt.m_SkyboxMaterial!.m_PathID);
+        Assert.Equal(888L, rsTt.m_CustomReflection!.m_PathID);
+        Assert.Equal(999L, rsTt.m_Sun!.m_PathID);
+        Assert.True(rsTt.m_AmbientProbe.HasValue && rsTt.m_AmbientProbe.Value.IsValid);
+        Assert.Equal(0.25f, rsTt.m_AmbientProbe.Value[0], 4);
+        Assert.Equal(6.75f, rsTt.m_AmbientProbe.Value[26], 4);
+    }
+
+    [Fact]
+    public void LightmapSettings_And_LightProbes_BinaryParsing_ExtractsLightmapsAndBakedCoefficients()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "level0", version: [2022, 3, 20, 1]);
+
+        byte[] lmBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            // Empty m_EnlightenSceneMapping (5 zero-length vectors)
+            bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0);
+            WritePPtr(bw, 0, 3001); // m_LightProbes
+            bw.Write(2); // 2 lightmaps
+            WritePPtr(bw, 0, 4001); WritePPtr(bw, 0, 4002); WritePPtr(bw, 0, 4003);
+            WritePPtr(bw, 0, 4011); WritePPtr(bw, 0, 0);    WritePPtr(bw, 0, 4013);
+            bw.Write(1); // m_LightmapsMode = CombinedDirectional
+            bw.Write(1f); bw.Write(1f); bw.Write(1f); bw.Write(0u); bw.Write(true); bw.Write(false); WriteAligned(bw);
+            bw.Write(true); WriteAligned(bw); // m_UseShadowmask
+            lmBytes = ms.ToArray();
+        }
+
+        var lms = Assert.IsType<LightmapSettings>(
+            AssetsManager.CreateObjectFromReader(CreateObjectReader(sf, ClassIDType.LightmapSettings, 157, lmBytes)));
+        Assert.False(lms.IsTruncated);
+        Assert.Equal(3001L, lms.m_LightProbes!.m_PathID);
+        Assert.Equal(2, lms.m_Lightmaps.Length);
+        Assert.Equal(4001L, lms.m_Lightmaps[0].m_Lightmap!.m_PathID);
+        Assert.Equal(4002L, lms.m_Lightmaps[0].m_DirLightmap!.m_PathID);
+        Assert.Equal(4003L, lms.m_Lightmaps[0].m_ShadowMask!.m_PathID);
+        Assert.Equal(4011L, lms.m_Lightmaps[1].m_Lightmap!.m_PathID);
+        Assert.Equal(0L, lms.m_Lightmaps[1].m_DirLightmap!.m_PathID);
+        Assert.Equal(1, lms.m_LightmapsMode);
+        Assert.True(lms.m_UseShadowmask);
+
+        byte[] lpBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WriteAlignedString(bw, "SceneLightProbes");
+            bw.Write(0); // m_Tetrahedra
+            bw.Write(0); // m_HullRays
+            bw.Write(0); // m_ProbeSets
+            bw.Write(2); // m_Positions count
+            WriteVec3(bw, 1f, 2f, 3f);
+            WriteVec3(bw, -4f, 5f, 6f);
+            bw.Write(0); // m_NonTetrahedralizedProbeSetIndexMap
+            bw.Write(2); // m_BakedCoefficients count
+            for (int c = 0; c < 2; c++)
+                for (int i = 0; i < 27; i++)
+                    bw.Write((c + 1) * 0.5f + i * 0.01f);
+            bw.Write(1); // m_BakedLightOcclusion count
+            bw.Write(4); bw.Write(0); bw.Write(1); bw.Write(-1); bw.Write(-1);
+            bw.Write(4); bw.Write(1f); bw.Write(0.5f); bw.Write(0f); bw.Write(0f);
+            bw.Write(4); bw.Write((sbyte)0); bw.Write((sbyte)1); bw.Write((sbyte)-1); bw.Write((sbyte)-1);
+            WriteAligned(bw);
+            lpBytes = ms.ToArray();
+        }
+
+        var lp = Assert.IsType<LightProbes>(
+            AssetsManager.CreateObjectFromReader(CreateObjectReader(sf, ClassIDType.LightProbes, 3001, lpBytes)));
+        Assert.False(lp.IsTruncated);
+        Assert.Equal("SceneLightProbes", lp.m_Name);
+        Assert.Equal(2, lp.m_Positions.Length);
+        Assert.Equal(new AssetStudio.Vector3(-4f, 5f, 6f), lp.m_Positions[1]);
+        Assert.Equal(2, lp.m_BakedCoefficients.Length);
+        Assert.Equal(0.5f, lp.m_BakedCoefficients[0][0], 4);
+        Assert.Equal(1.26f, lp.m_BakedCoefficients[1][26], 4);
+        Assert.Single(lp.m_BakedLightOcclusion);
+        Assert.Equal(0.5f, lp.m_BakedLightOcclusion[0].m_Occlusion[1], 4);
+    }
+
+    [Fact]
+    public void ReflectionProbe_And_Cubemap_InstantiateAcrossModernUnityVersionsAndResolveCubemapPPtr()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-env-modern", version: [6000, 0, 32, 1]);
+
+        byte[] rpBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WritePPtr(bw, 0, 900); // m_GameObject
+            bw.Write((byte)1); WriteAligned(bw); // m_Enabled
+            bw.Write(0); // m_Type
+            bw.Write(2); // m_Mode = Custom
+            bw.Write(0); // m_RefreshMode
+            bw.Write(0); // m_TimeSlicingMode
+            bw.Write(256); // m_Resolution
+            bw.Write(0); // m_UpdateFrequency
+            WriteVec3(bw, 12f, 8f, 16f); // m_BoxSize
+            WriteVec3(bw, 2f, 1f, -3f); // m_BoxOffset
+            bw.Write(0.3f); bw.Write(500f); bw.Write(100f); // clips + shadowDist
+            bw.Write(1u); // m_ClearFlags
+            WriteColor(bw, 0.1f, 0.2f, 0.3f, 1f); // m_BackGroundColor
+            bw.Write(uint.MaxValue); // m_CullingMask
+            bw.Write(1.4f); // m_IntensityMultiplier
+            bw.Write(2.5f); // m_BlendDistance
+            bw.Write(true); bw.Write(true); bw.Write(false); bw.Write(true); // HDR, BoxProj, RenderDyn, Occlusion
+            bw.Write(5); // m_Importance
+            WritePPtr(bw, 0, 8100); // m_CustomBakedTexture
+            WritePPtr(bw, 0, 8101); // m_BakedTexture
+            rpBytes = ms.ToArray();
+        }
+
+        var probe = Assert.IsType<ReflectionProbe>(
+            AssetsManager.CreateObjectFromReader(CreateObjectReader(sf, ClassIDType.ReflectionProbe, 215, rpBytes)));
+        Assert.False(probe.IsTruncated);
+        Assert.True(probe.Enabled);
+        Assert.Equal(2, probe.m_Mode);
+        Assert.Equal(new AssetStudio.Vector3(12f, 8f, 16f), probe.m_BoxSize);
+        Assert.Equal(new AssetStudio.Vector3(2f, 1f, -3f), probe.m_BoxOffset);
+        Assert.Equal(1.4f, probe.m_IntensityMultiplier, 4);
+        Assert.Equal(2.5f, probe.m_BlendDistance, 4);
+        Assert.True(probe.m_HDR);
+        Assert.True(probe.m_BoxProjection);
+        Assert.Equal(5, probe.m_Importance);
+        Assert.Equal(8100L, probe.m_CustomBakedTexture!.m_PathID);
+        Assert.Equal(8101L, probe.m_BakedTexture!.m_PathID);
+
+        // Cubemap must instantiate across Unity 5.6, 2020.3, 2022.3, and 6000.0 (no broken version whitelist!)
+        foreach (var unityVer in new[] { new[] { 5, 6, 7, 1 }, new[] { 2020, 3, 48, 1 }, new[] { 2022, 3, 56, 1 }, new[] { 6000, 0, 32, 1 } })
+        {
+            var cubeSf = CreateSyntheticSerializedFile(am, $"CAB-cube-{unityVer[0]}", version: unityVer);
+            byte[] cubePayload;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms))
+            {
+                WriteAlignedString(bw, $"SkyCube_{unityVer[0]}");
+                if (unityVer[0] >= 2018)
+                {
+                    if (unityVer[0] < 2023)
+                    {
+                        bw.Write(4); // m_ForcedFallbackFormat
+                        bw.Write(false); // m_DownscaleFallback
+                    }
+                    if (unityVer[0] >= 2021 || (unityVer[0] == 2020 && unityVer[1] >= 2))
+                    {
+                        bw.Write(false); // m_IsAlphaChannelOptional
+                    }
+                    WriteAligned(bw);
+                }
+                bw.Write(4); // width
+                bw.Write(4); // height
+                bw.Write(4 * 4 * 4 * 6); // completeImageSize
+                if (unityVer[0] >= 2020) bw.Write(0); // m_MipsStripped
+                bw.Write((int)TextureFormat.RGBA32);
+                bw.Write(1); // m_MipCount
+                bw.Write(true); // m_IsReadable
+                if (unityVer[0] >= 2020) bw.Write(false); // m_IsPreProcessed
+                if (unityVer[0] > 2022 || (unityVer[0] == 2022 && unityVer[1] >= 2))
+                {
+                    bw.Write(false); WriteAligned(bw);
+                    WriteAlignedString(bw, string.Empty);
+                }
+                else if (unityVer[0] >= 2020)
+                {
+                    bw.Write(false); // m_IgnoreMasterTextureLimit
+                }
+                if (unityVer[0] >= 2019) bw.Write(false); // m_StreamingMipmaps
+                WriteAligned(bw);
+                if (unityVer[0] >= 2019) bw.Write(0); // m_StreamingMipmapsPriority
+                bw.Write(6); // m_ImageCount (6 cubemap faces)
+                bw.Write(4); // m_TextureDimension (Cube)
+                bw.Write(1); bw.Write(1); bw.Write(0f); // GLTextureSettings filter/aniso/mipBias
+                if (unityVer[0] >= 2017) { bw.Write(1); bw.Write(1); bw.Write(1); } else { bw.Write(1); }
+                bw.Write(0); // m_LightmapFormat
+                bw.Write(1); // m_ColorSpace
+                if (unityVer[0] > 2020 || (unityVer[0] == 2020 && unityVer[1] >= 2)) { bw.Write(0); WriteAligned(bw); } // m_PlatformBlob
+                bw.Write(4 * 4 * 4 * 6); // image_data_size
+                bw.Write(new byte[4 * 4 * 4 * 6]);
+                cubePayload = ms.ToArray();
+            }
+
+            var created = AssetsManager.CreateObjectFromReader(CreateObjectReader(cubeSf, ClassIDType.Cubemap, 8900, cubePayload));
+            var cubemap = Assert.IsType<Cubemap>(created);
+            Assert.False(cubemap.IsTruncated);
+            Assert.Equal($"SkyCube_{unityVer[0]}", cubemap.m_Name);
+            Assert.Equal(4, cubemap.Image.m_Width);
+            Assert.Equal(6, cubemap.Image.m_ImageCount);
+            Assert.Equal(4, cubemap.Image.m_TextureDimension);
+        }
+
+        // Corrupt/truncated Cubemap degrades cleanly without throwing
+        byte[] corruptCube;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WriteAlignedString(bw, "BrokenCube");
+            bw.Write(false); WriteAligned(bw); // Texture header for 6000.0
+            bw.Write(16); // truncated right after width
+            corruptCube = ms.ToArray();
+        }
+        var degradedCube = Assert.IsType<Cubemap>(
+            AssetsManager.CreateObjectFromReader(CreateObjectReader(sf, ClassIDType.Cubemap, 8999, corruptCube)));
+        Assert.True(degradedCube.IsTruncated);
+        Assert.NotNull(degradedCube.Image);
+
+        // ResolveTextureUniqueId resolves Cubemap PPtrs (does NOT reject non-Texture2D!)
+        sf.m_Externals.Add(new FileIdentifier { fileName = "CAB-cubelib", pathName = "archive:/CAB-cubelib/CAB-cubelib" });
+        var resolvedCubeUid = Scene3DStreamingSceneAssembler.ResolveTextureUniqueId(sf, fileId: 1, pathId: 8900L, am);
+        Assert.Equal("CAB-cubelib#8900", resolvedCubeUid);
+    }
+
+    [Fact]
+    public void Light_And_Renderer_BinaryAndTypeTree_ExtractAllExtendedLightingLightmapAndProbeFields()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-light-renderer", version: [2022, 3, 20, 1]);
+
+        // Extended Light binary (Unity 2022.3)
+        byte[] lightBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WritePPtr(bw, 0, 100); // m_GameObject
+            bw.Write((byte)1); WriteAligned(bw); // m_Enabled
+            bw.Write((int)LightType.Spot); // m_Type
+            bw.Write(0); // m_Shape
+            WriteColor(bw, 1f, 0.95f, 0.85f, 1f); // m_Color
+            bw.Write(3.5f); // m_Intensity
+            bw.Write(25f); // m_Range
+            bw.Write(48f); // m_SpotAngle
+            bw.Write(22f); // m_InnerSpotAngle
+            bw.Write(10f); // m_CookieSize
+            // ShadowSettings
+            bw.Write(2); // Soft
+            bw.Write(3); // VeryHigh
+            bw.Write(-1); // CustomRes
+            bw.Write(0.85f); // Strength
+            bw.Write(0.03f); // Bias
+            bw.Write(0.35f); // NormalBias
+            bw.Write(0.15f); // NearPlane
+            for (int m = 0; m < 16; m++) bw.Write(0f); // CullingMatrixOverride
+            bw.Write(false); WriteAligned(bw); // UseCullingMatrixOverride
+            WritePPtr(bw, 0, 7001); // m_Cookie
+            bw.Write(true); WriteAligned(bw); // m_DrawHalo
+            // m_BakingOutput
+            bw.Write(2); bw.Write(1); bw.Write(2); bw.Write(1); bw.Write(true); WriteAligned(bw);
+            WritePPtr(bw, 0, 0); // m_Flare
+            bw.Write(1); // m_RenderMode
+            bw.Write(0x00FFu); // m_CullingMask
+            bw.Write(0x3u); // m_RenderingLayerMask
+            bw.Write(2); // m_Lightmapping = Mixed
+            bw.Write(1); // m_LightShadowCasterMode
+            bw.Write(2f); bw.Write(4f); // m_AreaSize
+            bw.Write(1.75f); // m_BounceIntensity
+            bw.Write(3200f); // m_ColorTemperature
+            bw.Write(true); WriteAligned(bw); // m_UseColorTemperature
+            WriteVec4(bw, 0f, 0f, 0f, 0f); bw.Write(false); WriteAligned(bw); // BoundingSphereOverride
+            bw.Write(true); WriteAligned(bw); // UseViewFrustumForShadowCasterCull
+            bw.Write(0.45f); // m_ShadowRadius
+            bw.Write(1.5f); // m_ShadowAngle
+            lightBytes = ms.ToArray();
+        }
+
+        var light = Assert.IsType<Light>(
+            AssetsManager.CreateObjectFromReader(CreateObjectReader(sf, ClassIDType.Light, 108, lightBytes)));
+        Assert.False(light.IsTruncated);
+        Assert.Equal(LightType.Spot, light.m_Type);
+        Assert.Equal(48f, light.m_SpotAngle, 4);
+        Assert.Equal(22f, light.m_InnerSpotAngle, 4);
+        Assert.Equal(7001L, light.m_Cookie!.m_PathID);
+        Assert.True(light.m_DrawHalo);
+        Assert.Equal(2, light.m_BakingOutput.m_ProbeOcclusionLightIndex);
+        Assert.Equal(1, light.m_BakingOutput.m_OcclusionMaskChannel);
+        Assert.True(light.m_BakingOutput.m_IsBaked);
+        Assert.Equal(1, light.m_RenderMode);
+        Assert.Equal(0x00FFu, light.m_CullingMask);
+        Assert.Equal(0x3u, light.m_RenderingLayerMask);
+        Assert.Equal(2, light.m_Lightmapping);
+        Assert.Equal(new AssetStudio.Vector2(2f, 4f), light.m_AreaSize);
+        Assert.Equal(1.75f, light.m_BounceIntensity, 4);
+        Assert.Equal(3200f, light.m_ColorTemperature, 4);
+        Assert.True(light.m_UseColorTemperature);
+        Assert.Equal(0.45f, light.m_ShadowRadius, 4);
+        Assert.Equal(1.5f, light.m_ShadowAngle, 4);
+
+        // Renderer TypeTree population (checking m_LightmapScaleOffset alias + probe/shadow fields)
+        var ttNodes = new List<TypeTreeNode>
+        {
+            Node(0, "MeshRenderer", "Base")
+        };
+        AddPPtrNodes(ttNodes, 1, "PPtr<GameObject>", "m_GameObject");
+        ttNodes.Add(Node(1, "bool", "m_Enabled"));
+        ttNodes.Add(Node(1, "UInt8", "m_CastShadows"));
+        ttNodes.Add(Node(1, "UInt8", "m_ReceiveShadows"));
+        ttNodes.Add(Node(1, "UInt8", "m_StaticShadowCaster"));
+        ttNodes.Add(Node(1, "UInt8", "m_LightProbeUsage"));
+        ttNodes.Add(Node(1, "UInt8", "m_ReflectionProbeUsage", 0x4000));
+        ttNodes.Add(Node(1, "unsigned int", "m_RenderingLayerMask"));
+        ttNodes.Add(Node(1, "UInt16", "m_LightmapIndex"));
+        ttNodes.Add(Node(1, "UInt16", "m_LightmapIndexDynamic"));
+        AddVec4Nodes(ttNodes, 1, "m_LightmapScaleOffset");
+        AddVec4Nodes(ttNodes, 1, "m_LightmapScaleOffsetDynamic");
+        AddPPtrNodes(ttNodes, 1, "PPtr<Transform>", "m_ProbeAnchor");
+        var mrTypeTree = new TypeTree { m_Nodes = ttNodes };
+
+        byte[] mrBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WritePPtr(bw, 0, 100);
+            bw.Write(true);
+            bw.Write((byte)2); // TwoSided
+            bw.Write((byte)1); // ReceiveShadows
+            bw.Write((byte)1); // StaticShadowCaster
+            bw.Write((byte)2); // LightProbeUsage
+            bw.Write((byte)3); WriteAligned(bw); // ReflectionProbeUsage
+            bw.Write(5u); // RenderingLayerMask
+            bw.Write((ushort)3); // LightmapIndex
+            bw.Write((ushort)1); // LightmapIndexDynamic
+            WriteVec4(bw, 0.5f, 0.5f, 0.25f, 0.75f);
+            WriteVec4(bw, 0.25f, 0.25f, 0.1f, 0.2f);
+            WritePPtr(bw, 0, 999);
+            mrBytes = ms.ToArray();
+        }
+
+        // Force TypeTree fallback by passing a truncated-for-binary-probe TypeTree payload
+        var mrReader = CreateObjectReader(sf, ClassIDType.MeshRenderer, 200, mrBytes, mrTypeTree);
+        var mr = new MeshRenderer(mrReader);
+        Assert.True(mr.UsedTypeTreeFallback);
+        Assert.Equal((byte)2, mr.m_CastShadows);
+        Assert.Equal((byte)1, mr.m_ReceiveShadows);
+        Assert.Equal((byte)1, mr.m_StaticShadowCaster);
+        Assert.Equal((byte)2, mr.m_LightProbeUsage);
+        Assert.Equal((byte)3, mr.m_ReflectionProbeUsage);
+        Assert.Equal(5u, mr.m_RenderingLayerMask);
+        Assert.Equal((ushort)3, mr.m_LightmapIndex);
+        Assert.Equal((ushort)1, mr.m_LightmapIndexDynamic);
+        Assert.Equal(new AssetStudio.Vector4(0.5f, 0.5f, 0.25f, 0.75f), mr.m_LightmapTilingOffset);
+        Assert.Equal(new AssetStudio.Vector4(0.25f, 0.25f, 0.1f, 0.2f), mr.m_LightmapTilingOffsetDynamic);
+        Assert.Equal(999L, mr.m_ProbeAnchor!.m_PathID);
+    }
+
+    [Fact]
+    public void Scene3DExtraction_ExtractsEnvironmentLightmapsProbesSpotDirectionSunPinningShadowsOnlyAndZeroObjectRetention()
+    {
+        // Materialization & compatibility checks
+        var waveATypes = Scene3DStreamingSceneAssembler.CreateWaveASceneGraphTypes();
+        Assert.Contains(ClassIDType.RenderSettings, waveATypes);
+        Assert.Contains(ClassIDType.LightmapSettings, waveATypes);
+        Assert.Contains(ClassIDType.ReflectionProbe, waveATypes);
+        Assert.Contains(ClassIDType.Light, waveATypes);
+
+        Assert.True(Scene3DEphemeralBundleScope.IsClassIdCompatibleWithType(ClassIDType.RenderSettings, typeof(RenderSettings)));
+        Assert.True(Scene3DEphemeralBundleScope.IsClassIdCompatibleWithType(ClassIDType.LightmapSettings, typeof(LightmapSettings)));
+        Assert.True(Scene3DEphemeralBundleScope.IsClassIdCompatibleWithType(ClassIDType.LightProbes, typeof(LightProbes)));
+        Assert.True(Scene3DEphemeralBundleScope.IsClassIdCompatibleWithType(ClassIDType.ReflectionProbe, typeof(ReflectionProbe)));
+
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-full-env");
+        var cube = CreateUnitCubeMesh(sf, 100, "StageCube");
+        long nextId = 200;
+
+        // Sun light (dimmer than SecondDir, but pinned by RenderSettings.m_Sun!)
+        var sunLightGo = CreateGoWithTransform(sf, ref nextId, "DesignatedSun",
+            new AssetStudio.Vector3(0f, 10f, 0f), new AssetStudio.Quaternion(0f, 0f, 0f, 1f), new AssetStudio.Vector3(1f, 1f, 1f),
+            out var sunTr);
+        var sunLight = (Light)RuntimeHelpers.GetUninitializedObject(typeof(Light));
+        sunLight.assetsFile = sf; sunLight.m_PathID = nextId++; sunLight.type = ClassIDType.Light;
+        sunLight.m_GameObject = new PPtr<GameObject>(0, sunLightGo.m_PathID, sf);
+        sunLight.m_Enabled = 1; sunLight.m_Type = LightType.Directional;
+        sunLight.m_Color = new Color(1f, 0.9f, 0.8f, 1f); sunLight.m_Intensity = 0.8f;
+        sunLight.m_Shadows = new ShadowSettings { m_Type = 2, m_Strength = 0.9f, m_Bias = 0.04f, m_NormalBias = 0.35f, m_NearPlane = 0.25f, m_Resolution = 2 };
+        sunLight.m_UseColorTemperature = true; sunLight.m_ColorTemperature = 4500f;
+        sf.AddObject(sunLight);
+        sunLightGo.m_Components = [new PPtr<Component>(0, sunTr.m_PathID, sf), new PPtr<Component>(0, sunLight.m_PathID, sf)];
+
+        // Brighter non-sun directional light
+        var otherDirGo = CreateGoWithTransform(sf, ref nextId, "BrightFillDir",
+            new AssetStudio.Vector3(0f, 5f, 0f), new AssetStudio.Quaternion(0f, 0f, 0f, 1f), new AssetStudio.Vector3(1f, 1f, 1f),
+            out var otherDirTr);
+        var otherDir = (Light)RuntimeHelpers.GetUninitializedObject(typeof(Light));
+        otherDir.assetsFile = sf; otherDir.m_PathID = nextId++; otherDir.type = ClassIDType.Light;
+        otherDir.m_GameObject = new PPtr<GameObject>(0, otherDirGo.m_PathID, sf);
+        otherDir.m_Enabled = 1; otherDir.m_Type = LightType.Directional;
+        otherDir.m_Color = new Color(1f, 1f, 1f, 1f); otherDir.m_Intensity = 2.0f;
+        otherDir.m_Shadows = new ShadowSettings();
+        sf.AddObject(otherDir);
+        otherDirGo.m_Components = [new PPtr<Component>(0, otherDirTr.m_PathID, sf), new PPtr<Component>(0, otherDir.m_PathID, sf)];
+
+        // Spot light rotated +90 deg around Y (LH +Z -> LH +X -> RH -X) at LH (3, 4, 5) -> RH (-3, 4, 5)
+        float halfY = MathF.PI / 4f;
+        var spotGo = CreateGoWithTransform(sf, ref nextId, "HeroSpot",
+            new AssetStudio.Vector3(3f, 4f, 5f), new AssetStudio.Quaternion(0f, MathF.Sin(halfY), 0f, MathF.Cos(halfY)), new AssetStudio.Vector3(1f, 1f, 1f),
+            out var spotTr);
+        var spotLight = (Light)RuntimeHelpers.GetUninitializedObject(typeof(Light));
+        spotLight.assetsFile = sf; spotLight.m_PathID = nextId++; spotLight.type = ClassIDType.Light;
+        spotLight.m_GameObject = new PPtr<GameObject>(0, spotGo.m_PathID, sf);
+        spotLight.m_Enabled = 1; spotLight.m_Type = LightType.Spot;
+        spotLight.m_Color = new Color(0.9f, 0.7f, 0.4f, 1f); spotLight.m_Intensity = 4f; spotLight.m_Range = 18f;
+        spotLight.m_SpotAngle = 60f; spotLight.m_InnerSpotAngle = 30f;
+        spotLight.m_Shadows = new ShadowSettings { m_Type = 1, m_Strength = 0.75f };
+        sf.AddObject(spotLight);
+        spotGo.m_Components = [new PPtr<Component>(0, spotTr.m_PathID, sf), new PPtr<Component>(0, spotLight.m_PathID, sf)];
+
+        // ReflectionProbe at LH (10, 2, -4) with scale (2, 2, 2)
+        var probeGo = CreateGoWithTransform(sf, ref nextId, "CourtyardProbe",
+            new AssetStudio.Vector3(10f, 2f, -4f), new AssetStudio.Quaternion(0f, 0f, 0f, 1f), new AssetStudio.Vector3(2f, 2f, 2f),
+            out var probeTr);
+        var rp = (ReflectionProbe)RuntimeHelpers.GetUninitializedObject(typeof(ReflectionProbe));
+        rp.assetsFile = sf; rp.m_PathID = nextId++; rp.type = ClassIDType.ReflectionProbe;
+        rp.m_GameObject = new PPtr<GameObject>(0, probeGo.m_PathID, sf);
+        rp.m_Enabled = 1; rp.m_Mode = 0; rp.m_BoxSize = new AssetStudio.Vector3(10f, 5f, 8f);
+        rp.m_BoxOffset = new AssetStudio.Vector3(1f, 2f, 3f); rp.m_IntensityMultiplier = 1.25f;
+        rp.m_BlendDistance = 1.5f; rp.m_BoxProjection = true; rp.m_Importance = 4; rp.m_HDR = true;
+        rp.m_BakedTexture = new PPtr<Texture>(0, 9101, sf);
+        sf.AddObject(rp);
+        probeGo.m_Components = [new PPtr<Component>(0, probeTr.m_PathID, sf), new PPtr<Component>(0, rp.m_PathID, sf)];
+
+        // Normal lightmapped mesh + ShadowsOnly proxy mesh
+        var floorGo = CreateRenderedGo(sf, ref nextId, "LightmappedFloor", cube, new AssetStudio.Vector3(0f, 0f, 0f), out var floorMr);
+        floorMr.m_CastShadows = Renderer.ShadowCastingModeOn;
+        floorMr.m_ReceiveShadows = 1;
+        floorMr.m_LightmapIndex = 0;
+        floorMr.m_LightmapTilingOffset = new AssetStudio.Vector4(0.5f, 0.5f, 0.1f, 0.2f);
+        floorMr.m_ReflectionProbeUsage = 2;
+        floorMr.m_LightProbeUsage = 1;
+        floorMr.m_RenderingLayerMask = 7u;
+
+        var shadowOnlyGo = CreateRenderedGo(sf, ref nextId, "RoofShadowProxy", cube, new AssetStudio.Vector3(0f, 20f, 0f), out var shadowOnlyMr);
+        shadowOnlyMr.m_CastShadows = Renderer.ShadowCastingModeShadowsOnly;
+
+        // Singleton RenderSettings + LightmapSettings (no GameObject!)
+        var rs = (RenderSettings)RuntimeHelpers.GetUninitializedObject(typeof(RenderSettings));
+        rs.assetsFile = sf; rs.m_PathID = nextId++; rs.type = ClassIDType.RenderSettings;
+        rs.m_Fog = true; rs.m_FogMode = 3; rs.m_FogDensity = 0.02f; rs.m_FogColor = new Color(0.6f, 0.7f, 0.8f, 1f);
+        rs.m_AmbientMode = 0; rs.m_AmbientIntensity = 1.1f;
+        rs.m_SkyboxMaterial = new PPtr<Material>(0, 8001, sf);
+        rs.m_Sun = new PPtr<Light>(0, sunLight.m_PathID, sf);
+        rs.m_GeneratedSkyboxReflection = new PPtr<Texture>(0, 8002, sf);
+        var shCoeffs = new float[27]; shCoeffs[0] = 0.35f / SphericalHarmonicsL2.C0; shCoeffs[9] = 0.40f / SphericalHarmonicsL2.C0; shCoeffs[18] = 0.50f / SphericalHarmonicsL2.C0;
+        rs.m_AmbientProbe = new SphericalHarmonicsL2(shCoeffs);
+        sf.AddObject(rs);
+
+        var lms = (LightmapSettings)RuntimeHelpers.GetUninitializedObject(typeof(LightmapSettings));
+        lms.assetsFile = sf; lms.m_PathID = nextId++; lms.type = ClassIDType.LightmapSettings;
+        lms.m_LightmapsMode = 1; lms.m_UseShadowmask = true;
+        lms.m_LightProbes = new PPtr<LightProbes>(0, 8500, sf);
+        lms.m_Lightmaps = [new LightmapData { m_Lightmap = new PPtr<Texture2D>(0, 8601, sf), m_DirLightmap = new PPtr<Texture2D>(0, 8602, sf), m_ShadowMask = new PPtr<Texture2D>(0, 8603, sf) }];
+        sf.AddObject(lms);
+
+        var roots = new[] { floorGo, shadowOnlyGo, sunLightGo, otherDirGo, spotGo, probeGo };
+
+        // Test BOTH eager and streaming pipelines
+        var eagerSnap = Scene3DSceneBuilder.BuildFromRootGameObjects(roots, "FullEnvEager");
+        var streamedSnap = Scene3DStreamingSceneAssembler.BuildLazySceneMetadataSnapshot(
+            am, descriptor: null, alreadyLoadedRoots: roots, sceneTitle: "FullEnvStreamed",
+            entireScene: true, targetSubtreeGameObjectPathId: 0,
+            resolveDiskPathByFileName: _ => null, shouldPreserveMaterialTextureAlpha: (_, _) => false)!;
+
+        foreach (var snap in new[] { eagerSnap, streamedSnap })
+        {
+            Assert.NotNull(snap.Environment);
+            Assert.True(snap.Environment!.HasRenderSettings);
+            Assert.True(snap.Environment.FogEnabled);
+            Assert.Equal(8001L, snap.Environment.SkyboxMaterial.PathId);
+            Assert.Equal(sunLight.m_PathID, snap.Environment.SunLight.PathId);
+            Assert.Equal(8002L, snap.Environment.GeneratedSkyboxReflectionTexture.PathId);
+            Assert.Equal(8500L, snap.Environment.LightProbesAsset.PathId);
+            Assert.Equal(27, snap.Environment.AmbientProbeSh!.Length);
+            Assert.True(snap.Environment.UseShadowmask);
+
+            Assert.Single(snap.Lightmaps);
+            Assert.Equal(8601L, snap.Lightmaps[0].ColorLightmap.PathId);
+            Assert.Equal(8602L, snap.Lightmaps[0].DirLightmap.PathId);
+            Assert.Equal(8603L, snap.Lightmaps[0].ShadowMask.PathId);
+
+            Assert.Single(snap.ReflectionProbes);
+            var rpInfo = snap.ReflectionProbes[0];
+            Assert.Equal("CourtyardProbe", rpInfo.Name);
+            Assert.Equal(new System.Numerics.Vector3(-10f, 2f, -4f), rpInfo.WorldPositionRH);
+            Assert.Equal(new System.Numerics.Vector3(20f, 10f, 16f), rpInfo.BoxSize);
+            Assert.Equal(new System.Numerics.Vector3(-2f, 4f, 6f), rpInfo.BoxOffsetRH);
+            Assert.Equal(9101L, rpInfo.BakedTexture.PathId);
+
+            // Sun light pinned FIRST despite lower intensity than BrightFillDir!
+            Assert.Equal(3, snap.SceneLights.Count);
+            Assert.Equal("DesignatedSun", snap.SceneLights[0].Name);
+            Assert.True(snap.SceneLights[0].IsSun);
+            Assert.Equal(2, snap.SceneLights[0].ShadowType);
+            Assert.True(snap.SceneLights[0].UseColorTemperature);
+            Assert.True(snap.SceneLights[0].EffectiveColorRgb.X > snap.SceneLights[0].EffectiveColorRgb.Z);
+
+            // Spot light carries BOTH position AND aim direction!
+            var spotInfo = snap.SceneLights.Single(l => l.Name == "HeroSpot");
+            Assert.Equal(new System.Numerics.Vector3(-3f, 4f, 5f), spotInfo.DirectionOrPositionRH);
+            Assert.Equal(-1f, spotInfo.DirectionRH.X, 3);
+            Assert.Equal(0f, spotInfo.DirectionRH.Y, 3);
+            Assert.Equal(0f, spotInfo.DirectionRH.Z, 3);
+            Assert.Equal(60f, spotInfo.SpotAngle, 3);
+            Assert.Equal(30f, spotInfo.InnerSpotAngle, 3);
+
+            // Renderer lightmap/probe/shadow fields + ShadowsOnly behavior
+            var floorItem = snap.Items.Single(i => i.Name == "LightmappedFloor");
+            Assert.Equal(0, floorItem.LightmapIndex);
+            Assert.Equal(new System.Numerics.Vector4(0.5f, 0.5f, 0.1f, 0.2f), floorItem.LightmapScaleOffset);
+            Assert.Equal((byte)2, floorItem.ReflectionProbeUsage);
+            Assert.Equal(7u, floorItem.RenderingLayerMask);
+
+            var shadowOnlyItem = snap.Items.Single(i => i.Name == "RoofShadowProxy");
+            Assert.Equal(Renderer.ShadowCastingModeShadowsOnly, shadowOnlyItem.CastShadows);
+            Assert.True(shadowOnlyItem.IsShadowsOnly);
+
+            var filters = new Scene3DFilterOptions(ShowRenderers: true, ShowColliders: false, ShowTriggers: false, ShowInactiveObjects: false, EnableFrustumCulling: false, VisibleLayers: null);
+            Assert.True(Scene3DSceneBuilder.PassesFilter(floorItem, filters));
+            Assert.False(Scene3DSceneBuilder.PassesFilter(shadowOnlyItem, filters));
+            Assert.True(Scene3DSceneBuilder.PassesShadowCasterFilter(shadowOnlyItem, filters));
+
+            // ComputeEffectiveLighting exposes MainLightInfo, AdditionalLights, Environment, UseSceneLights
+            var eff = Scene3DSceneBuilder.ComputeEffectiveLighting(snap.SceneLights, useSceneLights: true, snap.Environment);
+            Assert.True(eff.UsingSceneLights);
+            Assert.True(eff.UseSceneLights);
+            Assert.Equal("DesignatedSun", eff.MainLightInfo!.Name);
+            Assert.Equal(2, eff.AdditionalLights.Count);
+            Assert.Same(snap.Environment, eff.Environment);
+            Assert.Equal(0.35f, eff.AmbientColor.X, 3);
+            Assert.Equal(0.40f, eff.AmbientColor.Y, 3);
+            Assert.Equal(0.50f, eff.AmbientColor.Z, 3);
+        }
+
+        // Strict zero AssetStudio.Object retention across all new model types
+        foreach (var modelType in new[]
+        {
+            typeof(Scene3DEnvironmentInfo),
+            typeof(Scene3DLightmapEntry),
+            typeof(Scene3DReflectionProbeInfo),
+            typeof(Scene3DLightInfo),
+            typeof(Scene3DEffectiveLighting),
+            typeof(Scene3DAssetRef)
+        })
+        {
+            var members = modelType.GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.DoesNotContain(members, m =>
+                (m is FieldInfo f && typeof(AssetStudio.Object).IsAssignableFrom(f.FieldType))
+                || (m is PropertyInfo p && typeof(AssetStudio.Object).IsAssignableFrom(p.PropertyType)));
+        }
+    }
+
+    [Fact]
+    public void SqliteScene3DLayoutCache_V7_RoundTripsEnvironmentLightmapsReflectionProbesExtendedLightsAndRendererFields()
+    {
+        Assert.Equal(7, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+
+        var sh = new float[27];
+        for (int i = 0; i < 27; i++) sh[i] = (i + 1) * 0.03f;
+
+        var original = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "V7RoundTripScene",
+            UniqueMeshes =
+            [
+                new Scene3DUniqueMesh
+                {
+                    MeshIndex = 0,
+                    Name = "MeshA",
+                    MeshSourceFileName = "CAB-meshes",
+                    MeshPathId = 1001L,
+                    LocalMin = new System.Numerics.Vector3(-1f, -1f, -1f),
+                    LocalMax = new System.Numerics.Vector3(1f, 1f, 1f)
+                }
+            ],
+            Items =
+            [
+                new Scene3DRenderItem
+                {
+                    Index = 0,
+                    MeshIndex = 0,
+                    Name = "BakedFloor",
+                    HierarchyPath = "Root/BakedFloor",
+                    IsActive = true,
+                    WorldMatrix = System.Numerics.Matrix4x4.Identity,
+                    WorldMin = new System.Numerics.Vector3(-1f, -1f, -1f),
+                    WorldMax = new System.Numerics.Vector3(1f, 1f, 1f),
+                    CastShadows = Renderer.ShadowCastingModeTwoSided,
+                    ReceiveShadows = 1,
+                    LightmapIndex = 2,
+                    LightmapScaleOffset = new System.Numerics.Vector4(0.5f, 0.25f, 0.1f, 0.3f),
+                    DynamicLightmapIndex = 1,
+                    DynamicLightmapScaleOffset = new System.Numerics.Vector4(0.75f, 0.75f, 0.05f, 0.15f),
+                    ReflectionProbeUsage = 2,
+                    LightProbeUsage = 4,
+                    RenderingLayerMask = 9u,
+                    SourceFileName = "level2",
+                    GameObjectPathId = 42L
+                }
+            ],
+            SceneLights =
+            [
+                new Scene3DLightInfo(
+                    Name: "MainSun",
+                    Kind: LightType.Directional,
+                    DirectionOrPositionRH: new System.Numerics.Vector3(0f, -0.707f, 0.707f),
+                    ColorRgb: new System.Numerics.Vector3(1f, 0.92f, 0.85f),
+                    Intensity: 1.5f,
+                    Range: 0f,
+                    IsEnabled: true,
+                    DirectionRH: new System.Numerics.Vector3(0f, -0.707f, 0.707f),
+                    SpotAngle: 30f,
+                    InnerSpotAngle: 0f,
+                    ShadowType: 2,
+                    ShadowStrength: 0.9f,
+                    ShadowBias: 0.04f,
+                    ShadowNormalBias: 0.35f,
+                    ShadowNearPlane: 0.2f,
+                    ShadowResolution: 3,
+                    UseColorTemperature: true,
+                    ColorTemperature: 5500f,
+                    Lightmapping: 2,
+                    BounceIntensity: 1.2f,
+                    RenderingLayerMask: 5u,
+                    SourceFileName: "level2",
+                    LightPathId: 777L,
+                    IsSun: true),
+                new Scene3DLightInfo(
+                    Name: "SpotLamp",
+                    Kind: LightType.Spot,
+                    DirectionOrPositionRH: new System.Numerics.Vector3(-4f, 3f, 2f),
+                    ColorRgb: new System.Numerics.Vector3(0.8f, 0.6f, 0.2f),
+                    Intensity: 3.0f,
+                    Range: 14f,
+                    IsEnabled: true,
+                    DirectionRH: new System.Numerics.Vector3(0f, -1f, 0f),
+                    SpotAngle: 52f,
+                    InnerSpotAngle: 26f,
+                    ShadowType: 1,
+                    SourceFileName: "level2",
+                    LightPathId: 778L)
+            ],
+            Environment = new Scene3DEnvironmentInfo
+            {
+                HasRenderSettings = true,
+                SkyboxMaterial = new Scene3DAssetRef("CAB-sky", 5001L, "CAB-sky#5001"),
+                SunLight = new Scene3DAssetRef("level2", 777L, "level2#777"),
+                AmbientMode = 1,
+                AmbientSkyColor = new System.Numerics.Vector3(0.3f, 0.5f, 0.8f),
+                AmbientEquatorColor = new System.Numerics.Vector3(0.2f, 0.3f, 0.4f),
+                AmbientGroundColor = new System.Numerics.Vector3(0.1f, 0.08f, 0.05f),
+                AmbientIntensity = 1.25f,
+                SubtractiveShadowColor = new System.Numerics.Vector3(0.2f, 0.25f, 0.4f),
+                AmbientProbeSh = sh,
+                DefaultReflectionMode = 1,
+                DefaultReflectionResolution = 256,
+                ReflectionIntensity = 0.9f,
+                ReflectionBounces = 2,
+                CustomReflectionTexture = new Scene3DAssetRef("CAB-cube", 6001L, "CAB-cube#6001"),
+                GeneratedSkyboxReflectionTexture = new Scene3DAssetRef("level2", 6002L, "level2#6002"),
+                FogEnabled = true,
+                FogMode = 1,
+                FogColor = new System.Numerics.Vector3(0.55f, 0.65f, 0.75f),
+                FogDensity = 0.03f,
+                LinearFogStart = 12f,
+                LinearFogEnd = 180f,
+                LightmapsMode = 1,
+                UseShadowmask = true,
+                LightProbesAsset = new Scene3DAssetRef("level2", 6500L, "level2#6500")
+            },
+            Lightmaps =
+            [
+                new Scene3DLightmapEntry(
+                    0,
+                    new Scene3DAssetRef("CAB-lm", 7001L, "CAB-lm#7001"),
+                    new Scene3DAssetRef("CAB-lm", 7002L, "CAB-lm#7002"),
+                    new Scene3DAssetRef("CAB-lm", 7003L, "CAB-lm#7003"))
+            ],
+            ReflectionProbes =
+            [
+                new Scene3DReflectionProbeInfo(
+                    Name: "LobbyProbe",
+                    WorldPositionRH: new System.Numerics.Vector3(-2f, 3f, 5f),
+                    BoxSize: new System.Numerics.Vector3(12f, 6f, 10f),
+                    BoxOffsetRH: new System.Numerics.Vector3(0.5f, 1f, -0.5f),
+                    Intensity: 1.3f,
+                    BlendDistance: 2f,
+                    BoxProjection: true,
+                    Importance: 3,
+                    IsHdr: true,
+                    Mode: 0,
+                    IsEnabled: true,
+                    BakedTexture: new Scene3DAssetRef("CAB-rp", 8001L, "CAB-rp#8001"),
+                    CustomBakedTexture: Scene3DAssetRef.Empty)
+            ],
+            BoundsMin = new System.Numerics.Vector3(-1f, -1f, -1f),
+            BoundsMax = new System.Numerics.Vector3(1f, 1f, 1f),
+            FocusBoundsMin = new System.Numerics.Vector3(-1f, -1f, -1f),
+            FocusBoundsMax = new System.Numerics.Vector3(1f, 1f, 1f),
+            RendererItemCount = 1
+        };
+
+        var blob = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(original, out _);
+        var layout = SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(blob, "path:level2");
+        Assert.NotNull(layout);
+
+        var rehydrated = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(layout!);
+        var item = Assert.Single(rehydrated.Items);
+        Assert.Equal(Renderer.ShadowCastingModeTwoSided, item.CastShadows);
+        Assert.Equal((byte)1, item.ReceiveShadows);
+        Assert.Equal(2, item.LightmapIndex);
+        Assert.Equal(new System.Numerics.Vector4(0.5f, 0.25f, 0.1f, 0.3f), item.LightmapScaleOffset);
+        Assert.Equal(1, item.DynamicLightmapIndex);
+        Assert.Equal(new System.Numerics.Vector4(0.75f, 0.75f, 0.05f, 0.15f), item.DynamicLightmapScaleOffset);
+        Assert.Equal((byte)2, item.ReflectionProbeUsage);
+        Assert.Equal((byte)4, item.LightProbeUsage);
+        Assert.Equal(9u, item.RenderingLayerMask);
+
+        Assert.Equal(2, rehydrated.SceneLights.Count);
+        Assert.True(rehydrated.SceneLights[0].IsSun);
+        Assert.Equal(5500f, rehydrated.SceneLights[0].ColorTemperature, 4);
+        Assert.Equal(777L, rehydrated.SceneLights[0].LightPathId);
+        Assert.Equal(new System.Numerics.Vector3(0f, -1f, 0f), rehydrated.SceneLights[1].DirectionRH);
+        Assert.Equal(52f, rehydrated.SceneLights[1].SpotAngle, 4);
+        Assert.Equal(26f, rehydrated.SceneLights[1].InnerSpotAngle, 4);
+
+        Assert.NotNull(rehydrated.Environment);
+        Assert.Equal("CAB-sky", rehydrated.Environment!.SkyboxMaterial.SourceFileName);
+        Assert.Equal(5001L, rehydrated.Environment.SkyboxMaterial.PathId);
+        Assert.Equal(6001L, rehydrated.Environment.CustomReflectionTexture.PathId);
+        Assert.Equal(6002L, rehydrated.Environment.GeneratedSkyboxReflectionTexture.PathId);
+        Assert.Equal(6500L, rehydrated.Environment.LightProbesAsset.PathId);
+        Assert.Equal(27, rehydrated.Environment.AmbientProbeSh!.Length);
+        Assert.Equal(sh[26], rehydrated.Environment.AmbientProbeSh[26], 5);
+        Assert.True(rehydrated.Environment.FogEnabled);
+        Assert.Equal(180f, rehydrated.Environment.LinearFogEnd, 4);
+        Assert.True(rehydrated.Environment.UseShadowmask);
+
+        var lm = Assert.Single(rehydrated.Lightmaps);
+        Assert.Equal(7001L, lm.ColorLightmap.PathId);
+        Assert.Equal(7002L, lm.DirLightmap.PathId);
+        Assert.Equal(7003L, lm.ShadowMask.PathId);
+
+        var probe = Assert.Single(rehydrated.ReflectionProbes);
+        Assert.Equal("LobbyProbe", probe.Name);
+        Assert.Equal(new System.Numerics.Vector3(-2f, 3f, 5f), probe.WorldPositionRH);
+        Assert.Equal(8001L, probe.BakedTexture.PathId);
+        Assert.True(probe.BoxProjection);
+    }
+
+    private static GameObject CreateGoWithTransform(
+        SerializedFile sf,
+        ref long nextPathId,
+        string name,
+        AssetStudio.Vector3 localPos,
+        AssetStudio.Quaternion localRot,
+        AssetStudio.Vector3 localScale,
+        out Transform tr)
+    {
+        var go = (GameObject)RuntimeHelpers.GetUninitializedObject(typeof(GameObject));
+        go.assetsFile = sf; go.m_PathID = nextPathId++; go.type = ClassIDType.GameObject;
+        go.m_Name = name; go.m_IsActive = true; go.m_Layer = 0;
+        sf.AddObject(go);
+
+        tr = (Transform)RuntimeHelpers.GetUninitializedObject(typeof(Transform));
+        tr.assetsFile = sf; tr.m_PathID = nextPathId++; tr.type = ClassIDType.Transform;
+        tr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+        tr.m_LocalPosition = localPos; tr.m_LocalRotation = localRot; tr.m_LocalScale = localScale;
+        tr.m_Father = new PPtr<Transform>(0, 0, sf); tr.m_Children = Array.Empty<PPtr<Transform>>();
+        sf.AddObject(tr);
+
+        go.m_Transform = tr;
+        go.m_Components = [new PPtr<Component>(0, tr.m_PathID, sf)];
+        return go;
+    }
+
+    private static GameObject CreateRenderedGo(
+        SerializedFile sf,
+        ref long nextPathId,
+        string name,
+        Mesh mesh,
+        AssetStudio.Vector3 localPos,
+        out MeshRenderer mr)
+    {
+        var go = CreateGoWithTransform(sf, ref nextPathId, name, localPos, new AssetStudio.Quaternion(0f, 0f, 0f, 1f), new AssetStudio.Vector3(1f, 1f, 1f), out var tr);
+
+        var mf = (MeshFilter)RuntimeHelpers.GetUninitializedObject(typeof(MeshFilter));
+        mf.assetsFile = sf; mf.m_PathID = nextPathId++; mf.type = ClassIDType.MeshFilter;
+        mf.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+        mf.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, sf);
+        sf.AddObject(mf);
+
+        mr = (MeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(MeshRenderer));
+        mr.assetsFile = sf; mr.m_PathID = nextPathId++; mr.type = ClassIDType.MeshRenderer;
+        mr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+        mr.m_Enabled = true; mr.m_CastShadows = Renderer.ShadowCastingModeOn; mr.m_ReceiveShadows = 1;
+        mr.m_LightmapIndex = 0xFFFF; mr.m_LightmapIndexDynamic = 0xFFFF;
+        mr.m_LightmapTilingOffset = new AssetStudio.Vector4(1f, 1f, 0f, 0f);
+        mr.m_LightmapTilingOffsetDynamic = new AssetStudio.Vector4(1f, 1f, 0f, 0f);
+        mr.m_ReflectionProbeUsage = 1; mr.m_LightProbeUsage = 1; mr.m_RenderingLayerMask = 1;
+        mr.m_Materials = Array.Empty<PPtr<Material>>();
+        sf.AddObject(mr);
+
+        go.m_MeshFilter = mf;
+        go.m_MeshRenderer = mr;
+        go.m_Components =
+        [
+            new PPtr<Component>(0, tr.m_PathID, sf),
+            new PPtr<Component>(0, mf.m_PathID, sf),
+            new PPtr<Component>(0, mr.m_PathID, sf)
+        ];
+        return go;
+    }
+}

@@ -390,8 +390,8 @@ public sealed class Scene3DLightsAndDiagnosticsTests
             pointGo
         };
 
-        // Add 18 extra point lights to verify cap of 16 prioritizes enabled directional lights first.
-        for (int i = 0; i < 18; i++)
+        // Add extra point lights beyond MaxSceneLights to verify cap prioritizes enabled directional lights first.
+        for (int i = 0; i < Scene3DSceneBuilder.MaxSceneLights + 2; i++)
         {
             roots.Add(AddLightGameObject(
                 sf, ref nextId, $"ExtraPoint_{i:D2}", LightType.Point,

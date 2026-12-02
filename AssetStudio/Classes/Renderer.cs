@@ -27,6 +27,14 @@ namespace AssetStudio
         public bool m_Enabled = true;
         public byte m_CastShadows = ShadowCastingModeOn;
         public byte m_ReceiveShadows = 1;
+        public byte m_StaticShadowCaster;
+        public byte m_LightProbeUsage = 1;
+        public byte m_ReflectionProbeUsage = 1;
+        public ushort m_LightmapIndex = 0xFFFF;
+        public ushort m_LightmapIndexDynamic = 0xFFFF;
+        public Vector4 m_LightmapTilingOffset = new Vector4(1f, 1f, 0f, 0f);
+        public Vector4 m_LightmapTilingOffsetDynamic = new Vector4(1f, 1f, 0f, 0f);
+        public PPtr<Transform>? m_ProbeAnchor;
         public PPtr<Material>[] m_Materials;
         public StaticBatchInfo? m_StaticBatchInfo;
         public uint[]? m_SubsetIndices;
@@ -36,7 +44,7 @@ namespace AssetStudio
         public short m_ForceMeshLod;
         public float m_MeshLodSelectionBias;
         public ushort m_GlobalIlluminationMeshLod;
-        public uint m_RenderingLayerMask;
+        public uint m_RenderingLayerMask = 1;
         public int m_RendererPriority;
         public short m_SortingLayer;
         public short m_SortingOrder;
@@ -49,7 +57,8 @@ namespace AssetStudio
                 m_Enabled = reader.ReadBoolean();
                 m_CastShadows = reader.ReadBoolean() ? ShadowCastingModeOn : ShadowCastingModeOff;
                 m_ReceiveShadows = reader.ReadBoolean() ? (byte)1 : (byte)0;
-                var m_LightmapIndex = reader.ReadByte();
+                var lmIdx = reader.ReadByte();
+                m_LightmapIndex = lmIdx == 0xFF ? (ushort)0xFFFF : lmIdx;
             }
             else //5.0 and up
             {
@@ -64,11 +73,11 @@ namespace AssetStudio
                     }
                     if (version[0] >= 2021) //2021.1 and up
                     {
-                        var m_StaticShadowCaster = reader.ReadByte();
+                        m_StaticShadowCaster = reader.ReadByte();
                     }
                     var m_MotionVectors = reader.ReadByte();
-                    var m_LightProbeUsage = reader.ReadByte();
-                    var m_ReflectionProbeUsage = reader.ReadByte();
+                    m_LightProbeUsage = reader.ReadByte();
+                    m_ReflectionProbeUsage = reader.ReadByte();
                     if (version[0] > 2019 || (version[0] == 2019 && version[1] >= 3)) //2019.3 and up
                     {
                         var m_RayTracingMode = reader.ReadByte();
@@ -123,18 +132,18 @@ namespace AssetStudio
                     m_RendererPriority = reader.ReadInt32();
                 }
 
-                var m_LightmapIndex = reader.ReadUInt16();
-                var m_LightmapIndexDynamic = reader.ReadUInt16();
+                m_LightmapIndex = reader.ReadUInt16();
+                m_LightmapIndexDynamic = reader.ReadUInt16();
             }
 
             if (version[0] >= 3) //3.0 and up
             {
-                var m_LightmapTilingOffset = reader.ReadVector4();
+                m_LightmapTilingOffset = reader.ReadVector4();
             }
 
             if (version[0] >= 5) //5.0 and up
             {
-                var m_LightmapTilingOffsetDynamic = reader.ReadVector4();
+                m_LightmapTilingOffsetDynamic = reader.ReadVector4();
             }
 
             var m_MaterialsSize = reader.ReadInt32();
@@ -147,7 +156,7 @@ namespace AssetStudio
 
             if (version[0] < 3) //3.0 down
             {
-                var m_LightmapTilingOffset = reader.ReadVector4();
+                m_LightmapTilingOffset = reader.ReadVector4();
             }
             else //3.0 and up
             {
@@ -165,7 +174,7 @@ namespace AssetStudio
 
             if (version[0] > 5 || (version[0] == 5 && version[1] >= 4)) //5.4 and up
             {
-                var m_ProbeAnchor = new PPtr<Transform>(reader);
+                m_ProbeAnchor = new PPtr<Transform>(reader);
                 var m_LightProbeVolumeOverride = new PPtr<GameObject>(reader);
                 if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
                 {
@@ -176,14 +185,15 @@ namespace AssetStudio
             else if (version[0] > 3 || (version[0] == 3 && version[1] >= 5)) //3.5 - 5.3
             {
                 var m_UseLightProbes = reader.ReadBoolean();
+                m_LightProbeUsage = m_UseLightProbes ? (byte)1 : (byte)0;
                 reader.AlignStream();
 
                 if (version[0] >= 5)//5.0 and up
                 {
-                    var m_ReflectionProbeUsage = reader.ReadInt32();
+                    m_ReflectionProbeUsage = (byte)Math.Clamp(reader.ReadInt32(), 0, 255);
                 }
 
-                var m_LightProbeAnchor = new PPtr<Transform>(reader); //5.0 and up m_ProbeAnchor
+                m_ProbeAnchor = new PPtr<Transform>(reader); //5.0 and up m_ProbeAnchor
             }
 
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up

@@ -193,6 +193,10 @@ namespace AssetStudio.Avalonia.Services
 
             var types = GetFastSceneHierarchyObjectTypes();
             types.Add(ClassIDType.LODGroup);
+            types.Add(ClassIDType.Light);
+            types.Add(ClassIDType.RenderSettings);
+            types.Add(ClassIDType.LightmapSettings);
+            types.Add(ClassIDType.ReflectionProbe);
             types.Add(ClassIDType.BoxCollider);
             types.Add(ClassIDType.SphereCollider);
             types.Add(ClassIDType.CapsuleCollider);

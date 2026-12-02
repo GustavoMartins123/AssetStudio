@@ -66,6 +66,15 @@ public static class Scene3DStreamingSceneAssembler
         public uint[]? SubsetIndices;
         public AssetRefKey MeshRef;
         public AssetRefKey[] MaterialRefs = Array.Empty<AssetRefKey>();
+        public byte CastShadows = Renderer.ShadowCastingModeOn;
+        public byte ReceiveShadows = 1;
+        public int LightmapIndex = -1;
+        public System.Numerics.Vector4 LightmapScaleOffset = new(1f, 1f, 0f, 0f);
+        public int DynamicLightmapIndex = -1;
+        public System.Numerics.Vector4 DynamicLightmapScaleOffset = new(1f, 1f, 0f, 0f);
+        public byte ReflectionProbeUsage = 1;
+        public byte LightProbeUsage = 1;
+        public uint RenderingLayerMask = 1;
         public long GameObjectPathId;
         public string SourceFileName = string.Empty;
     }
@@ -160,9 +169,45 @@ public static class Scene3DStreamingSceneAssembler
         var pendingRenderers = new List<PendingRendererRecord>(512);
         var pendingPrimitiveColliders = new List<PendingPrimitiveColliderRecord>(64);
         var pendingMeshColliders = new List<PendingMeshColliderRecord>(64);
-        var collectedLights = new List<Scene3DLightInfo>(16);
+        var collectedLights = new List<Scene3DLightInfo>(32);
+        var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
+        Scene3DEnvironmentInfo? environment = null;
+        var lightmaps = new List<Scene3DLightmapEntry>();
         int skippedLodCount = 0;
         int skippedAuxCount = 0;
+
+        Scene3DAssetRef ResolveSceneAssetRef(SerializedFile? ownerSf, int fileId, long pathId)
+        {
+            if (ownerSf == null || pathId == 0)
+            {
+                return Scene3DAssetRef.Empty;
+            }
+
+            var key = ResolvePPtrRef(ownerSf, fileId, pathId, mainAssetsManager, ClassIDType.UnknownType);
+            if (!key.IsValid)
+            {
+                return Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(ownerSf, fileId, pathId);
+            }
+
+            var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(key.FileName);
+            var effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName;
+            string uniqueId;
+            if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(effectiveFileName, key.PathId, out _, out _, out var indexedUid, out var indexedOrigin)
+                && !string.IsNullOrWhiteSpace(indexedUid))
+            {
+                if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
+                {
+                    effectiveFileName = indexedOrigin.SerializedFileName;
+                }
+                uniqueId = indexedUid;
+            }
+            else
+            {
+                uniqueId = $"{effectiveFileName}#{key.PathId}";
+            }
+
+            return new Scene3DAssetRef(effectiveFileName, key.PathId, uniqueId);
+        }
 
         // =====================================================================
         // PASS 1: Scene Graph Only (1 scene file, serializedFilesOnly: true -> ZERO .resS read!)
@@ -171,6 +216,15 @@ public static class Scene3DStreamingSceneAssembler
 
         if (alreadyLoadedRoots != null && alreadyLoadedRoots.Count > 0)
         {
+            var loadedSceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < alreadyLoadedRoots.Count; i++)
+            {
+                if (alreadyLoadedRoots[i]?.assetsFile != null)
+                {
+                    loadedSceneFiles.Add(alreadyLoadedRoots[i].assetsFile);
+                }
+            }
+
             ExtractSceneGraphFromRoots(
                 alreadyLoadedRoots,
                 mainAssetsManager,
@@ -178,9 +232,18 @@ public static class Scene3DStreamingSceneAssembler
                 pendingPrimitiveColliders,
                 pendingMeshColliders,
                 collectedLights,
+                collectedProbes,
+                ResolveSceneAssetRef,
+                loadedSceneFiles,
                 ref skippedLodCount,
                 ref skippedAuxCount,
                 cancellationToken);
+
+            Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
+                loadedSceneFiles,
+                ResolveSceneAssetRef,
+                out environment,
+                out lightmaps);
         }
         else if (descriptor != null)
         {
@@ -221,11 +284,13 @@ public static class Scene3DStreamingSceneAssembler
             }
 
             var roots = new List<GameObject>(128);
+            var materializedFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
             for (int f = 0; f < targetFiles.Count; f++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var sf = targetFiles[f];
                 sceneScope.MaterializeTypes(sf, sceneGraphTypes, cancellationToken);
+                materializedFiles.Add(sf);
 
                 if (!entireScene && targetSubtreeGameObjectPathId != 0)
                 {
@@ -259,10 +324,20 @@ public static class Scene3DStreamingSceneAssembler
                     pendingPrimitiveColliders,
                     pendingMeshColliders,
                     collectedLights,
+                    collectedProbes,
+                    ResolveSceneAssetRef,
+                    materializedFiles,
                     ref skippedLodCount,
                     ref skippedAuxCount,
                     cancellationToken);
             }
+
+            // Extract singleton RenderSettings + LightmapSettings BEFORE sceneScope.Dispose()!
+            Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
+                materializedFiles,
+                ResolveSceneAssetRef,
+                out environment,
+                out lightmaps);
             // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects, Transforms & Lights BEFORE Pass 2!
         }
 
@@ -271,7 +346,10 @@ public static class Scene3DStreamingSceneAssembler
             return new Scene3DPreviewSnapshot
             {
                 SceneTitle = sceneTitle,
-                SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights)
+                SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, Scene3DSceneBuilder.MaxSceneLights, environment?.SunLight),
+                Environment = environment,
+                Lightmaps = lightmaps,
+                ReflectionProbes = collectedProbes
             };
         }
 
@@ -346,6 +424,9 @@ public static class Scene3DStreamingSceneAssembler
             pendingPrimitiveColliders,
             pendingMeshColliders,
             collectedLights,
+            collectedProbes,
+            environment,
+            lightmaps,
             resolvedSurfaces,
             meshMetaByKey,
             meshColliderGeomByKey,
@@ -359,6 +440,9 @@ public static class Scene3DStreamingSceneAssembler
         var sceneGraphTypes = SceneHierarchyBuilderService.GetFastSceneHierarchyObjectTypes();
         sceneGraphTypes.Add(ClassIDType.LODGroup);
         sceneGraphTypes.Add(ClassIDType.Light);
+        sceneGraphTypes.Add(ClassIDType.RenderSettings);
+        sceneGraphTypes.Add(ClassIDType.LightmapSettings);
+        sceneGraphTypes.Add(ClassIDType.ReflectionProbe);
         sceneGraphTypes.Add(ClassIDType.BoxCollider);
         sceneGraphTypes.Add(ClassIDType.SphereCollider);
         sceneGraphTypes.Add(ClassIDType.CapsuleCollider);
@@ -591,6 +675,9 @@ public static class Scene3DStreamingSceneAssembler
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
+        List<Scene3DReflectionProbeInfo> collectedProbes,
+        Func<SerializedFile?, int, long, Scene3DAssetRef> resolveAssetRef,
+        HashSet<SerializedFile> discoveredSceneFiles,
         ref int skippedLodCount,
         ref int skippedAuxCount,
         CancellationToken cancellationToken)
@@ -621,17 +708,21 @@ public static class Scene3DStreamingSceneAssembler
             SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
             collected.Add(go);
 
-            if (!hasAnyLodGroup && go.assetsFile != null && seenFiles.Add(go.assetsFile))
+            if (go.assetsFile != null)
             {
-                var sf = go.assetsFile;
-                if (sf.Objects != null)
+                discoveredSceneFiles.Add(go.assetsFile);
+                if (!hasAnyLodGroup && seenFiles.Add(go.assetsFile))
                 {
-                    for (int oi = 0; oi < sf.Objects.Count; oi++)
+                    var sf = go.assetsFile;
+                    if (sf.Objects != null)
                     {
-                        if (sf.Objects[oi] is LODGroup)
+                        for (int oi = 0; oi < sf.Objects.Count; oi++)
                         {
-                            hasAnyLodGroup = true;
-                            break;
+                            if (sf.Objects[oi] is LODGroup)
+                            {
+                                hasAnyLodGroup = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -695,6 +786,7 @@ public static class Scene3DStreamingSceneAssembler
 
             List<Component>? colliders = null;
             List<Light>? lights = null;
+            List<ReflectionProbe>? probes = null;
             if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
@@ -710,10 +802,15 @@ public static class Scene3DStreamingSceneAssembler
                         lights ??= new List<Light>(1);
                         lights.Add(lightComp);
                     }
+                    else if (comp is ReflectionProbe probeComp)
+                    {
+                        probes ??= new List<ReflectionProbe>(1);
+                        probes.Add(probeComp);
+                    }
                 }
             }
 
-            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null)
+            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null && probes == null)
             {
                 continue;
             }
@@ -735,15 +832,19 @@ public static class Scene3DStreamingSceneAssembler
                 }
             }
 
+            if (probes != null)
+            {
+                for (int pi = 0; pi < probes.Count; pi++)
+                {
+                    collectedProbes.Add(Scene3DSceneBuilder.ExtractReflectionProbeInfo(probes[pi], go.m_Name, world, effectiveActive, resolveAssetRef));
+                }
+            }
+
             if (renderer != null)
             {
                 if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
                 {
                     skippedLodCount++;
-                }
-                else if (renderer.m_CastShadows == 3)
-                {
-                    skippedAuxCount++;
                 }
                 else
                 {
@@ -781,6 +882,15 @@ public static class Scene3DStreamingSceneAssembler
                             SubsetIndices = subsetIndices,
                             MeshRef = meshRef,
                             MaterialRefs = matRefs,
+                            CastShadows = renderer.m_CastShadows,
+                            ReceiveShadows = renderer.m_ReceiveShadows,
+                            LightmapIndex = renderer.m_LightmapIndex == 0xFFFF ? -1 : renderer.m_LightmapIndex,
+                            LightmapScaleOffset = Scene3DSceneBuilder.SanitizeLightmapScaleOffset(renderer.m_LightmapTilingOffset),
+                            DynamicLightmapIndex = renderer.m_LightmapIndexDynamic == 0xFFFF ? -1 : renderer.m_LightmapIndexDynamic,
+                            DynamicLightmapScaleOffset = Scene3DSceneBuilder.SanitizeLightmapScaleOffset(renderer.m_LightmapTilingOffsetDynamic),
+                            ReflectionProbeUsage = renderer.m_ReflectionProbeUsage,
+                            LightProbeUsage = renderer.m_LightProbeUsage,
+                            RenderingLayerMask = renderer.m_RenderingLayerMask,
                             GameObjectPathId = go.m_PathID,
                             SourceFileName = sourceFile
                         });
@@ -2113,6 +2223,9 @@ public static class Scene3DStreamingSceneAssembler
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
+        List<Scene3DReflectionProbeInfo> collectedProbes,
+        Scene3DEnvironmentInfo? environment,
+        List<Scene3DLightmapEntry> lightmaps,
         Dictionary<AssetRefKey, Scene3DResolvedSurface> resolvedSurfaces,
         Dictionary<AssetRefKey, MeshMetaRecord> meshMetaByKey,
         Dictionary<AssetRefKey, ColliderMeshGeometry> meshColliderGeomByKey,
@@ -2309,8 +2422,9 @@ public static class Scene3DStreamingSceneAssembler
                     effectiveMaterialPathId = unresolvedMatRef.PathId;
                 }
 
-                bool isAuxiliary = !rec.RendererEnabled || Scene3DSceneBuilder.IsLikelyAuxiliaryHelper(rec.Name, rec.HierarchyPath, effectiveMaterialName);
-                if (isAuxiliary && !rendererCounted) skippedAuxCount++;
+                bool isShadowsOnly = rec.CastShadows == Renderer.ShadowCastingModeShadowsOnly;
+                bool isAuxiliary = !rec.RendererEnabled || (!isShadowsOnly && Scene3DSceneBuilder.IsLikelyAuxiliaryHelper(rec.Name, rec.HierarchyPath, effectiveMaterialName));
+                if ((isAuxiliary || isShadowsOnly) && !rendererCounted) skippedAuxCount++;
 
                 bool itemActive = rec.EffectiveActive && !isAuxiliary;
                 int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, isSecondary: false);
@@ -2367,10 +2481,22 @@ public static class Scene3DStreamingSceneAssembler
                     WorldMax = wMax,
                     Tint = tint,
                     UvScaleOffset = surface.UvScaleOffset,
+                    CastShadows = rec.CastShadows,
+                    ReceiveShadows = rec.ReceiveShadows,
+                    LightmapIndex = rec.LightmapIndex,
+                    LightmapScaleOffset = rec.LightmapScaleOffset,
+                    DynamicLightmapIndex = rec.DynamicLightmapIndex,
+                    DynamicLightmapScaleOffset = rec.DynamicLightmapScaleOffset,
+                    ReflectionProbeUsage = rec.ReflectionProbeUsage,
+                    LightProbeUsage = rec.LightProbeUsage,
+                    RenderingLayerMask = rec.RenderingLayerMask,
                     GameObjectPathId = rec.GameObjectPathId,
                     SourceFileName = rec.SourceFileName
                 });
-                Scene3DSceneBuilder.ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                if (!isShadowsOnly)
+                {
+                    Scene3DSceneBuilder.ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                }
                 layerCounts[rec.Layer]++;
                 rendererCount++;
                 rendererCounted = true;
@@ -2500,7 +2626,10 @@ public static class Scene3DStreamingSceneAssembler
             DirectTexturesByIndex = null,
             Items = items,
             Layers = layers,
-            SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights),
+            SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, Scene3DSceneBuilder.MaxSceneLights, environment?.SunLight),
+            Environment = environment,
+            Lightmaps = lightmaps,
+            ReflectionProbes = collectedProbes,
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,
@@ -2618,7 +2747,7 @@ public static class Scene3DStreamingSceneAssembler
     {
         if (ownerSf == null || pathId == 0) return string.Empty;
 
-        var texRef = ResolvePPtrRef(ownerSf, fileId, pathId, mainAssetsManager, ClassIDType.Texture2D);
+        var texRef = ResolvePPtrRef(ownerSf, fileId, pathId, mainAssetsManager, ClassIDType.UnknownType);
         if (!texRef.IsValid) return string.Empty;
 
         var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(texRef.FileName);

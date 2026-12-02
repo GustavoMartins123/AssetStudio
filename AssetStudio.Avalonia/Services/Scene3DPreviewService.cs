@@ -676,7 +676,8 @@ public sealed record Scene3DVisibilityResult(
 public static class Scene3DSceneBuilder
 {
     public const int MaxSecondarySceneTextures = 384;
-    public const int MaxSceneLights = 16;
+    public const int MaxSceneLights = 64;
+    public const int MaxAdditionalSceneLights = 32;
 
     private static readonly System.Numerics.Vector3 StudioKeyLightDirection =
         System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.50f, 0.78f, 0.38f));
@@ -688,7 +689,8 @@ public static class Scene3DSceneBuilder
 
     public static Scene3DEffectiveLighting ComputeEffectiveLighting(
         IReadOnlyList<Scene3DLightInfo>? sceneLights,
-        bool useSceneLights)
+        bool useSceneLights,
+        Scene3DEnvironmentInfo? environment = null)
     {
         if (!useSceneLights)
         {
@@ -699,11 +701,17 @@ public static class Scene3DSceneBuilder
                 StudioFillLightColor,
                 StudioAmbientColor,
                 UsingSceneLights: false,
-                SummaryText: "Studio Lighting");
+                SummaryText: "Studio Lighting")
+            {
+                AdditionalLights = Array.Empty<Scene3DLightInfo>(),
+                MainLightInfo = null,
+                Environment = environment,
+                UseSceneLights = false
+            };
         }
 
         List<Scene3DLightInfo>? activeDirectionals = null;
-        int activeOtherCount = 0;
+        List<Scene3DLightInfo>? activeOthers = null;
 
         if (sceneLights != null)
         {
@@ -722,13 +730,31 @@ public static class Scene3DSceneBuilder
                 }
                 else
                 {
-                    activeOtherCount++;
+                    activeOthers ??= new List<Scene3DLightInfo>(8);
+                    activeOthers.Add(light);
                 }
             }
         }
 
+        if (activeOthers is { Count: > 1 })
+        {
+            activeOthers.Sort(static (a, b) =>
+            {
+                float scoreA = a.Intensity * MathF.Max(1f, a.Range);
+                float scoreB = b.Intensity * MathF.Max(1f, b.Range);
+                int cmp = scoreB.CompareTo(scoreA);
+                return cmp != 0 ? cmp : string.CompareOrdinal(a.Name, b.Name);
+            });
+        }
+
         if (activeDirectionals == null || activeDirectionals.Count == 0)
         {
+            IReadOnlyList<Scene3DLightInfo> fallbackAdditional = activeOthers is { Count: > 0 }
+                ? (activeOthers.Count <= MaxAdditionalSceneLights
+                    ? activeOthers.ToArray()
+                    : activeOthers.GetRange(0, MaxAdditionalSceneLights).ToArray())
+                : Array.Empty<Scene3DLightInfo>();
+
             return new Scene3DEffectiveLighting(
                 StudioKeyLightDirection,
                 StudioKeyLightColor,
@@ -736,11 +762,21 @@ public static class Scene3DSceneBuilder
                 StudioFillLightColor,
                 StudioAmbientColor,
                 UsingSceneLights: false,
-                SummaryText: "Studio Lighting (no active directional light)");
+                SummaryText: "Studio Lighting (no active directional light)")
+            {
+                AdditionalLights = fallbackAdditional,
+                MainLightInfo = null,
+                Environment = environment,
+                UseSceneLights = true
+            };
         }
 
         activeDirectionals.Sort(static (a, b) =>
         {
+            if (a.IsSun != b.IsSun)
+            {
+                return a.IsSun ? -1 : 1;
+            }
             float scoreA = ComputeDirectionalLightScore(a);
             float scoreB = ComputeDirectionalLightScore(b);
             int cmp = scoreB.CompareTo(scoreA);
@@ -748,8 +784,8 @@ public static class Scene3DSceneBuilder
         });
 
         var primary = activeDirectionals[0];
-        var keyDir = ResolveSurfaceToLightDirection(primary.DirectionOrPositionRH, StudioKeyLightDirection);
-        var primaryColor = ClampColor(primary.ColorRgb);
+        var keyDir = ResolveSurfaceToLightDirection(primary.EffectiveDirectionRH, StudioKeyLightDirection);
+        var primaryColor = ClampColor(primary.EffectiveColorRgb);
         float keyIntensity = Math.Clamp(primary.Intensity, 0.2f, 2.5f);
         var keyColor = primaryColor * keyIntensity;
 
@@ -758,9 +794,9 @@ public static class Scene3DSceneBuilder
         if (activeDirectionals.Count >= 2)
         {
             var secondary = activeDirectionals[1];
-            fillDir = ResolveSurfaceToLightDirection(secondary.DirectionOrPositionRH, ComputeOppositeFillDirection(keyDir));
+            fillDir = ResolveSurfaceToLightDirection(secondary.EffectiveDirectionRH, ComputeOppositeFillDirection(keyDir));
             float fillIntensity = Math.Clamp(secondary.Intensity * 0.5f, 0.15f, 1.0f);
-            fillColor = ClampColor(secondary.ColorRgb) * fillIntensity;
+            fillColor = ClampColor(secondary.EffectiveColorRgb) * fillIntensity;
         }
         else
         {
@@ -769,12 +805,45 @@ public static class Scene3DSceneBuilder
             fillColor = new System.Numerics.Vector3(0.42f, 0.50f, 0.62f) * fillScale;
         }
 
-        var ambientBase = new System.Numerics.Vector3(0.28f, 0.32f, 0.38f);
-        var ambientKeyInfluence = primaryColor * 0.36f + new System.Numerics.Vector3(0.12f, 0.14f, 0.18f);
-        var ambientColor = System.Numerics.Vector3.Lerp(ambientBase, ambientKeyInfluence, 0.35f);
+        System.Numerics.Vector3 ambientColor;
+        if (environment is { HasRenderSettings: true })
+        {
+            ambientColor = ComputeEnvironmentAmbientColor(environment);
+        }
+        else
+        {
+            var ambientBase = new System.Numerics.Vector3(0.28f, 0.32f, 0.38f);
+            var ambientKeyInfluence = primaryColor * 0.36f + new System.Numerics.Vector3(0.12f, 0.14f, 0.18f);
+            ambientColor = System.Numerics.Vector3.Lerp(ambientBase, ambientKeyInfluence, 0.35f);
+        }
+
+        int extraDirCount = activeDirectionals.Count - 1;
+        int otherCount = activeOthers?.Count ?? 0;
+        int totalAdditional = Math.Min(MaxAdditionalSceneLights, extraDirCount + otherCount);
+        IReadOnlyList<Scene3DLightInfo> additionalLights;
+        if (totalAdditional > 0)
+        {
+            var list = new List<Scene3DLightInfo>(totalAdditional);
+            for (int i = 1; i < activeDirectionals.Count && list.Count < totalAdditional; i++)
+            {
+                list.Add(activeDirectionals[i]);
+            }
+            if (activeOthers != null)
+            {
+                for (int i = 0; i < activeOthers.Count && list.Count < totalAdditional; i++)
+                {
+                    list.Add(activeOthers[i]);
+                }
+            }
+            additionalLights = list;
+        }
+        else
+        {
+            additionalLights = Array.Empty<Scene3DLightInfo>();
+        }
 
         string primaryName = string.IsNullOrWhiteSpace(primary.Name) ? "Directional Light" : primary.Name;
-        int extraActiveLights = (activeDirectionals.Count - 1) + activeOtherCount;
+        int extraActiveLights = extraDirCount + otherCount;
         string summary = extraActiveLights > 0
             ? string.Create(CultureInfo.InvariantCulture, $"Scene Light: {primaryName} ({primary.Intensity:0.##}x, +{extraActiveLights} more)")
             : string.Create(CultureInfo.InvariantCulture, $"Scene Light: {primaryName} ({primary.Intensity:0.##}x)");
@@ -786,7 +855,40 @@ public static class Scene3DSceneBuilder
             fillColor,
             ambientColor,
             UsingSceneLights: true,
-            SummaryText: summary);
+            SummaryText: summary)
+        {
+            AdditionalLights = additionalLights,
+            MainLightInfo = primary,
+            Environment = environment,
+            UseSceneLights = true
+        };
+    }
+
+    private static System.Numerics.Vector3 ComputeEnvironmentAmbientColor(Scene3DEnvironmentInfo env)
+    {
+        float intensity = float.IsFinite(env.AmbientIntensity) ? Math.Clamp(env.AmbientIntensity, 0f, 8f) : 1f;
+        System.Numerics.Vector3 raw;
+        if (env.AmbientMode == 0 && env.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount } sh)
+        {
+            var shVecs = SphericalHarmonicsL2.ToUnityShaderVectors(sh);
+            raw = new System.Numerics.Vector3(
+                MathF.Max(0f, shVecs.ShAr.W),
+                MathF.Max(0f, shVecs.ShAg.W),
+                MathF.Max(0f, shVecs.ShAb.W));
+        }
+        else if (env.AmbientMode == 1)
+        {
+            raw = (env.AmbientSkyColor + env.AmbientEquatorColor + env.AmbientGroundColor) * (intensity / 3f);
+        }
+        else
+        {
+            raw = env.AmbientSkyColor * intensity;
+        }
+
+        return new System.Numerics.Vector3(
+            float.IsFinite(raw.X) ? Math.Clamp(raw.X, 0f, 4f) : 0.25f,
+            float.IsFinite(raw.Y) ? Math.Clamp(raw.Y, 0f, 4f) : 0.25f,
+            float.IsFinite(raw.Z) ? Math.Clamp(raw.Z, 0f, 4f) : 0.25f);
     }
 
     internal static Scene3DLightInfo ExtractLightInfo(
@@ -795,14 +897,16 @@ public static class Scene3DSceneBuilder
         in Matrix4x4 rhWorld,
         bool effectiveGameObjectActive)
     {
+        var forward = System.Numerics.Vector3.TransformNormal(System.Numerics.Vector3.UnitZ, rhWorld);
+        float fwdLenSq = forward.LengthSquared();
+        var directionRH = float.IsFinite(fwdLenSq) && fwdLenSq > 1e-8f
+            ? forward / MathF.Sqrt(fwdLenSq)
+            : System.Numerics.Vector3.UnitZ;
+
         System.Numerics.Vector3 dirOrPos;
         if (light.m_Type == LightType.Directional)
         {
-            var forward = System.Numerics.Vector3.TransformNormal(System.Numerics.Vector3.UnitZ, rhWorld);
-            float lenSq = forward.LengthSquared();
-            dirOrPos = float.IsFinite(lenSq) && lenSq > 1e-8f
-                ? forward / MathF.Sqrt(lenSq)
-                : System.Numerics.Vector3.UnitZ;
+            dirOrPos = directionRH;
         }
         else
         {
@@ -817,6 +921,27 @@ public static class Scene3DSceneBuilder
         float b = float.IsFinite(light.m_Color.B) ? Math.Clamp(light.m_Color.B, 0f, 4f) : 1f;
         float intensity = float.IsFinite(light.m_Intensity) ? MathF.Max(0f, light.m_Intensity) : 0f;
         float range = float.IsFinite(light.m_Range) ? MathF.Max(0f, light.m_Range) : 0f;
+        float spotAngle = float.IsFinite(light.m_SpotAngle) && light.m_SpotAngle > 0f
+            ? Math.Clamp(light.m_SpotAngle, 1f, 179f)
+            : 30f;
+        float innerSpotAngle = float.IsFinite(light.m_InnerSpotAngle) && light.m_InnerSpotAngle > 0f
+            ? Math.Clamp(light.m_InnerSpotAngle, 0f, spotAngle)
+            : 0f;
+
+        var shadows = light.m_Shadows;
+        int shadowType = shadows?.m_Type ?? 0;
+        float shadowStrength = shadows != null && float.IsFinite(shadows.m_Strength) ? Math.Clamp(shadows.m_Strength, 0f, 1f) : 1f;
+        float shadowBias = shadows != null && float.IsFinite(shadows.m_Bias) ? Math.Clamp(shadows.m_Bias, 0f, 2f) : 0.05f;
+        float shadowNormalBias = shadows != null && float.IsFinite(shadows.m_NormalBias) ? Math.Clamp(shadows.m_NormalBias, 0f, 3f) : 0.4f;
+        float shadowNearPlane = shadows != null && float.IsFinite(shadows.m_NearPlane) ? Math.Clamp(shadows.m_NearPlane, 0.01f, 10f) : 0.2f;
+        int shadowResolution = shadows?.m_Resolution ?? -1;
+
+        float colorTemp = float.IsFinite(light.m_ColorTemperature) && light.m_ColorTemperature > 0f
+            ? Math.Clamp(light.m_ColorTemperature, 1000f, 40000f)
+            : 6570f;
+        float bounceIntensity = float.IsFinite(light.m_BounceIntensity) ? MathF.Max(0f, light.m_BounceIntensity) : 1f;
+
+        string sourceFileName = NormalizeSceneFileName(light.assetsFile?.fileName);
         string name = !string.IsNullOrWhiteSpace(gameObjectName)
             ? gameObjectName!
             : $"{light.m_Type} Light";
@@ -828,16 +953,47 @@ public static class Scene3DSceneBuilder
             ColorRgb: new System.Numerics.Vector3(r, g, b),
             Intensity: intensity,
             Range: range,
-            IsEnabled: light.Enabled && effectiveGameObjectActive);
+            IsEnabled: light.Enabled && effectiveGameObjectActive,
+            DirectionRH: directionRH,
+            SpotAngle: spotAngle,
+            InnerSpotAngle: innerSpotAngle,
+            ShadowType: shadowType,
+            ShadowStrength: shadowStrength,
+            ShadowBias: shadowBias,
+            ShadowNormalBias: shadowNormalBias,
+            ShadowNearPlane: shadowNearPlane,
+            ShadowResolution: shadowResolution,
+            UseColorTemperature: light.m_UseColorTemperature,
+            ColorTemperature: colorTemp,
+            Lightmapping: light.m_Lightmapping,
+            BounceIntensity: bounceIntensity,
+            RenderingLayerMask: light.m_RenderingLayerMask,
+            SourceFileName: sourceFileName,
+            LightPathId: light.m_PathID,
+            IsSun: false);
     }
 
     internal static IReadOnlyList<Scene3DLightInfo> FinalizeSceneLights(
         List<Scene3DLightInfo>? collectedLights,
-        int maxLights = MaxSceneLights)
+        int maxLights = MaxSceneLights,
+        Scene3DAssetRef? sunLightRef = null)
     {
         if (collectedLights == null || collectedLights.Count == 0 || maxLights <= 0)
         {
             return Array.Empty<Scene3DLightInfo>();
+        }
+
+        if (sunLightRef is { IsValid: true } sun)
+        {
+            string normalizedSunFile = NormalizeSceneFileName(sun.SourceFileName);
+            for (int i = 0; i < collectedLights.Count; i++)
+            {
+                var l = collectedLights[i];
+                if (l.LightPathId == sun.PathId && LightSourceFileMatches(l.SourceFileName, normalizedSunFile))
+                {
+                    collectedLights[i] = l with { IsSun = true };
+                }
+            }
         }
 
         collectedLights.Sort(static (a, b) =>
@@ -869,8 +1025,279 @@ public static class Scene3DSceneBuilder
         return result;
     }
 
+    internal static Scene3DReflectionProbeInfo ExtractReflectionProbeInfo(
+        ReflectionProbe probe,
+        string? gameObjectName,
+        in Matrix4x4 rhWorld,
+        bool effectiveGameObjectActive,
+        Func<SerializedFile?, int, long, Scene3DAssetRef> resolveRef)
+    {
+        var pos = rhWorld.Translation;
+        var worldPosRH = float.IsFinite(pos.X) && float.IsFinite(pos.Y) && float.IsFinite(pos.Z)
+            ? pos
+            : System.Numerics.Vector3.Zero;
+
+        float sx = new System.Numerics.Vector3(rhWorld.M11, rhWorld.M12, rhWorld.M13).Length();
+        float sy = new System.Numerics.Vector3(rhWorld.M21, rhWorld.M22, rhWorld.M23).Length();
+        float sz = new System.Numerics.Vector3(rhWorld.M31, rhWorld.M32, rhWorld.M33).Length();
+        if (!float.IsFinite(sx) || sx <= 1e-6f) sx = 1f;
+        if (!float.IsFinite(sy) || sy <= 1e-6f) sy = 1f;
+        if (!float.IsFinite(sz) || sz <= 1e-6f) sz = 1f;
+
+        var boxSize = new System.Numerics.Vector3(
+            float.IsFinite(probe.m_BoxSize.X) ? MathF.Abs(probe.m_BoxSize.X) * sx : 10f,
+            float.IsFinite(probe.m_BoxSize.Y) ? MathF.Abs(probe.m_BoxSize.Y) * sy : 10f,
+            float.IsFinite(probe.m_BoxSize.Z) ? MathF.Abs(probe.m_BoxSize.Z) * sz : 10f);
+
+        var localOffsetRH = new System.Numerics.Vector3(
+            float.IsFinite(probe.m_BoxOffset.X) ? -probe.m_BoxOffset.X : 0f,
+            float.IsFinite(probe.m_BoxOffset.Y) ? probe.m_BoxOffset.Y : 0f,
+            float.IsFinite(probe.m_BoxOffset.Z) ? probe.m_BoxOffset.Z : 0f);
+        var boxOffsetRH = System.Numerics.Vector3.TransformNormal(localOffsetRH, rhWorld);
+        if (!float.IsFinite(boxOffsetRH.X) || !float.IsFinite(boxOffsetRH.Y) || !float.IsFinite(boxOffsetRH.Z))
+        {
+            boxOffsetRH = System.Numerics.Vector3.Zero;
+        }
+
+        float intensity = float.IsFinite(probe.m_IntensityMultiplier) ? MathF.Max(0f, probe.m_IntensityMultiplier) : 1f;
+        float blendDistance = float.IsFinite(probe.m_BlendDistance) ? MathF.Max(0f, probe.m_BlendDistance) : 1f;
+
+        var bakedTex = probe.m_BakedTexture != null && !probe.m_BakedTexture.IsNull
+            ? resolveRef(probe.assetsFile, probe.m_BakedTexture.m_FileID, probe.m_BakedTexture.m_PathID)
+            : Scene3DAssetRef.Empty;
+        var customBakedTex = probe.m_CustomBakedTexture != null && !probe.m_CustomBakedTexture.IsNull
+            ? resolveRef(probe.assetsFile, probe.m_CustomBakedTexture.m_FileID, probe.m_CustomBakedTexture.m_PathID)
+            : Scene3DAssetRef.Empty;
+
+        string name = !string.IsNullOrWhiteSpace(gameObjectName) ? gameObjectName! : "Reflection Probe";
+
+        return new Scene3DReflectionProbeInfo(
+            Name: name,
+            WorldPositionRH: worldPosRH,
+            BoxSize: boxSize,
+            BoxOffsetRH: boxOffsetRH,
+            Intensity: intensity,
+            BlendDistance: blendDistance,
+            BoxProjection: probe.m_BoxProjection,
+            Importance: probe.m_Importance,
+            IsHdr: probe.m_HDR,
+            Mode: probe.m_Mode,
+            IsEnabled: probe.Enabled && effectiveGameObjectActive,
+            BakedTexture: bakedTex,
+            CustomBakedTexture: customBakedTex);
+    }
+
+    internal static void ExtractSceneEnvironmentAndLightmaps(
+        IEnumerable<SerializedFile?> sceneFiles,
+        Func<SerializedFile?, int, long, Scene3DAssetRef> resolveRef,
+        out Scene3DEnvironmentInfo? environment,
+        out List<Scene3DLightmapEntry> lightmaps)
+    {
+        environment = null;
+        lightmaps = new List<Scene3DLightmapEntry>();
+        if (sceneFiles == null)
+        {
+            return;
+        }
+
+        RenderSettings? rs = null;
+        LightmapSettings? lms = null;
+        var visited = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+
+        foreach (var sf in sceneFiles)
+        {
+            if (sf == null || !visited.Add(sf) || sf.Objects == null)
+            {
+                continue;
+            }
+
+            for (int i = 0; i < sf.Objects.Count; i++)
+            {
+                var obj = sf.Objects[i];
+                if (rs == null && obj is RenderSettings foundRs)
+                {
+                    rs = foundRs;
+                }
+                else if (lms == null && obj is LightmapSettings foundLms)
+                {
+                    lms = foundLms;
+                }
+
+                if (rs != null && lms != null)
+                {
+                    break;
+                }
+            }
+
+            if (rs != null && lms != null)
+            {
+                break;
+            }
+        }
+
+        if (rs == null && lms == null)
+        {
+            return;
+        }
+
+        Scene3DAssetRef ResolveOptional<T>(SerializedFile? ownerSf, PPtr<T>? pptr) where T : AssetStudio.Object
+            => pptr != null && !pptr.IsNull
+                ? resolveRef(ownerSf, pptr.m_FileID, pptr.m_PathID)
+                : Scene3DAssetRef.Empty;
+
+        static System.Numerics.Vector3 SanitizeColorRgb(Color c, float fallback = 0f) => new(
+            float.IsFinite(c.R) ? Math.Clamp(c.R, 0f, 16f) : fallback,
+            float.IsFinite(c.G) ? Math.Clamp(c.G, 0f, 16f) : fallback,
+            float.IsFinite(c.B) ? Math.Clamp(c.B, 0f, 16f) : fallback);
+
+        if (lms?.m_Lightmaps is { Length: > 0 } lmArray)
+        {
+            lightmaps.Capacity = Math.Max(lightmaps.Capacity, lmArray.Length);
+            for (int i = 0; i < lmArray.Length; i++)
+            {
+                var entry = lmArray[i];
+                if (entry == null)
+                {
+                    lightmaps.Add(new Scene3DLightmapEntry(i, Scene3DAssetRef.Empty, Scene3DAssetRef.Empty, Scene3DAssetRef.Empty));
+                    continue;
+                }
+
+                lightmaps.Add(new Scene3DLightmapEntry(
+                    Index: i,
+                    ColorLightmap: ResolveOptional(lms.assetsFile, entry.m_Lightmap),
+                    DirLightmap: ResolveOptional(lms.assetsFile, entry.m_DirLightmap),
+                    ShadowMask: ResolveOptional(lms.assetsFile, entry.m_ShadowMask)));
+            }
+        }
+
+        environment = new Scene3DEnvironmentInfo
+        {
+            HasRenderSettings = rs != null,
+            SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
+            SunLight = rs != null ? ResolveOptional(rs.assetsFile, rs.m_Sun) : Scene3DAssetRef.Empty,
+            AmbientMode = rs?.m_AmbientMode ?? 0,
+            AmbientSkyColor = rs != null ? SanitizeColorRgb(rs.m_AmbientSkyColor, 0.212f) : new System.Numerics.Vector3(0.212f, 0.227f, 0.259f),
+            AmbientEquatorColor = rs != null ? SanitizeColorRgb(rs.m_AmbientEquatorColor, 0.114f) : new System.Numerics.Vector3(0.114f, 0.125f, 0.133f),
+            AmbientGroundColor = rs != null ? SanitizeColorRgb(rs.m_AmbientGroundColor, 0.047f) : new System.Numerics.Vector3(0.047f, 0.043f, 0.035f),
+            AmbientIntensity = rs != null && float.IsFinite(rs.m_AmbientIntensity) ? MathF.Max(0f, rs.m_AmbientIntensity) : 1f,
+            SubtractiveShadowColor = rs != null ? SanitizeColorRgb(rs.m_SubtractiveShadowColor, 0.42f) : new System.Numerics.Vector3(0.42f, 0.478f, 0.627f),
+            AmbientProbeSh = rs?.m_AmbientProbe is { IsValid: true } probe ? probe.ToArray() : null,
+            DefaultReflectionMode = rs?.m_DefaultReflectionMode ?? 0,
+            DefaultReflectionResolution = rs is { m_DefaultReflectionResolution: > 0 } ? rs.m_DefaultReflectionResolution : 128,
+            ReflectionIntensity = rs != null && float.IsFinite(rs.m_ReflectionIntensity) ? MathF.Max(0f, rs.m_ReflectionIntensity) : 1f,
+            ReflectionBounces = rs != null ? Math.Clamp(rs.m_ReflectionBounces, 1, 5) : 1,
+            CustomReflectionTexture = rs != null ? ResolveOptional(rs.assetsFile, rs.m_CustomReflection) : Scene3DAssetRef.Empty,
+            GeneratedSkyboxReflectionTexture = rs != null ? ResolveOptional(rs.assetsFile, rs.m_GeneratedSkyboxReflection) : Scene3DAssetRef.Empty,
+            FogEnabled = rs?.m_Fog ?? false,
+            FogMode = rs != null && rs.m_FogMode is >= 1 and <= 3 ? rs.m_FogMode : 3,
+            FogColor = rs != null ? SanitizeColorRgb(rs.m_FogColor, 0.5f) : new System.Numerics.Vector3(0.5f, 0.5f, 0.5f),
+            FogDensity = rs != null && float.IsFinite(rs.m_FogDensity) ? MathF.Max(0f, rs.m_FogDensity) : 0.01f,
+            LinearFogStart = rs != null && float.IsFinite(rs.m_LinearFogStart) ? rs.m_LinearFogStart : 0f,
+            LinearFogEnd = rs != null && float.IsFinite(rs.m_LinearFogEnd) ? rs.m_LinearFogEnd : 300f,
+            LightmapsMode = lms?.m_LightmapsMode ?? 0,
+            UseShadowmask = lms?.m_UseShadowmask ?? false,
+            LightProbesAsset = lms != null ? ResolveOptional(lms.assetsFile, lms.m_LightProbes) : Scene3DAssetRef.Empty
+        };
+    }
+
+    internal static Scene3DAssetRef ResolveDirectPPtrAssetRef(
+        SerializedFile? ownerSf,
+        int fileId,
+        long pathId)
+    {
+        if (ownerSf == null || pathId == 0)
+        {
+            return Scene3DAssetRef.Empty;
+        }
+
+        if (fileId == 0)
+        {
+            string normalizedOwner = NormalizeSceneFileName(ownerSf.fileName);
+            string uid = AssetHandle.BuildUniqueID(ownerSf, pathId);
+            return new Scene3DAssetRef(normalizedOwner, pathId, uid);
+        }
+
+        if (fileId > 0 && ownerSf.m_Externals != null && fileId - 1 < ownerSf.m_Externals.Count)
+        {
+            var ext = ownerSf.m_Externals[fileId - 1];
+            if (ext == null)
+            {
+                return Scene3DAssetRef.Empty;
+            }
+
+            var assetsManager = ownerSf.assetsManager;
+            var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(ext.fileName);
+            if (assetsManager != null
+                && !string.IsNullOrWhiteSpace(normalizedFileName)
+                && assetsManager.TryFindIndexedAssetByFileNameAndPathId(normalizedFileName, pathId, out _, out _, out var uid1, out var origin1))
+            {
+                string sf1 = !string.IsNullOrWhiteSpace(origin1.SerializedFileName) ? origin1.SerializedFileName : normalizedFileName;
+                return new Scene3DAssetRef(sf1, pathId, !string.IsNullOrWhiteSpace(uid1) ? uid1 : $"{sf1}#{pathId}");
+            }
+
+            var normalizedPathFileName = AssetIndexArena.NormalizeSerializedFileName(ext.pathName);
+            if (assetsManager != null
+                && !string.IsNullOrWhiteSpace(normalizedPathFileName)
+                && !string.Equals(normalizedPathFileName, normalizedFileName, StringComparison.OrdinalIgnoreCase)
+                && assetsManager.TryFindIndexedAssetByFileNameAndPathId(normalizedPathFileName, pathId, out _, out _, out var uid2, out var origin2))
+            {
+                string sf2 = !string.IsNullOrWhiteSpace(origin2.SerializedFileName) ? origin2.SerializedFileName : normalizedPathFileName;
+                return new Scene3DAssetRef(sf2, pathId, !string.IsNullOrWhiteSpace(uid2) ? uid2 : $"{sf2}#{pathId}");
+            }
+
+            // Also resolve against already-loaded SerializedFiles in memory (e.g., unit tests / eager loads)
+            var probePtr = new PPtr<AssetStudio.Object>(fileId, pathId, ownerSf);
+            if (probePtr.TryGetAssetsFile(out var resolvedSf) && resolvedSf != null)
+            {
+                string resolvedName = NormalizeSceneFileName(resolvedSf.fileName);
+                string uid = AssetHandle.BuildUniqueID(resolvedSf, pathId);
+                return new Scene3DAssetRef(resolvedName, pathId, uid);
+            }
+
+            string fallbackName = !string.IsNullOrWhiteSpace(normalizedFileName)
+                ? normalizedFileName
+                : normalizedPathFileName;
+            if (!string.IsNullOrWhiteSpace(fallbackName))
+            {
+                return new Scene3DAssetRef(fallbackName, pathId, $"{fallbackName}#{pathId}");
+            }
+        }
+
+        return Scene3DAssetRef.Empty;
+    }
+
+    internal static System.Numerics.Vector4 SanitizeLightmapScaleOffset(AssetStudio.Vector4 v)
+    {
+        float x = float.IsFinite(v.X) ? v.X : 1f;
+        float y = float.IsFinite(v.Y) ? v.Y : 1f;
+        float z = float.IsFinite(v.Z) ? v.Z : 0f;
+        float w = float.IsFinite(v.W) ? v.W : 0f;
+        return new System.Numerics.Vector4(x, y, z, w);
+    }
+
+    private static string NormalizeSceneFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return string.Empty;
+        }
+        var normalized = AssetIndexArena.NormalizeSerializedFileName(fileName);
+        return !string.IsNullOrWhiteSpace(normalized) ? normalized : fileName.Trim();
+    }
+
+    private static bool LightSourceFileMatches(string? lightFileName, string normalizedTargetFileName)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedTargetFileName))
+        {
+            return true;
+        }
+        string normalizedLightFile = NormalizeSceneFileName(lightFileName);
+        return string.Equals(normalizedLightFile, normalizedTargetFileName, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static int GetLightPriorityRank(Scene3DLightInfo light)
     {
+        if (light.IsEnabled && light.IsSun) return -1;
         if (light.IsEnabled && light.Kind == LightType.Directional) return 0;
         if (light.IsEnabled) return 1;
         if (light.Kind == LightType.Directional) return 2;
@@ -879,7 +1306,7 @@ public static class Scene3DSceneBuilder
 
     private static float ComputeDirectionalLightScore(Scene3DLightInfo light)
     {
-        var c = ClampColor(light.ColorRgb);
+        var c = ClampColor(light.EffectiveColorRgb);
         float luminance = 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
         return MathF.Max(0f, light.Intensity) * luminance;
     }
@@ -981,7 +1408,18 @@ public static class Scene3DSceneBuilder
         string title = !string.IsNullOrWhiteSpace(sceneTitle)
             ? sceneTitle!
             : (files.Count == 1 ? files[0].fileName : $"Scene ({files.Count} files)");
-        return BuildFromGameObjects(gameObjects, title);
+        return BuildFromGameObjectsCore(
+            gameObjects,
+            title,
+            meshResolver: null,
+            materialResolver: null,
+            colliderMeshResolver: null,
+            lodExclusions: null,
+            alreadyLinked: false,
+            cancellationToken: default,
+            progressCallback: null,
+            surfaceResolver: null,
+            explicitSceneFiles: files);
     }
 
     public static Scene3DPreviewSnapshot BuildFromRootGameObjects(
@@ -1208,6 +1646,9 @@ public static class Scene3DSceneBuilder
             Items = items,
             Layers = layers,
             SceneLights = layout.SceneLights ?? Array.Empty<Scene3DLightInfo>(),
+            Environment = layout.Environment,
+            Lightmaps = layout.Lightmaps ?? Array.Empty<Scene3DLightmapEntry>(),
+            ReflectionProbes = layout.ReflectionProbes ?? Array.Empty<Scene3DReflectionProbeInfo>(),
             BoundsMin = layout.BoundsMin,
             BoundsMax = layout.BoundsMax,
             FocusBoundsMin = layout.FocusBoundsMin,
@@ -1308,6 +1749,15 @@ public static class Scene3DSceneBuilder
             WorldMax = entry.WorldMax,
             Tint = entry.Tint,
             UvScaleOffset = entry.UvScaleOffset,
+            CastShadows = entry.CastShadows,
+            ReceiveShadows = entry.ReceiveShadows,
+            LightmapIndex = entry.LightmapIndex,
+            LightmapScaleOffset = entry.LightmapScaleOffset,
+            DynamicLightmapIndex = entry.DynamicLightmapIndex,
+            DynamicLightmapScaleOffset = entry.DynamicLightmapScaleOffset,
+            ReflectionProbeUsage = entry.ReflectionProbeUsage,
+            LightProbeUsage = entry.LightProbeUsage,
+            RenderingLayerMask = entry.RenderingLayerMask,
             GameObjectPathId = entry.GameObjectPathId,
             SourceFileName = entry.SourceFileName
         };
@@ -1453,6 +1903,9 @@ public static class Scene3DSceneBuilder
             Items = items,
             Layers = layers,
             SceneLights = layout.SceneLights ?? Array.Empty<Scene3DLightInfo>(),
+            Environment = layout.Environment,
+            Lightmaps = layout.Lightmaps ?? Array.Empty<Scene3DLightmapEntry>(),
+            ReflectionProbes = layout.ReflectionProbes ?? Array.Empty<Scene3DReflectionProbeInfo>(),
             BoundsMin = layout.BoundsMin,
             BoundsMax = layout.BoundsMax,
             FocusBoundsMin = layout.FocusBoundsMin,
@@ -1474,7 +1927,8 @@ public static class Scene3DSceneBuilder
         bool alreadyLinked,
         CancellationToken cancellationToken,
         Action<int, int, string>? progressCallback,
-        Func<Renderer, Mesh, int, Scene3DResolvedSurface?>? surfaceResolver)
+        Func<Renderer, Mesh, int, Scene3DResolvedSurface?>? surfaceResolver,
+        IEnumerable<SerializedFile>? explicitSceneFiles = null)
     {
         ArgumentNullException.ThrowIfNull(gameObjects);
         var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
@@ -1489,7 +1943,16 @@ public static class Scene3DSceneBuilder
         var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(128, ReferenceEqualityComparer.Instance);
         var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
         var layerCounts = new int[32];
-        var collectedLights = new List<Scene3DLightInfo>(16);
+        var collectedLights = new List<Scene3DLightInfo>(32);
+        var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
+        var seenSceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        if (explicitSceneFiles != null)
+        {
+            foreach (var sf in explicitSceneFiles)
+            {
+                if (sf != null) seenSceneFiles.Add(sf);
+            }
+        }
 
         int secondaryTextureCount = 0;
 
@@ -1550,6 +2013,10 @@ public static class Scene3DSceneBuilder
 
             var go = gameObjects[goIdx];
             if (go == null) continue;
+            if (go.assetsFile != null)
+            {
+                seenSceneFiles.Add(go.assetsFile);
+            }
             if (!alreadyLinked)
             {
                 SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
@@ -1579,9 +2046,10 @@ public static class Scene3DSceneBuilder
                 }
             }
 
-            // Detect colliders and lights only if needed; skip GameObjects with neither renderer, meshFilter, collider, nor light.
+            // Detect colliders, lights, and reflection probes only if needed; skip GameObjects with none of them.
             List<Component>? colliders = null;
             List<Light>? lights = null;
+            List<ReflectionProbe>? probes = null;
             if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
@@ -1597,10 +2065,15 @@ public static class Scene3DSceneBuilder
                         lights ??= new List<Light>(1);
                         lights.Add(lightComp);
                     }
+                    else if (comp is ReflectionProbe probeComp)
+                    {
+                        probes ??= new List<ReflectionProbe>(1);
+                        probes.Add(probeComp);
+                    }
                 }
             }
 
-            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null)
+            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null && probes == null)
             {
                 continue;
             }
@@ -1623,6 +2096,14 @@ public static class Scene3DSceneBuilder
                 }
             }
 
+            if (probes != null)
+            {
+                for (int pi = 0; pi < probes.Count; pi++)
+                {
+                    collectedProbes.Add(ExtractReflectionProbeInfo(probes[pi], go.m_Name, world, effectiveActive, ResolveDirectPPtrAssetRef));
+                }
+            }
+
             if (renderer != null)
             {
                 // Skip non-LOD0 renderers (same LODGroup filter as SceneGlbExporter)
@@ -1632,12 +2113,11 @@ public static class Scene3DSceneBuilder
                     goto CollectColliders;
                 }
 
-                // Skip shadow-only renderers (ShadowCastingMode.ShadowsOnly == 3)
-                if (renderer.m_CastShadows == 3)
-                {
-                    skippedAuxCount++;
-                    goto CollectColliders;
-                }
+                bool isShadowsOnly = renderer.m_CastShadows == Renderer.ShadowCastingModeShadowsOnly;
+                int lightmapIdx = renderer.m_LightmapIndex == 0xFFFF ? -1 : renderer.m_LightmapIndex;
+                int dynamicLightmapIdx = renderer.m_LightmapIndexDynamic == 0xFFFF ? -1 : renderer.m_LightmapIndexDynamic;
+                var lightmapSt = SanitizeLightmapScaleOffset(renderer.m_LightmapTilingOffset);
+                var dynamicLightmapSt = SanitizeLightmapScaleOffset(renderer.m_LightmapTilingOffsetDynamic);
 
                 Mesh? resolvedMesh = meshResolver?.Invoke(renderer);
                 if (resolvedMesh == null)
@@ -1742,8 +2222,8 @@ public static class Scene3DSceneBuilder
                             surface = BuildDefaultSurfaceFromMaterial(fallbackMat, materialColorCache);
                         }
 
-                        bool isAuxiliary = !renderer.m_Enabled || IsLikelyAuxiliaryHelper(go.m_Name, path, surface.MaterialName);
-                        if (isAuxiliary)
+                        bool isAuxiliary = !renderer.m_Enabled || (!isShadowsOnly && IsLikelyAuxiliaryHelper(go.m_Name, path, surface.MaterialName));
+                        if (isAuxiliary || isShadowsOnly)
                         {
                             if (!rendererCounted) skippedAuxCount++;
                         }
@@ -1805,10 +2285,22 @@ public static class Scene3DSceneBuilder
                             WorldMax = wMax,
                             Tint = tint,
                             UvScaleOffset = surface.UvScaleOffset,
+                            CastShadows = renderer.m_CastShadows,
+                            ReceiveShadows = renderer.m_ReceiveShadows,
+                            LightmapIndex = lightmapIdx,
+                            LightmapScaleOffset = lightmapSt,
+                            DynamicLightmapIndex = dynamicLightmapIdx,
+                            DynamicLightmapScaleOffset = dynamicLightmapSt,
+                            ReflectionProbeUsage = renderer.m_ReflectionProbeUsage,
+                            LightProbeUsage = renderer.m_LightProbeUsage,
+                            RenderingLayerMask = renderer.m_RenderingLayerMask,
                             GameObjectPathId = go.m_PathID,
                             SourceFileName = sourceFile
                         });
-                        ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                        if (!isShadowsOnly)
+                        {
+                            ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                        }
                         layerCounts[layer]++;
                         rendererCount++;
                         rendererCounted = true;
@@ -1943,6 +2435,12 @@ public static class Scene3DSceneBuilder
             }
         }
 
+        ExtractSceneEnvironmentAndLightmaps(
+            seenSceneFiles,
+            ResolveDirectPPtrAssetRef,
+            out var environment,
+            out var lightmaps);
+
         return new Scene3DPreviewSnapshot
         {
             SceneTitle = string.IsNullOrWhiteSpace(sceneTitle) ? "Scene 3D Preview" : sceneTitle!,
@@ -1951,7 +2449,10 @@ public static class Scene3DSceneBuilder
             DirectTexturesByIndex = directTexturesByIndex.Count > 0 ? directTexturesByIndex : null,
             Items = items,
             Layers = layers,
-            SceneLights = FinalizeSceneLights(collectedLights),
+            SceneLights = FinalizeSceneLights(collectedLights, MaxSceneLights, environment?.SunLight),
+            Environment = environment,
+            Lightmaps = lightmaps,
+            ReflectionProbes = collectedProbes,
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,
@@ -2041,6 +2542,7 @@ public static class Scene3DSceneBuilder
 
     public static bool PassesFilter(Scene3DRenderItem item, Scene3DFilterOptions filters)
     {
+        if (item.IsShadowsOnly) return false;
         if (!item.IsActive && !filters.ShowInactiveObjects) return false;
         if (item.IsCollider)
         {
@@ -2060,6 +2562,18 @@ public static class Scene3DSceneBuilder
         return true;
     }
 
+    public static bool PassesShadowCasterFilter(Scene3DRenderItem item, Scene3DFilterOptions filters)
+    {
+        if (item.IsCollider || item.CastShadows == Renderer.ShadowCastingModeOff) return false;
+        if (!filters.ShowRenderers) return false;
+        if (!item.IsActive && !filters.ShowInactiveObjects) return false;
+        if (filters.VisibleLayers != null && !filters.VisibleLayers.Contains(item.Layer))
+        {
+            return false;
+        }
+        return true;
+    }
+
     internal static void ComputeRobustFocusBounds(
         List<Scene3DRenderItem> items,
         System.Numerics.Vector3 fallbackMin,
@@ -2067,10 +2581,10 @@ public static class Scene3DSceneBuilder
         out System.Numerics.Vector3 focusMin,
         out System.Numerics.Vector3 focusMax)
     {
-        var candidates = items.Where(static i => !i.IsCollider && i.IsActive).ToList();
+        var candidates = items.Where(static i => !i.IsCollider && !i.IsShadowsOnly && i.IsActive).ToList();
         if (candidates.Count == 0)
         {
-            candidates = items.Where(static i => !i.IsCollider).ToList();
+            candidates = items.Where(static i => !i.IsCollider && !i.IsShadowsOnly).ToList();
         }
         if (candidates.Count == 0)
         {
@@ -3068,7 +3582,7 @@ public static class Scene3DRayPicker
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i];
-            if (item == null) continue;
+            if (item == null || item.IsShadowsOnly) continue;
             if (visibilityFilter != null && !visibilityFilter(item)) continue;
 
             var world = item.WorldMatrix;

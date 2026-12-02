@@ -2965,6 +2965,10 @@ namespace AssetStudio
                     return new GameObject(objectReader);
                 case ClassIDType.Light:
                     return new Light(objectReader);
+                case ClassIDType.LightmapSettings:
+                    return new LightmapSettings(objectReader);
+                case ClassIDType.LightProbes:
+                    return new LightProbes(objectReader);
                 case ClassIDType.LODGroup:
                     return new LODGroup(objectReader);
                 case ClassIDType.Material:
@@ -2985,6 +2989,10 @@ namespace AssetStudio
                     return new PlayerSettings(objectReader);
                 case ClassIDType.RectTransform:
                     return new RectTransform(objectReader);
+                case ClassIDType.ReflectionProbe:
+                    return new ReflectionProbe(objectReader);
+                case ClassIDType.RenderSettings:
+                    return new RenderSettings(objectReader);
                 case ClassIDType.Shader:
                     return new Shader(objectReader);
                 case ClassIDType.SkinnedMeshRenderer:
@@ -3005,8 +3013,7 @@ namespace AssetStudio
                     return new Texture2D(objectReader);
                 case ClassIDType.Texture2DArray:
                     return new Texture2DArray(objectReader);
-                case ClassIDType.Cubemap when objectReader.m_Version == SerializedFileFormatVersion.SharedTypeTrees ||
-                    objectReader.version is [5, 3, ..] or [2019, 3, ..]:
+                case ClassIDType.Cubemap:
                     return new Cubemap(objectReader);
                 case ClassIDType.Transform:
                     return new Transform(objectReader);

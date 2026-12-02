@@ -1739,6 +1739,77 @@ namespace AssetStudio
                 target.m_Enabled = enabled;
             }
 
+            if (TryExtractByte(dict, "m_CastShadows", out var castShadows))
+            {
+                target.m_CastShadows = castShadows;
+            }
+            else if (TryExtractBoolean(dict, "m_CastShadows", out var castShadowsBool))
+            {
+                target.m_CastShadows = castShadowsBool ? Renderer.ShadowCastingModeOn : Renderer.ShadowCastingModeOff;
+            }
+
+            if (TryExtractByte(dict, "m_ReceiveShadows", out var receiveShadows))
+            {
+                target.m_ReceiveShadows = receiveShadows;
+            }
+            else if (TryExtractBoolean(dict, "m_ReceiveShadows", out var receiveShadowsBool))
+            {
+                target.m_ReceiveShadows = receiveShadowsBool ? (byte)1 : (byte)0;
+            }
+
+            if (TryExtractByte(dict, "m_StaticShadowCaster", out var staticShadowCaster))
+            {
+                target.m_StaticShadowCaster = staticShadowCaster;
+            }
+
+            if (TryExtractByte(dict, "m_LightProbeUsage", out var lightProbeUsage))
+            {
+                target.m_LightProbeUsage = lightProbeUsage;
+            }
+            else if (TryExtractBoolean(dict, "m_UseLightProbes", out var useLightProbes))
+            {
+                target.m_LightProbeUsage = useLightProbes ? (byte)1 : (byte)0;
+            }
+
+            if (TryExtractByte(dict, "m_ReflectionProbeUsage", out var reflectionProbeUsage))
+            {
+                target.m_ReflectionProbeUsage = reflectionProbeUsage;
+            }
+            else if (TryExtractInt32(dict, "m_ReflectionProbeUsage", out var reflectionProbeUsageInt))
+            {
+                target.m_ReflectionProbeUsage = (byte)Math.Clamp(reflectionProbeUsageInt, 0, 255);
+            }
+
+            if (TryExtractUInt16(dict, "m_LightmapIndex", out var lightmapIndex))
+            {
+                target.m_LightmapIndex = (target.version != null && target.version.Length > 0 && target.version[0] < 5 && lightmapIndex == 0xFF)
+                    ? (ushort)0xFFFF
+                    : lightmapIndex;
+            }
+
+            if (TryExtractUInt16(dict, "m_LightmapIndexDynamic", out var lightmapIndexDynamic))
+            {
+                target.m_LightmapIndexDynamic = lightmapIndexDynamic;
+            }
+
+            if (TryExtractVector4(dict, "m_LightmapTilingOffset", out var lmTilingOffset)
+                || TryExtractVector4(dict, "m_LightmapScaleOffset", out lmTilingOffset))
+            {
+                target.m_LightmapTilingOffset = lmTilingOffset;
+            }
+
+            if (TryExtractVector4(dict, "m_LightmapTilingOffsetDynamic", out var lmTilingOffsetDyn)
+                || TryExtractVector4(dict, "m_LightmapScaleOffsetDynamic", out lmTilingOffsetDyn))
+            {
+                target.m_LightmapTilingOffsetDynamic = lmTilingOffsetDyn;
+            }
+
+            if (TryExtractPPtr<Transform>(dict, "m_ProbeAnchor", target.assetsFile, out var probeAnchor)
+                || TryExtractPPtr<Transform>(dict, "m_LightProbeAnchor", target.assetsFile, out probeAnchor))
+            {
+                target.m_ProbeAnchor = probeAnchor;
+            }
+
             target.m_Materials = TryExtractPPtrArray<Material>(dict, "m_Materials", target.assetsFile, out var materials)
                 ? materials
                 : Array.Empty<PPtr<Material>>();
@@ -2014,6 +2085,22 @@ namespace AssetStudio
             TryExtractSingle(vecDict, "y", out float y);
             TryExtractSingle(vecDict, "z", out float z);
             value = new Vector3(x, y, z);
+            return true;
+        }
+
+        internal static bool TryExtractVector4(IDictionary dict, string key, out Vector4 value)
+        {
+            value = Vector4.Zero;
+            if (!dict.Contains(key) || dict[key] is not IDictionary vecDict)
+            {
+                return false;
+            }
+
+            TryExtractSingle(vecDict, "x", out float x);
+            TryExtractSingle(vecDict, "y", out float y);
+            TryExtractSingle(vecDict, "z", out float z);
+            TryExtractSingle(vecDict, "w", out float w);
+            value = new Vector4(x, y, z, w);
             return true;
         }
 

@@ -64,6 +64,84 @@ public enum Scene3DDisplayMode
     ShadingHeatmap = 4
 }
 
+public readonly record struct Scene3DAssetRef(
+    string SourceFileName,
+    long PathId,
+    string AssetUniqueId = "")
+{
+    public static readonly Scene3DAssetRef Empty = new(string.Empty, 0L, string.Empty);
+
+    public bool IsValid => !string.IsNullOrWhiteSpace(SourceFileName) && PathId != 0;
+
+    public string EffectiveUniqueId => !string.IsNullOrWhiteSpace(AssetUniqueId)
+        ? AssetUniqueId
+        : (IsValid ? $"{SourceFileName}#{PathId}" : string.Empty);
+}
+
+public sealed class Scene3DEnvironmentInfo
+{
+    public bool HasRenderSettings { get; init; }
+    public Scene3DAssetRef SkyboxMaterial { get; init; }
+    public Scene3DAssetRef SunLight { get; init; }
+
+    public int AmbientMode { get; init; } // 0=Skybox, 1=Trilight, 3=Flat, 4=Custom
+    public System.Numerics.Vector3 AmbientSkyColor { get; init; } = new(0.212f, 0.227f, 0.259f);
+    public System.Numerics.Vector3 AmbientEquatorColor { get; init; } = new(0.114f, 0.125f, 0.133f);
+    public System.Numerics.Vector3 AmbientGroundColor { get; init; } = new(0.047f, 0.043f, 0.035f);
+    public float AmbientIntensity { get; init; } = 1f;
+    public System.Numerics.Vector3 SubtractiveShadowColor { get; init; } = new(0.42f, 0.478f, 0.627f);
+    /// <summary>
+    /// Optional 27-float L2 Spherical Harmonics probe in native Unity LH SH basis
+    /// (<c>sh[0..8]</c> R, <c>sh[9..17]</c> G, <c>sh[18..26]</c> B).
+    /// </summary>
+    public float[]? AmbientProbeSh { get; init; }
+
+    public int DefaultReflectionMode { get; init; } // 0=Skybox, 1=Custom
+    public int DefaultReflectionResolution { get; init; } = 128;
+    public float ReflectionIntensity { get; init; } = 1f;
+    public int ReflectionBounces { get; init; } = 1;
+    public Scene3DAssetRef CustomReflectionTexture { get; init; }
+    public Scene3DAssetRef GeneratedSkyboxReflectionTexture { get; init; }
+
+    public bool FogEnabled { get; init; }
+    public int FogMode { get; init; } = 3; // 1=Linear, 2=Exp, 3=Exp2
+    public System.Numerics.Vector3 FogColor { get; init; } = new(0.5f, 0.5f, 0.5f);
+    public float FogDensity { get; init; } = 0.01f;
+    public float LinearFogStart { get; init; }
+    public float LinearFogEnd { get; init; } = 300f;
+
+    public int LightmapsMode { get; init; }
+    public bool UseShadowmask { get; init; }
+    public Scene3DAssetRef LightProbesAsset { get; init; }
+}
+
+public sealed record Scene3DLightmapEntry(
+    int Index,
+    Scene3DAssetRef ColorLightmap,
+    Scene3DAssetRef DirLightmap,
+    Scene3DAssetRef ShadowMask);
+
+public sealed record Scene3DReflectionProbeInfo(
+    string Name,
+    System.Numerics.Vector3 WorldPositionRH,
+    System.Numerics.Vector3 BoxSize,
+    System.Numerics.Vector3 BoxOffsetRH,
+    float Intensity,
+    float BlendDistance,
+    bool BoxProjection,
+    int Importance,
+    bool IsHdr,
+    int Mode,
+    bool IsEnabled,
+    Scene3DAssetRef BakedTexture,
+    Scene3DAssetRef CustomBakedTexture)
+{
+    public Scene3DAssetRef EffectiveTexture =>
+        Mode == 2 && CustomBakedTexture.IsValid
+            ? CustomBakedTexture
+            : (BakedTexture.IsValid ? BakedTexture : CustomBakedTexture);
+}
+
 public sealed record Scene3DLightInfo(
     string Name,
     LightType Kind,
@@ -71,7 +149,76 @@ public sealed record Scene3DLightInfo(
     System.Numerics.Vector3 ColorRgb,
     float Intensity,
     float Range,
-    bool IsEnabled);
+    bool IsEnabled,
+    System.Numerics.Vector3 DirectionRH = default,
+    float SpotAngle = 30f,
+    float InnerSpotAngle = 0f,
+    int ShadowType = 0,
+    float ShadowStrength = 1f,
+    float ShadowBias = 0.05f,
+    float ShadowNormalBias = 0.4f,
+    float ShadowNearPlane = 0.2f,
+    int ShadowResolution = -1,
+    bool UseColorTemperature = false,
+    float ColorTemperature = 6570f,
+    int Lightmapping = 4,
+    float BounceIntensity = 1f,
+    uint RenderingLayerMask = uint.MaxValue,
+    string SourceFileName = "",
+    long LightPathId = 0,
+    bool IsSun = false)
+{
+    public System.Numerics.Vector3 EffectiveDirectionRH
+    {
+        get
+        {
+            if (DirectionRH.LengthSquared() > 1e-8f)
+            {
+                return System.Numerics.Vector3.Normalize(DirectionRH);
+            }
+            if (Kind == LightType.Directional && DirectionOrPositionRH.LengthSquared() > 1e-8f)
+            {
+                return System.Numerics.Vector3.Normalize(DirectionOrPositionRH);
+            }
+            return System.Numerics.Vector3.UnitZ;
+        }
+    }
+
+    public System.Numerics.Vector3 EffectiveColorRgb
+    {
+        get
+        {
+            var baseColor = new System.Numerics.Vector3(
+                float.IsFinite(ColorRgb.X) ? Math.Clamp(ColorRgb.X, 0f, 4f) : 1f,
+                float.IsFinite(ColorRgb.Y) ? Math.Clamp(ColorRgb.Y, 0f, 4f) : 1f,
+                float.IsFinite(ColorRgb.Z) ? Math.Clamp(ColorRgb.Z, 0f, 4f) : 1f);
+            return UseColorTemperature
+                ? baseColor * CorrelatedColorTemperatureToRgb(ColorTemperature)
+                : baseColor;
+        }
+    }
+
+    public static System.Numerics.Vector3 CorrelatedColorTemperatureToRgb(float kelvin)
+    {
+        float t = float.IsFinite(kelvin) ? Math.Clamp(kelvin, 1000f, 40000f) / 100f : 65.7f;
+        float r, g, b;
+        if (t <= 66f)
+        {
+            r = 1f;
+            g = Math.Clamp((99.4708025861f * MathF.Log(MathF.Max(t, 1f)) - 161.1195681661f) / 255f, 0f, 1f);
+            b = t <= 19f
+                ? 0f
+                : Math.Clamp((138.5177312231f * MathF.Log(t - 10f) - 305.0447927307f) / 255f, 0f, 1f);
+        }
+        else
+        {
+            r = Math.Clamp((329.698727446f * MathF.Pow(t - 60f, -0.1332047592f)) / 255f, 0f, 1f);
+            g = Math.Clamp((288.1221695283f * MathF.Pow(t - 60f, -0.0755148492f)) / 255f, 0f, 1f);
+            b = 1f;
+        }
+        return new System.Numerics.Vector3(r, g, b);
+    }
+}
 
 public sealed record Scene3DEffectiveLighting(
     System.Numerics.Vector3 KeyLightDirection,
@@ -80,7 +227,13 @@ public sealed record Scene3DEffectiveLighting(
     System.Numerics.Vector3 FillLightColor,
     System.Numerics.Vector3 AmbientColor,
     bool UsingSceneLights,
-    string SummaryText);
+    string SummaryText)
+{
+    public IReadOnlyList<Scene3DLightInfo> AdditionalLights { get; init; } = Array.Empty<Scene3DLightInfo>();
+    public Scene3DLightInfo? MainLightInfo { get; init; }
+    public Scene3DEnvironmentInfo? Environment { get; init; }
+    public bool UseSceneLights { get; init; }
+}
 
 public sealed record Scene3DTextureRef(
     int TextureIndex,
@@ -157,6 +310,16 @@ public sealed class Scene3DRenderItem
     public System.Numerics.Vector3 WorldMax { get; init; }
     public System.Numerics.Vector4 Tint { get; init; } = new(0.80f, 0.82f, 0.86f, 1.0f);
     public System.Numerics.Vector4 UvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public byte CastShadows { get; init; } = Renderer.ShadowCastingModeOn;
+    public byte ReceiveShadows { get; init; } = 1;
+    public int LightmapIndex { get; init; } = -1;
+    public System.Numerics.Vector4 LightmapScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public int DynamicLightmapIndex { get; init; } = -1;
+    public System.Numerics.Vector4 DynamicLightmapScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+    public byte ReflectionProbeUsage { get; init; } = 1;
+    public byte LightProbeUsage { get; init; } = 1;
+    public uint RenderingLayerMask { get; init; } = 1;
+    public bool IsShadowsOnly => CastShadows == Renderer.ShadowCastingModeShadowsOnly;
     public long GameObjectPathId { get; init; }
     public string SourceFileName { get; init; } = string.Empty;
 }
@@ -184,6 +347,9 @@ public sealed class Scene3DPreviewSnapshot
     public IReadOnlyList<Scene3DRenderItem> Items { get; init; } = Array.Empty<Scene3DRenderItem>();
     public IReadOnlyList<SceneLayerSummary> Layers { get; init; } = Array.Empty<SceneLayerSummary>();
     public IReadOnlyList<Scene3DLightInfo> SceneLights { get; init; } = Array.Empty<Scene3DLightInfo>();
+    public Scene3DEnvironmentInfo? Environment { get; init; }
+    public IReadOnlyList<Scene3DLightmapEntry> Lightmaps { get; init; } = Array.Empty<Scene3DLightmapEntry>();
+    public IReadOnlyList<Scene3DReflectionProbeInfo> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeInfo>();
     public System.Numerics.Vector3 BoundsMin { get; init; }
     public System.Numerics.Vector3 BoundsMax { get; init; }
     /// <summary>

@@ -77,6 +77,15 @@ namespace AssetStudio.Indexing
         public System.Numerics.Vector3 WorldMax { get; init; }
         public System.Numerics.Vector4 Tint { get; init; }
         public System.Numerics.Vector4 UvScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+        public byte CastShadows { get; init; } = Renderer.ShadowCastingModeOn;
+        public byte ReceiveShadows { get; init; } = 1;
+        public int LightmapIndex { get; init; } = -1;
+        public System.Numerics.Vector4 LightmapScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+        public int DynamicLightmapIndex { get; init; } = -1;
+        public System.Numerics.Vector4 DynamicLightmapScaleOffset { get; init; } = new(1f, 1f, 0f, 0f);
+        public byte ReflectionProbeUsage { get; init; } = 1;
+        public byte LightProbeUsage { get; init; } = 1;
+        public uint RenderingLayerMask { get; init; } = 1;
         public long GameObjectPathId { get; init; }
         public string SourceFileName { get; init; } = string.Empty;
     }
@@ -95,12 +104,15 @@ namespace AssetStudio.Indexing
         public IReadOnlyList<CachedScene3DTextureEntry> UniqueTextures { get; init; } = Array.Empty<CachedScene3DTextureEntry>();
         public IReadOnlyList<CachedScene3DInstanceEntry> Items { get; init; } = Array.Empty<CachedScene3DInstanceEntry>();
         public IReadOnlyList<Scene3DLightInfo> SceneLights { get; init; } = Array.Empty<Scene3DLightInfo>();
+        public Scene3DEnvironmentInfo? Environment { get; init; }
+        public IReadOnlyList<Scene3DLightmapEntry> Lightmaps { get; init; } = Array.Empty<Scene3DLightmapEntry>();
+        public IReadOnlyList<Scene3DReflectionProbeInfo> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeInfo>();
     }
 
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 6;
+        internal const int Scene3DLayoutCacheFormatVersion = 7;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -687,6 +699,36 @@ namespace AssetStudio.Indexing
                 InternShaderName(item.ShaderName);
             }
 
+            var preLights = snapshot.SceneLights ?? Array.Empty<Scene3DLightInfo>();
+            for (int i = 0; i < preLights.Count; i++)
+            {
+                InternFileName(preLights[i].SourceFileName);
+            }
+
+            if (snapshot.Environment is { } preEnv)
+            {
+                InternFileName(preEnv.SkyboxMaterial.SourceFileName);
+                InternFileName(preEnv.SunLight.SourceFileName);
+                InternFileName(preEnv.CustomReflectionTexture.SourceFileName);
+                InternFileName(preEnv.GeneratedSkyboxReflectionTexture.SourceFileName);
+                InternFileName(preEnv.LightProbesAsset.SourceFileName);
+            }
+
+            var preLightmaps = snapshot.Lightmaps ?? Array.Empty<Scene3DLightmapEntry>();
+            for (int i = 0; i < preLightmaps.Count; i++)
+            {
+                InternFileName(preLightmaps[i].ColorLightmap.SourceFileName);
+                InternFileName(preLightmaps[i].DirLightmap.SourceFileName);
+                InternFileName(preLightmaps[i].ShadowMask.SourceFileName);
+            }
+
+            var preProbes = snapshot.ReflectionProbes ?? Array.Empty<Scene3DReflectionProbeInfo>();
+            for (int i = 0; i < preProbes.Count; i++)
+            {
+                InternFileName(preProbes[i].BakedTexture.SourceFileName);
+                InternFileName(preProbes[i].CustomBakedTexture.SourceFileName);
+            }
+
             using var ms = new MemoryStream(Math.Max(1024, snapshot.Items.Count * 192 + snapshot.UniqueMeshes.Count * 64));
             using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
@@ -823,6 +865,15 @@ namespace AssetStudio.Indexing
                     bw.Write(InternShaderName(item.ShaderName));
                     bw.Write(InternFileName(item.MaterialSourceFileName));
                     bw.Write(item.MaterialPathId);
+                    bw.Write(item.CastShadows);
+                    bw.Write(item.ReceiveShadows);
+                    bw.Write(item.LightmapIndex);
+                    WriteVec4(bw, item.LightmapScaleOffset);
+                    bw.Write(item.DynamicLightmapIndex);
+                    WriteVec4(bw, item.DynamicLightmapScaleOffset);
+                    bw.Write(item.ReflectionProbeUsage);
+                    bw.Write(item.LightProbeUsage);
+                    bw.Write(item.RenderingLayerMask);
                 }
 
                 var lights = snapshot.SceneLights ?? Array.Empty<Scene3DLightInfo>();
@@ -837,6 +888,103 @@ namespace AssetStudio.Indexing
                     bw.Write(l.Intensity);
                     bw.Write(l.Range);
                     bw.Write(l.IsEnabled);
+                    WriteVec3(bw, l.DirectionRH);
+                    bw.Write(l.SpotAngle);
+                    bw.Write(l.InnerSpotAngle);
+                    bw.Write(l.ShadowType);
+                    bw.Write(l.ShadowStrength);
+                    bw.Write(l.ShadowBias);
+                    bw.Write(l.ShadowNormalBias);
+                    bw.Write(l.ShadowNearPlane);
+                    bw.Write(l.ShadowResolution);
+                    bw.Write(l.UseColorTemperature);
+                    bw.Write(l.ColorTemperature);
+                    bw.Write(l.Lightmapping);
+                    bw.Write(l.BounceIntensity);
+                    bw.Write(l.RenderingLayerMask);
+                    bw.Write(InternFileName(l.SourceFileName));
+                    bw.Write(l.LightPathId);
+                    bw.Write(l.IsSun);
+                }
+
+                // Environment (optional)
+                var env = snapshot.Environment;
+                if (env == null)
+                {
+                    bw.Write((byte)0);
+                }
+                else
+                {
+                    bw.Write((byte)1);
+                    bw.Write(env.HasRenderSettings);
+                    WriteAssetRef(bw, env.SkyboxMaterial, InternFileName);
+                    WriteAssetRef(bw, env.SunLight, InternFileName);
+                    bw.Write(env.AmbientMode);
+                    WriteVec3(bw, env.AmbientSkyColor);
+                    WriteVec3(bw, env.AmbientEquatorColor);
+                    WriteVec3(bw, env.AmbientGroundColor);
+                    bw.Write(env.AmbientIntensity);
+                    WriteVec3(bw, env.SubtractiveShadowColor);
+                    if (env.AmbientProbeSh is { Length: >= SphericalHarmonicsL2.CoefficientCount } sh)
+                    {
+                        bw.Write((byte)1);
+                        for (int s = 0; s < SphericalHarmonicsL2.CoefficientCount; s++)
+                        {
+                            bw.Write(sh[s]);
+                        }
+                    }
+                    else
+                    {
+                        bw.Write((byte)0);
+                    }
+                    bw.Write(env.DefaultReflectionMode);
+                    bw.Write(env.DefaultReflectionResolution);
+                    bw.Write(env.ReflectionIntensity);
+                    bw.Write(env.ReflectionBounces);
+                    WriteAssetRef(bw, env.CustomReflectionTexture, InternFileName);
+                    WriteAssetRef(bw, env.GeneratedSkyboxReflectionTexture, InternFileName);
+                    bw.Write(env.FogEnabled);
+                    bw.Write(env.FogMode);
+                    WriteVec3(bw, env.FogColor);
+                    bw.Write(env.FogDensity);
+                    bw.Write(env.LinearFogStart);
+                    bw.Write(env.LinearFogEnd);
+                    bw.Write(env.LightmapsMode);
+                    bw.Write(env.UseShadowmask);
+                    WriteAssetRef(bw, env.LightProbesAsset, InternFileName);
+                }
+
+                // Lightmaps
+                var lightmaps = snapshot.Lightmaps ?? Array.Empty<Scene3DLightmapEntry>();
+                bw.Write(lightmaps.Count);
+                for (int i = 0; i < lightmaps.Count; i++)
+                {
+                    var lm = lightmaps[i];
+                    bw.Write(lm.Index);
+                    WriteAssetRef(bw, lm.ColorLightmap, InternFileName);
+                    WriteAssetRef(bw, lm.DirLightmap, InternFileName);
+                    WriteAssetRef(bw, lm.ShadowMask, InternFileName);
+                }
+
+                // ReflectionProbes
+                var probes = snapshot.ReflectionProbes ?? Array.Empty<Scene3DReflectionProbeInfo>();
+                bw.Write(probes.Count);
+                for (int i = 0; i < probes.Count; i++)
+                {
+                    var rp = probes[i];
+                    bw.Write(rp.Name ?? string.Empty);
+                    WriteVec3(bw, rp.WorldPositionRH);
+                    WriteVec3(bw, rp.BoxSize);
+                    WriteVec3(bw, rp.BoxOffsetRH);
+                    bw.Write(rp.Intensity);
+                    bw.Write(rp.BlendDistance);
+                    bw.Write(rp.BoxProjection);
+                    bw.Write(rp.Importance);
+                    bw.Write(rp.IsHdr);
+                    bw.Write(rp.Mode);
+                    bw.Write(rp.IsEnabled);
+                    WriteAssetRef(bw, rp.BakedTexture, InternFileName);
+                    WriteAssetRef(bw, rp.CustomBakedTexture, InternFileName);
                 }
             }
 
@@ -1022,6 +1170,15 @@ namespace AssetStudio.Indexing
                 short shaderNameIdx = br.ReadInt16();
                 short matSfIdx = br.ReadInt16();
                 long matPathId = br.ReadInt64();
+                byte castShadows = br.ReadByte();
+                byte receiveShadows = br.ReadByte();
+                int lightmapIndex = br.ReadInt32();
+                var lightmapScaleOffset = ReadVec4(br);
+                int dynamicLightmapIndex = br.ReadInt32();
+                var dynamicLightmapScaleOffset = ReadVec4(br);
+                byte reflectionProbeUsage = br.ReadByte();
+                byte lightProbeUsage = br.ReadByte();
+                uint renderingLayerMask = br.ReadUInt32();
 
                 items.Add(new CachedScene3DInstanceEntry
                 {
@@ -1058,6 +1215,15 @@ namespace AssetStudio.Indexing
                     WorldMax = worldMax,
                     Tint = tint,
                     UvScaleOffset = uvScaleOffset,
+                    CastShadows = castShadows,
+                    ReceiveShadows = receiveShadows,
+                    LightmapIndex = lightmapIndex,
+                    LightmapScaleOffset = lightmapScaleOffset,
+                    DynamicLightmapIndex = dynamicLightmapIndex,
+                    DynamicLightmapScaleOffset = dynamicLightmapScaleOffset,
+                    ReflectionProbeUsage = reflectionProbeUsage,
+                    LightProbeUsage = lightProbeUsage,
+                    RenderingLayerMask = renderingLayerMask,
                     GameObjectPathId = goPathId,
                     SourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty
                 });
@@ -1078,7 +1244,161 @@ namespace AssetStudio.Indexing
                     float intensity = br.ReadSingle();
                     float range = br.ReadSingle();
                     bool isEnabled = br.ReadBoolean();
-                    sceneLights.Add(new Scene3DLightInfo(lightName, kind, dirOrPos, colorRgb, intensity, range, isEnabled));
+                    var dirRh = ReadVec3(br);
+                    float spotAngle = br.ReadSingle();
+                    float innerSpotAngle = br.ReadSingle();
+                    int shadowType = br.ReadInt32();
+                    float shadowStrength = br.ReadSingle();
+                    float shadowBias = br.ReadSingle();
+                    float shadowNormalBias = br.ReadSingle();
+                    float shadowNearPlane = br.ReadSingle();
+                    int shadowResolution = br.ReadInt32();
+                    bool useColorTemp = br.ReadBoolean();
+                    float colorTemp = br.ReadSingle();
+                    int lightmapping = br.ReadInt32();
+                    float bounceIntensity = br.ReadSingle();
+                    uint lightRenderLayerMask = br.ReadUInt32();
+                    short lightSfIdx = br.ReadInt16();
+                    long lightPathId = br.ReadInt64();
+                    bool isSun = br.ReadBoolean();
+                    string lightSourceFile = (lightSfIdx >= 0 && lightSfIdx < fileNames.Length) ? fileNames[lightSfIdx] : string.Empty;
+
+                    sceneLights.Add(new Scene3DLightInfo(
+                        Name: lightName,
+                        Kind: kind,
+                        DirectionOrPositionRH: dirOrPos,
+                        ColorRgb: colorRgb,
+                        Intensity: intensity,
+                        Range: range,
+                        IsEnabled: isEnabled,
+                        DirectionRH: dirRh,
+                        SpotAngle: spotAngle,
+                        InnerSpotAngle: innerSpotAngle,
+                        ShadowType: shadowType,
+                        ShadowStrength: shadowStrength,
+                        ShadowBias: shadowBias,
+                        ShadowNormalBias: shadowNormalBias,
+                        ShadowNearPlane: shadowNearPlane,
+                        ShadowResolution: shadowResolution,
+                        UseColorTemperature: useColorTemp,
+                        ColorTemperature: colorTemp,
+                        Lightmapping: lightmapping,
+                        BounceIntensity: bounceIntensity,
+                        RenderingLayerMask: lightRenderLayerMask,
+                        SourceFileName: lightSourceFile,
+                        LightPathId: lightPathId,
+                        IsSun: isSun));
+                }
+            }
+
+            Scene3DEnvironmentInfo? environment = null;
+            byte hasEnv = br.ReadByte();
+            if (hasEnv != 0)
+            {
+                bool hasRenderSettings = br.ReadBoolean();
+                var skyboxMat = ReadAssetRef(br, fileNames);
+                var sunLight = ReadAssetRef(br, fileNames);
+                int ambientMode = br.ReadInt32();
+                var ambientSky = ReadVec3(br);
+                var ambientEquator = ReadVec3(br);
+                var ambientGround = ReadVec3(br);
+                float ambientIntensity = br.ReadSingle();
+                var subtractiveShadow = ReadVec3(br);
+                float[]? ambientProbeSh = null;
+                if (br.ReadByte() != 0)
+                {
+                    ambientProbeSh = new float[SphericalHarmonicsL2.CoefficientCount];
+                    for (int s = 0; s < SphericalHarmonicsL2.CoefficientCount; s++)
+                    {
+                        ambientProbeSh[s] = br.ReadSingle();
+                    }
+                }
+                int defaultReflMode = br.ReadInt32();
+                int defaultReflRes = br.ReadInt32();
+                float reflIntensity = br.ReadSingle();
+                int reflBounces = br.ReadInt32();
+                var customRefl = ReadAssetRef(br, fileNames);
+                var genSkyRefl = ReadAssetRef(br, fileNames);
+                bool fogEnabled = br.ReadBoolean();
+                int fogMode = br.ReadInt32();
+                var fogColor = ReadVec3(br);
+                float fogDensity = br.ReadSingle();
+                float linearFogStart = br.ReadSingle();
+                float linearFogEnd = br.ReadSingle();
+                int lightmapsMode = br.ReadInt32();
+                bool useShadowmask = br.ReadBoolean();
+                var lightProbesAsset = ReadAssetRef(br, fileNames);
+
+                environment = new Scene3DEnvironmentInfo
+                {
+                    HasRenderSettings = hasRenderSettings,
+                    SkyboxMaterial = skyboxMat,
+                    SunLight = sunLight,
+                    AmbientMode = ambientMode,
+                    AmbientSkyColor = ambientSky,
+                    AmbientEquatorColor = ambientEquator,
+                    AmbientGroundColor = ambientGround,
+                    AmbientIntensity = ambientIntensity,
+                    SubtractiveShadowColor = subtractiveShadow,
+                    AmbientProbeSh = ambientProbeSh,
+                    DefaultReflectionMode = defaultReflMode,
+                    DefaultReflectionResolution = defaultReflRes,
+                    ReflectionIntensity = reflIntensity,
+                    ReflectionBounces = reflBounces,
+                    CustomReflectionTexture = customRefl,
+                    GeneratedSkyboxReflectionTexture = genSkyRefl,
+                    FogEnabled = fogEnabled,
+                    FogMode = fogMode,
+                    FogColor = fogColor,
+                    FogDensity = fogDensity,
+                    LinearFogStart = linearFogStart,
+                    LinearFogEnd = linearFogEnd,
+                    LightmapsMode = lightmapsMode,
+                    UseShadowmask = useShadowmask,
+                    LightProbesAsset = lightProbesAsset
+                };
+            }
+
+            int lightmapCount = br.ReadInt32();
+            var lightmaps = lightmapCount > 0 && lightmapCount <= 4096
+                ? new List<Scene3DLightmapEntry>(lightmapCount)
+                : new List<Scene3DLightmapEntry>();
+            if (lightmapCount > 0 && lightmapCount <= 4096)
+            {
+                for (int i = 0; i < lightmapCount; i++)
+                {
+                    int idx = br.ReadInt32();
+                    var colorLm = ReadAssetRef(br, fileNames);
+                    var dirLm = ReadAssetRef(br, fileNames);
+                    var shadowMask = ReadAssetRef(br, fileNames);
+                    lightmaps.Add(new Scene3DLightmapEntry(idx, colorLm, dirLm, shadowMask));
+                }
+            }
+
+            int probeCount = br.ReadInt32();
+            var reflectionProbes = probeCount > 0 && probeCount <= 4096
+                ? new List<Scene3DReflectionProbeInfo>(probeCount)
+                : new List<Scene3DReflectionProbeInfo>();
+            if (probeCount > 0 && probeCount <= 4096)
+            {
+                for (int i = 0; i < probeCount; i++)
+                {
+                    string probeName = br.ReadString();
+                    var worldPos = ReadVec3(br);
+                    var boxSize = ReadVec3(br);
+                    var boxOffset = ReadVec3(br);
+                    float intensity = br.ReadSingle();
+                    float blendDist = br.ReadSingle();
+                    bool boxProj = br.ReadBoolean();
+                    int importance = br.ReadInt32();
+                    bool isHdr = br.ReadBoolean();
+                    int mode = br.ReadInt32();
+                    bool isEnabled = br.ReadBoolean();
+                    var bakedTex = ReadAssetRef(br, fileNames);
+                    var customBakedTex = ReadAssetRef(br, fileNames);
+                    reflectionProbes.Add(new Scene3DReflectionProbeInfo(
+                        probeName, worldPos, boxSize, boxOffset, intensity, blendDist,
+                        boxProj, importance, isHdr, mode, isEnabled, bakedTex, customBakedTex));
                 }
             }
 
@@ -1095,8 +1415,27 @@ namespace AssetStudio.Indexing
                 UniqueMeshes = uniqueMeshes,
                 UniqueTextures = uniqueTextures,
                 Items = items,
-                SceneLights = sceneLights
+                SceneLights = sceneLights,
+                Environment = environment,
+                Lightmaps = lightmaps,
+                ReflectionProbes = reflectionProbes
             };
+        }
+
+        private static void WriteAssetRef(BinaryWriter bw, Scene3DAssetRef assetRef, Func<string?, short> internFileName)
+        {
+            bw.Write(internFileName(assetRef.SourceFileName));
+            bw.Write(assetRef.PathId);
+            bw.Write(assetRef.AssetUniqueId ?? string.Empty);
+        }
+
+        private static Scene3DAssetRef ReadAssetRef(BinaryReader br, string[] fileNames)
+        {
+            short sfIdx = br.ReadInt16();
+            long pathId = br.ReadInt64();
+            string uniqueId = br.ReadString();
+            string sfName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty;
+            return new Scene3DAssetRef(sfName, pathId, uniqueId);
         }
 
         private static void WriteVec3(BinaryWriter bw, System.Numerics.Vector3 v)
