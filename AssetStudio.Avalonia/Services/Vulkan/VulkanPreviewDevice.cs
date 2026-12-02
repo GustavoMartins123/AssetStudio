@@ -320,7 +320,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             throw new ArgumentOutOfRangeException(nameof(desc), "Invalid texture dimensions.");
         }
 
-        ResolvedVkFormat fmt = ResolveTextureFormat(desc.Format, desc.Srgb);
+        PreviewTextureFormat effectiveFormat = desc.BgraOrder && desc.Format == PreviewTextureFormat.Rgba8Unorm
+            ? PreviewTextureFormat.Bgra8Unorm
+            : desc.Format;
+        ResolvedVkFormat fmt = ResolveTextureFormat(effectiveFormat, desc.Srgb);
         uint sampleBits = MapSampleCount(desc.SampleCount);
         uint imageType = desc.Dimension == ShaderPreviewTextureDimension.Texture3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         uint arrayLayers = desc.Dimension switch
@@ -717,14 +720,16 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
     {
-        uint addressMode = desc.WrapMode switch
-        {
-            0 => VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            1 => VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            2 => VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
-            3 => _caps.SupportsMirrorClampToEdge ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            _ => throw new InvalidDataException($"Invalid sampler wrap mode {desc.WrapMode}.")
-        };
+        uint addressMode = desc.BorderZero
+            ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+            : desc.WrapMode switch
+            {
+                0 => VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                1 => VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                2 => VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+                3 => _caps.SupportsMirrorClampToEdge ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                _ => throw new InvalidDataException($"Invalid sampler wrap mode {desc.WrapMode}.")
+            };
 
         bool useAniso = desc.Anisotropy > 1 && _caps.SupportsAnisotropy;
         (uint magFilter, uint minFilter, uint mipmapMode) = useAniso
@@ -750,7 +755,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             AnisotropyEnable = useAniso ? VK_TRUE : VK_FALSE,
             MaxAnisotropy = useAniso ? Math.Clamp(desc.Anisotropy, 1f, _caps.MaxAnisotropy) : 1f,
             CompareEnable = desc.Comparison ? VK_TRUE : VK_FALSE,
-            CompareOp = desc.Comparison ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_ALWAYS,
+            CompareOp = desc.Comparison ? MapCompareOp(desc.ComparisonFunc) : VK_COMPARE_OP_ALWAYS,
             MinLod = 0f,
             MaxLod = VK_LOD_CLAMP_NONE,
             BorderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
@@ -1018,7 +1023,13 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color)
+    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color) =>
+        ClearColorInternal(colorTarget, color, arraySlice: -1, mipLevel: 0, clearAllMips: true);
+
+    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel = 0) =>
+        ClearColorInternal(colorTarget, color, arraySlice, mipLevel, clearAllMips: false);
+
+    private void ClearColorInternal(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel, bool clearAllMips)
     {
         var tex = GetTexture(colorTarget);
         if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
@@ -1038,10 +1049,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         var range = new VkImageSubresourceRange
         {
             AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-            BaseMipLevel = 0,
-            LevelCount = (uint)tex.Desc.MipLevels,
-            BaseArrayLayer = 0,
-            LayerCount = tex.ArrayLayers
+            BaseMipLevel = clearAllMips ? 0u : checked((uint)mipLevel),
+            LevelCount = clearAllMips ? (uint)tex.Desc.MipLevels : 1u,
+            BaseArrayLayer = arraySlice >= 0 ? checked((uint)arraySlice) : 0u,
+            LayerCount = arraySlice >= 0 ? 1u : tex.ArrayLayers
         };
 
         nint cmd = _context.BeginOneShot();
@@ -1373,15 +1384,18 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         uint fbHeight = (uint)Math.Max(1, _activeRenderPass.ViewportHeight);
         uint fbLayers = uint.MaxValue;
 
+        bool useSubresourceView = _activeRenderPass.RenderTargetArraySlice >= 0 || _activeRenderPass.RenderTargetMipSlice > 0;
         for (int i = 0; i < colorCount; i++)
         {
             var tex = GetTexture(colorHandles[i]);
             colorTargets[i] = tex;
             colorFormats[i] = tex.Format.VkFormat;
             sampleBits = tex.SampleCountBits;
-            fbWidth = (uint)tex.Desc.Width;
-            fbHeight = (uint)tex.Desc.Height;
-            fbLayers = Math.Min(fbLayers, tex.ArrayLayers);
+            int mip = i == 0 && useSubresourceView ? _activeRenderPass.RenderTargetMipSlice : 0;
+            fbWidth = (uint)Math.Max(1, tex.Desc.Width >> mip);
+            fbHeight = (uint)Math.Max(1, tex.Desc.Height >> mip);
+            uint targetLayers = i == 0 && _activeRenderPass.RenderTargetArraySlice >= 0 ? 1u : tex.ArrayLayers;
+            fbLayers = Math.Min(fbLayers, targetLayers);
         }
 
         VkTextureResource? depthTarget = _activeRenderPass.DepthTarget.IsValid ? GetTexture(_activeRenderPass.DepthTarget) : null;
@@ -1408,7 +1422,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         ulong vkPipeline = GetOrCreateCompiledGraphicsPipeline(pipeline, rpKey, renderPass, topology, depthTarget != null, depthTarget?.Format.HasStencil == true);
 
         var attachmentViews = new ulong[colorCount + (depthTarget != null ? 1 : 0)];
-        for (int i = 0; i < colorCount; i++) attachmentViews[i] = colorTargets[i].AttachmentView;
+        for (int i = 0; i < colorCount; i++)
+        {
+            attachmentViews[i] = i == 0 && useSubresourceView
+                ? GetOrCreateSubresourceAttachmentView(colorTargets[i], _activeRenderPass.RenderTargetArraySlice, _activeRenderPass.RenderTargetMipSlice)
+                : colorTargets[i].AttachmentView;
+        }
         if (depthTarget != null) attachmentViews[colorCount] = depthTarget.AttachmentView;
 
         ulong framebuffer = CreateTemporaryFramebuffer(renderPass, attachmentViews, fbWidth, fbHeight, fbLayers);
@@ -3431,8 +3450,59 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
     }
 
+    private ulong GetOrCreateSubresourceAttachmentView(VkTextureResource tex, int arraySlice, int mipSlice)
+    {
+        if (arraySlice < 0 && mipSlice == 0)
+        {
+            return tex.AttachmentView;
+        }
+        if (mipSlice < 0 || mipSlice >= tex.Desc.MipLevels)
+        {
+            throw new ArgumentOutOfRangeException(nameof(mipSlice), mipSlice,
+                $"Mip slice {mipSlice} is outside the texture mip range [0, {tex.Desc.MipLevels - 1}].");
+        }
+        if (arraySlice >= (int)tex.ArrayLayers)
+        {
+            throw new ArgumentOutOfRangeException(nameof(arraySlice), arraySlice,
+                $"Array slice {arraySlice} is outside the texture array range [0, {tex.ArrayLayers - 1}].");
+        }
+
+        var key = (arraySlice, mipSlice);
+        if (tex.SubresourceAttachmentViews != null && tex.SubresourceAttachmentViews.TryGetValue(key, out ulong cached))
+        {
+            return cached;
+        }
+
+        var identity = new VkComponentMapping
+        {
+            R = VK_COMPONENT_SWIZZLE_IDENTITY,
+            G = VK_COMPONENT_SWIZZLE_IDENTITY,
+            B = VK_COMPONENT_SWIZZLE_IDENTITY,
+            A = VK_COMPONENT_SWIZZLE_IDENTITY
+        };
+        uint baseLayer = arraySlice >= 0 ? (uint)arraySlice : 0u;
+        uint layerCount = arraySlice >= 0 ? 1u : tex.ArrayLayers;
+        uint viewType = layerCount > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        ulong view = CreateImageViewInternal(tex.Image, viewType, tex.Format.VkFormat, identity, tex.Format.AspectMask,
+            (uint)mipSlice, 1u, baseLayer, layerCount);
+        tex.SubresourceAttachmentViews ??= new Dictionary<(int ArraySlice, int MipSlice), ulong>();
+        tex.SubresourceAttachmentViews[key] = view;
+        return view;
+    }
+
     private void DestroyTextureResource(VkTextureResource tex)
     {
+        if (tex.SubresourceAttachmentViews != null)
+        {
+            foreach (ulong subView in tex.SubresourceAttachmentViews.Values)
+            {
+                if (subView != 0)
+                {
+                    _dev.DestroyImageView(_context.Device, subView, null);
+                }
+            }
+            tex.SubresourceAttachmentViews.Clear();
+        }
         if (tex.AttachmentView != 0 && tex.AttachmentView != tex.SampledView)
         {
             _dev.DestroyImageView(_context.Device, tex.AttachmentView, null);
@@ -3740,6 +3810,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         public uint SampleCountBits { get; } = sampleCountBits;
         public uint Usage { get; } = usage;
         public uint CurrentLayout { get; set; } = VK_IMAGE_LAYOUT_UNDEFINED;
+        public Dictionary<(int ArraySlice, int MipSlice), ulong>? SubresourceAttachmentViews { get; set; }
     }
 
     private sealed record VkSamplerResource(ulong Sampler, PreviewSamplerDesc Desc);

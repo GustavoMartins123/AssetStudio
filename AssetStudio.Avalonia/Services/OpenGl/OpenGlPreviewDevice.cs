@@ -16,6 +16,9 @@ namespace AssetStudio.Avalonia.Services.OpenGl;
 /// </summary>
 internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 {
+    private const uint GL_CLAMP_TO_BORDER = 0x812D;
+    private const uint GL_TEXTURE_BORDER_COLOR = 0x1004;
+
     private readonly OpenGlOffscreenContext _context;
     private readonly GlDispatchTable _gl;
     private readonly OpenGlContextCapabilities _caps;
@@ -621,14 +624,16 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
     {
-        uint wrap = desc.WrapMode switch
-        {
-            0 => GlDispatchTable.GL_REPEAT,
-            1 => GlDispatchTable.GL_CLAMP_TO_EDGE,
-            2 => GlDispatchTable.GL_MIRRORED_REPEAT,
-            3 => _caps.SupportsMirrorClampToEdge ? GlDispatchTable.GL_MIRROR_CLAMP_TO_EDGE : GlDispatchTable.GL_CLAMP_TO_EDGE,
-            _ => throw new InvalidDataException($"Invalid sampler wrap mode {desc.WrapMode}.")
-        };
+        uint wrap = desc.BorderZero
+            ? GL_CLAMP_TO_BORDER
+            : desc.WrapMode switch
+            {
+                0 => GlDispatchTable.GL_REPEAT,
+                1 => GlDispatchTable.GL_CLAMP_TO_EDGE,
+                2 => GlDispatchTable.GL_MIRRORED_REPEAT,
+                3 => _caps.SupportsMirrorClampToEdge ? GlDispatchTable.GL_MIRROR_CLAMP_TO_EDGE : GlDispatchTable.GL_CLAMP_TO_EDGE,
+                _ => throw new InvalidDataException($"Invalid sampler wrap mode {desc.WrapMode}.")
+            };
 
         bool useAniso = desc.Anisotropy > 1;
         uint minFilter;
@@ -653,6 +658,11 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)wrap);
         _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)wrap);
         _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)wrap);
+        if (desc.BorderZero)
+        {
+            float* border = stackalloc float[] { 0f, 0f, 0f, 0f };
+            _gl.SamplerParameterfv(sampler, GL_TEXTURE_BORDER_COLOR, border);
+        }
         _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)magFilter);
         _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)minFilter);
         _gl.SamplerParameterf(sampler, GlDispatchTable.GL_TEXTURE_LOD_BIAS, desc.MipBias);
@@ -664,7 +674,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         if (desc.Comparison)
         {
             _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_COMPARE_MODE, (int)GlDispatchTable.GL_COMPARE_REF_TO_TEXTURE);
-            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_COMPARE_FUNC, (int)GlDispatchTable.GL_LEQUAL);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_COMPARE_FUNC, (int)MapDepthFunc(desc.ComparisonFunc));
         }
         _gl.CheckError("CreateSampler");
 
@@ -874,7 +884,10 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color)
+    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color) =>
+        ClearColor(colorTarget, color, arraySlice: -1, mipLevel: 0);
+
+    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel = 0)
     {
         var tex = GetTexture(colorTarget);
         ResetWriteMasksForClear();
@@ -888,7 +901,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         }
         _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _drawFbo);
         ClearDrawFboAttachments();
-        AttachColorToDrawFbo(GlDispatchTable.GL_COLOR_ATTACHMENT0, tex);
+        AttachColorToDrawFbo(GlDispatchTable.GL_COLOR_ATTACHMENT0, tex, arraySlice, mipLevel);
         uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0;
         _gl.DrawBuffers(1, &attachment);
 
@@ -896,6 +909,14 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.ClearBufferfv(GlDispatchTable.GL_COLOR, 0, clear);
         _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
         tex.ShadowDepthMirrorDirty = true;
+    }
+
+    public void Flush()
+    {
+        if (!_disposed)
+        {
+            _gl.Flush();
+        }
     }
 
     public void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false)
@@ -1059,7 +1080,9 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             var colorTex = GetTexture(colorTargets[i]);
             uint attachment = GlDispatchTable.GL_COLOR_ATTACHMENT0 + (uint)i;
-            AttachColorToDrawFbo(attachment, colorTex);
+            int arraySlice = i == 0 ? pass.RenderTargetArraySlice : -1;
+            int mipSlice = i == 0 ? pass.RenderTargetMipSlice : 0;
+            AttachColorToDrawFbo(attachment, colorTex, arraySlice, mipSlice);
             colorTex.ShadowDepthMirrorDirty = true;
             hasSrgbColorTarget |= colorTex.Desc.Srgb;
             drawBufs[i] = attachment;
@@ -1893,15 +1916,34 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
     }
 
-    private void AttachColorToDrawFbo(uint attachment, GlTextureResource tex)
+    private void AttachColorToDrawFbo(uint attachment, GlTextureResource tex, int arraySlice = -1, int mipLevel = 0)
     {
-        if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+        if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
         {
-            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, 0);
+            if (arraySlice >= 0)
+            {
+                _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment,
+                    GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)arraySlice, tex.GlTexture, mipLevel);
+            }
+            else
+            {
+                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, mipLevel);
+            }
+        }
+        else if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+        {
+            if (arraySlice >= 0)
+            {
+                _gl.FramebufferTextureLayer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, mipLevel, arraySlice);
+            }
+            else
+            {
+                _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, mipLevel);
+            }
         }
         else
         {
-            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.Target, tex.GlTexture, 0);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.Target, tex.GlTexture, mipLevel);
         }
     }
 

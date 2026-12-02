@@ -192,7 +192,9 @@ internal readonly record struct PreviewTextureDesc(
     int SampleCount = 1,
     bool Mutable = false,
     bool Srgb = false,
-    bool IncludeStencil = false);
+    bool IncludeStencil = false,
+    bool SharedKeyedMutex = false,
+    bool BgraOrder = false);
 
 internal readonly record struct PreviewTextureSubresource(
     int Offset,
@@ -205,7 +207,9 @@ internal readonly record struct PreviewSamplerDesc(
     int WrapMode,
     int Anisotropy = 1,
     float MipBias = 0f,
-    bool Comparison = false);
+    bool Comparison = false,
+    ShaderPreviewDepth ComparisonFunc = ShaderPreviewDepth.LEqual,
+    bool BorderZero = false);
 
 internal readonly record struct PreviewVertexAttribute(
     string SemanticName,
@@ -270,7 +274,9 @@ internal readonly record struct PreviewRenderPassDesc(
     byte StencilReference = 0,
     GpuTextureHandle SecondaryColorTarget = default,
     GpuAppendBufferHandle AppendTarget = default,
-    IReadOnlyList<GpuTextureHandle>? AdditionalColorTargets = null)
+    IReadOnlyList<GpuTextureHandle>? AdditionalColorTargets = null,
+    int RenderTargetArraySlice = -1,
+    int RenderTargetMipSlice = 0)
 {
     /// <summary>
     /// Copies active color targets in attachment order into <paramref name="destination"/>:
@@ -333,9 +339,16 @@ internal interface IShaderPreviewDevice : IDisposable
     void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
         float background = 0.18f, float depthValue = 1f);
     void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color);
+    void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel = 0) =>
+        ClearColor(colorTarget, color);
     void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false);
     void ClearComputeOutput(GpuComputeBufferHandle buffer);
     void ClearComputeOutput(GpuTextureHandle texture);
+
+    nint GetTextureSharedHandle(GpuTextureHandle handle) => 0;
+    bool AcquireSharedTexture(GpuTextureHandle handle, uint timeoutMs = 100) => true;
+    void ReleaseSharedTexture(GpuTextureHandle handle) { }
+    void Flush() { }
 
     void SetRenderPass(PreviewRenderPassDesc pass);
     void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology);

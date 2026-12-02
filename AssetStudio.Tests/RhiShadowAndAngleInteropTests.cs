@@ -1,0 +1,816 @@
+#nullable enable
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using AssetStudio;
+using AssetStudio.Avalonia.Services;
+using Xunit;
+using Xunit.Abstractions;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Tests;
+
+public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
+{
+    private readonly ITestOutputHelper _output = output;
+
+    private const string FullscreenTriVsHlsl = """
+        struct VsOut
+        {
+            float4 Pos : SV_Position;
+            float2 Uv  : TEXCOORD0;
+        };
+
+        VsOut main(uint vid : SV_VertexID)
+        {
+            VsOut o;
+            float2 uv = float2((vid << 1) & 2, vid & 2);
+            o.Pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+            o.Uv = uv;
+            return o;
+        }
+        """;
+
+    private const string ShadowSamplePsHlsl = """
+        Texture2D<float> gShadowMap : register(t0);
+        SamplerComparisonState gShadowSampler : register(s0);
+
+        cbuffer ShadowTestParams : register(b0)
+        {
+            float4 uParams; // x = compareRefZ, y = uvOffsetX, z = uvOffsetY, w = unused
+        };
+
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+        {
+            float2 sampleUv = uv + uParams.yz;
+            float lit = gShadowMap.SampleCmpLevelZero(gShadowSampler, sampleUv, uParams.x);
+            return float4(lit, lit, lit, 1.0);
+        }
+        """;
+
+    private const string SolidColorPsHlsl = """
+        cbuffer SolidParams : register(b0)
+        {
+            float4 uColor;
+        };
+
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+        {
+            return uColor;
+        }
+        """;
+
+    [Fact]
+    public void D3D11_ComparisonSampler_GEqualVsLEqualAndBorderZero_MatchesReversedZSemantics()
+    {
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        byte[] vsBytecode = CompileHlsl(FullscreenTriVsHlsl, "main", "vs_4_0");
+        byte[] psBytecode = CompileHlsl(ShadowSamplePsHlsl, "main", "ps_4_0");
+
+        using var device = new D3D11PreviewDevice();
+        using var scope = device.EnterContextScope();
+
+        const int shadowSize = 16;
+        const int targetSize = 16;
+
+        GpuTextureHandle shadowMap = device.CreateTexture(new PreviewTextureDesc(
+            shadowSize, shadowSize, PreviewTextureFormat.Depth32Float,
+            PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+            IncludeStencil: false));
+
+        GpuTextureHandle colorTarget = device.CreateTexture(new PreviewTextureDesc(
+            targetSize, targetSize, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+
+        GpuBufferHandle cb = device.CreateBuffer(new byte[16], PreviewBufferKind.Constant, mutable: true);
+
+        var state = new ShaderPreviewState
+        {
+            Cull = ShaderPreviewCull.Off,
+            ZTest = ShaderPreviewDepth.Always,
+            ZWrite = false
+        };
+        GpuGraphicsPipelineHandle pipeline = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            Vertex: new ShaderPreviewStage(vsBytecode, [], []),
+            Fragment: new ShaderPreviewStage(psBytecode, [], []),
+            State: state,
+            VertexAttributes: [],
+            VertexStride: 0));
+
+        GpuSamplerHandle gEqualClamp = device.CreateSampler(new PreviewSamplerDesc(
+            FilterMode: 1, WrapMode: 1, Comparison: true,
+            ComparisonFunc: ShaderPreviewDepth.GEqual, BorderZero: false));
+        GpuSamplerHandle lEqualClamp = device.CreateSampler(new PreviewSamplerDesc(
+            FilterMode: 1, WrapMode: 1, Comparison: true,
+            ComparisonFunc: ShaderPreviewDepth.LEqual, BorderZero: false));
+        GpuSamplerHandle gEqualBorderZero = device.CreateSampler(new PreviewSamplerDesc(
+            FilterMode: 1, WrapMode: 1, Comparison: true,
+            ComparisonFunc: ShaderPreviewDepth.GEqual, BorderZero: true));
+
+        byte SampleShadowResult(GpuSamplerHandle sampler, float compareRefZ, float uvOffsetX, float uvOffsetY)
+        {
+            Span<float> paramData = stackalloc float[] { compareRefZ, uvOffsetX, uvOffsetY, 0f };
+            device.UpdateBuffer(cb, MemoryMarshal.AsBytes(paramData));
+            device.ClearColor(colorTarget, new NumericsVector4(0.5f, 0.5f, 0.5f, 1f));
+            device.SetRenderPass(new PreviewRenderPassDesc(
+                colorTarget, default, pipeline, 0, 0, targetSize, targetSize));
+            device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, cb);
+            device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, shadowMap);
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+            device.DrawVertices(3);
+            device.ClearBindings();
+
+            byte[] pixels = device.ReadPixels(colorTarget, targetSize, targetSize, PreviewTextureFormat.Rgba8Unorm);
+            int centerIdx = ((targetSize / 2) * targetSize + (targetSize / 2)) * 4;
+            return pixels[centerIdx];
+        }
+
+        // 1) Shadow map filled with 0.5 depth:
+        //    Under Reversed-Z (GEqual): ref=0.75 (closer) -> lit (255), ref=0.25 (farther) -> shadowed (0).
+        //    Under standard Z (LEqual): ref=0.75 -> shadowed (0), ref=0.25 -> lit (255).
+        device.ClearDepth(shadowMap, 0.5f);
+
+        byte gEqualCloser = SampleShadowResult(gEqualClamp, compareRefZ: 0.75f, 0f, 0f);
+        byte gEqualFarther = SampleShadowResult(gEqualClamp, compareRefZ: 0.25f, 0f, 0f);
+        byte lEqualCloser = SampleShadowResult(lEqualClamp, compareRefZ: 0.75f, 0f, 0f);
+        byte lEqualFarther = SampleShadowResult(lEqualClamp, compareRefZ: 0.25f, 0f, 0f);
+
+        Assert.Equal(255, gEqualCloser);
+        Assert.Equal(0, gEqualFarther);
+        Assert.Equal(0, lEqualCloser);
+        Assert.Equal(255, lEqualFarther);
+
+        // 2) BorderZero under Reversed-Z (GEqual):
+        //    Fill shadow map with blocker depth 0.9. Sample far outside [0, 1] with ref=0.5.
+        //    With BorderZero=true, border depth is 0.0 -> 0.5 >= 0.0 -> lit (255).
+        //    With BorderZero=false (Clamp), clamped edge depth is 0.9 -> 0.5 >= 0.9 -> shadowed (0).
+        device.ClearDepth(shadowMap, 0.9f);
+
+        byte outOfBoundsBorderZero = SampleShadowResult(gEqualBorderZero, compareRefZ: 0.5f, uvOffsetX: 2.0f, uvOffsetY: 2.0f);
+        byte outOfBoundsClamped = SampleShadowResult(gEqualClamp, compareRefZ: 0.5f, uvOffsetX: 2.0f, uvOffsetY: 2.0f);
+        byte outOfBoundsNegBorderZero = SampleShadowResult(gEqualBorderZero, compareRefZ: 0.5f, uvOffsetX: -2.0f, uvOffsetY: -2.0f);
+
+        Assert.Equal(255, outOfBoundsBorderZero);
+        Assert.Equal(255, outOfBoundsNegBorderZero);
+        Assert.Equal(0, outOfBoundsClamped);
+
+        device.DestroySampler(gEqualBorderZero);
+        device.DestroySampler(lEqualClamp);
+        device.DestroySampler(gEqualClamp);
+        device.DestroyBuffer(cb);
+        device.DestroyTexture(colorTarget);
+        device.DestroyTexture(shadowMap);
+    }
+
+    [Fact]
+    public void D3D11_AdapterLuidSelectionAndSharedBgraKeyedMutex_WorksEndToEnd()
+    {
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        using var defaultDevice = new D3D11PreviewDevice();
+        Assert.NotEqual(0L, defaultDevice.AdapterLuid);
+        _output.WriteLine($"Default D3D11 adapter LUID: 0x{defaultDevice.AdapterLuid:X16}");
+
+        // Selecting by exact adapter LUID reproduces the same adapter.
+        using var matchedDevice = new D3D11PreviewDevice(defaultDevice.AdapterLuid);
+        Assert.Equal(defaultDevice.AdapterLuid, matchedDevice.AdapterLuid);
+
+        // Selecting an unknown LUID falls back cleanly to the default hardware adapter.
+        using var fallbackDevice = new D3D11PreviewDevice(preferredAdapterLuid: long.MaxValue - 987654321L);
+        Assert.NotEqual(0L, fallbackDevice.AdapterLuid);
+
+        // Shared BGRA8 keyed-mutex present target lifecycle.
+        const int size = 32;
+        GpuTextureHandle sharedTex = matchedDevice.CreateTexture(new PreviewTextureDesc(
+            size, size, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+            SharedKeyedMutex: true,
+            BgraOrder: true));
+
+        nint shareHandle = matchedDevice.GetTextureSharedHandle(sharedTex);
+        Assert.NotEqual(0, shareHandle);
+
+        Assert.True(matchedDevice.AcquireSharedTexture(sharedTex, timeoutMs: 100));
+        matchedDevice.ClearColor(sharedTex, new NumericsVector4(0.25f, 0.5f, 0.75f, 1.0f));
+        matchedDevice.ReleaseSharedTexture(sharedTex);
+        matchedDevice.Flush();
+
+        // Re-acquire and verify BGRA channel ordering in the DXGI_FORMAT_B8G8R8A8_UNORM texture.
+        Assert.True(matchedDevice.AcquireSharedTexture(sharedTex, timeoutMs: 100));
+        byte[] bgra = matchedDevice.ReadPixels(sharedTex, size, size, PreviewTextureFormat.Bgra8Unorm);
+        matchedDevice.ReleaseSharedTexture(sharedTex);
+
+        Assert.Equal(size * size * 4, bgra.Length);
+        int center = ((size / 2) * size + (size / 2)) * 4;
+        // Expected BGRA for (R=0.25, G=0.50, B=0.75, A=1.0): B≈191, G≈128, R≈64, A=255
+        Assert.InRange(bgra[center + 0], 188, 194); // B
+        Assert.InRange(bgra[center + 1], 125, 131); // G
+        Assert.InRange(bgra[center + 2], 61, 67);   // R
+        Assert.Equal(255, bgra[center + 3]);        // A
+
+        matchedDevice.DestroyTexture(sharedTex);
+        Assert.Equal(0, matchedDevice.GetTextureSharedHandle(sharedTex));
+    }
+
+    [Fact]
+    public void D3D11_CubeFaceAndMipRenderTargets_RenderDistinctFacesAndMipsWithoutCrossContamination()
+    {
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        byte[] vsBytecode = CompileHlsl(FullscreenTriVsHlsl, "main", "vs_4_0");
+        byte[] psBytecode = CompileHlsl(SolidColorPsHlsl, "main", "ps_4_0");
+
+        using var device = new D3D11PreviewDevice();
+        using var scope = device.EnterContextScope();
+
+        const int baseSize = 32;
+        const int mipLevels = 4; // 32, 16, 8, 4
+
+        GpuTextureHandle cube = device.CreateTexture(new PreviewTextureDesc(
+            baseSize, baseSize, PreviewTextureFormat.Rgba16Float,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+            Dimension: ShaderPreviewTextureDimension.Cube,
+            MipLevels: mipLevels,
+            ArraySize: 6));
+
+        GpuBufferHandle cb = device.CreateBuffer(new byte[16], PreviewBufferKind.Constant, mutable: true);
+        GpuGraphicsPipelineHandle pipeline = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            Vertex: new ShaderPreviewStage(vsBytecode, [], []),
+            Fragment: new ShaderPreviewStage(psBytecode, [], []),
+            State: new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false
+            },
+            VertexAttributes: [],
+            VertexStride: 0));
+
+        // Render distinct HDR colors to every (face, mip) combination.
+        static NumericsVector4 ExpectedColor(int face, int mip) =>
+            new(face + 0.5f, mip + 0.25f, (face * 4 + mip) * 0.125f, 1.0f);
+
+        Span<float> colorBytes = stackalloc float[4];
+        for (int face = 0; face < 6; face++)
+        {
+            for (int mip = 0; mip < mipLevels; mip++)
+            {
+                int mipSize = Math.Max(1, baseSize >> mip);
+                NumericsVector4 color = ExpectedColor(face, mip);
+                colorBytes[0] = color.X;
+                colorBytes[1] = color.Y;
+                colorBytes[2] = color.Z;
+                colorBytes[3] = color.W;
+                device.UpdateBuffer(cb, MemoryMarshal.AsBytes(colorBytes));
+
+                device.SetRenderPass(new PreviewRenderPassDesc(
+                    cube, default, pipeline, 0, 0, mipSize, mipSize,
+                    RenderTargetArraySlice: face,
+                    RenderTargetMipSlice: mip));
+                device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, cb);
+                device.DrawVertices(3);
+            }
+        }
+        device.ClearBindings();
+
+        // Read back every (face, mip) subresource via CopySubresource -> 2D Rgba16Float target and validate exact values.
+        for (int mip = 0; mip < mipLevels; mip++)
+        {
+            int mipSize = Math.Max(1, baseSize >> mip);
+            GpuTextureHandle readTarget = device.CreateTexture(new PreviewTextureDesc(
+                mipSize, mipSize, PreviewTextureFormat.Rgba16Float,
+                PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource));
+
+            try
+            {
+                for (int face = 0; face < 6; face++)
+                {
+                    device.CopySubresource(cube, mip, face, readTarget, 0, 0);
+                    byte[] raw = device.ReadPixels(readTarget, mipSize, mipSize, PreviewTextureFormat.Rgba16Float);
+                    ReadOnlySpan<Half> halves = MemoryMarshal.Cast<byte, Half>(raw);
+
+                    int px = ((mipSize / 2) * mipSize + (mipSize / 2)) * 4;
+                    NumericsVector4 expected = ExpectedColor(face, mip);
+                    Assert.InRange((float)halves[px + 0], expected.X - 0.02f, expected.X + 0.02f);
+                    Assert.InRange((float)halves[px + 1], expected.Y - 0.02f, expected.Y + 0.02f);
+                    Assert.InRange((float)halves[px + 2], expected.Z - 0.02f, expected.Z + 0.02f);
+                    Assert.InRange((float)halves[px + 3], 0.99f, 1.01f);
+                }
+            }
+            finally
+            {
+                device.DestroyTexture(readTarget);
+            }
+        }
+
+        device.DestroyBuffer(cb);
+        device.DestroyTexture(cube);
+    }
+
+    [Fact]
+    public void D3D11AngleInterop_SafeNoOpWithoutCurrentContextAndPureServiceHygiene()
+    {
+        // Verify zero Avalonia imports in D3D11AngleInterop.cs.
+        string repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
+        string interopPath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "D3D11AngleInterop.cs");
+        Assert.True(File.Exists(interopPath));
+        string source = File.ReadAllText(interopPath);
+        Assert.DoesNotContain("using Avalonia", source, StringComparison.Ordinal);
+
+        // Verify exact extension token matching.
+        Assert.True(D3D11AngleInterop.HasExtension("EGL_EXT_device_query EGL_ANGLE_device_d3d11", "EGL_EXT_device_query"));
+        Assert.True(D3D11AngleInterop.HasExtension("EGL_EXT_device_query EGL_ANGLE_device_d3d11", "EGL_ANGLE_device_d3d11"));
+        Assert.False(D3D11AngleInterop.HasExtension("EGL_EXT_device_query_ext", "EGL_EXT_device_query"));
+        Assert.False(D3D11AngleInterop.HasExtension(null, "EGL_EXT_device_query"));
+
+        // Without an active EGL context, all operations degrade cleanly with zero crash.
+        using var interop = new D3D11AngleInterop();
+        Assert.False(interop.IsAvailable);
+        Assert.False(interop.TryQueryAdapterLuid(out long luid));
+        Assert.Equal(0L, luid);
+        Assert.False(interop.TryWrapSharedTexture(12345, 64, 64, out nint surface));
+        Assert.Equal(0, surface);
+        Assert.False(interop.BindTexImage(12345));
+        Assert.False(interop.ReleaseTexImage(12345));
+        interop.DestroySurface(0);
+        interop.DestroySurface(12345);
+        interop.Dispose();
+        interop.Dispose();
+
+        Assert.False(D3D11AngleInterop.TryCreate(out D3D11AngleInterop? created));
+        Assert.Null(created);
+    }
+
+    [Fact]
+    public void D3D11AngleInterop_LiveAngleEglD3D11Display_MatchesAdapterLuidAndWrapsSharedTexture()
+    {
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        if (!TryLoadAngleDll(out nint angleLib))
+        {
+            _output.WriteLine("Skipping live ANGLE test: av_libglesv2.dll not found on host.");
+            return;
+        }
+
+        var getPlatformDisplay = TryGetDelegate<EglGetPlatformDisplayExtProc>(angleLib, "EGL_GetPlatformDisplayEXT");
+        var initialize = TryGetDelegate<EglInitializeProc>(angleLib, "EGL_Initialize");
+        var terminate = TryGetDelegate<EglTerminateProc>(angleLib, "EGL_Terminate");
+        var chooseConfig = TryGetDelegate<EglChooseConfigProc>(angleLib, "EGL_ChooseConfig");
+        var createContext = TryGetDelegate<EglCreateContextProc>(angleLib, "EGL_CreateContext");
+        var destroyContext = TryGetDelegate<EglDestroyContextProc>(angleLib, "EGL_DestroyContext");
+        var createPbuffer = TryGetDelegate<EglCreatePbufferSurfaceProc>(angleLib, "EGL_CreatePbufferSurface");
+        var destroySurface = TryGetDelegate<EglDestroySurfaceProc>(angleLib, "EGL_DestroySurface");
+        var makeCurrent = TryGetDelegate<EglMakeCurrentProc>(angleLib, "EGL_MakeCurrent");
+        var glGenTextures = TryGetDelegate<GlGenTexturesProc>(angleLib, "glGenTextures");
+        var glDeleteTextures = TryGetDelegate<GlDeleteTexturesProc>(angleLib, "glDeleteTextures");
+        var glBindTexture = TryGetDelegate<GlBindTextureProc>(angleLib, "glBindTexture");
+        var glGenFramebuffers = TryGetDelegate<GlGenFramebuffersProc>(angleLib, "glGenFramebuffers");
+        var glDeleteFramebuffers = TryGetDelegate<GlDeleteFramebuffersProc>(angleLib, "glDeleteFramebuffers");
+        var glBindFramebuffer = TryGetDelegate<GlBindFramebufferProc>(angleLib, "glBindFramebuffer");
+        var glFramebufferTexture2D = TryGetDelegate<GlFramebufferTexture2DProc>(angleLib, "glFramebufferTexture2D");
+        var glCheckFramebufferStatus = TryGetDelegate<GlCheckFramebufferStatusProc>(angleLib, "glCheckFramebufferStatus");
+        var glGetError = TryGetDelegate<GlGetErrorProc>(angleLib, "glGetError");
+        var glReadPixels = TryGetDelegate<GlReadPixelsProc>(angleLib, "glReadPixels");
+        var glTexParameteri = TryGetDelegate<GlTexParameteriProc>(angleLib, "glTexParameteri");
+        var glCreateShader = TryGetDelegate<GlCreateShaderProc>(angleLib, "glCreateShader");
+        var glDeleteShader = TryGetDelegate<GlDeleteShaderProc>(angleLib, "glDeleteShader");
+        var glShaderSource = TryGetDelegate<GlShaderSourceProc>(angleLib, "glShaderSource");
+        var glCompileShader = TryGetDelegate<GlCompileShaderProc>(angleLib, "glCompileShader");
+        var glCreateProgram = TryGetDelegate<GlCreateProgramProc>(angleLib, "glCreateProgram");
+        var glDeleteProgram = TryGetDelegate<GlDeleteProgramProc>(angleLib, "glDeleteProgram");
+        var glAttachShader = TryGetDelegate<GlAttachShaderProc>(angleLib, "glAttachShader");
+        var glLinkProgram = TryGetDelegate<GlLinkProgramProc>(angleLib, "glLinkProgram");
+        var glUseProgram = TryGetDelegate<GlUseProgramProc>(angleLib, "glUseProgram");
+        var glViewport = TryGetDelegate<GlViewportProc>(angleLib, "glViewport");
+        var glDrawArrays = TryGetDelegate<GlDrawArraysProc>(angleLib, "glDrawArrays");
+        var glClearColor = TryGetDelegate<GlClearColorProc>(angleLib, "glClearColor");
+        var glClear = TryGetDelegate<GlClearProc>(angleLib, "glClear");
+        var glGetShaderiv = TryGetDelegate<GlGetShaderivProc>(angleLib, "glGetShaderiv");
+        var glGetProgramiv = TryGetDelegate<GlGetProgramivProc>(angleLib, "glGetProgramiv");
+
+        if (getPlatformDisplay == null || initialize == null || terminate == null ||
+            chooseConfig == null || createContext == null || destroyContext == null ||
+            createPbuffer == null || destroySurface == null || makeCurrent == null ||
+            glGenTextures == null || glDeleteTextures == null || glBindTexture == null ||
+            glGenFramebuffers == null || glDeleteFramebuffers == null || glBindFramebuffer == null ||
+            glFramebufferTexture2D == null || glCheckFramebufferStatus == null || glGetError == null ||
+            glReadPixels == null || glTexParameteri == null || glCreateShader == null ||
+            glDeleteShader == null || glShaderSource == null || glCompileShader == null ||
+            glCreateProgram == null || glDeleteProgram == null || glAttachShader == null ||
+            glLinkProgram == null || glUseProgram == null || glViewport == null || glDrawArrays == null ||
+            glClearColor == null || glClear == null || glGetShaderiv == null || glGetProgramiv == null)
+        {
+            _output.WriteLine("Skipping live ANGLE test: required ANGLE test entry points missing.");
+            return;
+        }
+
+        const uint EglPlatformAngle = 0x3202;
+        const int EglPlatformAngleType = 0x3203;
+        const int EglPlatformAngleTypeD3D11 = 0x3208;
+        const int EglNone = 0x3038;
+        const int EglRedSize = 0x3024;
+        const int EglGreenSize = 0x3023;
+        const int EglBlueSize = 0x3022;
+        const int EglAlphaSize = 0x3021;
+        const int EglSurfaceType = 0x3033;
+        const int EglPbufferBit = 0x0001;
+        const int EglRenderableType = 0x3040;
+        const int EglOpenGlEs3Bit = 0x0040;
+        const int EglContextClientVersion = 0x3098;
+        const int EglWidth = 0x3057;
+        const int EglHeight = 0x3056;
+        const uint GlTexture2D = 0x0DE1;
+        const uint GlTextureMinFilter = 0x2801;
+        const uint GlTextureMagFilter = 0x2800;
+        const int GlNearest = 0x2600;
+        const uint GlVertexShader = 0x8B31;
+        const uint GlFragmentShader = 0x8B30;
+        const uint GlCompileStatus = 0x8B81;
+        const uint GlLinkStatus = 0x8B82;
+        const uint GlColorBufferBit = 0x4000;
+        const uint GlTriangles = 0x0004;
+        const uint GlRgba = 0x1908;
+        const uint GlUnsignedByte = 0x1401;
+
+        int[] displayAttribs = [EglPlatformAngleType, EglPlatformAngleTypeD3D11, EglNone];
+        nint display = getPlatformDisplay(EglPlatformAngle, 0, displayAttribs);
+        if (display == 0)
+        {
+            _output.WriteLine("Skipping live ANGLE test: EGL_GetPlatformDisplayEXT(D3D11) returned 0.");
+            return;
+        }
+
+        if (initialize(display, out int major, out int minor) == 0)
+        {
+            _output.WriteLine("Skipping live ANGLE test: EGL_Initialize failed.");
+            return;
+        }
+
+        nint context = 0;
+        nint dummyPbuffer = 0;
+        uint glTex = 0;
+        uint glProgram = 0;
+        try
+        {
+            int[] cfgAttribs =
+            [
+                EglSurfaceType, EglPbufferBit,
+                EglRenderableType, EglOpenGlEs3Bit,
+                EglRedSize, 8,
+                EglGreenSize, 8,
+                EglBlueSize, 8,
+                EglAlphaSize, 8,
+                EglNone
+            ];
+            nint[] cfgs = new nint[1];
+            Assert.NotEqual(0, chooseConfig(display, cfgAttribs, cfgs, 1, out int numCfg));
+            Assert.True(numCfg > 0 && cfgs[0] != 0);
+
+            int[] pbAttribs = [EglWidth, 16, EglHeight, 16, EglNone];
+            dummyPbuffer = createPbuffer(display, cfgs[0], pbAttribs);
+            Assert.NotEqual(0, dummyPbuffer);
+
+            int[] ctxAttribs = [EglContextClientVersion, 3, EglNone];
+            context = createContext(display, cfgs[0], 0, ctxAttribs);
+            Assert.NotEqual(0, context);
+            Assert.NotEqual(0, makeCurrent(display, dummyPbuffer, dummyPbuffer, context));
+
+            byte[] clearCheck = new byte[4];
+            glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+            glClear(GlColorBufferBit);
+            glReadPixels(8, 8, 1, 1, GlRgba, GlUnsignedByte, clearCheck);
+            _output.WriteLine($"ANGLE clear check RGBA=({clearCheck[0]}, {clearCheck[1]}, {clearCheck[2]}, {clearCheck[3]}), glErr=0x{glGetError():X4}");
+
+            using var interop = new D3D11AngleInterop();
+            Assert.True(interop.IsAvailable, $"Expected ANGLE interop to be available, reason: {interop.UnavailableReason}");
+            Assert.Equal(display, interop.Display);
+
+            Assert.True(interop.TryQueryAdapterLuid(out long angleAdapterLuid));
+            Assert.NotEqual(0L, angleAdapterLuid);
+            _output.WriteLine($"Live ANGLE EGL {major}.{minor} D3D11 adapter LUID: 0x{angleAdapterLuid:X16}, KeyedMutex={interop.SupportsKeyedMutex}");
+
+            using var d3d11 = new D3D11PreviewDevice(angleAdapterLuid);
+            Assert.Equal(angleAdapterLuid, d3d11.AdapterLuid);
+
+            const int texSize = 64;
+            GpuTextureHandle sharedTarget = d3d11.CreateTexture(new PreviewTextureDesc(
+                texSize, texSize, PreviewTextureFormat.Rgba8Unorm,
+                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                SharedKeyedMutex: true,
+                BgraOrder: true));
+
+            nint shareHandle = d3d11.GetTextureSharedHandle(sharedTarget);
+            Assert.NotEqual(0, shareHandle);
+
+            Assert.True(interop.TryWrapSharedTexture(shareHandle, texSize, texSize, out nint eglSurface),
+                $"TryWrapSharedTexture failed with EGL error 0x{interop.LastEglError:X4}");
+            Assert.NotEqual(0, eglSurface);
+
+            uint[] textures = new uint[1];
+            glGenTextures(1, textures);
+            glTex = textures[0];
+            Assert.NotEqual(0u, glTex);
+            glBindTexture(GlTexture2D, glTex);
+            glTexParameteri(GlTexture2D, GlTextureMinFilter, GlNearest);
+            glTexParameteri(GlTexture2D, GlTextureMagFilter, GlNearest);
+
+            // Compile minimal GLES 3.0 fullscreen blit shader (matches MeshPreviewControl zero-copy presentation).
+            uint vs = glCreateShader(GlVertexShader);
+            uint fs = glCreateShader(GlFragmentShader);
+            string vsSrc = "#version 300 es\nout vec2 vUv;\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2); vUv=p; gl_Position=vec4(p*2.0-1.0,0.0,1.0); }\n";
+            string fsSrc = "#version 300 es\nprecision mediump float;\nuniform sampler2D uTex;\nin vec2 vUv;\nout vec4 oCol;\nvoid main(){ oCol = texture(uTex, vUv); }\n";
+            glShaderSource(vs, 1, [vsSrc], null);
+            glCompileShader(vs);
+            glGetShaderiv(vs, GlCompileStatus, out int vsOk);
+            glShaderSource(fs, 1, [fsSrc], null);
+            glCompileShader(fs);
+            glGetShaderiv(fs, GlCompileStatus, out int fsOk);
+            glProgram = glCreateProgram();
+            glAttachShader(glProgram, vs);
+            glAttachShader(glProgram, fs);
+            glLinkProgram(glProgram);
+            glGetProgramiv(glProgram, GlLinkStatus, out int linkOk);
+            _output.WriteLine($"ANGLE shader status: vs={vsOk}, fs={fsOk}, link={linkOk}");
+            Assert.Equal(1, vsOk);
+            Assert.Equal(1, fsOk);
+            Assert.Equal(1, linkOk);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            glUseProgram(glProgram);
+            glViewport(0, 0, 16, 16);
+
+            byte[] readRgba = new byte[4];
+
+            // Frame 1: D3D11 renders (0.8, 0.2, 0.4, 1.0) -> ANGLE GLES samples zero-copy texture & reads back.
+            Assert.True(d3d11.AcquireSharedTexture(sharedTarget, timeoutMs: 100));
+            d3d11.ClearColor(sharedTarget, new NumericsVector4(0.8f, 0.2f, 0.4f, 1.0f));
+            d3d11.ReleaseSharedTexture(sharedTarget);
+            d3d11.Flush();
+
+            glBindTexture(GlTexture2D, glTex);
+            Assert.True(interop.BindTexImage(eglSurface),
+                $"BindTexImage (frame 1) failed with EGL error 0x{interop.LastEglError:X4}");
+            glDrawArrays(GlTriangles, 0, 3);
+            glReadPixels(8, 8, 1, 1, GlRgba, GlUnsignedByte, readRgba);
+            uint err1 = glGetError();
+            Assert.True(interop.ReleaseTexImage(eglSurface),
+                $"ReleaseTexImage (frame 1) failed with EGL error 0x{interop.LastEglError:X4}");
+            _output.WriteLine($"ANGLE Frame 1 sampled RGBA=({readRgba[0]}, {readRgba[1]}, {readRgba[2]}, {readRgba[3]}), glErr=0x{err1:X4}");
+
+            Assert.Equal(0u, err1);
+            Assert.InRange(readRgba[0], 200, 208); // R ≈ 0.8 * 255 = 204
+            Assert.InRange(readRgba[1], 48, 54);   // G ≈ 0.2 * 255 = 51
+            Assert.InRange(readRgba[2], 99, 105);  // B ≈ 0.4 * 255 = 102
+            Assert.Equal(255, readRgba[3]);
+
+            // Frame 2: Re-acquire on D3D11, render a different color (0.1, 0.9, 0.3, 1.0), verify ANGLE sees updated pixels.
+            Assert.True(d3d11.AcquireSharedTexture(sharedTarget, timeoutMs: 100));
+            d3d11.ClearColor(sharedTarget, new NumericsVector4(0.1f, 0.9f, 0.3f, 1.0f));
+            d3d11.ReleaseSharedTexture(sharedTarget);
+            d3d11.Flush();
+
+            Assert.True(interop.BindTexImage(eglSurface),
+                $"BindTexImage (frame 2) failed with EGL error 0x{interop.LastEglError:X4}");
+            glDrawArrays(GlTriangles, 0, 3);
+            glReadPixels(8, 8, 1, 1, GlRgba, GlUnsignedByte, readRgba);
+            uint err2 = glGetError();
+            Assert.True(interop.ReleaseTexImage(eglSurface),
+                $"ReleaseTexImage (frame 2) failed with EGL error 0x{interop.LastEglError:X4}");
+            _output.WriteLine($"ANGLE Frame 2 sampled RGBA=({readRgba[0]}, {readRgba[1]}, {readRgba[2]}, {readRgba[3]}), glErr=0x{err2:X4}");
+
+            Assert.Equal(0u, err2);
+            Assert.InRange(readRgba[0], 22, 29);   // R ≈ 0.1 * 255 = 26
+            Assert.InRange(readRgba[1], 226, 234); // G ≈ 0.9 * 255 = 230
+            Assert.InRange(readRgba[2], 73, 80);   // B ≈ 0.3 * 255 = 77
+            Assert.Equal(255, readRgba[3]);
+
+            glBindTexture(GlTexture2D, 0);
+            interop.DestroySurface(eglSurface);
+            interop.DestroySurface(eglSurface); // Idempotent second call must not crash.
+
+            d3d11.DestroyTexture(sharedTarget);
+        }
+        finally
+        {
+            if (glProgram != 0)
+            {
+                glDeleteProgram(glProgram);
+            }
+            if (glTex != 0)
+            {
+                glDeleteTextures(1, [glTex]);
+            }
+            _ = makeCurrent(display, 0, 0, 0);
+            if (context != 0) _ = destroyContext(display, context);
+            if (dummyPbuffer != 0) _ = destroySurface(display, dummyPbuffer);
+            _ = terminate(display);
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate nint EglGetPlatformDisplayExtProc(uint platform, nint nativeDisplay, int[] attribList);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EglInitializeProc(nint display, out int major, out int minor);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EglTerminateProc(nint display);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EglChooseConfigProc(nint display, int[] attribList, [Out] nint[] configs, int configSize, out int numConfig);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate nint EglCreateContextProc(nint display, nint config, nint shareContext, int[] attribList);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EglDestroyContextProc(nint display, nint context);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate nint EglCreatePbufferSurfaceProc(nint display, nint config, int[] attribList);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EglDestroySurfaceProc(nint display, nint surface);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EglMakeCurrentProc(nint display, nint draw, nint read, nint context);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlGenTexturesProc(int n, [Out] uint[] textures);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlDeleteTexturesProc(int n, uint[] textures);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlBindTextureProc(uint target, uint texture);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlGenFramebuffersProc(int n, [Out] uint[] framebuffers);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlDeleteFramebuffersProc(int n, uint[] framebuffers);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlBindFramebufferProc(uint target, uint framebuffer);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlFramebufferTexture2DProc(uint target, uint attachment, uint textarget, uint texture, int level);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint GlCheckFramebufferStatusProc(uint target);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint GlGetErrorProc();
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlReadPixelsProc(int x, int y, int width, int height, uint format, uint type, [Out] byte[] pixels);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlTexParameteriProc(uint target, uint pname, int param);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint GlCreateShaderProc(uint type);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlDeleteShaderProc(uint shader);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlShaderSourceProc(uint shader, int count, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string[] sources, int[]? lengths);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlCompileShaderProc(uint shader);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint GlCreateProgramProc();
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlDeleteProgramProc(uint program);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlAttachShaderProc(uint program, uint shader);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlLinkProgramProc(uint program);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlUseProgramProc(uint program);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlViewportProc(int x, int y, int width, int height);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlDrawArraysProc(uint mode, int first, int count);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlClearColorProc(float r, float g, float b, float a);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlClearProc(uint mask);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlGetShaderivProc(uint shader, uint pname, out int value);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlGetProgramivProc(uint program, uint pname, out int value);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint ComReleaseProc(nint self);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate nint BlobGetBufferPointerProc(nint self);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate nuint BlobGetBufferSizeProc(nint self);
+
+    private static T? TryGetDelegate<T>(nint lib, string name) where T : Delegate =>
+        NativeLibrary.TryGetExport(lib, name, out nint addr) && addr != 0
+            ? Marshal.GetDelegateForFunctionPointer<T>(addr)
+            : null;
+
+    private static bool TryLoadAngleDll(out nint handle)
+    {
+        if (NativeLibrary.TryLoad("av_libglesv2.dll", typeof(D3D11AngleInterop).Assembly, null, out handle))
+        {
+            return true;
+        }
+        return NativeLibrary.TryLoad("av_libglesv2.dll", out handle);
+    }
+
+    [DllImport("d3dcompiler_47.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int D3DCompile(
+        byte[] srcData,
+        nuint srcDataSize,
+        nint sourceName,
+        nint defines,
+        nint include,
+        [MarshalAs(UnmanagedType.LPStr)] string entrypoint,
+        [MarshalAs(UnmanagedType.LPStr)] string target,
+        uint flags1,
+        uint flags2,
+        out nint code,
+        out nint errorMsgs);
+
+    private static byte[] CompileHlsl(string hlsl, string entryPoint, string profile)
+    {
+        byte[] srcBytes = Encoding.UTF8.GetBytes(hlsl);
+        int hr = D3DCompile(srcBytes, (nuint)srcBytes.Length, 0, 0, 0, entryPoint, profile, 0, 0, out nint codeBlob, out nint errBlob);
+
+        try
+        {
+            if (hr < 0 || codeBlob == 0)
+            {
+                string errText = errBlob != 0 ? Encoding.UTF8.GetString(ReadBlobBytes(errBlob)) : $"HRESULT 0x{hr:X8}";
+                throw new InvalidOperationException($"HLSL compilation ({profile}/{entryPoint}) failed: {errText}");
+            }
+
+            return ReadBlobBytes(codeBlob);
+        }
+        finally
+        {
+            ReleaseCom(errBlob);
+            ReleaseCom(codeBlob);
+        }
+    }
+
+    private static byte[] ReadBlobBytes(nint blob)
+    {
+        nint vtbl = Marshal.ReadIntPtr(blob);
+        var getPtr = Marshal.GetDelegateForFunctionPointer<BlobGetBufferPointerProc>(Marshal.ReadIntPtr(vtbl, 3 * IntPtr.Size));
+        var getSize = Marshal.GetDelegateForFunctionPointer<BlobGetBufferSizeProc>(Marshal.ReadIntPtr(vtbl, 4 * IntPtr.Size));
+        nint ptr = getPtr(blob);
+        int size = checked((int)getSize(blob));
+        if (ptr == 0 || size == 0)
+        {
+            return [];
+        }
+        var data = new byte[size];
+        Marshal.Copy(ptr, data, 0, size);
+        return data;
+    }
+
+    private static void ReleaseCom(nint comPtr)
+    {
+        if (comPtr != 0)
+        {
+            nint vtbl = Marshal.ReadIntPtr(comPtr);
+            var release = Marshal.GetDelegateForFunctionPointer<ComReleaseProc>(Marshal.ReadIntPtr(vtbl, 2 * IntPtr.Size));
+            _ = release(comPtr);
+        }
+    }
+}
