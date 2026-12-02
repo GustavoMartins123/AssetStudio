@@ -2537,6 +2537,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "_WaveOffset"
                 or "_WaveAndDistance"
                 or "_CameraPosition"
+                or "_CameraDirection"
                 or "_CameraRight"
                 or "_CameraUp"
                 or "_TreeBillboardCameraRight"

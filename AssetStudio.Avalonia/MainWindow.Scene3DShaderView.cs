@@ -739,9 +739,18 @@ public partial class MainWindow
             request.ViewRightHanded,
             request.ProjectionOpenGl,
             request.EyeRightHanded);
-        // request.EffectiveLighting, request.NearPlane, and request.FarPlane are captured on the request
-        // for integration with SceneRenderer.Render's scene lighting and explicit clip-plane parameters.
-        var frame = renderer.Render(draws, view, projection, eye, request.PixelWidth, request.PixelHeight, time, renderToken);
+        var frame = renderer.Render(
+            draws,
+            view,
+            projection,
+            eye,
+            request.PixelWidth,
+            request.PixelHeight,
+            time,
+            renderToken,
+            sceneLighting: request.EffectiveLighting,
+            cameraNear: request.NearPlane,
+            cameraFar: request.FarPlane);
         Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
         return new Scene3DShaderRenderOutcome(Skipped: false, Frame: frame, HasAnimatedDraw: hasAnimatedDraw, Signature: signature);
     }
