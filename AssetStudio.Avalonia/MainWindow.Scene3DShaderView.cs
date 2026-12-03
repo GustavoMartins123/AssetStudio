@@ -203,6 +203,8 @@ public partial class MainWindow
     private bool _scene3DShaderHasAnimatedVisibleDraws;
     private bool _scene3DShaderHasRenderedUnifiedFrame;
     private bool _scene3DShaderNeedsFrameRefresh;
+    private bool _scene3DShaderWorkerCreatedWithSharedPresent;
+    private long? _scene3DShaderWorkerAdapterLuid;
     private int _scene3DShaderGeneration;
     private long _scene3DShaderRenderSequence;
     private long _scene3DShaderLastAppliedRenderSequence;
@@ -342,8 +344,14 @@ public partial class MainWindow
 
         var worker = _scene3DShaderWorker;
         _scene3DShaderWorker = null;
+        _scene3DShaderWorkerCreatedWithSharedPresent = false;
+        _scene3DShaderWorkerAdapterLuid = null;
         var session = _scene3DShaderAssetSession;
         _scene3DShaderAssetSession = null;
+
+        // Clear the GL control's pending frame synchronously BEFORE disposing the worker
+        // so the GL render thread never dereferences a shared present handle from a torn-down device.
+        GLPreviewControl?.SetScene3DShaderFrame(null);
 
         if (worker != null)
         {
@@ -379,7 +387,6 @@ public partial class MainWindow
         ClearScene3DShaderSceneState(clearStreamCaches: !ViewModel.Scene3DPreview.IsSceneModeActive);
         _scene3DShaderClock.Reset();
         ViewModel.Scene3DPreview.ShaderViewStatusText = string.Empty;
-        GLPreviewControl?.SetScene3DShaderFrame(null);
     }
 
     private void ClearScene3DShaderSceneState(bool clearStreamCaches = true)
@@ -837,8 +844,15 @@ public partial class MainWindow
         }
 
         var worker = _scene3DShaderWorker;
+        bool zeroCopyUpgradedAfterGlInit = worker != null
+            && GLPreviewControl.SupportsZeroCopyD3D11Interop
+            && (!_scene3DShaderWorkerCreatedWithSharedPresent
+                || _scene3DShaderWorkerAdapterLuid != GLPreviewControl.PreferredD3D11AdapterLuid);
         bool isNewSnapshot = false;
-        if (worker == null || _scene3DShaderAssetSession == null || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot))
+        if (worker == null
+            || _scene3DShaderAssetSession == null
+            || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot)
+            || zeroCopyUpgradedAfterGlInit)
         {
             isNewSnapshot = true;
             ResetWorkerForNewSnapshot(request.Snapshot);
@@ -1052,6 +1066,7 @@ public partial class MainWindow
             hash.Add(draw.ReceiveShadows);
             hash.Add(draw.LightmapIndex);
             hash.Add(draw.ReflectionProbeIndex);
+            hash.Add(draw.ShadowPassOnly);
             hash.Add(draw.WorldUnity);
         }
 
@@ -1105,7 +1120,8 @@ public partial class MainWindow
 
             int selectedMaterialKey;
             bool isFallbackPbr;
-            bool isLiveEdited = !item.IsShadowsOnly
+            bool isShadowOnly = item.IsShadowsOnly || visible.IsShadowOnlyCapture;
+            bool isLiveEdited = !isShadowOnly
                 && request.LiveEditedItemIndices != null
                 && request.LiveEditedItemIndices.Contains(item.Index);
 
@@ -1173,9 +1189,10 @@ public partial class MainWindow
                 LightmapScaleOffset: item.LightmapScaleOffset,
                 ReflectionProbeIndex: probeIdx,
                 WorldCenterUnity: worldCenterUnity,
-                WorldBoundsExtentUnity: worldBoundsExtentUnity));
+                WorldBoundsExtentUnity: worldBoundsExtentUnity,
+                ShadowPassOnly: visible.IsShadowOnlyCapture));
 
-            if (!item.IsShadowsOnly)
+            if (!isShadowOnly)
             {
                 if (isFallbackPbr)
                 {
@@ -1252,6 +1269,10 @@ public partial class MainWindow
             previousCts.Dispose();
         }
 
+        // Clear GL's pending frame synchronously BEFORE scheduling async worker disposal so
+        // the GL render thread never attempts to wrap or bind a shared handle from a disposed device.
+        GLPreviewControl?.SetScene3DShaderFrame(null);
+
         var oldWorker = _scene3DShaderWorker;
         var oldSession = _scene3DShaderAssetSession;
         if (oldWorker != null)
@@ -1280,6 +1301,8 @@ public partial class MainWindow
 
         long? preferredLuid = GLPreviewControl?.PreferredD3D11AdapterLuid;
         bool enableSharedPresent = GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
+        _scene3DShaderWorkerCreatedWithSharedPresent = enableSharedPresent;
+        _scene3DShaderWorkerAdapterLuid = preferredLuid;
         _scene3DShaderWorker = new Scene3DShaderViewWorker(() => CreateScene3DShaderRenderer(preferredLuid, enableSharedPresent));
         _scene3DShaderAssetSession = new Scene3DShaderAssetSession(assetsManager, ResolveSceneDependencyDiskPath);
         _scene3DShaderSnapshot = snapshot;
@@ -1306,8 +1329,6 @@ public partial class MainWindow
                 }
             }
         }
-
-        GLPreviewControl?.SetScene3DShaderFrame(null);
 
         var prepToken = _scene3DShaderPrepCts!.Token;
         int generation = _scene3DShaderGeneration;
@@ -1403,11 +1424,10 @@ public partial class MainWindow
                             var reflTex = session.TryPrepareTexture(reflRef, linearColorSpace: true, cache, prepToken, out var reflFormat);
                             if (reflTex is { Dimension: ShaderPreviewTextureDimension.Cube })
                             {
-                                float reflIntensity = float.IsFinite(env.ReflectionIntensity)
-                                    ? Math.Clamp(env.ReflectionIntensity, 0f, 8f)
-                                    : 1f;
+                                // Pass base intensity 1.0 here because SceneRenderer.ResolveFrameEnvironmentAndBakeIbl
+                                // applies env.ReflectionIntensity dynamically each frame (avoiding squaring intensity).
                                 await worker.EnqueueUploadAsync(
-                                    r => r.SetEnvironmentReflection(reflTex, reflFormat, reflIntensity),
+                                    r => r.SetEnvironmentReflection(reflTex, reflFormat, intensity: 1f),
                                     prepToken).ConfigureAwait(false);
                                 anyEnvUploaded = true;
                             }
@@ -1952,6 +1972,13 @@ public partial class MainWindow
                         {
                             hasMoreAfterWave = true;
                         }
+                    }
+
+                    // Skip real-shader compilation for frustum-culled off-screen shadow casters so they never
+                    // delay visible on-screen shader streaming (they cast shadows via Fallback PBR or already-loaded shaders).
+                    if (sortedVisible[i].IsShadowOnlyCapture)
+                    {
+                        continue;
                     }
 
                     // Stream real Unity shaders in background waves (dual-keyed by lightmap state).

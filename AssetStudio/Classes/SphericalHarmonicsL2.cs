@@ -98,14 +98,17 @@ namespace AssetStudio
                   b3 = Sanitize(sh[21]), b4 = Sanitize(sh[22]), b5 = Sanitize(sh[23]),
                   b6 = Sanitize(sh[24]), b7 = Sanitize(sh[25]), b8 = Sanitize(sh[26]);
 
+            // Unity's serialized SphericalHarmonicsL2 (m_AmbientProbe, m_BakedCoefficients)
+            // already stores basis- and cosine-lobe-premultiplied coefficients, matching
+            // Unity's CoreRP SphericalHarmonicsL2Utils.GetShaderConstantsFromNormalizedSH.
             return new UnityShaderShVectors(
-                ShAr: new System.Numerics.Vector4(C1 * r3, C1 * r1, C1 * r2, C0 * r0 - C3 * r6),
-                ShAg: new System.Numerics.Vector4(C1 * g3, C1 * g1, C1 * g2, C0 * g0 - C3 * g6),
-                ShAb: new System.Numerics.Vector4(C1 * b3, C1 * b1, C1 * b2, C0 * b0 - C3 * b6),
-                ShBr: new System.Numerics.Vector4(C2 * r4, C2 * r5, 3f * C3 * r6, C2 * r7),
-                ShBg: new System.Numerics.Vector4(C2 * g4, C2 * g5, 3f * C3 * g6, C2 * g7),
-                ShBb: new System.Numerics.Vector4(C2 * b4, C2 * b5, 3f * C3 * b6, C2 * b7),
-                ShC:  new System.Numerics.Vector4(C4 * r8, C4 * g8, C4 * b8, 1f));
+                ShAr: new System.Numerics.Vector4(r3, r1, r2, r0 - r6),
+                ShAg: new System.Numerics.Vector4(g3, g1, g2, g0 - g6),
+                ShAb: new System.Numerics.Vector4(b3, b1, b2, b0 - b6),
+                ShBr: new System.Numerics.Vector4(r4, r5, 3f * r6, r7),
+                ShBg: new System.Numerics.Vector4(g4, g5, 3f * g6, g7),
+                ShBb: new System.Numerics.Vector4(b4, b5, 3f * b6, b7),
+                ShC:  new System.Numerics.Vector4(r8, g8, b8, 1f));
         }
 
         public static SphericalHarmonicsL2 ReadBinary(ObjectReader reader)

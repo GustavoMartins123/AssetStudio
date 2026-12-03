@@ -46,9 +46,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _fallbackResourcesInitialized;
         private SceneFrameCb _cachedFallbackFrameCb;
 
-        // Post-resolve pipelines (GPU ACES tonemap + Built-in gamma merge)
+        // Post-resolve pipelines (GPU ACES tonemap + Built-in gamma opaque & transparent merge)
         private GpuGraphicsPipelineHandle _acesTonemapResolvePipeline;
         private GpuGraphicsPipelineHandle _builtinGammaMergePipeline;
+        private GpuGraphicsPipelineHandle _builtinGammaTransparentMergePipeline;
         private bool _postPipelinesInitialized;
 
         // Unified extra targets (rebuilt on resize)
@@ -58,6 +59,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly GpuTextureHandle[] _presentSlots = new GpuTextureHandle[2];
         private readonly nint[] _presentSlotHandles = new nint[2];
+        private readonly Queue<(long RetireFrameId, GpuTextureHandle Texture)> _retiredPresentSlots = new();
         private GpuTextureHandle _presentReadbackTarget;
         private int _presentWidth;
         private int _presentHeight;
@@ -164,6 +166,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
 
+            var gammaTransparentMergeState = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false,
+                Blend = true,
+                Source = ShaderPreviewBlend.One,
+                Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
+                SourceAlpha = ShaderPreviewBlend.One,
+                DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
+                Operation = ShaderPreviewBlendOp.Add,
+                AlphaOperation = ShaderPreviewBlendOp.Add
+            };
+
+            _builtinGammaTransparentMergePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.BuiltinGammaTransparentMergePs),
+                State: gammaTransparentMergeState,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
             if (!_fallbackLinearClampSampler.IsValid)
             {
                 _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
@@ -190,8 +213,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _builtinGammaHeight = height;
         }
 
-        private void EnsureUnifiedPresentTargets(int width, int height, bool useSharedPresent)
+        private void EnsureUnifiedPresentTargets(int width, int height, bool useSharedPresent, long frameId)
         {
+            ReclaimRetiredPresentSlots(frameId, forceAll: false);
+
             bool effectiveShared = useSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
             if (_presentWidth == width && _presentHeight == height && _presentIsShared == effectiveShared
                 && (effectiveShared ? (_presentSlots[0].IsValid && _presentSlots[1].IsValid) : _presentReadbackTarget.IsValid))
@@ -199,7 +224,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            ReleasePresentTargets();
+            // Defer destruction of active shared present slots across resize boundaries so the
+            // presentation thread never dereferences a destroyed handle mid-resize.
+            RetireActiveSharedPresentSlots(frameId);
+            ReleaseTexture(_presentReadbackTarget);
+            _presentReadbackTarget = default;
             _presentWidth = width;
             _presentHeight = height;
             _presentIsShared = effectiveShared;
@@ -230,6 +259,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void RetireActiveSharedPresentSlots(long frameId)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                if (_presentSlots[i].IsValid)
+                {
+                    _retiredPresentSlots.Enqueue((frameId, _presentSlots[i]));
+                    _presentSlots[i] = default;
+                    _presentSlotHandles[i] = 0;
+                }
+            }
+            ReclaimRetiredPresentSlots(frameId, forceAll: false);
+        }
+
+        private void ReclaimRetiredPresentSlots(long currentFrameId, bool forceAll)
+        {
+            const long GraceFrames = 2;
+            const int MaxRetiredSlots = 6;
+            while (_retiredPresentSlots.Count > 0)
+            {
+                var head = _retiredPresentSlots.Peek();
+                if (!forceAll && (currentFrameId - head.RetireFrameId) < GraceFrames && _retiredPresentSlots.Count <= MaxRetiredSlots)
+                {
+                    break;
+                }
+
+                _retiredPresentSlots.Dequeue();
+                ReleaseTexture(head.Texture);
+            }
+        }
+
         private void ReleasePresentTargets()
         {
             for (int i = 0; i < 2; i++)
@@ -238,6 +298,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _presentSlots[i] = default;
                 _presentSlotHandles[i] = 0;
             }
+            ReclaimRetiredPresentSlots(long.MaxValue, forceAll: true);
             ReleaseTexture(_presentReadbackTarget);
             _presentReadbackTarget = default;
             _presentWidth = 0;
@@ -507,17 +568,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearBindings();
         }
 
+        private void ExecuteBuiltinGammaTransparentMergePass(GpuTextureHandle hdrTarget, int width, int height)
+        {
+            EnsureFullscreenPostPipelines();
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: hdrTarget,
+                DepthTarget: default,
+                Pipeline: _builtinGammaTransparentMergePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: width,
+                ViewportHeight: height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, _builtinGammaTarget);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+        }
+
         private byte[] ExecuteGpuAcesTonemapAndPresent(
             GpuTextureHandle hdrTarget,
             int width,
             int height,
+            long frameId,
             Scene3DShaderRenderOptions options,
             out nint sharedHandle,
             out int presentSlotIndex)
         {
             EnsureFullscreenPostPipelines();
             bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
-            EnsureUnifiedPresentTargets(width, height, requestShared);
+            EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
 
             sharedHandle = 0;
             presentSlotIndex = -1;

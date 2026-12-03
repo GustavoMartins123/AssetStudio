@@ -15,7 +15,8 @@ namespace AssetStudio.Avalonia
         System.Numerics.Matrix4x4 WorldRightHanded,
         float ViewDepth,
         System.Numerics.Vector3 EffectiveWorldMinRH = default,
-        System.Numerics.Vector3 EffectiveWorldMaxRH = default);
+        System.Numerics.Vector3 EffectiveWorldMaxRH = default,
+        bool IsShadowOnlyCapture = false);
 
     public sealed record Scene3DShaderViewRequest(
         System.Numerics.Matrix4x4 ViewRightHanded,
@@ -43,6 +44,10 @@ namespace AssetStudio.Avalonia
         internal const int SceneShaderMaxSettledLongEdge = 2560;
         internal const float SceneShaderPoseAbsoluteEpsilon = 1e-5f;
         internal const float SceneShaderPoseRelativeEpsilon = 1e-6f;
+        internal const int AngleZeroCopyMaxConsecutiveFailures = 3;
+
+        private int _lastRequestedSceneShaderWidth;
+        private int _lastRequestedSceneShaderHeight;
 
         private const string vsSceneShaderComposite = @"
 out vec2 vUv;
@@ -745,6 +750,8 @@ void main()
 
             double scale = global::Avalonia.Controls.TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
             var (width, height) = ComputeSceneShaderTargetSize(Bounds.Width, Bounds.Height, scale, isInteractiveQuality: false);
+            Volatile.Write(ref _lastRequestedSceneShaderWidth, width);
+            Volatile.Write(ref _lastRequestedSceneShaderHeight, height);
 
             Scene3DLiveTransformOverride[] overrides;
             int sessionVersion;
@@ -857,9 +864,30 @@ void main()
                 bool passes = hasTransformOverride
                     ? PassesFilterWithOverride(item, filters, active)
                     : Scene3DSceneBuilder.PassesFilter(item, filters);
-                bool hasAnimatedMesh = animatedMeshes.ContainsKey(item.Index);
-                if (!passes || !active || (!hasAnimatedMesh && filters.EnableFrustumCulling && !frustum.IntersectsAabb(min, max)))
+                if (!passes || !active)
                 {
+                    continue;
+                }
+
+                bool hasAnimatedMesh = animatedMeshes.ContainsKey(item.Index);
+                if (!hasAnimatedMesh && filters.EnableFrustumCulling && !frustum.IntersectsAabb(min, max))
+                {
+                    // Preserve off-screen opaque shadow casters within shadow distance so objects
+                    // behind or beside the camera continue casting shadows into the visible viewport
+                    // without entering the color pass.
+                    if (vm.EnableShadows
+                        && item.CastShadows != Renderer.ShadowCastingModeOff
+                        && item.AlphaMode != 2)
+                    {
+                        var offCenterWorld = (min + max) * 0.5f;
+                        float boundsRadius = System.Numerics.Vector3.Distance(min, max) * 0.5f;
+                        float maxCasterDist = 180f + boundsRadius;
+                        if (System.Numerics.Vector3.DistanceSquared(offCenterWorld, eye) <= maxCasterDist * maxCasterDist)
+                        {
+                            var offViewCenter = System.Numerics.Vector3.Transform(offCenterWorld, view);
+                            visible.Add(new Scene3DShaderViewItem(item, world, -offViewCenter.Z, min, max, IsShadowOnlyCapture: true));
+                        }
+                    }
                     continue;
                 }
 
@@ -1211,6 +1239,8 @@ void main()
 
                     if (_d3d11AngleInterop.BindTexImage(eglSurface))
                     {
+                        _angleZeroCopyConsecutiveFailures = 0;
+                        _angleZeroCopyLastFailedHandle = 0;
                         try
                         {
                             DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: true);
@@ -1228,12 +1258,27 @@ void main()
                     EvictSceneShaderAngleSurface(new SharedPresentSurfaceKey(frame.SharedPresentHandle, frame.Width, frame.Height));
                 }
 
-                // If ANGLE zero-copy failed and this frame has no CPU RGBA fallback, permanently switch to
-                // PBO readback for this GL session and request an immediate re-render so the viewport never blanks.
+                // Tolerate transient resize / stale-handle races without permanently killing ANGLE zero-copy.
+                // Only fall back permanently to PBO readback after consecutive distinct failures on steady-state handles.
                 long minBytes = (long)frame.Width * frame.Height * 4;
                 if (frame.RgbaPixels == null || frame.RgbaPixels.Length < minBytes)
                 {
-                    _angleZeroCopyRuntimeDisabled = true;
+                    int expectedW = Volatile.Read(ref _lastRequestedSceneShaderWidth);
+                    int expectedH = Volatile.Read(ref _lastRequestedSceneShaderHeight);
+                    if (ShouldDisableAngleZeroCopyAfterFailure(
+                        frame.Width,
+                        frame.Height,
+                        frame.SharedPresentHandle,
+                        expectedW,
+                        expectedH,
+                        ref _angleZeroCopyConsecutiveFailures,
+                        ref _angleZeroCopyLastFailedHandle,
+                        ref _angleZeroCopyLastFailedWidth,
+                        ref _angleZeroCopyLastFailedHeight))
+                    {
+                        _angleZeroCopyRuntimeDisabled = true;
+                    }
+
                     MarkSceneShaderDirty();
                     SceneShaderLiveUpdateRequested?.Invoke();
                     return false;
@@ -1270,6 +1315,39 @@ void main()
 
             DrawUnifiedFullscreenBlit(sceneShaderColorTexture, alreadyBoundOnUnit0: false);
             return true;
+        }
+
+        internal static bool ShouldDisableAngleZeroCopyAfterFailure(
+            int frameWidth,
+            int frameHeight,
+            nint shareHandle,
+            int expectedWidth,
+            int expectedHeight,
+            ref int consecutiveFailures,
+            ref nint lastFailedHandle,
+            ref int lastFailedWidth,
+            ref int lastFailedHeight,
+            int maxConsecutiveFailures = AngleZeroCopyMaxConsecutiveFailures)
+        {
+            if (expectedWidth > 0 && expectedHeight > 0
+                && (frameWidth != expectedWidth || frameHeight != expectedHeight))
+            {
+                return false;
+            }
+
+            if (shareHandle != 0
+                && shareHandle == lastFailedHandle
+                && frameWidth == lastFailedWidth
+                && frameHeight == lastFailedHeight)
+            {
+                return false;
+            }
+
+            lastFailedHandle = shareHandle;
+            lastFailedWidth = frameWidth;
+            lastFailedHeight = frameHeight;
+            consecutiveFailures++;
+            return consecutiveFailures >= Math.Max(1, maxConsecutiveFailures);
         }
 
         private void DrawUnifiedFullscreenBlit(int glTextureId, bool alreadyBoundOnUnit0)
@@ -1713,6 +1791,10 @@ void main()
             }
 
             ReleaseSceneShaderCompositeTextures();
+            _angleZeroCopyConsecutiveFailures = 0;
+            _angleZeroCopyLastFailedHandle = 0;
+            _angleZeroCopyLastFailedWidth = 0;
+            _angleZeroCopyLastFailedHeight = 0;
             sceneShaderBytePboProbed = false;
             sceneShaderFloatPboProbed = false;
             sceneShaderPboDisabled = false;

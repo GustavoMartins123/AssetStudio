@@ -465,6 +465,249 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task AngleZeroCopyFailureResilience_IgnoresResizeMismatchesAndDuplicateHandles_AndSurvivesLiveResizes()
+    {
+        int failures = 0;
+        nint lastHandle = 0;
+        int lastW = 0, lastH = 0;
+
+        // 1. Stale-size resize frame MUST NOT increment steady-state failure counter or disable zero-copy.
+        Assert.False(MeshPreviewControl.ShouldDisableAngleZeroCopyAfterFailure(
+            frameWidth: 800, frameHeight: 600, shareHandle: (nint)0x1001,
+            expectedWidth: 1024, expectedHeight: 768,
+            ref failures, ref lastHandle, ref lastW, ref lastH));
+        Assert.Equal(0, failures);
+
+        // 2. First steady-state failure increments to 1 but does NOT permanently disable zero-copy.
+        Assert.False(MeshPreviewControl.ShouldDisableAngleZeroCopyAfterFailure(
+            frameWidth: 1024, frameHeight: 768, shareHandle: (nint)0x2001,
+            expectedWidth: 1024, expectedHeight: 768,
+            ref failures, ref lastHandle, ref lastW, ref lastH));
+        Assert.Equal(1, failures);
+
+        // 3. Duplicate retry of the SAME stale handle MUST NOT double-count.
+        Assert.False(MeshPreviewControl.ShouldDisableAngleZeroCopyAfterFailure(
+            frameWidth: 1024, frameHeight: 768, shareHandle: (nint)0x2001,
+            expectedWidth: 1024, expectedHeight: 768,
+            ref failures, ref lastHandle, ref lastW, ref lastH));
+        Assert.Equal(1, failures);
+
+        // 4. Second distinct steady-state failure increments to 2 (still resilient).
+        Assert.False(MeshPreviewControl.ShouldDisableAngleZeroCopyAfterFailure(
+            frameWidth: 1024, frameHeight: 768, shareHandle: (nint)0x2002,
+            expectedWidth: 1024, expectedHeight: 768,
+            ref failures, ref lastHandle, ref lastW, ref lastH));
+        Assert.Equal(2, failures);
+
+        // 5. Third distinct steady-state failure triggers permanent PBO fallback cleanly.
+        Assert.True(MeshPreviewControl.ShouldDisableAngleZeroCopyAfterFailure(
+            frameWidth: 1024, frameHeight: 768, shareHandle: (nint)0x2003,
+            expectedWidth: 1024, expectedHeight: 768,
+            ref failures, ref lastHandle, ref lastW, ref lastH));
+        Assert.Equal(3, failures);
+
+        // 6. Live D3D11 shared-present rapid resize test: deferred slot retirement keeps handles clean across resizes.
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        using var worker = new Scene3DShaderViewWorker(preferredAdapterLuid: null, enableSharedPresent: true);
+        var (verts, indices) = CreateQuadMesh();
+        await worker.EnqueueUploadAsync(r =>
+        {
+            r.AddMesh(1, verts, indices);
+            r.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+                BaseColorLinear: new NVector4(0.8f, 0.8f, 0.8f, 1f),
+                EmissionColorLinear: NVector4.Zero,
+                UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                IsDoubleSided: true));
+        });
+
+        var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 3f, 4f), NVector3.Zero, NVector3.UnitY);
+        var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 100f);
+        var (viewLh, projD3d, eyeLh) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 3f, 4f));
+        var draws = new[] { new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 5f, IsFallbackPbr: true) };
+        var sharedOpts = new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UseSharedPresent: true, RequireCpuReadback: false, UnifiedMode: true);
+
+        var frameA = await worker.ScheduleRender((r, t) => r.Render(draws, viewLh, projD3d, eyeLh, 64, 64, 0f, t, sharedOpts));
+        var frameB = await worker.ScheduleRender((r, t) => r.Render(draws, viewLh, projD3d, eyeLh, 96, 72, 0.016f, t, sharedOpts));
+        var frameC = await worker.ScheduleRender((r, t) => r.Render(draws, viewLh, projD3d, eyeLh, 128, 96, 0.032f, t, sharedOpts));
+
+        Assert.NotEqual(0, frameA.SharedPresentHandle);
+        Assert.NotEqual(0, frameB.SharedPresentHandle);
+        Assert.NotEqual(0, frameC.SharedPresentHandle);
+        Assert.NotEqual(frameA.SharedPresentHandle, frameB.SharedPresentHandle);
+        Assert.NotEqual(frameB.SharedPresentHandle, frameC.SharedPresentHandle);
+    }
+
+    [Fact]
+    public void OffScreenShadowCasters_RetainedAsShadowPassOnly_AndReflectionIntensityAppliedOnce()
+    {
+        var visibleGround = new Scene3DRenderItem
+        {
+            Index = 0,
+            MeshIndex = 0,
+            TextureIndex = -1,
+            Name = "Ground",
+            SourceFileName = "scene",
+            GameObjectPathId = 100,
+            MaterialName = "Ground",
+            ShaderName = "URP/Lit",
+            WorldMatrix = NMatrix.Identity,
+            WorldMin = new NVector3(-2f, -0.1f, -2f),
+            WorldMax = new NVector3(2f, 0.1f, 2f),
+            Tint = NVector4.One,
+            IsActive = true,
+            CastShadows = Renderer.ShadowCastingModeOn,
+            ReceiveShadows = 1
+        };
+
+        // Regular opaque wall positioned BEHIND the camera (z = +12 in RH while camera at (0,3,6) looks toward (0,0,0) = -Z)
+        var behindCameraCaster = new Scene3DRenderItem
+        {
+            Index = 1,
+            MeshIndex = 0,
+            TextureIndex = -1,
+            Name = "BehindWall",
+            SourceFileName = "scene",
+            GameObjectPathId = 102,
+            MaterialName = "Wall",
+            ShaderName = "URP/Lit",
+            WorldMatrix = NMatrix.CreateTranslation(0f, 3f, 12f),
+            WorldMin = new NVector3(-2f, 1f, 11f),
+            WorldMax = new NVector3(2f, 5f, 13f),
+            Tint = NVector4.One,
+            IsActive = true,
+            CastShadows = Renderer.ShadowCastingModeOn,
+            ReceiveShadows = 1
+        };
+
+        // Behind camera but CastShadows == Off -> MUST NOT be captured
+        var behindCameraNoShadow = new Scene3DRenderItem
+        {
+            Index = 2,
+            MeshIndex = 0,
+            TextureIndex = -1,
+            Name = "BehindNoShadow",
+            SourceFileName = "scene",
+            GameObjectPathId = 104,
+            MaterialName = "Wall",
+            ShaderName = "URP/Lit",
+            WorldMatrix = NMatrix.CreateTranslation(0f, 3f, 12f),
+            WorldMin = new NVector3(-2f, 1f, 11f),
+            WorldMax = new NVector3(2f, 5f, 13f),
+            Tint = NVector4.One,
+            IsActive = true,
+            CastShadows = Renderer.ShadowCastingModeOff,
+            ReceiveShadows = 1
+        };
+
+        var control = CreateScene3DControl(out _, out var vm, customItems: [visibleGround, behindCameraCaster, behindCameraNoShadow]);
+        vm.EnableFrustumCulling = true;
+        vm.EnableShadows = true;
+
+        var proj = new FreeFlyCameraState().ComputeProjectionMatrix(16f / 9f);
+        var eye = new NVector3(0f, 3f, 6f);
+        var view = NMatrix.CreateLookAt(eye, NVector3.Zero, NVector3.UnitY);
+        _ = control.TrySelectScene3DShaderFrameForComposite(view, proj, eye);
+
+        var reqOn = control.CaptureScene3DShaderViewRequest();
+        Assert.NotNull(reqOn);
+        var groundCap = Assert.Single(reqOn!.Items, x => x.Item.Index == 0);
+        Assert.False(groundCap.IsShadowOnlyCapture);
+        var behindCap = Assert.Single(reqOn.Items, x => x.Item.Index == 1);
+        Assert.True(behindCap.IsShadowOnlyCapture);
+        Assert.DoesNotContain(reqOn.Items, x => x.Item.Index == 2);
+
+        // When shadows are disabled, off-screen casters are not captured.
+        vm.EnableShadows = false;
+        var reqOff = control.CaptureScene3DShaderViewRequest();
+        Assert.NotNull(reqOff);
+        Assert.DoesNotContain(reqOff!.Items, x => x.Item.Index == 1);
+
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        // Live D3D11 check: ShadowPassOnly=true casts shadow WITHOUT entering color pass,
+        // and SetEnvironmentReflection(..., intensity: 1f) + env.ReflectionIntensity = 0.5f is applied once (not squared).
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        var (verts, indices) = CreateQuadMesh();
+        renderer.AddMesh(1, verts, indices);
+        renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0.85f, 0.85f, 0.85f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            Smoothness: 0.1f,
+            IsDoubleSided: true));
+        // Chrome mirror to inspect reflection intensity linearity (0.5 vs 1.0)
+        renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(1f, 1f, 1f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            Metallic: 1f,
+            Smoothness: 0.95f,
+            IsDoubleSided: true));
+
+        // 6-face solid white cubemap with intensity=1f (MainWindow passes 1f so env.ReflectionIntensity is applied once)
+        var whiteCubePixels = new byte[6 * 4];
+        for (int i = 0; i < whiteCubePixels.Length; i++) whiteCubePixels[i] = 255;
+        var whiteCube = new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, whiteCubePixels, 1, 1, 1, 0,
+            ArraySize: 6, Dimension: ShaderPreviewTextureDimension.Cube);
+        renderer.SetEnvironmentReflection(whiteCube, TextureFormat.RGBA32, intensity: 1f);
+
+        var viewRh = NMatrix.CreateLookAt(new NVector3(0f, 6f, 0.01f), NVector3.Zero, NVector3.UnitY);
+        var projGl = NMatrix.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 100f);
+        var (viewLh, projD3d, eyeLh) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(viewRh, projGl, new NVector3(0f, 6f, 0.01f));
+
+        var sun = new Scene3DLightInfo("Sun", LightType.Directional, new NVector3(0f, -1f, 0f), NVector3.One, 1.8f, 0f, true,
+            DirectionRH: new NVector3(0f, -1f, 0f), ShadowType: 2, ShadowStrength: 1f, IsSun: true);
+        var lighting = new Scene3DEffectiveLighting(NVector3.UnitY, new NVector3(1.8f), NVector3.UnitY, NVector3.Zero, new NVector3(0.05f), true, "Test")
+        {
+            MainLightInfo = sun,
+            UseSceneLights = true
+        };
+
+        var shadowPassOnlyFrame = renderer.Render(
+            [
+                new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.CreateScale(3f, 1f, 3f), ViewDepth: 6f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 1),
+                // Hovering caster with CastShadows=On(1) and ShadowPassOnly=true -> casts shadow but NOT drawn in color pass!
+                new Scene3DShaderDraw(1, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.CreateScale(1.2f, 1f, 1.2f) * NMatrix.CreateTranslation(0f, 2f, 0f), ViewDepth: 4f, IsFallbackPbr: true, CastShadows: Renderer.ShadowCastingModeOn, ReceiveShadows: 0, ShadowPassOnly: true)
+            ],
+            viewLh, projD3d, eyeLh, 64, 64, 0f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: true, EnableSkybox: false, EnableFog: false, UseSharedPresent: false, RequireCpuReadback: true, UnifiedMode: true),
+            sceneLighting: lighting, cameraNear: 0.1f, cameraFar: 100f);
+
+        int centerPx = (32 * 64 + 32) * 4;
+        int edgePx = (32 * 64 + 4) * 4;
+        Assert.True(shadowPassOnlyFrame.RgbaPixels[edgePx] > shadowPassOnlyFrame.RgbaPixels[centerPx] + 60,
+            $"Expected ShadowPassOnly=true caster to darken center ({shadowPassOnlyFrame.RgbaPixels[centerPx]}) relative to lit edge ({shadowPassOnlyFrame.RgbaPixels[edgePx]}).");
+
+        // Reflection intensity check: env.ReflectionIntensity = 0.5f vs 0.25f on chrome mirror with zero direct light.
+        var noSun = new Scene3DLightInfo("Off", LightType.Directional, new NVector3(0f, -1f, 0f), NVector3.Zero, 0f, 0f, true, ShadowType: 0);
+        var mirrorDraw = new[]
+        {
+            new Scene3DShaderDraw(0, MaterialKey: 2, MeshKey: 1, WorldUnity: NMatrix.CreateScale(3f, 1f, 3f), ViewDepth: 6f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0)
+        };
+        var envHalf = new Scene3DEnvironmentInfo { HasRenderSettings = true, AmbientMode = 3, AmbientSkyColor = NVector3.Zero, AmbientIntensity = 0f, ReflectionIntensity = 0.5f };
+        var lightingHalf = new Scene3DEffectiveLighting(NVector3.UnitY, NVector3.Zero, NVector3.UnitY, NVector3.Zero, NVector3.Zero, true, "ReflHalf")
+        {
+            MainLightInfo = noSun,
+            Environment = envHalf,
+            UseSceneLights = true
+        };
+        var frameHalf = renderer.Render(mirrorDraw, viewLh, projD3d, eyeLh, 32, 32, 0f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UnifiedMode: true),
+            sceneLighting: lightingHalf);
+        byte halfRefl = frameHalf.RgbaPixels[(16 * 32 + 16) * 4];
+        // Linear ~0.50 -> ACES(~0.50) ~= 0.42 -> sRGB ~= 175 (if squared to 0.25 -> ACES ~= 0.21 -> sRGB ~= 126).
+        _output.WriteLine($"Chrome mirror ReflectionIntensity=0.5 (single-applied): sRGB={halfRefl}");
+        Assert.True(halfRefl > 155, $"Expected single-applied env.ReflectionIntensity=0.5 to render bright (>155), not squared (~126); got {halfRefl}.");
+    }
+
+    [Fact]
     public void AngleZeroCopyUnifiedPresentShader_PreservesTopBottomVerticalOrientationInGles3Fbo()
     {
         if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())

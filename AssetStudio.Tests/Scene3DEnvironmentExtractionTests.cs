@@ -229,29 +229,40 @@ public sealed class Scene3DEnvironmentExtractionTests
         Assert.Equal(2.7f, probe[2, 8], 5);
 
         var vecs = probe.ToUnityShaderVectors();
-        Assert.Equal(SphericalHarmonicsL2.C1 * sh[3], vecs.ShAr.X, 5);
-        Assert.Equal(SphericalHarmonicsL2.C1 * sh[1], vecs.ShAr.Y, 5);
-        Assert.Equal(SphericalHarmonicsL2.C1 * sh[2], vecs.ShAr.Z, 5);
-        Assert.Equal(SphericalHarmonicsL2.C0 * sh[0] - SphericalHarmonicsL2.C3 * sh[6], vecs.ShAr.W, 5);
+        Assert.Equal(sh[3], vecs.ShAr.X, 5);
+        Assert.Equal(sh[1], vecs.ShAr.Y, 5);
+        Assert.Equal(sh[2], vecs.ShAr.Z, 5);
+        Assert.Equal(sh[0] - sh[6], vecs.ShAr.W, 5);
 
-        Assert.Equal(SphericalHarmonicsL2.C2 * sh[4], vecs.ShBr.X, 5);
-        Assert.Equal(SphericalHarmonicsL2.C2 * sh[5], vecs.ShBr.Y, 5);
-        Assert.Equal(3f * SphericalHarmonicsL2.C3 * sh[6], vecs.ShBr.Z, 5);
-        Assert.Equal(SphericalHarmonicsL2.C2 * sh[7], vecs.ShBr.W, 5);
+        Assert.Equal(sh[4], vecs.ShBr.X, 5);
+        Assert.Equal(sh[5], vecs.ShBr.Y, 5);
+        Assert.Equal(3f * sh[6], vecs.ShBr.Z, 5);
+        Assert.Equal(sh[7], vecs.ShBr.W, 5);
 
-        Assert.Equal(SphericalHarmonicsL2.C4 * sh[8], vecs.ShC.X, 5);
-        Assert.Equal(SphericalHarmonicsL2.C4 * sh[17], vecs.ShC.Y, 5);
-        Assert.Equal(SphericalHarmonicsL2.C4 * sh[26], vecs.ShC.Z, 5);
+        Assert.Equal(sh[8], vecs.ShC.X, 5);
+        Assert.Equal(sh[17], vecs.ShC.Y, 5);
+        Assert.Equal(sh[26], vecs.ShC.Z, 5);
         Assert.Equal(1f, vecs.ShC.W, 5);
 
-        // Constant ambient color (0.4, 0.5, 0.6) encoded in L0 must evaluate back to (0.4, 0.5, 0.6) for any normal
-        var flat = new float[27];
-        flat[0] = 0.4f / SphericalHarmonicsL2.C0;
-        flat[9] = 0.5f / SphericalHarmonicsL2.C0;
-        flat[18] = 0.6f / SphericalHarmonicsL2.C0;
-        var flatVecs = SphericalHarmonicsL2.ToUnityShaderVectors(flat);
+        // Constant white (1, 1, 1) Unity serialized ambient probe (sh[c,0] = 1, sh[c,1..8] = 0)
+        // must evaluate directly to (1, 1, 1) in HLSL SampleSH9 for any unit normal (no double C0..C4 scaling).
+        var white = new float[27];
+        white[0] = 1f;
+        white[9] = 1f;
+        white[18] = 1f;
+        var whiteVecs = SphericalHarmonicsL2.ToUnityShaderVectors(white);
         var n = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.3f, 0.8f, -0.5f));
         var n4 = new System.Numerics.Vector4(n, 1f);
+        Assert.Equal(1f, System.Numerics.Vector4.Dot(whiteVecs.ShAr, n4), 5);
+        Assert.Equal(1f, System.Numerics.Vector4.Dot(whiteVecs.ShAg, n4), 5);
+        Assert.Equal(1f, System.Numerics.Vector4.Dot(whiteVecs.ShAb, n4), 5);
+
+        // Constant ambient color (0.4, 0.5, 0.6) encoded in Unity premultiplied L0 evaluates directly back to (0.4, 0.5, 0.6).
+        var flat = new float[27];
+        flat[0] = 0.4f;
+        flat[9] = 0.5f;
+        flat[18] = 0.6f;
+        var flatVecs = SphericalHarmonicsL2.ToUnityShaderVectors(flat);
         Assert.Equal(0.4f, System.Numerics.Vector4.Dot(flatVecs.ShAr, n4), 4);
         Assert.Equal(0.5f, System.Numerics.Vector4.Dot(flatVecs.ShAg, n4), 4);
         Assert.Equal(0.6f, System.Numerics.Vector4.Dot(flatVecs.ShAb, n4), 4);
@@ -794,7 +805,7 @@ public sealed class Scene3DEnvironmentExtractionTests
         rs.m_SkyboxMaterial = new PPtr<Material>(0, 8001, sf);
         rs.m_Sun = new PPtr<Light>(0, sunLight.m_PathID, sf);
         rs.m_GeneratedSkyboxReflection = new PPtr<Texture>(0, 8002, sf);
-        var shCoeffs = new float[27]; shCoeffs[0] = 0.35f / SphericalHarmonicsL2.C0; shCoeffs[9] = 0.40f / SphericalHarmonicsL2.C0; shCoeffs[18] = 0.50f / SphericalHarmonicsL2.C0;
+        var shCoeffs = new float[27]; shCoeffs[0] = 0.35f; shCoeffs[9] = 0.40f; shCoeffs[18] = 0.50f;
         rs.m_AmbientProbe = new SphericalHarmonicsL2(shCoeffs);
         sf.AddObject(rs);
 

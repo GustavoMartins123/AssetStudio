@@ -701,7 +701,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
         var request = new DxbcGraphicsTranslationRequest(
             VertexBytecode: desc.Vertex.Bytecode,
-            FragmentBytecode: desc.DepthOnly ? null : desc.Fragment?.Bytecode,
+            FragmentBytecode: desc.Fragment?.Bytecode,
             Profile: _profile,
             GeometryBytecode: desc.Geometry?.Bytecode,
             HullBytecode: desc.Hull?.Bytecode,

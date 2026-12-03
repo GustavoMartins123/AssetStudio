@@ -807,7 +807,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Geometry, VK_SHADER_STAGE_GEOMETRY_BIT, desc.NativeGeometry, desc.Geometry, required: true)!);
             }
-            if (!desc.DepthOnly && (desc.NativeFragment != null || desc.Fragment != null))
+            if (desc.NativeFragment != null || desc.Fragment != null)
             {
                 stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Pixel, VK_SHADER_STAGE_FRAGMENT_BIT, desc.NativeFragment, desc.Fragment, required: true)!);
             }

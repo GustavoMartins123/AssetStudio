@@ -549,7 +549,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.AmbientGroundLinear = UrpRenderPipelineProvider.ComputeAmbientGround(fallbackAmbient);
             }
 
-            float envReflIntensity = env is { HasRenderSettings: true } && float.IsFinite(env.ReflectionIntensity)
+            float envReflIntensity = useSceneEnv && env is { HasRenderSettings: true } && float.IsFinite(env.ReflectionIntensity)
                 ? Math.Clamp(env.ReflectionIntensity, 0f, 8f)
                 : 1f;
             frameCtx.ReflectionIntensity = envReflIntensity;

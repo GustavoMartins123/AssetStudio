@@ -1130,6 +1130,188 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         Assert.Contains(1, afterRemove.RenderedItemIndices);
     }
 
+    [Fact]
+    public void FallbackPbrDirectEnergy_MatchesUnityUrpLit_BuiltInTransparentsAvoidDoubleGamma_AndHdrSrgbPreserved_LiveD3D11()
+    {
+        // 1. SrgbToLinearChannel must preserve HDR values > 1.0 (no >= 1f clamp).
+        Assert.True(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(2.0f) > 4.0f,
+            $"Expected HDR sRGB 2.0 to convert > 4.0 linear, got {D3D11ShaderPreviewRenderer.SrgbToLinearChannel(2.0f)}.");
+
+        if (!IsLiveD3D11Available()) return;
+
+        var (view, proj, eye) = CreateFrontCamera();
+        var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
+
+        // Compile a URP LightingPhysicallyBased-equivalent shader (PI-normalized diffuse = albedo * 0.96, no / PI)
+        byte[] urpLitVs = CompileHlsl(UrpShadowReceiverVsHlsl, "main", "vs_4_0");
+        byte[] urpLitPs = CompileHlsl("""
+            cbuffer UrpLitTest : register(b0)
+            {
+                float4 _MainLightColor;
+                float4 _BaseColor;
+            };
+            float4 main(float4 posCS : SV_Position, float3 posWS : TEXCOORD0) : SV_Target0
+            {
+                // Front-facing quad normal=(0,0,1), light=(0,0,1) -> NdotL=1.0; Unity URP diffuse = albedo * kDielectricSpec.a (0.96)
+                float3 diffuse = _BaseColor.rgb * 0.96;
+                return float4(diffuse * _MainLightColor.rgb, 1.0);
+            }
+            """, "main", "ps_4_0");
+        var urpLitScene = CreateMinimalUrpScene(
+            new LegacyShaderPreviewPass(
+                "URP/LitEnergyParity",
+                "ForwardLit",
+                "UniversalForward",
+                [],
+                new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
+                new ShaderPreviewStage(
+                    urpLitVs,
+                    [
+                        new ShaderPreviewBuffer("UnityPerCamera", 0, 64, [new ShaderPreviewParameter("unity_MatrixVP", 0, 4, 4, true, 1, 0)]),
+                        new ShaderPreviewBuffer("UnityPerDraw", 1, 64, [new ShaderPreviewParameter("unity_ObjectToWorld", 0, 4, 4, true, 1, 0)])
+                    ],
+                    []),
+                new ShaderPreviewStage(
+                    urpLitPs,
+                    [
+                        new ShaderPreviewBuffer("UrpLitTest", 0, 32,
+                        [
+                            new ShaderPreviewParameter("_MainLightColor", 0, 1, 4, false, 1, 0),
+                            new ShaderPreviewParameter("_BaseColor", 0, 1, 4, false, 1, 16)
+                        ])
+                    ],
+                    [])),
+            values: new Dictionary<string, NVector4>(StringComparer.Ordinal) { ["_BaseColor"] = new(0.5f, 0.5f, 0.5f, 1f) });
+
+        // Built-in gamma transparent shader outputting constant sRGB (0.5, 0.5, 0.5, 0.5)
+        byte[] biTransPs = CompileHlsl("""
+            float4 main(float4 posCS : SV_Position, float3 posWS : TEXCOORD0) : SV_Target0
+            {
+                return float4(0.5, 0.5, 0.5, 0.5);
+            }
+            """, "main", "ps_4_0");
+        var biTransPass = new LegacyShaderPreviewPass(
+            "Legacy/BuiltInGammaTransparent",
+            "FORWARD",
+            "ForwardBase",
+            [],
+            new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZWrite = false,
+                ZTest = ShaderPreviewDepth.LEqual,
+                Blend = true,
+                Source = ShaderPreviewBlend.SrcAlpha,
+                Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
+                Operation = ShaderPreviewBlendOp.Add
+            },
+            new ShaderPreviewStage(
+                urpLitVs,
+                [
+                    new ShaderPreviewBuffer("UnityPerCamera", 0, 64, [new ShaderPreviewParameter("unity_MatrixVP", 0, 4, 4, true, 1, 0)]),
+                    new ShaderPreviewBuffer("UnityPerDraw", 1, 64, [new ShaderPreviewParameter("unity_ObjectToWorld", 0, 4, 4, true, 1, 0)])
+                ],
+                []),
+            new ShaderPreviewStage(biTransPs, [], []));
+        var biTransScene = new ShaderPreviewScene(
+            "Legacy/BuiltInGammaTransparent",
+            ShaderPreviewGeometry.Sphere,
+            false,
+            [new ShaderPreviewDraw(biTransPass, new ShaderPreviewLight(NVector3.UnitZ, NVector3.One))],
+            NVector3.Zero,
+            [new ShaderPreviewLight(NVector3.UnitZ, NVector3.One)],
+            new Dictionary<string, NVector4>(StringComparer.Ordinal),
+            new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal),
+            [],
+            BuiltInLightingPass.None,
+            null,
+            new HashSet<string>(StringComparer.Ordinal))
+        {
+            UniversalPipeline = false,
+            LinearColorSpace = false,
+            PipelineKind = RenderPipelineKind.BuiltIn,
+            PipelineProvider = BuiltInRenderPipelineProvider.Instance,
+            RenderQueue = 3000
+        };
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMesh(1, quadVerts, quadIndices);
+        renderer.AddMaterial(1, urpLitScene);
+        renderer.AddMaterial(2, biTransScene);
+        // Zero-ambient dark cubemap so direct lighting energy is isolated cleanly
+        renderer.SetEnvironmentReflection(CreateSolidCubemapTexture(0, 0, 0, 255), TextureFormat.RGBA32, intensity: 1f);
+        renderer.SetFallbackMaterial(10, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0.5f, 0.5f, 0.5f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            Metallic: 0f,
+            Smoothness: 0.0f, // Rough matte surface to isolate direct diffuse + minor grazing spec
+            IsDoubleSided: true));
+        // Pure black opaque backdrop behind the Built-in gamma transparent quad
+        renderer.SetFallbackMaterial(11, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0f, 0f, 0f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            IsUnlit: true,
+            IsDoubleSided: true));
+
+        // Directional light shining directly onto the front quads (light traveling along -Z -> dirToLight = +Z)
+        var frontSun = new Scene3DLightInfo("FrontSun", LightType.Directional, new NVector3(0f, 0f, -1f), NVector3.One, 1.0f, 0f, true,
+            DirectionRH: new NVector3(0f, 0f, -1f), ShadowType: 0, IsSun: true);
+        var zeroAmbEnv = new Scene3DEnvironmentInfo
+        {
+            HasRenderSettings = true,
+            AmbientMode = 3,
+            AmbientSkyColor = NVector3.Zero,
+            AmbientIntensity = 0f,
+            ReflectionIntensity = 1f
+        };
+        var lighting = new Scene3DEffectiveLighting(
+            NVector3.UnitZ, NVector3.One, NVector3.UnitY, NVector3.Zero, NVector3.Zero, true, "EnergyParity")
+        {
+            MainLightInfo = frontSun,
+            Environment = zeroAmbEnv,
+            UseSceneLights = true
+        };
+
+        var frame = renderer.Render(
+            [
+                // Left (+0.85 LH): Fallback PBR quad
+                new Scene3DShaderDraw(0, MaterialKey: 10, MeshKey: 1,
+                    WorldUnity: NMatrix.CreateScale(0.45f, 0.45f, 1f) * NMatrix.CreateTranslation(0.85f, 0f, 0f),
+                    ViewDepth: 3.5f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0),
+                // Right (-0.85 LH): URP LightingPhysicallyBased quad
+                new Scene3DShaderDraw(1, MaterialKey: 1, MeshKey: 1,
+                    WorldUnity: NMatrix.CreateScale(0.45f, 0.45f, 1f) * NMatrix.CreateTranslation(-0.85f, 0f, 0f),
+                    ViewDepth: 3.5f, IsFallbackPbr: false, CastShadows: 0, ReceiveShadows: 0),
+                // Center: black opaque backdrop + Built-in gamma transparent (sRGB 0.5, a=0.5) in front
+                new Scene3DShaderDraw(2, MaterialKey: 11, MeshKey: 1,
+                    WorldUnity: NMatrix.CreateScale(0.35f, 0.35f, 1f) * NMatrix.CreateTranslation(0f, 0f, -0.3f),
+                    ViewDepth: 3.8f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0),
+                new Scene3DShaderDraw(3, MaterialKey: 2, MeshKey: 1,
+                    WorldUnity: NMatrix.CreateScale(0.35f, 0.35f, 1f) * NMatrix.CreateTranslation(0f, 0f, 0.2f),
+                    ViewDepth: 3.3f, IsFallbackPbr: false, CastShadows: 0, ReceiveShadows: 0)
+            ],
+            view, proj, eye, 128, 128, 0f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UnifiedMode: true),
+            sceneLighting: lighting);
+
+        var fbPx = ReadPixel(frame.RgbaPixels, 128, 28, 64);
+        var urpPx = ReadPixel(frame.RgbaPixels, 128, 100, 64);
+        var biTransPx = ReadPixel(frame.RgbaPixels, 128, 64, 64);
+        _output.WriteLine($"Energy parity: FallbackPBR=({fbPx.R},{fbPx.G},{fbPx.B}), URP=({urpPx.R},{urpPx.G},{urpPx.B}), BuiltInGammaTrans=({biTransPx.R},{biTransPx.G},{biTransPx.B})");
+
+        // Fallback PBR must match URP Lit direct energy closely (within 15/255, zero ~3.14x mismatch!).
+        Assert.InRange(Math.Abs(fbPx.R - urpPx.R), 0, 15);
+        Assert.True(fbPx.R > 150, $"Expected bright PI-normalized Fallback PBR direct lighting (>150), got {fbPx.R}.");
+
+        // Built-in gamma transparent sRGB 0.5 @ alpha 0.5 over black:
+        // Correct single-linearized linear value = SrgbToLinear(0.5)*0.5 ~= 0.107 -> ACES+sRGB ~= 92 (double-gamma would be ~139!).
+        int expectedTransSrgb = (int)MathF.Round(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(
+            D3D11ShaderPreviewRenderer.AcesToneMap(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 0.5f)) * 255f);
+        Assert.InRange(Math.Abs(biTransPx.R - expectedTransSrgb), 0, 10);
+    }
+
     // -------------------------------------------------------------------------
     // HLSL Test Shaders & Helpers
     // -------------------------------------------------------------------------

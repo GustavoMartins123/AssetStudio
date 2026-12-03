@@ -166,11 +166,11 @@ internal static partial class ShaderPreviewService
                         continue;
                     }
 
-                    textures.Add(name, depthInput ? CreateFarDepthTexture() : CreateSolidTexture([46, 46, 46, 255], 1));
+                    textures.Add(name, depthInput ? CreateFarDepthTexture(reversedZ: false) : CreateSolidTexture([46, 46, 46, 255], 1));
                     continue;
                 }
 
-                textures.Add(name, CreateUniversalTexture(name, binding.Dimension, material, textureSlots, reader, loadExternalSources, resolveAsset, effectiveCache, cancellationToken));
+                textures.Add(name, CreateUniversalTexture(name, binding.Dimension, material, textureSlots, reader, loadExternalSources, resolveAsset, effectiveCache, sceneCameraTextures, cancellationToken));
             }
         }
 
@@ -430,7 +430,7 @@ internal static partial class ShaderPreviewService
     private static ShaderPreviewTexture CreateUniversalTexture(string name, ShaderPreviewTextureDimension dimension, Material? material,
         IReadOnlyDictionary<string, UnityTexEnv> textureSlots, ShaderPreviewReader reader,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
-        ShaderPreviewSceneCache cache, CancellationToken cancellationToken)
+        ShaderPreviewSceneCache cache, bool reversedZ, CancellationToken cancellationToken)
     {
         if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
         {
@@ -482,7 +482,7 @@ internal static partial class ShaderPreviewService
 
             if (name.Contains("Shadowmap", StringComparison.OrdinalIgnoreCase))
             {
-                return CreateFarDepthTexture() with { Comparison = true };
+                return CreateFarDepthTexture(reversedZ) with { Comparison = true };
             }
         }
 
@@ -498,8 +498,8 @@ internal static partial class ShaderPreviewService
         };
     }
 
-    private static ShaderPreviewTexture CreateFarDepthTexture() =>
-        new(1, 1, 1, PreviewTextureFormat.R32Float, 4, false, BitConverter.GetBytes(1f), 0, 1, 1, 0);
+    private static ShaderPreviewTexture CreateFarDepthTexture(bool reversedZ = true) =>
+        new(1, 1, 1, PreviewTextureFormat.R32Float, 4, false, BitConverter.GetBytes(reversedZ ? 0f : 1f), 0, 1, 1, 0);
 
     private static NumericsMatrix4x4 ResolveUniversalMatrix(string name, int arraySize, NumericsMatrix4x4 view, NumericsMatrix4x4 projection)
     {

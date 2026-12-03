@@ -1019,6 +1019,7 @@ internal static partial class ShaderPreviewService
                     Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
                 }
             }
+            bool useReversedZDefaults = sceneCameraTextures;
             if (texture != null)
             {
                 // Resolved from material slot.
@@ -1033,7 +1034,7 @@ internal static partial class ShaderPreviewService
                 {
                     if (pipelineProvider.AllowSoftUniformFallbacks)
                     {
-                        texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, serialized);
+                        texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults);
                     }
                     else
                     {
@@ -1045,7 +1046,7 @@ internal static partial class ShaderPreviewService
                     texture = CreateDeclaredTexture(name, declared, cube, linearColorSpace);
                 }
             }
-            else if (pipelineProvider.TryProvideDefaultTexture(name, dimension, PreviewAmbientLinear, serialized) is { } pipelineTexture)
+            else if (pipelineProvider.TryProvideDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults) is { } pipelineTexture)
             {
                 texture = pipelineTexture;
                 if (image && name == "_GUIClipTexture")
@@ -1061,7 +1062,7 @@ internal static partial class ShaderPreviewService
             }
             else if (pipelineProvider.AllowSoftUniformFallbacks)
             {
-                texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, serialized);
+                texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults);
             }
             else
             {

@@ -365,7 +365,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 "_CameraOpaqueTexture" => SoftUniformDefaults.CreateSolid2D([115, 122, 132, 255]),
                 "_CameraDepthTexture" or "_DepthTex" => SoftUniformDefaults.CreateDepthTexture(reversedZ ? 0f : 1f),
                 "_CameraNormalsTexture" => SoftUniformDefaults.CreateSolid2D([128, 255, 128, 255]),
-                "_MainLightShadowmapTexture" or "_AdditionalLightsShadowmapTexture" => SoftUniformDefaults.CreateShadowTexture(),
+                "_MainLightShadowmapTexture" or "_AdditionalLightsShadowmapTexture" => SoftUniformDefaults.CreateShadowTexture(reversedZ),
                 "_BlitTexture" => SoftUniformDefaults.CreateSolid2D([140, 148, 160, 255]),
                 "_MainLightCookieTexture" or "_AdditionalLightsCookieAtlasTexture" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
                 "_DBufferTexture0" => SoftUniformDefaults.CreateSolid2D([0, 0, 0, 255]),
@@ -1653,9 +1653,9 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 ? new NumericsVector4(clampedStrength, softShadows ? 1f : 0f, shadowFadeScale, shadowFadeBias)
                 : NumericsVector4.Zero,
             ShadowmapSize: new NumericsVector4(invSize, invSize, safeSize, safeSize),
-            ShadowOffset0: new NumericsVector4(-halfTexel, -halfTexel, 0f, 0f),
-            ShadowOffset1: new NumericsVector4(halfTexel, -halfTexel, 0f, 0f),
-            ShadowOffset2: new NumericsVector4(-halfTexel, halfTexel, 0f, 0f),
+            ShadowOffset0: new NumericsVector4(-halfTexel, -halfTexel, halfTexel, -halfTexel),
+            ShadowOffset1: new NumericsVector4(-halfTexel, halfTexel, halfTexel, halfTexel),
+            ShadowOffset2: new NumericsVector4(halfTexel, -halfTexel, 0f, 0f),
             ShadowOffset3: new NumericsVector4(halfTexel, halfTexel, 0f, 0f));
     }
 

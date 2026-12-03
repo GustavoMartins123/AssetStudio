@@ -213,7 +213,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         if (Thread.CurrentThread != _thread && _thread.IsAlive)
         {
-            _thread.Join(TimeSpan.FromMilliseconds(100));
+            _thread.Join(TimeSpan.FromMilliseconds(1500));
         }
     }
 

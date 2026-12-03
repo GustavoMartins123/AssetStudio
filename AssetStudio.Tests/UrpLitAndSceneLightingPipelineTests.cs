@@ -651,7 +651,27 @@ public sealed class UrpLitAndSceneLightingPipelineTests
         Assert.Equal(new NVector4(0.85f, 1f, 0f, 0f), shadow.ShadowParams);
         Assert.Equal(new NVector4(1f / 2048f, 1f / 2048f, 2048f, 2048f), shadow.ShadowmapSize);
         Assert.Equal(-0.5f / 2048f, shadow.ShadowOffset0.X, 6);
+        Assert.Equal(-0.5f / 2048f, shadow.ShadowOffset0.Y, 6);
+        Assert.Equal(0.5f / 2048f, shadow.ShadowOffset0.Z, 6);
+        Assert.Equal(-0.5f / 2048f, shadow.ShadowOffset0.W, 6);
+        Assert.Equal(-0.5f / 2048f, shadow.ShadowOffset1.X, 6);
+        Assert.Equal(0.5f / 2048f, shadow.ShadowOffset1.Y, 6);
+        Assert.Equal(0.5f / 2048f, shadow.ShadowOffset1.Z, 6);
+        Assert.Equal(0.5f / 2048f, shadow.ShadowOffset1.W, 6);
+        Assert.Equal(0.5f / 2048f, shadow.ShadowOffset2.X, 6);
+        Assert.Equal(-0.5f / 2048f, shadow.ShadowOffset2.Y, 6);
+        Assert.Equal(0.5f / 2048f, shadow.ShadowOffset3.X, 6);
         Assert.Equal(0.5f / 2048f, shadow.ShadowOffset3.Y, 6);
+
+        // Default shadow textures respect Reversed-Z (0.0f unshadowed under GEqual) vs Forward-Z (1.0f under LEqual)
+        var revShadowTex = UrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
+            "_MainLightShadowmapTexture", ShaderPreviewTextureDimension.Texture2D, new NVector3(0.2f), reversedZ: true);
+        var fwdShadowTex = UrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
+            "_MainLightShadowmapTexture", ShaderPreviewTextureDimension.Texture2D, new NVector3(0.2f), reversedZ: false);
+        Assert.NotNull(revShadowTex);
+        Assert.NotNull(fwdShadowTex);
+        Assert.Equal(0f, System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(revShadowTex!.Pixels), 6);
+        Assert.Equal(1f, System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(fwdShadowTex!.Pixels), 6);
 
         // SH: Trilight exact pole & equator reconstruction
         var mainLight = new ShaderPreviewLight(NVector3.UnitY, NVector3.One);
@@ -680,6 +700,13 @@ public sealed class UrpLitAndSceneLightingPipelineTests
         var probeEnv = new Scene3DEnvironmentInfo { HasRenderSettings = true, AmbientMode = 0, AmbientProbeSh = probeCoeffs };
         var probeSh = UrpRenderPipelineProvider.ComputeSceneEnvironmentSh(probeEnv, new NVector3(0.05f), mainLight, useSceneEnvironment: true);
         Assert.Equal(SphericalHarmonicsL2.ToUnityShaderVectors(probeCoeffs), probeSh);
+
+        // Constant white Unity serialized ambient probe (sh[c,0]=1) must evaluate to (1,1,1)
+        var whiteProbeCoeffs = new float[27];
+        whiteProbeCoeffs[0] = 1f; whiteProbeCoeffs[9] = 1f; whiteProbeCoeffs[18] = 1f;
+        var whiteProbeEnv = new Scene3DEnvironmentInfo { HasRenderSettings = true, AmbientMode = 0, AmbientProbeSh = whiteProbeCoeffs };
+        var whiteProbeSh = UrpRenderPipelineProvider.ComputeSceneEnvironmentSh(whiteProbeEnv, new NVector3(0.05f), mainLight, useSceneEnvironment: true);
+        AssertVectorsClose(NVector3.One, EvalUnityShL2(whiteProbeSh, NVector3.Normalize(new NVector3(0.3f, 0.8f, -0.5f))));
 
         // SH: Flat mode
         var flatEnv = new Scene3DEnvironmentInfo { HasRenderSettings = true, AmbientMode = 3, AmbientSkyColor = new NVector3(0.5f, 0.5f, 0.5f), AmbientIntensity = 2f };

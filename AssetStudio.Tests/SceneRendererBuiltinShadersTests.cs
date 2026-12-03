@@ -129,7 +129,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
     [Fact]
     public void AllEmbeddedDxbcBlobs_HaveValidMagicChecksumsAndParseCleanly()
     {
-        Assert.Equal(11, SceneRendererBuiltinShaders.AllShaders.Count);
+        Assert.Equal(12, SceneRendererBuiltinShaders.AllShaders.Count);
 
         Span<byte> expectedDigest = stackalloc byte[16];
         foreach (var shader in SceneRendererBuiltinShaders.AllShaders)
@@ -164,7 +164,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
     [Fact]
     public void AllBuiltinPipelines_TranspileCleanlyToGlsl450AndGlsl410()
     {
-        Assert.Equal(7, SceneRendererBuiltinShaders.AllPipelines.Count);
+        Assert.Equal(8, SceneRendererBuiltinShaders.AllPipelines.Count);
 
         foreach (var pipe in SceneRendererBuiltinShaders.AllPipelines)
         {
@@ -252,7 +252,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
         using var device = new D3D11PreviewDevice();
         using (device.EnterContextScope())
         {
-            // Verify whether PreviewSamplerDesc exposes an explicit ComparisonFunc (post Wave-0 merge) or defaults to LEqual.
+            // Verify whether PreviewSamplerDesc exposes an explicit ComparisonFunc or defaults to LEqual.
             bool supportsGEqualComparison = TryCreateComparisonSampler(device, ShaderPreviewDepth.GEqual, out var shadowCmpSampler);
             bool useReversedZShadow = supportsGEqualComparison;
             if (!supportsGEqualComparison)
@@ -603,6 +603,58 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                 Assert.InRange(MathF.Abs((float)halves[4] - D3D11ShaderPreviewRenderer.SrgbToLinearChannel(188f / 255f)), 0f, 0.01f);
                 Assert.InRange(MathF.Abs((float)halves[5] - D3D11ShaderPreviewRenderer.SrgbToLinearChannel(128f / 255f)), 0f, 0.01f);
                 Assert.InRange(MathF.Abs((float)halves[6] - D3D11ShaderPreviewRenderer.SrgbToLinearChannel(64f / 255f)), 0f, 0.01f);
+            }
+
+            // --- 3b. BuiltinGammaTransparentMergePs unpremultiplies & blends sRGB transparents without double-gamma ---
+            {
+                // 3x1 source: [0] untouched (0,0,0,0), [1] premultiplied sRGB 0.5 at alpha=0.5 -> (64,64,64,128), [2] additive (128,64,0,0)
+                byte[] transSrcBytes = [0, 0, 0, 0, 64, 64, 64, 128, 128, 64, 0, 0];
+                var transSrc = device.CreateTexture(
+                    new PreviewTextureDesc(3, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource),
+                    transSrcBytes,
+                    [new PreviewTextureSubresource(0, transSrcBytes.Length, 12, transSrcBytes.Length)]);
+                var hdrDst = device.CreateTexture(new PreviewTextureDesc(
+                    3, 1, PreviewTextureFormat.Rgba16Float,
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+
+                var transMergePipe = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                    Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                    Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.BuiltinGammaTransparentMergePs),
+                    State: new ShaderPreviewState
+                    {
+                        Cull = ShaderPreviewCull.Off,
+                        ZTest = ShaderPreviewDepth.Always,
+                        ZWrite = false,
+                        Blend = true,
+                        Source = ShaderPreviewBlend.One,
+                        Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
+                        SourceAlpha = ShaderPreviewBlend.One,
+                        DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
+                        Operation = ShaderPreviewBlendOp.Add,
+                        AlphaOperation = ShaderPreviewBlendOp.Add
+                    },
+                    VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                    VertexStride: 0));
+
+                device.ClearBindings();
+                device.ClearColor(hdrDst, new NVector4(0.40f, 0.20f, 0.10f, 1.0f));
+                device.SetRenderPass(new PreviewRenderPassDesc(hdrDst, default, transMergePipe, 0, 0, 3, 1));
+                device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, transSrc);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, pointClamp);
+                device.DrawVertices(3);
+
+                byte[] outBytes = device.ReadPixels(hdrDst, 3, 1, PreviewTextureFormat.Rgba16Float);
+                var halves = MemoryMarshal.Cast<byte, Half>(outBytes);
+                // Pixel 0 untouched HDR
+                Assert.InRange((float)halves[0], 0.39f, 0.41f);
+                // Pixel 1: alpha=128/255 (~0.502), unpremult=(64/128)=0.5 -> SrgbToLinear(0.5) ~= 0.214 blended over 0.40 -> ~0.307
+                float a1 = 128f / 255f;
+                float expected1 = D3D11ShaderPreviewRenderer.SrgbToLinearChannel((64f / 255f) / a1) * a1 + 0.40f * (1f - a1);
+                Assert.InRange(MathF.Abs((float)halves[4] - expected1), 0f, 0.015f);
+                // Pixel 2: additive (a=0) -> 0.40 + SrgbToLinear(128/255)
+                float expected2 = 0.40f + D3D11ShaderPreviewRenderer.SrgbToLinearChannel(128f / 255f);
+                Assert.InRange(MathF.Abs((float)halves[8] - expected2), 0f, 0.015f);
             }
 
             // --- 4. ScreenSpaceShadowCollectPs returns 1.0 for sky (depth=0) and collects shadows for geometry ---

@@ -699,7 +699,7 @@ internal static class SoftUniformDefaults
         }
         if (hint.Equals("shadow", StringComparison.OrdinalIgnoreCase) || ContainsIgnoreCase(name, "Shadowmap"))
         {
-            return CreateShadowTexture();
+            return CreateShadowTexture(reversedZ);
         }
 
         byte[] color = SelectRgbaHintColor(name, explicitHint);
@@ -781,10 +781,10 @@ internal static class SoftUniformDefaults
         return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.R32Float, 4, false, bytes, 0, 1, 1, 0);
     }
 
-    internal static ShaderPreviewTexture CreateShadowTexture()
+    internal static ShaderPreviewTexture CreateShadowTexture(bool reversedZ = true)
     {
         var bytes = new byte[sizeof(float)];
-        BinaryPrimitives.WriteSingleLittleEndian(bytes, 1f);
+        BinaryPrimitives.WriteSingleLittleEndian(bytes, reversedZ ? 0f : 1f);
         return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.R32Float, 4, false, bytes, 1, 1, 1, 0,
             ArraySize: 1, Comparison: true, Dimension: ShaderPreviewTextureDimension.Texture2D);
     }

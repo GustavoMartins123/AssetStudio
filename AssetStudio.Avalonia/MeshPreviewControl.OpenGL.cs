@@ -679,6 +679,10 @@ void main()
         private Services.D3D11AngleInterop? _d3d11AngleInterop;
         private long? _preferredD3D11AdapterLuid;
         private volatile bool _angleZeroCopyRuntimeDisabled;
+        private int _angleZeroCopyConsecutiveFailures;
+        private nint _angleZeroCopyLastFailedHandle;
+        private int _angleZeroCopyLastFailedWidth;
+        private int _angleZeroCopyLastFailedHeight;
 
         public long? PreferredD3D11AdapterLuid => _preferredD3D11AdapterLuid;
         public bool SupportsZeroCopyD3D11Interop => !_angleZeroCopyRuntimeDisabled && _d3d11AngleInterop?.IsAvailable == true;
@@ -843,6 +847,12 @@ void main()
                     }
                     RequestNextFrameRendering();
                 }
+
+                if (SupportsZeroCopyD3D11Interop)
+                {
+                    MarkSceneShaderDirty();
+                    SceneShaderLiveUpdateRequested?.Invoke();
+                }
             }
             catch (Exception ex)
             {
@@ -883,6 +893,10 @@ void main()
             _d3d11AngleInterop = null;
             _preferredD3D11AdapterLuid = null;
             _angleZeroCopyRuntimeDisabled = false;
+            _angleZeroCopyConsecutiveFailures = 0;
+            _angleZeroCopyLastFailedHandle = 0;
+            _angleZeroCopyLastFailedWidth = 0;
+            _angleZeroCopyLastFailedHeight = 0;
             if (interop != null)
             {
                 try

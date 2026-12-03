@@ -40,7 +40,8 @@ internal readonly record struct Scene3DShaderDraw(
     NumericsVector4 LightmapScaleOffset = default,
     int ReflectionProbeIndex = -1,
     NumericsVector3 WorldCenterUnity = default,
-    NumericsVector3 WorldBoundsExtentUnity = default);
+    NumericsVector3 WorldBoundsExtentUnity = default,
+    bool ShadowPassOnly = false);
 
 internal readonly record struct Scene3DShaderRenderOptions(
     bool EnableShadows = true,
@@ -413,10 +414,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         if (!float.IsFinite(srgb) || srgb <= 0f)
         {
             return 0f;
-        }
-        if (srgb >= 1f)
-        {
-            return 1f;
         }
         return srgb <= 0.04045f
             ? srgb / 12.92f
@@ -1903,7 +1900,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             _shadowCastersScratch.Add(d);
                         }
 
-                        if (d.CastShadows == Renderer.ShadowCastingModeShadowsOnly)
+                        if (d.ShadowPassOnly || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly)
                         {
                             continue;
                         }
@@ -1931,7 +1928,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             _shadowCastersScratch.Add(d);
                         }
 
-                        if (d.CastShadows == Renderer.ShadowCastingModeShadowsOnly)
+                        if (d.ShadowPassOnly || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly)
                         {
                             continue;
                         }
@@ -2037,6 +2034,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _target,
                     width,
                     height,
+                    frameId,
                     options,
                     out nint sharedHandle,
                     out int presentSlotIndex);
@@ -2085,6 +2083,88 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 var material = _materials[item.MaterialKey];
+
+                // Built-in gamma transparent shaders output sRGB; render contiguous runs into _builtinGammaTarget
+                // and merge them via premultiplied sRGB-to-linear alpha blending so they are never double-gamma-encoded
+                // while preserving exact back-to-front ordering with linear URP/Fallback PBR transparents.
+                if (unifiedTransparentPass && !material.IsLinear)
+                {
+                    EnsureBuiltinGammaTarget(frameCtx.Width, frameCtx.Height);
+                    _device.ClearBindings();
+                    _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
+                    var gammaBindState = default(PassBindState);
+                    gammaBindState.LastLightmapIndex = int.MinValue;
+                    gammaBindState.LastFallbackMaterialKey = int.MinValue;
+
+                    int runEnd = i;
+                    while (runEnd < list.Count)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var runItem = list[runEnd];
+                        if (runItem.IsFallbackPbr)
+                        {
+                            break;
+                        }
+                        var runMat = _materials[runItem.MaterialKey];
+                        if (runMat.IsLinear)
+                        {
+                            break;
+                        }
+
+                        var runMesh = _meshes[runItem.MeshKey];
+                        var runDrawCtx = default(DrawContext);
+                        ResolvePerDrawEnvironment(in runItem, frameCtx, ref runDrawCtx);
+                        var runMatrixCache = new DrawMatrixCache
+                        {
+                            World = runItem.WorldUnity,
+                            IsMirrored = IsMirroredTransform(runItem.WorldUnity)
+                        };
+                        bool runDrawn = false;
+                        for (int passIdx = 0; passIdx < runMat.Passes.Length; passIdx++)
+                        {
+                            var compiledPass = runMat.Passes[passIdx];
+                            try
+                            {
+                                DrawRealObject(
+                                    _builtinGammaTarget,
+                                    runMat,
+                                    compiledPass,
+                                    in runMesh,
+                                    ref runMatrixCache,
+                                    ref gammaBindState,
+                                    frameCtx,
+                                    ref runDrawCtx,
+                                    useOverlayTransparentBlend: true,
+                                    rebindPerDrawCbSlot);
+                                runDrawn = true;
+                            }
+                            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                            {
+                                gammaBindState = default;
+                                gammaBindState.LastLightmapIndex = int.MinValue;
+                                gammaBindState.LastFallbackMaterialKey = int.MinValue;
+                                if (_warnedPassErrors.Add((runItem.MaterialKey, compiledPass.Operation.Pass.PassName)))
+                                {
+                                    Logger.Warning($"Scene shader pass '{compiledPass.Operation.Pass.PassName}' was skipped: {ex.Message}");
+                                }
+                            }
+                        }
+
+                        if (runDrawn)
+                        {
+                            rendered.Add(runItem.ItemIndex);
+                        }
+                        runEnd++;
+                    }
+
+                    ExecuteBuiltinGammaTransparentMergePass(colorTarget, frameCtx.Width, frameCtx.Height);
+                    bindState = default;
+                    bindState.LastLightmapIndex = int.MinValue;
+                    bindState.LastFallbackMaterialKey = int.MinValue;
+                    i = runEnd - 1;
+                    continue;
+                }
+
                 bindState.IsFallbackBound = false;
                 bool drawn = false;
                 var matrixCache = new DrawMatrixCache
