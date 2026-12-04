@@ -506,6 +506,20 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
             ref failures, ref lastHandle, ref lastW, ref lastH));
         Assert.Equal(3, failures);
 
+        // 5b. Non-blocking ANGLE busy result MUST NEVER increment failures or permanently disable zero-copy.
+        int busyFailures = 0;
+        nint busyLastHandle = 0;
+        int busyLastW = 0, busyLastH = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.False(MeshPreviewControl.ShouldDisableAngleZeroCopyAfterFailure(
+                frameWidth: 1024, frameHeight: 768, shareHandle: (nint)(0x3000 + i),
+                expectedWidth: 1024, expectedHeight: 768,
+                ref busyFailures, ref busyLastHandle, ref busyLastW, ref busyLastH,
+                isBusy: true));
+            Assert.Equal(0, busyFailures);
+        }
+
         // 6. Live D3D11 shared-present rapid resize test: deferred slot retirement keeps handles clean across resizes.
         if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
         {
@@ -921,6 +935,334 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
             if (pbuffer != 0) _ = destroySurface(display, pbuffer);
             _ = terminate(display);
         }
+    }
+
+    [Fact]
+    public void FallbackPbrDirtySync_UpdatesOnlyItemsReferencingChangedTexture()
+    {
+        var visibleItems = new List<Scene3DShaderViewItem>(50);
+        for (int i = 0; i < 50; i++)
+        {
+            var item = new Scene3DRenderItem
+            {
+                Index = i,
+                MeshIndex = 0,
+                TextureIndex = i is 5 or 19 ? 7 : i + 100,
+                NormalTextureIndex = i == 31 ? 7 : -1,
+                Name = $"Prop_{i}",
+                MaterialName = $"Mat_{i}",
+                MaterialPathId = i + 1,
+                MaterialSourceFileName = "scene0.assets"
+            };
+            visibleItems.Add(new Scene3DShaderViewItem(item, NMatrix.Identity, 5f + i));
+        }
+
+        var textureMeta = new Dictionary<int, MainWindow.Scene3DFallbackTextureMetadata>();
+        var uploadedSignatures = new Dictionary<int, MainWindow.Scene3DFallbackMaterialTextureSignature>();
+
+        // 1. Initial sync uploads all 50 materials once.
+        var initialDirty = MainWindow.CollectDirtyFallbackPbrMaterials(
+            visibleItems,
+            static item => item.Index + 1,
+            textureMeta,
+            uploadedSignatures);
+        Assert.Equal(50, initialDirty.Count);
+
+        // 2. Second pass with no new textures produces ZERO dirty rebuilds.
+        var secondDirty = MainWindow.CollectDirtyFallbackPbrMaterials(
+            visibleItems,
+            static item => item.Index + 1,
+            textureMeta,
+            uploadedSignatures);
+        Assert.Empty(secondDirty);
+
+        // 3. Single decoded texture #7 arrives -> ONLY the 3 items referencing texture #7 rebuild (zero O(N) storm).
+        textureMeta[7] = new MainWindow.Scene3DFallbackTextureMetadata(
+            Width: 256,
+            Height: 256,
+            PreserveAlpha: false,
+            HasTransparentPixels: false,
+            HasSrgbGpu: true,
+            HasLinearGpu: true,
+            Version: 1);
+
+        var dirtyAfterTex7 = MainWindow.CollectDirtyFallbackPbrMaterials(
+            visibleItems,
+            static item => item.Index + 1,
+            textureMeta,
+            uploadedSignatures);
+        Assert.Equal(3, dirtyAfterTex7.Count);
+        Assert.Contains(dirtyAfterTex7, static x => x.Item.Index == 5);
+        Assert.Contains(dirtyAfterTex7, static x => x.Item.Index == 19);
+        Assert.Contains(dirtyAfterTex7, static x => x.Item.Index == 31);
+
+        // 4. Subsequent frame without further texture changes rebuilds nothing.
+        var steadyDirty = MainWindow.CollectDirtyFallbackPbrMaterials(
+            visibleItems,
+            static item => item.Index + 1,
+            textureMeta,
+            uploadedSignatures);
+        Assert.Empty(steadyDirty);
+    }
+
+    [Fact]
+    public void BehindCameraShadowCasters_SortStrictlyAfterVisibleOnScreenItems()
+    {
+        var visibleFront = new Scene3DRenderItem
+        {
+            Index = 0,
+            MeshIndex = 0,
+            Name = "FrontHero",
+            SourceFileName = "scene0.assets",
+            GameObjectPathId = 2000,
+            IsActive = true,
+            WorldMatrix = NMatrix.CreateTranslation(0f, 0f, -5f),
+            WorldMin = new NVector3(-1f, -1f, -6f),
+            WorldMax = new NVector3(1f, 1f, -4f),
+            CastShadows = Renderer.ShadowCastingModeOn
+        };
+
+        var behindCameraCaster = new Scene3DRenderItem
+        {
+            Index = 1,
+            MeshIndex = 0,
+            Name = "BehindPillar",
+            SourceFileName = "scene0.assets",
+            GameObjectPathId = 2001,
+            IsActive = true,
+            WorldMatrix = NMatrix.CreateTranslation(0f, 0f, 12f),
+            WorldMin = new NVector3(-1f, -1f, 11f),
+            WorldMax = new NVector3(1f, 1f, 13f),
+            CastShadows = Renderer.ShadowCastingModeOn
+        };
+
+        var behindShadowsOnly = new Scene3DRenderItem
+        {
+            Index = 2,
+            MeshIndex = 0,
+            Name = "BehindShadowsOnly",
+            SourceFileName = "scene0.assets",
+            GameObjectPathId = 2002,
+            IsActive = true,
+            WorldMatrix = NMatrix.CreateTranslation(0f, 0f, 10f),
+            WorldMin = new NVector3(-1f, -1f, 9f),
+            WorldMax = new NVector3(1f, 1f, 11f),
+            CastShadows = Renderer.ShadowCastingModeShadowsOnly
+        };
+
+        var control = CreateScene3DControl(out _, out _, customItems: [behindCameraCaster, behindShadowsOnly, visibleFront]);
+        var proj = new FreeFlyCameraState().ComputeProjectionMatrix(16f / 9f);
+        var eye = new NVector3(0f, 0f, 5f);
+        var view = NMatrix.CreateLookAt(eye, new NVector3(0f, 0f, -5f), NVector3.UnitY);
+        _ = control.TrySelectScene3DShaderFrameForComposite(view, proj, eye);
+
+        var req = control.CaptureScene3DShaderViewRequest();
+        Assert.NotNull(req);
+        Assert.Equal(3, req!.Items.Count);
+
+        var sorted = new List<Scene3DShaderViewItem>(req.Items);
+        sorted.Sort(static (a, b) => a.ViewDepth.CompareTo(b.ViewDepth));
+
+        // On-screen visible item MUST sort strictly first with positive small ViewDepth.
+        Assert.Equal(0, sorted[0].Item.Index);
+        Assert.False(sorted[0].IsShadowOnlyCapture);
+        Assert.True(sorted[0].ViewDepth > 0f && sorted[0].ViewDepth < 100f);
+
+        // Both behind-camera shadow casters MUST have far positive depth >= 1_000_000 and sort AFTER visible items.
+        Assert.True(sorted[1].ViewDepth >= 1_000_000f);
+        Assert.True(sorted[2].ViewDepth >= 1_000_000f);
+        Assert.Contains(sorted, static x => x.Item.Index == 1 && x.IsShadowOnlyCapture && x.ViewDepth >= 1_000_000f);
+        Assert.Contains(sorted, static x => x.Item.Index == 2 && x.ViewDepth >= 1_000_000f);
+    }
+
+    [Fact]
+    public void PrepWavePriority_FastMeshSkip_StreamingThrottle_AndStatusBarFormat_WorkCleanly()
+    {
+        // Missing meshes load; FastUploaded meshes are NOT re-read from disk unless a ready real shader needs extra attributes.
+        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.None, itemHasReadyMaterialRequiringFullMesh: false));
+        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: false));
+        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.FullReady, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.Unsupported, itemHasReadyMaterialRequiringFullMesh: true));
+
+        // Background shader prep throttles concurrency to 1 while streaming is active, scaling up to 4 once streaming finishes.
+        Assert.Equal(1, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 16));
+        Assert.Equal(4, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: false, processorCount: 16));
+        Assert.Equal(2, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: false, processorCount: 2));
+
+        // Status bar reports visible real draw count alongside unique ready materials and fallback count consistently.
+        string status = MainWindow.FormatScene3DShaderStatusText(
+            realReadyMaterialCount: 180,
+            fallbackMaterialCount: 40,
+            loadingMore: false,
+            shadowsEnabled: true,
+            hasSkybox: true,
+            skyboxEnabled: true,
+            realReadyUniqueMaterialCount: 12);
+        Assert.Equal("180 real shaders (12 mats) · 40 fallback PBR · Shadows · Skybox", status);
+
+        string singular = MainWindow.FormatScene3DShaderStatusText(
+            realReadyMaterialCount: 1,
+            fallbackMaterialCount: 0,
+            loadingMore: true,
+            shadowsEnabled: false,
+            hasSkybox: false,
+            skyboxEnabled: false,
+            realReadyUniqueMaterialCount: 1);
+        Assert.Equal("1 real shader (1 mat) · loading...", singular);
+    }
+
+    [Fact]
+    public void FallbackPbrMaterialData_DisablesVertexColorForStandardPbr_AndEnablesAutoAlphaClipOnlyForCutoutOrFoliage()
+    {
+        var texMeta = new Dictionary<int, MainWindow.Scene3DFallbackTextureMetadata>
+        {
+            [3] = new(Width: 128, Height: 128, PreserveAlpha: false, HasTransparentPixels: true, HasSrgbGpu: true, HasLinearGpu: false, Version: 1),
+            [4] = new(Width: 128, Height: 128, PreserveAlpha: true, HasTransparentPixels: true, HasSrgbGpu: true, HasLinearGpu: false, Version: 1)
+        };
+
+        // 1. Standard opaque URP wall with smoothness stored in diffuse alpha: UseVertexColor=false, AutoAlphaClip=false.
+        var opaqueWall = new Scene3DRenderItem
+        {
+            Index = 0,
+            TextureIndex = 3,
+            Name = "CastleWall",
+            MaterialName = "StoneWall_Mat",
+            ShaderName = "Universal Render Pipeline/Lit",
+            AlphaMode = 0,
+            PreserveAlpha = false,
+            IsDoubleSided = false,
+            IsVertexColorMaterial = false
+        };
+        var wallData = MainWindow.BuildFallbackPbrMaterialDataForTest(opaqueWall, textureMeta: texMeta);
+        Assert.False(wallData.UseVertexColor);
+        Assert.False(wallData.AutoAlphaClip);
+        Assert.Equal(2000, wallData.RenderQueue);
+        Assert.Equal(3, wallData.BaseMapTextureIndex);
+        Assert.Null(wallData.BaseMap);
+
+        // 2. Foliage leaves with transparent alpha pixels: UseVertexColor=false, AutoAlphaClip=true, RenderQueue=2450.
+        var foliage = new Scene3DRenderItem
+        {
+            Index = 1,
+            TextureIndex = 3,
+            Name = "Oak_Tree_Leaves",
+            MaterialName = "Leaves_Mat",
+            ShaderName = "Universal Render Pipeline/Lit",
+            AlphaMode = 0,
+            PreserveAlpha = false,
+            IsDoubleSided = false,
+            IsVertexColorMaterial = false
+        };
+        var foliageData = MainWindow.BuildFallbackPbrMaterialDataForTest(foliage, textureMeta: texMeta);
+        Assert.False(foliageData.UseVertexColor);
+        Assert.True(foliageData.AutoAlphaClip);
+        Assert.Equal(2450, foliageData.RenderQueue);
+
+        // 3. Explicit vertex-color / cutout material enables both flags cleanly.
+        var vertexColorCutout = new Scene3DRenderItem
+        {
+            Index = 2,
+            TextureIndex = 4,
+            Name = "TerrainBlend",
+            MaterialName = "VertexBlend_Mat",
+            ShaderName = "Custom/VertexColorBlend",
+            AlphaMode = 1,
+            IsVertexColorMaterial = true
+        };
+        var vcData = MainWindow.BuildFallbackPbrMaterialDataForTest(vertexColorCutout, textureMeta: texMeta);
+        Assert.True(vcData.UseVertexColor);
+        Assert.True(vcData.AutoAlphaClip);
+        Assert.Equal(2450, vcData.RenderQueue);
+    }
+
+    [Fact]
+    public void ReflectionProbeConversion_ForwardsRotationAndSelectsRotatedProbeBounds()
+    {
+        var dummyCube = SoftUniformDefaults.CreateReflectionProbe(new NVector3(0.3f, 0.4f, 0.5f), srgb: true);
+        var rotY90 = System.Numerics.Quaternion.CreateFromAxisAngle(NVector3.UnitY, MathF.PI * 0.5f);
+
+        var rotatedProbe = new Scene3DReflectionProbeInfo(
+            Name: "CorridorProbe",
+            WorldPositionRH: NVector3.Zero,
+            BoxSize: new NVector3(20f, 4f, 4f), // Long along local X, narrow along local Z
+            BoxOffsetRH: NVector3.Zero,
+            Intensity: 1f,
+            BlendDistance: 0.5f,
+            BoxProjection: true,
+            Importance: 2,
+            IsHdr: true,
+            Mode: 0,
+            IsEnabled: true,
+            BakedTexture: Scene3DAssetRef.Empty,
+            CustomBakedTexture: Scene3DAssetRef.Empty)
+        {
+            WorldToProbeRotationUnity = rotY90
+        };
+
+        var gpuEntry = MainWindow.ConvertReflectionProbeToGpuEntry(rotatedProbe, dummyCube, TextureFormat.BC6H, out var bounds);
+        Assert.Equal(rotY90.X, gpuEntry.WorldToProbeRotationUnity.X, 4);
+        Assert.Equal(rotY90.Y, gpuEntry.WorldToProbeRotationUnity.Y, 4);
+        Assert.Equal(rotY90.Z, gpuEntry.WorldToProbeRotationUnity.Z, 4);
+        Assert.Equal(rotY90.W, gpuEntry.WorldToProbeRotationUnity.W, 4);
+
+        // Point at (0, 0, 8) is outside unrotated X=[-10,10], Z=[-2,2], but INSIDE after 90-degree Y rotation into probe space!
+        var probeList = new[] { bounds };
+        Assert.Equal(-1, MainWindow.SelectReflectionProbeIndex(new NVector3(0f, 0f, 8f), probeList, useProbeRotation: false));
+        Assert.Equal(0, MainWindow.SelectReflectionProbeIndex(new NVector3(0f, 0f, 8f), probeList, useProbeRotation: true));
+    }
+
+    [Fact]
+    public void UnifiedStreaming_DefersRedundantOpenGlUploadsAndTriggersFallbackSyncWhenSwitchingMode()
+    {
+        var control = CreateScene3DControl(out var snapshot, out var vm);
+        Assert.True(control.ShouldDeferOpenGlStreamingUploads());
+
+        int syncCalls = 0;
+        bool requestedMeshes = false;
+        bool requestedTextures = false;
+        control.Scene3DGlFallbackSyncRequested += (_, needMeshes, needTextures) =>
+        {
+            syncCalls++;
+            requestedMeshes |= needMeshes;
+            requestedTextures |= needTextures;
+        };
+
+        var payload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv =
+            [
+                0f, 0f, 0f,  0f, 1f, 0f,  0f, 0f,
+                1f, 0f, 0f,  0f, 1f, 0f,  1f, 0f,
+                0f, 0f, 1f,  0f, 1f, 0f,  0f, 1f
+            ],
+            Indices = [0, 1, 2],
+            OccluderMesh = new Scene3DOccluderMesh([0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f], [0, 1, 2])
+        };
+
+        control.ApplyScene3DMeshBatch(snapshot, [(0, payload)]);
+        control.ApplyScene3DTextureBatch(snapshot, [(0, new byte[4 * 4 * 4], 4, 4, false)]);
+
+        // OpenGL upload queues stayed empty while unified shader view is active, and occluder mesh was still populated.
+        var pendingMeshes = (System.Collections.ICollection)typeof(MeshPreviewControl)
+            .GetField("pendingScene3DMeshUploads", PrivateInstance)!.GetValue(control)!;
+        var pendingTextures = (System.Collections.ICollection)typeof(MeshPreviewControl)
+            .GetField("pendingScene3DTextureUploads", PrivateInstance)!.GetValue(control)!;
+        var occluders = (Scene3DOccluderMesh?[]?)typeof(MeshPreviewControl)
+            .GetField("sceneOccluderMeshes", PrivateInstance)!.GetValue(control);
+
+        Assert.Empty(pendingMeshes);
+        Assert.Empty(pendingTextures);
+        Assert.NotNull(occluders);
+        Assert.NotNull(occluders![0]);
+        Assert.Equal(0, syncCalls);
+
+        // Switching to Wireframe disables unified deferral and requests on-demand GL sync for meshes & textures.
+        control.SetScene3DDisplayMode(Scene3DDisplayMode.Wireframe);
+        Assert.False(control.ShouldDeferOpenGlStreamingUploads());
+        Assert.Equal(1, syncCalls);
+        Assert.True(requestedMeshes);
+        Assert.True(requestedTextures);
     }
 
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()

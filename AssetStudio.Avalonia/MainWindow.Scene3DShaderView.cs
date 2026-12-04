@@ -21,11 +21,10 @@ public partial class MainWindow
     private const int Scene3DShaderStatusThrottleMs = 250;
     private const int Scene3DShaderAnimatedIdleIntervalMs = 33;
     private const int Scene3DShaderMaxLoggedWarningsPerSession = 12;
-    private const long Scene3DShaderMaxDecodedTextureCacheBytes = 96L * 1024 * 1024;
     private const long Scene3DShaderMaxPendingFastMeshBytes = 64L * 1024 * 1024;
 
     private enum Scene3DShaderAssetState { Pending, Ready, Unsupported }
-    private enum Scene3DShaderMeshTier { None, FastUploaded, FullReady, Unsupported }
+    internal enum Scene3DShaderMeshTier { None, FastUploaded, FullReady, Unsupported }
 
     private sealed class Scene3DShaderDeviceInitializationException(string message, Exception innerException)
         : InvalidOperationException(message, innerException);
@@ -34,7 +33,29 @@ public partial class MainWindow
         System.Numerics.Vector3 BoxMinUnity,
         System.Numerics.Vector3 BoxMaxUnity,
         System.Numerics.Vector3 WorldPositionUnity,
-        int Importance);
+        int Importance,
+        System.Numerics.Quaternion WorldToProbeRotationUnity = default);
+
+    internal readonly record struct Scene3DFallbackTextureMetadata(
+        int Width,
+        int Height,
+        bool HasTransparentPixels,
+        bool PreserveAlpha,
+        bool HasSrgbGpu,
+        bool HasLinearGpu,
+        int Version);
+
+    internal readonly record struct Scene3DFallbackMaterialTextureSignature(
+        int BaseTexVersion,
+        int NormalTexVersion,
+        int MaskTexVersion,
+        int EmissionTexVersion);
+
+    private readonly record struct Scene3DStagedFallbackTexture(
+        byte[] Rgba,
+        int Width,
+        int Height,
+        bool PreserveAlpha);
 
     private readonly record struct Scene3DRealMaterialVariantKey(
         Scene3DEditKey BaseKey,
@@ -73,16 +94,12 @@ public partial class MainWindow
     private readonly record struct Scene3DShaderMaterialPrepOutcome(
         int MaterialKey,
         Scene3DShaderAssetState State,
-        bool IsAnimated);
+        bool IsAnimated,
+        bool RequiresFullMeshAttributes = false);
 
     private readonly record struct Scene3DShaderMeshPrepOutcome(
         int MeshIndex,
         Scene3DShaderMeshTier Tier);
-
-    private sealed record Scene3DFallbackDecodedTexture(
-        ShaderPreviewTexture SrgbTexture,
-        ShaderPreviewTexture LinearTexture,
-        long ByteSize);
 
     private sealed class Scene3DShaderDrawStateSnapshot
     {
@@ -152,18 +169,19 @@ public partial class MainWindow
     private readonly ConcurrentDictionary<Scene3DRealMaterialVariantKey, int> _scene3DShaderMaterialKeys = new();
     private readonly Dictionary<int, Scene3DShaderAssetState> _scene3DShaderMaterialStates = new();
     private readonly HashSet<int> _scene3DShaderAnimatedMaterials = new();
+    private readonly HashSet<int> _scene3DShaderMaterialsRequiringFullMesh = new();
 
-    // Native Fallback PBR material keys & uploaded texture-version tracking
+    // Native Fallback PBR material keys & per-texture dirty signature tracking
     private readonly ConcurrentDictionary<Scene3DFallbackMaterialSignatureKey, int> _scene3DShaderFallbackMaterialKeys = new();
     private readonly Dictionary<int, Scene3DRenderItem> _scene3DShaderFallbackMaterialItems = new();
-    private readonly Dictionary<int, int> _scene3DShaderUploadedFallbackVersions = new();
+    private readonly Dictionary<int, Scene3DFallbackMaterialTextureSignature> _scene3DShaderUploadedFallbackSignatures = new();
     private readonly HashSet<int> _scene3DShaderReadyFallbackMaterials = new();
 
     // Live-override Fallback PBR material tracking (negative keys: -(itemIndex + 1))
     private readonly Dictionary<int, int> _scene3DShaderDispatchedLiveOverrideVersions = new();
     private readonly HashSet<int> _scene3DShaderReadyLiveOverrideMaterials = new();
 
-    // Mesh states (FastUploaded -> FullReady upgrade) + dynamic meshes
+    // Mesh states (FastUploaded -> FullReady upgrade only when needed) + dynamic meshes
     private readonly Dictionary<int, Scene3DShaderMeshTier> _scene3DShaderMeshTiers = new();
     private readonly Dictionary<int, Scene3DMeshGeometryPayload> _scene3DShaderDispatchedSessionMeshes = new();
     private readonly HashSet<int> _scene3DShaderUploadedSessionMeshKeys = new();
@@ -172,13 +190,17 @@ public partial class MainWindow
     private readonly ConcurrentDictionary<int, long> _scene3DShaderLatestDynamicMeshSeq = new();
     private readonly ConcurrentDictionary<(string Key, string Reason), byte> _scene3DShaderLoggedWarnings = new();
 
-    // Decoded textures & fast streamed meshes captured from GLPreviewControl batches (released on scene change/stop)
+    // Lightweight GPU-uploaded texture metadata (ZERO retained CPU RGBA arrays!) + pre-worker staging
     private Scene3DPreviewSnapshot? _scene3DShaderStreamCacheSnapshot;
-    private readonly ConcurrentDictionary<int, Scene3DFallbackDecodedTexture> _scene3DShaderDecodedTextures = new();
-    private long _scene3DShaderDecodedTextureCacheBytes;
+    private readonly ConcurrentDictionary<int, Scene3DFallbackTextureMetadata> _scene3DShaderFallbackTextureMeta = new();
+    private readonly ConcurrentDictionary<int, Scene3DStagedFallbackTexture> _scene3DShaderStagedFallbackTextures = new();
+    private HashSet<int> _scene3DShaderSrgbTextureIndices = new();
+    private HashSet<int> _scene3DShaderLinearTextureIndices = new();
+    private HashSet<int> _scene3DShaderBaseMapTextureIndices = new();
+    private bool _scene3DShaderHadStreamedTexturesForSnapshot;
     private readonly ConcurrentDictionary<int, Scene3DMeshGeometryPayload> _scene3DShaderPendingFastMeshes = new();
     private long _scene3DShaderPendingFastMeshBytes;
-    private int _scene3DShaderFallbackTextureVersion;
+    private int _scene3DShaderFallbackTextureSeq;
 
     // Scene environment GPU state (lightmaps, reflection probes, skybox)
     private readonly HashSet<int> _scene3DShaderDeclaredLightmapIndices = new();
@@ -216,6 +238,9 @@ public partial class MainWindow
     private int _scene3DShaderLastRealDrawCount;
     private int _scene3DShaderLastFallbackDrawCount;
     private Scene3DDisplayMode _scene3DShaderLastDisplayMode = Scene3DDisplayMode.LitPbr;
+
+    internal static int ResolveScene3DShaderPrepConcurrency(bool isAssetStreamingActive, int processorCount) =>
+        isAssetStreamingActive ? 1 : Math.Max(1, Math.Min(4, processorCount));
 
     private static int Scene3DShaderMaxPrepConcurrency => Math.Max(1, Math.Min(4, Environment.ProcessorCount));
 
@@ -261,6 +286,7 @@ public partial class MainWindow
         GLPreviewControl.SceneShaderLiveUpdateRequested += OnScene3DShaderLiveUpdateRequested;
         GLPreviewControl.Scene3DMeshBatchReceived += OnScene3DShaderStreamedMeshBatch;
         GLPreviewControl.Scene3DTextureBatchReceived += OnScene3DShaderStreamedTextureBatch;
+        GLPreviewControl.Scene3DGlFallbackSyncRequested += OnScene3DGlFallbackSyncRequested;
     }
 
     private void OnScene3DShaderOptionsChanged()
@@ -352,6 +378,10 @@ public partial class MainWindow
         // Clear the GL control's pending frame synchronously BEFORE disposing the worker
         // so the GL render thread never dereferences a shared present handle from a torn-down device.
         GLPreviewControl?.SetScene3DShaderFrame(null);
+        if (ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.IsShaderViewEnabled)
+        {
+            GLPreviewControl?.RequestDeferredGlFallbackSyncIfNeeded();
+        }
 
         if (worker != null)
         {
@@ -395,9 +425,10 @@ public partial class MainWindow
         _scene3DShaderMaterialKeys.Clear();
         _scene3DShaderMaterialStates.Clear();
         _scene3DShaderAnimatedMaterials.Clear();
+        _scene3DShaderMaterialsRequiringFullMesh.Clear();
         _scene3DShaderFallbackMaterialKeys.Clear();
         _scene3DShaderFallbackMaterialItems.Clear();
-        _scene3DShaderUploadedFallbackVersions.Clear();
+        _scene3DShaderUploadedFallbackSignatures.Clear();
         _scene3DShaderReadyFallbackMaterials.Clear();
         _scene3DShaderDispatchedLiveOverrideVersions.Clear();
         _scene3DShaderReadyLiveOverrideMaterials.Clear();
@@ -414,15 +445,19 @@ public partial class MainWindow
         _scene3DShaderLoadedLightmapIndices.Clear();
         _scene3DShaderReflectionProbeBounds = Array.Empty<Scene3DReflectionProbeBounds>();
         _scene3DShaderHasSkybox = false;
+        _scene3DShaderFallbackTextureMeta.Clear();
+        Volatile.Write(ref _scene3DShaderFallbackTextureSeq, 0);
 
         if (clearStreamCaches)
         {
             _scene3DShaderStreamCacheSnapshot = null;
-            _scene3DShaderDecodedTextures.Clear();
-            Interlocked.Exchange(ref _scene3DShaderDecodedTextureCacheBytes, 0);
+            _scene3DShaderStagedFallbackTextures.Clear();
+            _scene3DShaderSrgbTextureIndices = new HashSet<int>();
+            _scene3DShaderLinearTextureIndices = new HashSet<int>();
+            _scene3DShaderBaseMapTextureIndices = new HashSet<int>();
+            _scene3DShaderHadStreamedTexturesForSnapshot = false;
             _scene3DShaderPendingFastMeshes.Clear();
             Interlocked.Exchange(ref _scene3DShaderPendingFastMeshBytes, 0);
-            Volatile.Write(ref _scene3DShaderFallbackTextureVersion, 0);
         }
 
         _scene3DShaderDrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
@@ -507,6 +542,7 @@ public partial class MainWindow
 
         LogScene3DShaderWarningOnce("device-init", reason, $"Scene shader view device initialization failed: {reason}");
         StopScene3DShaderView();
+        GLPreviewControl?.RequestDeferredGlFallbackSyncIfNeeded();
         ViewModel.Scene3DPreview.ShaderViewStatusText = "Real shaders unavailable: GPU shader backend could not be initialized.";
     }
 
@@ -572,7 +608,9 @@ public partial class MainWindow
         }
 
         EnsureStreamCacheBoundToSnapshot(snapshot);
-        bool addedAny = false;
+        _scene3DShaderHadStreamedTexturesForSnapshot = true;
+
+        var validEntries = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(batch.Count);
         for (int i = 0; i < batch.Count; i++)
         {
             var entry = batch[i];
@@ -587,42 +625,167 @@ public partial class MainWindow
                 continue;
             }
 
-            if (Interlocked.Read(ref _scene3DShaderDecodedTextureCacheBytes) + expectedBytes > Scene3DShaderMaxDecodedTextureCacheBytes)
-            {
-                continue;
-            }
-
-            string baseKey = $"scene-fb-tex:{snapshot.GetHashCode()}:{entry.TextureIndex}";
-            byte[] bottomUp = FlipRgbaRowsVertically(entry.Rgba, entry.Width, entry.Height);
-            var srgbTex = CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: true, $"{baseKey}:srgb");
-            var linTex = CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: false, $"{baseKey}:lin");
-            var decoded = new Scene3DFallbackDecodedTexture(srgbTex, linTex, expectedBytes);
-
-            if (_scene3DShaderDecodedTextures.TryAdd(entry.TextureIndex, decoded))
-            {
-                Interlocked.Add(ref _scene3DShaderDecodedTextureCacheBytes, expectedBytes);
-                addedAny = true;
-            }
+            validEntries.Add(entry);
         }
 
-        if (!addedAny)
+        if (validEntries.Count == 0)
         {
             return;
         }
 
-        Interlocked.Increment(ref _scene3DShaderFallbackTextureVersion);
         Dispatcher.UIThread.Post(() =>
         {
             if (IsWindowClosingOrClosed
                 || !ViewModel.Scene3DPreview.IsShaderViewEnabled
-                || !ReferenceEquals(snapshot, _scene3DShaderSnapshot))
+                || !ReferenceEquals(snapshot, _scene3DShaderStreamCacheSnapshot))
             {
                 return;
             }
 
-            _scene3DShaderAssetsChanged = true;
-            TickScene3DShaderView();
+            if (_scene3DShaderWorker != null && ReferenceEquals(snapshot, _scene3DShaderSnapshot))
+            {
+                DispatchFallbackTextureGpuUploads(
+                    _scene3DShaderWorker,
+                    snapshot,
+                    validEntries,
+                    _scene3DShaderGeneration,
+                    _scene3DShaderPrepCts?.Token ?? CancellationToken.None);
+            }
+            else
+            {
+                // Stage until the D3D11 worker initializes (immediately flushed & released on ResetWorkerForNewSnapshot).
+                for (int i = 0; i < validEntries.Count; i++)
+                {
+                    var e = validEntries[i];
+                    _scene3DShaderStagedFallbackTextures[e.TextureIndex] = new Scene3DStagedFallbackTexture(
+                        e.Rgba, e.Width, e.Height, e.PreserveAlpha);
+                }
+            }
         }, DispatcherPriority.Background);
+    }
+
+    private void DispatchFallbackTextureGpuUploads(
+        Scene3DShaderViewWorker worker,
+        Scene3DPreviewSnapshot snapshot,
+        IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch,
+        int generation,
+        CancellationToken prepToken)
+    {
+        if (batch == null || batch.Count == 0)
+        {
+            return;
+        }
+
+        var srgbIndices = _scene3DShaderSrgbTextureIndices;
+        var linearIndices = _scene3DShaderLinearTextureIndices;
+        var baseMapIndices = _scene3DShaderBaseMapTextureIndices;
+        int snapshotHash = RuntimeHelpers.GetHashCode(snapshot);
+
+        _ = Task.Run(async () =>
+        {
+            var prepared = new List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)>(batch.Count);
+            for (int i = 0; i < batch.Count; i++)
+            {
+                if (prepToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var entry = batch[i];
+                bool isBaseMap = baseMapIndices.Contains(entry.TextureIndex);
+                bool needSrgb = srgbIndices.Contains(entry.TextureIndex);
+                bool needLinear = linearIndices.Contains(entry.TextureIndex);
+                if (!needSrgb && !needLinear)
+                {
+                    needSrgb = true;
+                }
+
+                bool hasTransparent = (entry.PreserveAlpha || isBaseMap)
+                    && MeshPreviewControl.HasTransparentPixels(entry.Rgba);
+
+                string baseKey = $"scene-fb-tex:{snapshotHash}:{entry.TextureIndex}";
+                byte[] bottomUp = FlipRgbaRowsVertically(entry.Rgba, entry.Width, entry.Height);
+                ShaderPreviewTexture? srgbTex = needSrgb
+                    ? CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: true, $"{baseKey}:srgb")
+                    : null;
+                ShaderPreviewTexture? linTex = needLinear
+                    ? CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: false, $"{baseKey}:lin")
+                    : null;
+                prepared.Add((entry.TextureIndex, entry.Width, entry.Height, hasTransparent, entry.PreserveAlpha, srgbTex, linTex));
+            }
+
+            if (prepared.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await worker.EnqueueUploadAsync(renderer =>
+                {
+                    for (int i = 0; i < prepared.Count; i++)
+                    {
+                        var item = prepared[i];
+                        if (item.SrgbTex != null)
+                        {
+                            renderer.UploadFallbackSceneTexture(item.TextureIndex, item.SrgbTex, srgb: true);
+                        }
+                        if (item.LinearTex != null)
+                        {
+                            renderer.UploadFallbackSceneTexture(item.TextureIndex, item.LinearTex, srgb: false);
+                        }
+                    }
+                }, prepToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+            {
+                Dispatcher.UIThread.Post(() => HandleFatalScene3DShaderDeviceFailure(generation, ex.Message), DispatcherPriority.Background);
+                return;
+            }
+            catch (Exception ex)
+            {
+                LogScene3DShaderWarningOnce("fallback-tex-upload", ex.Message, $"Fallback PBR texture upload skipped: {ex.Message}");
+                return;
+            }
+
+            // Retain ONLY lightweight metadata after GPU upload completes; CPU RGBA arrays are GC-eligible immediately.
+            var uploadedMeta = new (int TextureIndex, Scene3DFallbackTextureMetadata Meta)[prepared.Count];
+            for (int i = 0; i < prepared.Count; i++)
+            {
+                var item = prepared[i];
+                int version = Interlocked.Increment(ref _scene3DShaderFallbackTextureSeq);
+                uploadedMeta[i] = (
+                    item.TextureIndex,
+                    new Scene3DFallbackTextureMetadata(
+                        Width: item.Width,
+                        Height: item.Height,
+                        HasTransparentPixels: item.HasTransparentPixels,
+                        PreserveAlpha: item.PreserveAlpha,
+                        HasSrgbGpu: item.SrgbTex != null,
+                        HasLinearGpu: item.LinearTex != null,
+                        Version: version));
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (generation != _scene3DShaderGeneration || IsWindowClosingOrClosed)
+                {
+                    return;
+                }
+
+                for (int i = 0; i < uploadedMeta.Length; i++)
+                {
+                    _scene3DShaderFallbackTextureMeta[uploadedMeta[i].TextureIndex] = uploadedMeta[i].Meta;
+                }
+
+                _scene3DShaderAssetsChanged = true;
+                TickScene3DShaderView();
+            }, DispatcherPriority.Background);
+        }, prepToken);
     }
 
     private void OnScene3DShaderStreamedMeshBatch(
@@ -685,11 +848,41 @@ public partial class MainWindow
         }
 
         _scene3DShaderStreamCacheSnapshot = snapshot;
-        _scene3DShaderDecodedTextures.Clear();
-        Interlocked.Exchange(ref _scene3DShaderDecodedTextureCacheBytes, 0);
+        _scene3DShaderStagedFallbackTextures.Clear();
+        _scene3DShaderHadStreamedTexturesForSnapshot = false;
         _scene3DShaderPendingFastMeshes.Clear();
         Interlocked.Exchange(ref _scene3DShaderPendingFastMeshBytes, 0);
-        Volatile.Write(ref _scene3DShaderFallbackTextureVersion, 0);
+
+        var srgb = new HashSet<int>();
+        var linear = new HashSet<int>();
+        var baseMaps = new HashSet<int>();
+        var items = snapshot.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null) continue;
+            if (item.TextureIndex >= 0)
+            {
+                baseMaps.Add(item.TextureIndex);
+                srgb.Add(item.TextureIndex);
+            }
+            if (item.EmissionTextureIndex >= 0)
+            {
+                srgb.Add(item.EmissionTextureIndex);
+            }
+            if (item.NormalTextureIndex >= 0)
+            {
+                linear.Add(item.NormalTextureIndex);
+            }
+            if (item.MaskTextureIndex >= 0)
+            {
+                linear.Add(item.MaskTextureIndex);
+            }
+        }
+
+        _scene3DShaderSrgbTextureIndices = srgb;
+        _scene3DShaderLinearTextureIndices = linear;
+        _scene3DShaderBaseMapTextureIndices = baseMaps;
     }
 
     private void DispatchFastFallbackMeshUploads(
@@ -716,7 +909,7 @@ public partial class MainWindow
 
         _ = Task.Run(async () =>
         {
-            var uploadedIndices = new List<int>(eligible.Count);
+            var builtBatch = new List<(int MeshIndex, PreparedScene3DShaderMesh Built)>(eligible.Count);
             for (int i = 0; i < eligible.Count; i++)
             {
                 if (prepToken.IsCancellationRequested)
@@ -728,20 +921,7 @@ public partial class MainWindow
                 try
                 {
                     var built = Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
-                    bool applied = await worker.EnqueueUploadAsync(renderer =>
-                    {
-                        if (!renderer.HasMesh(meshIndex))
-                        {
-                            renderer.AddMesh(meshIndex, built.Vertices, built.Indices);
-                            return true;
-                        }
-                        return false;
-                    }, prepToken).ConfigureAwait(false);
-
-                    if (applied)
-                    {
-                        uploadedIndices.Add(meshIndex);
-                    }
+                    builtBatch.Add((meshIndex, built));
                 }
                 catch (OperationCanceledException)
                 {
@@ -749,6 +929,47 @@ public partial class MainWindow
                 }
                 catch
                 {
+                }
+            }
+
+            if (builtBatch.Count == 0)
+            {
+                return;
+            }
+
+            List<int> uploadedIndices;
+            try
+            {
+                // Enqueue the entire incoming mesh batch in ONE worker upload item instead of 1 per mesh.
+                uploadedIndices = await worker.EnqueueUploadAsync(renderer =>
+                {
+                    var applied = new List<int>(builtBatch.Count);
+                    for (int i = 0; i < builtBatch.Count; i++)
+                    {
+                        var (meshIndex, built) = builtBatch[i];
+                        if (!renderer.HasMesh(meshIndex))
+                        {
+                            renderer.AddMesh(meshIndex, built.Vertices, built.Indices);
+                            applied.Add(meshIndex);
+                        }
+                    }
+                    return applied;
+                }, prepToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                return;
+            }
+
+            for (int i = 0; i < uploadedIndices.Count; i++)
+            {
+                if (_scene3DShaderPendingFastMeshes.TryRemove(uploadedIndices[i], out var removedPayload))
+                {
+                    Interlocked.Add(ref _scene3DShaderPendingFastMeshBytes, -removedPayload.EstimatedCpuBytes);
                 }
             }
 
@@ -781,7 +1002,7 @@ public partial class MainWindow
                     _scene3DShaderAssetsChanged = true;
                     TickScene3DShaderView();
                 }
-            }, DispatcherPriority.Render);
+            }, DispatcherPriority.Background);
         }, prepToken);
     }
 
@@ -1067,6 +1288,7 @@ public partial class MainWindow
             hash.Add(draw.LightmapIndex);
             hash.Add(draw.ReflectionProbeIndex);
             hash.Add(draw.ShadowPassOnly);
+            hash.Add(draw.RenderingLayerMask);
             hash.Add(draw.WorldUnity);
         }
 
@@ -1172,8 +1394,9 @@ public partial class MainWindow
             int lightmapIdx = (item.LightmapIndex >= 0 && drawState.ValidLightmaps.Contains(item.LightmapIndex))
                 ? item.LightmapIndex
                 : -1;
+            bool useProbeRotation = !isFallbackPbr && renderer.UsesProbeRotation(selectedMaterialKey);
             int probeIdx = item.ReflectionProbeUsage != 0
-                ? SelectReflectionProbeIndex(worldCenterUnity, probes)
+                ? SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation)
                 : -1;
 
             draws.Add(new Scene3DShaderDraw(
@@ -1190,7 +1413,8 @@ public partial class MainWindow
                 ReflectionProbeIndex: probeIdx,
                 WorldCenterUnity: worldCenterUnity,
                 WorldBoundsExtentUnity: worldBoundsExtentUnity,
-                ShadowPassOnly: visible.IsShadowOnlyCapture));
+                ShadowPassOnly: visible.IsShadowOnlyCapture,
+                RenderingLayerMask: item.RenderingLayerMask));
 
             if (!isShadowOnly)
             {
@@ -1304,7 +1528,11 @@ public partial class MainWindow
         _scene3DShaderWorkerCreatedWithSharedPresent = enableSharedPresent;
         _scene3DShaderWorkerAdapterLuid = preferredLuid;
         _scene3DShaderWorker = new Scene3DShaderViewWorker(() => CreateScene3DShaderRenderer(preferredLuid, enableSharedPresent));
-        _scene3DShaderAssetSession = new Scene3DShaderAssetSession(assetsManager, ResolveSceneDependencyDiskPath);
+        _scene3DShaderAssetSession = new Scene3DShaderAssetSession(
+            assetsManager,
+            ResolveSceneDependencyDiskPath,
+            Scene3DShaderAssetSession.DefaultMaxOpenBundles,
+            isProjectScanComplete: () => currentScanResult != null && !isBuildingAssetStructures && !isBuildingLazyConnections);
         _scene3DShaderSnapshot = snapshot;
 
         // Pre-index declared lightmap capabilities synchronously so wave-1 shaders pick exact keywords.
@@ -1332,6 +1560,41 @@ public partial class MainWindow
 
         var prepToken = _scene3DShaderPrepCts!.Token;
         int generation = _scene3DShaderGeneration;
+
+        // Immediately flush any staged textures that streamed before the worker initialized (releasing CPU bytes!).
+        if (!_scene3DShaderStagedFallbackTextures.IsEmpty)
+        {
+            var initialTexBatch = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(_scene3DShaderStagedFallbackTextures.Count);
+            foreach (var kvp in _scene3DShaderStagedFallbackTextures)
+            {
+                if (_scene3DShaderStagedFallbackTextures.TryRemove(kvp.Key, out var staged))
+                {
+                    initialTexBatch.Add((kvp.Key, staged.Rgba, staged.Width, staged.Height, staged.PreserveAlpha));
+                }
+            }
+            if (initialTexBatch.Count > 0)
+            {
+                DispatchFallbackTextureGpuUploads(_scene3DShaderWorker, snapshot, initialTexBatch, generation, prepToken);
+            }
+        }
+        else if (preserveStreamCache
+            && _scene3DShaderHadStreamedTexturesForSnapshot
+            && snapshot.UniqueTextureCount > 0
+            && !IsScene3DAssetStreamingActive)
+        {
+            // Worker was recreated on the same snapshot (e.g. toggling Shaders OFF->ON or zero-copy upgrade)
+            // after initial streaming already released CPU bytes; re-stream textures cleanly to the new GPU device.
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    StreamSnapshotTexturesToGpu(snapshot, shouldCancel: () => prepToken.IsCancellationRequested);
+                }
+                catch
+                {
+                }
+            }, prepToken);
+        }
 
         // Immediately flush any fast mesh payloads that streamed before the worker initialized.
         if (!_scene3DShaderPendingFastMeshes.IsEmpty)
@@ -1592,8 +1855,60 @@ public partial class MainWindow
                     UpdateScene3DShaderStatus(_scene3DShaderLastRenderedCount, force: true);
                     TickScene3DShaderView();
                 }
-            }, DispatcherPriority.Render);
+            }, DispatcherPriority.Background);
         }, prepToken);
+    }
+
+    internal static Scene3DFallbackMaterialTextureSignature ComputeFallbackMaterialTextureSignature(
+        Scene3DRenderItem item,
+        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata> textureMeta)
+    {
+        int baseVer = item.TextureIndex >= 0 && textureMeta.TryGetValue(item.TextureIndex, out var bm) ? bm.Version : 0;
+        int normVer = item.NormalTextureIndex >= 0 && textureMeta.TryGetValue(item.NormalTextureIndex, out var nm) ? nm.Version : 0;
+        int maskVer = item.MaskTextureIndex >= 0 && textureMeta.TryGetValue(item.MaskTextureIndex, out var mm) ? mm.Version : 0;
+        int emisVer = item.EmissionTextureIndex >= 0 && textureMeta.TryGetValue(item.EmissionTextureIndex, out var em) ? em.Version : 0;
+        return new Scene3DFallbackMaterialTextureSignature(baseVer, normVer, maskVer, emisVer);
+    }
+
+    internal static List<(int FallbackKey, Scene3DRenderItem Item)> CollectDirtyFallbackPbrMaterials(
+        IReadOnlyList<Scene3DShaderViewItem> visibleItems,
+        Func<Scene3DRenderItem, int> getFallbackKey,
+        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata> textureMeta,
+        IDictionary<int, Scene3DFallbackMaterialTextureSignature> uploadedSignatures)
+    {
+        List<(int FallbackKey, Scene3DRenderItem Item)>? pendingUploads = null;
+        HashSet<int>? seenKeys = null;
+
+        for (int i = 0; i < visibleItems.Count; i++)
+        {
+            var item = visibleItems[i].Item;
+            int fallbackKey = getFallbackKey(item);
+            if (fallbackKey == 0)
+            {
+                continue;
+            }
+
+            if (seenKeys != null && !seenKeys.Add(fallbackKey))
+            {
+                continue;
+            }
+
+            var currentSig = ComputeFallbackMaterialTextureSignature(item, textureMeta);
+            if (uploadedSignatures.TryGetValue(fallbackKey, out var uploadedSig) && uploadedSig == currentSig)
+            {
+                seenKeys ??= new HashSet<int>();
+                seenKeys.Add(fallbackKey);
+                continue;
+            }
+
+            seenKeys ??= new HashSet<int>();
+            seenKeys.Add(fallbackKey);
+            uploadedSignatures[fallbackKey] = currentSig;
+            pendingUploads ??= new List<(int, Scene3DRenderItem)>(16);
+            pendingUploads.Add((fallbackKey, item));
+        }
+
+        return pendingUploads ?? new List<(int FallbackKey, Scene3DRenderItem Item)>(0);
     }
 
     private void SyncFallbackPbrMaterialsForVisibleItems(
@@ -1602,37 +1917,23 @@ public partial class MainWindow
         int generation,
         CancellationToken prepToken)
     {
-        int currentTexVersion = Volatile.Read(ref _scene3DShaderFallbackTextureVersion);
-        List<(int FallbackKey, Scene3DRenderItem Item)>? pendingUploads = null;
+        var pendingUploads = CollectDirtyFallbackPbrMaterials(
+            request.Items,
+            item => TryGetScene3DShaderFallbackMaterialKey(item, out int key) ? key : 0,
+            _scene3DShaderFallbackTextureMeta,
+            _scene3DShaderUploadedFallbackSignatures);
 
-        var items = request.Items;
-        for (int i = 0; i < items.Count; i++)
-        {
-            var item = items[i].Item;
-            if (!TryGetScene3DShaderFallbackMaterialKey(item, out int fallbackKey))
-            {
-                continue;
-            }
-
-            bool needsUpload = !_scene3DShaderUploadedFallbackVersions.TryGetValue(fallbackKey, out int uploadedVersion)
-                || uploadedVersion != currentTexVersion;
-            if (!needsUpload)
-            {
-                continue;
-            }
-
-            _scene3DShaderUploadedFallbackVersions[fallbackKey] = currentTexVersion;
-            _scene3DShaderFallbackMaterialItems[fallbackKey] = item;
-            pendingUploads ??= new List<(int, Scene3DRenderItem)>(16);
-            pendingUploads.Add((fallbackKey, item));
-        }
-
-        if (pendingUploads == null || pendingUploads.Count == 0)
+        if (pendingUploads.Count == 0)
         {
             return;
         }
 
-        var decodedSnapshot = _scene3DShaderDecodedTextures;
+        for (int i = 0; i < pendingUploads.Count; i++)
+        {
+            _scene3DShaderFallbackMaterialItems[pendingUploads[i].FallbackKey] = pendingUploads[i].Item;
+        }
+
+        var metaSnapshot = _scene3DShaderFallbackTextureMeta;
         var batchToUpload = pendingUploads;
         _ = Task.Run(async () =>
         {
@@ -1645,7 +1946,7 @@ public partial class MainWindow
                 }
 
                 var (key, item) = batchToUpload[i];
-                var data = BuildFallbackPbrMaterialData(item, liveOverride: null, decodedSnapshot, sessionTextureOverrides: null);
+                var data = BuildFallbackPbrMaterialData(item, liveOverride: null, metaSnapshot, sessionTextureOverrides: null);
                 prepared.Add((key, data));
             }
 
@@ -1665,7 +1966,7 @@ public partial class MainWindow
             }
             catch (Exception ex) when (IsFatalShaderDeviceException(ex))
             {
-                Dispatcher.UIThread.Post(() => HandleFatalScene3DShaderDeviceFailure(generation, ex.Message), DispatcherPriority.Render);
+                Dispatcher.UIThread.Post(() => HandleFatalScene3DShaderDeviceFailure(generation, ex.Message), DispatcherPriority.Background);
                 return;
             }
             catch (Exception ex)
@@ -1689,7 +1990,7 @@ public partial class MainWindow
                 _scene3DShaderDrawStateDirty = true;
                 _scene3DShaderAssetsChanged = true;
                 TickScene3DShaderView();
-            }, DispatcherPriority.Render);
+            }, DispatcherPriority.Background);
         }, prepToken);
     }
 
@@ -1720,7 +2021,6 @@ public partial class MainWindow
             return;
         }
 
-        int combinedVersion = HashCode.Combine(request.OverrideVersion, Volatile.Read(ref _scene3DShaderFallbackTextureVersion));
         List<(int LiveKey, Scene3DRenderItem Item, MaterialLivePreviewOverride? MaterialOverride)>? updates = null;
         var activeKeys = new HashSet<int>(liveIndices.Count);
 
@@ -1735,6 +2035,8 @@ public partial class MainWindow
 
             int liveKey = LiveOverrideFallbackMaterialKey(item.Index);
             activeKeys.Add(liveKey);
+            var texSig = ComputeFallbackMaterialTextureSignature(item, _scene3DShaderFallbackTextureMeta);
+            int combinedVersion = HashCode.Combine(request.OverrideVersion, texSig);
             if (_scene3DShaderDispatchedLiveOverrideVersions.TryGetValue(liveKey, out int prevVer) && prevVer == combinedVersion)
             {
                 continue;
@@ -1777,7 +2079,7 @@ public partial class MainWindow
             return;
         }
 
-        var decodedSnapshot = _scene3DShaderDecodedTextures;
+        var metaSnapshot = _scene3DShaderFallbackTextureMeta;
         var sessionTexOverrides = request.SessionTextureOverrides;
         var updatesCopy = updates;
         _ = Task.Run(async () =>
@@ -1791,7 +2093,7 @@ public partial class MainWindow
                 }
 
                 var (liveKey, item, matOverride) = updatesCopy[i];
-                var data = BuildFallbackPbrMaterialData(item, matOverride, decodedSnapshot, sessionTexOverrides);
+                var data = BuildFallbackPbrMaterialData(item, matOverride, metaSnapshot, sessionTexOverrides);
                 prepared.Add((liveKey, data));
             }
 
@@ -1858,6 +2160,18 @@ public partial class MainWindow
         return null;
     }
 
+    internal static bool ShouldUpgradeMeshInPrepWave(
+        Scene3DShaderMeshTier currentTier,
+        bool itemHasReadyMaterialRequiringFullMesh)
+    {
+        return currentTier switch
+        {
+            Scene3DShaderMeshTier.None => true,
+            Scene3DShaderMeshTier.FastUploaded => itemHasReadyMaterialRequiringFullMesh,
+            _ => false
+        };
+    }
+
     private void TryStartNextScene3DShaderPrepWave(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
@@ -1872,14 +2186,16 @@ public partial class MainWindow
         }
 
         var knownMaterialKeys = new HashSet<int>(_scene3DShaderMaterialStates.Keys);
-        var fullOrUnsupportedMeshes = new HashSet<int>();
-        foreach (var kvp in _scene3DShaderMeshTiers)
+        var readyMaterialKeys = new HashSet<int>();
+        foreach (var kvp in _scene3DShaderMaterialStates)
         {
-            if (kvp.Value is Scene3DShaderMeshTier.FullReady or Scene3DShaderMeshTier.Unsupported)
+            if (kvp.Value == Scene3DShaderAssetState.Ready)
             {
-                fullOrUnsupportedMeshes.Add(kvp.Key);
+                readyMaterialKeys.Add(kvp.Key);
             }
         }
+        var materialsRequiringFullMesh = new HashSet<int>(_scene3DShaderMaterialsRequiringFullMesh);
+        var meshTiersSnapshot = new Dictionary<int, Scene3DShaderMeshTier>(_scene3DShaderMeshTiers);
 
         int effectiveFogMode = request.Snapshot.Environment is { FogEnabled: true, FogMode: > 0 }
             ? request.Snapshot.Environment.FogMode
@@ -1896,7 +2212,9 @@ public partial class MainWindow
             request.Snapshot,
             request.Items,
             knownMaterialKeys,
-            fullOrUnsupportedMeshes,
+            readyMaterialKeys,
+            materialsRequiringFullMesh,
+            meshTiersSnapshot,
             declaredLightmaps,
             declaredDirLightmaps,
             declaredShadowMasks,
@@ -1905,13 +2223,77 @@ public partial class MainWindow
             prepToken);
     }
 
+    private void ApplyScene3DShaderMaterialOutcomesOnUiThread(
+        int generation,
+        IReadOnlyList<Scene3DShaderMaterialPrepOutcome> outcomes)
+    {
+        if (generation != _scene3DShaderGeneration || IsWindowClosingOrClosed || outcomes.Count == 0)
+        {
+            return;
+        }
+
+        bool anyReady = false;
+        bool stateChanged = false;
+        for (int i = 0; i < outcomes.Count; i++)
+        {
+            var outcome = outcomes[i];
+            if (outcome.MaterialKey == 0)
+            {
+                continue;
+            }
+
+            _scene3DShaderMaterialStates[outcome.MaterialKey] = outcome.State;
+            stateChanged = true;
+            if (outcome.State == Scene3DShaderAssetState.Ready)
+            {
+                anyReady = true;
+                if (outcome.IsAnimated)
+                {
+                    _scene3DShaderAnimatedMaterials.Add(outcome.MaterialKey);
+                }
+                else
+                {
+                    _scene3DShaderAnimatedMaterials.Remove(outcome.MaterialKey);
+                }
+
+                if (outcome.RequiresFullMeshAttributes)
+                {
+                    _scene3DShaderMaterialsRequiringFullMesh.Add(outcome.MaterialKey);
+                }
+                else
+                {
+                    _scene3DShaderMaterialsRequiringFullMesh.Remove(outcome.MaterialKey);
+                }
+            }
+            else
+            {
+                _scene3DShaderAnimatedMaterials.Remove(outcome.MaterialKey);
+                _scene3DShaderMaterialsRequiringFullMesh.Remove(outcome.MaterialKey);
+            }
+        }
+
+        if (stateChanged)
+        {
+            _scene3DShaderDrawStateDirty = true;
+        }
+
+        if (anyReady)
+        {
+            _scene3DShaderAssetsChanged = true;
+            UpdateScene3DShaderStatus(_scene3DShaderLastRenderedCount, force: false);
+            TickScene3DShaderView();
+        }
+    }
+
     private async Task RunScene3DShaderPrepWaveAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
         Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<Scene3DShaderViewItem> visibleItems,
         HashSet<int> knownMaterialKeys,
-        HashSet<int> fullOrUnsupportedMeshes,
+        HashSet<int> readyMaterialKeys,
+        HashSet<int> materialsRequiringFullMesh,
+        Dictionary<int, Scene3DShaderMeshTier> meshTiersSnapshot,
         HashSet<int> declaredLightmaps,
         HashSet<int> declaredDirLightmaps,
         HashSet<int> declaredShadowMasks,
@@ -1919,9 +2301,9 @@ public partial class MainWindow
         int generation,
         CancellationToken prepToken)
     {
-        Scene3DShaderMaterialPrepOutcome[] materialOutcomes = Array.Empty<Scene3DShaderMaterialPrepOutcome>();
         Scene3DShaderMeshPrepOutcome[] meshOutcomes = Array.Empty<Scene3DShaderMeshPrepOutcome>();
-        bool hasMoreAfterWave = false;
+        int hasMoreAfterWave = 0;
+        int anyMaterialCommittedIncrementally = 0;
         string? fatalDeviceError = null;
 
         try
@@ -1930,7 +2312,8 @@ public partial class MainWindow
             {
                 prepToken.ThrowIfCancellationRequested();
 
-                // 1. Sort visible items by ViewDepth off the UI thread so closest objects load first.
+                // 1. Sort visible items by ViewDepth off the UI thread so closest on-screen objects load first.
+                //    Shadow-only off-screen casters have far depth (1_000_000f + dist) and always sort last.
                 var sortedVisible = new Scene3DShaderViewItem[visibleItems.Count];
                 for (int i = 0; i < visibleItems.Count; i++)
                 {
@@ -1945,52 +2328,25 @@ public partial class MainWindow
 
                 for (int i = 0; i < sortedVisible.Length; i++)
                 {
-                    var item = sortedVisible[i].Item;
+                    var visible = sortedVisible[i];
+                    var item = visible.Item;
+                    int materialKey = 0;
+                    bool isLightmapped = false;
+                    bool hasDirLightmap = false;
+                    bool hasShadowMask = false;
+                    bool hasRealMaterialKey = !visible.IsShadowOnlyCapture
+                        && TryGetScene3DShaderRealMaterialKeyCore(
+                            item,
+                            declaredLightmaps,
+                            declaredDirLightmaps,
+                            declaredShadowMasks,
+                            out materialKey,
+                            out isLightmapped,
+                            out hasDirLightmap,
+                            out hasShadowMask);
 
-                    // Stream ALL visible meshes (for BOTH real Unity shaders AND native Fallback PBR + ShadowsOnly casters!).
-                    if ((uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
-                        && !fullOrUnsupportedMeshes.Contains(item.MeshIndex)
-                        && !waveMeshIndices.Contains(item.MeshIndex))
-                    {
-                        if (waveMeshes.Count < Scene3DShaderMeshWaveLimit)
-                        {
-                            waveMeshIndices.Add(item.MeshIndex);
-                            var uniqueMesh = snapshot.UniqueMeshes[item.MeshIndex];
-                            Scene3DMeshGeometryPayload? fallbackPayload = uniqueMesh.PreparedGeometry;
-                            if (fallbackPayload == null && _scene3DShaderPendingFastMeshes.TryGetValue(item.MeshIndex, out var cachedFast))
-                            {
-                                fallbackPayload = cachedFast;
-                            }
-
-                            waveMeshes.Add(new Scene3DShaderMeshPrepWork(
-                                item.MeshIndex,
-                                item.Name,
-                                uniqueMesh.MeshSourceFileName,
-                                fallbackPayload));
-                        }
-                        else
-                        {
-                            hasMoreAfterWave = true;
-                        }
-                    }
-
-                    // Skip real-shader compilation for frustum-culled off-screen shadow casters so they never
-                    // delay visible on-screen shader streaming (they cast shadows via Fallback PBR or already-loaded shaders).
-                    if (sortedVisible[i].IsShadowOnlyCapture)
-                    {
-                        continue;
-                    }
-
-                    // Stream real Unity shaders in background waves (dual-keyed by lightmap state).
-                    if (TryGetScene3DShaderRealMaterialKeyCore(
-                        item,
-                        declaredLightmaps,
-                        declaredDirLightmaps,
-                        declaredShadowMasks,
-                        out int materialKey,
-                        out bool isLightmapped,
-                        out bool hasDirLightmap,
-                        out bool hasShadowMask)
+                    // Prioritize real Unity shaders for visible on-screen items.
+                    if (hasRealMaterialKey
                         && !knownMaterialKeys.Contains(materialKey)
                         && !waveMaterialKeys.Contains(materialKey))
                     {
@@ -2010,11 +2366,48 @@ public partial class MainWindow
                         }
                         else
                         {
-                            hasMoreAfterWave = true;
+                            Volatile.Write(ref hasMoreAfterWave, 1);
                         }
                     }
 
-                    if (hasMoreAfterWave
+                    // Stream missing meshes (None), and ONLY upgrade already-FastUploaded meshes from disk
+                    // when a ready real shader actually requires extra vertex attributes (UV2..7, COLOR, m_Skin, tangents).
+                    if ((uint)item.MeshIndex < (uint)snapshot.UniqueMeshes.Count
+                        && !waveMeshIndices.Contains(item.MeshIndex))
+                    {
+                        var currentTier = meshTiersSnapshot.TryGetValue(item.MeshIndex, out var tier)
+                            ? tier
+                            : Scene3DShaderMeshTier.None;
+                        bool needsFullUpgrade = hasRealMaterialKey
+                            && readyMaterialKeys.Contains(materialKey)
+                            && materialsRequiringFullMesh.Contains(materialKey);
+
+                        if (ShouldUpgradeMeshInPrepWave(currentTier, needsFullUpgrade))
+                        {
+                            if (waveMeshes.Count < Scene3DShaderMeshWaveLimit)
+                            {
+                                waveMeshIndices.Add(item.MeshIndex);
+                                var uniqueMesh = snapshot.UniqueMeshes[item.MeshIndex];
+                                Scene3DMeshGeometryPayload? fallbackPayload = uniqueMesh.PreparedGeometry;
+                                if (fallbackPayload == null && _scene3DShaderPendingFastMeshes.TryGetValue(item.MeshIndex, out var cachedFast))
+                                {
+                                    fallbackPayload = cachedFast;
+                                }
+
+                                waveMeshes.Add(new Scene3DShaderMeshPrepWork(
+                                    item.MeshIndex,
+                                    item.Name,
+                                    uniqueMesh.MeshSourceFileName,
+                                    fallbackPayload));
+                            }
+                            else
+                            {
+                                Volatile.Write(ref hasMoreAfterWave, 1);
+                            }
+                        }
+                    }
+
+                    if (Volatile.Read(ref hasMoreAfterWave) != 0
                         && waveMaterials.Count >= Scene3DShaderPrepWaveLimit
                         && waveMeshes.Count >= Scene3DShaderMeshWaveLimit)
                     {
@@ -2027,89 +2420,113 @@ public partial class MainWindow
                     return;
                 }
 
-                materialOutcomes = new Scene3DShaderMaterialPrepOutcome[waveMaterials.Count];
-                meshOutcomes = new Scene3DShaderMeshPrepOutcome[waveMeshes.Count];
-
-                using var gate = new SemaphoreSlim(Scene3DShaderMaxPrepConcurrency);
+                int prepConcurrency = ResolveScene3DShaderPrepConcurrency(IsScene3DAssetStreamingActive, Environment.ProcessorCount);
+                using var gate = new SemaphoreSlim(prepConcurrency);
                 var cache = ShaderPreviewSceneCache.Shared;
 
-                // 2. Prepare meshes FIRST so 100% of visible Fallback PBR objects appear in SceneRenderer right away!
-                var indexedMeshes = new (int Index, Scene3DShaderMeshPrepWork Work)[waveMeshes.Count];
-                for (int i = 0; i < waveMeshes.Count; i++)
+                // 2. Prepare real Unity materials FIRST (grouped by bundle) and commit ready materials incrementally
+                //    so real shaders appear on screen immediately instead of waiting behind 48 disk mesh upgrades!
+                if (waveMaterials.Count > 0)
                 {
-                    indexedMeshes[i] = (i, waveMeshes[i]);
-                }
-
-                var meshBundleGroups = Scene3DShaderAssetSession.GroupWorkByBundle(
-                    indexedMeshes,
-                    entry => ResolveMeshWaveBundleKey(session, entry.Work.MeshSourceFileName));
-
-                var meshGroupTasks = new Task[meshBundleGroups.Count];
-                for (int g = 0; g < meshBundleGroups.Count; g++)
-                {
-                    var group = meshBundleGroups[g];
-                    meshGroupTasks[g] = Task.Run(async () =>
+                    var indexedMaterials = new (int Index, Scene3DShaderMaterialPrepWork Work)[waveMaterials.Count];
+                    for (int i = 0; i < waveMaterials.Count; i++)
                     {
-                        await gate.WaitAsync(prepToken).ConfigureAwait(false);
-                        try
+                        indexedMaterials[i] = (i, waveMaterials[i]);
+                    }
+
+                    var materialBundleGroups = Scene3DShaderAssetSession.GroupWorkByBundle(
+                        indexedMaterials,
+                        entry => ResolveMaterialWaveBundleKey(session, entry.Work.Item));
+
+                    var materialGroupTasks = new Task[materialBundleGroups.Count];
+                    for (int g = 0; g < materialBundleGroups.Count; g++)
+                    {
+                        var group = materialBundleGroups[g];
+                        materialGroupTasks[g] = Task.Run(async () =>
                         {
-                            for (int i = 0; i < group.Count; i++)
+                            await gate.WaitAsync(prepToken).ConfigureAwait(false);
+                            try
                             {
-                                prepToken.ThrowIfCancellationRequested();
-                                if (Volatile.Read(ref fatalDeviceError) != null)
+                                var groupOutcomes = new List<Scene3DShaderMaterialPrepOutcome>(group.Count);
+                                for (int i = 0; i < group.Count; i++)
                                 {
-                                    return;
-                                }
-
-                                var (idx, work) = group[i];
-                                try
-                                {
-                                    var preparedMesh = session.TryPrepareMesh(snapshot, work.MeshIndex, work.FallbackPayload, prepToken);
-                                    if (preparedMesh == null)
+                                    prepToken.ThrowIfCancellationRequested();
+                                    if (Volatile.Read(ref fatalDeviceError) != null)
                                     {
-                                        meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.Unsupported);
-                                        continue;
+                                        return;
                                     }
 
-                                    await worker.EnqueueUploadAsync(
-                                        renderer => renderer.AddMesh(work.MeshIndex, preparedMesh.Vertices, preparedMesh.Indices),
-                                        prepToken).ConfigureAwait(false);
-                                    meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.FullReady);
-                                    if (_scene3DShaderPendingFastMeshes.TryRemove(work.MeshIndex, out var removedPayload))
+                                    var (_, work) = group[i];
+                                    try
                                     {
-                                        Interlocked.Add(ref _scene3DShaderPendingFastMeshBytes, -removedPayload.EstimatedCpuBytes);
+                                        var prepared = session.TryPrepareMaterial(snapshot, work.Item, cache, prepToken, work.PrepareOptions);
+                                        if (prepared == null)
+                                        {
+                                            groupOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
+                                            continue;
+                                        }
+
+                                        await worker.EnqueueUploadAsync(
+                                            renderer => renderer.AddMaterial(work.MaterialKey, prepared.Scene),
+                                            prepToken).ConfigureAwait(false);
+                                        groupOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(
+                                            work.MaterialKey,
+                                            Scene3DShaderAssetState.Ready,
+                                            prepared.IsAnimated,
+                                            prepared.RequiresFullMeshAttributes));
+                                        if (prepared.RequiresFullMeshAttributes)
+                                        {
+                                            Volatile.Write(ref hasMoreAfterWave, 1);
+                                        }
+                                    }
+                                    catch (OperationCanceledException)
+                                    {
+                                        throw;
+                                    }
+                                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                                    {
+                                        Volatile.Write(ref fatalDeviceError, ex.Message);
+                                        groupOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
+                                        return;
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        LogScene3DShaderWarningOnce(
+                                            $"mat:{work.MaterialKey}",
+                                            ex.Message,
+                                            $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
+                                        groupOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
+                                    }
+
+                                    // Commit incrementally every 4 materials so real shaders show up immediately.
+                                    if (groupOutcomes.Count >= 4)
+                                    {
+                                        var chunk = groupOutcomes.ToArray();
+                                        groupOutcomes.Clear();
+                                        Volatile.Write(ref anyMaterialCommittedIncrementally, 1);
+                                        Dispatcher.UIThread.Post(
+                                            () => ApplyScene3DShaderMaterialOutcomesOnUiThread(generation, chunk),
+                                            DispatcherPriority.Background);
                                     }
                                 }
-                                catch (OperationCanceledException)
+
+                                if (groupOutcomes.Count > 0)
                                 {
-                                    throw;
-                                }
-                                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                                {
-                                    Volatile.Write(ref fatalDeviceError, ex.Message);
-                                    meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.Unsupported);
-                                    return;
-                                }
-                                catch (Exception ex)
-                                {
-                                    LogScene3DShaderWarningOnce(
-                                        $"mesh:{work.MeshIndex}",
-                                        ex.Message,
-                                        $"Real shader mesh unavailable for '{work.ItemName}': {ex.Message}");
-                                    meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.Unsupported);
+                                    var finalChunk = groupOutcomes.ToArray();
+                                    Volatile.Write(ref anyMaterialCommittedIncrementally, 1);
+                                    Dispatcher.UIThread.Post(
+                                        () => ApplyScene3DShaderMaterialOutcomesOnUiThread(generation, finalChunk),
+                                        DispatcherPriority.Background);
                                 }
                             }
-                        }
-                        finally
-                        {
-                            gate.Release();
-                        }
-                    }, prepToken);
-                }
+                            finally
+                            {
+                                gate.Release();
+                            }
+                        }, prepToken);
+                    }
 
-                if (meshGroupTasks.Length > 0)
-                {
-                    await Task.WhenAll(meshGroupTasks).ConfigureAwait(false);
+                    await Task.WhenAll(materialGroupTasks).ConfigureAwait(false);
                 }
 
                 if (Volatile.Read(ref fatalDeviceError) != null)
@@ -2117,79 +2534,84 @@ public partial class MainWindow
                     return;
                 }
 
-                // 3. Stream real Unity shaders grouped by bundle so each bundle opens ONCE per wave.
-                var indexedMaterials = new (int Index, Scene3DShaderMaterialPrepWork Work)[waveMaterials.Count];
-                for (int i = 0; i < waveMaterials.Count; i++)
+                // 3. Prepare missing meshes (None) or targeted full-attribute upgrades (FastUploaded -> FullReady).
+                if (waveMeshes.Count > 0)
                 {
-                    indexedMaterials[i] = (i, waveMaterials[i]);
-                }
-
-                var materialBundleGroups = Scene3DShaderAssetSession.GroupWorkByBundle(
-                    indexedMaterials,
-                    entry => ResolveMaterialWaveBundleKey(session, entry.Work.Item));
-
-                var materialGroupTasks = new Task[materialBundleGroups.Count];
-                for (int g = 0; g < materialBundleGroups.Count; g++)
-                {
-                    var group = materialBundleGroups[g];
-                    materialGroupTasks[g] = Task.Run(async () =>
+                    meshOutcomes = new Scene3DShaderMeshPrepOutcome[waveMeshes.Count];
+                    var indexedMeshes = new (int Index, Scene3DShaderMeshPrepWork Work)[waveMeshes.Count];
+                    for (int i = 0; i < waveMeshes.Count; i++)
                     {
-                        await gate.WaitAsync(prepToken).ConfigureAwait(false);
-                        try
-                        {
-                            for (int i = 0; i < group.Count; i++)
-                            {
-                                prepToken.ThrowIfCancellationRequested();
-                                if (Volatile.Read(ref fatalDeviceError) != null)
-                                {
-                                    return;
-                                }
+                        indexedMeshes[i] = (i, waveMeshes[i]);
+                    }
 
-                                var (idx, work) = group[i];
-                                try
+                    var meshBundleGroups = Scene3DShaderAssetSession.GroupWorkByBundle(
+                        indexedMeshes,
+                        entry => ResolveMeshWaveBundleKey(session, entry.Work.MeshSourceFileName));
+
+                    var meshGroupTasks = new Task[meshBundleGroups.Count];
+                    for (int g = 0; g < meshBundleGroups.Count; g++)
+                    {
+                        var group = meshBundleGroups[g];
+                        meshGroupTasks[g] = Task.Run(async () =>
+                        {
+                            await gate.WaitAsync(prepToken).ConfigureAwait(false);
+                            try
+                            {
+                                for (int i = 0; i < group.Count; i++)
                                 {
-                                    var prepared = session.TryPrepareMaterial(snapshot, work.Item, cache, prepToken, work.PrepareOptions);
-                                    if (prepared == null)
+                                    prepToken.ThrowIfCancellationRequested();
+                                    if (Volatile.Read(ref fatalDeviceError) != null)
                                     {
-                                        materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
-                                        continue;
+                                        return;
                                     }
 
-                                    await worker.EnqueueUploadAsync(
-                                        renderer => renderer.AddMaterial(work.MaterialKey, prepared.Scene),
-                                        prepToken).ConfigureAwait(false);
-                                    materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Ready, prepared.IsAnimated);
-                                }
-                                catch (OperationCanceledException)
-                                {
-                                    throw;
-                                }
-                                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                                {
-                                    Volatile.Write(ref fatalDeviceError, ex.Message);
-                                    materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
-                                    return;
-                                }
-                                catch (Exception ex)
-                                {
-                                    LogScene3DShaderWarningOnce(
-                                        $"mat:{work.MaterialKey}",
-                                        ex.Message,
-                                        $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
-                                    materialOutcomes[idx] = new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false);
+                                    var (idx, work) = group[i];
+                                    try
+                                    {
+                                        var preparedMesh = session.TryPrepareMesh(snapshot, work.MeshIndex, work.FallbackPayload, prepToken);
+                                        if (preparedMesh == null)
+                                        {
+                                            meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.Unsupported);
+                                            continue;
+                                        }
+
+                                        await worker.EnqueueUploadAsync(
+                                            renderer => renderer.AddMesh(work.MeshIndex, preparedMesh.Vertices, preparedMesh.Indices),
+                                            prepToken).ConfigureAwait(false);
+                                        meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.FullReady);
+                                        if (_scene3DShaderPendingFastMeshes.TryRemove(work.MeshIndex, out var removedPayload))
+                                        {
+                                            Interlocked.Add(ref _scene3DShaderPendingFastMeshBytes, -removedPayload.EstimatedCpuBytes);
+                                        }
+                                    }
+                                    catch (OperationCanceledException)
+                                    {
+                                        throw;
+                                    }
+                                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                                    {
+                                        Volatile.Write(ref fatalDeviceError, ex.Message);
+                                        meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.Unsupported);
+                                        return;
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        LogScene3DShaderWarningOnce(
+                                            $"mesh:{work.MeshIndex}",
+                                            ex.Message,
+                                            $"Real shader mesh unavailable for '{work.ItemName}': {ex.Message}");
+                                        meshOutcomes[idx] = new Scene3DShaderMeshPrepOutcome(work.MeshIndex, Scene3DShaderMeshTier.Unsupported);
+                                    }
                                 }
                             }
-                        }
-                        finally
-                        {
-                            gate.Release();
-                        }
-                    }, prepToken);
-                }
+                            finally
+                            {
+                                gate.Release();
+                            }
+                        }, prepToken);
+                    }
 
-                if (materialGroupTasks.Length > 0)
-                {
-                    await Task.WhenAll(materialGroupTasks).ConfigureAwait(false);
+                    await Task.WhenAll(meshGroupTasks).ConfigureAwait(false);
                 }
 
                 session.TrimToCapacity();
@@ -2212,7 +2634,8 @@ public partial class MainWindow
         }
 
         string? capturedFatal = Volatile.Read(ref fatalDeviceError);
-        bool capturedHasMore = hasMoreAfterWave;
+        bool capturedHasMore = Volatile.Read(ref hasMoreAfterWave) != 0;
+        bool capturedMaterialCommitted = Volatile.Read(ref anyMaterialCommittedIncrementally) != 0;
         Dispatcher.UIThread.Post(() =>
         {
             if (generation != _scene3DShaderGeneration || IsWindowClosingOrClosed)
@@ -2230,31 +2653,6 @@ public partial class MainWindow
 
             bool anyReady = false;
             bool stateChanged = false;
-            for (int i = 0; i < materialOutcomes.Length; i++)
-            {
-                var outcome = materialOutcomes[i];
-                if (outcome.MaterialKey == 0)
-                {
-                    continue;
-                }
-
-                _scene3DShaderMaterialStates[outcome.MaterialKey] = outcome.State;
-                stateChanged = true;
-                if (outcome.State == Scene3DShaderAssetState.Ready && outcome.IsAnimated)
-                {
-                    _scene3DShaderAnimatedMaterials.Add(outcome.MaterialKey);
-                }
-                else
-                {
-                    _scene3DShaderAnimatedMaterials.Remove(outcome.MaterialKey);
-                }
-
-                if (outcome.State == Scene3DShaderAssetState.Ready)
-                {
-                    anyReady = true;
-                }
-            }
-
             for (int i = 0; i < meshOutcomes.Length; i++)
             {
                 var outcome = meshOutcomes[i];
@@ -2287,11 +2685,11 @@ public partial class MainWindow
             _scene3DShaderAssetsChanged |= anyReady;
             UpdateScene3DShaderStatus(_scene3DShaderLastRenderedCount, force: true);
 
-            if (anyReady || _scene3DShaderHasMoreToPrepare)
+            if (anyReady || capturedMaterialCommitted || _scene3DShaderHasMoreToPrepare)
             {
                 TickScene3DShaderView();
             }
-        }, DispatcherPriority.Render);
+        }, DispatcherPriority.Background);
     }
 
     private static string ResolveMaterialWaveBundleKey(Scene3DShaderAssetSession session, Scene3DRenderItem item)
@@ -2732,7 +3130,12 @@ public partial class MainWindow
         var boxMinUnity = boxCenterUnity - halfSize;
         var boxMaxUnity = boxCenterUnity + halfSize;
 
-        bounds = new Scene3DReflectionProbeBounds(boxMinUnity, boxMaxUnity, worldPosUnity, probe.Importance);
+        var q = probe.WorldToProbeRotationUnity;
+        if (q.LengthSquared() <= 1e-8f)
+        {
+            q = System.Numerics.Quaternion.Identity;
+        }
+        bounds = new Scene3DReflectionProbeBounds(boxMinUnity, boxMaxUnity, worldPosUnity, probe.Importance, q);
         return new Scene3DReflectionProbeGpuEntry(
             WorldPositionUnity: worldPosUnity,
             BoxMinUnity: boxMinUnity,
@@ -2743,12 +3146,16 @@ public partial class MainWindow
             Importance: probe.Importance,
             IsHdr: probe.IsHdr,
             Cubemap: cubemap,
-            SourceFormat: sourceFormat);
+            SourceFormat: sourceFormat)
+        {
+            WorldToProbeRotationUnity = new System.Numerics.Vector4(q.X, q.Y, q.Z, q.W)
+        };
     }
 
     internal static int SelectReflectionProbeIndex(
         System.Numerics.Vector3 worldCenterUnity,
-        IReadOnlyList<Scene3DReflectionProbeBounds>? probes)
+        IReadOnlyList<Scene3DReflectionProbeBounds>? probes,
+        bool useProbeRotation = false)
     {
         if (probes == null || probes.Count == 0)
         {
@@ -2762,14 +3169,20 @@ public partial class MainWindow
         for (int i = 0; i < probes.Count; i++)
         {
             var probe = probes[i];
-            if (worldCenterUnity.X < probe.BoxMinUnity.X || worldCenterUnity.X > probe.BoxMaxUnity.X
-                || worldCenterUnity.Y < probe.BoxMinUnity.Y || worldCenterUnity.Y > probe.BoxMaxUnity.Y
-                || worldCenterUnity.Z < probe.BoxMinUnity.Z || worldCenterUnity.Z > probe.BoxMaxUnity.Z)
+            var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
+            var point = worldCenterUnity;
+            if (useProbeRotation && probe.WorldToProbeRotationUnity.LengthSquared() > 1e-8f)
+            {
+                point = System.Numerics.Vector3.Transform(worldCenterUnity - boxCenter, probe.WorldToProbeRotationUnity) + boxCenter;
+            }
+
+            if (point.X < probe.BoxMinUnity.X || point.X > probe.BoxMaxUnity.X
+                || point.Y < probe.BoxMinUnity.Y || point.Y > probe.BoxMaxUnity.Y
+                || point.Z < probe.BoxMinUnity.Z || point.Z > probe.BoxMaxUnity.Z)
             {
                 continue;
             }
 
-            var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
             float distSq = System.Numerics.Vector3.DistanceSquared(worldCenterUnity, boxCenter);
             if (probe.Importance > bestImportance || (probe.Importance == bestImportance && distSq < bestDistSq))
             {
@@ -2785,37 +3198,38 @@ public partial class MainWindow
     private static FallbackPbrMaterialData BuildFallbackPbrMaterialData(
         Scene3DRenderItem item,
         MaterialLivePreviewOverride? liveOverride,
-        ConcurrentDictionary<int, Scene3DFallbackDecodedTexture>? decodedTextures,
+        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta,
         IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides)
     {
-        ShaderPreviewTexture? ResolveSceneTexture(int texIndex, bool srgb)
+        (ShaderPreviewTexture? InlineTexture, int GpuTextureIndex) ResolveSceneTexture(int texIndex, bool srgb)
         {
             if (texIndex < 0)
             {
-                return null;
+                return (null, -1);
             }
 
             if (sessionTextureOverrides != null
                 && sessionTextureOverrides.TryGetValue(texIndex, out var sessionPayload)
                 && sessionPayload is { RgbaBytes: { Length: > 0 }, Width: > 0, Height: > 0 })
             {
-                return CreateBottomUpShaderPreviewTexture(
+                return (CreateBottomUpShaderPreviewTexture(
                     sessionPayload.RgbaBytes,
                     sessionPayload.Width,
                     sessionPayload.Height,
                     srgb,
-                    $"scene-sess-tex:{RuntimeHelpers.GetHashCode(sessionPayload)}:{(srgb ? "srgb" : "lin")}");
+                    $"scene-sess-tex:{RuntimeHelpers.GetHashCode(sessionPayload)}:{(srgb ? "srgb" : "lin")}"), -1);
             }
 
-            if (decodedTextures != null && decodedTextures.TryGetValue(texIndex, out var decoded))
+            if (textureMeta != null && textureMeta.TryGetValue(texIndex, out var meta)
+                && (srgb ? meta.HasSrgbGpu : meta.HasLinearGpu))
             {
-                return srgb ? decoded.SrgbTexture : decoded.LinearTexture;
+                return (null, texIndex);
             }
 
-            return null;
+            return (null, -1);
         }
 
-        ShaderPreviewTexture? ResolveLiveChannelTexture(
+        (ShaderPreviewTexture? InlineTexture, int GpuTextureIndex) ResolveLiveChannelTexture(
             LiveTextureOverrideMode mode,
             MaterialLiveTexturePayload? payload,
             int originalTexIndex,
@@ -2823,14 +3237,14 @@ public partial class MainWindow
         {
             return mode switch
             {
-                LiveTextureOverrideMode.Clear => null,
+                LiveTextureOverrideMode.Clear => (null, -1),
                 LiveTextureOverrideMode.Replace when payload is { RgbaBytes: { Length: > 0 }, Width: > 0, Height: > 0 } =>
-                    CreateBottomUpShaderPreviewTexture(
+                    (CreateBottomUpShaderPreviewTexture(
                         payload.RgbaBytes,
                         payload.Width,
                         payload.Height,
                         srgb,
-                        $"scene-live-tex:{RuntimeHelpers.GetHashCode(payload)}:{(srgb ? "srgb" : "lin")}"),
+                        $"scene-live-tex:{RuntimeHelpers.GetHashCode(payload)}:{(srgb ? "srgb" : "lin")}"), -1),
                 _ => ResolveSceneTexture(originalTexIndex, srgb)
             };
         }
@@ -2884,20 +3298,52 @@ public partial class MainWindow
         bool isUnlit = (liveOverride != null ? liveOverride.IsUnlit : item.IsUnlit) || shadingMode == Scene3DShadingMode.Unlit;
         bool isToon = !isUnlit && ((liveOverride != null ? liveOverride.IsToon : item.IsToon) || shadingMode == Scene3DShadingMode.ToonApproximation);
         bool isWater = !isUnlit && IsLikelyWaterSurface(item);
-        int renderQueue = alphaMode == 2 ? 3000 : (alphaMode == 1 ? 2450 : 2000);
 
-        var baseMap = liveOverride != null
+        var (baseMap, baseMapIdx) = liveOverride != null
             ? ResolveLiveChannelTexture(liveOverride.BaseColorTextureMode, liveOverride.BaseColorTexture, item.TextureIndex, srgb: true)
             : ResolveSceneTexture(item.TextureIndex, srgb: true);
-        var normalMap = liveOverride != null
+        var (normalMap, normalMapIdx) = liveOverride != null
             ? ResolveLiveChannelTexture(liveOverride.NormalTextureMode, liveOverride.NormalTexture, item.NormalTextureIndex, srgb: false)
             : ResolveSceneTexture(item.NormalTextureIndex, srgb: false);
-        var maskMap = liveOverride != null
+        var (maskMap, maskMapIdx) = liveOverride != null
             ? ResolveLiveChannelTexture(liveOverride.MaskTextureMode, liveOverride.MaskTexture, item.MaskTextureIndex, srgb: false)
             : ResolveSceneTexture(item.MaskTextureIndex, srgb: false);
-        var emissionMap = liveOverride != null
+        var (emissionMap, emissionMapIdx) = liveOverride != null
             ? ResolveLiveChannelTexture(liveOverride.EmissionTextureMode, liveOverride.EmissionTexture, item.EmissionTextureIndex, srgb: true)
             : ResolveSceneTexture(item.EmissionTextureIndex, srgb: true);
+
+        bool hasMaskTexture = maskMap != null || maskMapIdx >= 0;
+        bool baseHasTransparentPixels = false;
+        bool baseMetaPreserveAlpha = false;
+        if (liveOverride != null && liveOverride.BaseColorTextureMode == LiveTextureOverrideMode.Replace)
+        {
+            baseHasTransparentPixels = liveOverride.BaseColorTexture is { HasAlpha: true };
+        }
+        else if (liveOverride == null || liveOverride.BaseColorTextureMode != LiveTextureOverrideMode.Clear)
+        {
+            if (item.TextureIndex >= 0
+                && sessionTextureOverrides != null
+                && sessionTextureOverrides.TryGetValue(item.TextureIndex, out var sessBase))
+            {
+                baseHasTransparentPixels = sessBase.HasAlpha;
+            }
+            else if (item.TextureIndex >= 0
+                && textureMeta != null
+                && textureMeta.TryGetValue(item.TextureIndex, out var baseMeta))
+            {
+                baseHasTransparentPixels = baseMeta.HasTransparentPixels;
+                baseMetaPreserveAlpha = baseMeta.PreserveAlpha;
+            }
+        }
+
+        // Enable auto alpha-clip for cutout materials and foliage/double-sided/alpha-preserving base textures
+        // with transparent pixels (matching OpenGL's HasTransparentPixels cutout behavior while never clipping
+        // opaque walls/characters whose diffuse alpha stores smoothness/specular masks).
+        bool autoAlphaClip = alphaMode == 1
+            || (alphaMode == 0
+                && baseHasTransparentPixels
+                && (item.PreserveAlpha || baseMetaPreserveAlpha || isDoubleSided || IsLikelyFoliageOrCutoutSurface(item)));
+        int renderQueue = alphaMode == 2 ? 3000 : ((alphaMode == 1 || autoAlphaClip) ? 2450 : 2000);
 
         return new FallbackPbrMaterialData(
             BaseColorLinear: baseColorLinear,
@@ -2909,7 +3355,7 @@ public partial class MainWindow
             OcclusionStrength: 1f,
             AlphaCutoff: alphaCutoff,
             AlphaMode: alphaMode,
-            MaskMode: maskMap != null ? maskMode : FallbackMaskPackingMode.None,
+            MaskMode: hasMaskTexture ? maskMode : FallbackMaskPackingMode.None,
             IsDoubleSided: isDoubleSided,
             IsUnlit: isUnlit,
             IsToon: isToon,
@@ -2918,14 +3364,48 @@ public partial class MainWindow
             BaseMap: baseMap,
             NormalMap: normalMap,
             MaskMap: maskMap,
-            EmissionMap: emissionMap);
+            EmissionMap: emissionMap,
+            UseVertexColor: item.IsVertexColorMaterial,
+            AutoAlphaClip: autoAlphaClip,
+            BaseMapTextureIndex: baseMapIdx,
+            NormalMapTextureIndex: normalMapIdx,
+            MaskMapTextureIndex: maskMapIdx,
+            EmissionMapTextureIndex: emissionMapIdx);
     }
 
     internal static FallbackPbrMaterialData BuildFallbackPbrMaterialDataForTest(
         Scene3DRenderItem item,
         MaterialLivePreviewOverride? liveOverride = null,
-        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides = null) =>
-        BuildFallbackPbrMaterialData(item, liveOverride, decodedTextures: null, sessionTextureOverrides);
+        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides = null,
+        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta = null) =>
+        BuildFallbackPbrMaterialData(item, liveOverride, textureMeta, sessionTextureOverrides);
+
+    private static bool IsLikelyFoliageOrCutoutSurface(Scene3DRenderItem item)
+    {
+        static bool ContainsHint(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            return value.Contains("leaf", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("leaves", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("foliage", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("tree", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("bush", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("grass", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("vegetation", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("speedtree", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("vine", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("fern", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("flower", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("hedge", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("branch", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("cutout", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("alphatest", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("fence", StringComparison.OrdinalIgnoreCase)
+                || value.Contains("grate", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return ContainsHint(item.ShaderName) || ContainsHint(item.MaterialName) || ContainsHint(item.Name);
+    }
 
     private static bool IsLikelyWaterSurface(Scene3DRenderItem item) =>
         item.Layer == 4
@@ -2988,10 +3468,17 @@ public partial class MainWindow
         bool loadingMore,
         bool shadowsEnabled,
         bool hasSkybox,
-        bool skyboxEnabled)
+        bool skyboxEnabled,
+        int realReadyUniqueMaterialCount = -1)
     {
         var parts = new List<string>(5);
-        parts.Add(realReadyMaterialCount == 1 ? "1 real shader" : $"{realReadyMaterialCount} real shaders");
+        string realLabel = realReadyMaterialCount == 1 ? "1 real shader" : $"{realReadyMaterialCount} real shaders";
+        if (realReadyUniqueMaterialCount >= 0)
+        {
+            string matSuffix = realReadyUniqueMaterialCount == 1 ? "1 mat" : $"{realReadyUniqueMaterialCount} mats";
+            realLabel = $"{realLabel} ({matSuffix})";
+        }
+        parts.Add(realLabel);
         if (fallbackMaterialCount > 0)
         {
             parts.Add($"{fallbackMaterialCount} fallback PBR");
@@ -3037,17 +3524,22 @@ public partial class MainWindow
             }
         }
 
-        int fallbackCount = _scene3DShaderLastFallbackDrawCount > 0
+        bool hasFrameCounts = _scene3DShaderHasRenderedUnifiedFrame
+            || _scene3DShaderLastRealDrawCount > 0
+            || _scene3DShaderLastFallbackDrawCount > 0;
+        int realDrawCount = hasFrameCounts ? _scene3DShaderLastRealDrawCount : ready;
+        int fallbackCount = hasFrameCounts
             ? _scene3DShaderLastFallbackDrawCount
             : Math.Max(0, _scene3DShaderReadyFallbackMaterials.Count - ready);
         bool loadingMore = pending > 0 || _scene3DShaderPreparing || _scene3DShaderHasMoreToPrepare;
         ViewModel.Scene3DPreview.ShaderViewStatusText = FormatScene3DShaderStatusText(
-            ready,
+            realDrawCount,
             fallbackCount,
             loadingMore,
             ViewModel.Scene3DPreview.EnableShadows,
             _scene3DShaderHasSkybox,
-            ViewModel.Scene3DPreview.EnableSkybox);
+            ViewModel.Scene3DPreview.EnableSkybox,
+            realReadyUniqueMaterialCount: ready);
     }
 
     private static double ElapsedMillisecondsSince(long startTimestamp, long nowTimestamp = 0)

@@ -308,6 +308,8 @@ void main()
         private int sceneShaderTransparentDepthTexWidth;
         private int sceneShaderTransparentDepthTexHeight;
         private int sceneShaderAngleSharedTexture;
+        private int sceneShaderAngleNextTexture;
+        private nint sceneShaderBoundAngleSurface;
         private readonly Dictionary<SharedPresentSurfaceKey, nint> sceneShaderAngleSurfaces = new();
         private SceneShaderPboPair sceneShaderColorPbos;
         private SceneShaderPboPair sceneShaderDepthPbos;
@@ -857,7 +859,10 @@ void main()
                     }
 
                     var shadowViewCenter = System.Numerics.Vector3.Transform(shadowCenterWorld, view);
-                    visible.Add(new Scene3DShaderViewItem(item, world, -shadowViewCenter.Z, min, max));
+                    float shadowDepth = -shadowViewCenter.Z >= 0f
+                        ? -shadowViewCenter.Z
+                        : (1_000_000f + System.Numerics.Vector3.Distance(shadowCenterWorld, eye));
+                    visible.Add(new Scene3DShaderViewItem(item, world, shadowDepth, min, max));
                     continue;
                 }
 
@@ -870,11 +875,14 @@ void main()
                 }
 
                 bool hasAnimatedMesh = animatedMeshes.ContainsKey(item.Index);
-                if (!hasAnimatedMesh && filters.EnableFrustumCulling && !frustum.IntersectsAabb(min, max))
+                bool outsideFrustum = filters.EnableFrustumCulling && !frustum.IntersectsAabb(min, max);
+                bool occluded = usePublishedOcclusion && !hasTransformOverride && occlusionSnapshot!.IsOccluded(item.Index);
+                if (!hasAnimatedMesh && (outsideFrustum || occluded))
                 {
-                    // Preserve off-screen opaque shadow casters within shadow distance so objects
-                    // behind or beside the camera continue casting shadows into the visible viewport
-                    // without entering the color pass.
+                    // Preserve off-screen and occluded opaque shadow casters within shadow distance so objects
+                    // behind, beside, or occluded from the camera continue casting shadows into the visible viewport
+                    // without entering the color pass. Give them positive far depth (1_000_000f + dist) so they
+                    // NEVER sort ahead of visible on-screen objects in shader/mesh prep waves.
                     if (vm.EnableShadows
                         && item.CastShadows != Renderer.ShadowCastingModeOff
                         && item.AlphaMode != 2)
@@ -882,20 +890,13 @@ void main()
                         var offCenterWorld = (min + max) * 0.5f;
                         float boundsRadius = System.Numerics.Vector3.Distance(min, max) * 0.5f;
                         float maxCasterDist = 180f + boundsRadius;
-                        if (System.Numerics.Vector3.DistanceSquared(offCenterWorld, eye) <= maxCasterDist * maxCasterDist)
+                        float distSq = System.Numerics.Vector3.DistanceSquared(offCenterWorld, eye);
+                        if (distSq <= maxCasterDist * maxCasterDist)
                         {
-                            var offViewCenter = System.Numerics.Vector3.Transform(offCenterWorld, view);
-                            visible.Add(new Scene3DShaderViewItem(item, world, -offViewCenter.Z, min, max, IsShadowOnlyCapture: true));
+                            float shadowSortDepth = 1_000_000f + MathF.Sqrt(distSq);
+                            visible.Add(new Scene3DShaderViewItem(item, world, shadowSortDepth, min, max, IsShadowOnlyCapture: true));
                         }
                     }
-                    continue;
-                }
-
-                if (usePublishedOcclusion
-                    && !hasTransformOverride
-                    && !hasAnimatedMesh
-                    && occlusionSnapshot!.IsOccluded(item.Index))
-                {
                     continue;
                 }
 
@@ -1214,16 +1215,25 @@ void main()
                 return false;
             }
 
-            // 1. Zero-copy ANGLE/D3D11 shared texture presentation when available.
+            // 1. Zero-copy ANGLE/D3D11 shared texture presentation (non-blocking ping-pong) when available.
             if (frame.SharedPresentHandle != 0 && SupportsZeroCopyD3D11Interop && _d3d11AngleInterop != null)
             {
+                bool busy = false;
                 if (TryGetOrWrapSceneShaderAngleSurface(frame.SharedPresentHandle, frame.Width, frame.Height, out nint eglSurface))
                 {
-                    if (sceneShaderAngleSharedTexture == 0)
+                    if (eglSurface == sceneShaderBoundAngleSurface && sceneShaderAngleSharedTexture != 0)
                     {
-                        sceneShaderAngleSharedTexture = GL.GenTexture();
-                        GL.ActiveTexture(TextureUnit.Texture0);
-                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleSharedTexture);
+                        _angleZeroCopyConsecutiveFailures = 0;
+                        _angleZeroCopyLastFailedHandle = 0;
+                        DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: false);
+                        return true;
+                    }
+
+                    GL.ActiveTexture(TextureUnit.Texture0);
+                    if (sceneShaderAngleNextTexture == 0)
+                    {
+                        sceneShaderAngleNextTexture = GL.GenTexture();
+                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleNextTexture);
                         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
                         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
                         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
@@ -1233,29 +1243,43 @@ void main()
                     }
                     else
                     {
-                        GL.ActiveTexture(TextureUnit.Texture0);
-                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleSharedTexture);
+                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleNextTexture);
                     }
 
-                    if (_d3d11AngleInterop.BindTexImage(eglSurface))
+                    if (_d3d11AngleInterop.BindTexImage(eglSurface, timeoutMs: 0u, out busy))
                     {
                         _angleZeroCopyConsecutiveFailures = 0;
                         _angleZeroCopyLastFailedHandle = 0;
-                        try
+                        nint previousSurface = sceneShaderBoundAngleSurface;
+                        sceneShaderBoundAngleSurface = eglSurface;
+                        (sceneShaderAngleSharedTexture, sceneShaderAngleNextTexture) = (sceneShaderAngleNextTexture, sceneShaderAngleSharedTexture);
+                        if (previousSurface != 0)
                         {
-                            DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: true);
+                            _d3d11AngleInterop.ReleaseTexImage(previousSurface);
                         }
-                        finally
-                        {
-                            _d3d11AngleInterop.ReleaseTexImage(eglSurface);
-                            GL.ActiveTexture(TextureUnit.Texture0);
-                            GL.BindTexture(TextureTarget.Texture2D, 0);
-                        }
+                        GL.BindTexture(TextureTarget.Texture2D, 0);
+                        DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: false);
                         return true;
                     }
 
                     GL.BindTexture(TextureTarget.Texture2D, 0);
-                    EvictSceneShaderAngleSurface(new SharedPresentSurfaceKey(frame.SharedPresentHandle, frame.Width, frame.Height));
+                    if (busy)
+                    {
+                        // Non-blocking ping-pong: D3D11 is momentarily writing this slot. Keep displaying the
+                        // previously bound texture without incrementing permanent failure count or stalling GL.
+                        RequestNextFrameRendering();
+                        if (sceneShaderBoundAngleSurface != 0 && sceneShaderAngleSharedTexture != 0)
+                        {
+                            DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: false);
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    if (eglSurface != sceneShaderBoundAngleSurface)
+                    {
+                        EvictSceneShaderAngleSurface(new SharedPresentSurfaceKey(frame.SharedPresentHandle, frame.Width, frame.Height));
+                    }
                 }
 
                 // Tolerate transient resize / stale-handle races without permanently killing ANGLE zero-copy.
@@ -1274,7 +1298,8 @@ void main()
                         ref _angleZeroCopyConsecutiveFailures,
                         ref _angleZeroCopyLastFailedHandle,
                         ref _angleZeroCopyLastFailedWidth,
-                        ref _angleZeroCopyLastFailedHeight))
+                        ref _angleZeroCopyLastFailedHeight,
+                        isBusy: busy))
                     {
                         _angleZeroCopyRuntimeDisabled = true;
                     }
@@ -1327,8 +1352,14 @@ void main()
             ref nint lastFailedHandle,
             ref int lastFailedWidth,
             ref int lastFailedHeight,
-            int maxConsecutiveFailures = AngleZeroCopyMaxConsecutiveFailures)
+            int maxConsecutiveFailures = AngleZeroCopyMaxConsecutiveFailures,
+            bool isBusy = false)
         {
+            if (isBusy)
+            {
+                return false;
+            }
+
             if (expectedWidth > 0 && expectedHeight > 0
                 && (frameWidth != expectedWidth || frameHeight != expectedHeight))
             {
@@ -1398,7 +1429,8 @@ void main()
                 List<SharedPresentSurfaceKey>? staleKeys = null;
                 foreach (var existing in sceneShaderAngleSurfaces)
                 {
-                    if (existing.Key.Width != width || existing.Key.Height != height || sceneShaderAngleSurfaces.Count >= 4)
+                    if (existing.Value != sceneShaderBoundAngleSurface
+                        && (existing.Key.Width != width || existing.Key.Height != height || sceneShaderAngleSurfaces.Count >= 4))
                     {
                         staleKeys ??= new List<SharedPresentSurfaceKey>(sceneShaderAngleSurfaces.Count);
                         staleKeys.Add(existing.Key);
@@ -1439,6 +1471,18 @@ void main()
 
         private void ReleaseSceneShaderAngleSurfaces()
         {
+            if (sceneShaderBoundAngleSurface != 0)
+            {
+                try
+                {
+                    _d3d11AngleInterop?.ReleaseTexImage(sceneShaderBoundAngleSurface);
+                }
+                catch
+                {
+                }
+                sceneShaderBoundAngleSurface = 0;
+            }
+
             if (sceneShaderAngleSurfaces.Count > 0)
             {
                 var interop = _d3d11AngleInterop;
@@ -1459,6 +1503,7 @@ void main()
             }
 
             DeleteTextureIfCreated(ref sceneShaderAngleSharedTexture);
+            DeleteTextureIfCreated(ref sceneShaderAngleNextTexture);
         }
 
         private void CompositeScene3DShaderTransparentFrame(Scene3DShaderFrame? frame)

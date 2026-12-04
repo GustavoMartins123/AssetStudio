@@ -22,10 +22,17 @@ public sealed class Scene3DMeshGeometryPayload
     public static readonly Scene3DMeshGeometryPayload Empty = new();
 
     public float[] InterleavedPosNormUv { get; init; } = Array.Empty<float>(); // [px,py,pz, nx,ny,nz, u,v] * vCount
+    public float[]? Uv1 { get; init; } // optional lightmap UVs [u1, v1] * vCount
     public int[] Indices { get; init; } = Array.Empty<int>();
     public Scene3DOccluderMesh? OccluderMesh { get; init; }
+    public Mesh? SourceMesh { get; set; }
+    public int FirstSubMesh { get; init; }
+    public int SubMeshCount { get; init; }
     public bool IsValid => InterleavedPosNormUv.Length >= VertexFloatStride && Indices.Length >= 3;
-    public long EstimatedCpuBytes => (long)InterleavedPosNormUv.Length * sizeof(float) + (long)Indices.Length * sizeof(int);
+    public long EstimatedCpuBytes =>
+        (long)InterleavedPosNormUv.Length * sizeof(float)
+        + (Uv1 != null ? (long)Uv1.Length * sizeof(float) : 0L)
+        + (long)Indices.Length * sizeof(int);
 }
 
 /// <summary>

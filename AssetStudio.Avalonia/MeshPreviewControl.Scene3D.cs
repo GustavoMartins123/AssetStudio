@@ -632,6 +632,11 @@ void main()
         public event Action<Scene3DPickHit?>? Scene3DObjectPicked;
         internal event Action<Scene3DPreviewSnapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>>? Scene3DMeshBatchReceived;
         internal event Action<Scene3DPreviewSnapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? Scene3DTextureBatchReceived;
+        internal event Action<Scene3DPreviewSnapshot, bool, bool>? Scene3DGlFallbackSyncRequested;
+
+        private volatile bool scene3DGlMeshesDeferred;
+        private volatile bool scene3DGlTexturesDeferred;
+        private bool scene3DGlFallbackSyncDispatched;
 
         private Scene3DPreviewSnapshot? activeSceneSnapshot;
         private Scene3DPreviewViewModel? activeSceneViewModel;
@@ -656,6 +661,34 @@ void main()
         public Scene3DDisplayMode Scene3DDisplayMode => _scene3DDisplayMode;
         public bool Scene3DUseSceneLights => _scene3DUseSceneLights;
 
+        internal bool ShouldDeferOpenGlStreamingUploads(bool forceGlUpload = false) =>
+            !forceGlUpload
+            && isScene3DMode
+            && !isUnifiedAssetPreviewMode
+            && activeSceneViewModel?.IsShaderViewEnabled == true
+            && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode());
+
+        internal void RequestDeferredGlFallbackSyncIfNeeded()
+        {
+            var snapshot = activeSceneSnapshot;
+            if (!isScene3DMode || snapshot == null || scene3DGlFallbackSyncDispatched)
+            {
+                return;
+            }
+
+            bool needMeshes = scene3DGlMeshesDeferred;
+            bool needTextures = scene3DGlTexturesDeferred;
+            if (!needMeshes && !needTextures)
+            {
+                return;
+            }
+
+            scene3DGlFallbackSyncDispatched = true;
+            scene3DGlMeshesDeferred = false;
+            scene3DGlTexturesDeferred = false;
+            Scene3DGlFallbackSyncRequested?.Invoke(snapshot, needMeshes, needTextures);
+        }
+
         public void SetScene3DDisplayMode(Scene3DDisplayMode mode)
         {
             if (_scene3DDisplayMode == mode)
@@ -667,6 +700,10 @@ void main()
             if (isScene3DMode)
             {
                 MarkSceneShaderDirty();
+                if (!IsSceneShaderCompositeAllowed(mode))
+                {
+                    RequestDeferredGlFallbackSyncIfNeeded();
+                }
             }
             if (IsUnifiedSceneRendererActive)
             {
@@ -1056,7 +1093,7 @@ void main()
                 rayDir,
                 snapshot,
                 visibilityFilter: item =>
-                    (gpuMeshes == null || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
+                    (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
                     && (filters == null || Scene3DSceneBuilder.PassesFilter(item, filters)),
                 occluderMeshesByMeshIndex: occluders,
                 worldMatrixOverride: transformOverrides.Length > 0
@@ -1151,6 +1188,9 @@ void main()
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
             scene3DSuspendedByHiddenTab = false;
+            scene3DGlMeshesDeferred = false;
+            scene3DGlTexturesDeferred = false;
+            scene3DGlFallbackSyncDispatched = false;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
@@ -1237,6 +1277,9 @@ void main()
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
             scene3DSuspendedByHiddenTab = false;
+            scene3DGlMeshesDeferred = false;
+            scene3DGlTexturesDeferred = false;
+            scene3DGlFallbackSyncDispatched = false;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
@@ -1339,6 +1382,9 @@ void main()
             isScene3DMode = false;
             isUnifiedAssetPreviewMode = true;
             scene3DSuspendedByHiddenTab = false;
+            scene3DGlMeshesDeferred = false;
+            scene3DGlTexturesDeferred = false;
+            scene3DGlFallbackSyncDispatched = false;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             _scene3DDisplayMode = Scene3DDisplayMode.LitPbr;
@@ -1534,14 +1580,17 @@ void main()
         /// </summary>
         public void ApplyScene3DMeshBatch(
             Scene3DPreviewSnapshot expectedSnapshot,
-            IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch)
+            IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch,
+            bool forceGlUpload = false)
         {
             if (expectedSnapshot == null || batch == null || batch.Count == 0)
             {
                 return;
             }
 
+            bool deferGlUpload = ShouldDeferOpenGlStreamingUploads(forceGlUpload);
             bool addedAny = false;
+            bool occludersUpdated = false;
             lock (scene3DUploadLock)
             {
                 if (!IsUnifiedSceneRendererActive || !ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
@@ -1550,40 +1599,96 @@ void main()
                 }
 
                 int currentLoadId = scene3DLoadCounter;
-                long addedBytes = 0;
-                for (int i = 0; i < batch.Count; i++)
+                if (deferGlUpload)
                 {
-                    var item = batch[i];
-                    if (item.MeshIndex >= 0 && item.Payload != null && item.Payload.IsValid)
+                    int expectedSlots = expectedSnapshot.UniqueMeshCount;
+                    int maxIdx = expectedSlots;
+                    for (int i = 0; i < batch.Count; i++)
                     {
-                        pendingScene3DMeshUploads.Add(new PendingScene3DMeshUpload(currentLoadId, item.MeshIndex, item.Payload));
-                        addedBytes += item.Payload.EstimatedCpuBytes;
-                        addedAny = true;
+                        var item = batch[i];
+                        if (item.MeshIndex >= 0 && item.Payload != null && item.Payload.IsValid)
+                        {
+                            addedAny = true;
+                            if (item.MeshIndex + 1 > maxIdx)
+                            {
+                                maxIdx = item.MeshIndex + 1;
+                            }
+                        }
+                    }
+
+                    if (addedAny)
+                    {
+                        scene3DGlMeshesDeferred = true;
+                        if (maxIdx > 0)
+                        {
+                            if (sceneOccluderMeshes == null || sceneOccluderMeshes.Length < maxIdx)
+                            {
+                                var resized = new Scene3DOccluderMesh?[maxIdx];
+                                if (sceneOccluderMeshes != null)
+                                {
+                                    Array.Copy(sceneOccluderMeshes, resized, sceneOccluderMeshes.Length);
+                                }
+                                sceneOccluderMeshes = resized;
+                            }
+
+                            for (int i = 0; i < batch.Count; i++)
+                            {
+                                var item = batch[i];
+                                if (item.Payload != null && item.Payload.IsValid && (uint)item.MeshIndex < (uint)sceneOccluderMeshes.Length)
+                                {
+                                    sceneOccluderMeshes[item.MeshIndex] = item.Payload.OccluderMesh;
+                                    occludersUpdated = true;
+                                }
+                            }
+                        }
                     }
                 }
-
-                if (addedAny)
+                else
                 {
-                    System.Threading.Interlocked.Add(ref pendingScene3DMeshUploadBytes, addedBytes);
-                    hasPendingScene3DMeshBatches = true;
+                    long addedBytes = 0;
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        var item = batch[i];
+                        if (item.MeshIndex >= 0 && item.Payload != null && item.Payload.IsValid)
+                        {
+                            pendingScene3DMeshUploads.Add(new PendingScene3DMeshUpload(currentLoadId, item.MeshIndex, item.Payload));
+                            addedBytes += item.Payload.EstimatedCpuBytes;
+                            addedAny = true;
+                        }
+                    }
+
+                    if (addedAny)
+                    {
+                        System.Threading.Interlocked.Add(ref pendingScene3DMeshUploadBytes, addedBytes);
+                        hasPendingScene3DMeshBatches = true;
+                    }
                 }
             }
 
             if (addedAny)
             {
-                if (isScene3DMode)
+                if (occludersUpdated)
+                {
+                    System.Threading.Interlocked.Increment(ref sceneOccluderMeshVersion);
+                    InvalidateSceneOcclusionCuller();
+                }
+
+                if (isScene3DMode && !forceGlUpload)
                 {
                     Scene3DMeshBatchReceived?.Invoke(expectedSnapshot, batch);
                     MarkSceneShaderDirty();
                 }
 
-                Dispatcher.UIThread.Post(() =>
+                if (!deferGlUpload)
                 {
-                    if (IsUnifiedSceneRendererActive && ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                    Dispatcher.UIThread.Post(() =>
                     {
-                        RequestNextFrameRendering();
-                    }
-                }, DispatcherPriority.Render);
+                        if (IsUnifiedSceneRendererActive && ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                        {
+                            RequestNextFrameRendering();
+                        }
+                    }, DispatcherPriority.Render);
+                }
             }
         }
 
@@ -1604,13 +1709,15 @@ void main()
         /// </summary>
         public void ApplyScene3DTextureBatch(
             Scene3DPreviewSnapshot expectedSnapshot,
-            IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch)
+            IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch,
+            bool forceGlUpload = false)
         {
             if (expectedSnapshot == null || batch == null || batch.Count == 0)
             {
                 return;
             }
 
+            bool deferGlUpload = ShouldDeferOpenGlStreamingUploads(forceGlUpload);
             lock (scene3DUploadLock)
             {
                 if (!IsUnifiedSceneRendererActive || !ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
@@ -1618,30 +1725,40 @@ void main()
                     return;
                 }
 
-                int currentLoadId = scene3DLoadCounter;
-                for (int i = 0; i < batch.Count; i++)
+                if (deferGlUpload)
                 {
-                    var item = batch[i];
-                    if (item.TextureIndex >= 0 && item.Rgba is { Length: > 0 } && item.Width > 0 && item.Height > 0)
+                    scene3DGlTexturesDeferred = true;
+                }
+                else
+                {
+                    int currentLoadId = scene3DLoadCounter;
+                    for (int i = 0; i < batch.Count; i++)
                     {
-                        pendingScene3DTextureUploads.Add(new PendingScene3DTextureUpload(
-                            currentLoadId, item.TextureIndex, item.Rgba, item.Width, item.Height, item.PreserveAlpha));
+                        var item = batch[i];
+                        if (item.TextureIndex >= 0 && item.Rgba is { Length: > 0 } && item.Width > 0 && item.Height > 0)
+                        {
+                            pendingScene3DTextureUploads.Add(new PendingScene3DTextureUpload(
+                                currentLoadId, item.TextureIndex, item.Rgba, item.Width, item.Height, item.PreserveAlpha));
+                        }
                     }
                 }
             }
 
-            if (isScene3DMode)
+            if (isScene3DMode && !forceGlUpload)
             {
                 Scene3DTextureBatchReceived?.Invoke(expectedSnapshot, batch);
             }
 
-            Dispatcher.UIThread.Post(() =>
+            if (!deferGlUpload)
             {
-                if (IsUnifiedSceneRendererActive && ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                Dispatcher.UIThread.Post(() =>
                 {
-                    RequestNextFrameRendering();
-                }
-            }, DispatcherPriority.Render);
+                    if (IsUnifiedSceneRendererActive && ReferenceEquals(activeSceneSnapshot, expectedSnapshot))
+                    {
+                        RequestNextFrameRendering();
+                    }
+                }, DispatcherPriority.Render);
+            }
         }
 
         private void ApplySceneCameraFocus(Scene3DPreviewSnapshot snapshot, Scene3DPreviewViewModel viewModel)
@@ -1691,6 +1808,10 @@ void main()
                 _scene3DUseSceneLights,
                 activeSceneSnapshot?.Environment);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
+            if (!activeSceneViewModel.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
+            {
+                RequestDeferredGlFallbackSyncIfNeeded();
+            }
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
         }
@@ -1702,6 +1823,9 @@ void main()
             isScene3DMode = false;
             isUnifiedAssetPreviewMode = false;
             scene3DSuspendedByHiddenTab = false;
+            scene3DGlMeshesDeferred = false;
+            scene3DGlTexturesDeferred = false;
+            scene3DGlFallbackSyncDispatched = false;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
@@ -2345,7 +2469,7 @@ void main()
             EnsureScene3DPbrShaderReady();
             bool usePbrShader = pgmScenePbrInstancedID != 0;
             int activeProgram = usePbrShader ? pgmScenePbrInstancedID : pgmSceneInstancedID;
-            if (gpuMeshes == null || snapshot == null || (!isUnifiedSingle && vm == null) || activeProgram == 0 || sceneInstanceVbo == 0)
+            if (snapshot == null || (!isUnifiedSingle && vm == null))
             {
                 return;
             }
@@ -2388,7 +2512,20 @@ void main()
                     UpdateScene3DShaderCameraSnapshot(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane);
                     TryReleasePendingSceneShaderTextures();
                 }
+
+                if ((!vm!.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(activeDisplayMode))
+                    && (scene3DGlMeshesDeferred || scene3DGlTexturesDeferred))
+                {
+                    Dispatcher.UIThread.Post(RequestDeferredGlFallbackSyncIfNeeded, DispatcherPriority.Background);
+                }
             }
+
+            bool hasGlDrawResources = gpuMeshes != null && activeProgram != 0 && sceneInstanceVbo != 0;
+            if (!unifiedPresented && !hasGlDrawResources)
+            {
+                return;
+            }
+
             var sceneShaderHandled = unifiedPresented ? null : sceneShaderFrame?.RenderedItemIndices;
 
             foreach (var list in sceneOpaqueCullableBuckets.Values) list.Clear();
@@ -2398,7 +2535,7 @@ void main()
 
             var filters = isUnifiedSingle ? null : vm!.CreateFilterOptions();
             var items = snapshot.Items;
-            int meshCount = gpuMeshes.Length;
+            int meshCount = gpuMeshes?.Length ?? 0;
             var gpuTextures = sceneGpuTextureIds;
             var gpuTexAlpha = sceneGpuTextureHasAlpha;
             ApplySessionTextureOverrides(ref gpuTextures, ref gpuTexAlpha);
@@ -2425,7 +2562,8 @@ void main()
             {
                 var item = items[i];
                 int meshIdx = item.MeshIndex;
-                if ((uint)meshIdx >= (uint)meshCount || gpuMeshes[meshIdx] == null)
+                bool hasGlMesh = gpuMeshes != null && (uint)meshIdx < (uint)meshCount && gpuMeshes[meshIdx] != null;
+                if (!hasGlMesh && !(unifiedPresented && scene3DGlMeshesDeferred && !item.IsCollider))
                 {
                     continue;
                 }
@@ -2584,6 +2722,10 @@ void main()
                 int effectiveMeshIdx = animatedItemMeshIndices != null && animatedItemMeshIndices.TryGetValue(item.Index, out int animMeshIdx)
                     ? animMeshIdx
                     : item.MeshIndex;
+                if (gpuMeshes == null || (uint)effectiveMeshIdx >= (uint)meshCount || gpuMeshes[effectiveMeshIdx] == null)
+                {
+                    continue;
+                }
 
                 var effectiveWorldMatrix = hasTransformOverride ? transformOverride!.WorldMatrix : item.WorldMatrix;
                 bool effectiveIsActive = hasTransformOverride ? transformOverride!.IsActive : item.IsActive;
@@ -2746,7 +2888,7 @@ void main()
             var glView = ToOpenTkMatrix(sysView);
             var glProj = ToOpenTkMatrix(sysProj);
 
-            if (visibleTotal > 0)
+            if (visibleTotal > 0 && hasGlDrawResources && gpuMeshes != null)
             {
             // Pack ALL visible instance matrices + tints + UV scale/offset into a single contiguous buffer -> 1 GPU upload!
             int requiredFloats = visibleTotal * InstanceFloatStride;

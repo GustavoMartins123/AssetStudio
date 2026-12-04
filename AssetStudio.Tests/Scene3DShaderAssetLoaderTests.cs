@@ -578,6 +578,144 @@ public sealed class Scene3DShaderAssetLoaderTests
         Assert.Equal(new[] { 4 }, groups[2].Select(static x => x.Item2).ToArray());
     }
 
+    [Fact]
+    public void DiskPathCache_DoesNotPinNegativeHitsWhileScanIncompleteOrWhenProjectIndexGrows()
+    {
+        string tempDir = CreateTempDirectory("neg_cache");
+        try
+        {
+            string bundlePath = Path.Combine(tempDir, "late_water.bundle");
+            File.WriteAllBytes(bundlePath, [1, 2, 3, 4]);
+
+            using var mainManager = new AssetsManager { LazyLoading = true };
+            bool scanComplete = false;
+            bool diskResolverReady = false;
+            int resolverCalls = 0;
+
+            using var session = new Scene3DShaderAssetSession(
+                mainManager,
+                name =>
+                {
+                    resolverCalls++;
+                    return diskResolverReady && string.Equals(name, "CAB-latewater00000000000000000001", StringComparison.OrdinalIgnoreCase)
+                        ? bundlePath
+                        : null;
+                },
+                maxOpenBundles: Scene3DShaderAssetSession.DefaultMaxOpenBundles,
+                isProjectScanComplete: () => scanComplete);
+
+            // 1. While project scan is incomplete, negative hits are NOT permanently cached.
+            Assert.Null(session.ResolveDiskPathCached("CAB-latewater00000000000000000001"));
+            diskResolverReady = true;
+            Assert.Equal(bundlePath, session.ResolveDiskPathCached("CAB-latewater00000000000000000001"));
+            Assert.Equal(2, resolverCalls);
+
+            // 2. Once scan completes, negative hits ARE cached until ProjectIndex grows.
+            scanComplete = true;
+            string secondCab = "CAB-latewater00000000000000000002";
+            Assert.Null(session.ResolveDiskPathCached(secondCab));
+            Assert.Null(session.ResolveDiskPathCached(secondCab));
+            int callsBeforeIndexGrowth = resolverCalls;
+            Assert.Equal(3, callsBeforeIndexGrowth);
+
+            // Adding a new record to ProjectIndex invalidates the negative cache entry cleanly.
+            mainManager.ProjectIndex.AddRecord(
+                serializedFileName: secondCab,
+                originalPath: bundlePath,
+                pathId: 777L,
+                name: "water_surface",
+                type: ClassIDType.Material);
+            Assert.Equal(bundlePath, session.ResolveDiskPathCached(secondCab));
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDir);
+        }
+    }
+
+    [Fact]
+    public void RendererMaterialSlotSelection_UsesSubsetIndicesAndSafeFallbackWhenSlotOutOfRange()
+    {
+        var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        sf.fileName = "CAB-slotfallback";
+
+        var nullMat = new PPtr<Material>(0, 0L, sf);
+        var mat0 = new PPtr<Material>(0, 1001L, sf);
+        var mat1 = new PPtr<Material>(0, 2002L, sf);
+
+        var renderer = (MeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(MeshRenderer));
+        renderer.assetsFile = sf;
+        renderer.m_Materials = [mat0, mat1];
+        renderer.m_SubsetIndices = [5u, 8u];
+
+        // Subset index 8 maps to material slot 1 via Renderer.GetMaterialSlotForSubMesh.
+        Assert.True(Scene3DShaderAssetSession.TrySelectRendererMaterialSlot(renderer, materialSlot: 8, out _, out var mapped));
+        Assert.Equal(2002L, mapped.m_PathID);
+
+        // Out-of-range submesh index safely falls back to slot 0 instead of failing.
+        renderer.m_SubsetIndices = null;
+        Assert.True(Scene3DShaderAssetSession.TrySelectRendererMaterialSlot(renderer, materialSlot: 99, out _, out var fallback0));
+        Assert.Equal(1001L, fallback0.m_PathID);
+
+        // When slot 0 is null, falls back to first non-null material slot.
+        renderer.m_Materials = [nullMat, mat1];
+        Assert.True(Scene3DShaderAssetSession.TrySelectRendererMaterialSlot(renderer, materialSlot: 99, out _, out var fallback1));
+        Assert.Equal(2002L, fallback1.m_PathID);
+    }
+
+    [Fact]
+    public void MissingMaterialDiagnostic_LogsFilePathIdSlotAndBuiltinVirtualResourceHint()
+    {
+        using var mainManager = new AssetsManager { LazyLoading = true };
+        var snapshot = new Scene3DPreviewSnapshot { SceneTitle = "DiagTest" };
+
+        var missingWater = new Scene3DRenderItem
+        {
+            Index = 0,
+            Name = "water_surface (17)",
+            MaterialName = "WaterMat",
+            MaterialSourceFileName = "CAB-missingwater00000000000000001",
+            MaterialPathId = 555666L,
+            SourceFileName = "level0"
+        };
+
+        var missingBuiltin = new Scene3DRenderItem
+        {
+            Index = 1,
+            Name = "BuiltinMesh",
+            MaterialName = "Default-Material",
+            MaterialSourceFileName = "Resources/unity_builtin_extra",
+            MaterialPathId = 10303L,
+            SourceFileName = "level0"
+        };
+
+        var capturedWarnings = new List<string>();
+        var previousLogger = Logger.Default;
+        Logger.Default = new CapturingLogger(capturedWarnings);
+        try
+        {
+            var cache = new ShaderPreviewSceneCache();
+            using var session = new Scene3DShaderAssetSession(mainManager, static _ => null);
+
+            Assert.Null(session.TryPrepareMaterial(snapshot, missingWater, cache, CancellationToken.None));
+            Assert.Null(session.TryPrepareMaterial(snapshot, missingBuiltin, cache, CancellationToken.None));
+
+            Assert.Contains(capturedWarnings, static w =>
+                w.Contains("water_surface (17)", StringComparison.Ordinal)
+                && w.Contains("CAB-missingwater00000000000000001", StringComparison.Ordinal)
+                && w.Contains("555666", StringComparison.Ordinal)
+                && w.Contains("slot=", StringComparison.Ordinal));
+            Assert.Contains(capturedWarnings, static w =>
+                w.Contains("BuiltinMesh", StringComparison.Ordinal)
+                && w.Contains("unity_builtin_extra", StringComparison.Ordinal)
+                && w.Contains("built-in", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            Logger.Default = previousLogger;
+        }
+    }
+
     private sealed record FixtureBundleInfo(
         string MaterialFileName,
         string MaterialName,

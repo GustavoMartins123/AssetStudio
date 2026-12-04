@@ -36,6 +36,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         private readonly Dictionary<int, FallbackSceneMaterial> _fallbackMaterials = new();
+        private readonly Dictionary<(int TextureIndex, bool Srgb), ShaderPreviewRenderer.GpuTexture> _fallbackSceneTextures = new();
         private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
         private readonly Dictionary<(int WrapU, int WrapV), GpuSamplerHandle> _fallbackMaterialSamplers = new();
 
@@ -73,7 +74,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         public int FallbackMaterialCount => _fallbackMaterials.Count;
 
+        public int FallbackSceneTextureCount => _fallbackSceneTextures.Count;
+
         public bool HasFallbackMaterial(int key) => _fallbackMaterials.ContainsKey(key);
+
+        public bool HasFallbackSceneTexture(int textureIndex, bool srgb) =>
+            _fallbackSceneTextures.ContainsKey((textureIndex, srgb));
+
+        public void UploadFallbackSceneTexture(int textureIndex, ShaderPreviewTexture texture, bool srgb)
+        {
+            ArgumentNullException.ThrowIfNull(texture);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (textureIndex < 0)
+            {
+                return;
+            }
+
+            using (_device.EnterContextScope())
+            {
+                EnsureFallbackPbrResources();
+                var prepared = texture.Srgb == srgb ? texture : texture with { Srgb = srgb };
+                var gpuTex = UploadFallbackTexture(prepared, srgb ? "_FallbackBaseMap" : "_FallbackLinearMap");
+                _fallbackSceneTextures[(textureIndex, srgb)] = gpuTex;
+            }
+        }
 
         public void SetFallbackMaterial(int key, FallbackPbrMaterialData data)
         {
@@ -84,10 +108,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 EnsureFallbackPbrResources();
 
-                var baseTex = data.BaseMap != null ? UploadFallbackTexture(data.BaseMap, "_FallbackBaseMap") : default;
-                var normalTex = data.NormalMap != null ? UploadFallbackTexture(data.NormalMap, "_FallbackNormalMap") : default;
-                var maskTex = data.MaskMap != null ? UploadFallbackTexture(data.MaskMap, "_FallbackMaskMap") : default;
-                var emissionTex = data.EmissionMap != null ? UploadFallbackTexture(data.EmissionMap, "_FallbackEmissionMap") : default;
+                var baseTex = ResolveFallbackMaterialTexture(data.BaseMap, data.BaseMapTextureIndex, srgb: true, "_FallbackBaseMap");
+                var normalTex = ResolveFallbackMaterialTexture(data.NormalMap, data.NormalMapTextureIndex, srgb: false, "_FallbackNormalMap");
+                var maskTex = ResolveFallbackMaterialTexture(data.MaskMap, data.MaskMapTextureIndex, srgb: false, "_FallbackMaskMap");
+                var emissionTex = ResolveFallbackMaterialTexture(data.EmissionMap, data.EmissionMapTextureIndex, srgb: true, "_FallbackEmissionMap");
 
                 int wrapU = data.WrapU >= 0 ? Math.Clamp(data.WrapU, 0, 3) : (data.BaseMap != null ? Math.Clamp(data.BaseMap.Wrap, 0, 3) : 0);
                 int wrapV = data.WrapV >= 0 ? Math.Clamp(data.WrapV, 0, 3) : (data.BaseMap != null ? Math.Clamp(data.BaseMap.EffectiveWrapV, 0, 3) : wrapU);
@@ -109,9 +133,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 bool transparent = data.AlphaMode == 2;
                 int queue = data.RenderQueue > 0 ? data.RenderQueue : (transparent ? 3000 : (alphaClip ? 2450 : 2000));
+                var retainedData = (data.BaseMap != null || data.NormalMap != null || data.MaskMap != null || data.EmissionMap != null)
+                    ? data with { BaseMap = null, NormalMap = null, MaskMap = null, EmissionMap = null }
+                    : data;
                 _fallbackMaterials[key] = new FallbackSceneMaterial(
-                    data, baseTex, normalTex, maskTex, emissionTex, materialSampler, flags, doubleSided, transparent, queue);
+                    retainedData, baseTex, normalTex, maskTex, emissionTex, materialSampler, flags, doubleSided, transparent, queue);
             }
+        }
+
+        private ShaderPreviewRenderer.GpuTexture ResolveFallbackMaterialTexture(
+            ShaderPreviewTexture? inlineTexture,
+            int gpuTextureIndex,
+            bool srgb,
+            string debugName)
+        {
+            if (inlineTexture != null)
+            {
+                return UploadFallbackTexture(inlineTexture, debugName);
+            }
+
+            if (gpuTextureIndex >= 0 && _fallbackSceneTextures.TryGetValue((gpuTextureIndex, srgb), out var uploaded))
+            {
+                return uploaded;
+            }
+
+            return default;
         }
 
         private ShaderPreviewRenderer.GpuTexture UploadFallbackTexture(ShaderPreviewTexture texture, string name)
@@ -121,7 +167,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Filter = 2,
                 Anisotropy = Math.Max(texture.Anisotropy, 8)
             };
-            return GetOrUploadSharedTexture(prepared, name, generateMips: true);
+            return GetOrUploadSharedTexture(prepared, name, generateMips: true, retainReferenceCache: false);
         }
 
         private GpuSamplerHandle GetFallbackMaterialSampler(int wrapU, int wrapV)
@@ -664,12 +710,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 int slot = _nextPresentSlot;
                 GpuTextureHandle targetSlot = _presentSlots[slot];
-                bool acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 100);
+                bool acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
                 if (!acquired)
                 {
                     slot ^= 1;
                     targetSlot = _presentSlots[slot];
-                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 100);
+                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
+                }
+                if (!acquired)
+                {
+                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 16);
                 }
 
                 if (acquired)
@@ -795,6 +845,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _fallbackResourcesInitialized = false;
             _postPipelinesInitialized = false;
             _fallbackMaterials.Clear();
+            _fallbackSceneTextures.Clear();
             _fallbackPbrPipelines.Clear();
         }
     }

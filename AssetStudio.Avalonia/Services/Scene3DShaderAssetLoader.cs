@@ -9,7 +9,10 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
-internal sealed record PreparedScene3DShaderMaterial(ShaderPreviewScene Scene, bool IsAnimated);
+internal sealed record PreparedScene3DShaderMaterial(
+    ShaderPreviewScene Scene,
+    bool IsAnimated,
+    bool RequiresFullMeshAttributes = false);
 
 internal sealed record PreparedScene3DShaderMesh(ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices);
 
@@ -30,6 +33,21 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     private const int MaxLoggedWarningsPerSession = 12;
 
     private readonly record struct ResourceRegistration(BinaryReader Reader, string?[] Keys);
+
+    private readonly record struct DiskPathCacheEntry(
+        string? DiskPath,
+        int IndexCountAtNegative,
+        int LoadedFileCountAtNegative);
+
+    private readonly record struct MeshFallbackItemMetadata(
+        Mesh? SourceMesh,
+        string? MeshSourceFileName,
+        string? SourceFileName,
+        long MeshPathId);
+
+    private sealed record CachedSnapshotMeshMetadata(
+        Scene3DPreviewSnapshot Snapshot,
+        Dictionary<int, MeshFallbackItemMetadata> ByMeshIndex);
 
     private sealed class CachedBundleEntry : IDisposable
     {
@@ -83,6 +101,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
     private readonly AssetsManager _mainAssetsManager;
     private readonly Func<string, string?> _resolveDiskPathByFileName;
+    private readonly Func<bool>? _isProjectScanComplete;
     private readonly int _maxOpenBundles;
     private readonly ReaderWriterLockSlim _evictionLock = new(LockRecursionPolicy.NoRecursion);
     private readonly object _bundleTableLock = new();
@@ -91,8 +110,9 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     private readonly LinkedList<CachedBundleEntry> _lruList = new();
     private readonly Dictionary<string, ManualResetEventSlim> _inFlightOpens = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _failedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _diskPathCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DiskPathCacheEntry> _diskPathCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<(string Key, string Reason), byte> _loggedWarnings = new();
+    private CachedSnapshotMeshMetadata? _cachedSnapshotMeshMetadata;
     private AssetsManager? _activeManager;
     private int _openBundleCount;
     private int _totalBundleOpenCount;
@@ -106,14 +126,15 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     public Scene3DShaderAssetSession(
         AssetsManager mainAssetsManager,
         Func<string, string?> resolveDiskPathByFileName)
-        : this(mainAssetsManager, resolveDiskPathByFileName, DefaultMaxOpenBundles)
+        : this(mainAssetsManager, resolveDiskPathByFileName, DefaultMaxOpenBundles, isProjectScanComplete: null)
     {
     }
 
     public Scene3DShaderAssetSession(
         AssetsManager mainAssetsManager,
         Func<string, string?> resolveDiskPathByFileName,
-        int maxOpenBundles)
+        int maxOpenBundles,
+        Func<bool>? isProjectScanComplete = null)
     {
         ArgumentNullException.ThrowIfNull(mainAssetsManager);
         ArgumentNullException.ThrowIfNull(resolveDiskPathByFileName);
@@ -125,6 +146,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         _mainAssetsManager = mainAssetsManager;
         _resolveDiskPathByFileName = resolveDiskPathByFileName;
         _maxOpenBundles = maxOpenBundles;
+        _isProjectScanComplete = isProjectScanComplete;
     }
 
     internal int OpenBundleCount => Volatile.Read(ref _openBundleCount);
@@ -262,10 +284,11 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
             Interlocked.Increment(ref _missingMaterialCount);
             string warnKey = BuildMaterialFailureKey(item);
+            string diagnostic = BuildMissingMaterialDiagnostic(item, slot);
             LogWarningOnce(
                 warnKey,
                 "missing-material",
-                $"Real shader view: material of '{item.Name}' could not be loaded.");
+                $"Real shader view: material of '{item.Name}' could not be loaded ({diagnostic}).");
             return null;
         }
         finally
@@ -612,40 +635,18 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             }
 
             // Locate fallback metadata (SourceMesh / MeshSourceFileName / SourceFileName / MeshPathId)
-            // from any render item referencing this unique mesh slice if the unique entry was stripped.
+            // in O(1) from the pre-indexed snapshot lookup instead of linearly scanning snapshot.Items per mesh.
             Mesh? itemSourceMesh = null;
             string? fallbackItemMeshFile = null;
             string? fallbackItemSceneFile = null;
             long fallbackItemMeshPathId = 0;
-            for (int i = 0; i < snapshot.Items.Count; i++)
+            var metaByMesh = GetOrBuildSnapshotMeshMetadata(snapshot);
+            if (metaByMesh.TryGetValue(meshIndex, out var meta))
             {
-                var candidate = snapshot.Items[i];
-                if (candidate == null || candidate.MeshIndex != meshIndex)
-                {
-                    continue;
-                }
-
-                if (itemSourceMesh == null && candidate.SourceMesh != null)
-                {
-                    itemSourceMesh = candidate.SourceMesh;
-                }
-                if (string.IsNullOrWhiteSpace(fallbackItemMeshFile) && !string.IsNullOrWhiteSpace(candidate.MeshSourceFileName))
-                {
-                    fallbackItemMeshFile = candidate.MeshSourceFileName;
-                }
-                if (string.IsNullOrWhiteSpace(fallbackItemSceneFile) && !string.IsNullOrWhiteSpace(candidate.SourceFileName))
-                {
-                    fallbackItemSceneFile = candidate.SourceFileName;
-                }
-                if (fallbackItemMeshPathId == 0 && candidate.MeshPathId != 0)
-                {
-                    fallbackItemMeshPathId = candidate.MeshPathId;
-                }
-
-                if (itemSourceMesh != null)
-                {
-                    break;
-                }
+                itemSourceMesh = meta.SourceMesh;
+                fallbackItemMeshFile = meta.MeshSourceFileName;
+                fallbackItemSceneFile = meta.SourceFileName;
+                fallbackItemMeshPathId = meta.MeshPathId;
             }
 
             if (itemSourceMesh != null
@@ -795,7 +796,14 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     public static PreparedScene3DShaderMesh ConvertPayloadToVertices(Scene3DMeshGeometryPayload payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
-        return ConvertInterleavedToVertices(payload.InterleavedPosNormUv, payload.Indices);
+        if (payload.SourceMesh != null
+            && TryBuildSceneMeshVertices(payload.SourceMesh, payload.FirstSubMesh, payload.SubMeshCount, out var fromSource)
+            && fromSource != null)
+        {
+            return fromSource;
+        }
+
+        return ConvertInterleavedToVertices(payload.InterleavedPosNormUv, payload.Indices, payload.Uv1);
     }
 
     public static PreparedScene3DShaderMesh BuildAnimatedMeshVertices(Scene3DAnimatedMeshFrame frame)
@@ -823,7 +831,10 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         return ConvertInterleavedToVertices(frame.Vertices!, frame.Indices);
     }
 
-    public static PreparedScene3DShaderMesh ConvertInterleavedToVertices(float[] interleavedRightHanded, int[] indicesRightHanded)
+    public static PreparedScene3DShaderMesh ConvertInterleavedToVertices(
+        float[] interleavedRightHanded,
+        int[] indicesRightHanded,
+        float[]? uv1 = null)
     {
         ArgumentNullException.ThrowIfNull(interleavedRightHanded);
         ArgumentNullException.ThrowIfNull(indicesRightHanded);
@@ -834,6 +845,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         {
             throw new InvalidDataException("The scene mesh has no triangles.");
         }
+
+        bool hasUv1 = uv1 != null && uv1.Length >= vertexCount * 2;
 
         var positions = new System.Numerics.Vector3[vertexCount];
         var normals = new System.Numerics.Vector3[vertexCount];
@@ -915,12 +928,17 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 t = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(n, axis));
             }
 
+            var uv1Vec = hasUv1
+                ? new NumericsVector4(uv1![v * 2], uv1[v * 2 + 1], 0f, 0f)
+                : default;
+
             vertices[v] = new ShaderPreviewRenderer.Vertex(
                 new NumericsVector4(positions[v].X, positions[v].Y, positions[v].Z, 1f),
                 new NumericsVector4(n.X, n.Y, n.Z, 0f),
                 new NumericsVector4(t.X, t.Y, t.Z, handedness),
                 NumericsVector4.One,
                 new NumericsVector4(uvs[v].X, uvs[v].Y, 0f, 0f),
+                Uv1: uv1Vec,
                 BlendWeights: NumericsVector4.UnitX);
         }
 
@@ -1589,7 +1607,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             resolveAsset,
             cancellationToken,
             cache: cache,
-            sceneOptions: options);
+            sceneOptions: options,
+            isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
             Interlocked.Increment(ref _unsupportedShaderCount);
@@ -1600,7 +1619,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
-        return new PreparedScene3DShaderMaterial(prepared, prepared.IsAnimated);
+        bool requiresFullMeshAttributes = D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(prepared);
+        return new PreparedScene3DShaderMaterial(prepared, prepared.IsAnimated, requiresFullMeshAttributes);
     }
 
     private bool TryResolveShaderInMainReadOnly(Material material, out Shader? shader)
@@ -1900,16 +1920,13 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return false;
         }
 
-        int effectiveSlot = materialSlot;
-        if (renderer.m_StaticBatchInfo is { subMeshCount: > 0 } sbi
-            && effectiveSlot >= sbi.firstSubMesh
-            && effectiveSlot - sbi.firstSubMesh < materials.Length)
+        int effectiveSlot = renderer.GetMaterialSlotForSubMesh(materialSlot);
+        if (effectiveSlot < 0 || effectiveSlot >= materials.Length)
         {
-            effectiveSlot -= sbi.firstSubMesh;
+            effectiveSlot = 0;
         }
 
-        int clampedIndex = Math.Clamp(effectiveSlot, 0, materials.Length - 1);
-        var selected = materials[clampedIndex];
+        var selected = materials[effectiveSlot];
         if (selected == null || selected.IsNull)
         {
             selected = null;
@@ -2140,6 +2157,139 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         return null;
     }
 
+    private Dictionary<int, MeshFallbackItemMetadata> GetOrBuildSnapshotMeshMetadata(Scene3DPreviewSnapshot snapshot)
+    {
+        var cached = Volatile.Read(ref _cachedSnapshotMeshMetadata);
+        if (cached != null && ReferenceEquals(cached.Snapshot, snapshot))
+        {
+            return cached.ByMeshIndex;
+        }
+
+        var map = new Dictionary<int, MeshFallbackItemMetadata>(Math.Max(16, snapshot.UniqueMeshes.Count));
+        var items = snapshot.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var candidate = items[i];
+            if (candidate == null || candidate.MeshIndex < 0)
+            {
+                continue;
+            }
+
+            if (!map.TryGetValue(candidate.MeshIndex, out var existing))
+            {
+                map[candidate.MeshIndex] = new MeshFallbackItemMetadata(
+                    candidate.SourceMesh,
+                    string.IsNullOrWhiteSpace(candidate.MeshSourceFileName) ? null : candidate.MeshSourceFileName,
+                    string.IsNullOrWhiteSpace(candidate.SourceFileName) ? null : candidate.SourceFileName,
+                    candidate.MeshPathId);
+            }
+            else if (existing.SourceMesh == null
+                || existing.MeshSourceFileName == null
+                || existing.SourceFileName == null
+                || existing.MeshPathId == 0)
+            {
+                map[candidate.MeshIndex] = new MeshFallbackItemMetadata(
+                    existing.SourceMesh ?? candidate.SourceMesh,
+                    existing.MeshSourceFileName ?? (string.IsNullOrWhiteSpace(candidate.MeshSourceFileName) ? null : candidate.MeshSourceFileName),
+                    existing.SourceFileName ?? (string.IsNullOrWhiteSpace(candidate.SourceFileName) ? null : candidate.SourceFileName),
+                    existing.MeshPathId != 0 ? existing.MeshPathId : candidate.MeshPathId);
+            }
+        }
+
+        Volatile.Write(ref _cachedSnapshotMeshMetadata, new CachedSnapshotMeshMetadata(snapshot, map));
+        return map;
+    }
+
+    private int GetMainLoadedFileCount()
+    {
+        lock (_mainAssetsManager.loadLock)
+        {
+            return _mainAssetsManager.assetsFileList.Count;
+        }
+    }
+
+    private bool TryGetCachedDiskPath(string key, int currentIndexCount, int currentLoadedFileCount, out string? diskPath)
+    {
+        if (_diskPathCache.TryGetValue(key, out var entry))
+        {
+            if (!string.IsNullOrEmpty(entry.DiskPath))
+            {
+                diskPath = entry.DiskPath;
+                return true;
+            }
+
+            // Only trust negative cache hits while scan is complete and neither ProjectIndex nor loaded files grew.
+            bool scanComplete = _isProjectScanComplete == null || _isProjectScanComplete();
+            if (scanComplete
+                && entry.IndexCountAtNegative == currentIndexCount
+                && entry.LoadedFileCountAtNegative == currentLoadedFileCount)
+            {
+                diskPath = null;
+                return true;
+            }
+        }
+
+        diskPath = null;
+        return false;
+    }
+
+    private void StoreDiskPathCacheEntry(string key, string? resolved, int currentIndexCount, int currentLoadedFileCount)
+    {
+        if (!string.IsNullOrEmpty(resolved))
+        {
+            _diskPathCache[key] = new DiskPathCacheEntry(resolved, 0, 0);
+            return;
+        }
+
+        // Never cache negative hits while project scanning/indexing is still running.
+        if (_isProjectScanComplete != null && !_isProjectScanComplete())
+        {
+            return;
+        }
+
+        _diskPathCache[key] = new DiskPathCacheEntry(null, currentIndexCount, currentLoadedFileCount);
+    }
+
+    internal static bool IsBuiltInUnityVirtualResourceName(string? serializedFileName)
+    {
+        string leaf = ExtractLeafFileName(serializedFileName);
+        return !string.IsNullOrEmpty(leaf)
+            && (string.Equals(leaf, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(leaf, "unity default resources", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private string? TryResolveBuiltInVirtualResourceDiskPath(string leaf)
+    {
+        string? root = _mainAssetsManager.ProjectRoot;
+        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+        {
+            return null;
+        }
+
+        string direct = Path.Combine(root, "Resources", leaf);
+        if (File.Exists(direct))
+        {
+            return direct;
+        }
+
+        try
+        {
+            foreach (string subDir in Directory.EnumerateDirectories(root, "*_Data", SearchOption.TopDirectoryOnly))
+            {
+                string candidate = Path.Combine(subDir, "Resources", leaf);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
     private string? ResolveDiskPathForSerializedFileName(string? serializedFileName)
     {
         if (string.IsNullOrWhiteSpace(serializedFileName))
@@ -2148,32 +2298,34 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         }
 
         string trimmed = serializedFileName.Trim();
-        if (_diskPathCache.TryGetValue(trimmed, out string? cached))
+        int currentIndexCount = _mainAssetsManager.ProjectIndex.Count;
+        int currentLoadedFileCount = GetMainLoadedFileCount();
+
+        if (TryGetCachedDiskPath(trimmed, currentIndexCount, currentLoadedFileCount, out string? cached))
         {
-            return string.IsNullOrEmpty(cached) ? null : cached;
+            return cached;
         }
 
         var candidates = BuildCandidateNames(trimmed, out string leaf);
         if (!string.IsNullOrEmpty(leaf)
             && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase)
-            && _diskPathCache.TryGetValue(leaf, out cached))
+            && TryGetCachedDiskPath(leaf, currentIndexCount, currentLoadedFileCount, out cached))
         {
-            _diskPathCache[trimmed] = cached;
-            return string.IsNullOrEmpty(cached) ? null : cached;
+            StoreDiskPathCacheEntry(trimmed, cached, currentIndexCount, currentLoadedFileCount);
+            return cached;
         }
 
-        string? resolved = ResolveDiskPathUncached(candidates);
-        string sentinel = resolved ?? string.Empty;
-        _diskPathCache[trimmed] = sentinel;
+        string? resolved = ResolveDiskPathUncached(candidates, leaf);
+        StoreDiskPathCacheEntry(trimmed, resolved, currentIndexCount, currentLoadedFileCount);
         if (!string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase))
         {
-            _diskPathCache[leaf] = sentinel;
+            StoreDiskPathCacheEntry(leaf, resolved, currentIndexCount, currentLoadedFileCount);
         }
 
         return resolved;
     }
 
-    private string? ResolveDiskPathUncached(List<string> candidates)
+    private string? ResolveDiskPathUncached(List<string> candidates, string leaf)
     {
         for (int i = 0; i < candidates.Count; i++)
         {
@@ -2200,6 +2352,15 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             if (TryFindProjectIndexDiskPath(candidate, out string? indexDiskPath))
             {
                 return indexDiskPath;
+            }
+        }
+
+        if (IsBuiltInUnityVirtualResourceName(leaf))
+        {
+            string? builtInPath = TryResolveBuiltInVirtualResourceDiskPath(leaf);
+            if (!string.IsNullOrWhiteSpace(builtInPath))
+            {
+                return builtInPath;
             }
         }
 
@@ -3220,6 +3381,48 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         }
     }
 
+    private string BuildMissingMaterialDiagnostic(Scene3DRenderItem item, int slot)
+    {
+        string targetFile = !string.IsNullOrWhiteSpace(item.MaterialSourceFileName)
+            ? item.MaterialSourceFileName
+            : item.SourceFileName;
+        string displayFile = string.IsNullOrWhiteSpace(targetFile) ? "<none>" : targetFile;
+        string hint;
+
+        if (IsBuiltInUnityVirtualResourceName(targetFile))
+        {
+            hint = "built-in Unity resource not present in project";
+        }
+        else if (string.IsNullOrWhiteSpace(targetFile) && item.MaterialPathId == 0 && item.GameObjectPathId == 0)
+        {
+            hint = "no material or renderer reference";
+        }
+        else
+        {
+            string? diskPath = !string.IsNullOrWhiteSpace(targetFile)
+                ? ResolveDiskPathForSerializedFileName(targetFile)
+                : null;
+            if (string.IsNullOrWhiteSpace(diskPath))
+            {
+                hint = "bundle/file not found or encrypted";
+            }
+            else
+            {
+                bool openFailed;
+                string fullPath = Path.GetFullPath(diskPath);
+                lock (_bundleTableLock)
+                {
+                    openFailed = _failedDiskPaths.Contains(fullPath);
+                }
+                hint = openFailed
+                    ? "bundle failed to open (encrypted or unsupported)"
+                    : "material PathID not found in resolved file";
+            }
+        }
+
+        return $"file='{displayFile}', PathID={item.MaterialPathId}, slot={slot}: {hint}";
+    }
+
     private static string BuildMaterialFailureKey(Scene3DRenderItem item) =>
         item.MaterialPathId != 0
             ? $"{item.MaterialSourceFileName}#{item.MaterialPathId}"
@@ -3343,6 +3546,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 _lruList.Clear();
                 _failedDiskPaths.Clear();
                 _diskPathCache.Clear();
+                Volatile.Write(ref _cachedSnapshotMeshMetadata, null);
                 foreach (var gate in _inFlightOpens.Values)
                 {
                     gate.Set();

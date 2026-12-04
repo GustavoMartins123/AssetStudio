@@ -93,6 +93,24 @@ public static class Scene3DMeshGeometryBuilder
         int uvStride = mesh.Uv0Stride;
         bool hasInvalidUv0 = false;
 
+        float[]? uv1 = null;
+        if (mesh.m_UV1 != null && mesh.m_VertexCount > 0)
+        {
+            int uv1Stride = mesh.m_UV1.Length / mesh.m_VertexCount;
+            if (uv1Stride is >= 2 and <= 4 && mesh.m_UV1.Length >= vCount * uv1Stride)
+            {
+                uv1 = new float[vCount * 2];
+                for (int v = 0; v < vCount; v++)
+                {
+                    int u1o = v * uv1Stride;
+                    float u = mesh.m_UV1[u1o];
+                    float vv = mesh.m_UV1[u1o + 1];
+                    uv1[v * 2] = float.IsFinite(u) ? u : 0f;
+                    uv1[v * 2 + 1] = float.IsFinite(vv) ? vv : 0f;
+                }
+            }
+        }
+
         int validNormalCount = 0;
         var verts = new float[vCount * VertexFloatStride];
         for (int v = 0; v < vCount; v++)
@@ -171,6 +189,17 @@ public static class Scene3DMeshGeometryBuilder
         if (subMeshCount > 0 && mesh.m_SubMeshes is { Length: > 1 } && indices.Length < vCount * 3)
         {
             sourceVertexIndices = CompactInterleavedSubMesh(ref verts, indices);
+            if (uv1 != null && sourceVertexIndices != null)
+            {
+                var compactUv1 = new float[sourceVertexIndices.Length * 2];
+                for (int i = 0; i < sourceVertexIndices.Length; i++)
+                {
+                    int src = sourceVertexIndices[i];
+                    compactUv1[i * 2] = uv1[src * 2];
+                    compactUv1[i * 2 + 1] = uv1[src * 2 + 1];
+                }
+                uv1 = compactUv1;
+            }
         }
 
         if ((!hasNormals || validNormalCount == 0) && indices.Length >= 3)
@@ -187,7 +216,10 @@ public static class Scene3DMeshGeometryBuilder
             return new Scene3DMeshGeometryPayload
             {
                 InterleavedPosNormUv = verts,
-                Indices = indices
+                Uv1 = uv1,
+                Indices = indices,
+                FirstSubMesh = firstSubMesh,
+                SubMeshCount = subMeshCount
             };
         }
 
@@ -195,8 +227,11 @@ public static class Scene3DMeshGeometryBuilder
         return new Scene3DMeshGeometryPayload
         {
             InterleavedPosNormUv = verts,
+            Uv1 = uv1,
             Indices = indices,
-            OccluderMesh = occluderMesh.IsValid ? occluderMesh : null
+            OccluderMesh = occluderMesh.IsValid ? occluderMesh : null,
+            FirstSubMesh = firstSubMesh,
+            SubMeshCount = subMeshCount
         };
     }
 

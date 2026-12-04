@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Diagnostics;
 using System.Reflection;
 using Avalonia;
@@ -293,10 +294,14 @@ public sealed class Scene3DShaderCompositeTests
 
         var withOcclusionReq = control.CaptureScene3DShaderViewRequest();
         Assert.NotNull(withOcclusionReq);
-        Assert.Equal(33, withOcclusionReq!.Items.Count); // 32 odd items + overridden item 0
-        Assert.Contains(withOcclusionReq.Items, static x => x.Item.Index == 0);
-        Assert.DoesNotContain(withOcclusionReq.Items, static x => x.Item.Index == 2);
-        Assert.Contains(withOcclusionReq.Items, static x => x.Item.Index == 1);
+        Assert.Equal(33, withOcclusionReq!.Items.Count(static x => !x.IsShadowOnlyCapture)); // 32 odd items + overridden item 0
+        Assert.Equal(31, withOcclusionReq.Items.Count(static x => x.IsShadowOnlyCapture));  // 31 occluded opaque shadow casters
+        Assert.Contains(withOcclusionReq.Items, static x => x.Item.Index == 0 && !x.IsShadowOnlyCapture);
+        Assert.Contains(withOcclusionReq.Items, static x => x.Item.Index == 2 && x.IsShadowOnlyCapture && x.ViewDepth >= 1_000_000f);
+        Assert.Contains(withOcclusionReq.Items, static x => x.Item.Index == 1 && !x.IsShadowOnlyCapture);
+        vm.EnableShadows = false;
+        Assert.Equal(33, control.CaptureScene3DShaderViewRequest()!.Items.Count);
+        vm.EnableShadows = true;
         Assert.Equal(0, culler.RasterizedTriangleCount);
 
         // 3) Stale mesh version invalidates the published snapshot cleanly without rasterizing on the UI thread.

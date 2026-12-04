@@ -471,18 +471,20 @@ public partial class MainWindow
         TexturePreviewImageResult? previewImage,
         out int width,
         out int height,
-        bool preserveAlpha = false)
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = true)
     {
-        return ConvertPreviewBitmapToRgbaBytes(previewImage?.Image, out width, out height, preserveAlpha, preserveRawAlpha: true);
+        return ConvertPreviewBitmapToRgbaBytes(previewImage?.Image, out width, out height, preserveAlpha, preserveRawAlpha: preserveRawAlpha);
     }
 
     internal static byte[]? ConvertScene3DPreviewBitmapToRgbaBytes(
         SkiaSharp.SKBitmap? image,
         out int width,
         out int height,
-        bool preserveAlpha = false)
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = true)
     {
-        return ConvertPreviewBitmapToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha: true);
+        return ConvertPreviewBitmapToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha: preserveRawAlpha);
     }
 
     internal static byte[]? ConvertPreviewImageToRgbaBytes(

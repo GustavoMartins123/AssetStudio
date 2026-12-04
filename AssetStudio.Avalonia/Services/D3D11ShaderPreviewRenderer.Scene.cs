@@ -114,7 +114,11 @@ internal sealed record FallbackPbrMaterialData(
     bool UseVertexColor = false,
     bool AutoAlphaClip = false,
     int WrapU = -1,
-    int WrapV = -1);
+    int WrapV = -1,
+    int BaseMapTextureIndex = -1,
+    int NormalMapTextureIndex = -1,
+    int MaskMapTextureIndex = -1,
+    int EmissionMapTextureIndex = -1);
 
 internal sealed partial class D3D11ShaderPreviewRenderer
 {
@@ -130,6 +134,71 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
     internal static bool IsSceneCompatiblePass(LegacyShaderPreviewPass pass) =>
         !HasUnsupportedScenePassVariant(pass, out _);
+
+    internal static bool SupportsScenePassVariant(LegacyShaderPreviewPass pass) =>
+        pass.Vertex?.Bytecode is { Length: > 0 }
+        && pass.Fragment?.Bytecode is { Length: > 0 }
+        && IsSceneCompatiblePass(pass)
+        && !pass.Keywords.Any(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains);
+
+    internal static bool SceneRequiresFullMeshAttributes(ShaderPreviewScene? scene)
+    {
+        if (scene == null)
+        {
+            return false;
+        }
+
+        static bool PassRequiresExtraAttributes(LegacyShaderPreviewPass? pass)
+        {
+            if (pass?.Vertex?.Bytecode is not { Length: > 0 } bytecode)
+            {
+                return false;
+            }
+
+            try
+            {
+                var attrs = ShaderPreviewRenderer.ExtractVertexAttributes(bytecode, usesSecondaryUv: true, uiElements: false);
+                for (int i = 0; i < attrs.Length; i++)
+                {
+                    var attr = attrs[i];
+                    string name = attr.SemanticName;
+                    if (name.Equals("COLOR", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("TANGENT", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("BLENDWEIGHT", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("BLENDWEIGHTS", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("BLENDINDICES", StringComparison.OrdinalIgnoreCase)
+                        || (name.Equals("TEXCOORD", StringComparison.OrdinalIgnoreCase) && attr.SemanticIndex >= 2))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        if (scene.Operations != null)
+        {
+            for (int i = 0; i < scene.Operations.Count; i++)
+            {
+                if (scene.Operations[i] is ShaderPreviewDraw draw && PassRequiresExtraAttributes(draw.Pass))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (PassRequiresExtraAttributes(scene.ShadowCasterDraw?.Pass) || PassRequiresExtraAttributes(scene.ForwardAddDraw?.Pass))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     private static bool TryExtractSceneDraws(
         ShaderPreviewScene scene,
@@ -5576,7 +5645,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return 0;
         }
 
-        private ShaderPreviewRenderer.GpuTexture GetOrUploadSharedTexture(ShaderPreviewTexture texture, string name, bool generateMips = false)
+        private ShaderPreviewRenderer.GpuTexture GetOrUploadSharedTexture(
+            ShaderPreviewTexture texture,
+            string name,
+            bool generateMips = false,
+            bool retainReferenceCache = true)
         {
             bool effectiveGenMips = generateMips
                 && texture.Dimension == ShaderPreviewTextureDimension.Texture2D
@@ -5585,7 +5658,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && texture.Width > 1
                 && texture.Height > 1;
             var refKey = (texture, effectiveGenMips);
-            if (_texturesByReference.TryGetValue(refKey, out var cachedByRef))
+            if (retainReferenceCache && _texturesByReference.TryGetValue(refKey, out var cachedByRef))
             {
                 return cachedByRef;
             }
@@ -5597,7 +5670,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _sharedTextures.Add(key, gpu);
             }
 
-            _texturesByReference[refKey] = gpu;
+            if (retainReferenceCache)
+            {
+                _texturesByReference[refKey] = gpu;
+            }
             return gpu;
         }
 

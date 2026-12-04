@@ -723,6 +723,197 @@ public sealed class Scene3DShaderViewTests
         Assert.NotNull(resolvedFile);
     }
 
+    [Fact]
+    public void FallbackSceneTextureUpload_StoresGpuTexturesWithoutCpuRetentionWall()
+    {
+        var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan");
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+
+        const int textureCount = 64;
+        var pixelWeakRefs = new WeakReference[textureCount];
+
+        void UploadBatch()
+        {
+            for (int i = 0; i < textureCount; i++)
+            {
+                var rgba = new byte[64 * 64 * 4];
+                rgba[0] = (byte)(i & 0xFF);
+                rgba[3] = 255;
+                pixelWeakRefs[i] = new WeakReference(rgba);
+
+                var tex = new ShaderPreviewTexture(
+                    Width: 64,
+                    Height: 64,
+                    MipCount: 1,
+                    Format: PreviewTextureFormat.Rgba8Unorm,
+                    BytesPerBlock: 4,
+                    BlockCompressed: false,
+                    Pixels: rgba,
+                    Filter: 2,
+                    Wrap: 0,
+                    Anisotropy: 8,
+                    MipBias: 0f,
+                    Srgb: true)
+                {
+                    AssetCacheKey = $"scene-fb-test:{i}:srgb"
+                };
+
+                renderer.UploadFallbackSceneTexture(i, tex, srgb: true);
+                renderer.SetFallbackMaterial(i + 1, new FallbackPbrMaterialData(
+                    BaseColorLinear: NVector4.One,
+                    EmissionColorLinear: NVector4.Zero,
+                    UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                    BaseMapTextureIndex: i));
+            }
+        }
+
+        UploadBatch();
+
+        Assert.Equal(textureCount, renderer.FallbackSceneTextureCount);
+        Assert.Equal(textureCount, renderer.FallbackMaterialCount);
+        for (int i = 0; i < textureCount; i++)
+        {
+            Assert.True(renderer.HasFallbackSceneTexture(i, srgb: true));
+            Assert.True(renderer.HasFallbackMaterial(i + 1));
+        }
+
+        // Verify all uploaded fallback textures requested GPU mipmaps and CPU RGBA byte arrays are not pinned.
+        Assert.Equal(textureCount, device.CreatedTextures.Count(static t => t.Width == 64 && t.Height == 64 && t.GenerateMips));
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        int stillAlive = pixelWeakRefs.Count(static r => r.IsAlive);
+        Assert.Equal(0, stillAlive);
+    }
+
+    [Fact]
+    public void ConvertPayloadToVertices_PreservesCompactedUv1AndOptionalSourceMesh()
+    {
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.m_Name = "LightmappedProp";
+        mesh.m_VertexCount = 6;
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(mesh, true);
+        mesh.m_Vertices =
+        [
+            // SubMesh 0 (3 vertices)
+            0f, 0f, 0f,
+            1f, 0f, 0f,
+            0f, 1f, 0f,
+            // SubMesh 1 (3 vertices)
+            2f, 0f, 0f,
+            3f, 0f, 0f,
+            2f, 1f, 0f
+        ];
+        mesh.m_Normals =
+        [
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+            0f, 1f, 0f,
+            0f, 1f, 0f,
+            0f, 1f, 0f
+        ];
+        mesh.m_UV0 =
+        [
+            0f, 0f,  1f, 0f,  0f, 1f,
+            0.1f, 0.2f,  0.3f, 0.4f,  0.5f, 0.6f
+        ];
+        mesh.m_UV1 =
+        [
+            0.01f, 0.02f,  0.03f, 0.04f,  0.05f, 0.06f,
+            0.25f, 0.75f,  0.50f, 0.80f,  0.90f, 0.95f
+        ];
+        mesh.m_Indices = [0u, 1u, 2u, 3u, 4u, 5u];
+        mesh.m_SubMeshes =
+        [
+            new SubMesh { firstByte = 0, indexCount = 3, topology = GfxPrimitiveType.Triangles },
+            new SubMesh { firstByte = 3 * 4, indexCount = 3, topology = GfxPrimitiveType.Triangles }
+        ];
+
+        var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, firstSubMesh: 1, subMeshCount: 1);
+        Assert.NotNull(payload);
+        Assert.True(payload!.IsValid);
+        Assert.NotNull(payload.Uv1);
+        Assert.Equal(6, payload.Uv1!.Length);
+        Assert.Equal(1, payload.FirstSubMesh);
+        Assert.Equal(1, payload.SubMeshCount);
+
+        var (verts, indices) = Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
+        Assert.Equal(3, verts.Length);
+        Assert.Equal(3, indices.Length);
+
+        // Verify each compacted vertex preserves its exact (Position -> UV0, UV1) correspondence in Unity LH space.
+        var v3 = Assert.Single(verts, static v => MathF.Abs(v.Position.X - 2f) < 1e-4f && MathF.Abs(v.Position.Y) < 1e-4f);
+        var v4 = Assert.Single(verts, static v => MathF.Abs(v.Position.X - 3f) < 1e-4f && MathF.Abs(v.Position.Y) < 1e-4f);
+        var v5 = Assert.Single(verts, static v => MathF.Abs(v.Position.X - 2f) < 1e-4f && MathF.Abs(v.Position.Y - 1f) < 1e-4f);
+        Assert.Equal(0.25f, v3.Uv1.X, 4);
+        Assert.Equal(0.75f, v3.Uv1.Y, 4);
+        Assert.Equal(0.50f, v4.Uv1.X, 4);
+        Assert.Equal(0.80f, v4.Uv1.Y, 4);
+        Assert.Equal(0.90f, v5.Uv1.X, 4);
+        Assert.Equal(0.95f, v5.Uv1.Y, 4);
+
+        // When payload.SourceMesh is attached, ConvertPayloadToVertices builds full attributes directly from SourceMesh.
+        mesh.m_Colors =
+        [
+            1f, 1f, 1f, 1f,  1f, 1f, 1f, 1f,  1f, 1f, 1f, 1f,
+            0.2f, 0.4f, 0.6f, 0.8f,  0.2f, 0.4f, 0.6f, 0.8f,  0.2f, 0.4f, 0.6f, 0.8f
+        ];
+        payload.SourceMesh = mesh;
+        var (fullVerts, _) = Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
+        Assert.Equal(0.2f, fullVerts[0].Color.X, 4);
+        Assert.Equal(0.4f, fullVerts[0].Color.Y, 4);
+        Assert.Equal(0.6f, fullVerts[0].Color.Z, 4);
+        Assert.Equal(0.25f, fullVerts[0].Uv1.X, 4);
+    }
+
+    [Fact]
+    public void SupportsScenePassVariant_And_SceneRequiresFullMeshAttributes_InspectVertexInputsAccurately()
+    {
+        LegacyShaderPreviewPass MakePass((string Semantic, uint Index, byte Mask)[] vsInputs, string? lightMode = "ForwardBase", bool validVs = true)
+        {
+            byte[] vs = validVs
+                ? BuildMinimalDxbc(ShaderPreviewProgramKind.Vertex, vsInputs, [("SV_Position", 0, 15)])
+                : Array.Empty<byte>();
+            byte[] ps = BuildMinimalDxbc(ShaderPreviewProgramKind.Pixel, [("SV_Position", 0, 15)], [("SV_Target", 0, 15)]);
+            return new LegacyShaderPreviewPass(
+                "Test/Shader",
+                "FORWARD",
+                lightMode ?? string.Empty,
+                Array.Empty<string>(),
+                new ShaderPreviewState(),
+                new ShaderPreviewStage(vs, Array.Empty<ShaderPreviewBuffer>(), Array.Empty<ShaderPreviewTextureBinding>()),
+                new ShaderPreviewStage(ps, Array.Empty<ShaderPreviewBuffer>(), Array.Empty<ShaderPreviewTextureBinding>()));
+        }
+
+        // Fast-tier compatible pass (POSITION + NORMAL + TEXCOORD0 + TEXCOORD1).
+        var fastPass = MakePass([("POSITION", 0, 15), ("NORMAL", 0, 7), ("TEXCOORD", 0, 3), ("TEXCOORD", 1, 3)]);
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(fastPass));
+        var fastScene = CreateScene([Draw(fastPass)], new Dictionary<string, ShaderPreviewTexture>());
+        Assert.False(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(fastScene));
+
+        // Vertex color, tangent, skinning, or TEXCOORD2 require full mesh upgrade.
+        var colorPass = MakePass([("POSITION", 0, 15), ("COLOR", 0, 15)]);
+        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(colorPass)], new Dictionary<string, ShaderPreviewTexture>())));
+
+        var tangentPass = MakePass([("POSITION", 0, 15), ("NORMAL", 0, 7), ("TANGENT", 0, 15)]);
+        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(tangentPass)], new Dictionary<string, ShaderPreviewTexture>())));
+
+        var uv2Pass = MakePass([("POSITION", 0, 15), ("TEXCOORD", 2, 3)]);
+        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(uv2Pass)], new Dictionary<string, ShaderPreviewTexture>())));
+
+        var skinPass = MakePass([("POSITION", 0, 15), ("BLENDINDICES", 0, 15)]);
+        Assert.True(D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(CreateScene([Draw(skinPass)], new Dictionary<string, ShaderPreviewTexture>())));
+
+        // Invalid/empty vertex stage or DOTS/stereo instancing keywords are rejected as scene pass variants.
+        var emptyVsPass = MakePass([("POSITION", 0, 15)], validVs: false);
+        Assert.False(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(emptyVsPass));
+        var dotsPass = fastPass with { Keywords = ["DOTS_INSTANCING_ON"] };
+        Assert.False(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(dotsPass));
+    }
+
     private static LegacyShaderPreviewPass CreateTexturedDxbcPass(string textureName)
     {
         byte[] vs = BuildMinimalDxbc(ShaderPreviewProgramKind.Vertex, [("POSITION", 0, 15)], [("SV_Position", 0, 15)]);

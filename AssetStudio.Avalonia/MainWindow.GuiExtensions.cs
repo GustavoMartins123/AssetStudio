@@ -25,6 +25,10 @@ public partial class MainWindow
     private bool _live2DIsPanning;
     private WriteableBitmap? _live2DDisplayBitmap;
     private CancellationTokenSource? _scene3DPreviewCts;
+    private CancellationTokenSource? _scene3DGlFallbackSyncCts;
+    private int _scene3DActiveStreamCount;
+
+    private bool IsScene3DAssetStreamingActive => Volatile.Read(ref _scene3DActiveStreamCount) > 0;
 
     private void InitializeScene3DAndLive2DPreviewHooks()
     {
@@ -90,6 +94,13 @@ public partial class MainWindow
         {
             try { prev.Cancel(); } catch (ObjectDisposedException) { }
             prev.Dispose();
+        }
+
+        var prevGlSync = Interlocked.Exchange(ref _scene3DGlFallbackSyncCts, null);
+        if (prevGlSync != null)
+        {
+            try { prevGlSync.Cancel(); } catch (ObjectDisposedException) { }
+            prevGlSync.Dispose();
         }
     }
 
@@ -654,6 +665,12 @@ public partial class MainWindow
                         bool isUnlit = pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit;
                         bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(pbr, rootMat.m_Name ?? string.Empty, effectiveShaderName);
                         bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(pbr, alphaMode, rootMat.m_Name ?? string.Empty, effectiveShaderName);
+                        HashSet<string>? rootMatKeywords = rootMat.m_ValidKeywords is { Length: > 0 } validKeywords
+                            ? new HashSet<string>(validKeywords, StringComparer.OrdinalIgnoreCase)
+                            : null;
+                        bool isVertexColorMaterial = Scene3DSceneBuilder.InferIsVertexColorMaterial(
+                            effectiveShaderName,
+                            keywords: rootMatKeywords);
                         var shadingMode = Scene3DSceneBuilder.ClassifyShadingMode(
                             isUnlit: isUnlit,
                             isToon: isToon,
@@ -681,7 +698,8 @@ public partial class MainWindow
                             ShaderName: effectiveShaderName,
                             MaterialAssetId: rootMatAssetId,
                             MaterialSourceFileName: rootMatSfName,
-                            MaterialPathId: rootMat.m_PathID);
+                            MaterialPathId: rootMat.m_PathID,
+                            IsVertexColorMaterial: isVertexColorMaterial);
                     }
 
                     Scene3DResolvedSurface? ResolveSurfaceByMaterialAssetId(string matAssetId)
@@ -1059,6 +1077,7 @@ public partial class MainWindow
         CancellationToken token,
         CancellationTokenSource ownedCts)
     {
+        Interlocked.Increment(ref _scene3DActiveStreamCount);
         try
         {
             int totalMeshes = snapshot.UniqueMeshCount;
@@ -1135,11 +1154,68 @@ public partial class MainWindow
         }
         finally
         {
+            Interlocked.Decrement(ref _scene3DActiveStreamCount);
             if (ReferenceEquals(Interlocked.CompareExchange(ref _scene3DPreviewCts, null, ownedCts), ownedCts))
             {
                 ownedCts.Dispose();
             }
         }
+    }
+
+    private void OnScene3DGlFallbackSyncRequested(Scene3DPreviewSnapshot snapshot, bool needMeshes, bool needTextures)
+    {
+        if (snapshot == null || (!needMeshes && !needTextures) || IsWindowClosingOrClosed || GLPreviewControl == null)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _scene3DGlFallbackSyncCts, cts);
+        if (prev != null)
+        {
+            try { prev.Cancel(); } catch (ObjectDisposedException) { }
+            prev.Dispose();
+        }
+
+        var token = cts.Token;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (needMeshes && snapshot.UniqueMeshCount > 0)
+                {
+                    Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
+                        mainAssetsManager: assetsManager,
+                        snapshot: snapshot,
+                        resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
+                        onMeshBatch: batch => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload: true),
+                        getPendingUploadBytes: GLPreviewControl.GetPendingScene3DMeshUploadBytes,
+                        cancellationToken: token);
+                }
+
+                if (needTextures && snapshot.UniqueTextureCount > 0)
+                {
+                    StreamSnapshotTexturesToGpu(
+                        snapshot,
+                        shouldCancel: () => token.IsCancellationRequested,
+                        forceGlUpload: true);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Scene 3D OpenGL fallback sync error: {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _scene3DGlFallbackSyncCts, null, cts), cts))
+                {
+                    cts.Dispose();
+                }
+            }
+        }, token);
     }
 
     /// <summary>
@@ -1150,7 +1226,8 @@ public partial class MainWindow
     internal int StreamSnapshotTexturesToGpu(
         Scene3DPreviewSnapshot snapshot,
         Func<bool> shouldCancel,
-        Action<int, int>? onProgress = null)
+        Action<int, int>? onProgress = null,
+        bool forceGlUpload = false)
     {
         if (snapshot == null || snapshot.UniqueTextures.Count == 0 || GLPreviewControl == null)
         {
@@ -1159,9 +1236,39 @@ public partial class MainWindow
 
         int totalTextures = snapshot.UniqueTextures.Count;
         int loadedTexCount = 0;
+        var baseMapTextureIndices = new HashSet<int>();
+        var maskTextureIndices = new HashSet<int>();
+        for (int i = 0; i < snapshot.Items.Count; i++)
+        {
+            var renderItem = snapshot.Items[i];
+            if (renderItem == null) continue;
+            if (renderItem.TextureIndex >= 0) baseMapTextureIndices.Add(renderItem.TextureIndex);
+            if (renderItem.MaskTextureIndex >= 0) maskTextureIndices.Add(renderItem.MaskTextureIndex);
+        }
+
+        // Prioritize BaseMap textures before Normal/Mask/Emission maps so visible surfaces receive diffuse maps first.
+        var prioritizedTextures = new List<Scene3DTextureRef>(totalTextures);
+        for (int i = 0; i < totalTextures; i++)
+        {
+            var texRef = snapshot.UniqueTextures[i];
+            if (baseMapTextureIndices.Contains(texRef.TextureIndex))
+            {
+                prioritizedTextures.Add(texRef);
+            }
+        }
+        for (int i = 0; i < totalTextures; i++)
+        {
+            var texRef = snapshot.UniqueTextures[i];
+            if (!baseMapTextureIndices.Contains(texRef.TextureIndex))
+            {
+                prioritizedTextures.Add(texRef);
+            }
+        }
+
         var pendingBatch = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(24);
-        var coldMissesByDiskPath = new Dictionary<string, List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>>(StringComparer.OrdinalIgnoreCase);
-        var coldMissesNoDisk = new List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha)>();
+        var coldMissesByDiskPath = new Dictionary<string, List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha, bool IsNormalMap, bool IsBaseMap, bool IsMaskMap)>>(StringComparer.OrdinalIgnoreCase);
+        var coldMissDiskOrder = new List<string>(32);
+        var coldMissesNoDisk = new List<(int TexIndex, string SfName, long PathId, bool PreserveAlpha, bool IsNormalMap, bool IsBaseMap, bool IsMaskMap)>();
 
         void WaitForTextureBackpressure()
         {
@@ -1186,23 +1293,34 @@ public partial class MainWindow
 
             var batchCopy = pendingBatch.ToArray();
             pendingBatch.Clear();
-            GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batchCopy);
+            GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batchCopy, forceGlUpload);
             onProgress?.Invoke(loadedTexCount, totalTextures);
         }
 
         // Pass 1: warm SQLite thumbnail cache hits & direct already-loaded Texture2D objects
-        for (int i = 0; i < totalTextures; i++)
+        for (int i = 0; i < prioritizedTextures.Count; i++)
         {
             if (shouldCancel()) return loadedTexCount;
-            var texRef = snapshot.UniqueTextures[i];
+            var texRef = prioritizedTextures[i];
             if (string.IsNullOrWhiteSpace(texRef.AssetUniqueId)) continue;
+            bool isBaseMap = baseMapTextureIndices.Contains(texRef.TextureIndex);
+            bool isMaskMap = maskTextureIndices.Contains(texRef.TextureIndex);
+            bool preserveRawAlpha = texRef.PreserveAlpha || isBaseMap || isMaskMap;
 
             if (assetsManager.LazyLoading)
             {
                 try
                 {
-                    using var cachedThumb = TryLoadCachedTexturePreviewThumbnailByAssetId(texRef.AssetUniqueId, MaxCachedPreviewTextureDimension);
-                    var rgba = ConvertPreviewImageToRgbaBytes(cachedThumb, out var tw, out var th, texRef.PreserveAlpha);
+                    using var cachedThumb = TryLoadCachedTexturePreviewThumbnailByAssetId(
+                        texRef.AssetUniqueId,
+                        MaxCachedPreviewTextureDimension,
+                        texRef.IsNormalMap);
+                    var rgba = ConvertScene3DPreviewImageToRgbaBytes(
+                        cachedThumb,
+                        out var tw,
+                        out var th,
+                        texRef.PreserveAlpha,
+                        preserveRawAlpha: preserveRawAlpha);
                     if (rgba != null)
                     {
                         pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
@@ -1222,8 +1340,16 @@ public partial class MainWindow
             {
                 try
                 {
-                    using var previewImg = LoadTexturePreviewThumbnail(directTex, MaxCachedPreviewTextureDimension);
-                    var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, texRef.PreserveAlpha);
+                    using var previewImg = LoadTexturePreviewThumbnail(
+                        directTex,
+                        MaxCachedPreviewTextureDimension,
+                        texRef.IsNormalMap);
+                    var rgba = ConvertScene3DPreviewImageToRgbaBytes(
+                        previewImg,
+                        out var tw,
+                        out var th,
+                        texRef.PreserveAlpha,
+                        preserveRawAlpha: preserveRawAlpha);
                     if (rgba != null)
                     {
                         pendingBatch.Add((texRef.TextureIndex, rgba, tw, th, texRef.PreserveAlpha));
@@ -1262,14 +1388,15 @@ public partial class MainWindow
                 {
                     if (!coldMissesByDiskPath.TryGetValue(diskPath, out var list))
                     {
-                        list = new List<(int, string, long, bool)>(4);
+                        list = new List<(int, string, long, bool, bool, bool, bool)>(4);
                         coldMissesByDiskPath[diskPath] = list;
+                        coldMissDiskOrder.Add(diskPath);
                     }
-                    list.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
+                    list.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha, texRef.IsNormalMap, isBaseMap, isMaskMap));
                 }
                 else
                 {
-                    coldMissesNoDisk.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha));
+                    coldMissesNoDisk.Add((texRef.TextureIndex, sfName, pathId, texRef.PreserveAlpha, texRef.IsNormalMap, isBaseMap, isMaskMap));
                 }
             }
         }
@@ -1277,11 +1404,13 @@ public partial class MainWindow
         FlushBatch(force: true);
 
         // Pass 2: stream cold textures 1 physical bundle at a time using ephemeral reader (zero retention!)
-        foreach (var group in coldMissesByDiskPath)
+        for (int g = 0; g < coldMissDiskOrder.Count; g++)
         {
             if (shouldCancel()) return loadedTexCount;
+            string diskPath = coldMissDiskOrder[g];
+            var items = coldMissesByDiskPath[diskPath];
             using var scope = Scene3DEphemeralBundleReader.Open(
-                group.Key,
+                diskPath,
                 projectRoot: assetsManager.ProjectRoot,
                 specifyUnityVersion: assetsManager.SpecifyUnityVersion,
                 externalTypeTreeStore: assetsManager.TypeTreeStore,
@@ -1292,7 +1421,6 @@ public partial class MainWindow
                 continue;
             }
 
-            var items = group.Value;
             for (int i = 0; i < items.Count; i++)
             {
                 if (shouldCancel()) return loadedTexCount;
@@ -1302,8 +1430,16 @@ public partial class MainWindow
                     var tex = scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false);
                     if (tex != null)
                     {
-                        using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
-                        var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
+                        using var previewImg = LoadTexturePreviewThumbnail(
+                            tex,
+                            MaxCachedPreviewTextureDimension,
+                            item.IsNormalMap);
+                        var rgba = ConvertScene3DPreviewImageToRgbaBytes(
+                            previewImg,
+                            out var tw,
+                            out var th,
+                            item.PreserveAlpha,
+                            preserveRawAlpha: item.PreserveAlpha || item.IsBaseMap || item.IsMaskMap);
                         if (rgba != null)
                         {
                             pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));
@@ -1340,8 +1476,16 @@ public partial class MainWindow
 
                     if (tex != null)
                     {
-                        using var previewImg = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
-                        var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, item.PreserveAlpha);
+                        using var previewImg = LoadTexturePreviewThumbnail(
+                            tex,
+                            MaxCachedPreviewTextureDimension,
+                            item.IsNormalMap);
+                        var rgba = ConvertScene3DPreviewImageToRgbaBytes(
+                            previewImg,
+                            out var tw,
+                            out var th,
+                            item.PreserveAlpha,
+                            preserveRawAlpha: item.PreserveAlpha || item.IsBaseMap || item.IsMaskMap);
                         if (rgba != null)
                         {
                             pendingBatch.Add((item.TexIndex, rgba, tw, th, item.PreserveAlpha));

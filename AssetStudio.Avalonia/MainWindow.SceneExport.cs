@@ -1761,7 +1761,9 @@ public partial class MainWindow
     private readonly record struct SceneDependencyDiskPathCacheEntry(
         string? DiskPath,
         int IndexCountAtNegative,
-        int LazyMapCountAtNegative);
+        int LazyMapCountAtNegative,
+        int LoadedFileCountAtNegative,
+        int ScanFileCountAtNegative);
 
     private readonly ConcurrentDictionary<string, SceneDependencyDiskPathCacheEntry> _sceneDependencyDiskPathCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _sceneDependencyDiskPathCacheResetLock = new();
@@ -1794,8 +1796,15 @@ public partial class MainWindow
         string trimmed = serializedFileName.Trim();
         int currentIndexCount = assetsManager.ProjectIndex.Count;
         int currentLazyMapCount = lazySourcePathBySerializedFile.Count;
+        int currentLoadedFileCount;
+        lock (assetsManager.loadLock)
+        {
+            currentLoadedFileCount = assetsManager.assetsFileList.Count;
+        }
+        var currentScan = currentScanResult;
+        int currentScanFileCount = currentScan?.Files.Count ?? -1;
 
-        if (TryGetCachedSceneDependencyDiskPath(trimmed, currentIndexCount, currentLazyMapCount, out string? cachedPath))
+        if (TryGetCachedSceneDependencyDiskPath(trimmed, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out string? cachedPath))
         {
             return cachedPath;
         }
@@ -1803,17 +1812,17 @@ public partial class MainWindow
         var candidates = BuildSceneDependencyLookupCandidates(trimmed, out string leaf);
         if (!string.IsNullOrEmpty(leaf)
             && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase)
-            && TryGetCachedSceneDependencyDiskPath(leaf, currentIndexCount, currentLazyMapCount, out cachedPath))
+            && TryGetCachedSceneDependencyDiskPath(leaf, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount, out cachedPath))
         {
-            StoreSceneDependencyDiskPathCache(trimmed, cachedPath, currentIndexCount, currentLazyMapCount);
+            StoreSceneDependencyDiskPathCache(trimmed, cachedPath, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
             return cachedPath;
         }
 
         string? resolved = ResolveSceneDependencyDiskPathUncached(trimmed, leaf, candidates, currentRoot);
-        StoreSceneDependencyDiskPathCache(trimmed, resolved, currentIndexCount, currentLazyMapCount);
+        StoreSceneDependencyDiskPathCache(trimmed, resolved, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
         if (!string.IsNullOrEmpty(leaf) && !string.Equals(leaf, trimmed, StringComparison.OrdinalIgnoreCase))
         {
-            StoreSceneDependencyDiskPathCache(leaf, resolved, currentIndexCount, currentLazyMapCount);
+            StoreSceneDependencyDiskPathCache(leaf, resolved, currentIndexCount, currentLazyMapCount, currentLoadedFileCount, currentScanFileCount);
         }
 
         return resolved;
@@ -1823,6 +1832,8 @@ public partial class MainWindow
         string key,
         int currentIndexCount,
         int currentLazyMapCount,
+        int currentLoadedFileCount,
+        int currentScanFileCount,
         out string? diskPath)
     {
         if (_sceneDependencyDiskPathCache.TryGetValue(key, out var entry))
@@ -1833,8 +1844,14 @@ public partial class MainWindow
                 return true;
             }
 
-            if (entry.IndexCountAtNegative == currentIndexCount
-                && entry.LazyMapCountAtNegative == currentLazyMapCount)
+            // Never trust a negative cache hit if project scan/indexing is still running or index/maps grew.
+            if (currentScanFileCount > 0
+                && !isBuildingAssetStructures
+                && !isBuildingLazyConnections
+                && entry.IndexCountAtNegative == currentIndexCount
+                && entry.LazyMapCountAtNegative == currentLazyMapCount
+                && entry.LoadedFileCountAtNegative == currentLoadedFileCount
+                && entry.ScanFileCountAtNegative == currentScanFileCount)
             {
                 diskPath = null;
                 return true;
@@ -1849,11 +1866,27 @@ public partial class MainWindow
         string key,
         string? diskPath,
         int currentIndexCount,
-        int currentLazyMapCount)
+        int currentLazyMapCount,
+        int currentLoadedFileCount,
+        int currentScanFileCount)
     {
-        _sceneDependencyDiskPathCache[key] = !string.IsNullOrEmpty(diskPath)
-            ? new SceneDependencyDiskPathCacheEntry(diskPath, 0, 0)
-            : new SceneDependencyDiskPathCacheEntry(null, currentIndexCount, currentLazyMapCount);
+        if (!string.IsNullOrEmpty(diskPath))
+        {
+            _sceneDependencyDiskPathCache[key] = new SceneDependencyDiskPathCacheEntry(diskPath, 0, 0, 0, 0);
+            return;
+        }
+
+        if (currentScanFileCount <= 0 || isBuildingAssetStructures || isBuildingLazyConnections)
+        {
+            return;
+        }
+
+        _sceneDependencyDiskPathCache[key] = new SceneDependencyDiskPathCacheEntry(
+            null,
+            currentIndexCount,
+            currentLazyMapCount,
+            currentLoadedFileCount,
+            currentScanFileCount);
     }
 
     private string? ResolveSceneDependencyDiskPathUncached(
@@ -1934,6 +1967,32 @@ public partial class MainWindow
                         }
                     }
                 }
+            }
+        }
+
+        if (IsBuiltInUnityVirtualResourceName(leaf) && !string.IsNullOrEmpty(projectRoot) && Directory.Exists(projectRoot))
+        {
+            direct = TryResolveExistingPath(Path.Combine(projectRoot, "Resources", leaf));
+            if (!string.IsNullOrEmpty(direct))
+            {
+                RememberLazySourcePathForSerializedFile(leaf, direct);
+                return direct;
+            }
+
+            try
+            {
+                foreach (string subDir in Directory.EnumerateDirectories(projectRoot, "*_Data", SearchOption.TopDirectoryOnly))
+                {
+                    direct = TryResolveExistingPath(Path.Combine(subDir, "Resources", leaf));
+                    if (!string.IsNullOrEmpty(direct))
+                    {
+                        RememberLazySourcePathForSerializedFile(leaf, direct);
+                        return direct;
+                    }
+                }
+            }
+            catch
+            {
             }
         }
 
