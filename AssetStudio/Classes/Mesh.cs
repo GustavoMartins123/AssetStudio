@@ -1502,6 +1502,25 @@ namespace AssetStudio
             }
         }
 
+        public int Uv0Stride
+        {
+            get
+            {
+                if (m_VertexCount <= 0 || m_UV0 == null || m_UV0.Length % m_VertexCount != 0) return 0;
+                int stride = m_UV0.Length / m_VertexCount;
+                return stride is >= 2 and <= 4 ? stride : 0;
+            }
+        }
+
+        public bool HasFiniteUv0(int vertex, int stride)
+        {
+            if (m_UV0 == null || stride < 2 || vertex < 0) return false;
+            long offset = (long)vertex * stride;
+            return offset + 1 < m_UV0.Length
+                && float.IsFinite(m_UV0[offset])
+                && float.IsFinite(m_UV0[offset + 1]);
+        }
+
         public float[]? GetUV(int uv)
         {
             EnsureProcessed();

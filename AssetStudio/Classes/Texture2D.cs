@@ -45,6 +45,8 @@ namespace AssetStudio
         public int m_Aniso;
         public float m_MipBias;
         public int m_WrapMode;
+        public int m_WrapV;
+        public int m_WrapW;
 
         public GLTextureSettings() { }
 
@@ -58,12 +60,14 @@ namespace AssetStudio
             if (version[0] >= 2017)//2017.x and up
             {
                 m_WrapMode = reader.ReadInt32(); //m_WrapU
-                int m_WrapV = reader.ReadInt32();
-                int m_WrapW = reader.ReadInt32();
+                m_WrapV = reader.ReadInt32();
+                m_WrapW = reader.ReadInt32();
             }
             else
             {
                 m_WrapMode = reader.ReadInt32();
+                m_WrapV = m_WrapMode;
+                m_WrapW = m_WrapMode;
             }
         }
     }
@@ -425,7 +429,7 @@ namespace AssetStudio
             }
         }
 
-        private static GLTextureSettings ReadTextureSettingsStreaming(System.Collections.Generic.List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        internal static GLTextureSettings ReadTextureSettingsStreaming(System.Collections.Generic.List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
             if (!TypeTreeHelper.IsClassNode(nodes, index))
             {
@@ -443,7 +447,11 @@ namespace AssetStudio
             float mipBias = 0f;
             int wrapMode = 0;
             int wrapU = 0;
+            int wrapV = 0;
+            int wrapW = 0;
             bool hasWrapMode = false;
+            bool hasWrapV = false;
+            bool hasWrapW = false;
 
             for (int j = childStart; j < childEnd; j++)
             {
@@ -470,6 +478,16 @@ namespace AssetStudio
                         if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out wrapU, depth: 1))
                             throw new InvalidDataException("Invalid m_WrapU node.");
                         break;
+                    case "m_WrapV":
+                        if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out wrapV, depth: 1))
+                            throw new InvalidDataException("Invalid m_WrapV node.");
+                        hasWrapV = true;
+                        break;
+                    case "m_WrapW":
+                        if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out wrapW, depth: 1))
+                            throw new InvalidDataException("Invalid m_WrapW node.");
+                        hasWrapW = true;
+                        break;
                     default:
                         TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 1);
                         break;
@@ -481,16 +499,19 @@ namespace AssetStudio
                 reader.AlignStream();
             }
 
+            int effectiveWrapU = hasWrapMode ? wrapMode : wrapU;
             return new GLTextureSettings
             {
                 m_FilterMode = filterMode,
                 m_Aniso = aniso,
                 m_MipBias = mipBias,
-                m_WrapMode = hasWrapMode ? wrapMode : wrapU
+                m_WrapMode = effectiveWrapU,
+                m_WrapV = hasWrapV ? wrapV : effectiveWrapU,
+                m_WrapW = hasWrapW ? wrapW : effectiveWrapU
             };
         }
 
-        private static StreamingInfo? ReadStreamingInfoStreaming(System.Collections.Generic.List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        internal static StreamingInfo? ReadStreamingInfoStreaming(System.Collections.Generic.List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
             if (!TypeTreeHelper.IsClassNode(nodes, index))
             {

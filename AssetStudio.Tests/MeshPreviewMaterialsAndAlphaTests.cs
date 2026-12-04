@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AssetStudio;
 using AssetStudio.Avalonia;
+using AssetStudio.Modding;
 using OpenTK.Mathematics;
 using SkiaSharp;
 using Xunit;
@@ -390,6 +393,206 @@ namespace AssetStudio.Tests
 
             Assert.Equal(new[] { 1 }, opaqueOrder);
             Assert.Equal(new[] { 0 }, transparentOrder);
+        }
+
+        [Fact]
+        public void MaterialPbrApproximationResolver_PrioritizesDeclaredMainTextureFlag_AndPreservesFallbackDiffuseAndFoliageSlots()
+        {
+            // 1) Shader declaring [MainTexture] (0x200) on _CustomAlbedo overrides _MainTex/_BaseMap
+            var sf = CreateUninitialized<SerializedFile>();
+            sf.Objects = new List<AssetStudio.Object>();
+            sf.ObjectsDic = new Dictionary<long, AssetStudio.Object>();
+            typeof(SerializedFile)
+                .GetField("objectCollectionLock", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.SetValue(sf, new object());
+
+            var shader = CreateUninitialized<Shader>();
+            shader.assetsFile = sf;
+            shader.m_PathID = 501;
+            shader.m_Name = "Custom/MultiSlotShader";
+            shader.m_ParsedForm = CreateUninitialized<SerializedShader>();
+            shader.m_ParsedForm.m_Name = "Custom/MultiSlotShader";
+            shader.m_ParsedForm.m_PropInfo = CreateUninitialized<SerializedProperties>();
+            var baseMapProp = CreateUninitialized<SerializedProperty>();
+            baseMapProp.m_Name = "_BaseMap";
+            baseMapProp.m_Type = SerializedPropertyType.Texture;
+            baseMapProp.m_Flags = 0u;
+
+            var customPrimaryProp = CreateUninitialized<SerializedProperty>();
+            customPrimaryProp.m_Name = "_CustomPrimaryTex";
+            customPrimaryProp.m_Type = SerializedPropertyType.Texture;
+            customPrimaryProp.m_Flags = 0x200u; // [MainTexture]
+
+            shader.m_ParsedForm.m_PropInfo.m_Props = new[] { baseMapProp, customPrimaryProp };
+            sf.Objects.Add(shader);
+            sf.ObjectsDic[shader.m_PathID] = shader;
+
+            var baseTex = CreateNamedTexture("Secondary_Base", 601);
+            var primaryTex = CreateNamedTexture("Declared_Main", 602);
+            var mat = CreateMaterialWithTexEnvs(
+                "DeclaredMainTexMat",
+                ("_BaseMap", 601),
+                ("_CustomPrimaryTex", 602));
+            mat.assetsFile = sf;
+            mat.m_Shader = new PPtr<Shader>(0, shader.m_PathID, sf);
+            var slots = new Dictionary<string, Texture2D?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["_BaseMap"] = baseTex,
+                ["_CustomPrimaryTex"] = primaryTex
+            };
+
+            Assert.Equal("_CustomPrimaryTex", MaterialPbrApproximationResolver.GetDeclaredMainTexture(shader));
+            var resolved = MaterialPbrApproximationResolver.Resolve(mat, resolvedTextures: slots);
+            Assert.NotNull(resolved.BaseColorSlot);
+            Assert.Equal("_CustomPrimaryTex", resolved.BaseColorSlot!.PropertyName);
+            Assert.Equal("Declared_Main", resolved.BaseColorSlot.TextureName);
+
+            // 2) When no [MainTexture] is declared and only a custom non-auxiliary slot exists, fallback diffuse scan still succeeds
+            var fallbackTex = CreateNamedTexture("CustomSurface_Albedo", 603);
+            var fallbackMat = CreateMaterialWithTexEnvs(
+                "FallbackDiffuseMat",
+                ("_BumpMap", 604),
+                ("_StylizedSurfaceMap", 603));
+            var fallbackSlots = new Dictionary<string, Texture2D?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["_BumpMap"] = CreateNamedTexture("Surface_Normal", 604),
+                ["_StylizedSurfaceMap"] = fallbackTex
+            };
+            var fallbackResolved = MaterialPbrApproximationResolver.Resolve(fallbackMat, "Shader Graphs/CustomProp", fallbackSlots);
+            Assert.NotNull(fallbackResolved.BaseColorSlot);
+            Assert.Equal("_StylizedSurfaceMap", fallbackResolved.BaseColorSlot!.PropertyName);
+
+            // 3) Foliage and bark texture slots (_LeafTex / _LeavesMap / _FoliageTex / _BarkTex / _AlbedoMap) resolve cleanly
+            foreach (var foliageSlot in new[] { "_LeafTex", "_LeavesMap", "_FoliageTex", "_BarkTex", "_AlbedoMap" })
+            {
+                var tex = CreateNamedTexture($"Tex_{foliageSlot}", 700);
+                var fMat = CreateMaterialWithTexEnvs($"Mat_{foliageSlot}", (foliageSlot, 700));
+                var fResolved = MaterialPbrApproximationResolver.Resolve(
+                    fMat,
+                    "Universal Render Pipeline/Lit",
+                    new Dictionary<string, Texture2D?>(StringComparer.OrdinalIgnoreCase) { [foliageSlot] = tex });
+                Assert.NotNull(fResolved.BaseColorSlot);
+                Assert.Equal(foliageSlot, fResolved.BaseColorSlot!.PropertyName);
+            }
+        }
+
+        [Fact]
+        public void Scene3DBaseMapRgbaConversion_PreservesLeafAlphaPixels_AndForceNormalMapUnpackDecodesBc5()
+        {
+            // 1) Scene 3D BaseMap conversion preserves real leaf alpha pixels even when preserveAlpha flag is false
+            using var leafBitmap = new SKBitmap(2, 1, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            // Pixel 0: transparent cutout pixel (B=0, G=120, R=20, A=0)
+            // Pixel 1: opaque green leaf pixel (B=30, G=180, R=40, A=255)
+            var rawLeafBgra = new byte[] { 0, 120, 20, 0, 30, 180, 40, 255 };
+            Marshal.Copy(rawLeafBgra, 0, leafBitmap.GetPixels(), rawLeafBgra.Length);
+
+            var sceneRgba = MainWindow.ConvertScene3DPreviewBitmapToRgbaBytes(leafBitmap, out var sw, out var sh, preserveAlpha: false);
+            Assert.NotNull(sceneRgba);
+            Assert.Equal(2, sw);
+            Assert.Equal(1, sh);
+            Assert.Equal(new byte[] { 20, 120, 0, 0, 40, 180, 30, 255 }, sceneRgba);
+            Assert.True(MeshPreviewControl.HasTransparentPixels(sceneRgba));
+
+            // Legacy single-mesh opaque conversion (preserveAlpha: false, preserveRawAlpha: false) still forces alpha=255
+            var legacyOpaqueRgba = MainWindow.ConvertPreviewBitmapToRgbaBytes(leafBitmap, out _, out _, preserveAlpha: false);
+            Assert.NotNull(legacyOpaqueRgba);
+            Assert.Equal(255, legacyOpaqueRgba![3]);
+            Assert.Equal(255, legacyOpaqueRgba[7]);
+
+            // 2) ProjectLoadingService.LoadTexturePreviewThumbnail supports forceNormalMapUnpack parameter and distinct cache parameters
+            var rgbaTex = CreateUninitialized<Texture2D>();
+            rgbaTex.m_Name = "Surface_Normal_RGBA32";
+            rgbaTex.m_Width = 2;
+            rgbaTex.m_Height = 1;
+            rgbaTex.m_MipCount = 1;
+            rgbaTex.m_TextureFormat = TextureFormat.RGBA32;
+            rgbaTex.image_data = new ResourceReader(new byte[] { 128, 128, 255, 255, 128, 128, 255, 255 });
+
+            using var rgbaUnpacked = ProjectLoadingService.LoadTexturePreviewThumbnail(
+                sqliteCache: null!,
+                folderPath: string.Empty,
+                currentScanResult: null,
+                texture: rgbaTex,
+                maxDimension: 64,
+                algorithmVersion: 1,
+                limitPreviewImage: null!,
+                forceNormalMapUnpack: true);
+            Assert.NotNull(rgbaUnpacked?.Image);
+            Assert.Equal(255, rgbaUnpacked!.Image.GetPixel(0, 0).Blue);
+
+            // Cache parameters distinguish normal-unpacked thumbnails from standard thumbnails
+            var stdParams = ProjectLoadingService.BuildTexturePreviewCacheParameters(rgbaTex, 512, forceNormalMapUnpack: false);
+            var normParams = ProjectLoadingService.BuildTexturePreviewCacheParameters(rgbaTex, 512, forceNormalMapUnpack: true);
+            Assert.DoesNotContain("normalUnpack=1", stdParams, StringComparison.Ordinal);
+            Assert.Contains("normalUnpack=1", normParams, StringComparison.Ordinal);
+
+            // Verify BC5 Z-channel unpack activates strictly when forceUnpack is true (managed buffer + native decode when available)
+            var bc5Bgra = new byte[] { 0, 128, 128, 255 }; // B=0 (missing Z), G=128 (ny=0), R=128 (nx=0), A=255
+            Assert.False(Texture2DConverter.UnpackNormalMapBgra32(bc5Bgra, TextureFormat.BC5, forceUnpack: false));
+            Assert.Equal((byte)0, bc5Bgra[0]);
+            Assert.True(Texture2DConverter.UnpackNormalMapBgra32(bc5Bgra, TextureFormat.BC5, forceUnpack: true));
+            Assert.InRange(bc5Bgra[0], (byte)252, (byte)255); // Reconstructed unit normal Z = +1.0 -> 255
+
+            if (IsNativeTextureDecoderAvailable())
+            {
+                var bc5Data = new byte[16];
+                bc5Data[0] = 128; bc5Data[1] = 128;
+                bc5Data[8] = 128; bc5Data[9] = 128;
+
+                var bc5Tex = CreateUninitialized<Texture2D>();
+                bc5Tex.m_Name = "Surface_Normal_BC5";
+                bc5Tex.m_Width = 4;
+                bc5Tex.m_Height = 4;
+                bc5Tex.m_MipCount = 1;
+                bc5Tex.m_TextureFormat = TextureFormat.BC5;
+                bc5Tex.image_data = new ResourceReader(bc5Data);
+
+                using var rawResult = ProjectLoadingService.LoadTexturePreviewThumbnail(
+                    sqliteCache: null!,
+                    folderPath: string.Empty,
+                    currentScanResult: null,
+                    texture: bc5Tex,
+                    maxDimension: 64,
+                    algorithmVersion: 1,
+                    limitPreviewImage: null!,
+                    forceNormalMapUnpack: false);
+                Assert.NotNull(rawResult?.Image);
+                Assert.Equal(0, rawResult!.Image.GetPixel(0, 0).Blue);
+
+                using var unpackedResult = ProjectLoadingService.LoadTexturePreviewThumbnail(
+                    sqliteCache: null!,
+                    folderPath: string.Empty,
+                    currentScanResult: null,
+                    texture: bc5Tex,
+                    maxDimension: 64,
+                    algorithmVersion: 1,
+                    limitPreviewImage: null!,
+                    forceNormalMapUnpack: true);
+                Assert.NotNull(unpackedResult?.Image);
+                var unpackedPixel = unpackedResult!.Image.GetPixel(0, 0);
+                Assert.InRange(unpackedPixel.Red, 125, 131);
+                Assert.InRange(unpackedPixel.Green, 125, 131);
+                Assert.InRange(unpackedPixel.Blue, 252, 255);
+                Assert.Equal(255, unpackedPixel.Alpha);
+            }
+        }
+
+        private static bool IsNativeTextureDecoderAvailable()
+        {
+            string baseDir = AppContext.BaseDirectory;
+            string archDir = RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.X64 => "x64",
+                Architecture.X86 => "x86",
+                Architecture.Arm64 => "arm64",
+                _ => "x64"
+            };
+            string fileName = OperatingSystem.IsWindows()
+                ? "Texture2DDecoderNative.dll"
+                : OperatingSystem.IsLinux()
+                    ? "libTexture2DDecoderNative.so"
+                    : "libTexture2DDecoderNative.dylib";
+            return File.Exists(Path.Combine(baseDir, archDir, fileName));
         }
 
         private static Texture2D CreateNamedTexture(string name, long pathId)

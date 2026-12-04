@@ -770,9 +770,9 @@ public sealed class Scene3DEnvironmentExtractionTests
         sf.AddObject(spotLight);
         spotGo.m_Components = [new PPtr<Component>(0, spotTr.m_PathID, sf), new PPtr<Component>(0, spotLight.m_PathID, sf)];
 
-        // ReflectionProbe at LH (10, 2, -4) with scale (2, 2, 2)
+        // ReflectionProbe at LH (10, 2, -4) with 180 deg Y rotation and scale (2, 2, 2)
         var probeGo = CreateGoWithTransform(sf, ref nextId, "CourtyardProbe",
-            new AssetStudio.Vector3(10f, 2f, -4f), new AssetStudio.Quaternion(0f, 0f, 0f, 1f), new AssetStudio.Vector3(2f, 2f, 2f),
+            new AssetStudio.Vector3(10f, 2f, -4f), new AssetStudio.Quaternion(0f, 1f, 0f, 0f), new AssetStudio.Vector3(2f, 2f, 2f),
             out var probeTr);
         var rp = (ReflectionProbe)RuntimeHelpers.GetUninitializedObject(typeof(ReflectionProbe));
         rp.assetsFile = sf; rp.m_PathID = nextId++; rp.type = ClassIDType.ReflectionProbe;
@@ -847,7 +847,8 @@ public sealed class Scene3DEnvironmentExtractionTests
             Assert.Equal("CourtyardProbe", rpInfo.Name);
             Assert.Equal(new System.Numerics.Vector3(-10f, 2f, -4f), rpInfo.WorldPositionRH);
             Assert.Equal(new System.Numerics.Vector3(20f, 10f, 16f), rpInfo.BoxSize);
-            Assert.Equal(new System.Numerics.Vector3(-2f, 4f, 6f), rpInfo.BoxOffsetRH);
+            Assert.Equal(new System.Numerics.Vector3(2f, 4f, -6f), rpInfo.BoxOffsetRH);
+            Assert.Equal(new System.Numerics.Quaternion(0f, -1f, 0f, 0f), rpInfo.WorldToProbeRotationUnity);
             Assert.Equal(9101L, rpInfo.BakedTexture.PathId);
 
             // Sun light pinned FIRST despite lower intensity than BrightFillDir!
@@ -914,16 +915,16 @@ public sealed class Scene3DEnvironmentExtractionTests
     }
 
     [Fact]
-    public void SqliteScene3DLayoutCache_V7_RoundTripsEnvironmentLightmapsReflectionProbesExtendedLightsAndRendererFields()
+    public void SqliteScene3DLayoutCache_V8_RoundTripsEnvironmentLightmapsReflectionProbesExtendedLightsAndRendererFields()
     {
-        Assert.Equal(7, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(8, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         var sh = new float[27];
         for (int i = 0; i < 27; i++) sh[i] = (i + 1) * 0.03f;
 
         var original = new Scene3DPreviewSnapshot
         {
-            SceneTitle = "V7RoundTripScene",
+            SceneTitle = "V8RoundTripScene",
             UniqueMeshes =
             [
                 new Scene3DUniqueMesh
@@ -936,12 +937,19 @@ public sealed class Scene3DEnvironmentExtractionTests
                     LocalMax = new System.Numerics.Vector3(1f, 1f, 1f)
                 }
             ],
+            UniqueTextures =
+            [
+                new Scene3DTextureRef(0, "CAB-tex#100", PreserveAlpha: true, IsNormalMap: false),
+                new Scene3DTextureRef(1, "CAB-tex#101", PreserveAlpha: true, IsNormalMap: true)
+            ],
             Items =
             [
                 new Scene3DRenderItem
                 {
                     Index = 0,
                     MeshIndex = 0,
+                    TextureIndex = 0,
+                    NormalTextureIndex = 1,
                     Name = "BakedFloor",
                     HierarchyPath = "Root/BakedFloor",
                     IsActive = true,
@@ -957,6 +965,7 @@ public sealed class Scene3DEnvironmentExtractionTests
                     ReflectionProbeUsage = 2,
                     LightProbeUsage = 4,
                     RenderingLayerMask = 9u,
+                    IsVertexColorMaterial = true,
                     SourceFileName = "level2",
                     GameObjectPathId = 42L
                 }
@@ -987,7 +996,11 @@ public sealed class Scene3DEnvironmentExtractionTests
                     RenderingLayerMask: 5u,
                     SourceFileName: "level2",
                     LightPathId: 777L,
-                    IsSun: true),
+                    IsSun: true,
+                    BakingOutputLightmapType: LightBakingOutput.Mixed,
+                    MixedLightingMode: LightBakingOutput.Subtractive,
+                    OcclusionMaskChannel: 2,
+                    IsBaked: true),
                 new Scene3DLightInfo(
                     Name: "SpotLamp",
                     Kind: LightType.Spot,
@@ -1055,6 +1068,9 @@ public sealed class Scene3DEnvironmentExtractionTests
                     IsEnabled: true,
                     BakedTexture: new Scene3DAssetRef("CAB-rp", 8001L, "CAB-rp#8001"),
                     CustomBakedTexture: Scene3DAssetRef.Empty)
+                {
+                    WorldToProbeRotationUnity = new System.Numerics.Quaternion(0f, -1f, 0f, 0f)
+                }
             ],
             BoundsMin = new System.Numerics.Vector3(-1f, -1f, -1f),
             BoundsMax = new System.Numerics.Vector3(1f, 1f, 1f),
@@ -1078,9 +1094,20 @@ public sealed class Scene3DEnvironmentExtractionTests
         Assert.Equal((byte)2, item.ReflectionProbeUsage);
         Assert.Equal((byte)4, item.LightProbeUsage);
         Assert.Equal(9u, item.RenderingLayerMask);
+        Assert.True(item.IsVertexColorMaterial);
+        Assert.Equal(2, rehydrated.UniqueTextures.Count);
+        Assert.False(rehydrated.UniqueTextures[0].IsNormalMap);
+        Assert.True(rehydrated.UniqueTextures[1].IsNormalMap);
 
         Assert.Equal(2, rehydrated.SceneLights.Count);
         Assert.True(rehydrated.SceneLights[0].IsSun);
+        Assert.Equal(LightBakingOutput.Mixed, rehydrated.SceneLights[0].BakingOutputLightmapType);
+        Assert.Equal(LightBakingOutput.Subtractive, rehydrated.SceneLights[0].MixedLightingMode);
+        Assert.Equal(2, rehydrated.SceneLights[0].OcclusionMaskChannel);
+        Assert.True(rehydrated.SceneLights[0].IsBaked);
+        Assert.True(rehydrated.SceneLights[0].IsRealtimeContributor);
+        Assert.True(rehydrated.SceneLights[0].IsSubtractive);
+        Assert.Equal(System.Numerics.Vector4.UnitZ, rehydrated.SceneLights[0].OcclusionProbeChannels);
         Assert.Equal(5500f, rehydrated.SceneLights[0].ColorTemperature, 4);
         Assert.Equal(777L, rehydrated.SceneLights[0].LightPathId);
         Assert.Equal(new System.Numerics.Vector3(0f, -1f, 0f), rehydrated.SceneLights[1].DirectionRH);
@@ -1108,7 +1135,529 @@ public sealed class Scene3DEnvironmentExtractionTests
         Assert.Equal("LobbyProbe", probe.Name);
         Assert.Equal(new System.Numerics.Vector3(-2f, 3f, 5f), probe.WorldPositionRH);
         Assert.Equal(8001L, probe.BakedTexture.PathId);
+        Assert.Equal(original.ReflectionProbes[0].WorldToProbeRotationUnity, probe.WorldToProbeRotationUnity);
         Assert.True(probe.BoxProjection);
+    }
+
+    [Fact]
+    public void Scene3DMeshGeometryBuilder_OffsetsSubMeshBaseVertex_ForBothSingleSliceAndFullMesh()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-basevertex");
+
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.assetsFile = sf;
+        mesh.version = sf.version;
+        mesh.m_PathID = 5001L;
+        mesh.type = ClassIDType.Mesh;
+        mesh.m_Name = "MultiSubMeshWithBaseVertex";
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
+
+        // 6 vertices: [0..2] belong to submesh 0, [3..5] belong to submesh 1 (baseVertex = 3)
+        mesh.m_VertexCount = 6;
+        mesh.m_Vertices =
+        [
+            0f, 0f, 0f,   1f, 0f, 0f,   0f, 1f, 0f,
+            10f, 0f, 0f, 11f, 0f, 0f, 10f, 1f, 0f
+        ];
+        mesh.m_Normals =
+        [
+            0f, 0f, 1f,  0f, 0f, 1f,  0f, 0f, 1f,
+            0f, 0f, 1f,  0f, 0f, 1f,  0f, 0f, 1f
+        ];
+        mesh.m_UV0 = [0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f];
+        // Both submeshes use local indices [0, 1, 2]; submesh 1 relies on baseVertex = 3.
+        mesh.m_Indices = [0u, 1u, 2u, 0u, 1u, 2u];
+        mesh.m_SubMeshes =
+        [
+            new SubMesh { firstByte = 0, indexCount = 3, baseVertex = 0, firstVertex = 0, vertexCount = 3, topology = GfxPrimitiveType.Triangles },
+            new SubMesh { firstByte = 6, indexCount = 3, baseVertex = 3, firstVertex = 3, vertexCount = 3, topology = GfxPrimitiveType.Triangles }
+        ];
+
+        // 1) All submeshes (subMeshCount == 0) must still iterate m_SubMeshes and apply baseVertex = 3 to submesh 1!
+        var fullPayload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, firstSubMesh: 0, subMeshCount: 0);
+        Assert.True(fullPayload.IsValid);
+        Assert.Equal(6, fullPayload.Indices.Length);
+        // Winding reversed for RH: (0,2,1) and (3,5,4)
+        Assert.Equal([0, 2, 1, 3, 5, 4], fullPayload.Indices);
+
+        // 2) Single submesh slice (firstSubMesh = 1, subMeshCount = 1) must reference vertices 3..5 (X = -10/-11 in RH)!
+        var slicePayload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, firstSubMesh: 1, subMeshCount: 1);
+        Assert.True(slicePayload.IsValid);
+        Assert.Equal(3, slicePayload.Indices.Length);
+        foreach (int idx in slicePayload.Indices)
+        {
+            float rhX = slicePayload.InterleavedPosNormUv[idx * Scene3DMeshGeometryBuilder.VertexFloatStride];
+            Assert.True(rhX <= -9.5f, $"Expected submesh 1 vertex in X <= -9.5 (from baseVertex=3), got {rhX}");
+        }
+
+        // 3) Scene3DOccluderMesh.FromUnityMesh must also apply SubMesh.baseVertex!
+        var occSlice = Scene3DOccluderMesh.FromUnityMesh(mesh, firstSubMesh: 1, subMeshCount: 1);
+        Assert.True(occSlice.IsValid);
+        Assert.Equal(3, occSlice.VertexCount);
+        Assert.All(Enumerable.Range(0, occSlice.VertexCount), v => Assert.True(occSlice.Positions[v * 3] <= -9.5f));
+    }
+
+    [Fact]
+    public void Scene3DMeshGeometryBuilder_PreservesFoliageCustomCanopyNormalWinding_AndFiltersNonFiniteUv0()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-foliage");
+
+        // 1) Foliage card mesh: 6 cards whose geometric normals point -Y while custom outward canopy
+        // normals point upward/outward (100% disagree with geometric normals — previously corrupted!).
+        var foliageMesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        foliageMesh.assetsFile = sf;
+        foliageMesh.version = sf.version;
+        foliageMesh.m_PathID = 5101L;
+        foliageMesh.type = ClassIDType.Mesh;
+        foliageMesh.m_Name = "CanopyLeafCards";
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(foliageMesh, true);
+
+        var verts = new List<float>();
+        var norms = new List<float>();
+        var uvs = new List<float>();
+        var indices = new List<uint>();
+        for (int c = 0; c < 6; c++)
+        {
+            uint b = (uint)(verts.Count / 3);
+            float ox = c * 1.5f;
+            // Card in XZ plane; in Unity LH (0,1,2) has RH reversed winding (0,2,1) whose face normal is (0, -1, 0)
+            verts.AddRange([ox, 0f, 0f, ox + 1f, 0f, 0f, ox + 1f, 0f, 1f, ox, 0f, 1f]);
+            // Custom spherical canopy outward normal pointing strongly +Y (disagrees with geometric normal!)
+            norms.AddRange([0.1f, 0.99f, 0.1f, 0.1f, 0.99f, 0.1f, 0.1f, 0.99f, 0.1f, 0.1f, 0.99f, 0.1f]);
+            uvs.AddRange([0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f]);
+            indices.AddRange([b + 0, b + 1, b + 2, b + 0, b + 2, b + 3]);
+        }
+
+        foliageMesh.m_VertexCount = verts.Count / 3;
+        foliageMesh.m_Vertices = verts.ToArray();
+        foliageMesh.m_Normals = norms.ToArray();
+        foliageMesh.m_UV0 = uvs.ToArray();
+        foliageMesh.m_Indices = indices;
+        foliageMesh.m_SubMeshes =
+        [
+            new SubMesh { firstByte = 0, indexCount = (uint)indices.Count, topology = GfxPrimitiveType.Triangles }
+        ];
+
+        var builtFoliage = Scene3DMeshGeometryBuilder.BuildFromMesh(foliageMesh);
+        Assert.True(builtFoliage.IsValid);
+        Assert.Equal(indices.Count, builtFoliage.Indices.Length);
+        // Must keep Unity's RH-converted winding (0, 2, 1), NOT flipped back to (0, 1, 2)!
+        Assert.Equal(0, builtFoliage.Indices[0]);
+        Assert.Equal(2, builtFoliage.Indices[1]);
+        Assert.Equal(1, builtFoliage.Indices[2]);
+
+        // 2) Mesh.Uv0Stride / HasFiniteUv0 + non-finite UV0 triangle filtering
+        Assert.Equal(2, foliageMesh.Uv0Stride);
+        Assert.True(foliageMesh.HasFiniteUv0(0, 2));
+        foliageMesh.m_UV0[0] = float.NaN;
+        Assert.False(foliageMesh.HasFiniteUv0(0, 2));
+
+        var filtered = Scene3DMeshGeometryBuilder.BuildFromMesh(foliageMesh);
+        Assert.True(filtered.IsValid);
+        // The 2 triangles touching vertex 0 (NaN UV) are filtered out, leaving 10 valid triangles (30 indices)
+        Assert.Equal((12 - 2) * 3, filtered.Indices.Length);
+        Assert.DoesNotContain(0, filtered.Indices);
+    }
+
+    [Fact]
+    public void GLTextureSettings_BinaryAndTypeTree_PreservesWrapUWrapVAndWrapWAcrossUnityVersions()
+    {
+        using var am = new AssetsManager();
+
+        // 1) Binary Unity 2022.3 (separate WrapU=1, WrapV=2, WrapW=3)
+        var sf2022 = CreateSyntheticSerializedFile(am, "tex_2022.assets", version: [2022, 3, 10, 1]);
+        byte[] bytes2022;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(2);     // m_FilterMode = Trilinear
+            bw.Write(8);     // m_Aniso
+            bw.Write(-0.5f); // m_MipBias
+            bw.Write(1);     // m_WrapU = Clamp
+            bw.Write(2);     // m_WrapV = Mirror
+            bw.Write(3);     // m_WrapW = MirrorOnce
+            bytes2022 = ms.ToArray();
+        }
+        var settings2022 = new GLTextureSettings(CreateObjectReader(sf2022, ClassIDType.Texture2D, 1, bytes2022));
+        Assert.Equal(1, settings2022.m_WrapMode);
+        Assert.Equal(2, settings2022.m_WrapV);
+        Assert.Equal(3, settings2022.m_WrapW);
+
+        // 2) Binary Unity 5.6 (< 2017.1: single m_WrapMode=1 defaults m_WrapV and m_WrapW to 1)
+        var sf56 = CreateSyntheticSerializedFile(am, "tex_56.assets", version: [5, 6, 7, 1]);
+        byte[] bytes56;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(1);  // m_FilterMode
+            bw.Write(4);  // m_Aniso
+            bw.Write(0f); // m_MipBias
+            bw.Write(1);  // m_WrapMode = Clamp
+            bytes56 = ms.ToArray();
+        }
+        var settings56 = new GLTextureSettings(CreateObjectReader(sf56, ClassIDType.Texture2D, 2, bytes56));
+        Assert.Equal(1, settings56.m_WrapMode);
+        Assert.Equal(1, settings56.m_WrapV);
+        Assert.Equal(1, settings56.m_WrapW);
+
+        // 3) TypeTree Texture2D with distinct m_WrapU/m_WrapV/m_WrapW
+        var tt = new TypeTree
+        {
+            m_Nodes =
+            [
+                Node(0, "Texture2D", "Base"),
+                Node(1, "string", "m_Name", 0x4000),
+                Node(1, "int", "m_Width"),
+                Node(1, "int", "m_Height"),
+                Node(1, "int", "m_TextureFormat"),
+                Node(1, "GLTextureSettings", "m_TextureSettings"),
+                Node(2, "int", "m_FilterMode"),
+                Node(2, "int", "m_Aniso"),
+                Node(2, "float", "m_MipBias"),
+                Node(2, "int", "m_WrapU"),
+                Node(2, "int", "m_WrapV"),
+                Node(2, "int", "m_WrapW"),
+                Node(1, "TypelessData", "image data"),
+                Node(2, "int", "size"),
+                Node(2, "UInt8", "data")
+            ]
+        };
+        byte[] ttPayload;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WriteAlignedString(bw, "WrapTestTex");
+            bw.Write(1); // m_Width
+            bw.Write(1); // m_Height
+            bw.Write((int)TextureFormat.RGBA32);
+            bw.Write(1);  // m_FilterMode
+            bw.Write(2);  // m_Aniso
+            bw.Write(0f); // m_MipBias
+            bw.Write(0);  // m_WrapU = Repeat
+            bw.Write(1);  // m_WrapV = Clamp
+            bw.Write(2);  // m_WrapW = Mirror
+            bw.Write(4);  // image data size
+            bw.Write([255, 128, 64, 255]);
+            ttPayload = ms.ToArray();
+        }
+        var tex = new Texture2D(CreateObjectReader(sf2022, ClassIDType.Texture2D, 3, ttPayload, tt));
+        Assert.Equal("WrapTestTex", tex.m_Name);
+        Assert.Equal(0, tex.m_TextureSettings.m_WrapMode);
+        Assert.Equal(1, tex.m_TextureSettings.m_WrapV);
+        Assert.Equal(2, tex.m_TextureSettings.m_WrapW);
+    }
+
+    [Fact]
+    public void Texture3D_BinaryTypeTreeAndAssetsManagerRegistration_DeserializesVolumeMetadataAndData()
+    {
+        using var am = new AssetsManager();
+        var sf2022 = CreateSyntheticSerializedFile(am, "vol_2022.assets", version: [2022, 3, 20, 1]);
+
+        // 1) Binary 2022.3 Texture3D created through AssetsManager.CreateObjectFromReader
+        byte[] voxels = [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255];
+        byte[] binary2022;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WriteAlignedString(bw, "ColorGradingLut3D");
+            // Texture base (2022.3): m_ForcedFallbackFormat, m_DownscaleFallback, m_IsAlphaChannelOptional, align
+            bw.Write(4);
+            bw.Write(false);
+            bw.Write(false);
+            WriteAligned(bw);
+            // Texture3D 2019.1+ header
+            bw.Write(0);      // m_ColorSpace = Linear
+            bw.Write(8);      // m_Format = GraphicsFormat.R8G8B8A8_UNorm -> RGBA32
+            bw.Write(2);      // m_Width
+            bw.Write(1);      // m_Height
+            bw.Write(2);      // m_Depth
+            bw.Write(1);      // m_MipCount
+            bw.Write((uint)voxels.Length); // m_DataSize
+            // GLTextureSettings (2017+)
+            bw.Write(1);      // m_FilterMode = Bilinear
+            bw.Write(1);      // m_Aniso
+            bw.Write(0f);     // m_MipBias
+            bw.Write(1);      // m_WrapU = Clamp
+            bw.Write(1);      // m_WrapV = Clamp
+            bw.Write(1);      // m_WrapW = Clamp
+            bw.Write(0);      // m_UsageMode (2020.2+)
+            bw.Write(true);   // m_IsReadable
+            WriteAligned(bw);
+            bw.Write(voxels.Length);
+            bw.Write(voxels);
+            WriteAligned(bw);
+            // Empty m_StreamData (2020+: Int64 offset, UInt32 size, string path)
+            bw.Write(0L);
+            bw.Write(0u);
+            WriteAlignedString(bw, string.Empty);
+            binary2022 = ms.ToArray();
+        }
+
+        var objReader = CreateObjectReader(sf2022, ClassIDType.Texture3D, 701, binary2022);
+        sf2022.reader = new FileReader("vol_2022.assets", new MemoryStream(binary2022));
+        var obj = AssetsManager.CreateObjectFromReader(objReader);
+        var tex3d = Assert.IsType<Texture3D>(obj);
+        Assert.False(tex3d.IsTruncated);
+        Assert.True(tex3d.IsFormatSupported);
+        Assert.Equal("ColorGradingLut3D", tex3d.m_Name);
+        Assert.Equal(0, tex3d.m_ColorSpace);
+        Assert.Equal(TextureFormat.RGBA32, tex3d.m_TextureFormat);
+        Assert.Equal(2, tex3d.m_Width);
+        Assert.Equal(1, tex3d.m_Height);
+        Assert.Equal(2, tex3d.m_Depth);
+        Assert.Equal(1, tex3d.m_MipCount);
+        Assert.Equal((uint)voxels.Length, tex3d.m_DataSize);
+        Assert.Equal(voxels.Length, tex3d.m_CompleteImageSize);
+        Assert.True(tex3d.m_IsReadable);
+        Assert.Equal(1, tex3d.m_TextureSettings.m_WrapMode);
+        Assert.Equal(1, tex3d.m_TextureSettings.m_WrapV);
+        Assert.Equal(1, tex3d.m_TextureSettings.m_WrapW);
+        Assert.Equal(voxels, tex3d.image_data.GetData());
+
+        // 2) TypeTree Texture3D with external m_StreamData
+        var tt = new TypeTree
+        {
+            m_Nodes =
+            [
+                Node(0, "Texture3D", "Base"),
+                Node(1, "string", "m_Name", 0x4000),
+                Node(1, "int", "m_ColorSpace"),
+                Node(1, "int", "m_Format"),
+                Node(1, "int", "m_Width"),
+                Node(1, "int", "m_Height"),
+                Node(1, "int", "m_Depth"),
+                Node(1, "int", "m_MipCount"),
+                Node(1, "unsigned int", "m_CompleteImageSize"),
+                Node(1, "GLTextureSettings", "m_TextureSettings"),
+                Node(2, "int", "m_FilterMode"),
+                Node(2, "int", "m_Aniso"),
+                Node(2, "float", "m_MipBias"),
+                Node(2, "int", "m_WrapU"),
+                Node(2, "int", "m_WrapV"),
+                Node(2, "int", "m_WrapW"),
+                Node(1, "bool", "m_IsReadable", 0x4000),
+                Node(1, "TypelessData", "image data"),
+                Node(2, "int", "size"),
+                Node(2, "UInt8", "data"),
+                Node(1, "StreamingInfo", "m_StreamData"),
+                Node(2, "UInt64", "offset"),
+                Node(2, "unsigned int", "size"),
+                Node(2, "string", "path", 0x4000)
+            ]
+        };
+        byte[] ttBytes;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            WriteAlignedString(bw, "StreamedFogVolume");
+            bw.Write(1);   // m_ColorSpace = sRGB
+            bw.Write(48);  // GraphicsFormat.R16G16B16A16_SFloat -> RGBAHalf
+            bw.Write(16);  // m_Width
+            bw.Write(16);  // m_Height
+            bw.Write(8);   // m_Depth
+            bw.Write(3);   // m_MipCount
+            bw.Write(65536u);
+            bw.Write(1); bw.Write(1); bw.Write(0f); bw.Write(0); bw.Write(1); bw.Write(2);
+            bw.Write(false); WriteAligned(bw);
+            bw.Write(0);   // inline image data size = 0
+            bw.Write(1024L);
+            bw.Write(65536u);
+            WriteAlignedString(bw, "archive:/CAB-vol/CAB-vol.resS");
+            ttBytes = ms.ToArray();
+        }
+
+        var streamed3d = new Texture3D(CreateObjectReader(sf2022, ClassIDType.Texture3D, 702, ttBytes, tt));
+        Assert.Equal("StreamedFogVolume", streamed3d.m_Name);
+        Assert.Equal(TextureFormat.RGBAHalf, streamed3d.m_TextureFormat);
+        Assert.Equal(16, streamed3d.m_Width);
+        Assert.Equal(16, streamed3d.m_Height);
+        Assert.Equal(8, streamed3d.m_Depth);
+        Assert.Equal(3, streamed3d.m_MipCount);
+        Assert.Equal(65536, streamed3d.m_CompleteImageSize);
+        Assert.Equal(0, streamed3d.m_TextureSettings.m_WrapMode);
+        Assert.Equal(1, streamed3d.m_TextureSettings.m_WrapV);
+        Assert.Equal(2, streamed3d.m_TextureSettings.m_WrapW);
+        Assert.NotNull(streamed3d.m_StreamData);
+        Assert.Equal(1024L, streamed3d.m_StreamData!.offset);
+        Assert.Equal(65536u, streamed3d.m_StreamData.size);
+        Assert.Equal("archive:/CAB-vol/CAB-vol.resS", streamed3d.m_StreamData.path);
+    }
+
+    [Fact]
+    public void Renderer_GetMaterialSlotForSubMesh_ResolvesStaticBatchSubsetIndicesAndUnbatchedSlots()
+    {
+        var mr = (MeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(MeshRenderer));
+
+        // 1) Unbatched: direct 1:1 subMesh -> slot
+        Assert.Equal(0, mr.GetMaterialSlotForSubMesh(0));
+        Assert.Equal(3, mr.GetMaterialSlotForSubMesh(3));
+        Assert.Equal(-1, mr.GetMaterialSlotForSubMesh(-1));
+
+        // 2) Legacy m_SubsetIndices (non-contiguous reordered submesh indices -> Array.IndexOf slot!)
+        mr.m_SubsetIndices = [5u, 2u, 9u];
+        Assert.Equal(0, mr.GetMaterialSlotForSubMesh(5));
+        Assert.Equal(1, mr.GetMaterialSlotForSubMesh(2));
+        Assert.Equal(2, mr.GetMaterialSlotForSubMesh(9));
+        Assert.Equal(-1, mr.GetMaterialSlotForSubMesh(0));
+        Assert.Equal(-1, mr.GetMaterialSlotForSubMesh(4));
+
+        // 3) Modern m_StaticBatchInfo (firstSubMesh=4, subMeshCount=2)
+        mr.m_SubsetIndices = null;
+        mr.m_StaticBatchInfo = (StaticBatchInfo)RuntimeHelpers.GetUninitializedObject(typeof(StaticBatchInfo));
+        mr.m_StaticBatchInfo.firstSubMesh = 4;
+        mr.m_StaticBatchInfo.subMeshCount = 2;
+        Assert.Equal(-1, mr.GetMaterialSlotForSubMesh(3));
+        Assert.Equal(0, mr.GetMaterialSlotForSubMesh(4));
+        Assert.Equal(1, mr.GetMaterialSlotForSubMesh(5));
+        Assert.Equal(-1, mr.GetMaterialSlotForSubMesh(6));
+    }
+
+    [Fact]
+    public void MaterialVariant_ChildUvScaleOffsetAndParentTexture_MergeCleanlyInPbrEagerAndStreamingPipelines()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-variants");
+        long nextId = 8000;
+
+        var tex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
+        tex.assetsFile = sf; tex.m_PathID = nextId++; tex.type = ClassIDType.Texture2D;
+        tex.m_Name = "BrickWall_Albedo"; tex.m_Width = 64; tex.m_Height = 64;
+        sf.AddObject(tex);
+
+        var parentMat = (Material)RuntimeHelpers.GetUninitializedObject(typeof(Material));
+        parentMat.assetsFile = sf; parentMat.m_PathID = nextId++; parentMat.type = ClassIDType.Material;
+        parentMat.m_Name = "BrickWall_Base";
+        parentMat.m_CustomRenderQueue = 2000;
+        parentMat.m_ValidKeywords = Array.Empty<string>();
+        parentMat.stringTagMap = Array.Empty<KeyValuePair<string, string>>();
+        parentMat.m_SavedProperties = new UnityPropertySheet
+        {
+            m_TexEnvs =
+            [
+                new KeyValuePair<string, UnityTexEnv>(
+                    "_BaseMap",
+                    new UnityTexEnv(new PPtr<Texture>(0, tex.m_PathID, sf), new AssetStudio.Vector2(1f, 1f), new AssetStudio.Vector2(0f, 0f)))
+            ],
+            m_Floats = Array.Empty<KeyValuePair<string, float>>(),
+            m_Ints = Array.Empty<KeyValuePair<string, int>>(),
+            m_Colors = [new KeyValuePair<string, Color>("_BaseColor", new Color(1f, 1f, 1f, 1f))]
+        };
+        sf.AddObject(parentMat);
+
+        // Child Material Variant overrides _BaseMap tiling/offset to (4, 6) / (0.25, 0.5) while inheriting texture (PPtr(0,0))!
+        var childMat = (Material)RuntimeHelpers.GetUninitializedObject(typeof(Material));
+        childMat.assetsFile = sf; childMat.m_PathID = nextId++; childMat.type = ClassIDType.Material;
+        childMat.m_Name = "BrickWall_TiledVariant";
+        childMat.m_Parent = new PPtr<Material>(0, parentMat.m_PathID, sf);
+        childMat.m_CustomRenderQueue = -1;
+        childMat.m_ValidKeywords = Array.Empty<string>();
+        childMat.stringTagMap = Array.Empty<KeyValuePair<string, string>>();
+        childMat.m_SavedProperties = new UnityPropertySheet
+        {
+            m_TexEnvs =
+            [
+                new KeyValuePair<string, UnityTexEnv>(
+                    "_BaseMap",
+                    new UnityTexEnv(new PPtr<Texture>(0, 0, sf), new AssetStudio.Vector2(4f, 6f), new AssetStudio.Vector2(0.25f, 0.5f)))
+            ],
+            m_Floats = Array.Empty<KeyValuePair<string, float>>(),
+            m_Ints = Array.Empty<KeyValuePair<string, int>>(),
+            m_Colors = Array.Empty<KeyValuePair<string, Color>>()
+        };
+        sf.AddObject(childMat);
+
+        // 1) MaterialPbrApproximationResolver preserves child ST + parent texture!
+        var pbr = MaterialPbrApproximationResolver.Resolve(childMat, "Universal Render Pipeline/Lit");
+        Assert.NotNull(pbr.BaseColorSlot);
+        Assert.Equal("_BaseMap", pbr.BaseColorSlot!.PropertyName);
+        Assert.Equal("BrickWall_Albedo", pbr.BaseColorSlot.TextureName);
+        Assert.Equal(4f, pbr.BaseColorScale.X, 4);
+        Assert.Equal(6f, pbr.BaseColorScale.Y, 4);
+        Assert.Equal(0.25f, pbr.BaseColorOffset.X, 4);
+        Assert.Equal(0.5f, pbr.BaseColorOffset.Y, 4);
+
+        // 2) Eager Scene3DSceneBuilder.BuildResolvedSurfaceFromMaterial preserves child ST + parent texture!
+        var eagerSurface = Scene3DSceneBuilder.BuildResolvedSurfaceFromMaterial(childMat, "Universal Render Pipeline/Lit");
+        Assert.Same(tex, eagerSurface.DirectTexture);
+        Assert.Equal(new System.Numerics.Vector4(4f, 6f, 0.25f, 0.5f), eagerSurface.UvScaleOffset);
+
+        // 3) Streaming Scene3DStreamingSceneAssembler merges child ST + parent texture!
+        var cube = CreateUnitCubeMesh(sf, nextId++, "VariantWallMesh");
+        var wallGo = CreateRenderedGo(sf, ref nextId, "VariantWall", cube, new AssetStudio.Vector3(0f, 0f, 0f), out var wallMr);
+        wallMr.m_Materials = [new PPtr<Material>(0, childMat.m_PathID, sf)];
+
+        var streamedSnap = Scene3DStreamingSceneAssembler.BuildLazySceneMetadataSnapshot(
+            am, descriptor: null, alreadyLoadedRoots: [wallGo], sceneTitle: "VariantScene",
+            entireScene: true, targetSubtreeGameObjectPathId: 0,
+            resolveDiskPathByFileName: _ => null, shouldPreserveMaterialTextureAlpha: (_, _) => false)!;
+        var wallItem = Assert.Single(streamedSnap.Items);
+        Assert.True(wallItem.TextureIndex >= 0);
+        Assert.StartsWith("CAB-variants#", streamedSnap.UniqueTextures[wallItem.TextureIndex].AssetUniqueId, StringComparison.Ordinal);
+        Assert.EndsWith($"#{tex.m_PathID}", streamedSnap.UniqueTextures[wallItem.TextureIndex].AssetUniqueId, StringComparison.Ordinal);
+        Assert.Equal(new System.Numerics.Vector4(4f, 6f, 0.25f, 0.5f), wallItem.UvScaleOffset);
+    }
+
+    [Fact]
+    public void FoliageHeuristics_DetectsLeafSlotsClipThresholdAndTreeShadersAsCutoutDoubleSided()
+    {
+        using var am = new AssetsManager();
+        var sf = CreateSyntheticSerializedFile(am, "CAB-foliage-mat");
+        var leafTex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
+        leafTex.assetsFile = sf; leafTex.m_PathID = 9501L; leafTex.type = ClassIDType.Texture2D;
+        leafTex.m_Name = "Oak_Leaves_Albedo";
+        sf.AddObject(leafTex);
+
+        // 1) _LeafTex slot + _ClipThreshold -> Mask + DoubleSided + PreserveAlpha
+        var leafMat = (Material)RuntimeHelpers.GetUninitializedObject(typeof(Material));
+        leafMat.assetsFile = sf; leafMat.m_PathID = 9502L; leafMat.type = ClassIDType.Material;
+        leafMat.m_Name = "Canopy_Mat";
+        leafMat.m_CustomRenderQueue = 2000;
+        leafMat.m_ValidKeywords = Array.Empty<string>();
+        leafMat.stringTagMap = Array.Empty<KeyValuePair<string, string>>();
+        leafMat.m_SavedProperties = new UnityPropertySheet
+        {
+            m_TexEnvs =
+            [
+                new KeyValuePair<string, UnityTexEnv>(
+                    "_LeafTex",
+                    new UnityTexEnv(new PPtr<Texture>(0, leafTex.m_PathID, sf), new AssetStudio.Vector2(1f, 1f), new AssetStudio.Vector2(0f, 0f)))
+            ],
+            m_Floats = [new KeyValuePair<string, float>("_ClipThreshold", 0.35f)],
+            m_Ints = Array.Empty<KeyValuePair<string, int>>(),
+            m_Colors = Array.Empty<KeyValuePair<string, Color>>()
+        };
+        sf.AddObject(leafMat);
+
+        var leafSurface = Scene3DSceneBuilder.BuildResolvedSurfaceFromMaterial(leafMat, "Shader Graphs/CustomSurface");
+        Assert.Same(leafTex, leafSurface.DirectTexture);
+        Assert.Equal((int)MaterialPbrAlphaMode.Mask, leafSurface.AlphaMode);
+        Assert.Equal(0.35f, leafSurface.AlphaCutoff, 3);
+        Assert.True(leafSurface.IsDoubleSided);
+        Assert.True(leafSurface.PreserveAlpha);
+        Assert.False(leafSurface.IsVertexColorMaterial);
+
+        // 2) Vegetation / Tree shader name with _Cutoff -> Mask + DoubleSided
+        var vegMat = (Material)RuntimeHelpers.GetUninitializedObject(typeof(Material));
+        vegMat.assetsFile = sf; vegMat.m_PathID = 9503L; vegMat.type = ClassIDType.Material;
+        vegMat.m_Name = "ForestGround_Mat";
+        vegMat.m_CustomRenderQueue = 2000;
+        vegMat.m_ValidKeywords = Array.Empty<string>();
+        vegMat.stringTagMap = Array.Empty<KeyValuePair<string, string>>();
+        vegMat.m_SavedProperties = new UnityPropertySheet
+        {
+            m_TexEnvs = Array.Empty<KeyValuePair<string, UnityTexEnv>>(),
+            m_Floats = [new KeyValuePair<string, float>("_Cutoff", 0.4f)],
+            m_Ints = Array.Empty<KeyValuePair<string, int>>(),
+            m_Colors = Array.Empty<KeyValuePair<string, Color>>()
+        };
+        sf.AddObject(vegMat);
+
+        var vegSurface = Scene3DSceneBuilder.BuildResolvedSurfaceFromMaterial(vegMat, "Shader Graphs/VegetationFoliage");
+        Assert.Equal((int)MaterialPbrAlphaMode.Mask, vegSurface.AlphaMode);
+        Assert.True(vegSurface.IsDoubleSided);
+        Assert.True(vegSurface.PreserveAlpha);
     }
 
     private static GameObject CreateGoWithTransform(

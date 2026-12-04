@@ -3013,6 +3013,8 @@ namespace AssetStudio
                     return new Texture2D(objectReader);
                 case ClassIDType.Texture2DArray:
                     return new Texture2DArray(objectReader);
+                case ClassIDType.Texture3D:
+                    return new Texture3D(objectReader);
                 case ClassIDType.Cubemap:
                     return new Cubemap(objectReader);
                 case ClassIDType.Transform:

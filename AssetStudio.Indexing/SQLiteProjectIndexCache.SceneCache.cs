@@ -40,6 +40,7 @@ namespace AssetStudio.Indexing
         public int TextureIndex { get; init; }
         public string AssetUniqueId { get; init; } = string.Empty;
         public bool PreserveAlpha { get; init; }
+        public bool IsNormalMap { get; init; }
     }
 
     public sealed class CachedScene3DInstanceEntry
@@ -86,6 +87,7 @@ namespace AssetStudio.Indexing
         public byte ReflectionProbeUsage { get; init; } = 1;
         public byte LightProbeUsage { get; init; } = 1;
         public uint RenderingLayerMask { get; init; } = 1;
+        public bool IsVertexColorMaterial { get; init; }
         public long GameObjectPathId { get; init; }
         public string SourceFileName { get; init; } = string.Empty;
     }
@@ -112,7 +114,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 7;
+        internal const int Scene3DLayoutCacheFormatVersion = 8;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -816,6 +818,7 @@ namespace AssetStudio.Indexing
                     var ut = snapshot.UniqueTextures[t];
                     bw.Write(ut.AssetUniqueId ?? string.Empty);
                     bw.Write(ut.PreserveAlpha);
+                    bw.Write(ut.IsNormalMap);
                 }
 
                 bw.Write(snapshot.Items.Count);
@@ -874,6 +877,7 @@ namespace AssetStudio.Indexing
                     bw.Write(item.ReflectionProbeUsage);
                     bw.Write(item.LightProbeUsage);
                     bw.Write(item.RenderingLayerMask);
+                    bw.Write(item.IsVertexColorMaterial);
                 }
 
                 var lights = snapshot.SceneLights ?? Array.Empty<Scene3DLightInfo>();
@@ -905,6 +909,10 @@ namespace AssetStudio.Indexing
                     bw.Write(InternFileName(l.SourceFileName));
                     bw.Write(l.LightPathId);
                     bw.Write(l.IsSun);
+                    bw.Write(l.BakingOutputLightmapType);
+                    bw.Write(l.MixedLightingMode);
+                    bw.Write(l.OcclusionMaskChannel);
+                    bw.Write(l.IsBaked);
                 }
 
                 // Environment (optional)
@@ -985,6 +993,8 @@ namespace AssetStudio.Indexing
                     bw.Write(rp.IsEnabled);
                     WriteAssetRef(bw, rp.BakedTexture, InternFileName);
                     WriteAssetRef(bw, rp.CustomBakedTexture, InternFileName);
+                    var q = rp.WorldToProbeRotationUnity;
+                    WriteVec4(bw, new System.Numerics.Vector4(q.X, q.Y, q.Z, q.W));
                 }
             }
 
@@ -1122,11 +1132,13 @@ namespace AssetStudio.Indexing
             {
                 string texAssetId = br.ReadString();
                 bool preserveAlpha = br.ReadBoolean();
+                bool isNormalMap = br.ReadBoolean();
                 uniqueTextures.Add(new CachedScene3DTextureEntry
                 {
                     TextureIndex = t,
                     AssetUniqueId = texAssetId,
-                    PreserveAlpha = preserveAlpha
+                    PreserveAlpha = preserveAlpha,
+                    IsNormalMap = isNormalMap
                 });
             }
 
@@ -1179,6 +1191,7 @@ namespace AssetStudio.Indexing
                 byte reflectionProbeUsage = br.ReadByte();
                 byte lightProbeUsage = br.ReadByte();
                 uint renderingLayerMask = br.ReadUInt32();
+                bool isVertexColorMaterial = br.ReadBoolean();
 
                 items.Add(new CachedScene3DInstanceEntry
                 {
@@ -1224,16 +1237,19 @@ namespace AssetStudio.Indexing
                     ReflectionProbeUsage = reflectionProbeUsage,
                     LightProbeUsage = lightProbeUsage,
                     RenderingLayerMask = renderingLayerMask,
+                    IsVertexColorMaterial = isVertexColorMaterial,
                     GameObjectPathId = goPathId,
                     SourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty
                 });
             }
 
             int lightCount = br.ReadInt32();
-            var sceneLights = lightCount > 0 && lightCount <= 4096
-                ? new List<Scene3DLightInfo>(lightCount)
-                : new List<Scene3DLightInfo>();
-            if (lightCount > 0 && lightCount <= 4096)
+            if (lightCount < 0 || lightCount > (br.BaseStream.Length - br.BaseStream.Position) / 100)
+            {
+                throw new InvalidDataException("Invalid scene light count.");
+            }
+            var sceneLights = new List<Scene3DLightInfo>(lightCount);
+            if (lightCount > 0)
             {
                 for (int i = 0; i < lightCount; i++)
                 {
@@ -1261,6 +1277,10 @@ namespace AssetStudio.Indexing
                     short lightSfIdx = br.ReadInt16();
                     long lightPathId = br.ReadInt64();
                     bool isSun = br.ReadBoolean();
+                    int bakingOutputLightmapType = br.ReadInt32();
+                    int mixedLightingMode = br.ReadInt32();
+                    int occlusionMaskChannel = br.ReadInt32();
+                    bool isBaked = br.ReadBoolean();
                     string lightSourceFile = (lightSfIdx >= 0 && lightSfIdx < fileNames.Length) ? fileNames[lightSfIdx] : string.Empty;
 
                     sceneLights.Add(new Scene3DLightInfo(
@@ -1287,7 +1307,11 @@ namespace AssetStudio.Indexing
                         RenderingLayerMask: lightRenderLayerMask,
                         SourceFileName: lightSourceFile,
                         LightPathId: lightPathId,
-                        IsSun: isSun));
+                        IsSun: isSun,
+                        BakingOutputLightmapType: bakingOutputLightmapType,
+                        MixedLightingMode: mixedLightingMode,
+                        OcclusionMaskChannel: occlusionMaskChannel,
+                        IsBaked: isBaked));
                 }
             }
 
@@ -1396,9 +1420,13 @@ namespace AssetStudio.Indexing
                     bool isEnabled = br.ReadBoolean();
                     var bakedTex = ReadAssetRef(br, fileNames);
                     var customBakedTex = ReadAssetRef(br, fileNames);
+                    var q = ReadVec4(br);
                     reflectionProbes.Add(new Scene3DReflectionProbeInfo(
                         probeName, worldPos, boxSize, boxOffset, intensity, blendDist,
-                        boxProj, importance, isHdr, mode, isEnabled, bakedTex, customBakedTex));
+                        boxProj, importance, isHdr, mode, isEnabled, bakedTex, customBakedTex)
+                    {
+                        WorldToProbeRotationUnity = new System.Numerics.Quaternion(q.X, q.Y, q.Z, q.W)
+                    });
                 }
             }
 

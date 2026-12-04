@@ -50,6 +50,35 @@ namespace AssetStudio
         public short m_SortingOrder;
         public int m_MaskInteraction;
 
+        public int GetMaterialSlotForSubMesh(int subMesh) =>
+            GetMaterialSlotForSubMesh(
+                subMesh,
+                m_StaticBatchInfo?.firstSubMesh ?? 0,
+                m_StaticBatchInfo?.subMeshCount ?? 0,
+                m_SubsetIndices);
+
+        public static int GetMaterialSlotForSubMesh(
+            int subMesh,
+            int staticBatchFirstSubMesh,
+            int staticBatchSubMeshCount,
+            uint[]? subsetIndices)
+        {
+            if (subMesh < 0) return -1;
+            if (staticBatchSubMeshCount > 0)
+            {
+                int slot = subMesh - staticBatchFirstSubMesh;
+                return (uint)slot < (uint)staticBatchSubMeshCount ? slot : -1;
+            }
+            return subsetIndices is { Length: > 0 } ? Array.IndexOf(subsetIndices, (uint)subMesh) : subMesh;
+        }
+
+        public Material? GetMaterialAtSlot(int slot)
+        {
+            return m_Materials != null && (uint)slot < (uint)m_Materials.Length
+                && m_Materials[slot] is { IsNull: false } reference && reference.TryGet(out var material)
+                ? material : null;
+        }
+
         protected Renderer(ObjectReader reader) : base(reader)
         {
             if (version[0] < 5) //5.0 down

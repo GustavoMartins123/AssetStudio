@@ -440,20 +440,67 @@ public partial class MainWindow
             : new List<ResolvedMeshSubMeshMaterial>();
     }
 
-    internal static byte[]? ConvertPreviewImageToRgbaBytes(
+    private TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(
+        string textureAssetId,
+        int maxDimension,
+        bool forceNormalMapUnpack) =>
+        ProjectLoadingService.TryLoadCachedTexturePreviewThumbnailByAssetId(
+            _sqliteCache,
+            GetCurrentCacheFolderPath(),
+            currentScanResult,
+            textureAssetId,
+            maxDimension,
+            TexturePreviewThumbnailAlgorithmVersion,
+            forceNormalMapUnpack);
+
+    private TexturePreviewImageResult? LoadTexturePreviewThumbnail(
+        Texture2D texture,
+        int maxDimension,
+        bool forceNormalMapUnpack) =>
+        ProjectLoadingService.LoadTexturePreviewThumbnail(
+            _sqliteCache,
+            GetCurrentCacheFolderPath(),
+            currentScanResult,
+            texture,
+            maxDimension,
+            TexturePreviewThumbnailAlgorithmVersion,
+            LimitPreviewImage,
+            forceNormalMapUnpack);
+
+    internal static byte[]? ConvertScene3DPreviewImageToRgbaBytes(
         TexturePreviewImageResult? previewImage,
         out int width,
         out int height,
         bool preserveAlpha = false)
     {
-        return ConvertPreviewBitmapToRgbaBytes(previewImage?.Image, out width, out height, preserveAlpha);
+        return ConvertPreviewBitmapToRgbaBytes(previewImage?.Image, out width, out height, preserveAlpha, preserveRawAlpha: true);
+    }
+
+    internal static byte[]? ConvertScene3DPreviewBitmapToRgbaBytes(
+        SkiaSharp.SKBitmap? image,
+        out int width,
+        out int height,
+        bool preserveAlpha = false)
+    {
+        return ConvertPreviewBitmapToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha: true);
+    }
+
+    internal static byte[]? ConvertPreviewImageToRgbaBytes(
+        TexturePreviewImageResult? previewImage,
+        out int width,
+        out int height,
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = false)
+    {
+        return ConvertPreviewBitmapToRgbaBytes(previewImage?.Image, out width, out height, preserveAlpha, preserveRawAlpha);
     }
 
     internal static byte[]? ConvertPreviewBitmapToRgbaBytes(
         SkiaSharp.SKBitmap? image,
         out int width,
         out int height,
-        bool preserveAlpha = false)
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = false)
     {
         width = 0;
         height = 0;
@@ -469,20 +516,23 @@ public partial class MainWindow
         ConvertBgraToPreviewRgbaInPlace(
             rgba,
             preserveAlpha,
-            unpremultiplyAlpha: image.AlphaType == SkiaSharp.SKAlphaType.Premul);
+            unpremultiplyAlpha: image.AlphaType == SkiaSharp.SKAlphaType.Premul,
+            preserveRawAlpha: preserveRawAlpha);
         return rgba;
     }
 
     internal static void ConvertBgraToPreviewRgbaInPlace(
         byte[] rgba,
         bool preserveAlpha,
-        bool unpremultiplyAlpha = false)
+        bool unpremultiplyAlpha = false,
+        bool preserveRawAlpha = false)
     {
         if (rgba == null || rgba.Length < 4)
         {
             return;
         }
 
+        bool keepAlpha = preserveAlpha || preserveRawAlpha;
         byte maxAlpha = 0;
         for (int p = 0; p + 3 < rgba.Length; p += 4)
         {
@@ -501,7 +551,7 @@ public partial class MainWindow
             rgba[p] = r;
             rgba[p + 1] = g;
             rgba[p + 2] = b;
-            if (preserveAlpha)
+            if (keepAlpha)
             {
                 if (a > maxAlpha)
                 {
@@ -514,7 +564,7 @@ public partial class MainWindow
             }
         }
 
-        if (preserveAlpha && maxAlpha == 0)
+        if (keepAlpha && maxAlpha == 0)
         {
             for (int p = 3; p < rgba.Length; p += 4)
             {

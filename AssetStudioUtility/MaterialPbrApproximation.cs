@@ -222,6 +222,11 @@ namespace AssetStudio
             "_MainColor"
         };
 
+        private const uint MainTexturePropertyFlag = 0x200u;
+        private const uint MainColorPropertyFlag = 0x400u;
+
+        public static IReadOnlyList<string> DefaultBaseTextureSlots => BaseColorTexSlotsDefault;
+
         private static readonly string[] BaseColorTexSlotsDefault =
         {
             "_BaseMap",
@@ -238,6 +243,12 @@ namespace AssetStudio
             "_MainTexture",
             "_BaseColorTex",
             "_AlbedoTex",
+            "_LeafTex",
+            "_LeavesMap",
+            "_LeavesTex",
+            "_FoliageTex",
+            "_FoliageMap",
+            "_BarkTex",
             "_Texture",
             "texture",
             "Texture",
@@ -245,6 +256,10 @@ namespace AssetStudio
             "_BaseEyeIrisMap",
             "_EyeIrisMap",
             "_IrisMap",
+            "_IrisTex",
+            "_EyeTex",
+            "_EyeMap",
+            "_BaseEyeWhiteMap",
             "_Layer0Albedo",
             "_Splat0"
         };
@@ -259,7 +274,13 @@ namespace AssetStudio
             "_AlbedoMap",
             "_Albedo",
             "_Diffuse",
-            "_DiffuseMap"
+            "_DiffuseMap",
+            "_LeafTex",
+            "_LeavesMap",
+            "_LeavesTex",
+            "_FoliageTex",
+            "_FoliageMap",
+            "_BarkTex"
         };
 
         private static readonly string[] BaseColorTexSlotsHdrpUnlit =
@@ -277,6 +298,8 @@ namespace AssetStudio
             "_NormalMap0",
             "_Normal",
             "_NormalTex",
+            "_normalTexture",
+            "_NORMAL_TEX",
             "_Bump",
             "Normal",
             "normal",
@@ -336,7 +359,7 @@ namespace AssetStudio
 
         private static readonly HashSet<string> NonDiffuseAuxiliarySlots = new(StringComparer.OrdinalIgnoreCase)
         {
-            "_BumpMap", "_NormalMap", "_NormalMap0", "_Normal", "_NormalTex", "_Bump", "Normal", "normal",
+            "_BumpMap", "_NormalMap", "_NormalMap0", "_Normal", "_NormalTex", "_normalTexture", "_NORMAL_TEX", "_Bump", "Normal", "normal",
             "_DetailNormalMap", "_DetailAlbedoMap", "_DetailMask", "_DetailMap", "_DetailMap0",
             "_MetallicGlossMap", "_MetallicMap", "_MetalnessMap", "_SpecGlossMap", "_SpecularColorMap",
             "_SpecularMap", "_SpecMap", "_RoughnessMap", "_SmoothnessMap", "_GlossMap", "_RoughnessTex",
@@ -351,12 +374,18 @@ namespace AssetStudio
             "_BaseEyePupilMapBackup", "_UVScrollTexture1", "_UVScrollTexture2", "_LUT", "_LutTex"
         };
 
+        internal static readonly HashSet<string> FoliageLeafTextureSlots = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "_LeafTex", "_LeavesMap", "_LeavesTex", "_FoliageTex", "_FoliageMap"
+        };
+
         private static readonly HashSet<string> SurfaceIndicatorPropertyNames = new(StringComparer.OrdinalIgnoreCase)
         {
             "_BaseColor", "_Color", "_UnlitColor", "_TintColor", "_MainColor", "_AlbedoColor", "_Albedo",
             "_DiffuseColor", "_BaseColor0", "_ShallowColor", "_DeepColor", "_WaterColor", "_SurfaceColor",
             "_BaseMap", "_MainTex", "_BaseColorMap", "_UnlitColorMap",
-            "_BaseColorMap0", "_AlbedoMap", "_Diffuse", "_DiffuseMap", "_BumpMap", "_NormalMap", "_Normal",
+            "_BaseColorMap0", "_AlbedoMap", "_Diffuse", "_DiffuseMap", "_LeafTex", "_LeavesMap", "_FoliageTex", "_FoliageMap", "_BarkTex",
+            "_BumpMap", "_NormalMap", "_NORMAL_TEX", "_Normal",
             "_MaskMap", "_MetallicGlossMap", "_MetallicMap", "_SpecGlossMap", "_RoughnessMap",
             "_Metallic", "_Smoothness", "_Glossiness", "_Roughness", "_EmissionColor", "_EmissiveColor",
             "_EmissiveColorLDR", "_EmissionMap", "_EmissiveColorMap", "_OcclusionMap", "_CoatMask",
@@ -617,9 +646,12 @@ namespace AssetStudio
                 };
             }
 
+            var shader = ResolveMaterialShader(material);
             var resolvedShaderName = !string.IsNullOrWhiteSpace(shaderName)
                 ? shaderName.Trim()
-                : ResolveShaderNameFromMaterial(material);
+                : (!string.IsNullOrWhiteSpace(shader?.m_ParsedForm?.m_Name)
+                    ? shader!.m_ParsedForm!.m_Name.Trim()
+                    : (shader?.m_Name ?? string.Empty).Trim());
 
             var colors = CollectEffectiveColors(material);
             var floats = CollectEffectiveFloatsAndInts(material);
@@ -642,7 +674,8 @@ namespace AssetStudio
                 isFromShaderDefaults: false,
                 declaredTexturePropertyCount: 0,
                 hasAnySurfaceDefaultProp: false,
-                shaderCullOff: shaderCullOff);
+                shaderCullOff: shaderCullOff,
+                mainTextureProperty: GetDeclaredMainTexture(shader));
         }
 
         /// <summary>
@@ -657,7 +690,8 @@ namespace AssetStudio
             Dictionary<string, UnityTexEnv> texEnvs,
             HashSet<string> keywords,
             Dictionary<string, string> tags,
-            int renderQueue)
+            int renderQueue,
+            string? mainTextureProperty = null)
         {
             return ResolveCore(
                 materialName: materialName ?? string.Empty,
@@ -671,7 +705,8 @@ namespace AssetStudio
                 renderQueue: renderQueue,
                 isFromShaderDefaults: false,
                 declaredTexturePropertyCount: 0,
-                hasAnySurfaceDefaultProp: false);
+                hasAnySurfaceDefaultProp: false,
+                mainTextureProperty: mainTextureProperty);
         }
 
         public static MaterialPbrSurface ResolveFromShaderDefaults(Shader? shader, string? shaderName = null)
@@ -731,7 +766,7 @@ namespace AssetStudio
                     continue;
                 }
 
-                bool hasMainColorOrTexFlag = (prop.m_Flags & (0x200u | 0x400u)) != 0;
+                bool hasMainColorOrTexFlag = (prop.m_Flags & (MainTexturePropertyFlag | MainColorPropertyFlag)) != 0;
                 if (SurfaceIndicatorPropertyNames.Contains(prop.m_Name) || hasMainColorOrTexFlag)
                 {
                     hasSurfaceProp = true;
@@ -827,7 +862,8 @@ namespace AssetStudio
             bool isFromShaderDefaults,
             int declaredTexturePropertyCount,
             bool hasAnySurfaceDefaultProp,
-            bool shaderCullOff = false)
+            bool shaderCullOff = false,
+            string? mainTextureProperty = null)
         {
             var (subFamily, subLabel) = ClassifySubFamily(shaderName, materialName);
             var shaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName);
@@ -894,12 +930,21 @@ namespace AssetStudio
                 baseColor = new SysVec4(0.18f, 0.48f, 0.62f, 0.65f);
             }
 
-            // Resolve Base Color Texture Slot
+            // Resolve Base Color Texture Slot: prioritize [MainTexture] (0x200) when declared and assigned,
+            // then known diffuse slots, then custom/ShaderGraph fallback scan.
             var baseTexOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
                 ? BaseColorTexSlotsHdrpUnlit
                 : (isHdrp ? BaseColorTexSlotsHdrp : BaseColorTexSlotsDefault);
 
-            var baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, baseTexOrder, MaskMapPackingKind.None, consumedSlotNames);
+            MaterialPbrTextureSlot? baseColorSlot = null;
+            if (!string.IsNullOrWhiteSpace(mainTextureProperty))
+            {
+                baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, new[] { mainTextureProperty }, MaskMapPackingKind.None, consumedSlotNames);
+            }
+            if (baseColorSlot == null)
+            {
+                baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, baseTexOrder, MaskMapPackingKind.None, consumedSlotNames);
+            }
             if (baseColorSlot == null && !isWaterMaterial)
             {
                 // Custom/ShaderGraph fallback: first assigned non-auxiliary texture slot
@@ -1308,12 +1353,13 @@ namespace AssetStudio
 
             // Resolve AlphaMode & AlphaCutoff
             float alphaCutoff = 0.5f;
-            if (TryGetFirstFloat(floats, out var parsedCutoff, "_Cutoff", "_AlphaCutoff", "_ClipThreshold"))
+            if (TryGetFirstFloat(floats, out var parsedCutoff, "_Cutoff", "_AlphaCutoff", "_ClipThreshold", "_AlphaClipThreshold"))
             {
                 alphaCutoff = Clamp01(parsedCutoff);
             }
 
-            MaterialPbrAlphaMode alphaMode = ResolveAlphaMode(floats, keywords, tags, renderQueue, baseColor.W, subFamily, isWaterMaterial);
+            bool hasFoliageLeafSlot = baseColorSlot != null && FoliageLeafTextureSlots.Contains(baseColorSlot.PropertyName);
+            MaterialPbrAlphaMode alphaMode = ResolveAlphaMode(floats, keywords, tags, renderQueue, baseColor.W, subFamily, isWaterMaterial, hasFoliageLeafSlot);
             if (alphaMode == MaterialPbrAlphaMode.Mask)
             {
                 preserved.Add("alphaClip");
@@ -1331,7 +1377,8 @@ namespace AssetStudio
                 || (floats.TryGetValue("_RenderFace", out var renderFaceVal) && renderFaceVal <= 0.5f)
                 || (floats.TryGetValue("_DoubleSidedEnable", out var dsVal) && dsVal >= 0.5f)
                 || keywords.Contains("_DOUBLESIDED_ON")
-                || subFamily == ShaderPreviewSubFamily.CustomFoliage;
+                || subFamily == ShaderPreviewSubFamily.CustomFoliage
+                || hasFoliageLeafSlot;
 
             if (isDoubleSided)
             {
@@ -1583,7 +1630,8 @@ namespace AssetStudio
             int renderQueue,
             float baseColorAlpha,
             ShaderPreviewSubFamily subFamily,
-            bool isWaterMaterial = false)
+            bool isWaterMaterial = false,
+            bool hasFoliageLeafSlot = false)
         {
             if (floats.TryGetValue("_Mode", out var stdMode))
             {
@@ -1594,9 +1642,13 @@ namespace AssetStudio
 
             bool hdrpTransparent = floats.TryGetValue("_SurfaceType", out var hdrpSurface) && hdrpSurface >= 0.5f;
             bool urpTransparent = floats.TryGetValue("_Surface", out var urpSurface) && urpSurface >= 0.5f;
+            bool hasClipThreshold = (floats.TryGetValue("_ClipThreshold", out var clipThresh) && float.IsFinite(clipThresh) && clipThresh > 0.001f && clipThresh < 0.999f)
+                || (floats.TryGetValue("_AlphaClipThreshold", out var alphaClipThresh) && float.IsFinite(alphaClipThresh) && alphaClipThresh > 0.001f && alphaClipThresh < 0.999f);
             bool alphaClip = (floats.TryGetValue("_AlphaClip", out var urpClip) && urpClip >= 0.5f)
                 || (floats.TryGetValue("_AlphaCutoffEnable", out var hdrpClip) && hdrpClip >= 0.5f)
-                || keywords.Contains("_ALPHATEST_ON");
+                || keywords.Contains("_ALPHATEST_ON")
+                || hasClipThreshold
+                || hasFoliageLeafSlot;
 
             if (hdrpTransparent || urpTransparent
                 || keywords.Contains("_SURFACE_TYPE_TRANSPARENT")
@@ -1892,7 +1944,33 @@ namespace AssetStudio
             return false;
         }
 
-        private static string ResolveShaderNameFromMaterial(Material mat)
+        public static string? GetDeclaredMainTexture(Material? material) =>
+            material == null ? null : GetDeclaredMainTexture(ResolveMaterialShader(material));
+
+        public static string? GetDeclaredMainTexture(Shader? shader)
+        {
+            var props = shader?.m_ParsedForm?.m_PropInfo?.m_Props;
+            if (props == null)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < props.Length; i++)
+            {
+                var p = props[i];
+                if (p != null
+                    && p.m_Type == SerializedPropertyType.Texture
+                    && (p.m_Flags & MainTexturePropertyFlag) != 0
+                    && !string.IsNullOrWhiteSpace(p.m_Name))
+                {
+                    return p.m_Name;
+                }
+            }
+
+            return null;
+        }
+
+        private static Shader? ResolveMaterialShader(Material mat)
         {
             var visited = new HashSet<Material>();
             Material? current = mat;
@@ -1901,9 +1979,7 @@ namespace AssetStudio
             {
                 if (TryGetPPtrSafe(current.m_Shader, out var shader) && shader != null)
                 {
-                    return !string.IsNullOrWhiteSpace(shader.m_ParsedForm?.m_Name)
-                        ? shader.m_ParsedForm!.m_Name.Trim()
-                        : (shader.m_Name ?? string.Empty).Trim();
+                    return shader;
                 }
 
                 if (TryGetPPtrSafe(current.m_Parent, out var parent))
@@ -1915,7 +1991,27 @@ namespace AssetStudio
                     break;
                 }
             }
-            return string.Empty;
+            return null;
+        }
+
+        public static UnityTexEnv MergeTexEnvWithAncestor(UnityTexEnv childEnv, UnityTexEnv ancestorEnv)
+        {
+            if (childEnv.m_Texture != null && !childEnv.m_Texture.IsNull)
+            {
+                return childEnv;
+            }
+
+            if (ancestorEnv.m_Texture == null || ancestorEnv.m_Texture.IsNull)
+            {
+                return childEnv;
+            }
+
+            bool childScaleValid = float.IsFinite(childEnv.m_Scale.X) && MathF.Abs(childEnv.m_Scale.X) > 1e-5f
+                && float.IsFinite(childEnv.m_Scale.Y) && MathF.Abs(childEnv.m_Scale.Y) > 1e-5f;
+            bool childOffsetValid = float.IsFinite(childEnv.m_Offset.X) && float.IsFinite(childEnv.m_Offset.Y);
+            var scale = childScaleValid ? childEnv.m_Scale : ancestorEnv.m_Scale;
+            var offset = childOffsetValid ? childEnv.m_Offset : ancestorEnv.m_Offset;
+            return new UnityTexEnv(ancestorEnv.m_Texture, scale, offset);
         }
 
         private static Dictionary<string, Color> CollectEffectiveColors(Material mat)
@@ -1985,7 +2081,7 @@ namespace AssetStudio
             return result;
         }
 
-        private static Dictionary<string, UnityTexEnv> CollectEffectiveTexEnvs(Material mat)
+        public static Dictionary<string, UnityTexEnv> CollectEffectiveTexEnvs(Material mat)
         {
             var result = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase);
             var visited = new HashSet<Material>();
@@ -2000,10 +2096,13 @@ namespace AssetStudio
                     {
                         if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
                         {
-                            if (!result.TryGetValue(kv.Key, out var existing)
-                                || (existing.m_Texture == null || existing.m_Texture.IsNull))
+                            if (!result.TryGetValue(kv.Key, out var existing))
                             {
                                 result[kv.Key] = kv.Value;
+                            }
+                            else if (existing.m_Texture == null || existing.m_Texture.IsNull)
+                            {
+                                result[kv.Key] = MergeTexEnvWithAncestor(existing, kv.Value);
                             }
                         }
                     }

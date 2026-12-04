@@ -28,11 +28,31 @@ namespace AssetStudio
 
     public sealed class LightBakingOutput
     {
+        public const int Mixed = 1;
+        public const int Baked = 2;
+        public const int Realtime = 4;
+        public const int Subtractive = 1;
+
         public int m_ProbeOcclusionLightIndex = -1;
         public int m_OcclusionMaskChannel = -1;
-        public int m_LightmapBakeType = 4;
+        public int m_LightmapBakeType = Realtime;
         public int m_MixedLightingMode = 2;
         public bool m_IsBaked;
+
+        public bool IsRealtimeContributor => !(m_IsBaked && m_LightmapBakeType == Baked);
+
+        public bool IsSubtractive => m_IsBaked && m_LightmapBakeType == Mixed && m_MixedLightingMode == Subtractive;
+
+        public System.Numerics.Vector4 OcclusionProbeChannels => m_LightmapBakeType == Mixed
+            ? m_OcclusionMaskChannel switch
+            {
+                0 => System.Numerics.Vector4.UnitX,
+                1 => System.Numerics.Vector4.UnitY,
+                2 => System.Numerics.Vector4.UnitZ,
+                3 => System.Numerics.Vector4.UnitW,
+                _ => System.Numerics.Vector4.Zero
+            }
+            : System.Numerics.Vector4.Zero;
     }
 
     public sealed class Light : Behaviour
@@ -52,7 +72,7 @@ namespace AssetStudio
         public int m_RenderMode;
         public uint m_CullingMask = uint.MaxValue;
         public uint m_RenderingLayerMask = 1;
-        public int m_Lightmapping = 4; // 1=Baked, 2=Mixed, 4=Realtime
+        public int m_Lightmapping = LightBakingOutput.Realtime; // 1=Mixed, 2=Baked, 4=Realtime
         public int m_LightShadowCasterMode;
         public Vector2 m_AreaSize = new Vector2(1f, 1f);
         public float m_BounceIntensity = 1f;

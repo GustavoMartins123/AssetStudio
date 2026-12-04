@@ -125,6 +125,7 @@ public static class Scene3DStreamingSceneAssembler
     private sealed class RawShaderData
     {
         public string Name = string.Empty;
+        public string? MainTextureProperty;
         public bool HasCutoutTag;
         public bool HasTransparentTag;
         public bool ForwardPassIsBlend;
@@ -836,7 +837,7 @@ public static class Scene3DStreamingSceneAssembler
             {
                 for (int pi = 0; pi < probes.Count; pi++)
                 {
-                    collectedProbes.Add(Scene3DSceneBuilder.ExtractReflectionProbeInfo(probes[pi], go.m_Name, world, effectiveActive, resolveAssetRef));
+                    collectedProbes.Add(Scene3DSceneBuilder.ExtractReflectionProbeInfo(probes[pi], go.m_Name, world, effectiveActive, resolveAssetRef, transform));
                 }
             }
 
@@ -1262,15 +1263,35 @@ public static class Scene3DStreamingSceneAssembler
         {
             var fk = raw.Floats[i].Key;
             if (string.IsNullOrWhiteSpace(fk)) continue;
-            if ((string.Equals(fk, "_AlphaTest", StringComparison.OrdinalIgnoreCase)
+            if (((string.Equals(fk, "_AlphaTest", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(fk, "_AlphaClip", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(fk, "_AlphaCutoffEnable", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(fk, "_UseAlphaClip", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(fk, "_EnableAlphaCutoff", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(fk, "_AlphaClipping", StringComparison.OrdinalIgnoreCase))
-                && raw.Floats[i].Value >= 0.5f)
+                    && raw.Floats[i].Value >= 0.5f)
+                || ((string.Equals(fk, "_ClipThreshold", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(fk, "_AlphaClipThreshold", StringComparison.OrdinalIgnoreCase))
+                    && float.IsFinite(raw.Floats[i].Value) && raw.Floats[i].Value > 0.001f && raw.Floats[i].Value < 0.999f))
             {
                 raw.HasCutoutFloat = true;
                 break;
+            }
+        }
+        if (!raw.HasCutoutFloat)
+        {
+            for (int i = 0; i < raw.Ints.Length; i++)
+            {
+                var ik = raw.Ints[i].Key;
+                if (string.IsNullOrWhiteSpace(ik)) continue;
+                if ((string.Equals(ik, "_AlphaTest", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(ik, "_AlphaClip", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(ik, "_AlphaCutoffEnable", StringComparison.OrdinalIgnoreCase))
+                    && raw.Ints[i].Value >= 1)
+                {
+                    raw.HasCutoutFloat = true;
+                    break;
+                }
             }
         }
 
@@ -1305,6 +1326,7 @@ public static class Scene3DStreamingSceneAssembler
     {
         var data = new RawShaderData
         {
+            MainTextureProperty = MaterialPbrApproximationResolver.GetDeclaredMainTexture(shader),
             Name = !string.IsNullOrWhiteSpace(shader.m_ParsedForm?.m_Name)
                 ? shader.m_ParsedForm!.m_Name.Trim()
                 : (shader.m_Name ?? string.Empty).Trim()
@@ -1386,6 +1408,7 @@ public static class Scene3DStreamingSceneAssembler
         var colors = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
         var floats = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
         var texEnvs = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase);
+        var mergedSlotInfo = new Dictionary<string, (string TextureAssetId, System.Numerics.Vector4 UvScaleOffset)>(StringComparer.OrdinalIgnoreCase);
         var keywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int renderQueue = 0;
@@ -1396,8 +1419,10 @@ public static class Scene3DStreamingSceneAssembler
         bool shaderHasCullOff = false;
         bool preserveAlphaHint = false;
         string resolvedShaderName = string.Empty;
+        string? mainTextureProperty = null;
 
-        // Child overrides parent (walk chain[0] -> chain[N-1] using TryAdd)
+        // Child overrides parent (walk chain[0] -> chain[N-1] using TryAdd, merging Material Variant
+        // child UV scale/offset with inherited non-null ancestor textures)
         for (int m = 0; m < chain.Count; m++)
         {
             var node = chain[m];
@@ -1415,6 +1440,7 @@ public static class Scene3DStreamingSceneAssembler
                 if (rawShaders.TryGetValue(node.ShaderRef, out var sh))
                 {
                     resolvedShaderName = sh.Name;
+                    mainTextureProperty ??= sh.MainTextureProperty;
                     if (sh.HasCutoutTag) shaderHasCutoutTag = true;
                     if (sh.HasTransparentTag) shaderHasTransparentTag = true;
                     if (sh.ForwardPassIsBlend) shaderForwardPassIsBlend = true;
@@ -1445,7 +1471,23 @@ public static class Scene3DStreamingSceneAssembler
             for (int i = 0; i < node.TexEnvs.Count; i++)
             {
                 var te = node.TexEnvs[i];
-                if (!string.IsNullOrWhiteSpace(te.SlotName)) texEnvs.TryAdd(te.SlotName, te.TexEnv);
+                if (string.IsNullOrWhiteSpace(te.SlotName)) continue;
+                if (!texEnvs.TryGetValue(te.SlotName, out var existingEnv))
+                {
+                    texEnvs[te.SlotName] = te.TexEnv;
+                    mergedSlotInfo[te.SlotName] = (te.TextureAssetId, te.UvScaleOffset);
+                }
+                else if (existingEnv.m_Texture == null || existingEnv.m_Texture.IsNull)
+                {
+                    var mergedEnv = MaterialPbrApproximationResolver.MergeTexEnvWithAncestor(existingEnv, te.TexEnv);
+                    texEnvs[te.SlotName] = mergedEnv;
+                    if (mergedSlotInfo.TryGetValue(te.SlotName, out var existingSlot)
+                        && string.IsNullOrWhiteSpace(existingSlot.TextureAssetId)
+                        && !string.IsNullOrWhiteSpace(te.TextureAssetId))
+                    {
+                        mergedSlotInfo[te.SlotName] = (te.TextureAssetId, Scene3DSceneBuilder.ExtractUvScaleOffset(mergedEnv));
+                    }
+                }
             }
             for (int i = 0; i < node.ValidKeywords.Length; i++)
             {
@@ -1465,7 +1507,8 @@ public static class Scene3DStreamingSceneAssembler
             texEnvs,
             keywords,
             tags,
-            renderQueue);
+            renderQueue,
+            mainTextureProperty);
 
         var alphaMode = Scene3DSceneBuilder.InferSceneAlphaMode(
             pbr,
@@ -1473,7 +1516,9 @@ public static class Scene3DStreamingSceneAssembler
             string.IsNullOrWhiteSpace(resolvedShaderName) ? pbr.ShaderName : resolvedShaderName,
             shaderHasCutoutTag: shaderHasCutoutTag,
             shaderHasTransparentTag: shaderHasTransparentTag,
-            shaderForwardPassIsBlend: shaderForwardPassIsBlend);
+            shaderForwardPassIsBlend: shaderForwardPassIsBlend,
+            floats: floats,
+            textureSlotNames: texEnvs.Keys);
 
         bool preserveAlpha = alphaMode != MaterialPbrAlphaMode.Opaque
             || preserveAlphaHint
@@ -1494,19 +1539,12 @@ public static class Scene3DStreamingSceneAssembler
 
         bool TryPickSlot(string slotName)
         {
-            for (int m = 0; m < chain.Count; m++)
+            if (mergedSlotInfo.TryGetValue(slotName, out var mergedSlot)
+                && !string.IsNullOrWhiteSpace(mergedSlot.TextureAssetId))
             {
-                var envs = chain[m].TexEnvs;
-                for (int i = 0; i < envs.Count; i++)
-                {
-                    if (string.Equals(envs[i].SlotName, slotName, StringComparison.OrdinalIgnoreCase)
-                        && !string.IsNullOrWhiteSpace(envs[i].TextureAssetId))
-                    {
-                        texAssetId = envs[i].TextureAssetId;
-                        uvScaleOffset = envs[i].UvScaleOffset;
-                        return true;
-                    }
-                }
+                texAssetId = mergedSlot.TextureAssetId;
+                uvScaleOffset = mergedSlot.UvScaleOffset;
+                return true;
             }
             return false;
         }
@@ -1540,9 +1578,10 @@ public static class Scene3DStreamingSceneAssembler
                     {
                         continue;
                     }
-                    texAssetId = envs[i].TextureAssetId;
-                    uvScaleOffset = envs[i].UvScaleOffset;
-                    break;
+                    if (TryPickSlot(envs[i].SlotName))
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -1656,7 +1695,8 @@ public static class Scene3DStreamingSceneAssembler
         var effectiveShaderName = string.IsNullOrWhiteSpace(resolvedShaderName) ? pbr.ShaderName : resolvedShaderName;
         bool isUnlit = pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit;
         bool isToon = !isUnlit && Scene3DSceneBuilder.InferIsToon(pbr, rootRaw.Name, effectiveShaderName);
-        bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(pbr, alphaMode, rootRaw.Name, effectiveShaderName, floats, shaderHasCullOff);
+        bool isDoubleSided = Scene3DSceneBuilder.InferIsDoubleSided(pbr, alphaMode, rootRaw.Name, effectiveShaderName, floats, shaderHasCullOff, texEnvs.Keys);
+        bool isVertexColorMaterial = Scene3DSceneBuilder.InferIsVertexColorMaterial(effectiveShaderName, floats, keywords);
         bool hasSecondaryMaps = !string.IsNullOrEmpty(normalTexAssetId)
             || !string.IsNullOrEmpty(maskTexAssetId)
             || !string.IsNullOrEmpty(emissionTexAssetId);
@@ -1699,7 +1739,8 @@ public static class Scene3DStreamingSceneAssembler
             ShaderName: effectiveShaderName ?? string.Empty,
             MaterialAssetId: rootRaw.UniqueId,
             MaterialSourceFileName: rootKey.FileName,
-            MaterialPathId: rootKey.PathId);
+            MaterialPathId: rootKey.PathId,
+            IsVertexColorMaterial: isVertexColorMaterial);
     }
 
     internal static Scene3DResolvedSurface? TryResolveSurfaceFromSqliteMaterialCache(
@@ -2236,7 +2277,7 @@ public static class Scene3DStreamingSceneAssembler
         var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
         var uniqueMeshKeyToIndex = new Dictionary<(AssetRefKey Ref, int FirstSub, int SubCount), int>();
         var uniqueTextures = new List<Scene3DTextureRef>(128);
-        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha), int>();
+        var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap), int>();
         var items = new List<Scene3DRenderItem>(pendingRenderers.Count + pendingPrimitiveColliders.Count + pendingMeshColliders.Count);
         var layerCounts = new int[32];
 
@@ -2248,10 +2289,10 @@ public static class Scene3DStreamingSceneAssembler
 
         int secondaryTextureCount = 0;
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha, bool isSecondary = false)
+        int InternTexture(string? assetUniqueId, bool preserveAlpha, bool isSecondary = false, bool isNormalMap = false)
         {
             if (string.IsNullOrWhiteSpace(assetUniqueId)) return -1;
-            var key = (assetUniqueId!, preserveAlpha);
+            var key = (assetUniqueId!, preserveAlpha, isNormalMap);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
                 if (isSecondary && secondaryTextureCount >= Scene3DSceneBuilder.MaxSecondarySceneTextures)
@@ -2259,7 +2300,7 @@ public static class Scene3DStreamingSceneAssembler
                     return -1;
                 }
                 texIdx = uniqueTextures.Count;
-                uniqueTextures.Add(new Scene3DTextureRef(texIdx, assetUniqueId!, preserveAlpha));
+                uniqueTextures.Add(new Scene3DTextureRef(texIdx, assetUniqueId!, preserveAlpha, isNormalMap));
                 textureKeyToIndex[key] = texIdx;
                 if (isSecondary)
                 {
@@ -2381,29 +2422,28 @@ public static class Scene3DStreamingSceneAssembler
                 AssetRefKey unresolvedMatRef = default;
                 if (rec.MaterialRefs.Length > 0)
                 {
-                    int matIdx = slice;
-                    if (matIdx < 0 || matIdx >= rec.MaterialRefs.Length)
+                    int matSlot = Renderer.GetMaterialSlotForSubMesh(
+                        subIdx,
+                        rec.StaticBatchFirstSubMesh,
+                        rec.StaticBatchSubMeshCount,
+                        rec.SubsetIndices);
+                    if (matSlot >= 0)
                     {
-                        if (rec.IsStaticBatched && rec.StaticBatchSubMeshCount > 0 && slice + rec.StaticBatchFirstSubMesh < rec.MaterialRefs.Length)
-                        {
-                            matIdx = slice + rec.StaticBatchFirstSubMesh;
-                        }
-                        else
-                        {
-                            matIdx = Math.Clamp(slice, 0, rec.MaterialRefs.Length - 1);
-                        }
-                    }
+                        int matIdx = matSlot < rec.MaterialRefs.Length
+                            ? matSlot
+                            : Math.Clamp(matSlot, 0, rec.MaterialRefs.Length - 1);
 
-                    var matRef = rec.MaterialRefs[matIdx];
-                    if (matRef.IsValid)
-                    {
-                        if (resolvedSurfaces.TryGetValue(matRef, out var foundSurface))
+                        var matRef = rec.MaterialRefs[matIdx];
+                        if (matRef.IsValid)
                         {
-                            surface = foundSurface;
-                        }
-                        else
-                        {
-                            unresolvedMatRef = matRef;
+                            if (resolvedSurfaces.TryGetValue(matRef, out var foundSurface))
+                            {
+                                surface = foundSurface;
+                            }
+                            else
+                            {
+                                unresolvedMatRef = matRef;
+                            }
                         }
                     }
                 }
@@ -2428,7 +2468,7 @@ public static class Scene3DStreamingSceneAssembler
 
                 bool itemActive = rec.EffectiveActive && !isAuxiliary;
                 int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, isSecondary: false);
-                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, isSecondary: true);
+                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, isSecondary: true, isNormalMap: true);
                 int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, isSecondary: true);
                 int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, isSecondary: true);
                 var tint = itemActive
@@ -2490,6 +2530,7 @@ public static class Scene3DStreamingSceneAssembler
                     ReflectionProbeUsage = rec.ReflectionProbeUsage,
                     LightProbeUsage = rec.LightProbeUsage,
                     RenderingLayerMask = rec.RenderingLayerMask,
+                    IsVertexColorMaterial = surface.IsVertexColorMaterial,
                     GameObjectPathId = rec.GameObjectPathId,
                     SourceFileName = rec.SourceFileName
                 });

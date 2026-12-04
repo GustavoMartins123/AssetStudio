@@ -979,7 +979,8 @@ namespace AssetStudio.Modding
             ProjectScanResult? currentScanResult,
             string textureAssetId,
             int maxDimension,
-            int algorithmVersion)
+            int algorithmVersion,
+            bool forceNormalMapUnpack = false)
         {
             if (sqliteCache == null
                 || string.IsNullOrWhiteSpace(textureAssetId)
@@ -993,12 +994,13 @@ namespace AssetStudio.Modding
             try
             {
                 var signature = sqliteCache.GetFolderSignature(currentScanResult);
+                var cacheKind = forceNormalMapUnpack ? "texture-normal-thumbnail-png" : "texture-thumbnail-png";
                 var parametersPrefix = "max=" + maxDimension.ToString(CultureInfo.InvariantCulture) + "|";
                 if (sqliteCache.TryLoadLatestPreviewCacheBytesByAssetId(
                     folderPath,
                     signature,
                     textureAssetId,
-                    "texture-thumbnail-png",
+                    cacheKind,
                     algorithmVersion,
                     parametersPrefix,
                     out var bytes,
@@ -1039,7 +1041,8 @@ namespace AssetStudio.Modding
             Texture2D texture,
             int maxDimension,
             int algorithmVersion,
-            PreviewImageLimiter limitPreviewImage)
+            PreviewImageLimiter limitPreviewImage,
+            bool forceNormalMapUnpack = false)
         {
             if (texture == null)
             {
@@ -1048,6 +1051,7 @@ namespace AssetStudio.Modding
 
             var sourceWidth = texture.m_Width;
             var sourceHeight = texture.m_Height;
+            var cacheKind = forceNormalMapUnpack ? "texture-normal-thumbnail-png" : "texture-thumbnail-png";
             var canUsePersistentCache = sqliteCache != null
                 && texture.assetsFile != null
                 && currentScanResult != null
@@ -1060,12 +1064,12 @@ namespace AssetStudio.Modding
                 {
                     var assetId = AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID);
                     var signature = sqliteCache!.GetFolderSignature(currentScanResult!);
-                    var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension);
+                    var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
                     if (sqliteCache.TryLoadPreviewCacheBytes(
                         folderPath,
                         signature,
                         assetId,
-                        "texture-thumbnail-png",
+                        cacheKind,
                         algorithmVersion,
                         parameters,
                         out var bytes,
@@ -1097,7 +1101,7 @@ namespace AssetStudio.Modding
                 }
             }
 
-            var image = texture.ConvertToImage(true);
+            var image = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: forceNormalMapUnpack);
             if (image == null)
             {
                 return null;
@@ -1112,7 +1116,7 @@ namespace AssetStudio.Modding
                 {
                     var assetId = AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID);
                     var signature = sqliteCache!.GetFolderSignature(currentScanResult!);
-                    var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension);
+                    var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
                     _ = Task.Run(() =>
                     {
                         try
@@ -1128,7 +1132,7 @@ namespace AssetStudio.Modding
                                     folderPath,
                                     signature,
                                     assetId,
-                                    "texture-thumbnail-png",
+                                    cacheKind,
                                     algorithmVersion,
                                     parameters,
                                     hash,
@@ -1157,9 +1161,12 @@ namespace AssetStudio.Modding
                 "bytes=" + mesh.byteSize.ToString(CultureInfo.InvariantCulture));
         }
 
-        public static string BuildTexturePreviewCacheParameters(Texture2D texture, int maxDimension)
+        public static string BuildTexturePreviewCacheParameters(Texture2D texture, int maxDimension) =>
+            BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack: false);
+
+        public static string BuildTexturePreviewCacheParameters(Texture2D texture, int maxDimension, bool forceNormalMapUnpack)
         {
-            return string.Join("|",
+            var baseParams = string.Join("|",
                 "max=" + maxDimension.ToString(CultureInfo.InvariantCulture),
                 "width=" + texture.m_Width.ToString(CultureInfo.InvariantCulture),
                 "height=" + texture.m_Height.ToString(CultureInfo.InvariantCulture),
@@ -1168,6 +1175,7 @@ namespace AssetStudio.Modding
                 "bytes=" + texture.byteSize.ToString(CultureInfo.InvariantCulture),
                 "streamSize=" + (texture.m_StreamData?.size ?? 0).ToString(CultureInfo.InvariantCulture),
                 "streamOffset=" + (texture.m_StreamData?.offset ?? 0).ToString(CultureInfo.InvariantCulture));
+            return forceNormalMapUnpack ? baseParams + "|normalUnpack=1" : baseParams;
         }
 
         public static string GetPreviewCacheRoot(string folderPath)

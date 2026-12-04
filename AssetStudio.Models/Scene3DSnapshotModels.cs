@@ -136,6 +136,8 @@ public sealed record Scene3DReflectionProbeInfo(
     Scene3DAssetRef BakedTexture,
     Scene3DAssetRef CustomBakedTexture)
 {
+    public System.Numerics.Quaternion WorldToProbeRotationUnity { get; init; } = System.Numerics.Quaternion.Identity;
+
     public Scene3DAssetRef EffectiveTexture =>
         Mode == 2 && CustomBakedTexture.IsValid
             ? CustomBakedTexture
@@ -161,13 +163,34 @@ public sealed record Scene3DLightInfo(
     int ShadowResolution = -1,
     bool UseColorTemperature = false,
     float ColorTemperature = 6570f,
-    int Lightmapping = 4,
+    int Lightmapping = LightBakingOutput.Realtime,
     float BounceIntensity = 1f,
     uint RenderingLayerMask = uint.MaxValue,
     string SourceFileName = "",
     long LightPathId = 0,
-    bool IsSun = false)
+    bool IsSun = false,
+    int BakingOutputLightmapType = LightBakingOutput.Realtime,
+    int MixedLightingMode = 2,
+    int OcclusionMaskChannel = -1,
+    bool IsBaked = false)
 {
+    public bool IsRealtimeContributor => IsEnabled && float.IsFinite(Intensity) && Intensity > 0f
+        && Kind is LightType.Directional or LightType.Spot or LightType.Point
+        && !(IsBaked && BakingOutputLightmapType == LightBakingOutput.Baked);
+
+    public bool IsSubtractive => IsBaked && BakingOutputLightmapType == LightBakingOutput.Mixed
+        && MixedLightingMode == LightBakingOutput.Subtractive;
+
+    public System.Numerics.Vector4 OcclusionProbeChannels => BakingOutputLightmapType == LightBakingOutput.Mixed
+        ? OcclusionMaskChannel switch
+        {
+            0 => System.Numerics.Vector4.UnitX,
+            1 => System.Numerics.Vector4.UnitY,
+            2 => System.Numerics.Vector4.UnitZ,
+            3 => System.Numerics.Vector4.UnitW,
+            _ => System.Numerics.Vector4.Zero
+        }
+        : System.Numerics.Vector4.Zero;
     public System.Numerics.Vector3 EffectiveDirectionRH
     {
         get
@@ -238,7 +261,8 @@ public sealed record Scene3DEffectiveLighting(
 public sealed record Scene3DTextureRef(
     int TextureIndex,
     string AssetUniqueId,
-    bool PreserveAlpha);
+    bool PreserveAlpha,
+    bool IsNormalMap = false);
 
 public sealed record Scene3DResolvedSurface(
     System.Numerics.Vector4 BaseColor,
@@ -267,7 +291,8 @@ public sealed record Scene3DResolvedSurface(
     long MaterialPathId = 0,
     Texture2D? DirectNormalTexture = null,
     Texture2D? DirectMaskTexture = null,
-    Texture2D? DirectEmissionTexture = null);
+    Texture2D? DirectEmissionTexture = null,
+    bool IsVertexColorMaterial = false);
 
 public sealed class Scene3DRenderItem
 {
@@ -319,6 +344,7 @@ public sealed class Scene3DRenderItem
     public byte ReflectionProbeUsage { get; init; } = 1;
     public byte LightProbeUsage { get; init; } = 1;
     public uint RenderingLayerMask { get; init; } = 1;
+    public bool IsVertexColorMaterial { get; init; }
     public bool IsShadowsOnly => CastShadows == Renderer.ShadowCastingModeShadowsOnly;
     public long GameObjectPathId { get; init; }
     public string SourceFileName { get; init; } = string.Empty;
@@ -587,22 +613,27 @@ public sealed class Scene3DOccluderMesh
 
         var src = mesh.m_Indices;
         var rhIndices = new List<int>(src.Count);
-        if (subMeshCount > 0 && mesh.m_SubMeshes != null && firstSubMesh < mesh.m_SubMeshes.Length)
+        bool usedSubMeshes = false;
+        if (mesh.m_SubMeshes is { Length: > 0 })
         {
+            int startSub = subMeshCount > 0 ? Math.Max(0, firstSubMesh) : 0;
+            int endSub = subMeshCount > 0
+                ? Math.Min(mesh.m_SubMeshes.Length, startSub + subMeshCount)
+                : mesh.m_SubMeshes.Length;
             int cursor = 0;
-            int endSub = Math.Min(mesh.m_SubMeshes.Length, firstSubMesh + subMeshCount);
             for (int s = 0; s < endSub; s++)
             {
                 int count = (int)mesh.m_SubMeshes[s].indexCount;
-                if (s >= firstSubMesh)
+                uint baseV = mesh.m_SubMeshes[s].baseVertex;
+                if (s >= startSub && count >= 3)
                 {
                     int limit = Math.Min(src.Count, cursor + count);
                     for (int i = cursor; i + 2 < limit; i += 3)
                     {
-                        uint i0 = src[i];
-                        uint i1 = src[i + 1];
-                        uint i2 = src[i + 2];
-                        if (i0 < (uint)vCount && i1 < (uint)vCount && i2 < (uint)vCount)
+                        ulong i0 = (ulong)src[i] + baseV;
+                        ulong i1 = (ulong)src[i + 1] + baseV;
+                        ulong i2 = (ulong)src[i + 2] + baseV;
+                        if (i0 < (ulong)vCount && i1 < (ulong)vCount && i2 < (ulong)vCount)
                         {
                             rhIndices.Add((int)i0);
                             rhIndices.Add((int)i2);
@@ -612,8 +643,9 @@ public sealed class Scene3DOccluderMesh
                 }
                 cursor += count;
             }
+            usedSubMeshes = subMeshCount > 0 || cursor > 0;
         }
-        else
+        if (!usedSubMeshes)
         {
             for (int i = 0; i + 2 < src.Count; i += 3)
             {
