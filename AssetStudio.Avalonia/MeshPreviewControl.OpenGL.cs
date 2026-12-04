@@ -841,9 +841,20 @@ void main()
 
                 if (vertexData != null || hasPendingScene3DUpload || isScene3DMode)
                 {
-                    if (isScene3DMode && sceneUniqueGpuMeshes == null && !hasPendingScene3DUpload && activeSceneSnapshot != null && activeSceneViewModel != null)
+                    if (isScene3DMode && !isScene3DStreamingLoad && sceneUniqueGpuMeshes == null && !hasPendingScene3DUpload && activeSceneSnapshot != null && activeSceneViewModel != null)
                     {
                         LoadFullScene3D(activeSceneSnapshot, activeSceneViewModel);
+                    }
+                    else if (isScene3DMode && isScene3DStreamingLoad && sceneUniqueGpuMeshes == null && !hasPendingScene3DMeshBatches && activeSceneSnapshot != null && !ShouldDeferOpenGlStreamingUploads())
+                    {
+                        lock (scene3DUploadLock)
+                        {
+                            scene3DGlMeshesDeferred = activeSceneSnapshot.UniqueMeshCount > 0;
+                            scene3DGlTexturesDeferred = activeSceneSnapshot.UniqueTextureCount > 0;
+                        }
+                        global::Avalonia.Threading.Dispatcher.UIThread.Post(
+                            RequestDeferredGlFallbackSyncIfNeeded,
+                            global::Avalonia.Threading.DispatcherPriority.Background);
                     }
                     RequestNextFrameRendering();
                 }

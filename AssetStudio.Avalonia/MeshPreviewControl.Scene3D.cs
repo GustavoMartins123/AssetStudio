@@ -545,6 +545,7 @@ void main()
 
         private readonly object scene3DUploadLock = new();
         private bool isScene3DMode;
+        private bool isScene3DStreamingLoad;
         private bool isUnifiedAssetPreviewMode;
         private float unifiedOrbitBaseRadius = 1f;
         private float unifiedOrbitNear = 0.01f;
@@ -658,9 +659,19 @@ void main()
         private System.Numerics.Vector3 sceneOrbitTarget = System.Numerics.Vector3.Zero;
 
         internal bool IsUnifiedSceneRendererActive => isScene3DMode || isUnifiedAssetPreviewMode;
+        internal bool IsScene3DStreamingLoadActive => isScene3DMode && isScene3DStreamingLoad;
         public bool IsUnifiedAssetPreviewActive => isUnifiedAssetPreviewMode;
         internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && (activeSceneViewModel?.IsFreeCameraEnabled ?? true);
         internal bool IsScene3DSuspendedByHiddenTab => scene3DSuspendedByHiddenTab;
+
+        internal bool ShouldRenderUnifiedScene3DPass() =>
+            IsUnifiedSceneRendererActive
+            && (activeSceneSnapshot != null
+                || sceneUniqueGpuMeshes != null
+                || hasPendingScene3DUpload
+                || hasPendingScene3DMeshBatches
+                || scene3DGlMeshesDeferred
+                || HasPendingScene3DShaderFrame);
 
         public Scene3DDisplayMode Scene3DDisplayMode => _scene3DDisplayMode;
         public bool Scene3DUseSceneLights => _scene3DUseSceneLights;
@@ -1042,7 +1053,10 @@ void main()
 
             if (e.Property == BoundsProperty || (e.Property == IsVisibleProperty && IsVisible))
             {
+                RefreshScene3DShaderCameraNow();
                 MarkSceneShaderDirty();
+                RequestNextFrameRendering();
+                SceneShaderLiveUpdateRequested?.Invoke();
             }
         }
 
@@ -1254,6 +1268,7 @@ void main()
             activeSceneViewModel = viewModel;
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
+            isScene3DStreamingLoad = false;
             scene3DSuspendedByHiddenTab = false;
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
@@ -1269,6 +1284,7 @@ void main()
 
             ApplySceneCameraFocus(snapshot, viewModel);
             SyncScene3DSettingsFromViewModel();
+            RefreshScene3DShaderCameraNow();
 
             int loadId = ++scene3DLoadCounter;
             ++meshLoadCounter;
@@ -1291,6 +1307,8 @@ void main()
             }
 
             MarkSceneShaderDirty();
+            RequestNextFrameRendering();
+            SceneShaderLiveUpdateRequested?.Invoke();
 
             // Prepare ONLY unique meshes (deduplicated ~100-1,200 instead of 6,000+ instances!) on background thread
             System.Threading.Tasks.Task.Run(() =>
@@ -1343,6 +1361,7 @@ void main()
             activeSceneViewModel = viewModel;
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
+            isScene3DStreamingLoad = true;
             scene3DSuspendedByHiddenTab = false;
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
@@ -1358,6 +1377,7 @@ void main()
 
             ApplySceneCameraFocus(snapshot, viewModel);
             SyncScene3DSettingsFromViewModel();
+            RefreshScene3DShaderCameraNow();
 
             int loadId = ++scene3DLoadCounter;
             ++meshLoadCounter;
@@ -1428,6 +1448,7 @@ void main()
 
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
+            SceneShaderLiveUpdateRequested?.Invoke();
             MeshGeometryLoaded?.Invoke(false);
         }
 
@@ -1447,6 +1468,7 @@ void main()
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = null;
             isScene3DMode = false;
+            isScene3DStreamingLoad = false;
             isUnifiedAssetPreviewMode = true;
             scene3DSuspendedByHiddenTab = false;
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
@@ -1885,6 +1907,7 @@ void main()
             StopSceneFlyTimer();
             DisableTransformGizmo();
             isScene3DMode = false;
+            isScene3DStreamingLoad = false;
             isUnifiedAssetPreviewMode = false;
             scene3DSuspendedByHiddenTab = false;
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
@@ -2690,7 +2713,7 @@ void main()
                 var item = items[i];
                 int meshIdx = item.MeshIndex;
                 bool hasGlMesh = gpuMeshes != null && (uint)meshIdx < (uint)meshCount && gpuMeshes[meshIdx] != null;
-                if (!hasGlMesh && !(unifiedPresented && scene3DGlMeshesDeferred && !item.IsCollider))
+                if (!hasGlMesh && !(unifiedPresented && !item.IsCollider))
                 {
                     continue;
                 }

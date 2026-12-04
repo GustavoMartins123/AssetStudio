@@ -28,8 +28,10 @@ public partial class MainWindow
     private CancellationTokenSource? _scene3DGlMeshFallbackSyncCts;
     private CancellationTokenSource? _scene3DGlTextureFallbackSyncCts;
     private int _scene3DActiveStreamCount;
+    private int _scene3DActiveMeshStreamCount;
 
     private bool IsScene3DAssetStreamingActive => Volatile.Read(ref _scene3DActiveStreamCount) > 0;
+    private bool IsScene3DMeshStreamingActive => Volatile.Read(ref _scene3DActiveMeshStreamCount) > 0;
 
     private void InitializeScene3DAndLive2DPreviewHooks()
     {
@@ -1097,26 +1099,35 @@ public partial class MainWindow
                 // Stage 1: Stream unique GPU meshes 1 bundle at a time using UnityFsBlockStream (zero bundle retention!)
                 if (streamMeshes && totalMeshes > 0)
                 {
-                    var meshStats = Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
-                        mainAssetsManager: assetsManager,
-                        snapshot: snapshot,
-                        resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
-                        onMeshBatch: batch => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch),
-                        getPendingUploadBytes: GLPreviewControl.GetPendingScene3DMeshUploadBytes,
-                        onProgress: (done, total) =>
-                        {
-                            streamedMeshCount = done;
-                            Dispatcher.UIThread.Post(() =>
+                    Interlocked.Increment(ref _scene3DActiveMeshStreamCount);
+                    try
+                    {
+                        var meshStats = Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
+                            mainAssetsManager: assetsManager,
+                            snapshot: snapshot,
+                            resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
+                            onMeshBatch: batch => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch),
+                            getPendingUploadBytes: () => GLPreviewControl.GetPendingScene3DMeshUploadBytes() + GetPendingScene3DShaderFastMeshUploadBytes(),
+                            onProgress: (done, total) =>
                             {
-                                if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
+                                streamedMeshCount = done;
+                                Dispatcher.UIThread.Post(() =>
                                 {
-                                    StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), meshes {done:N0}/{total:N0}...");
-                                }
-                            }, DispatcherPriority.Background);
-                        },
-                        cancellationToken: token);
+                                    if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
+                                    {
+                                        StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), meshes {done:N0}/{total:N0}...");
+                                    }
+                                }, DispatcherPriority.Background);
+                            },
+                            cancellationToken: token);
 
-                    streamedMeshCount = meshStats.StreamedMeshCount;
+                        streamedMeshCount = meshStats.StreamedMeshCount;
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _scene3DActiveMeshStreamCount);
+                        OnScene3DMeshStreamingCompleted(snapshot);
+                    }
                 }
 
                 // Stage 2: Stream unique textures (shared zero-retention streamer for Scene 3D & Asset List Mesh/ModelGroup)

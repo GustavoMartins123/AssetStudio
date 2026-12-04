@@ -370,6 +370,17 @@ void main()
         public bool IsScene3DRenderingPaused =>
             !isScene3DMode || scene3DSuspendedByHiddenTab || !IsVisible;
 
+        internal bool HasPendingScene3DShaderFrame
+        {
+            get
+            {
+                lock (scene3DUploadLock)
+                {
+                    return pendingScene3DShaderFrame != null;
+                }
+            }
+        }
+
         internal void MarkSceneShaderDirty()
         {
             Interlocked.Increment(ref sceneShaderDirtyVersion);

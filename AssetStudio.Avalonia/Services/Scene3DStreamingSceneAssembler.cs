@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Numerics;
@@ -34,9 +35,17 @@ public sealed record Scene3DMeshStreamStats(
 /// </summary>
 public static class Scene3DStreamingSceneAssembler
 {
+    public const int InitialMeshStreamBatchSize = 4;
+    public const int RampMeshStreamBatchSize = 8;
     public const int DefaultMeshStreamBatchSize = 24;
     public const long DefaultMeshStreamBatchBytes = 6L * 1024 * 1024; // 6 MiB per GL upload batch
     public const long DefaultMaxPendingMeshUploadBytes = 24L * 1024 * 1024; // 24 MiB staging cap
+    public const double MaxMeshStreamBatchDelayMs = 45.0;
+
+    internal static int ResolveAdaptiveMeshStreamBatchSize(int streamedSoFar) =>
+        streamedSoFar < 16
+            ? InitialMeshStreamBatchSize
+            : (streamedSoFar < 48 ? RampMeshStreamBatchSize : DefaultMeshStreamBatchSize);
 
     internal readonly record struct AssetRefKey(string FileName, long PathId)
     {
@@ -464,7 +473,8 @@ public static class Scene3DStreamingSceneAssembler
         Func<long>? getPendingUploadBytes = null,
         Action<int, int>? onProgress = null,
         long maxPendingUploadBytes = DefaultMaxPendingMeshUploadBytes,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<int, bool>? meshIndexFilter = null)
     {
         ArgumentNullException.ThrowIfNull(mainAssetsManager);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -480,6 +490,11 @@ public static class Scene3DStreamingSceneAssembler
         {
             var um = uniqueMeshes[i];
             if (um == null || um.ColliderGeometry != null || um.PreparedGeometry != null || um.MeshPathId == 0)
+            {
+                continue;
+            }
+
+            if (meshIndexFilter != null && !meshIndexFilter(um.MeshIndex))
             {
                 continue;
             }
@@ -510,6 +525,7 @@ public static class Scene3DStreamingSceneAssembler
 
         var pendingBatch = new List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>(DefaultMeshStreamBatchSize);
         long pendingBatchBytes = 0;
+        long lastFlushTimestamp = Stopwatch.GetTimestamp();
         int streamedCount = 0;
         int openedBundleCount = 0;
         int lazyBlockBundleCount = 0;
@@ -539,7 +555,12 @@ public static class Scene3DStreamingSceneAssembler
                 return;
             }
 
-            if (!force && pendingBatch.Count < DefaultMeshStreamBatchSize && pendingBatchBytes < DefaultMeshStreamBatchBytes)
+            int targetBatchSize = ResolveAdaptiveMeshStreamBatchSize(streamedCount - pendingBatch.Count);
+            double elapsedSinceLastFlushMs = (Stopwatch.GetTimestamp() - lastFlushTimestamp) * 1000.0 / Stopwatch.Frequency;
+            if (!force
+                && pendingBatch.Count < targetBatchSize
+                && pendingBatchBytes < DefaultMeshStreamBatchBytes
+                && elapsedSinceLastFlushMs < MaxMeshStreamBatchDelayMs)
             {
                 return;
             }
@@ -550,6 +571,7 @@ public static class Scene3DStreamingSceneAssembler
             var batchCopy = pendingBatch.ToArray();
             pendingBatch.Clear();
             pendingBatchBytes = 0;
+            lastFlushTimestamp = Stopwatch.GetTimestamp();
             onMeshBatch(batchCopy);
             onProgress?.Invoke(streamedCount, totalToStream);
         }
@@ -619,6 +641,7 @@ public static class Scene3DStreamingSceneAssembler
 
             lazyBlockReads += scope.LazyDecompressedBlockReadCount;
             lazyDecompressedBytes += scope.TotalLazyDecompressedBytes;
+            FlushBatch(force: false);
             // scope.Dispose() releases UnityFsBlockStream + pooled buffers + file handles right here!
         }
 

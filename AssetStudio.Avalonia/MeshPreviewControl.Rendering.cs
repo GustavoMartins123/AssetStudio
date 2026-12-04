@@ -572,7 +572,7 @@ namespace AssetStudio.Avalonia
                 }
                 TryCleanupPendingScene3DGpuResources();
                 var indices = indiceData;
-                bool hasScene3DGeometry = IsUnifiedSceneRendererActive && (sceneUniqueGpuMeshes != null || hasPendingScene3DUpload || hasPendingScene3DMeshBatches);
+                bool hasScene3DGeometry = ShouldRenderUnifiedScene3DPass();
                 bool hasMeshGeometry = vertexData != null && vertexData.Length > 0 && indices != null && indices.Length > 0;
                 bool hasSkeletonGeometry = isAvatarMode && (boneLinesVertexCount > 0 || jointPointsVertexCount > 0 || pendingSkeletonVertices != null);
                 if (!hasScene3DGeometry && !hasMeshGeometry && !hasSkeletonGeometry)

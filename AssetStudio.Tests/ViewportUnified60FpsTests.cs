@@ -1433,6 +1433,130 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void StreamingSceneWithZeroInlineMeshes_EntersUnifiedRenderPassAndInitializesCameraImmediately()
+    {
+        var uniqueMeshes = new List<Scene3DUniqueMesh>
+        {
+            new()
+            {
+                MeshIndex = 0,
+                MeshSourceFileName = "bundle_a.assets",
+                MeshPathId = 101,
+                LocalMin = new NVector3(-1f, -1f, -1f),
+                LocalMax = new NVector3(1f, 1f, 1f)
+            }
+        };
+        var items = new List<Scene3DRenderItem>
+        {
+            new()
+            {
+                Index = 0,
+                MeshIndex = 0,
+                Name = "HospitalWall",
+                SourceFileName = "scene_hospital.assets",
+                GameObjectPathId = 500,
+                IsActive = true,
+                WorldMatrix = NMatrix.Identity,
+                WorldMin = new NVector3(-1f, -1f, -1f),
+                WorldMax = new NVector3(1f, 1f, 1f)
+            }
+        };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "map_001_hospital",
+            BoundsMin = new NVector3(-20f, -5f, -20f),
+            BoundsMax = new NVector3(20f, 15f, 20f),
+            UniqueMeshes = uniqueMeshes,
+            Items = items
+        };
+
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => true);
+        vm.LoadSnapshot(snapshot);
+
+        var control = new MeshPreviewControl();
+        control.Arrange(new Rect(0, 0, 1280, 720));
+
+        int liveWakeups = 0;
+        control.SceneShaderLiveUpdateRequested += () => liveWakeups++;
+
+        control.LoadFullScene3DStreaming(snapshot, vm);
+
+        Assert.True(control.IsScene3DStreamingLoadActive);
+        Assert.True(control.ShouldDeferOpenGlStreamingUploads());
+        Assert.Null(typeof(MeshPreviewControl).GetField("sceneUniqueGpuMeshes", PrivateInstance)!.GetValue(control));
+        Assert.False((bool)typeof(MeshPreviewControl).GetField("hasPendingScene3DUpload", PrivateInstance)!.GetValue(control)!);
+        Assert.False((bool)typeof(MeshPreviewControl).GetField("hasPendingScene3DMeshBatches", PrivateInstance)!.GetValue(control)!);
+
+        // Even with 0 inline/collider meshes and deferred GL uploads, OnOpenGlRender MUST enter the Scene 3D pass
+        // so unified D3D11 frames present progressively instead of clearing to a solid blue-gray background.
+        Assert.True(control.ShouldRenderUnifiedScene3DPass());
+        Assert.True(liveWakeups >= 1);
+
+        // Camera snapshot MUST be initialized immediately on LoadFullScene3DStreaming so the D3D11 worker starts
+        // before the first streamed mesh batch arrives.
+        var initialRequest = control.CaptureScene3DShaderViewRequest();
+        Assert.NotNull(initialRequest);
+        Assert.Single(initialRequest!.Items);
+
+        // Streaming a mesh batch while GL uploads are deferred keeps ShouldRenderUnifiedScene3DPass() true.
+        var payload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv =
+            [
+                0f, 0f, 0f,  0f, 1f, 0f,  0f, 0f,
+                1f, 0f, 0f,  0f, 1f, 0f,  1f, 0f,
+                0f, 0f, 1f,  0f, 1f, 0f,  0f, 1f
+            ],
+            Indices = [0, 1, 2],
+            OccluderMesh = new Scene3DOccluderMesh([0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f], [0, 1, 2])
+        };
+        control.ApplyScene3DMeshBatch(snapshot, [(0, payload)]);
+        Assert.True(control.ShouldRenderUnifiedScene3DPass());
+
+        // Presenting a unified frame marks HasPendingScene3DShaderFrame and clears cleanly on ClearScene3DMode.
+        var frame = new Scene3DShaderFrame(
+            Width: 64,
+            Height: 64,
+            RgbaPixels: new byte[64 * 64 * 4],
+            Depth: Array.Empty<float>(),
+            RenderedItemIndices: new HashSet<int> { 0 },
+            IsUnifiedSceneFrame: true);
+        control.SetScene3DShaderFrame(frame);
+        Assert.True(control.HasPendingScene3DShaderFrame);
+        Assert.True(control.ShouldRenderUnifiedScene3DPass());
+
+        control.ClearScene3DMode();
+        Assert.False(control.IsScene3DStreamingLoadActive);
+        Assert.False(control.HasPendingScene3DShaderFrame);
+        Assert.False(control.ShouldRenderUnifiedScene3DPass());
+    }
+
+    [Fact]
+    public void StreamingMeshPrep_DefersDuplicateDiskReadsWhileStreamingAndRampsBatchSizes()
+    {
+        // While Stage 1 mesh streaming is actively feeding fast meshes, prep waves must not re-open bundles for None meshes.
+        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(
+            MainWindow.Scene3DShaderMeshTier.None,
+            itemHasReadyMaterialRequiringFullMesh: false,
+            isMeshStreamingActive: true));
+        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(
+            MainWindow.Scene3DShaderMeshTier.FastUploaded,
+            itemHasReadyMaterialRequiringFullMesh: true,
+            isMeshStreamingActive: true));
+        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(
+            MainWindow.Scene3DShaderMeshTier.None,
+            itemHasReadyMaterialRequiringFullMesh: false,
+            isMeshStreamingActive: false));
+
+        // Adaptive batch sizes flush early meshes rapidly (4 -> 8 -> 24) so progressive loading is immediately visible.
+        Assert.Equal(Scene3DStreamingSceneAssembler.InitialMeshStreamBatchSize, Scene3DStreamingSceneAssembler.ResolveAdaptiveMeshStreamBatchSize(0));
+        Assert.Equal(Scene3DStreamingSceneAssembler.InitialMeshStreamBatchSize, Scene3DStreamingSceneAssembler.ResolveAdaptiveMeshStreamBatchSize(12));
+        Assert.Equal(Scene3DStreamingSceneAssembler.RampMeshStreamBatchSize, Scene3DStreamingSceneAssembler.ResolveAdaptiveMeshStreamBatchSize(16));
+        Assert.Equal(Scene3DStreamingSceneAssembler.RampMeshStreamBatchSize, Scene3DStreamingSceneAssembler.ResolveAdaptiveMeshStreamBatchSize(40));
+        Assert.Equal(Scene3DStreamingSceneAssembler.DefaultMeshStreamBatchSize, Scene3DStreamingSceneAssembler.ResolveAdaptiveMeshStreamBatchSize(48));
+    }
+
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()
     {
         var verts = new[]
