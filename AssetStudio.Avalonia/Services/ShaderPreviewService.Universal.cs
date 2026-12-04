@@ -27,9 +27,8 @@ internal static partial class ShaderPreviewService
 
     private static readonly HashSet<string> SevereUnsupportedUniversalKeywordSet = new(StringComparer.Ordinal)
     {
-        "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
+        "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
         "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "UNITY_SINGLE_PASS_STEREO",
-        "PROBE_VOLUMES_L1", "PROBE_VOLUMES_L2",
         "DEBUG_DISPLAY", "EDITOR_VISUALIZATION"
     };
 
@@ -37,7 +36,7 @@ internal static partial class ShaderPreviewService
     {
         "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
         "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "UNITY_SINGLE_PASS_STEREO",
-        "_FORWARD_PLUS", "_CLUSTER_LIGHT_LOOP",
+        "_FORWARD_PLUS", "_CLUSTER_LIGHT_LOOP", "_ADDITIONAL_LIGHTS_VERTEX",
         "PROBE_VOLUMES_L1", "PROBE_VOLUMES_L2",
         "_LIGHT_LAYERS", "_DBUFFER_MRT1", "_DBUFFER_MRT2", "_DBUFFER_MRT3",
         "_LIGHT_COOKIES", "_WRITE_RENDERING_LAYERS",
@@ -48,7 +47,9 @@ internal static partial class ShaderPreviewService
         "DEBUG_DISPLAY", "EDITOR_VISUALIZATION",
         "FOG_LINEAR", "FOG_EXP", "FOG_EXP2", "LOD_FADE_CROSSFADE",
         "EVALUATE_SH_MIXED", "EVALUATE_SH_VERTEX", "_RENDER_PASS_ENABLED",
-        "_CASTING_PUNCTUAL_LIGHT_SHADOW"
+        "_CASTING_PUNCTUAL_LIGHT_SHADOW",
+        "REFLECTION_PROBE_ROTATION", "REFLECTION_PROBE_BLENDING", "REFLECTION_PROBE_BOX_PROJECTION",
+        "_REFLECTION_PROBE_BLENDING", "_REFLECTION_PROBE_BOX_PROJECTION", "_REFLECTION_PROBE_ATLAS"
     };
 
     internal static bool HasUniversalSubShader(Shader shader)
@@ -124,7 +125,11 @@ internal static partial class ShaderPreviewService
         var errors = new List<string>();
         foreach (var mode in UniversalColorModes)
         {
-            foreach (var definition in subShader.Passes.Where(pass => pass.Type == PassType.Normal && pass.HasDirect3D11 && IsMode(pass, mode)))
+            foreach (var definition in subShader.Passes.Where(pass =>
+                pass.Type == PassType.Normal && pass.HasDirect3D11 && IsMode(pass, mode)
+                && UrpRenderPipelineProvider.Instance.IsColorPass(reader, pass, subShader.Passes, BuiltInLightingPass.None, 1)
+                && !IsShaderPassDisabled(material, pass.Name)
+                && !IsShaderPassDisabled(material, pass.LightMode)))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 try
@@ -224,15 +229,22 @@ internal static partial class ShaderPreviewService
         ShaderPreviewPassDefinition pass,
         IReadOnlySet<string> materialKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
-        IReadOnlySet<string>? allowedRuntimeKeywords = null)
+        IReadOnlySet<string>? allowedRuntimeKeywords = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
     {
         var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords, allowedRuntimeKeywords);
         Exception? lastError = null;
+        LegacyShaderPreviewPass? firstCompiledFallback = null;
         foreach (var enabled in candidates)
         {
             try
             {
-                return reader.PreparePass(subShader, pass, enabled, values);
+                var prepared = reader.PreparePass(subShader, pass, enabled, values);
+                if (isPassCompatible == null || isPassCompatible(prepared))
+                {
+                    return prepared;
+                }
+                firstCompiledFallback ??= prepared;
             }
             catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
             {
@@ -242,15 +254,29 @@ internal static partial class ShaderPreviewService
 
         try
         {
-            return RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                reader, subShader, pass, materialKeywords, values, allowRelaxed: true, allowedRuntimeKeywords);
+            var relaxed = RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                reader, subShader, pass, materialKeywords, values, allowRelaxed: true, allowedRuntimeKeywords, isPassCompatible);
+            if (isPassCompatible == null || isPassCompatible(relaxed))
+            {
+                return relaxed;
+            }
+            firstCompiledFallback ??= relaxed;
         }
-        catch (Exception) when (lastError != null)
+        catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
         {
-            throw new NotSupportedException(
-                $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant. {lastError.Message}",
-                lastError);
+            lastError ??= ex;
         }
+
+        if (firstCompiledFallback != null)
+        {
+            return firstCompiledFallback;
+        }
+
+        throw new NotSupportedException(
+            lastError != null
+                ? $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant. {lastError.Message}"
+                : $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.",
+            lastError);
     }
 
     internal static IReadOnlySet<string> ChooseUniversalKeywords(
@@ -317,9 +343,12 @@ internal static partial class ShaderPreviewService
         var pairs = new List<(int Score, int Count, HashSet<string> Enabled)>();
         var seen = new HashSet<HashSet<string>>(setComparer);
 
-        // Fast path: match each ranked pixel variant against the best compatible ranked vertex variant.
+        // Match each ranked pixel variant against top compatible ranked vertex variants so multi-candidate retry
+        // can fall back cleanly if the best-scoring vertex variant fails compilation or scene compatibility.
+        const int maxVertexMatchesPerPixel = 4;
         foreach (var p in scoredPixel)
         {
+            int matchedVertexCount = 0;
             foreach (var v in scoredVertex)
             {
                 if (!AreSharedKeywordsEqual(v.Set, p.Set, sharedKnown))
@@ -334,8 +363,10 @@ internal static partial class ShaderPreviewService
                     pairs.Add((p.Score + v.Score, enabled.Count, enabled));
                 }
 
-                // First compatible vertex variant for this pixel variant already has the lowest vertex score.
-                break;
+                if (++matchedVertexCount >= maxVertexMatchesPerPixel)
+                {
+                    break;
+                }
             }
         }
 
@@ -399,7 +430,11 @@ internal static partial class ShaderPreviewService
             if (SevereUnsupportedUniversalKeywordSet.Contains(keyword) ||
                 RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains(keyword))
             {
-                score += 5000;
+                score += 50000;
+            }
+            else if (RenderPipelineKeywordMatcher.SoftInstancingOrProbeKeywords.Contains(keyword))
+            {
+                score += isAllowedRuntime ? 2 : 750;
             }
             else if (RenderPipelineKeywordMatcher.LightmapKeywords.Contains(keyword))
             {
@@ -445,41 +480,18 @@ internal static partial class ShaderPreviewService
             }
         }
 
-        bool cube = dimension == ShaderPreviewTextureDimension.Cube;
-        if (reader.TextureDefaults.TryGetValue(name, out string? declared) && dimension is ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Cube)
+        if (reader.TextureDefaults.TryGetValue(name, out string? declared))
         {
-            try
-            {
-                return CreateDeclaredTexture(name, declared, cube, linearColorSpace: true);
-            }
-            catch (NotSupportedException)
-            {
-            }
+            return CreateDeclaredTexture(name, declared, dimension, linearColorSpace: true, UrpRenderPipelineProvider.Instance, reversedZ);
+        }
+
+        if (UrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(name, dimension, PreviewAmbientLinear, reversedZ) is { } providerTexture)
+        {
+            return providerTexture;
         }
 
         if (dimension == ShaderPreviewTextureDimension.Texture2D)
         {
-            if (name.Equals("_ScreenSpaceShadowmapTexture", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("unity_ShadowMask", StringComparison.OrdinalIgnoreCase))
-            {
-                return CreateSolidTexture([255, 255, 255, 255], 1);
-            }
-
-            if (name is "unity_Lightmap" or "unity_DynamicLightmap")
-            {
-                return SoftUniformDefaults.CreateLinearSolid2D(PreviewAmbientLinear);
-            }
-
-            if (name is "unity_LightmapInd" or "unity_DynamicDirectionality")
-            {
-                return CreateSolidTexture([128, 128, 128, 128], 1);
-            }
-
-            if (name.Equals("urp_ReflProbes_Atlas", StringComparison.Ordinal))
-            {
-                return SoftUniformDefaults.CreateOctahedralReflectionAtlas(PreviewAmbientLinear, srgb: true);
-            }
-
             if (name.Contains("Shadowmap", StringComparison.OrdinalIgnoreCase))
             {
                 return CreateFarDepthTexture(reversedZ) with { Comparison = true };
@@ -524,8 +536,11 @@ internal static partial class ShaderPreviewService
     }
 
     private static NumericsVector4? ResolveUniversalVector(string name, ShaderPreviewScene scene, ShaderPreviewDraw draw,
-        ShaderPreviewLight light, NumericsMatrix4x4 view, int size, float time)
+        ShaderPreviewLight light, NumericsMatrix4x4 view, int width, int height, float time)
     {
+        int safeWidth = Math.Max(1, width);
+        int safeHeight = Math.Max(1, draw.Output?.Height ?? height);
+        int additionalCount = Math.Max(0, scene.Lights.Count - 1);
         return name switch
         {
             "_MainLightPosition" => new NumericsVector4(light.Direction, 0),
@@ -535,15 +550,25 @@ internal static partial class ShaderPreviewService
             "_LightDirection" or "_LightPosition" => new NumericsVector4(light.Direction, 0f),
             "_MainLightShadowParams" => NumericsVector4.Zero,
             "_AmbientOcclusionParam" => NumericsVector4.Zero,
-            "_FPParams0" or "_FPParams1" or "_FPParams2" => NumericsVector4.Zero,
-            "unity_LightData" => new NumericsVector4(0, 0, 1, 0),
-            "_AdditionalLightsCount" => NumericsVector4.Zero,
+            "_FPParams0" => additionalCount > 0 ? new NumericsVector4(0f, 0f, 0f, additionalCount) : NumericsVector4.Zero,
+            "_FPParams1" => additionalCount > 0 ? new NumericsVector4(0f, 0f, 1f, 0f) : NumericsVector4.Zero,
+            "_FPParams2" => additionalCount > 0 ? new NumericsVector4(1f, 1f, 0f, 0f) : NumericsVector4.Zero,
+            "unity_LightData" => new NumericsVector4(0, additionalCount, 1, 0),
+            "_AdditionalLightsCount" => new NumericsVector4(additionalCount, 0, 0, 0),
             "_GlossyEnvironmentColor" or "glossyEnvironmentColor" => new NumericsVector4(scene.AmbientLinear, 1),
             "_GlossyEnvironmentCubeMap_HDR" or "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR"
                 or "unity_Lightmap_HDR" or "unity_DynamicLightmap_HDR" => new NumericsVector4(1, 1, 0, 0),
+            "unity_SpecCube0_Rotation" or "unity_SpecCube1_Rotation" or "urp_ReflProbes_Rotation" => NumericsVector4.UnitW,
+            "urp_ReflProbes_Count" => NumericsVector4.Zero,
+            "_EnableProbeVolumes" => NumericsVector4.Zero,
+            "_PoolDim_CellInMeters" or "_IndicesDim_IndexChunkSize" => NumericsVector4.One,
+            "_Biases_CellInMinBrick_MinBrickSize" => new NumericsVector4(0f, 0f, 1f, 1f),
+            "_Weight_MinLoadedCell" => new NumericsVector4(0f, 1f, 1f, 1f),
+            "_MinCellPos_Noise" or "_LeakReductionParams" or "_MaxLoadedCell_FrameIndex" or "_SkyOcclusionParams" => NumericsVector4.Zero,
+            "_NormalizationClamp_Padding12" => new NumericsVector4(1f, 0f, 0f, 0f),
             "_TimeParameters" => new NumericsVector4(time, MathF.Sin(time), MathF.Cos(time), 0),
-            "_ScaledScreenParams" => new NumericsVector4(size, size, 1f + 1f / size, 1f + 1f / size),
-            "_ScreenSize" => new NumericsVector4(size, size, 1f / size, 1f / size),
+            "_ScaledScreenParams" => new NumericsVector4(safeWidth, safeHeight, 1f + 1f / safeWidth, 1f + 1f / safeHeight),
+            "_ScreenSize" => new NumericsVector4(safeWidth, safeHeight, 1f / safeWidth, 1f / safeHeight),
             "_ScreenCoordScaleBias" or "_ScaleBiasRt" or "_ScaleBias" => new NumericsVector4(1f, 1f, 0f, 0f),
             "_CameraDirection" => new NumericsVector4(-view.M13, -view.M23, -view.M33, 0f),
             "_RTHandleScale" => NumericsVector4.One,

@@ -352,7 +352,7 @@ internal static partial class ShaderPreviewService
             }
             foreach (var (name, slot) in material.m_SavedProperties.m_TexEnvs)
             {
-                textureSlots.Add(name, slot);
+                textureSlots[name] = slot;
             }
         }
         if (serialized)
@@ -499,29 +499,21 @@ internal static partial class ShaderPreviewService
             }
             bool isColorPass = WithReaderLock(owner, () =>
                 pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count));
-            if (!isColorPass)
+            if (!isColorPass
+                || IsShaderPassDisabled(material, definition.Name)
+                || IsShaderPassDisabled(material, definition.LightMode))
             {
                 continue;
             }
             bool additive = isBuiltInPipeline && IsMode(definition, "ForwardAdd");
             try
             {
-                IReadOnlySet<string> passKeywords = serialized && isBuiltInPipeline
+                IReadOnlySet<string> basePassKeywords = serialized && isBuiltInPipeline
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
-                IReadOnlySet<string>? allowedRuntimeKeywords = null;
-                if (sceneOptions != null && !forceLinearSkybox)
-                {
-                    var (scenePassKeywords, sceneAllowed) = WithReaderLock(owner, () =>
-                        BuildScene3DPassKeywords(owner, definition, pipelineProvider.Kind, passKeywords, values, sceneOptions));
-                    passKeywords = scenePassKeywords;
-                    allowedRuntimeKeywords = sceneAllowed;
-                }
-
-                var pass = WithReaderLock(owner, () => pipelineProvider.Kind == RenderPipelineKind.Urp
-                    ? PrepareUniversalPassBestMatch(owner, ownerSub, definition, passKeywords, values, allowedRuntimeKeywords)
-                    : RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                        owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching, allowedRuntimeKeywords));
+                var pass = PrepareColorPassWithFallback(
+                    owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
+                    forceLinearSkybox ? null : sceneOptions);
                 if (additive)
                 {
                     for (int i = 1; i < lights.Count; i++)
@@ -1014,7 +1006,8 @@ internal static partial class ShaderPreviewService
                         texture = ReadTexture(asset, dimension, linearColorSpace: linearColorSpace, cache: cache);
                     }
                 }
-                catch (Exception ex) when (sceneCameraTextures && pipelineProvider.AllowSoftUniformFallbacks && ex is NotSupportedException or InvalidDataException)
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException
+                    && (sceneCameraTextures || pipelineProvider.AllowSoftUniformFallbacks || !IsPrimaryColorTexture(name)))
                 {
                     Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
                 }
@@ -1030,21 +1023,7 @@ internal static partial class ShaderPreviewService
             }
             else if (reader.TextureDefaults.TryGetValue(name, out string? declared))
             {
-                if (!(image || cube))
-                {
-                    if (pipelineProvider.AllowSoftUniformFallbacks)
-                    {
-                        texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults);
-                    }
-                    else
-                    {
-                        throw new NotSupportedException($"No {dimension} default texture is available for '{name}'.");
-                    }
-                }
-                else
-                {
-                    texture = CreateDeclaredTexture(name, declared, cube, linearColorSpace);
-                }
+                texture = CreateDeclaredTexture(name, declared, dimension, linearColorSpace, pipelineProvider, useReversedZDefaults);
             }
             else if (pipelineProvider.TryProvideDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults) is { } pipelineTexture)
             {
@@ -1060,7 +1039,9 @@ internal static partial class ShaderPreviewService
                     ? ReadTexture(Resolve(material.assetsFile, aperture.m_Texture), dimension, linearColorSpace: false, cache: cache)
                     : ImageEffectPreview.CreateBokehAperture();
             }
-            else if (pipelineProvider.AllowSoftUniformFallbacks)
+            else if (pipelineProvider.AllowSoftUniformFallbacks
+                || sceneCameraTextures
+                || (hasBoundMaterialTexture && !IsPrimaryColorTexture(name)))
             {
                 texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults);
             }
@@ -1071,6 +1052,122 @@ internal static partial class ShaderPreviewService
             textures.Add(name, texture);
         }
     }
+
+    private static bool IsPrimaryColorTexture(string name) =>
+        name is "_MainTex" or "_BaseMap" or "_Albedo" or "_Diffuse";
+
+    private static bool IsSceneCompatiblePass(LegacyShaderPreviewPass pass) =>
+        pass.Geometry == null && pass.Hull == null && pass.Domain == null
+        && !pass.Keywords.Any(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains);
+
+    private static bool HasAnySceneRuntimeFeature(Scene3DShaderPrepareOptions options) =>
+        options.EnableShadows || options.EnableAdditionalLights || options.EnableLightmap
+        || options.EnableDirLightmap || options.EnableShadowmask || options.FogMode != 0;
+
+    private static readonly Scene3DShaderPrepareOptions MinimalScene3DOptions = new(
+        EnableShadows: false,
+        EnableAdditionalLights: false,
+        EnableLightmap: false,
+        EnableDirLightmap: false,
+        EnableShadowmask: false,
+        FogMode: 0);
+
+    private static LegacyShaderPreviewPass PrepareColorPassWithFallback(
+        ShaderPreviewReader owner,
+        ShaderPreviewSubShader ownerSub,
+        ShaderPreviewPassDefinition definition,
+        IRenderPipelineProvider pipelineProvider,
+        IReadOnlySet<string> basePassKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Scene3DShaderPrepareOptions? sceneOptions)
+    {
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = sceneOptions != null ? IsSceneCompatiblePass : null;
+        IReadOnlySet<string> primaryKeywords = basePassKeywords;
+        IReadOnlySet<string>? primaryAllowed = null;
+        if (sceneOptions != null)
+        {
+            var (scenePassKeywords, sceneAllowed) = WithReaderLock(owner, () =>
+                BuildScene3DPassKeywords(owner, definition, pipelineProvider.Kind, basePassKeywords, values, sceneOptions));
+            primaryKeywords = scenePassKeywords;
+            primaryAllowed = sceneAllowed;
+        }
+
+        LegacyShaderPreviewPass? firstCompiled = null;
+        Exception? firstError = null;
+        try
+        {
+            var prepared = PrepareSingleColorPass(owner, ownerSub, definition, pipelineProvider, primaryKeywords, values, primaryAllowed, isPassCompatible);
+            if (isPassCompatible == null || isPassCompatible(prepared))
+            {
+                return prepared;
+            }
+            firstCompiled = prepared;
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            firstError = ex;
+        }
+
+        // Graceful Scene 3D fallback: if the feature-rich Scene 3D variant failed compilation or scene compatibility,
+        // retry with minimal/base Scene 3D keywords (no shadows, lightmap, fog, or additional lights).
+        if (sceneOptions != null && HasAnySceneRuntimeFeature(sceneOptions))
+        {
+            try
+            {
+                var (minimalKeywords, minimalAllowed) = WithReaderLock(owner, () =>
+                    BuildScene3DPassKeywords(owner, definition, pipelineProvider.Kind, basePassKeywords, values, MinimalScene3DOptions));
+                var minimalPass = PrepareSingleColorPass(owner, ownerSub, definition, pipelineProvider, minimalKeywords, values, minimalAllowed, isPassCompatible);
+                if (isPassCompatible == null || isPassCompatible(minimalPass))
+                {
+                    return minimalPass;
+                }
+                firstCompiled ??= minimalPass;
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+            {
+                firstError ??= ex;
+            }
+        }
+
+        if (sceneOptions != null && pipelineProvider.Kind != RenderPipelineKind.Urp)
+        {
+            try
+            {
+                var basePass = WithReaderLock(owner, () => RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                    owner, ownerSub, definition, basePassKeywords, values, allowRelaxed: true, allowedRuntimeKeywords: null, isPassCompatible: isPassCompatible));
+                if (isPassCompatible == null || isPassCompatible(basePass))
+                {
+                    return basePass;
+                }
+                firstCompiled ??= basePass;
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+            {
+                firstError ??= ex;
+            }
+        }
+
+        if (firstCompiled != null)
+        {
+            return firstCompiled;
+        }
+
+        throw firstError ?? new NotSupportedException($"Pass '{definition.DisplayName}' has no compatible Direct3D 11 variant.");
+    }
+
+    private static LegacyShaderPreviewPass PrepareSingleColorPass(
+        ShaderPreviewReader owner,
+        ShaderPreviewSubShader ownerSub,
+        ShaderPreviewPassDefinition definition,
+        IRenderPipelineProvider pipelineProvider,
+        IReadOnlySet<string> passKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        IReadOnlySet<string>? allowedRuntimeKeywords,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible) =>
+        WithReaderLock(owner, () => pipelineProvider.Kind == RenderPipelineKind.Urp
+            ? PrepareUniversalPassBestMatch(owner, ownerSub, definition, passKeywords, values, allowedRuntimeKeywords, isPassCompatible)
+            : RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                owner, ownerSub, definition, passKeywords, values, pipelineProvider.AllowRelaxedKeywordMatching, allowedRuntimeKeywords, isPassCompatible));
 
     private static T WithReaderLock<T>(ShaderPreviewReader reader, Func<T> func)
     {
@@ -1210,7 +1307,12 @@ internal static partial class ShaderPreviewService
             keywords.Add("SHADOWS_OFF");
         }
 
-        // 2. Additional Lights (+ clean Forward+ fallback when non-Forward+ is stripped)
+        // 2. Additional Lights (+ clean Forward+ / vertex-lights fallback when non-Forward+ is stripped)
+        // On Built-in ForwardBase, LIGHTMAP_ON and VERTEXLIGHT_ON are mutually exclusive in Unity's multi_compile_fwdbase.
+        bool builtInLightmapActive = pipelineKind == RenderPipelineKind.BuiltIn
+            && options.EnableLightmap
+            && passDeclared.Contains("LIGHTMAP_ON");
+
         if (options.EnableAdditionalLights)
         {
             if (pipelineKind != RenderPipelineKind.BuiltIn)
@@ -1237,6 +1339,15 @@ internal static partial class ShaderPreviewService
                 {
                     keywords.Add("_CLUSTER_LIGHT_LOOP");
                 }
+                else if (passDeclared.Contains("_ADDITIONAL_LIGHTS_VERTEX"))
+                {
+                    keywords.Add("_ADDITIONAL_LIGHTS_VERTEX");
+                    allowed.Add("_ADDITIONAL_LIGHTS_VERTEX");
+                }
+            }
+            else if (builtInLightmapActive)
+            {
+                keywords.Remove("VERTEXLIGHT_ON");
             }
             else if (IsMode(pass, "ForwardBase") && passDeclared.Contains("VERTEXLIGHT_ON"))
             {
@@ -1247,6 +1358,7 @@ internal static partial class ShaderPreviewService
         else
         {
             keywords.Remove("_ADDITIONAL_LIGHTS");
+            keywords.Remove("_ADDITIONAL_LIGHTS_VERTEX");
             keywords.Remove("_FORWARD_PLUS");
             keywords.Remove("_CLUSTER_LIGHT_LOOP");
             keywords.Remove("VERTEXLIGHT_ON");
@@ -1261,6 +1373,10 @@ internal static partial class ShaderPreviewService
             {
                 keywords.Add("LIGHTMAP_ON");
                 allowed.Add("LIGHTMAP_ON");
+                if (pipelineKind == RenderPipelineKind.BuiltIn)
+                {
+                    keywords.Remove("VERTEXLIGHT_ON");
+                }
             }
             if (options.EnableDirLightmap && passDeclared.Contains("DIRLIGHTMAP_COMBINED"))
             {
@@ -1290,13 +1406,7 @@ internal static partial class ShaderPreviewService
         keywords.Remove("FOG_LINEAR");
         keywords.Remove("FOG_EXP");
         keywords.Remove("FOG_EXP2");
-        string? fogKeyword = options.FogMode switch
-        {
-            1 => "FOG_LINEAR",
-            2 => "FOG_EXP",
-            3 => "FOG_EXP2",
-            _ => null
-        };
+        string? fogKeyword = GetFogKeyword(options.FogMode);
         if (fogKeyword != null && passDeclared.Contains(fogKeyword))
         {
             keywords.Add(fogKeyword);
@@ -1305,6 +1415,14 @@ internal static partial class ShaderPreviewService
 
         return (keywords, allowed);
     }
+
+    private static string? GetFogKeyword(int fogMode) => fogMode switch
+    {
+        1 => "FOG_LINEAR",
+        2 => "FOG_EXP",
+        3 => "FOG_EXP2",
+        _ => null
+    };
 
     private static ShaderPreviewDraw? TryPrepareShadowCasterDraw(
         (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)[] passes,
@@ -1422,13 +1540,7 @@ internal static partial class ShaderPreviewService
                     addKeywords.Add("DIRECTIONAL");
                 }
 
-                string? fogKeyword = options.FogMode switch
-                {
-                    1 => "FOG_LINEAR",
-                    2 => "FOG_EXP",
-                    3 => "FOG_EXP2",
-                    _ => null
-                };
+                string? fogKeyword = GetFogKeyword(options.FogMode);
                 if (fogKeyword != null && passDeclared.Contains(fogKeyword))
                 {
                     addKeywords.Add(fogKeyword);
@@ -1603,25 +1715,60 @@ internal static partial class ShaderPreviewService
         }
     }
 
-    private static ShaderPreviewTexture CreateDeclaredTexture(string name, string declared, bool cube, bool linearColorSpace = false)
+    internal static ShaderPreviewTexture CreateDeclaredTexture(
+        string name,
+        string? declared,
+        ShaderPreviewTextureDimension dimension,
+        bool linearColorSpace = false,
+        IRenderPipelineProvider? pipelineProvider = null,
+        bool reversedZ = false)
     {
-        if (cube && declared.Equals("_Skybox", StringComparison.Ordinal))
+        bool cube = dimension == ShaderPreviewTextureDimension.Cube;
+        string normalized = (declared ?? string.Empty).Trim().ToLowerInvariant();
+        if (cube && normalized == "_skybox")
         {
             return CreateReflectionProbe(PreviewAmbientLinear, srgb: linearColorSpace);
         }
-        byte[] value = declared switch
+
+        byte[]? value = normalized switch
         {
             "" when cube => [128, 128, 128, 255],
             "white" or "" => [255, 255, 255, 255],
-            "gray" or "grey" => [128, 128, 128, 255],
             "black" => [0, 0, 0, 255],
+            "gray" or "grey" or "lineargray" or "lineargrey" or "mask" => [128, 128, 128, 255],
             "red" => [255, 0, 0, 255],
             "green" => [0, 255, 0, 255],
-            "bump" when !cube => [128, 128, 255, 255],
-            _ => throw new NotSupportedException($"Texture '{name}' has unsupported ShaderLab default '{declared}'.")
+            "blue" => [0, 0, 255, 255],
+            "bump" or "normal" when !cube => [128, 128, 255, 255],
+            _ => null
         };
-        return CreateSolidTexture(value, cube ? 6 : 1);
+
+        if (value == null)
+        {
+            if (pipelineProvider?.TryProvideDefaultTexture(name, dimension, PreviewAmbientLinear, reversedZ) is { } pipelineDefault)
+            {
+                return pipelineDefault;
+            }
+            // Unity's official ShaderLab fallback for unrecognized default texture names:
+            // neutral gray (0.5, 0.5, 0.5, 1) for 2D/3D/2DArray and neutral black for Cube.
+            value = cube ? [0, 0, 0, 255] : [128, 128, 128, 255];
+        }
+
+        return dimension switch
+        {
+            ShaderPreviewTextureDimension.Cube => CreateSolidTexture(value, 6),
+            ShaderPreviewTextureDimension.Texture2DArray => SoftUniformDefaults.CreateSolid2DArray(value, arraySize: 2),
+            ShaderPreviewTextureDimension.Texture3D => SoftUniformDefaults.CreateSolid3D(value),
+            _ => CreateSolidTexture(value, 1)
+        };
     }
+
+    private static ShaderPreviewTexture CreateDeclaredTexture(string name, string declared, bool cube, bool linearColorSpace = false) =>
+        CreateDeclaredTexture(
+            name,
+            declared,
+            cube ? ShaderPreviewTextureDimension.Cube : ShaderPreviewTextureDimension.Texture2D,
+            linearColorSpace);
 
     internal static ShaderPreviewTexture CreateClipMask()
     {
@@ -1659,7 +1806,11 @@ internal static partial class ShaderPreviewService
 
     internal static void ValidateTextureDimension(Texture asset, ShaderPreviewTextureDimension dimension)
     {
-        if ((asset, dimension) is not ((Texture2D, ShaderPreviewTextureDimension.Texture2D) or (Cubemap, ShaderPreviewTextureDimension.Cube)))
+        // Note: Texture3D extraction can be hooked here once the Texture3D asset class is available.
+        if ((asset, dimension) is not (
+            (Texture2D, ShaderPreviewTextureDimension.Texture2D)
+            or (Cubemap, ShaderPreviewTextureDimension.Cube)
+            or (Texture2DArray, ShaderPreviewTextureDimension.Texture2DArray)))
         {
             throw new NotSupportedException($"Texture '{asset.m_Name}' does not match the required {dimension} resource.");
         }
@@ -1667,13 +1818,19 @@ internal static partial class ShaderPreviewService
 
     internal static ShaderPreviewTexture ReadTextureUncached(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace, string? assetCacheKey)
     {
+        // Note: Texture3D upload can be dispatched here once the Texture3D asset class is available.
+        if (asset is Texture2DArray textureArray && dimension == ShaderPreviewTextureDimension.Texture2DArray)
+        {
+            return ReadTexture2DArrayUncached(textureArray, linearColorSpace, assetCacheKey);
+        }
+
         Texture2D texture = (asset, dimension) switch
         {
             (Texture2D image, ShaderPreviewTextureDimension.Texture2D) => image,
             (Cubemap cubemap, ShaderPreviewTextureDimension.Cube) => cubemap.Image,
             _ => throw new NotSupportedException($"Texture '{asset.m_Name}' does not match the required {dimension} resource.")
         };
-        GLTextureSettings settings = texture.m_TextureSettings;
+        GLTextureSettings? settings = texture.m_TextureSettings;
         int width = texture.m_Width;
         int height = texture.m_Height;
         int mips = texture.m_MipCount;
@@ -1685,11 +1842,7 @@ internal static partial class ShaderPreviewService
         {
             throw new InvalidDataException($"Invalid texture dimensions or mip data for '{texture.m_Name}'.");
         }
-        if (settings.m_FilterMode is < 0 or > 2 || settings.m_WrapMode is < 0 or > 3 ||
-            settings.m_Aniso is < 0 or > 16 || !float.IsFinite(settings.m_MipBias))
-        {
-            throw new NotSupportedException($"Unsupported sampling settings on texture '{texture.m_Name}'.");
-        }
+        var (filterMode, wrapMode, aniso, mipBias) = ClampTextureSettings(settings);
 
         bool isSwitch = texture.platform == BuildTarget.Switch;
         if (!isSwitch && TryMapDirectTextureFormat(texture.m_TextureFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out bool allowFallbackOnSizeMismatch))
@@ -1705,28 +1858,11 @@ internal static partial class ShaderPreviewService
             }
             else if (texture.m_TextureFormat == TextureFormat.RGB24)
             {
-                if (data.Length % 3 != 0)
-                {
-                    throw new InvalidDataException($"Invalid RGB24 data on '{texture.m_Name}'.");
-                }
-                var rgba = new byte[data.Length / 3 * 4];
-                for (int source = 0, destination = 0; source < data.Length; source += 3, destination += 4)
-                {
-                    data.AsSpan(source, 3).CopyTo(rgba.AsSpan(destination, 3));
-                    rgba[destination + 3] = 255;
-                }
-                data = rgba;
+                data = ConvertRgb24ToRgba32(data, texture.m_Name);
             }
             else if (texture.m_TextureFormat == TextureFormat.ARGB32)
             {
-                if (data.Length % 4 != 0)
-                {
-                    throw new InvalidDataException($"Invalid ARGB32 data on '{texture.m_Name}'.");
-                }
-                for (int i = 0; i < data.Length; i += 4)
-                {
-                    (data[i], data[i + 1], data[i + 2], data[i + 3]) = (data[i + 1], data[i + 2], data[i + 3], data[i]);
-                }
+                ConvertArgb32ToRgba32InPlace(data, texture.m_Name);
             }
 
             if (!allowFallbackOnSizeMismatch || data.Length == ComputeExpectedTextureBytes(width, height, mips, faces, bytesPerBlock, blockCompressed))
@@ -1735,14 +1871,202 @@ internal static partial class ShaderPreviewService
                     PreviewTextureFormat.Bc1Unorm or PreviewTextureFormat.Bc3Unorm or PreviewTextureFormat.Bc7Unorm or
                     PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
                 return new ShaderPreviewTexture(width, height, mips, format, bytesPerBlock, blockCompressed, data,
-                    settings.m_FilterMode, settings.m_WrapMode, settings.m_Aniso, settings.m_MipBias, faces, Dimension: dimension, Srgb: srgb)
+                    filterMode, wrapMode, aniso, mipBias, faces, Dimension: dimension, Srgb: srgb)
                 {
                     AssetCacheKey = assetCacheKey
                 };
             }
         }
 
-        return DecodeFallbackTextureToRgba8(texture, width, height, faces, dimension, settings, linearColorSpace, assetCacheKey);
+        return DecodeFallbackTextureToRgba8(texture, width, height, faces, dimension, filterMode, wrapMode, aniso, mipBias, linearColorSpace, assetCacheKey);
+    }
+
+    private static (int FilterMode, int WrapMode, int Aniso, float MipBias) ClampTextureSettings(GLTextureSettings? settings)
+    {
+        if (settings == null)
+        {
+            return (1, 0, 1, 0f);
+        }
+        int filterMode = Math.Clamp(settings.m_FilterMode, 0, 2);
+        int wrapMode = Math.Clamp(settings.m_WrapMode, 0, 3);
+        int aniso = Math.Clamp(settings.m_Aniso, 0, 16);
+        float mipBias = float.IsFinite(settings.m_MipBias) ? Math.Clamp(settings.m_MipBias, -16f, 16f) : 0f;
+        return (filterMode, wrapMode, aniso, mipBias);
+    }
+
+    private static byte[] ConvertRgb24ToRgba32(byte[] data, string name)
+    {
+        if (data.Length % 3 != 0)
+        {
+            throw new InvalidDataException($"Invalid RGB24 data on '{name}'.");
+        }
+        var rgba = new byte[data.Length / 3 * 4];
+        for (int source = 0, destination = 0; source < data.Length; source += 3, destination += 4)
+        {
+            data.AsSpan(source, 3).CopyTo(rgba.AsSpan(destination, 3));
+            rgba[destination + 3] = 255;
+        }
+        return rgba;
+    }
+
+    private static void ConvertArgb32ToRgba32InPlace(byte[] data, string name)
+    {
+        if (data.Length % 4 != 0)
+        {
+            throw new InvalidDataException($"Invalid ARGB32 data on '{name}'.");
+        }
+        for (int i = 0; i < data.Length; i += 4)
+        {
+            (data[i], data[i + 1], data[i + 2], data[i + 3]) = (data[i + 1], data[i + 2], data[i + 3], data[i]);
+        }
+    }
+
+    private static ShaderPreviewTexture ReadTexture2DArrayUncached(
+        Texture2DArray array,
+        bool linearColorSpace,
+        string? assetCacheKey)
+    {
+        int width = array.m_Width;
+        int height = array.m_Height;
+        int slices = array.m_Depth;
+        int mips = array.m_MipCount > 0 ? array.m_MipCount : 1;
+        int maxMips = width > 0 && height > 0 ? 1 + BitOperations.Log2((uint)Math.Max(width, height)) : 0;
+
+        ResourceReader? dataReader = array.image_data;
+        if ((dataReader == null || dataReader.Size <= 0)
+            && array.m_StreamData is { size: > 0 } stream
+            && !string.IsNullOrEmpty(stream.path)
+            && array.assetsFile != null)
+        {
+            dataReader = new ResourceReader(stream.path, array.assetsFile, stream.offset, stream.size);
+        }
+
+        if (width is <= 0 or > 16384 || height is <= 0 or > 16384 ||
+            slices is <= 0 or > 2048 || mips < 1 || mips > maxMips ||
+            dataReader == null || dataReader.Size is <= 0 or > 256 * 1024 * 1024)
+        {
+            throw new InvalidDataException($"Invalid Texture2DArray dimensions or mip data for '{array.m_Name}'.");
+        }
+
+        TextureFormat unityFormat = array.m_TextureFormat;
+        if (unityFormat == default && array.m_Format != 0 &&
+            Texture2DArray.TryMapGraphicsFormatToTextureFormat(array.m_Format, out var mappedFormat))
+        {
+            unityFormat = mappedFormat;
+        }
+        if (unityFormat == default)
+        {
+            throw new NotSupportedException($"Unsupported Texture2DArray format ({array.m_Format}) on '{array.m_Name}'.");
+        }
+
+        var (filterMode, wrapMode, aniso, mipBias) = ClampTextureSettings(array.m_TextureSettings);
+        bool isSwitch = array.platform == BuildTarget.Switch;
+
+        if (!isSwitch
+            && unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched)
+            && TryMapDirectTextureFormat(unityFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out _))
+        {
+            byte[] data = dataReader.GetData();
+            if (unityFormat == TextureFormat.RGB24)
+            {
+                data = ConvertRgb24ToRgba32(data, array.m_Name);
+            }
+            else if (unityFormat == TextureFormat.ARGB32)
+            {
+                ConvertArgb32ToRgba32InPlace(data, array.m_Name);
+            }
+
+            long expectedTotal = ComputeExpectedTextureBytes(width, height, mips, slices, bytesPerBlock, blockCompressed);
+            long expectedMip0Total = ComputeExpectedTextureBytes(width, height, 1, slices, bytesPerBlock, blockCompressed);
+            int effectiveMips = mips;
+            byte[]? uploadBytes = null;
+
+            if (data.Length == expectedTotal)
+            {
+                uploadBytes = data;
+            }
+            else if (mips > 1 && data.Length == expectedMip0Total)
+            {
+                effectiveMips = 1;
+                uploadBytes = data;
+            }
+            else if (data.Length > expectedTotal && data.Length % slices == 0)
+            {
+                long sliceStride = data.Length / slices;
+                long expectedPerSlice = expectedTotal / slices;
+                if (sliceStride >= expectedPerSlice && expectedTotal <= int.MaxValue)
+                {
+                    uploadBytes = new byte[(int)expectedTotal];
+                    for (int s = 0; s < slices; s++)
+                    {
+                        Buffer.BlockCopy(data, (int)(s * sliceStride), uploadBytes, (int)(s * expectedPerSlice), (int)expectedPerSlice);
+                    }
+                }
+            }
+
+            if (uploadBytes != null)
+            {
+                bool srgb = linearColorSpace && array.m_ColorSpace == 1 && format is
+                    PreviewTextureFormat.Bc1Unorm or PreviewTextureFormat.Bc3Unorm or PreviewTextureFormat.Bc7Unorm or
+                    PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
+                return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, uploadBytes,
+                    filterMode, wrapMode, aniso, mipBias, ArraySize: slices, Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: srgb)
+                {
+                    AssetCacheKey = assetCacheKey
+                };
+            }
+        }
+
+        // Fallback CPU decode per slice via Texture2DConverter -> tightly packed RGBA8 Texture2DArray (mip 0).
+        long sliceRgbaBytesLong = (long)width * height * 4;
+        long totalRgbaBytesLong = sliceRgbaBytesLong * slices;
+        if (sliceRgbaBytesLong <= 0 || totalRgbaBytesLong > 256L * 1024 * 1024)
+        {
+            throw new InvalidDataException($"Decoded Texture2DArray '{array.m_Name}' exceeds the preview texture size limit.");
+        }
+
+        byte[] raw = dataReader.GetData();
+        if (raw.Length < slices || raw.Length % slices != 0)
+        {
+            throw new InvalidDataException($"Invalid {slices}-slice Texture2DArray layout on '{array.m_Name}' ({unityFormat}).");
+        }
+
+        int sliceRgbaBytes = (int)sliceRgbaBytesLong;
+        int rawSliceStride = raw.Length / slices;
+        var decoded = new byte[(int)totalRgbaBytesLong];
+
+        for (int slice = 0; slice < slices; slice++)
+        {
+            var sliceBytes = new byte[rawSliceStride];
+            Buffer.BlockCopy(raw, slice * rawSliceStride, sliceBytes, 0, rawSliceStride);
+            var sliceTex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
+            sliceTex.m_Name = array.m_Name;
+            sliceTex.m_Width = width;
+            sliceTex.m_Height = height;
+            sliceTex.m_TextureFormat = unityFormat;
+            sliceTex.version = array.version ?? [2022, 3, 0];
+            sliceTex.platform = array.platform;
+            sliceTex.image_data = new ResourceReader(sliceBytes);
+
+            var converter = new Texture2DConverter(sliceTex);
+            if (!converter.CanDecode())
+            {
+                throw new NotSupportedException($"Unsupported preview Texture2DArray format {unityFormat} on '{array.m_Name}'.");
+            }
+            if (!TryDecodeTexture2D(converter, decoded.AsSpan(slice * sliceRgbaBytes, sliceRgbaBytes), unityFormat, array.m_Name))
+            {
+                throw new InvalidDataException($"Failed to decode slice {slice} of {unityFormat} Texture2DArray '{array.m_Name}'.");
+            }
+        }
+
+        Texture2DConverter.SwizzleRgbaBgra(decoded, decoded);
+        bool decodedSrgb = linearColorSpace && array.m_ColorSpace == 1 && !IsLinearOnlyTextureFormat(unityFormat);
+        return new ShaderPreviewTexture(width, height, MipCount: 1, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
+            BlockCompressed: false, decoded, filterMode, wrapMode, aniso, mipBias,
+            ArraySize: slices, Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: decodedSrgb)
+        {
+            AssetCacheKey = assetCacheKey
+        };
     }
 
     private static bool TryMapDirectTextureFormat(
@@ -1841,7 +2165,10 @@ internal static partial class ShaderPreviewService
         int height,
         int faces,
         ShaderPreviewTextureDimension dimension,
-        GLTextureSettings settings,
+        int filterMode,
+        int wrapMode,
+        int aniso,
+        float mipBias,
         bool linearColorSpace,
         string? assetCacheKey)
     {
@@ -1907,8 +2234,8 @@ internal static partial class ShaderPreviewService
 
         bool srgb = linearColorSpace && texture.m_ColorSpace == 1 && !IsLinearOnlyTextureFormat(texture.m_TextureFormat);
         return new ShaderPreviewTexture(width, height, MipCount: 1, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
-            BlockCompressed: false, decoded, settings.m_FilterMode, settings.m_WrapMode, settings.m_Aniso,
-            settings.m_MipBias, faces, Dimension: dimension, Srgb: srgb)
+            BlockCompressed: false, decoded, filterMode, wrapMode, aniso,
+            mipBias, faces, Dimension: dimension, Srgb: srgb)
         {
             AssetCacheKey = assetCacheKey
         };
@@ -1971,10 +2298,17 @@ internal static partial class ShaderPreviewService
     internal static byte[] BindConstants(ShaderPreviewScene scene, ShaderPreviewDraw draw, ShaderPreviewBuffer buffer,
         NumericsMatrix4x4 view, NumericsMatrix4x4 projection, NumericsVector3 eye, int size, IReadOnlySet<string> captures,
         float time, float deltaTime, BuiltInLightingPreview? lighting, IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
+        MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform, ShaderPreviewParameter? unusedVertexParameter) =>
+        BindConstants(scene, draw, buffer, view, projection, eye, size, size, captures, time, deltaTime,
+            lighting, cameraTextures, motion, billboardTransform, unusedVertexParameter);
+
+    internal static byte[] BindConstants(ShaderPreviewScene scene, ShaderPreviewDraw draw, ShaderPreviewBuffer buffer,
+        NumericsMatrix4x4 view, NumericsMatrix4x4 projection, NumericsVector3 eye, int width, int height, IReadOnlySet<string> captures,
+        float time, float deltaTime, BuiltInLightingPreview? lighting, IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
         MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform, ShaderPreviewParameter? unusedVertexParameter)
     {
         var data = new byte[(buffer.Size + 15) & ~15];
-        BindConstantsInto(data, scene, draw, buffer, view, projection, eye, size, captures, time, deltaTime,
+        BindConstantsInto(data, scene, draw, buffer, view, projection, eye, width, height, captures, time, deltaTime,
             lighting, cameraTextures, motion, billboardTransform, unusedVertexParameter);
         return data;
     }
@@ -1982,14 +2316,23 @@ internal static partial class ShaderPreviewService
     internal static void BindConstantsInto(Span<byte> destination, ShaderPreviewScene scene, ShaderPreviewDraw draw, ShaderPreviewBuffer buffer,
         NumericsMatrix4x4 view, NumericsMatrix4x4 projection, NumericsVector3 eye, int size, IReadOnlySet<string> captures,
         float time, float deltaTime, BuiltInLightingPreview? lighting, IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
+        MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform, ShaderPreviewParameter? unusedVertexParameter) =>
+        BindConstantsInto(destination, scene, draw, buffer, view, projection, eye, size, size, captures, time, deltaTime,
+            lighting, cameraTextures, motion, billboardTransform, unusedVertexParameter);
+
+    internal static void BindConstantsInto(Span<byte> destination, ShaderPreviewScene scene, ShaderPreviewDraw draw, ShaderPreviewBuffer buffer,
+        NumericsMatrix4x4 view, NumericsMatrix4x4 projection, NumericsVector3 eye, int width, int height, IReadOnlySet<string> captures,
+        float time, float deltaTime, BuiltInLightingPreview? lighting, IReadOnlyDictionary<string, ShaderPreviewTexture>? cameraTextures,
         MotionPreviewFrame? motion, NumericsMatrix4x4? billboardTransform, ShaderPreviewParameter? unusedVertexParameter)
     {
+        int safeWidth = Math.Max(1, width);
+        int safeHeight = Math.Max(1, height);
         var light = draw.Light;
         bool volumetric = scene.ImageEffect == ImageEffectPass.VolumetricCamera;
         var provider = scene.PipelineProvider;
         bool allowSoft = provider?.AllowSoftUniformFallbacks == true || scene.UniversalPipeline;
-        var uniformCtx = new PipelineUniformContext(scene, draw, view, projection, eye, size, time, deltaTime,
-            lighting, motion, billboardTransform);
+        var uniformCtx = new PipelineUniformContext(scene, draw, view, projection, eye, safeWidth, time, deltaTime,
+            lighting, motion, billboardTransform, safeHeight);
         PackConstantsInto(destination, buffer, ResolveMatrix, ResolveVector, unusedVertexParameter, allowSoft);
 
         NumericsMatrix4x4 ResolveMatrix(string name, int arraySize, int element)
@@ -2057,7 +2400,7 @@ internal static partial class ShaderPreviewService
                 "hxCameraToWorld" when volumetric => NumericsMatrix4x4.CreateScale(1, 1, -1) * Inverse(view),
                 "VolumetricMVP" when volumetric => NumericsMatrix4x4.Identity,
                 "_ScreenSpaceProjectionMatrix" when scene.ShaderName == PostProcessingV2ReflectionPreview.Name =>
-                    ScreenSpaceReflectionPreview.ProjectToPixel(BuiltInLightingPreview.DepthProjection(projection, reversedDepth: true), size),
+                    ScreenSpaceReflectionPreview.ProjectToPixel(BuiltInLightingPreview.DepthProjection(projection, reversedDepth: true), safeWidth),
                 "_NonJitteredVP" when scene.SerializedShader && motion.HasValue => view * projection,
                 "_PreviousVP" when scene.SerializedShader && motion is { } frame => frame.PreviousModelViewProjection,
                 "_FrustumCornersWS" when scene.ImageEffect == ImageEffectPass.GlobalFog => FrustumCorners(view, projection),
@@ -2074,6 +2417,7 @@ internal static partial class ShaderPreviewService
                 "_GUIClipTextureMatrix" or "unity_GUIClipTextureMatrix" =>
                     NumericsMatrix4x4.CreateScale(0.5f, 0.5f, 1) * NumericsMatrix4x4.CreateTranslation(0.5f, 0.5f, 0),
                 "_TerrainEngineBendTree" => NumericsMatrix4x4.CreateRotationZ(0.08f * MathF.Sin(time)),
+                "unity_BillboardToWorld" or "unity_WorldToBillboard" => NumericsMatrix4x4.Identity,
                 "_Object2World" or "_World2Object" or "unity_ObjectToWorld" or "unity_WorldToObject" => NumericsMatrix4x4.Identity,
                 _ => null
             };
@@ -2108,7 +2452,7 @@ internal static partial class ShaderPreviewService
                 {
                     return universalProperty;
                 }
-                if (ResolveUniversalVector(name, scene, draw, light, view, size, time) is { } universal)
+                if (ResolveUniversalVector(name, scene, draw, light, view, safeWidth, safeHeight, time) is { } universal)
                 {
                     return universal;
                 }
@@ -2121,6 +2465,10 @@ internal static partial class ShaderPreviewService
             }
             if (arraySize != 1)
             {
+                if (TryResolveBuiltInFoliageOrBillboardGlobal(name, time, out var foliageArrayVector))
+                {
+                    return foliageArrayVector;
+                }
                 if (provider != null && provider.TryResolveVector(name, arraySize, element, uniformCtx, out var providerArrayVector))
                 {
                     return providerArrayVector;
@@ -2133,7 +2481,7 @@ internal static partial class ShaderPreviewService
             }
             if (scene.NoiseSettings is { } noise && name is "_GrainOffsetScale" or "_ScratchOffsetScale" or "_Intensity")
             {
-                return noise.GetValue(name, time, size, scene.Textures);
+                return noise.GetValue(name, time, safeWidth, scene.Textures);
             }
             if (scene.Values.TryGetValue(name, out var property))
             {
@@ -2188,7 +2536,7 @@ internal static partial class ShaderPreviewService
                 "_SunColor" when scene.ImageEffect == ImageEffectPass.SunShafts => ImageEffectPreview.SunPosition(view, projection, time).Z >= 0
                     ? new NumericsVector4(1.15f) : NumericsVector4.Zero,
                 "_CurveParams" when scene.ImageEffect == ImageEffectPass.DepthOfField => ImageEffectPreview.DepthOfFieldCurve(view),
-                "_Screen" when draw.PointPass == ShaderPreviewPointPass.Draw => new NumericsVector4(1f / size, 1f / size, 2, 0),
+                "_Screen" when draw.PointPass == ShaderPreviewPointPass.Draw => new NumericsVector4(1f / safeWidth, 1f / safeHeight, 2, 0),
                 "_AM_OBJECT_ID" when motion.HasValue => new NumericsVector4(1f / 255, 0, 0, 0),
                 "_AM_MOTION_SCALE" when motion is { } frame => new NumericsVector4(frame.Scale, 0, 0, 0),
                 "_AM_MIN_VELOCITY" when motion.HasValue => new NumericsVector4(MotionPreview.MinVelocity, 0, 0, 0),
@@ -2196,8 +2544,8 @@ internal static partial class ShaderPreviewService
                 "_AM_RCP_TOTAL_VELOCITY" when motion.HasValue => new NumericsVector4(1f / (MotionPreview.MaxVelocity - MotionPreview.MinVelocity), 0, 0, 0),
                 "_AM_BONE_TEXEL_SIZE" when scene.ImageEffect == ImageEffectPass.SkinDeformation => BoneTexelSize(),
                 "_AM_BONE_TEXEL_HALFSIZE" when scene.ImageEffect == ImageEffectPass.SkinDeformation => BoneTexelSize() * 0.5f,
-                "_ScreenParams" => new NumericsVector4(size, draw.Output?.Height ?? size, 1f + 1f / size,
-                    1f + 1f / (draw.Output?.Height ?? size)),
+                "_ScreenParams" => new NumericsVector4(safeWidth, draw.Output?.Height ?? safeHeight, 1f + 1f / safeWidth,
+                    1f + 1f / (draw.Output?.Height ?? safeHeight)),
                 "_ClipRange" or "_ClipRange0" or "_ClipRange1" or "_ClipRange2" or "_ClipRange3" => new NumericsVector4(0, 0, 1, 1),
                 "_ClipArgs0" or "_ClipArgs1" or "_ClipArgs2" or "_ClipArgs3" => new NumericsVector4(16, 16, 0, 1),
                 "_ClipSharpness" => new NumericsVector4(16, 16, 0, 0),
@@ -2219,14 +2567,13 @@ internal static partial class ShaderPreviewService
                 "_Visibility" when scene.Geometry == ShaderPreviewGeometry.Volume => new NumericsVector4(5, 0, 0, 0),
                 "_WaveScale4" => WaveScale(),
                 "_WaveOffset" => WaveOffset(),
-                "_HalfOverCutoff" => new NumericsVector4(0.5f / scene.Values["_Cutoff"].X),
+                "_HalfOverCutoff" => new NumericsVector4(0.5f / MathF.Max(scene.Values.TryGetValue("_Cutoff", out var cutoffVal) ? cutoffVal.X : 0.5f, 1e-4f)),
                 "_Wind" => new NumericsVector4(0.09f, 0, 0.04f, 0.4f),
                 "_SquashAmount" => NumericsVector4.One,
                 "_SquashPlaneNormal" => new NumericsVector4(0, 1, 0, 0),
                 "_TreeInstanceColor" or "_TreeInstanceScale" or "_WavingTint" => NumericsVector4.One,
-                "_TranslucencyColor" or "_VertexLitTranslucencyColor" when scene.ShaderName.StartsWith("Nature/", StringComparison.Ordinal) ||
-                    scene.ShaderName.StartsWith("Hidden/TerrainEngine/", StringComparison.Ordinal) => new NumericsVector4(0.7f, 0.8f, 0.65f, 1),
-                "_TranslucencyViewDependency" when scene.ShaderName.StartsWith("Nature/", StringComparison.Ordinal) => new NumericsVector4(0.7f, 0, 0, 0),
+                "_TranslucencyColor" or "_VertexLitTranslucencyColor" => new NumericsVector4(0.7f, 0.8f, 0.65f, 1),
+                "_TranslucencyViewDependency" => new NumericsVector4(0.7f, 0, 0, 0),
                 "_CameraPosition" => new NumericsVector4(eye, 1f / detailDistanceSquared),
                 "_CameraRight" or "_TreeBillboardCameraRight" => new NumericsVector4(view.M11, view.M21, view.M31, 0),
                 "_CameraUp" or "_TreeBillboardCameraUp" => new NumericsVector4(view.M12, view.M22, view.M32, 0),
@@ -2304,6 +2651,10 @@ internal static partial class ShaderPreviewService
             {
                 return builtInVector.Value;
             }
+            if (TryResolveBuiltInFoliageOrBillboardGlobal(name, time, out var foliageVector))
+            {
+                return foliageVector;
+            }
             if (provider == null && scene.UniversalPipeline)
             {
                 return NumericsVector4.Zero;
@@ -2333,15 +2684,71 @@ internal static partial class ShaderPreviewService
 
         NumericsVector4 WaveScale()
         {
-            float scale = scene.Values["_WaveScale"].X;
+            float scale = scene.Values.TryGetValue("_WaveScale", out var ws) ? ws.X : 0.1f;
             return new NumericsVector4(scale, scale, scale * 0.4f, scale * 0.45f);
         }
 
         NumericsVector4 WaveOffset()
         {
-            var movement = scene.Values["WaveSpeed"] * WaveScale() * (time / 20);
+            var speed = scene.Values.TryGetValue("WaveSpeed", out var sp) ? sp : NumericsVector4.Zero;
+            var movement = speed * WaveScale() * (time / 20);
             return new NumericsVector4(movement.X % 1, movement.Y % 1, movement.Z % 1, movement.W % 1);
         }
+    }
+
+    private static bool TryResolveBuiltInFoliageOrBillboardGlobal(string name, float time, out NumericsVector4 value)
+    {
+        switch (name)
+        {
+            case "_ST_WindVector":
+                value = new NumericsVector4(1f, 0f, 0f, 0f);
+                return true;
+            case "_ST_WindBranchAnchor":
+                value = new NumericsVector4(0f, 1f, 0f, 1f);
+                return true;
+            case "_ST_WindGlobal":
+                value = new NumericsVector4(time * 0.25f, 0f, 0f, 0f);
+                return true;
+            case "unity_BillboardNormal":
+                value = new NumericsVector4(0f, 0f, 1f, 0f);
+                return true;
+            case "unity_BillboardTangent":
+                value = new NumericsVector4(1f, 0f, 0f, 0f);
+                return true;
+            case "unity_BillboardInfo":
+                value = new NumericsVector4(1f, 1f, 1f, 0f);
+                return true;
+            case "unity_BillboardSize":
+                value = new NumericsVector4(1f, 1f, 0f, 0f);
+                return true;
+            case "unity_BillboardImageTexCoords":
+                value = new NumericsVector4(0f, 0f, 1f, 1f);
+                return true;
+            case "unity_BillboardCameraParams":
+                value = NumericsVector4.Zero;
+                return true;
+        }
+
+        if (name.StartsWith("_ST_Wind", StringComparison.Ordinal) ||
+            name.StartsWith("_SpeedTree", StringComparison.Ordinal) ||
+            name.StartsWith("unity_Billboard", StringComparison.Ordinal) ||
+            name.StartsWith("_Billboard", StringComparison.Ordinal) ||
+            name.StartsWith("_Wind", StringComparison.Ordinal) ||
+            name.StartsWith("_Shake", StringComparison.Ordinal) ||
+            name.StartsWith("_HueVariation", StringComparison.Ordinal))
+        {
+            value = NumericsVector4.Zero;
+            return true;
+        }
+
+        if (name.StartsWith("_TreeInstance", StringComparison.Ordinal))
+        {
+            value = NumericsVector4.One;
+            return true;
+        }
+
+        value = default;
+        return false;
     }
 
     internal static byte[] BindComputeConstants(ShaderPreviewBuffer buffer, ShaderPreviewProgramOperation operation) =>

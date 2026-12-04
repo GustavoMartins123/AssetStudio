@@ -364,6 +364,68 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void UrpForwardPlus_80ByteAnd84ByteAdditionalLightBufferStrides_RenderWithoutMisalignment()
+    {
+        if (!IsLivePreviewAvailable())
+        {
+            return;
+        }
+
+        byte[] vs = SrpDxbc.BuildTransformSphereVs();
+        var lights = new ShaderPreviewLight[]
+        {
+            new(NumericsVector3.Normalize(new NumericsVector3(0f, 1f, 0f)), new NumericsVector3(0.5f)),
+            new(NumericsVector3.Normalize(new NumericsVector3(1f, 0f, 0f)), new NumericsVector3(0.1f, 0.1f, 0.1f)),
+            new(NumericsVector3.Normalize(new NumericsVector3(0f, 0f, 1f)), new NumericsVector3(0.15f, 0.85f, 0.25f))
+        };
+
+        // Test BOTH pre-URP-14 (80B) and URP-14+/Unity 6 (84B with +uint layerMask) shaders reading light element [1].
+        foreach (uint declaredStride in new uint[] { 80u, 84u })
+        {
+            byte[] ps = SrpDxbc.BuildForwardPlusStrideAwarePs(declaredStride);
+            var pass = new SyntheticPassDef("ForwardLit", "UniversalForward",
+                [([], new ShaderPreviewStage(vs, SrpDxbc.UrpVertexBuffers(), []))],
+                [([], new ShaderPreviewStage(
+                    ps,
+                    [
+                        new ShaderPreviewBuffer("ForwardPlusParams", Slot: 0, Size: 48,
+                        [
+                            new ShaderPreviewParameter("_FPParams0", 0, 1, 4, false, 1, 0),
+                            new ShaderPreviewParameter("_FPParams1", 0, 1, 4, false, 1, 16),
+                            new ShaderPreviewParameter("_FPParams2", 0, 1, 4, false, 1, 32)
+                        ])
+                    ],
+                    [])
+                {
+                    StructuredBuffers =
+                    [
+                        new ShaderPreviewStructuredBufferBinding("_AdditionalLightsBuffer", Slot: 0)
+                    ]
+                })]);
+
+            var sub = new ShaderPreviewSubShader(
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "UniversalPipeline" },
+                "",
+                [pass]);
+            var reader = new SyntheticShaderPreviewReader($"URP/ForwardPlusStride{declaredStride}", [sub]);
+
+            var scene = ShaderPreviewService.PrepareFromReader(reader, lights: lights);
+            var draw = Assert.Single(scene.Operations.OfType<ShaderPreviewDraw>());
+            if (declaredStride == 84u)
+            {
+                Assert.NotNull(draw.StructuredBuffers);
+                Assert.Equal(84, draw.StructuredBuffers!["_AdditionalLightsBuffer"].Stride);
+                Assert.Equal(2 * 84, draw.StructuredBuffers["_AdditionalLightsBuffer"].Data.Length);
+            }
+
+            using var device = CreateLivePreviewDevice();
+            using var renderer = new ShaderPreviewRenderer(scene, device);
+            var frame = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
+            AssertNonBlankLitSphere(frame, expectedDominantChannel: 1 /* green from extra light [1] */, label: $"URP Forward+ Stride {declaredStride} ({device.BackendName})");
+        }
+    }
+
+    [Fact]
     public void UrpDeferredGBufferMrt_FourTargetsAndDeferredResolve_RendersLitSphereOnOpenGl()
     {
         if (!IsLivePreviewAvailable())
@@ -1140,6 +1202,45 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             // Read element 0, byte offset 16 (color) from _AdditionalLightsBuffer and add to _BaseColor
             EmitInst(body, DxbcOpcode.LdStructured, 0, [OpReg(DxbcOperandType.Temp, 0, 0xF), OpImm1(0u), OpImm1(16u), OpSrc(DxbcOperandType.Resource, 0)]);
             EmitInst(body, DxbcOpcode.Add, 0, [OpReg(DxbcOperandType.Output, 0, 0x7), OpCbSrc(0, 0), OpSrc(DxbcOperandType.Temp, 0)]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0x8), OpImm1(FloatBits(1f))]);
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
+        }
+
+        /// <summary>
+        /// URP Forward+ pixel shader reading element [1] color (offset 16) from _AdditionalLightsBuffer at either
+        /// 80B (pre-URP-14) or 84B (URP-14+/Unity 6 with +uint layerMask at offset 80).
+        /// </summary>
+        public static byte[] BuildForwardPlusStrideAwarePs(uint declaredStride)
+        {
+            var inputs = new List<SigSpec>
+            {
+                new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+                new("NORMAL", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0x7),
+                new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 2, 0x3)
+            };
+            var outputs = new List<SigSpec>
+            {
+                new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF)
+            };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclConstantBuffer, 0, [OpCb(0, 3)]);
+            EmitInst(body, DxbcOpcode.DclResourceStructured, 0, [OpSimple(DxbcOperandType.Resource, 0), declaredStride]);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
+            EmitInst(body, DxbcOpcode.DclTemps, 0, [2u]);
+            // Read element 1, byte offset 16 (color of second extra light = green)
+            EmitInst(body, DxbcOpcode.LdStructured, 0, [OpReg(DxbcOperandType.Temp, 0, 0xF), OpImm1(1u), OpImm1(16u), OpSrc(DxbcOperandType.Resource, 0)]);
+            if (declaredStride >= 84u)
+            {
+                // Verify uint layerMask at offset 80 on element 1 is non-zero; zero out color if misaligned!
+                EmitInst(body, DxbcOpcode.LdStructured, 0, [OpReg(DxbcOperandType.Temp, 1, 0x1), OpImm1(1u), OpImm1(80u), OpSrc(DxbcOperandType.Resource, 0)]);
+                EmitInst(body, DxbcOpcode.MovC, 0, [OpReg(DxbcOperandType.Temp, 1, 0x1), OpSrcSelect(DxbcOperandType.Temp, 1, 0), OpImm1(FloatBits(1f)), OpImm1(FloatBits(0f))]);
+                EmitInst(body, DxbcOpcode.Mul, 0, [OpReg(DxbcOperandType.Output, 0, 0x7), OpSrc(DxbcOperandType.Temp, 0), OpSrcSelect(DxbcOperandType.Temp, 1, 0)]);
+            }
+            else
+            {
+                EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0x7), OpSrc(DxbcOperandType.Temp, 0)]);
+            }
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0x8), OpImm1(FloatBits(1f))]);
             EmitInst(body, DxbcOpcode.Ret, 0, []);
             return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);

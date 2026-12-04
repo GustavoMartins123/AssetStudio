@@ -33,14 +33,16 @@ internal readonly struct PipelineUniformContext
         float deltaTime,
         BuiltInLightingPreview? lighting,
         MotionPreviewFrame? motion,
-        NumericsMatrix4x4? billboardTransform)
+        NumericsMatrix4x4? billboardTransform,
+        int height = 0)
     {
         Scene = scene;
         Draw = draw;
         View = view;
         Projection = projection;
         Eye = eye;
-        Size = size;
+        Size = Math.Max(1, size);
+        Height = height > 0 ? height : Size;
         Time = time;
         DeltaTime = deltaTime;
         Lighting = lighting;
@@ -54,6 +56,8 @@ internal readonly struct PipelineUniformContext
     internal NumericsMatrix4x4 Projection { get; }
     internal NumericsVector3 Eye { get; }
     internal int Size { get; }
+    internal int Width => Size;
+    internal int Height { get; }
     internal float Time { get; }
     internal float DeltaTime { get; }
     internal BuiltInLightingPreview? Lighting { get; }
@@ -268,18 +272,26 @@ internal static class RenderPipelineKeywordMatcher
         "_ALPHABLEND_ON"
     };
 
+    // Genuinely unsupported scene keywords that cannot be bound safely; penalized strictly above StructuralSurfaceKeywords (50,000 vs 10,000).
     internal static readonly HashSet<string> SevereIncompatibleKeywords = new(StringComparer.Ordinal)
     {
-        "INSTANCING_ON",
         "PROCEDURAL_INSTANCING_ON",
         "DOTS_INSTANCING_ON",
         "STEREO_INSTANCING_ON",
         "STEREO_MULTIVIEW_ON",
         "UNITY_SINGLE_PASS_STEREO",
-        "PROBE_VOLUMES_L1",
-        "PROBE_VOLUMES_L2",
         "DEBUG_DISPLAY",
         "EDITOR_VISUALIZATION"
+    };
+
+    // Instancing / Adaptive Probe Volume keywords: slightly disfavored (prefer non-instanced/non-APV when available)
+    // yet scored strictly below StructuralSurfaceKeywords so foliage shaders shipping only _ALPHATEST_ON + INSTANCING_ON
+    // or _ALPHATEST_ON + PROBE_VOLUMES_L1 still preserve cutout alpha clipping.
+    internal static readonly HashSet<string> SoftInstancingOrProbeKeywords = new(StringComparer.Ordinal)
+    {
+        "INSTANCING_ON",
+        "PROBE_VOLUMES_L1",
+        "PROBE_VOLUMES_L2"
     };
 
     internal static readonly HashSet<string> LightmapKeywords = new(StringComparer.Ordinal)
@@ -297,6 +309,7 @@ internal static class RenderPipelineKeywordMatcher
         "_MAIN_LIGHT_SHADOWS",
         "_MAIN_LIGHT_SHADOWS_CASCADE",
         "_MAIN_LIGHT_SHADOWS_SCREEN",
+        "_ADDITIONAL_LIGHTS_VERTEX",
         "_ADDITIONAL_LIGHT_SHADOWS",
         "_SHADOWS_SOFT",
         "_SHADOWS_SOFT_LOW",
@@ -323,11 +336,18 @@ internal static class RenderPipelineKeywordMatcher
         "SHADOWS_CUBE",
         "SHADOWS_SCREEN",
         "_CASTING_PUNCTUAL_LIGHT_SHADOW",
-        "VERTEXLIGHT_ON"
+        "VERTEXLIGHT_ON",
+        "REFLECTION_PROBE_ROTATION",
+        "REFLECTION_PROBE_BLENDING",
+        "REFLECTION_PROBE_BOX_PROJECTION",
+        "_REFLECTION_PROBE_BLENDING",
+        "_REFLECTION_PROBE_BOX_PROJECTION",
+        "_REFLECTION_PROBE_ATLAS"
     };
 
     internal static bool IsDisfavoredRuntimeKeyword(string keyword) =>
         SevereIncompatibleKeywords.Contains(keyword)
+        || SoftInstancingOrProbeKeywords.Contains(keyword)
         || LightmapKeywords.Contains(keyword)
         || EmulatedRuntimeKeywords.Contains(keyword);
 
@@ -338,15 +358,37 @@ internal static class RenderPipelineKeywordMatcher
         IReadOnlySet<string> desiredKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
         bool allowRelaxed,
-        IReadOnlySet<string>? allowedRuntimeKeywords = null)
+        IReadOnlySet<string>? allowedRuntimeKeywords = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
     {
+        LegacyShaderPreviewPass? exactFallback = null;
         try
         {
-            return reader.PreparePass(subShader, pass, desiredKeywords, values);
+            var exact = reader.PreparePass(subShader, pass, desiredKeywords, values);
+            if (isPassCompatible == null || isPassCompatible(exact))
+            {
+                return exact;
+            }
+            if (!allowRelaxed)
+            {
+                return exact;
+            }
+            exactFallback = exact;
         }
         catch (NotSupportedException) when (allowRelaxed)
         {
-            return PrepareRelaxed(reader, subShader, pass, desiredKeywords, values, allowedRuntimeKeywords);
+        }
+        catch (InvalidDataException) when (allowRelaxed)
+        {
+        }
+
+        try
+        {
+            return PrepareRelaxed(reader, subShader, pass, desiredKeywords, values, allowedRuntimeKeywords, isPassCompatible, exactFallback);
+        }
+        catch (Exception) when (exactFallback != null)
+        {
+            return exactFallback;
         }
     }
 
@@ -356,14 +398,16 @@ internal static class RenderPipelineKeywordMatcher
         ShaderPreviewPassDefinition pass,
         IReadOnlySet<string> desiredKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
-        IReadOnlySet<string>? allowedRuntimeKeywords)
+        IReadOnlySet<string>? allowedRuntimeKeywords,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
+        LegacyShaderPreviewPass? initialFallback)
     {
         var vertexVariants = DeduplicateVariants(reader.GetVariantKeywords(pass, vertex: true));
         var pixelVariants = DeduplicateVariants(reader.GetVariantKeywords(pass, vertex: false));
 
         if (vertexVariants.Count == 0 || pixelVariants.Count == 0)
         {
-            return reader.PreparePass(subShader, pass, desiredKeywords, values);
+            return initialFallback ?? reader.PreparePass(subShader, pass, desiredKeywords, values);
         }
 
         var allVertexKeywords = new HashSet<string>(vertexVariants.SelectMany(v => v), StringComparer.Ordinal);
@@ -430,11 +474,17 @@ internal static class RenderPipelineKeywordMatcher
         scoredCandidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
 
         Exception? lastError = null;
+        LegacyShaderPreviewPass? compiledFallback = initialFallback;
         foreach (var candidate in scoredCandidates)
         {
             try
             {
-                return reader.PreparePass(subShader, pass, candidate.Keywords, values);
+                var prepared = reader.PreparePass(subShader, pass, candidate.Keywords, values);
+                if (isPassCompatible == null || isPassCompatible(prepared))
+                {
+                    return prepared;
+                }
+                compiledFallback ??= prepared;
             }
             catch (NotSupportedException ex)
             {
@@ -444,6 +494,11 @@ internal static class RenderPipelineKeywordMatcher
             {
                 lastError = ex;
             }
+        }
+
+        if (compiledFallback != null)
+        {
+            return compiledFallback;
         }
 
         if (lastError != null)
@@ -518,7 +573,11 @@ internal static class RenderPipelineKeywordMatcher
             bool isAllowedRuntime = allowedRuntimeKeywords != null && allowedRuntimeKeywords.Contains(kw);
             if (SevereIncompatibleKeywords.Contains(kw))
             {
-                score -= 5000;
+                score -= 50000;
+            }
+            else if (SoftInstancingOrProbeKeywords.Contains(kw))
+            {
+                score -= isAllowedRuntime ? 2 : 750;
             }
             else if (isWanted && isAllowedRuntime)
             {
@@ -593,7 +652,7 @@ internal static class SoftUniformDefaults
         }
         if (name.EndsWith("_TexelSize", StringComparison.OrdinalIgnoreCase))
         {
-            return new NumericsVector4(1f / ctx.Size, 1f / ctx.Size, ctx.Size, ctx.Size);
+            return new NumericsVector4(1f / ctx.Width, 1f / ctx.Height, ctx.Width, ctx.Height);
         }
         if (name.EndsWith("_HDR", StringComparison.OrdinalIgnoreCase))
         {
@@ -617,7 +676,7 @@ internal static class SoftUniformDefaults
         }
         if (ContainsIgnoreCase(name, "ScreenParams") || ContainsIgnoreCase(name, "ScreenSize") || ContainsIgnoreCase(name, "Resolution"))
         {
-            return new NumericsVector4(ctx.Size, ctx.Size, 1f / ctx.Size, 1f / ctx.Size);
+            return new NumericsVector4(ctx.Width, ctx.Height, 1f / ctx.Width, 1f / ctx.Height);
         }
         if (ContainsIgnoreCase(name, "SinTime"))
         {
@@ -714,11 +773,14 @@ internal static class SoftUniformDefaults
             {
                 "white" => [255, 255, 255, 255],
                 "black" => [0, 0, 0, 255],
-                "gray" or "grey" => [128, 128, 128, 255],
+                "gray" or "grey" or "lineargray" or "lineargrey" or "mask" => [128, 128, 128, 255],
+                "red" => [255, 0, 0, 255],
+                "green" => [0, 255, 0, 255],
+                "blue" => [0, 0, 255, 255],
                 "normal" or "bump" => [128, 128, 255, 255],
                 "worldnormal" => [128, 255, 128, 255],
                 "opaque" or "backdrop" => [115, 122, 132, 255],
-                _ => [255, 255, 255, 255]
+                _ => [128, 128, 128, 255]
             };
         }
 

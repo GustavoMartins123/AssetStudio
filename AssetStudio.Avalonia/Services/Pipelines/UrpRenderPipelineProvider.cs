@@ -27,7 +27,21 @@ internal sealed record PackedUrpAdditionalLights(
     byte[] TileBufferBytes,
     NumericsVector4 FpParams0,
     NumericsVector4 FpParams1,
-    NumericsVector4 FpParams2);
+    NumericsVector4 FpParams2)
+{
+    internal byte[] StructuredBufferBytes80 { get; init; } = Array.Empty<byte>();
+    internal byte[] StructuredBufferBytes84 { get; init; } = Array.Empty<byte>();
+
+    internal byte[] GetStructuredBufferBytesForStride(int declaredStride) => declaredStride switch
+    {
+        UrpRenderPipelineProvider.AdditionalLightStructBytesLegacy when StructuredBufferBytes80.Length > 0 => StructuredBufferBytes80,
+        UrpRenderPipelineProvider.AdditionalLightStructBytesWithLayerMask when StructuredBufferBytes84.Length > 0 => StructuredBufferBytes84,
+        >= UrpRenderPipelineProvider.AdditionalLightStructBytesLegacy when declaredStride != StructuredBufferStride =>
+            UrpRenderPipelineProvider.PackAdditionalLightsStructuredBuffer(
+                Count, Positions, Colors, Attenuations, SpotDirections, OcclusionProbes, LayerMasks, declaredStride),
+        _ => StructuredBufferBytes
+    };
+}
 
 internal readonly record struct PackedMainLightShadowUniforms(
     NumericsMatrix4x4 WorldToShadow0,
@@ -55,10 +69,11 @@ internal readonly record struct PackedMainLightShadowUniforms(
 /// </summary>
 internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 {
-    internal const int MaxAdditionalLights = 32;
+    internal const int MaxAdditionalLights = 256; // URP desktop shader array capacity
     internal const int MaxPerObjectAdditionalLights = 8;
-    internal const int AdditionalLightBufferStride = AdditionalLightStructBytes;
-    private const int AdditionalLightStructBytes = 80; // 5 * float4: position, color, attenuation, spotDir, occlusionProbeChannels
+    internal const int AdditionalLightStructBytesLegacy = 80;       // Pre-URP-14: 5 * float4 (position, color, attenuation, spotDir, occlusionProbeChannels)
+    internal const int AdditionalLightStructBytesWithLayerMask = 84; // URP-14+ / Unity 6: 5 * float4 + uint layerMask
+    internal const int AdditionalLightBufferStride = AdditionalLightStructBytesLegacy;
     private const int ForwardPlusZBinEntries = 1024;   // 1024 * uint4 (16 bytes each)
     private const int ForwardPlusTileEntries = 256;    // 256 * uint4 (16 bytes each)
     internal static readonly NumericsVector4 DefaultOcclusionProbeChannel = new(-1f, 0f, 0f, 0f);
@@ -82,14 +97,26 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         "ScenePickingPass",
         "Picking",
         "Selection",
-        "FullScreenDebug",
-        "UniversalDecalGBufferMesh",
-        "UniversalDecalGBufferProjector",
+        "FullScreenDebug"
+    };
+
+    private static readonly string[] PreferredDecalModes =
+    [
+        "DecalMeshForwardEmissive",
+        "DecalProjectorForwardEmissive",
         "UniversalDecalScreenSpaceMesh",
         "UniversalDecalScreenSpaceProjector",
         "UniversalDecalDBufferMesh",
-        "UniversalDecalDBufferProjector"
-    };
+        "UniversalDecalDBufferProjector",
+        "UniversalDecalGBufferMesh",
+        "UniversalDecalGBufferProjector",
+        "DecalScreenSpaceMesh",
+        "DecalScreenSpaceProjector",
+        "DBufferMesh",
+        "DBufferProjector",
+        "DecalGBufferMesh",
+        "DecalGBufferProjector"
+    ];
 
     private static readonly Lazy<(byte[] Vertex, byte[] Pixel)> DeferredResolveBytecode = new(BuildDeferredResolveDxbc);
 
@@ -130,9 +157,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         bool hasForward = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsForwardPass(p.LightMode));
         if (hasForward)
         {
-            // Prefer UniversalForward / UniversalForwardOnly / LightweightForward; also keep SRPDefaultUnlit
-            // when paired as an outline or secondary pass, while skipping UniversalGBuffer to avoid double-drawing.
-            return IsForwardPass(pass.LightMode) || IsMode(pass, "SRPDefaultUnlit");
+            // Prefer UniversalForward / UniversalForwardOnly / LightweightForward; avoid double-drawing
+            // UniversalForward + SRPDefaultUnlit unless the SRPDefaultUnlit pass is an explicit additive/outline pass.
+            return IsForwardPass(pass.LightMode)
+                || (IsMode(pass, "SRPDefaultUnlit") && IsExplicitSecondaryPass(pass));
         }
 
         bool hasSrpUnlit = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, "SRPDefaultUnlit"));
@@ -153,7 +181,29 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return IsMode(pass, "Universal2D");
         }
 
-        return IsMode(pass, "Always") && !IsShadowOnly(reader, pass);
+        bool hasAlways = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, "Always") && !IsShadowOnly(reader, p));
+        if (hasAlways)
+        {
+            return IsMode(pass, "Always") && !IsShadowOnly(reader, pass);
+        }
+
+        // Keep UniversalDecal* non-blocking: skip decals when standard color passes exist,
+        // and select a single preferred decal pass only for decal-only shaders.
+        if (IsDecalPass(pass.LightMode))
+        {
+            foreach (string preferredMode in PreferredDecalModes)
+            {
+                if (allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, preferredMode)))
+                {
+                    return IsMode(pass, preferredMode);
+                }
+            }
+
+            var firstDecal = allPasses.FirstOrDefault(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsDecalPass(p.LightMode));
+            return ReferenceEquals(firstDecal, pass);
+        }
+
+        return false;
     }
 
     public void ConfigureInitialValues(
@@ -339,9 +389,26 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: true);
         }
 
-        if (dimension == ShaderPreviewTextureDimension.Texture3D && name == "unity_ProbeVolumeSH")
+        if (dimension == ShaderPreviewTextureDimension.Texture3D)
         {
-            return SoftUniformDefaults.CreateProbeVolume(ambientLinear);
+            if (name == "unity_ProbeVolumeSH")
+            {
+                return SoftUniformDefaults.CreateProbeVolume(ambientLinear);
+            }
+
+            return name switch
+            {
+                // Neutral Adaptive Probe Volume (PROBE_VOLUMES_L1 / PROBE_VOLUMES_L2) fallback 3D textures.
+                "_APVResL0_L1Rx" => CreateApvL0FallbackTexture(ambientLinear),
+                "_APVResL1G_L1Ry" or "_APVResL1B_L1Rz"
+                    or "_APVResL2_0" or "_APVResL2_1" or "_APVResL2_2" or "_APVResL2_3" =>
+                    SoftUniformDefaults.CreateSolid3D([128, 128, 128, 128]),
+                "_APVResValidity" or "_APVProbeOcclusion" or "_SkyOcclusionTexL0L1" =>
+                    SoftUniformDefaults.CreateSolid3D([255, 255, 255, 255]),
+                "_APVResIndex" or "_SkyShadingDirectionIndicesTex" =>
+                    SoftUniformDefaults.CreateSolid3D([0, 0, 0, 0]),
+                _ => null
+            };
         }
 
         if (dimension == ShaderPreviewTextureDimension.Texture2DArray)
@@ -389,26 +456,61 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         int renderSize)
     {
         var buffers = new Dictionary<string, ShaderPreviewStructuredBufferData>(StringComparer.Ordinal);
+        buffers["_AdditionalLightsBuffer"] = CreateAdditionalLightsBuffer(lights, AdditionalLightBufferStride);
 
-        // _AdditionalLightsBuffer: stride 80 bytes (5 * float4 per light).
+        // Forward+ cluster tables: zeroed Z-bins (empty range headers) and zeroed tile masks cleanly terminate light loops.
+        var zBinBytes = new byte[ForwardPlusZBinEntries * 16];
+        BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(0, 4), 0xFFFFu);
+        BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(4, 4), 0xFFFFu);
+        buffers["urp_ZBinBuffer"] = new ShaderPreviewStructuredBufferData(16, zBinBytes);
+        buffers["urp_TileBuffer"] = new ShaderPreviewStructuredBufferData(16, new byte[ForwardPlusTileEntries * 16]);
+
+        // Neutral Adaptive Probe Volume (PROBE_VOLUMES_L1 / PROBE_VOLUMES_L2) fallback structured buffers.
+        var apvCellIndices = new byte[16 * sizeof(uint)];
+        for (int i = 0; i < 16; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(apvCellIndices.AsSpan(i * sizeof(uint), sizeof(uint)), uint.MaxValue);
+        }
+        buffers["_APVResCellIndices"] = new ShaderPreviewStructuredBufferData(sizeof(uint), apvCellIndices);
+
+        var skyDirections = new byte[16 * 16];
+        var skyFloats = MemoryMarshal.Cast<byte, float>(skyDirections.AsSpan());
+        for (int i = 0; i < 16; i++)
+        {
+            skyFloats[i * 4 + 1] = 1f; // +Y default sky shading direction
+        }
+        buffers["_SkyPrecomputedDirections"] = new ShaderPreviewStructuredBufferData(16, skyDirections);
+
+        return buffers;
+    }
+
+    internal static ShaderPreviewStructuredBufferData CreateAdditionalLightsBuffer(
+        IReadOnlyList<ShaderPreviewLight> lights,
+        int strideBytes = AdditionalLightBufferStride)
+    {
+        int safeStride = strideBytes >= AdditionalLightStructBytesLegacy && (strideBytes & 3) == 0
+            ? strideBytes
+            : AdditionalLightBufferStride;
         int extraLights = Math.Max(0, lights.Count - 1);
         int bufferLightCount = Math.Max(1, extraLights);
-        var lightBytes = new byte[bufferLightCount * AdditionalLightStructBytes];
+        var lightBytes = new byte[bufferLightCount * safeStride];
         var lightFloats = MemoryMarshal.Cast<byte, float>(lightBytes.AsSpan());
+        int floatsPerEntry = safeStride / sizeof(float);
+
         for (int i = 0; i < extraLights; i++)
         {
             var extra = lights[i + 1];
-            int baseFloat = i * 20;
+            int baseFloat = i * floatsPerEntry;
             // position (directional: dir, w=0)
             lightFloats[baseFloat + 0] = extra.Direction.X;
             lightFloats[baseFloat + 1] = extra.Direction.Y;
             lightFloats[baseFloat + 2] = extra.Direction.Z;
             lightFloats[baseFloat + 3] = 0f;
-            // color
+            // color (w=0: non-subtractive realtime light)
             lightFloats[baseFloat + 4] = extra.Color.X;
             lightFloats[baseFloat + 5] = extra.Color.Y;
             lightFloats[baseFloat + 6] = extra.Color.Z;
-            lightFloats[baseFloat + 7] = 1f;
+            lightFloats[baseFloat + 7] = 0f;
             // attenuation
             lightFloats[baseFloat + 8] = 0f;
             lightFloats[baseFloat + 9] = 1f;
@@ -419,30 +521,33 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             lightFloats[baseFloat + 13] = 0f;
             lightFloats[baseFloat + 14] = 1f;
             lightFloats[baseFloat + 15] = 0f;
-            // occlusionProbeChannels (-1, 0, 0, 0 indicates realtime / no shadowmask channel in URP)
-            lightFloats[baseFloat + 16] = -1f;
-            lightFloats[baseFloat + 17] = 0f;
-            lightFloats[baseFloat + 18] = 0f;
-            lightFloats[baseFloat + 19] = 0f;
+            // occlusionProbeChannels
+            lightFloats[baseFloat + 16] = DefaultOcclusionProbeChannel.X;
+            lightFloats[baseFloat + 17] = DefaultOcclusionProbeChannel.Y;
+            lightFloats[baseFloat + 18] = DefaultOcclusionProbeChannel.Z;
+            lightFloats[baseFloat + 19] = DefaultOcclusionProbeChannel.W;
+            if (safeStride >= AdditionalLightStructBytesWithLayerMask)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(lightBytes.AsSpan(i * safeStride + AdditionalLightStructBytesLegacy, sizeof(uint)), uint.MaxValue);
+            }
         }
         if (extraLights == 0)
         {
-            // Entry 0: valid zero-intensity light with neutral attenuation/occlusion.
+            // Entry 0: valid zero-intensity light with neutral attenuation/occlusion/layerMask.
             lightFloats[9] = 1f;
             lightFloats[11] = 1f;
             lightFloats[14] = 1f;
-            lightFloats[16] = -1f;
-            lightFloats[17] = 0f;
-            lightFloats[18] = 0f;
-            lightFloats[19] = 0f;
+            lightFloats[16] = DefaultOcclusionProbeChannel.X;
+            lightFloats[17] = DefaultOcclusionProbeChannel.Y;
+            lightFloats[18] = DefaultOcclusionProbeChannel.Z;
+            lightFloats[19] = DefaultOcclusionProbeChannel.W;
+            if (safeStride >= AdditionalLightStructBytesWithLayerMask)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(lightBytes.AsSpan(AdditionalLightStructBytesLegacy, sizeof(uint)), uint.MaxValue);
+            }
         }
-        buffers["_AdditionalLightsBuffer"] = new ShaderPreviewStructuredBufferData(AdditionalLightStructBytes, lightBytes);
 
-        // Forward+ cluster tables: zeroed Z-bins (min=0, max=0) and zeroed tile masks cleanly terminate light loops.
-        buffers["urp_ZBinBuffer"] = new ShaderPreviewStructuredBufferData(16, new byte[ForwardPlusZBinEntries * 16]);
-        buffers["urp_TileBuffer"] = new ShaderPreviewStructuredBufferData(16, new byte[ForwardPlusTileEntries * 16]);
-
-        return buffers;
+        return new ShaderPreviewStructuredBufferData(safeStride, lightBytes);
     }
 
     public bool TryResolveMatrix(
@@ -551,7 +656,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     return true;
                 case "_AdditionalLightsColor":
                     value = element < extraLights
-                        ? new NumericsVector4(ctx.Scene.Lights[element + 1].Color, 1)
+                        ? new NumericsVector4(ctx.Scene.Lights[element + 1].Color, 0f)
                         : NumericsVector4.Zero;
                     return true;
                 case "_AdditionalLightsAttenuation":
@@ -575,6 +680,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     value = NumericsVector4.Zero;
                     return true;
                 case "urp_ZBins":
+                case "URP_ZBins":
                 case "urp_Tiles":
                 case "unity_CameraWorldClipPlanes":
                 case "_CascadeShadowSplitSpheres0":
@@ -595,6 +701,12 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 case "urp_ReflProbes_MipScaleOffset":
                     value = new NumericsVector4(1, 1, 0, 0);
                     return true;
+                case "urp_ReflProbes_Rotation":
+                    value = NumericsVector4.UnitW;
+                    return true;
+                case "_SkyPrecomputedDirections":
+                    value = new NumericsVector4(0f, 1f, 0f, 0f);
+                    return true;
                 default:
                     value = default;
                     return false;
@@ -603,8 +715,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
         var mainLight = ctx.Draw.Light;
         int additionalCount = Math.Max(0, ctx.Scene.Lights.Count - 1);
-        float size = ctx.Size;
-        float height = ctx.Draw.Output?.Height ?? ctx.Size;
+        float size = ctx.Width;
+        float height = ctx.Draw.Output?.Height ?? ctx.Height;
 
         switch (name)
         {
@@ -648,11 +760,60 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(additionalCount, 0, 0, 0);
                 return true;
             case "_FPParams0":
+                // URP reads counts via (uint)_FPParams0.z/w (plain floats). Standalone preview uses directional lights only.
+                value = additionalCount > 0 ? new NumericsVector4(0f, 0f, 0f, additionalCount) : NumericsVector4.Zero;
+                return true;
             case "_FPParams1":
+                value = additionalCount > 0 ? new NumericsVector4(0f, 0f, 1f, 0f) : NumericsVector4.Zero;
+                return true;
             case "_FPParams2":
-                // CRITICAL: URP unpacks tile/word/light/probe counts from _FPParams0..2 via asuint()!
-                // Passing 1.0f here yields asuint(1.0f) = 0x3F800000 (~1 billion iterations). Zero cleanly terminates loops.
+                value = additionalCount > 0 ? new NumericsVector4(1f, 1f, 0f, 0f) : NumericsVector4.Zero;
+                return true;
+            case "urp_ZBins":
+            case "URP_ZBins":
+            case "urp_Tiles":
+            case "urp_ReflProbes_Count":
                 value = NumericsVector4.Zero;
+                return true;
+            case "unity_SpecCube0_Rotation":
+            case "unity_SpecCube1_Rotation":
+            case "urp_ReflProbes_Rotation":
+                value = NumericsVector4.UnitW;
+                return true;
+            case "urp_ReflProbes_BoxMax":
+                value = new NumericsVector4(10, 10, 10, 1);
+                return true;
+            case "urp_ReflProbes_BoxMin":
+                value = new NumericsVector4(-10, -10, -10, 1);
+                return true;
+            case "urp_ReflProbes_ProbePosition":
+                value = NumericsVector4.Zero;
+                return true;
+            case "urp_ReflProbes_MipScaleOffset":
+                value = new NumericsVector4(1, 1, 0, 0);
+                return true;
+
+            // Neutral Adaptive Probe Volume (PROBE_VOLUMES_L1 / PROBE_VOLUMES_L2) uniforms:
+            // keep denominators non-zero to avoid NaN and disable APV weight so shaders fall back cleanly to unity_SH*.
+            case "_EnableProbeVolumes":
+            case "_MinCellPos_Noise":
+            case "_LeakReductionParams":
+            case "_MaxLoadedCell_FrameIndex":
+            case "_SkyOcclusionParams":
+                value = NumericsVector4.Zero;
+                return true;
+            case "_PoolDim_CellInMeters":
+            case "_IndicesDim_IndexChunkSize":
+                value = NumericsVector4.One;
+                return true;
+            case "_Biases_CellInMinBrick_MinBrickSize":
+                value = new NumericsVector4(0f, 0f, 1f, 1f);
+                return true;
+            case "_Weight_MinLoadedCell":
+                value = new NumericsVector4(0f, 1f, 1f, 1f);
+                return true;
+            case "_NormalizationClamp_Padding12":
+                value = new NumericsVector4(1f, 0f, 0f, 0f);
                 return true;
 
             // SRP Batcher: UnityPerDraw
@@ -844,12 +1005,16 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         Dictionary<string, ShaderPreviewTexture> textures,
         int renderSize)
     {
+        // Attach shader-declared-stride-aware _AdditionalLightsBuffer overrides (80B pre-URP-14 vs 84B URP-14+/Unity 6)
+        // so standalone previews pack LightData without misalignment regardless of URP version.
+        var strideAligned = AlignAdditionalLightBufferStrides(operations, lights);
+
         // When a URP shader ONLY has a UniversalGBuffer pass (deferred-only), bind explicit MRT GBuffer targets
         // RT0..RT3 and append a clean fullscreen deferred resolve pass so the preview displays shaded color!
-        var draws = operations.OfType<ShaderPreviewDraw>().ToArray();
+        var draws = strideAligned.OfType<ShaderPreviewDraw>().ToArray();
         if (draws.Length == 0 || !draws.All(d => IsMode(d.Pass.LightMode, "UniversalGBuffer")))
         {
-            return operations;
+            return strideAligned;
         }
 
         var gbuffer0 = new ShaderPreviewRenderTarget("_GBuffer0", renderSize) { Format = PreviewTextureFormat.Rgba8Unorm, ClearColor = new(0.18f, 0.18f, 0.18f, 0f) };
@@ -857,8 +1022,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         var gbuffer2 = new ShaderPreviewRenderTarget("_GBuffer2", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = new(0f, 0f, 1f, 0f) };
         var gbuffer3 = new ShaderPreviewRenderTarget("_GBuffer3", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = NumericsVector4.Zero };
 
-        var updated = new List<ShaderPreviewOperation>(operations.Count + 1);
-        foreach (var op in operations)
+        var updated = new List<ShaderPreviewOperation>(strideAligned.Count + 1);
+        foreach (var op in strideAligned)
         {
             if (op is ShaderPreviewDraw draw && IsMode(draw.Pass.LightMode, "UniversalGBuffer"))
             {
@@ -877,6 +1042,149 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
         updated.Add(CreateDeferredResolveDraw(reader.Name, lights[0], gbuffer0, gbuffer2, gbuffer3));
         return updated;
+    }
+
+    private static IReadOnlyList<ShaderPreviewOperation> AlignAdditionalLightBufferStrides(
+        IReadOnlyList<ShaderPreviewOperation> operations,
+        IReadOnlyList<ShaderPreviewLight> lights)
+    {
+        List<ShaderPreviewOperation>? rewritten = null;
+        for (int i = 0; i < operations.Count; i++)
+        {
+            if (operations[i] is ShaderPreviewDraw draw &&
+                TryDetectAdditionalLightsStride(draw.Pass, out int declaredStride) &&
+                declaredStride != AdditionalLightBufferStride)
+            {
+                if (rewritten == null)
+                {
+                    rewritten = new List<ShaderPreviewOperation>(operations.Count);
+                    for (int j = 0; j < i; j++)
+                    {
+                        rewritten.Add(operations[j]);
+                    }
+                }
+
+                var updatedBuffers = draw.StructuredBuffers != null
+                    ? new Dictionary<string, ShaderPreviewStructuredBufferData>(draw.StructuredBuffers, StringComparer.Ordinal)
+                    : new Dictionary<string, ShaderPreviewStructuredBufferData>(StringComparer.Ordinal);
+                updatedBuffers["_AdditionalLightsBuffer"] = CreateAdditionalLightsBuffer(lights, declaredStride);
+                rewritten.Add(draw with { StructuredBuffers = updatedBuffers });
+            }
+            else
+            {
+                rewritten?.Add(operations[i]);
+            }
+        }
+
+        return rewritten ?? operations;
+    }
+
+    internal static bool TryDetectAdditionalLightsStride(LegacyShaderPreviewPass pass, out int declaredStride)
+    {
+        foreach (var stage in pass.Stages)
+        {
+            foreach (var binding in stage.StructuredBuffers)
+            {
+                if (binding.Name == "_AdditionalLightsBuffer" &&
+                    TryReadDxbcStructuredStride(stage.Bytecode, binding.Slot, out declaredStride) &&
+                    declaredStride >= AdditionalLightStructBytesLegacy)
+                {
+                    return true;
+                }
+            }
+        }
+
+        declaredStride = 0;
+        return false;
+    }
+
+    private static bool TryReadDxbcStructuredStride(byte[] bytecode, int targetSlot, out int stride)
+    {
+        stride = 0;
+        ReadOnlySpan<byte> span = bytecode;
+        if (span.Length < 32 || !span[..4].SequenceEqual("DXBC"u8))
+        {
+            return false;
+        }
+
+        uint totalSize = BinaryPrimitives.ReadUInt32LittleEndian(span[24..]);
+        if (totalSize != (uint)span.Length)
+        {
+            return false;
+        }
+
+        uint chunkCount = BinaryPrimitives.ReadUInt32LittleEndian(span[28..]);
+        if (chunkCount > 64 || chunkCount * 4 > (uint)(span.Length - 32))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> program = default;
+        for (uint i = 0; i < chunkCount; i++)
+        {
+            uint offset = BinaryPrimitives.ReadUInt32LittleEndian(span[(int)(32 + i * 4)..]);
+            if (offset < 32 + chunkCount * 4 || offset > (uint)(span.Length - 8))
+            {
+                return false;
+            }
+            var chunk = span[(int)offset..];
+            uint len = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
+            if (len > (uint)(chunk.Length - 8))
+            {
+                return false;
+            }
+            if (chunk[..4].SequenceEqual("SHDR"u8) || chunk[..4].SequenceEqual("SHEX"u8))
+            {
+                program = chunk.Slice(8, (int)len);
+                break;
+            }
+        }
+
+        if (program.Length < 8 || (program.Length & 3) != 0)
+        {
+            return false;
+        }
+
+        int pos = 8;
+        while (pos + 4 <= program.Length)
+        {
+            uint token = BinaryPrimitives.ReadUInt32LittleEndian(program[pos..]);
+            uint opcode = token & 0x7FFu;
+            uint words = opcode == 53u
+                ? (pos + 8 <= program.Length ? BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]) : 0u)
+                : (token >> 24) & 0x7Fu;
+            if (words == 0 || words > (uint)((program.Length - pos) / 4))
+            {
+                break;
+            }
+
+            if (opcode == 162u && words == 4u && (token & 0x80000000u) == 0)
+            {
+                uint operand = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]);
+                if (((operand >> 20) & 3u) == 1u && (operand & 0x9FC00000u) == 0)
+                {
+                    uint slot = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 8)..]);
+                    uint declared = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 12)..]);
+                    if ((int)slot == targetSlot && declared is >= 4u and <= 4096u && (declared & 3u) == 0)
+                    {
+                        stride = (int)declared;
+                        return true;
+                    }
+                }
+            }
+
+            pos += (int)words * 4;
+        }
+
+        return false;
+    }
+
+    private static ShaderPreviewTexture CreateApvL0FallbackTexture(NumericsVector3 ambientLinear)
+    {
+        float[] rgba = [ambientLinear.X, ambientLinear.Y, ambientLinear.Z, 0.5f];
+        byte[] bytes = MemoryMarshal.AsBytes(rgba.AsSpan()).ToArray();
+        return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba32Float, 16, false, bytes, 1, 1, 1, 0,
+            ArraySize: 1, VolumeDepth: 1, Dimension: ShaderPreviewTextureDimension.Texture3D);
     }
 
     private static ShaderPreviewDraw CreateDeferredResolveDraw(
@@ -1226,6 +1534,31 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         lightMode.Equals("UniversalForwardOnly", StringComparison.OrdinalIgnoreCase) ||
         lightMode.Equals("LightweightForward", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsDecalPass(string lightMode) =>
+        lightMode.StartsWith("UniversalDecal", StringComparison.OrdinalIgnoreCase) ||
+        lightMode.StartsWith("Decal", StringComparison.OrdinalIgnoreCase) ||
+        lightMode.StartsWith("DBuffer", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsExplicitSecondaryPass(ShaderPreviewPassDefinition pass)
+    {
+        if (!string.IsNullOrEmpty(pass.Name) &&
+            (pass.Name.Contains("Outline", StringComparison.OrdinalIgnoreCase) ||
+             pass.Name.Contains("Additive", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(pass.RenderState) &&
+            (pass.RenderState.Contains("Cull Front", StringComparison.OrdinalIgnoreCase) ||
+             pass.RenderState.Contains("Blend One One", StringComparison.OrdinalIgnoreCase) ||
+             pass.RenderState.Contains("Blend SrcAlpha One", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     private static bool IsMode(ShaderPreviewPassDefinition pass, string mode) =>
         IsMode(pass.LightMode, mode);
 
@@ -1331,33 +1664,18 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     }
 
     /// <summary>
-    /// Packs up to 32 active scene lights (RH -> Unity LH) into both URP Forward uniform arrays
-    /// and URP Forward+ structured buffers (<c>_AdditionalLightsBuffer</c>, single-bin <c>urp_ZBinBuffer</c>,
-    /// <c>urp_TileBuffer</c>, and bit-packed <c>_FPParams0..2</c>).
+    /// Packs up to <see cref="MaxAdditionalLights"/> (256) active scene lights (RH -> Unity LH) into both URP Forward
+    /// uniform arrays and URP Forward+ structured buffers (<c>_AdditionalLightsBuffer</c> at both 80B pre-URP-14 and
+    /// 84B URP-14+/Unity 6 strides, single-cluster <c>urp_ZBinBuffer</c>, <c>urp_TileBuffer</c>, and float <c>_FPParams0..2</c>).
     /// Additional directional lights are placed first so Forward+ directional and cluster loops match Unity URP.
     /// </summary>
     internal static PackedUrpAdditionalLights PackAdditionalLights(
         IReadOnlyList<Scene3DLightInfo>? lights,
-        bool linearColorSpace = true)
+        bool linearColorSpace = true,
+        int reflectionProbeCount = 0,
+        int additionalLightStride = AdditionalLightBufferStride)
     {
-        var positions = new NumericsVector4[MaxAdditionalLights];
-        var colors = new NumericsVector4[MaxAdditionalLights];
-        var attenuations = new NumericsVector4[MaxAdditionalLights];
-        var spotDirs = new NumericsVector4[MaxAdditionalLights];
-        var occlusionProbes = new NumericsVector4[MaxAdditionalLights];
-        var layerMasks = new NumericsVector4[MaxAdditionalLights];
-
-        for (int i = 0; i < MaxAdditionalLights; i++)
-        {
-            positions[i] = new NumericsVector4(0f, 1f, 0f, 0f);
-            colors[i] = NumericsVector4.Zero;
-            attenuations[i] = new NumericsVector4(0f, 1f, 0f, 1f);
-            spotDirs[i] = new NumericsVector4(0f, 0f, 1f, 0f);
-            occlusionProbes[i] = DefaultOcclusionProbeChannel;
-            layerMasks[i] = new NumericsVector4(AllLightLayerMaskFloat, 0f, 0f, 0f);
-        }
-
-        var ordered = new List<Scene3DLightInfo>(MaxAdditionalLights);
+        var ordered = new List<Scene3DLightInfo>(Math.Min(lights?.Count ?? 0, MaxAdditionalLights));
         int directionalCount = 0;
         if (lights is { Count: > 0 })
         {
@@ -1381,9 +1699,12 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         }
 
         int count = ordered.Count;
-        int bufferEntries = Math.Max(1, count);
-        var sbBytes = new byte[bufferEntries * AdditionalLightStructBytes];
-        var sbFloats = MemoryMarshal.Cast<byte, float>(sbBytes.AsSpan());
+        var positions = new NumericsVector4[count];
+        var colors = new NumericsVector4[count];
+        var attenuations = new NumericsVector4[count];
+        var spotDirs = new NumericsVector4[count];
+        var occlusionProbes = new NumericsVector4[count];
+        var layerMasks = new NumericsVector4[count];
 
         for (int i = 0; i < count; i++)
         {
@@ -1396,7 +1717,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     SoftUniformDefaults.SrgbToLinear(rawRgb.Z))
                 : rawRgb;
             float intensity = float.IsFinite(light.Intensity) ? Math.Clamp(light.Intensity, 0f, 64f) : 0f;
-            var color4 = new NumericsVector4(rgb * intensity, 1f);
+            var color4 = new NumericsVector4(rgb * intensity, 0f);
 
             NumericsVector4 pos4;
             NumericsVector4 atten4;
@@ -1413,13 +1734,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             {
                 var posLH = ConvertPointRhToLh(light.DirectionOrPositionRH);
                 float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
-                float invRangeSq = 1f / (range * range);
+                float invRangeSq = 1f / MathF.Max(0.0001f, range * range);
                 pos4 = new NumericsVector4(posLH, 1f);
 
                 if (light.Kind == LightType.Spot)
                 {
                     var forwardLH = ConvertDirectionRhToLh(light.EffectiveDirectionRH, NumericsVector3.UnitZ);
-                    float outerDeg = float.IsFinite(light.SpotAngle) ? Math.Clamp(light.SpotAngle, 1f, 179f) : 30f;
+                    float outerDeg = float.IsFinite(light.SpotAngle) ? Math.Clamp(light.SpotAngle, 2.6f, 179f) : 30f;
                     float innerDeg = float.IsFinite(light.InnerSpotAngle) && light.InnerSpotAngle > 0f
                         ? Math.Clamp(light.InnerSpotAngle, 0.5f, MathF.Max(0.5f, outerDeg - 0.1f))
                         : outerDeg * 0.8f;
@@ -1427,12 +1748,12 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     float cosInner = MathF.Cos(innerDeg * 0.5f * (MathF.PI / 180f));
                     float invAngleRange = 1f / MathF.Max(cosInner - cosOuter, 1e-3f);
                     float angleOffset = -cosOuter * invAngleRange;
-                    atten4 = new NumericsVector4(invRangeSq, 1f, invAngleRange, angleOffset);
+                    atten4 = new NumericsVector4(invRangeSq, 1f / 0.36f, invAngleRange, angleOffset);
                     spotDir4 = new NumericsVector4(-forwardLH, 0f);
                 }
                 else
                 {
-                    atten4 = new NumericsVector4(invRangeSq, 1f, 0f, 1f);
+                    atten4 = new NumericsVector4(invRangeSq, 1f / 0.36f, 0f, 1f);
                     spotDir4 = new NumericsVector4(0f, 0f, 1f, 0f);
                 }
             }
@@ -1442,9 +1763,107 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             attenuations[i] = atten4;
             spotDirs[i] = spotDir4;
             occlusionProbes[i] = DefaultOcclusionProbeChannel;
-            layerMasks[i] = new NumericsVector4(AllLightLayerMaskFloat, 0f, 0f, 0f);
+            layerMasks[i] = new NumericsVector4(BitConverter.UInt32BitsToSingle(light.RenderingLayerMask), 0f, 0f, 0f);
+        }
 
-            int baseFloat = i * 20;
+        byte[] sbBytes80 = PackAdditionalLightsStructuredBuffer(
+            count, positions, colors, attenuations, spotDirs, occlusionProbes, layerMasks, AdditionalLightStructBytesLegacy);
+        byte[] sbBytes84 = PackAdditionalLightsStructuredBuffer(
+            count, positions, colors, attenuations, spotDirs, occlusionProbes, layerMasks, AdditionalLightStructBytesWithLayerMask);
+
+        int effectiveStride = additionalLightStride >= AdditionalLightStructBytesLegacy && (additionalLightStride & 3) == 0
+            ? additionalLightStride
+            : AdditionalLightBufferStride;
+        byte[] primarySbBytes = effectiveStride switch
+        {
+            AdditionalLightStructBytesLegacy => sbBytes80,
+            AdditionalLightStructBytesWithLayerMask => sbBytes84,
+            _ => PackAdditionalLightsStructuredBuffer(
+                count, positions, colors, attenuations, spotDirs, occlusionProbes, layerMasks, effectiveStride)
+        };
+
+        // One conservative Forward+ cluster. URP intersects the ZBin and tile bit sets, then adds
+        // URP_FP_DIRECTIONAL_LIGHTS_COUNT to each punctual index in LIGHT_LOOP_BEGIN.
+        int punctualCount = count - directionalCount;
+        int safeProbeCount = Math.Max(0, reflectionProbeCount);
+        int entities = punctualCount + safeProbeCount;
+        int words = (entities + 31) / 32;
+        var zBinBytes = new byte[((2 + words + 3) / 4) * 16];
+        var tileBytes = new byte[Math.Max(1, (words + 3) / 4) * 16];
+        const uint emptyRange = 0xFFFFu;
+        uint lightRange = punctualCount == 0 ? emptyRange : (uint)(punctualCount - 1) << 16;
+        BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(0, 4), lightRange);
+        uint probeRange = safeProbeCount == 0 ? emptyRange : ((uint)(entities - 1) << 16) | (uint)punctualCount;
+        BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(4, 4), probeRange);
+        for (int word = 0; word < words; word++)
+        {
+            int bits = Math.Min(32, entities - word * 32);
+            uint mask = uint.MaxValue >> (32 - bits);
+            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan((2 + word) * 4, 4), mask);
+            BinaryPrimitives.WriteUInt32LittleEndian(tileBytes.AsSpan(word * 4, 4), mask);
+        }
+
+        bool hasClusterContent = count > 0 || safeProbeCount > 0;
+        var fpParams0 = hasClusterContent
+            ? new NumericsVector4(0f, 0f, punctualCount, directionalCount)
+            : NumericsVector4.Zero;
+        var fpParams1 = hasClusterContent
+            ? new NumericsVector4(0f, 0f, 1f, words)
+            : NumericsVector4.Zero;
+        var fpParams2 = hasClusterContent
+            ? new NumericsVector4(1f, 1f, 0f, 0f)
+            : NumericsVector4.Zero;
+
+        return new PackedUrpAdditionalLights(
+            Count: count,
+            DirectionalCount: directionalCount,
+            Positions: positions,
+            Colors: colors,
+            Attenuations: attenuations,
+            SpotDirections: spotDirs,
+            OcclusionProbes: occlusionProbes,
+            LayerMasks: layerMasks,
+            StructuredBufferBytes: primarySbBytes,
+            StructuredBufferStride: effectiveStride,
+            ZBinBufferBytes: zBinBytes,
+            TileBufferBytes: tileBytes,
+            FpParams0: fpParams0,
+            FpParams1: fpParams1,
+            FpParams2: fpParams2)
+        {
+            StructuredBufferBytes80 = sbBytes80,
+            StructuredBufferBytes84 = sbBytes84
+        };
+    }
+
+    internal static byte[] PackAdditionalLightsStructuredBuffer(
+        int count,
+        ReadOnlySpan<NumericsVector4> positions,
+        ReadOnlySpan<NumericsVector4> colors,
+        ReadOnlySpan<NumericsVector4> attenuations,
+        ReadOnlySpan<NumericsVector4> spotDirections,
+        ReadOnlySpan<NumericsVector4> occlusionProbes,
+        ReadOnlySpan<NumericsVector4> layerMasks,
+        int strideBytes)
+    {
+        int safeStride = strideBytes >= AdditionalLightStructBytesLegacy && (strideBytes & 3) == 0
+            ? strideBytes
+            : AdditionalLightStructBytesLegacy;
+        int safeCount = Math.Clamp(count, 0, positions.Length);
+        int bufferEntries = Math.Max(1, safeCount);
+        var sbBytes = new byte[bufferEntries * safeStride];
+        var sbFloats = MemoryMarshal.Cast<byte, float>(sbBytes.AsSpan());
+        int floatsPerEntry = safeStride / sizeof(float);
+
+        for (int i = 0; i < safeCount; i++)
+        {
+            int baseFloat = i * floatsPerEntry;
+            var pos4 = positions[i];
+            var color4 = colors[i];
+            var atten4 = attenuations[i];
+            var spotDir4 = spotDirections[i];
+            var occ4 = i < occlusionProbes.Length ? occlusionProbes[i] : DefaultOcclusionProbeChannel;
+
             sbFloats[baseFloat + 0] = pos4.X;
             sbFloats[baseFloat + 1] = pos4.Y;
             sbFloats[baseFloat + 2] = pos4.Z;
@@ -1461,79 +1880,40 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             sbFloats[baseFloat + 13] = spotDir4.Y;
             sbFloats[baseFloat + 14] = spotDir4.Z;
             sbFloats[baseFloat + 15] = spotDir4.W;
-            sbFloats[baseFloat + 16] = DefaultOcclusionProbeChannel.X;
-            sbFloats[baseFloat + 17] = DefaultOcclusionProbeChannel.Y;
-            sbFloats[baseFloat + 18] = DefaultOcclusionProbeChannel.Z;
-            sbFloats[baseFloat + 19] = DefaultOcclusionProbeChannel.W;
+            sbFloats[baseFloat + 16] = occ4.X;
+            sbFloats[baseFloat + 17] = occ4.Y;
+            sbFloats[baseFloat + 18] = occ4.Z;
+            sbFloats[baseFloat + 19] = occ4.W;
+
+            if (safeStride >= AdditionalLightStructBytesWithLayerMask)
+            {
+                uint maskBits = i < layerMasks.Length
+                    ? BitConverter.SingleToUInt32Bits(layerMasks[i].X)
+                    : uint.MaxValue;
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    sbBytes.AsSpan(i * safeStride + AdditionalLightStructBytesLegacy, sizeof(uint)),
+                    maskBits);
+            }
         }
 
-        if (count == 0)
+        if (safeCount == 0)
         {
             sbFloats[9] = 1f;
             sbFloats[11] = 1f;
             sbFloats[14] = 1f;
             sbFloats[16] = DefaultOcclusionProbeChannel.X;
-        }
-
-        var zBinBytes = new byte[ForwardPlusZBinEntries * 16];
-        var tileBytes = new byte[ForwardPlusTileEntries * 16];
-        NumericsVector4 fpParams0 = NumericsVector4.Zero;
-        NumericsVector4 fpParams1 = NumericsVector4.Zero;
-        NumericsVector4 fpParams2 = NumericsVector4.Zero;
-
-        if (count > 0)
-        {
-            int punctualCount = count - directionalCount;
-            uint lightsHeader = punctualCount > 0
-                ? ((uint)directionalCount & 0xFFFFu) | (((uint)(count - 1) & 0xFFFFu) << 16)
-                : 0x0000FFFFu;
-            const uint emptyRangeHeader = 0x0000FFFFu;
-
-            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(0, 4), lightsHeader);
-            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(4, 4), emptyRangeHeader);
-            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(8, 4), emptyRangeHeader);
-            BinaryPrimitives.WriteUInt32LittleEndian(zBinBytes.AsSpan(12, 4), emptyRangeHeader);
-
-            uint tileMask = 0u;
-            for (int i = directionalCount; i < count && i < 32; i++)
+            sbFloats[17] = DefaultOcclusionProbeChannel.Y;
+            sbFloats[18] = DefaultOcclusionProbeChannel.Z;
+            sbFloats[19] = DefaultOcclusionProbeChannel.W;
+            if (safeStride >= AdditionalLightStructBytesWithLayerMask)
             {
-                tileMask |= 1u << i;
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    sbBytes.AsSpan(AdditionalLightStructBytesLegacy, sizeof(uint)),
+                    uint.MaxValue);
             }
-            BinaryPrimitives.WriteUInt32LittleEndian(tileBytes.AsSpan(0, 4), tileMask);
-
-            fpParams0 = new NumericsVector4(
-                0f, // zBinScale -> always bin 0
-                0f, // zBinOffset -> always bin 0
-                BitConverter.UInt32BitsToSingle((uint)count),
-                BitConverter.UInt32BitsToSingle((uint)directionalCount));
-            fpParams1 = new NumericsVector4(
-                0f, // tileScale.x -> tile 0
-                0f, // tileScale.y -> tile 0
-                BitConverter.UInt32BitsToSingle(1u), // tileWidth = 1
-                BitConverter.UInt32BitsToSingle(1u)); // wordsPerTile = 1
-            fpParams2 = new NumericsVector4(
-                BitConverter.UInt32BitsToSingle(1u), // zBinCount = 1
-                BitConverter.UInt32BitsToSingle(1u), // tileCount = 1
-                0f,
-                0f);
         }
 
-        return new PackedUrpAdditionalLights(
-            Count: count,
-            DirectionalCount: directionalCount,
-            Positions: positions,
-            Colors: colors,
-            Attenuations: attenuations,
-            SpotDirections: spotDirs,
-            OcclusionProbes: occlusionProbes,
-            LayerMasks: layerMasks,
-            StructuredBufferBytes: sbBytes,
-            StructuredBufferStride: AdditionalLightStructBytes,
-            ZBinBufferBytes: zBinBytes,
-            TileBufferBytes: tileBytes,
-            FpParams0: fpParams0,
-            FpParams1: fpParams1,
-            FpParams2: fpParams2);
+        return sbBytes;
     }
 
     /// <summary>

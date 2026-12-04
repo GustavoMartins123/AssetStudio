@@ -9,10 +9,10 @@ namespace AssetStudio
     {
         internal static ShaderPreviewState Read(SerializedShaderState state, IReadOnlyDictionary<string, NumericsVector4> values)
         {
-            if (state.fogMode is not (FogMode.Unknown or FogMode.Disabled))
-            {
-                throw new NotSupportedException("The pass requires fixed-function fog.");
-            }
+            // Fixed-function Fog { Mode Linear/Exp/Exp2 } blocks are ignored by SM4+/D3D11 programmable shaders;
+            // parse them gracefully instead of aborting the pass.
+            _ = TryReadFixedFunctionFog(state, values, out _, out _, out _, out _, out _);
+
             if (state.rtBlend is null or { Length: 0 })
             {
                 throw new InvalidDataException("The pass is missing its render-target blend state.");
@@ -106,6 +106,54 @@ namespace AssetStudio
                     value = property.X;
                 }
                 return float.IsFinite(value) ? value : throw new InvalidDataException($"Non-finite ShaderLab value for '{command}'.");
+            }
+        }
+
+        internal static bool TryReadFixedFunctionFog(
+            SerializedShaderState state,
+            IReadOnlyDictionary<string, NumericsVector4> values,
+            out FogMode mode,
+            out float start,
+            out float end,
+            out float density,
+            out NumericsVector4 color)
+        {
+            mode = state.fogMode;
+            start = ReadOptionalFloat(state.fogStart, values, 0f);
+            end = ReadOptionalFloat(state.fogEnd, values, 300f);
+            density = ReadOptionalFloat(state.fogDensity, values, 0f);
+            color = ReadOptionalVector(state.fogColor, values, NumericsVector4.Zero);
+            return mode is FogMode.Linear or FogMode.Exp or FogMode.Exp2;
+
+            static float ReadOptionalFloat(SerializedShaderFloatValue? field, IReadOnlyDictionary<string, NumericsVector4> props, float fallback)
+            {
+                if (field == null)
+                {
+                    return fallback;
+                }
+                float value = field.val;
+                if (HasProperty(field) && props.TryGetValue(field.name, out var prop))
+                {
+                    value = prop.X;
+                }
+                return float.IsFinite(value) ? value : fallback;
+            }
+
+            static NumericsVector4 ReadOptionalVector(SerializedShaderVectorValue? field, IReadOnlyDictionary<string, NumericsVector4> props, NumericsVector4 fallback)
+            {
+                if (field == null)
+                {
+                    return fallback;
+                }
+                if (!string.IsNullOrEmpty(field.name) && field.name != "<noninit>" && props.TryGetValue(field.name, out var prop))
+                {
+                    return prop;
+                }
+                return new NumericsVector4(
+                    ReadOptionalFloat(field.x, props, fallback.X),
+                    ReadOptionalFloat(field.y, props, fallback.Y),
+                    ReadOptionalFloat(field.z, props, fallback.Z),
+                    ReadOptionalFloat(field.w, props, fallback.W));
             }
         }
 
