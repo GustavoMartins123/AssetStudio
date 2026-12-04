@@ -912,6 +912,110 @@ public sealed class Scene3DShaderViewTests
         Assert.False(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(emptyVsPass));
         var dotsPass = fastPass with { Keywords = ["DOTS_INSTANCING_ON"] };
         Assert.False(D3D11ShaderPreviewRenderer.SupportsScenePassVariant(dotsPass));
+
+        // _GBUFFER_NORMALS_OCT is disfavored in both URP keyword sets so non-octahedral GBuffer variants are preferred.
+        Assert.Contains("_GBUFFER_NORMALS_OCT", ShaderPreviewService.UnsupportedUniversalKeywordSet);
+        Assert.Contains("_GBUFFER_NORMALS_OCT", RenderPipelineKeywordMatcher.EmulatedRuntimeKeywords);
+    }
+
+    [Fact]
+    public void ProbeAtlasLayout_CapsDimensionsFor64LargeProbesWithinD3D11Limit()
+    {
+        var largeProbes = Enumerable.Repeat((FaceSize: 1024, MipCount: 7), 64).ToArray();
+        var (width, height, effectiveMaxFaceSize, locations, tiles) =
+            D3D11ShaderPreviewRenderer.SceneRenderer.ComputeProbeAtlasLayout(largeProbes);
+
+        Assert.InRange(width, 2, D3D11ShaderPreviewRenderer.SceneRenderer.MaxProbeAtlasDimension);
+        Assert.InRange(height, 2, D3D11ShaderPreviewRenderer.SceneRenderer.MaxProbeAtlasDimension);
+        Assert.True(effectiveMaxFaceSize < 1024);
+        Assert.Equal(64 * 7, tiles.Count);
+        Assert.Equal(tiles.Count, locations.Length);
+        for (int i = 0; i < tiles.Count; i++)
+        {
+            var (x, y) = locations[i];
+            int side = tiles[i].Size;
+            Assert.True(x >= 0 && x + side <= width, $"Tile {i} X range [{x}..{x + side}) exceeds width {width}.");
+            Assert.True(y >= 0 && y + side <= height, $"Tile {i} Y range [{y}..{y + side}) exceeds height {height}.");
+        }
+    }
+
+    [Fact]
+    public void IsFrameDependentParameter_UnwrapsInstancedShAndGiParameters()
+    {
+        var pass = CreateTexturedDxbcPass("_MainTex");
+        var draw = Draw(pass);
+        var scene = CreateScene([draw], new Dictionary<string, ShaderPreviewTexture>());
+
+        string[] instancedParams =
+        [
+            "unity_SHArArray",
+            "unity_Builtins1Array[0].unity_SHArArray",
+            "unity_Builtins1Array[0].unity_SHCArray",
+            "unity_Builtins1Array[0].unity_SpecCube0_HDRArray"
+        ];
+        foreach (string paramName in instancedParams)
+        {
+            var p = new ShaderPreviewParameter(paramName, Offset: 0, Rows: 1, Columns: 4, ArraySize: 1, IsMatrix: false, Type: 3);
+            Assert.True(
+                D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(p, scene, draw),
+                $"Expected instanced parameter '{paramName}' to classify as frame-dependent.");
+        }
+    }
+
+    [Fact]
+    public void UnifiedPresentFallback_ReadsBackPixelsWhenSharedPresentUnavailable_AndConvertInterleavedGuardsNonFiniteTangents()
+    {
+        // 1. When UseSharedPresent=true and RequireCpuReadback=false fall back to readback target (non-D3D11 or mutex timeout),
+        //    SceneRenderer must still return valid RGBA pixels instead of an empty invalid frame.
+        var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan");
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+            BaseColorLinear: NVector4.One,
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f)));
+        float[] tri =
+        [
+            0f, 0f, 0f,  0f, 0f, 1f,  0f, 0f,
+            1f, 0f, 0f,  0f, 0f, 1f,  1f, 0f,
+            0f, 1f, 0f,  0f, 0f, 1f,  0f, 1f
+        ];
+        renderer.AddMesh(0, tri, [0, 1, 2]);
+        var view = NMatrix.CreateLookAt(new NVector3(0f, 0f, 5f), NVector3.Zero, NVector3.UnitY);
+        var proj = NMatrix.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 100f);
+        var frame = renderer.Render(
+            [new Scene3DShaderDraw(0, 1, 0, NMatrix.Identity, 5f, IsFallbackPbr: true)],
+            view, proj, new NVector3(0f, 0f, 5f), 16, 16, 0f, CancellationToken.None,
+            new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UseSharedPresent: true, RequireCpuReadback: false, UnifiedMode: true));
+
+        Assert.Equal(0, frame.SharedPresentHandle);
+        Assert.Equal(16 * 16 * 4, frame.RgbaPixels.Length);
+        Assert.True(AssetStudio.Avalonia.MeshPreviewControl.IsValidSceneShaderFrame(frame));
+
+        // 2. Huge coordinates + near-degenerate UVs must produce strictly finite normals & tangents (zero NaN/Inf).
+        float[] extremeTri =
+        [
+            0f, 0f, 0f,       float.NaN, 0f, 0f,  0f, 0f,
+            1e32f, 0f, 0f,    0f, 1e30f, 0f,      1e-3f, 0f,
+            0f, 1e32f, 0f,    0f, 0f, 1f,         0f, 1e-4f
+        ];
+        var prepared = Scene3DShaderAssetSession.ConvertInterleavedToVertices(extremeTri, [0, 1, 2]);
+        for (int i = 0; i < prepared.Vertices.Length; i++)
+        {
+            var v = prepared.Vertices[i];
+            Assert.True(float.IsFinite(v.Normal.X) && float.IsFinite(v.Normal.Y) && float.IsFinite(v.Normal.Z));
+            Assert.True(float.IsFinite(v.Tangent.X) && float.IsFinite(v.Tangent.Y) && float.IsFinite(v.Tangent.Z) && float.IsFinite(v.Tangent.W));
+        }
+
+        // 3. Non-divisible m_UV1 length is rejected safely by Scene3DMeshGeometryBuilder.
+        var badUv1Mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        badUv1Mesh.m_Name = "MisalignedUv1";
+        badUv1Mesh.m_VertexCount = 3;
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(badUv1Mesh, true);
+        badUv1Mesh.m_Vertices = [0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f];
+        badUv1Mesh.m_Indices = [0u, 1u, 2u];
+        badUv1Mesh.m_UV1 = [0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f]; // 7 floats for 3 vertices -> not divisible!
+        var builtPayload = Scene3DMeshGeometryBuilder.BuildFromMesh(badUv1Mesh);
+        Assert.Null(builtPayload.Uv1);
     }
 
     private static LegacyShaderPreviewPass CreateTexturedDxbcPass(string textureName)

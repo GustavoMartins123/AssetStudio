@@ -760,7 +760,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             RunAcesTonemapPass(hdrTarget, _presentReadbackTarget, width, height);
-            return options.RequireCpuReadback
+            return (options.RequireCpuReadback || options.UseSharedPresent)
                 ? _device.ReadPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm)
                 : Array.Empty<byte>();
         }

@@ -2006,11 +2006,21 @@ namespace AssetStudio
                 return childEnv;
             }
 
-            bool childScaleValid = float.IsFinite(childEnv.m_Scale.X) && MathF.Abs(childEnv.m_Scale.X) > 1e-5f
-                && float.IsFinite(childEnv.m_Scale.Y) && MathF.Abs(childEnv.m_Scale.Y) > 1e-5f;
-            bool childOffsetValid = float.IsFinite(childEnv.m_Offset.X) && float.IsFinite(childEnv.m_Offset.Y);
-            var scale = childScaleValid ? childEnv.m_Scale : ancestorEnv.m_Scale;
-            var offset = childOffsetValid ? childEnv.m_Offset : ancestorEnv.m_Offset;
+            bool childHasNonDefaultScale = float.IsFinite(childEnv.m_Scale.X) && float.IsFinite(childEnv.m_Scale.Y)
+                && MathF.Abs(childEnv.m_Scale.X) > 1e-5f && MathF.Abs(childEnv.m_Scale.Y) > 1e-5f
+                && (MathF.Abs(childEnv.m_Scale.X - 1f) > 1e-4f || MathF.Abs(childEnv.m_Scale.Y - 1f) > 1e-4f);
+            bool ancestorHasValidScale = float.IsFinite(ancestorEnv.m_Scale.X) && float.IsFinite(ancestorEnv.m_Scale.Y)
+                && MathF.Abs(ancestorEnv.m_Scale.X) > 1e-5f && MathF.Abs(ancestorEnv.m_Scale.Y) > 1e-5f;
+            bool childHasNonDefaultOffset = float.IsFinite(childEnv.m_Offset.X) && float.IsFinite(childEnv.m_Offset.Y)
+                && (MathF.Abs(childEnv.m_Offset.X) > 1e-4f || MathF.Abs(childEnv.m_Offset.Y) > 1e-4f);
+            bool ancestorHasValidOffset = float.IsFinite(ancestorEnv.m_Offset.X) && float.IsFinite(ancestorEnv.m_Offset.Y);
+
+            var scale = childHasNonDefaultScale
+                ? childEnv.m_Scale
+                : (ancestorHasValidScale ? ancestorEnv.m_Scale : childEnv.m_Scale);
+            var offset = childHasNonDefaultOffset
+                ? childEnv.m_Offset
+                : (ancestorHasValidOffset ? ancestorEnv.m_Offset : childEnv.m_Offset);
             return new UnityTexEnv(ancestorEnv.m_Texture, scale, offset);
         }
 

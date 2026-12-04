@@ -1755,7 +1755,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool isLinear = isSrp || scene.LinearColorSpace;
             bool transparent = !isDeferredGBuffer && (isSrp
                 ? (scene.RenderQueue > 2500 || draws.Any(static d => HasColorBlending(d.Pass.State)))
-                : draws.Any(static d => HasColorBlending(d.Pass.State)));
+                : (draws.Any(static d => HasColorBlending(d.Pass.State)) || grabTextures.Count > 0));
             var frameValues = new Dictionary<string, NumericsVector4>(32 + (scene.CameraTextures.Count + grabTextures.Count) * 2, StringComparer.Ordinal);
             PopulateLegacyFrameValues(frameValues, scene, isLinear, ProbeTargetSize, ProbeTargetSize, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, sceneLighting: null, grabTextures);
             var ownedConstantBuffers = new List<GpuBufferHandle>();
@@ -2603,10 +2603,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 var material = _materials[item.MaterialKey];
 
-                // Built-in gamma transparent shaders output sRGB; render contiguous runs into _builtinGammaTarget
-                // and merge them via premultiplied sRGB-to-linear alpha blending so they are never double-gamma-encoded
-                // while preserving exact back-to-front ordering with linear URP/Fallback PBR transparents.
-                if (unifiedTransparentPass && !material.IsLinear)
+                // Built-in gamma transparent shaders output sRGB; render contiguous non-GrabPass runs into
+                // _builtinGammaTarget and merge them via premultiplied sRGB-to-linear alpha blending so they are never
+                // double-gamma-encoded. Materials that sample camera/grab textures (_opaqueCopy is linear HDR) render
+                // directly into linear colorTarget to avoid double-linearizing refracted backgrounds.
+                if (unifiedTransparentPass && !material.IsLinear && !material.HasCameraTextures)
                 {
                     EnsureBuiltinGammaTarget(frameCtx.Width, frameCtx.Height);
                     _device.ClearBindings();
@@ -2625,7 +2626,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             break;
                         }
                         var runMat = _materials[runItem.MaterialKey];
-                        if (runMat.IsLinear)
+                        if (runMat.IsLinear || runMat.HasCameraTextures)
                         {
                             break;
                         }
@@ -5381,7 +5382,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ShaderPreviewDraw draw,
             IReadOnlySet<string>? grabTextures = null)
         {
-            string name = param.Name;
+            ShaderPreviewService.TryUnwrapInstancedParameterName(param.Name, out string name, out _);
             if (param.IsMatrix)
             {
                 return name is not (

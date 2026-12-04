@@ -577,6 +577,32 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        public void MergeTexEnvWithAncestor_PreservesAncestorStWhenChildHasDefaultSt_AndHonorsExplicitChildSt()
+        {
+            var ancestorPtr = new PPtr<Texture>(0, 9001L, null!);
+            var nullPtr = new PPtr<Texture>(0, 0L, null!);
+            var ancestorEnv = new UnityTexEnv(ancestorPtr, new Vector2(4f, 6f), new Vector2(0.25f, 0.5f));
+
+            // 1. Child with null texture + default (1,1)/(0,0) ST MUST inherit ancestor's texture AND explicit ST.
+            var defaultChildEnv = new UnityTexEnv(nullPtr, new Vector2(1f, 1f), new Vector2(0f, 0f));
+            var mergedDefault = MaterialPbrApproximationResolver.MergeTexEnvWithAncestor(defaultChildEnv, ancestorEnv);
+            Assert.Equal(9001L, mergedDefault.m_Texture.m_PathID);
+            Assert.Equal(4f, mergedDefault.m_Scale.X, 4);
+            Assert.Equal(6f, mergedDefault.m_Scale.Y, 4);
+            Assert.Equal(0.25f, mergedDefault.m_Offset.X, 4);
+            Assert.Equal(0.5f, mergedDefault.m_Offset.Y, 4);
+
+            // 2. Child with null texture + explicit non-default ST MUST inherit ancestor's texture while preserving child ST.
+            var customChildEnv = new UnityTexEnv(nullPtr, new Vector2(2f, 3f), new Vector2(0.1f, 0.2f));
+            var mergedCustom = MaterialPbrApproximationResolver.MergeTexEnvWithAncestor(customChildEnv, ancestorEnv);
+            Assert.Equal(9001L, mergedCustom.m_Texture.m_PathID);
+            Assert.Equal(2f, mergedCustom.m_Scale.X, 4);
+            Assert.Equal(3f, mergedCustom.m_Scale.Y, 4);
+            Assert.Equal(0.1f, mergedCustom.m_Offset.X, 4);
+            Assert.Equal(0.2f, mergedCustom.m_Offset.Y, 4);
+        }
+
         private static bool IsNativeTextureDecoderAvailable()
         {
             string baseDir = AppContext.BaseDirectory;

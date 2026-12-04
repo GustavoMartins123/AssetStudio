@@ -336,6 +336,7 @@ internal static class RenderPipelineKeywordMatcher
         "SHADOWS_CUBE",
         "SHADOWS_SCREEN",
         "_CASTING_PUNCTUAL_LIGHT_SHADOW",
+        "_GBUFFER_NORMALS_OCT",
         "VERTEXLIGHT_ON",
         "REFLECTION_PROBE_ROTATION",
         "REFLECTION_PROBE_BLENDING",

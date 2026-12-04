@@ -561,7 +561,8 @@ void main()
         private long pendingScene3DMeshUploadBytes;
         private readonly List<PendingScene3DTextureUpload> pendingScene3DTextureUploads = new();
         private SceneUniqueGpuMesh[]? sceneUniqueGpuMeshes;
-        private Scene3DOccluderMesh?[]? sceneOccluderMeshes;
+        private volatile Scene3DOccluderMesh?[]? sceneOccluderMeshes;
+        private int sceneOccluderLoadId = -1;
         private readonly Scene3DOcclusionCuller sceneOcclusionCuller = new();
         private SceneOcclusionVisibilitySnapshot? latestSceneOcclusionSnapshot;
         private readonly List<int> sceneOccludedIndicesScratch = new(512);
@@ -636,7 +637,10 @@ void main()
 
         private volatile bool scene3DGlMeshesDeferred;
         private volatile bool scene3DGlTexturesDeferred;
-        private bool scene3DGlFallbackSyncDispatched;
+        private bool scene3DGlMeshSyncInFlight;
+        private bool scene3DGlTextureSyncInFlight;
+        private bool scene3DGlMeshDeferredWhileSyncing;
+        private bool scene3DGlTextureDeferredWhileSyncing;
 
         private Scene3DPreviewSnapshot? activeSceneSnapshot;
         private Scene3DPreviewViewModel? activeSceneViewModel;
@@ -670,23 +674,85 @@ void main()
 
         internal void RequestDeferredGlFallbackSyncIfNeeded()
         {
-            var snapshot = activeSceneSnapshot;
-            if (!isScene3DMode || snapshot == null || scene3DGlFallbackSyncDispatched)
+            Scene3DPreviewSnapshot? snapshot;
+            bool needMeshes;
+            bool needTextures;
+            lock (scene3DUploadLock)
             {
-                return;
+                snapshot = activeSceneSnapshot;
+                if (!isScene3DMode || snapshot == null)
+                {
+                    return;
+                }
+
+                needMeshes = scene3DGlMeshesDeferred && !scene3DGlMeshSyncInFlight;
+                needTextures = scene3DGlTexturesDeferred && !scene3DGlTextureSyncInFlight;
+                if (!needMeshes && !needTextures)
+                {
+                    return;
+                }
+
+                if (needMeshes)
+                {
+                    scene3DGlMeshSyncInFlight = true;
+                    scene3DGlMeshesDeferred = false;
+                    scene3DGlMeshDeferredWhileSyncing = false;
+                }
+
+                if (needTextures)
+                {
+                    scene3DGlTextureSyncInFlight = true;
+                    scene3DGlTexturesDeferred = false;
+                    scene3DGlTextureDeferredWhileSyncing = false;
+                }
             }
 
-            bool needMeshes = scene3DGlMeshesDeferred;
-            bool needTextures = scene3DGlTexturesDeferred;
-            if (!needMeshes && !needTextures)
-            {
-                return;
-            }
-
-            scene3DGlFallbackSyncDispatched = true;
-            scene3DGlMeshesDeferred = false;
-            scene3DGlTexturesDeferred = false;
             Scene3DGlFallbackSyncRequested?.Invoke(snapshot, needMeshes, needTextures);
+        }
+
+        internal void NotifyDeferredGlFallbackSyncCompleted(
+            Scene3DPreviewSnapshot snapshot,
+            bool syncedMeshes,
+            bool syncedTextures,
+            bool completedSuccessfully)
+        {
+            bool shouldRedispatch = false;
+            lock (scene3DUploadLock)
+            {
+                if (!isScene3DMode || !ReferenceEquals(activeSceneSnapshot, snapshot))
+                {
+                    return;
+                }
+
+                if (syncedMeshes)
+                {
+                    scene3DGlMeshSyncInFlight = false;
+                    if (!completedSuccessfully || scene3DGlMeshDeferredWhileSyncing)
+                    {
+                        scene3DGlMeshesDeferred = true;
+                        scene3DGlMeshDeferredWhileSyncing = false;
+                    }
+                }
+
+                if (syncedTextures)
+                {
+                    scene3DGlTextureSyncInFlight = false;
+                    if (!completedSuccessfully || scene3DGlTextureDeferredWhileSyncing)
+                    {
+                        scene3DGlTexturesDeferred = true;
+                        scene3DGlTextureDeferredWhileSyncing = false;
+                    }
+                }
+
+                shouldRedispatch = completedSuccessfully
+                    && !ShouldDeferOpenGlStreamingUploads()
+                    && (scene3DGlMeshesDeferred || scene3DGlTexturesDeferred);
+            }
+
+            if (shouldRedispatch)
+            {
+                Dispatcher.UIThread.Post(RequestDeferredGlFallbackSyncIfNeeded, DispatcherPriority.Background);
+            }
         }
 
         public void SetScene3DDisplayMode(Scene3DDisplayMode mode)
@@ -1078,8 +1144,9 @@ void main()
             var filters = isUnifiedSingle ? null : vm!.CreateFilterOptions();
             var gpuMeshes = sceneUniqueGpuMeshes;
             int meshCount = gpuMeshes?.Length ?? 0;
-            IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluders = sceneOccluderMeshes != null
-                ? new SceneOccluderArrayDictionary(sceneOccluderMeshes)
+            var occludersSnapshot = sceneOccluderMeshes;
+            IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluders = occludersSnapshot != null
+                ? new SceneOccluderArrayDictionary(occludersSnapshot)
                 : null;
 
             Scene3DLiveTransformOverride[] transformOverrides;
@@ -1188,9 +1255,7 @@ void main()
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
             scene3DSuspendedByHiddenTab = false;
-            scene3DGlMeshesDeferred = false;
-            scene3DGlTexturesDeferred = false;
-            scene3DGlFallbackSyncDispatched = false;
+            ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
@@ -1217,6 +1282,8 @@ void main()
                 pendingResetSceneMeshes = false;
                 pendingScene3DTextureUploads.Clear();
                 pendingResetSceneTextures = true;
+                sceneOccluderMeshes = null;
+                sceneOccluderLoadId = loadId;
                 activeSceneLiveMaterialOverride = null;
                 ResetSessionOverridesLocked();
                 ClearPendingScene3DShaderFrameLocked();
@@ -1277,9 +1344,7 @@ void main()
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
             scene3DSuspendedByHiddenTab = false;
-            scene3DGlMeshesDeferred = false;
-            scene3DGlTexturesDeferred = false;
-            scene3DGlFallbackSyncDispatched = false;
+            ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
@@ -1331,6 +1396,8 @@ void main()
                 pendingScene3DTextureUploads.Clear();
                 pendingResetSceneMeshes = true;
                 pendingResetSceneTextures = true;
+                sceneOccluderMeshes = null;
+                sceneOccluderLoadId = loadId;
                 activeSceneLiveMaterialOverride = null;
                 ResetSessionOverridesLocked();
                 ClearPendingScene3DShaderFrameLocked();
@@ -1382,9 +1449,7 @@ void main()
             isScene3DMode = false;
             isUnifiedAssetPreviewMode = true;
             scene3DSuspendedByHiddenTab = false;
-            scene3DGlMeshesDeferred = false;
-            scene3DGlTexturesDeferred = false;
-            scene3DGlFallbackSyncDispatched = false;
+            ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             _scene3DDisplayMode = Scene3DDisplayMode.LitPbr;
@@ -1619,24 +1684,19 @@ void main()
                     if (addedAny)
                     {
                         scene3DGlMeshesDeferred = true;
+                        if (scene3DGlMeshSyncInFlight)
+                        {
+                            scene3DGlMeshDeferredWhileSyncing = true;
+                        }
                         if (maxIdx > 0)
                         {
-                            if (sceneOccluderMeshes == null || sceneOccluderMeshes.Length < maxIdx)
-                            {
-                                var resized = new Scene3DOccluderMesh?[maxIdx];
-                                if (sceneOccluderMeshes != null)
-                                {
-                                    Array.Copy(sceneOccluderMeshes, resized, sceneOccluderMeshes.Length);
-                                }
-                                sceneOccluderMeshes = resized;
-                            }
-
+                            var occluders = EnsureOccluderArrayCapacityLocked(currentLoadId, maxIdx);
                             for (int i = 0; i < batch.Count; i++)
                             {
                                 var item = batch[i];
-                                if (item.Payload != null && item.Payload.IsValid && (uint)item.MeshIndex < (uint)sceneOccluderMeshes.Length)
+                                if (item.Payload != null && item.Payload.IsValid && (uint)item.MeshIndex < (uint)occluders.Length)
                                 {
-                                    sceneOccluderMeshes[item.MeshIndex] = item.Payload.OccluderMesh;
+                                    occluders[item.MeshIndex] = item.Payload.OccluderMesh;
                                     occludersUpdated = true;
                                 }
                             }
@@ -1728,6 +1788,10 @@ void main()
                 if (deferGlUpload)
                 {
                     scene3DGlTexturesDeferred = true;
+                    if (scene3DGlTextureSyncInFlight)
+                    {
+                        scene3DGlTextureDeferredWhileSyncing = true;
+                    }
                 }
                 else
                 {
@@ -1823,9 +1887,7 @@ void main()
             isScene3DMode = false;
             isUnifiedAssetPreviewMode = false;
             scene3DSuspendedByHiddenTab = false;
-            scene3DGlMeshesDeferred = false;
-            scene3DGlTexturesDeferred = false;
-            scene3DGlFallbackSyncDispatched = false;
+            ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
@@ -1855,7 +1917,11 @@ void main()
             }
 
             MarkSceneShaderDirty();
-            sceneOccluderMeshes = null;
+            lock (scene3DUploadLock)
+            {
+                sceneOccluderMeshes = null;
+                sceneOccluderLoadId = -1;
+            }
             sceneOccludedIndicesScratch.Clear();
             sceneFrustumVisibleScratch.Clear();
             sceneOpaqueCullableBuckets.Clear();
@@ -1893,7 +1959,48 @@ void main()
             }
         }
 
-        private void CleanupScene3DMeshResources()
+        private void ResetDeferredGlFallbackSyncStateLocked(bool acquireLock)
+        {
+            if (acquireLock)
+            {
+                lock (scene3DUploadLock)
+                {
+                    ResetDeferredGlFallbackSyncStateLocked(acquireLock: false);
+                }
+                return;
+            }
+
+            scene3DGlMeshesDeferred = false;
+            scene3DGlTexturesDeferred = false;
+            scene3DGlMeshSyncInFlight = false;
+            scene3DGlTextureSyncInFlight = false;
+            scene3DGlMeshDeferredWhileSyncing = false;
+            scene3DGlTextureDeferredWhileSyncing = false;
+        }
+
+        private Scene3DOccluderMesh?[] EnsureOccluderArrayCapacityLocked(int loadId, int minCapacity)
+        {
+            var current = sceneOccluderMeshes;
+            if (sceneOccluderLoadId != loadId || current == null)
+            {
+                var fresh = new Scene3DOccluderMesh?[minCapacity];
+                sceneOccluderLoadId = loadId;
+                sceneOccluderMeshes = fresh;
+                return fresh;
+            }
+
+            if (current.Length < minCapacity)
+            {
+                var resized = new Scene3DOccluderMesh?[minCapacity];
+                Array.Copy(current, resized, current.Length);
+                sceneOccluderMeshes = resized;
+                return resized;
+            }
+
+            return current;
+        }
+
+        private void CleanupScene3DMeshResources(bool clearOccluders = true)
         {
             CleanupSceneShaderComposite();
             CleanupScene3DSessionMeshOverrides();
@@ -1912,7 +2019,14 @@ void main()
                 sceneUniqueGpuMeshes = null;
             }
 
-            sceneOccluderMeshes = null;
+            if (clearOccluders)
+            {
+                lock (scene3DUploadLock)
+                {
+                    sceneOccluderMeshes = null;
+                    sceneOccluderLoadId = -1;
+                }
+            }
 
             if (sceneInstanceVbo != 0)
             {
@@ -2095,28 +2209,35 @@ void main()
 
             bool occludersUpdated = false;
             // Reset GPU mesh buffers ONLY once per scene snapshot when streaming meshes incrementally.
+            // Preserve early deferred occluders already populated for currentLoadId under scene3DUploadLock.
             if (resetMeshes && uploadedSceneMeshLoadId != currentLoadId)
             {
-                CleanupScene3DMeshResources();
+                CleanupScene3DMeshResources(clearOccluders: false);
                 uploadedSceneMeshLoadId = currentLoadId;
                 EnsureSceneInstanceVboAllocated();
                 if (expectedMeshSlots > 0)
                 {
                     sceneUniqueGpuMeshes = new SceneUniqueGpuMesh[expectedMeshSlots];
-                    sceneOccluderMeshes = new Scene3DOccluderMesh?[expectedMeshSlots];
+                    lock (scene3DUploadLock)
+                    {
+                        EnsureOccluderArrayCapacityLocked(currentLoadId, expectedMeshSlots);
+                    }
                 }
                 occludersUpdated = true;
             }
 
             if (uploadFullMeshes)
             {
-                CleanupScene3DMeshResources();
+                CleanupScene3DMeshResources(clearOccluders: true);
                 uploadedSceneMeshLoadId = currentLoadId;
                 if (cpuMeshes != null && cpuMeshes.Length > 0)
                 {
                     EnsureSceneInstanceVboAllocated();
                     sceneUniqueGpuMeshes = new SceneUniqueGpuMesh[cpuMeshes.Length];
-                    sceneOccluderMeshes = new Scene3DOccluderMesh?[cpuMeshes.Length];
+                    lock (scene3DUploadLock)
+                    {
+                        EnsureOccluderArrayCapacityLocked(currentLoadId, cpuMeshes.Length);
+                    }
                     for (int i = 0; i < cpuMeshes.Length; i++)
                     {
                         var cpu = cpuMeshes[i];
@@ -2125,7 +2246,7 @@ void main()
                             continue;
                         }
 
-                        UploadSingleSceneGpuMesh(i, cpu.InterleavedPosNormUv, cpu.Indices, cpu.OccluderMesh);
+                        UploadSingleSceneGpuMesh(currentLoadId, i, cpu.InterleavedPosNormUv, cpu.Indices, cpu.OccluderMesh);
                     }
 
                     GL.BindVertexArray(0);
@@ -2151,11 +2272,12 @@ void main()
                     if (sceneUniqueGpuMeshes == null || sceneUniqueGpuMeshes.Length < maxIdx)
                     {
                         var oldMeshes = sceneUniqueGpuMeshes;
-                        var oldOccluders = sceneOccluderMeshes;
                         sceneUniqueGpuMeshes = new SceneUniqueGpuMesh[maxIdx];
-                        sceneOccluderMeshes = new Scene3DOccluderMesh?[maxIdx];
                         if (oldMeshes != null) Array.Copy(oldMeshes, sceneUniqueGpuMeshes, oldMeshes.Length);
-                        if (oldOccluders != null) Array.Copy(oldOccluders, sceneOccluderMeshes, oldOccluders.Length);
+                    }
+                    lock (scene3DUploadLock)
+                    {
+                        EnsureOccluderArrayCapacityLocked(currentLoadId, maxIdx);
                     }
 
                     for (int i = 0; i < meshBatch.Count; i++)
@@ -2172,7 +2294,7 @@ void main()
                             continue;
                         }
 
-                        UploadSingleSceneGpuMesh(item.MeshIndex, payload.InterleavedPosNormUv, payload.Indices, payload.OccluderMesh);
+                        UploadSingleSceneGpuMesh(currentLoadId, item.MeshIndex, payload.InterleavedPosNormUv, payload.Indices, payload.OccluderMesh);
                         occludersUpdated = true;
                     }
 
@@ -2367,6 +2489,7 @@ void main()
         }
 
         private void UploadSingleSceneGpuMesh(
+            int loadId,
             int meshIndex,
             float[] interleavedPosNormUv,
             int[] indices,
@@ -2381,7 +2504,11 @@ void main()
                 if (existing.WireframeEbo != 0) GL.DeleteBuffer(existing.WireframeEbo);
             }
 
-            sceneOccluderMeshes![meshIndex] = occluderMesh;
+            lock (scene3DUploadLock)
+            {
+                var occluders = EnsureOccluderArrayCapacityLocked(loadId, meshIndex + 1);
+                occluders[meshIndex] = occluderMesh;
+            }
             sceneUniqueGpuMeshes[meshIndex] = CreateSceneGpuMesh(interleavedPosNormUv, indices);
         }
 
@@ -2604,9 +2731,10 @@ void main()
             {
                 int currentMeshVersion = System.Threading.Volatile.Read(ref sceneOccluderMeshVersion);
                 sceneOcclusionCuller.BeginFrame(sysViewProj, activeCamPos, sceneFreeCamera.NearPlane, width, height);
-                if (sceneOccluderMeshes != null)
+                var occludersSnapshot = sceneOccluderMeshes;
+                if (occludersSnapshot != null)
                 {
-                    sceneOcclusionCuller.RasterizeOccluders(sceneFrustumVisibleScratch, sceneOccluderMeshes, gpuTexAlpha);
+                    sceneOcclusionCuller.RasterizeOccluders(sceneFrustumVisibleScratch, occludersSnapshot, gpuTexAlpha);
                 }
 
                 sceneOccludedIndicesScratch.Clear();

@@ -13,6 +13,66 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private const int MipsPerAtlasProbe = 7;
+        internal const int MaxProbeAtlasDimension = 4096;
+
+        internal static (int Width, int Height, int EffectiveMaxFaceSize, (int X, int Y)[] Locations, List<(int Probe, int Mip, int Size)> Tiles)
+            ComputeProbeAtlasLayout(IReadOnlyList<(int FaceSize, int MipCount)> probes, int maxDimension = MaxProbeAtlasDimension)
+        {
+            int cap = Math.Clamp(maxDimension, 16, 8192);
+            int maxFaceCap = Math.Max(1, cap / 4);
+            var tiles = new List<(int Probe, int Mip, int Size)>(probes.Count * MipsPerAtlasProbe);
+
+            while (true)
+            {
+                tiles.Clear();
+                long area = 0;
+                int maxTile = 2;
+                for (int i = 0; i < probes.Count; i++)
+                {
+                    int mips = Math.Clamp(probes[i].MipCount, 1, MipsPerAtlasProbe);
+                    int clampedFaceSize = Math.Clamp(probes[i].FaceSize, 1, maxFaceCap);
+                    for (int mip = 0; mip < mips; mip++)
+                    {
+                        int side = Math.Max(2, (2 * clampedFaceSize) >> mip);
+                        tiles.Add((i, mip, side));
+                        area += (long)side * side;
+                        if (side > maxTile)
+                        {
+                            maxTile = side;
+                        }
+                    }
+                }
+
+                // Pack largest squares first. A shader samples each rectangle at LOD 0 and
+                // interpolates between the two roughness levels itself.
+                tiles.Sort(static (a, b) => b.Size.CompareTo(a.Size));
+                uint rawWidth = (uint)Math.Max(maxTile, Math.Ceiling(Math.Sqrt(area)));
+                int width = (int)Math.Min((uint)cap, BitOperations.RoundUpToPowerOf2(Math.Max(2u, rawWidth)));
+                int x = 0, y = 0, rowHeight = 0;
+                var locations = new (int X, int Y)[tiles.Count];
+                for (int i = 0; i < tiles.Count; i++)
+                {
+                    int size = tiles[i].Size;
+                    if (x + size > width)
+                    {
+                        x = 0;
+                        y += rowHeight;
+                        rowHeight = 0;
+                    }
+                    locations[i] = (x, y);
+                    x += size;
+                    rowHeight = Math.Max(rowHeight, size);
+                }
+
+                int height = Math.Max(2, y + rowHeight);
+                if ((width <= cap && height <= cap) || maxFaceCap <= 1)
+                {
+                    return (width, height, maxFaceCap, locations, tiles);
+                }
+
+                maxFaceCap = Math.Max(1, maxFaceCap >> 1);
+            }
+        }
 
         private sealed class ProbeAtlas(int count)
         {
@@ -51,45 +111,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 .Take(64)
                 .ToArray();
             var atlas = new ProbeAtlas(probes.Length);
-            var tiles = new List<(int Probe, int Mip, int Size)>(probes.Length * MipsPerAtlasProbe);
-            long area = 0;
+            var probeSizes = new (int FaceSize, int MipCount)[probes.Length];
             for (int i = 0; i < probes.Length; i++)
             {
                 var probe = probes[i];
                 int mips = Math.Clamp(probe.MipCount, 1, MipsPerAtlasProbe);
                 int faceSize = Math.Max(1, probe.FaceSize);
+                probeSizes[i] = (faceSize, mips);
                 atlas.BoxMin[i] = new NumericsVector4(probe.BoxMinUnity, probe.Importance);
                 atlas.BoxMax[i] = new NumericsVector4(probe.BoxMaxUnity, probe.BlendDistance);
                 atlas.Position[i] = new NumericsVector4(probe.WorldPositionUnity, probe.BoxProjection ? mips : -mips);
                 atlas.Rotation[i] = probe.Rotation;
-                for (int mip = 0; mip < mips; mip++)
-                {
-                    int side = Math.Max(2, (2 * faceSize) >> mip);
-                    tiles.Add((i, mip, side));
-                    area += (long)side * side;
-                }
             }
 
-            // Pack largest squares first. A shader samples each rectangle at LOD 0 and
-            // interpolates between the two roughness levels itself.
-            tiles.Sort(static (a, b) => b.Size.CompareTo(a.Size));
-            int width = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(2, Math.Ceiling(Math.Sqrt(area))));
-            int x = 0, y = 0, rowHeight = 0;
-            var locations = new (int X, int Y)[tiles.Count];
-            for (int i = 0; i < tiles.Count; i++)
+            var (width, height, _, locations, tiles) = ComputeProbeAtlasLayout(probeSizes, MaxProbeAtlasDimension);
+            if (width <= 0 || height <= 0 || width > MaxProbeAtlasDimension || height > MaxProbeAtlasDimension)
             {
-                int size = tiles[i].Size;
-                if (x + size > width)
-                {
-                    x = 0;
-                    y += rowHeight;
-                    rowHeight = 0;
-                }
-                locations[i] = (x, y);
-                x += size;
-                rowHeight = Math.Max(rowHeight, size);
+                return null;
             }
-            int height = Math.Max(2, y + rowHeight);
 
             if (!_probeAtlasPipeline.IsValid)
             {
@@ -109,11 +148,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _probeBlitConstants = _device.CreateBuffer<NumericsVector4>([default, default], PreviewBufferKind.Constant, mutable: true);
             }
 
-            var image = _device.CreateTexture(new PreviewTextureDesc(
-                width,
-                height,
-                PreviewTextureFormat.Rgba16Float,
-                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            GpuTextureHandle image;
+            try
+            {
+                image = _device.CreateTexture(new PreviewTextureDesc(
+                    width,
+                    height,
+                    PreviewTextureFormat.Rgba16Float,
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"ProbeAtlas allocation ({width}x{height}) skipped: {ex.Message}");
+                return null;
+            }
             try
             {
                 _device.ClearBindings();

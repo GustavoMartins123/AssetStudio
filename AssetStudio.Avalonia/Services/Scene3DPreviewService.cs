@@ -94,7 +94,7 @@ public static class Scene3DMeshGeometryBuilder
         bool hasInvalidUv0 = false;
 
         float[]? uv1 = null;
-        if (mesh.m_UV1 != null && mesh.m_VertexCount > 0)
+        if (mesh.m_UV1 != null && mesh.m_VertexCount > 0 && mesh.m_UV1.Length % mesh.m_VertexCount == 0)
         {
             int uv1Stride = mesh.m_UV1.Length / mesh.m_VertexCount;
             if (uv1Stride is >= 2 and <= 4 && mesh.m_UV1.Length >= vCount * uv1Stride)
@@ -3541,38 +3541,119 @@ public static class Scene3DSceneBuilder
         || string.Equals(slotName, "_FoliageMap", StringComparison.OrdinalIgnoreCase)
         || string.Equals(slotName, "_FoliageTex", StringComparison.OrdinalIgnoreCase);
 
-    private static bool ContainsFoliageHint(string? name)
+    private static readonly string[] FoliageHintTokens =
+    [
+        "foliage", "leaf", "leaves", "tree", "trees", "vegetation", "speedtree",
+        "grass", "bush", "bushes", "fern", "ferns", "frond", "fronds",
+        "canopy", "shrub", "shrubs", "hedge", "hedges", "vine", "vines"
+    ];
+
+    private static readonly string[] CutoutExtraHintTokens =
+    [
+        "cutout", "alphatest", "alphaclip", "billboard",
+        "fence", "fences", "grate", "grates", "grating",
+        "chainlink", "wire", "wires", "branch", "branches", "flower", "flowers"
+    ];
+
+    internal static bool ContainsHintToken(string? name, ReadOnlySpan<string> tokens)
     {
-        if (string.IsNullOrWhiteSpace(name)) return false;
-        return name.Contains("foliage", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("leaf", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("leaves", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("tree", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("vegetation", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("speedtree", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("grass", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("bush", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("fern", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("frond", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("canopy", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("shrub", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("hedge", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("vine", StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(name) || tokens.IsEmpty)
+        {
+            return false;
+        }
+
+        static bool MatchesAny(ReadOnlySpan<char> candidate, ReadOnlySpan<string> allowed)
+        {
+            for (int t = 0; t < allowed.Length; t++)
+            {
+                if (candidate.Equals(allowed[t].AsSpan(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static bool MatchesPair(ReadOnlySpan<char> first, ReadOnlySpan<char> second, ReadOnlySpan<string> allowed)
+        {
+            int total = first.Length + second.Length;
+            if (total <= 0 || total > 64)
+            {
+                return false;
+            }
+
+            Span<char> combined = stackalloc char[total];
+            first.CopyTo(combined);
+            second.CopyTo(combined[first.Length..]);
+            return MatchesAny(combined, allowed);
+        }
+
+        ReadOnlySpan<char> span = name.AsSpan();
+        int prevSubStart = -1;
+        int prevSubLen = 0;
+        int i = 0;
+        while (i < span.Length)
+        {
+            while (i < span.Length && !char.IsLetter(span[i]))
+            {
+                i++;
+            }
+
+            if (i >= span.Length)
+            {
+                break;
+            }
+
+            int segStart = i;
+            while (i < span.Length && char.IsLetter(span[i]))
+            {
+                i++;
+            }
+
+            ReadOnlySpan<char> segment = span[segStart..i];
+            if (MatchesAny(segment, tokens))
+            {
+                return true;
+            }
+
+            // Split CamelCase / PascalCase sub-tokens within each letter segment (e.g. TreeLeaf -> Tree, Leaf;
+            // StreetRoad -> Street, Road; pineTree -> pine, Tree).
+            int subStart = 0;
+            for (int j = 1; j <= segment.Length; j++)
+            {
+                bool isBoundary = j == segment.Length
+                    || (char.IsLower(segment[j - 1]) && char.IsUpper(segment[j]))
+                    || (j + 1 < segment.Length && char.IsUpper(segment[j - 1]) && char.IsUpper(segment[j]) && char.IsLower(segment[j + 1]));
+                if (!isBoundary)
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<char> sub = segment[subStart..j];
+                if (MatchesAny(sub, tokens))
+                {
+                    return true;
+                }
+
+                if (prevSubStart >= 0 && MatchesPair(span.Slice(prevSubStart, prevSubLen), sub, tokens))
+                {
+                    return true;
+                }
+
+                prevSubStart = segStart + subStart;
+                prevSubLen = sub.Length;
+                subStart = j;
+            }
+        }
+
+        return false;
     }
 
-    private static bool ContainsCutoutHint(string? name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return false;
-        return name.Contains("cutout", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("alphatest", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("alphaclip", StringComparison.OrdinalIgnoreCase)
-            || ContainsFoliageHint(name)
-            || name.Contains("billboard", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("fence", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("grate", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("chainlink", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("wire", StringComparison.OrdinalIgnoreCase);
-    }
+    internal static bool ContainsFoliageHint(string? name) =>
+        ContainsHintToken(name, FoliageHintTokens);
+
+    internal static bool ContainsCutoutHint(string? name) =>
+        ContainsHintToken(name, FoliageHintTokens) || ContainsHintToken(name, CutoutExtraHintTokens);
 
     private static bool ContainsTransparentHint(string? name)
     {

@@ -25,7 +25,8 @@ public partial class MainWindow
     private bool _live2DIsPanning;
     private WriteableBitmap? _live2DDisplayBitmap;
     private CancellationTokenSource? _scene3DPreviewCts;
-    private CancellationTokenSource? _scene3DGlFallbackSyncCts;
+    private CancellationTokenSource? _scene3DGlMeshFallbackSyncCts;
+    private CancellationTokenSource? _scene3DGlTextureFallbackSyncCts;
     private int _scene3DActiveStreamCount;
 
     private bool IsScene3DAssetStreamingActive => Volatile.Read(ref _scene3DActiveStreamCount) > 0;
@@ -96,11 +97,17 @@ public partial class MainWindow
             prev.Dispose();
         }
 
-        var prevGlSync = Interlocked.Exchange(ref _scene3DGlFallbackSyncCts, null);
-        if (prevGlSync != null)
+        var prevMeshSync = Interlocked.Exchange(ref _scene3DGlMeshFallbackSyncCts, null);
+        if (prevMeshSync != null)
         {
-            try { prevGlSync.Cancel(); } catch (ObjectDisposedException) { }
-            prevGlSync.Dispose();
+            try { prevMeshSync.Cancel(); } catch (ObjectDisposedException) { }
+            prevMeshSync.Dispose();
+        }
+        var prevTexSync = Interlocked.Exchange(ref _scene3DGlTextureFallbackSyncCts, null);
+        if (prevTexSync != null)
+        {
+            try { prevTexSync.Cancel(); } catch (ObjectDisposedException) { }
+            prevTexSync.Dispose();
         }
     }
 
@@ -1159,6 +1166,7 @@ public partial class MainWindow
             {
                 ownedCts.Dispose();
             }
+            OnScene3DAssetStreamingCompleted(snapshot);
         }
     }
 
@@ -1169,53 +1177,94 @@ public partial class MainWindow
             return;
         }
 
-        var cts = new CancellationTokenSource();
-        var prev = Interlocked.Exchange(ref _scene3DGlFallbackSyncCts, cts);
-        if (prev != null)
+        if (needMeshes)
         {
-            try { prev.Cancel(); } catch (ObjectDisposedException) { }
-            prev.Dispose();
+            var meshCts = new CancellationTokenSource();
+            var prev = Interlocked.Exchange(ref _scene3DGlMeshFallbackSyncCts, meshCts);
+            if (prev != null)
+            {
+                try { prev.Cancel(); } catch (ObjectDisposedException) { }
+                prev.Dispose();
+            }
+
+            var meshToken = meshCts.Token;
+            _ = Task.Run(() =>
+            {
+                bool completed = false;
+                try
+                {
+                    if (snapshot.UniqueMeshCount > 0)
+                    {
+                        Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
+                            mainAssetsManager: assetsManager,
+                            snapshot: snapshot,
+                            resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
+                            onMeshBatch: batch => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload: true),
+                            getPendingUploadBytes: GLPreviewControl.GetPendingScene3DMeshUploadBytes,
+                            cancellationToken: meshToken);
+                    }
+                    completed = !meshToken.IsCancellationRequested;
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Scene 3D OpenGL fallback mesh sync error: {ex.Message}");
+                }
+                finally
+                {
+                    GLPreviewControl?.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: true, syncedTextures: false, completedSuccessfully: completed);
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _scene3DGlMeshFallbackSyncCts, null, meshCts), meshCts))
+                    {
+                        meshCts.Dispose();
+                    }
+                }
+            }, meshToken);
         }
 
-        var token = cts.Token;
-        _ = Task.Run(() =>
+        if (needTextures)
         {
-            try
+            var texCts = new CancellationTokenSource();
+            var prev = Interlocked.Exchange(ref _scene3DGlTextureFallbackSyncCts, texCts);
+            if (prev != null)
             {
-                if (needMeshes && snapshot.UniqueMeshCount > 0)
-                {
-                    Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
-                        mainAssetsManager: assetsManager,
-                        snapshot: snapshot,
-                        resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
-                        onMeshBatch: batch => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload: true),
-                        getPendingUploadBytes: GLPreviewControl.GetPendingScene3DMeshUploadBytes,
-                        cancellationToken: token);
-                }
+                try { prev.Cancel(); } catch (ObjectDisposedException) { }
+                prev.Dispose();
+            }
 
-                if (needTextures && snapshot.UniqueTextureCount > 0)
+            var texToken = texCts.Token;
+            _ = Task.Run(() =>
+            {
+                bool completed = false;
+                try
                 {
-                    StreamSnapshotTexturesToGpu(
-                        snapshot,
-                        shouldCancel: () => token.IsCancellationRequested,
-                        forceGlUpload: true);
+                    if (snapshot.UniqueTextureCount > 0)
+                    {
+                        StreamSnapshotTexturesToGpu(
+                            snapshot,
+                            shouldCancel: () => texToken.IsCancellationRequested,
+                            forceGlUpload: true);
+                    }
+                    completed = !texToken.IsCancellationRequested;
                 }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Scene 3D OpenGL fallback sync error: {ex.Message}");
-            }
-            finally
-            {
-                if (ReferenceEquals(Interlocked.CompareExchange(ref _scene3DGlFallbackSyncCts, null, cts), cts))
+                catch (OperationCanceledException)
                 {
-                    cts.Dispose();
                 }
-            }
-        }, token);
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Scene 3D OpenGL fallback texture sync error: {ex.Message}");
+                }
+                finally
+                {
+                    GLPreviewControl?.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: false, syncedTextures: true, completedSuccessfully: completed);
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _scene3DGlTextureFallbackSyncCts, null, texCts), texCts))
+                    {
+                        texCts.Dispose();
+                    }
+                }
+            }, texToken);
+        }
     }
 
     /// <summary>
@@ -1227,7 +1276,8 @@ public partial class MainWindow
         Scene3DPreviewSnapshot snapshot,
         Func<bool> shouldCancel,
         Action<int, int>? onProgress = null,
-        bool forceGlUpload = false)
+        bool forceGlUpload = false,
+        Func<int, bool>? textureIndexFilter = null)
     {
         if (snapshot == null || snapshot.UniqueTextures.Count == 0 || GLPreviewControl == null)
         {
@@ -1251,6 +1301,10 @@ public partial class MainWindow
         for (int i = 0; i < totalTextures; i++)
         {
             var texRef = snapshot.UniqueTextures[i];
+            if (textureIndexFilter != null && !textureIndexFilter(texRef.TextureIndex))
+            {
+                continue;
+            }
             if (baseMapTextureIndices.Contains(texRef.TextureIndex))
             {
                 prioritizedTextures.Add(texRef);
@@ -1259,6 +1313,10 @@ public partial class MainWindow
         for (int i = 0; i < totalTextures; i++)
         {
             var texRef = snapshot.UniqueTextures[i];
+            if (textureIndexFilter != null && !textureIndexFilter(texRef.TextureIndex))
+            {
+                continue;
+            }
             if (!baseMapTextureIndices.Contains(texRef.TextureIndex))
             {
                 prioritizedTextures.Add(texRef);

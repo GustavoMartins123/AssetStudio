@@ -863,7 +863,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 interleavedRightHanded[o + 4],
                 interleavedRightHanded[o + 5]);
             float nLenSq = n.LengthSquared();
-            normals[v] = nLenSq > 1e-8f ? n / MathF.Sqrt(nLenSq) : System.Numerics.Vector3.UnitY;
+            normals[v] = float.IsFinite(nLenSq) && nLenSq > 1e-8f ? n / MathF.Sqrt(nLenSq) : System.Numerics.Vector3.UnitY;
             uvs[v] = new System.Numerics.Vector2(
                 interleavedRightHanded[o + 6],
                 interleavedRightHanded[o + 7]);
@@ -896,7 +896,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             float invDet = 1f / det;
             var sDir = (e1 * dUv2.Y - e2 * dUv1.Y) * invDet;
             var tDir = (e2 * dUv1.X - e1 * dUv2.X) * invDet;
-            if (!float.IsFinite(sDir.X) || !float.IsFinite(sDir.Y) || !float.IsFinite(sDir.Z))
+            if (!float.IsFinite(sDir.X) || !float.IsFinite(sDir.Y) || !float.IsFinite(sDir.Z)
+                || !float.IsFinite(tDir.X) || !float.IsFinite(tDir.Y) || !float.IsFinite(tDir.Z))
             {
                 continue;
             }
@@ -917,10 +918,11 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             t -= n * System.Numerics.Vector3.Dot(n, t);
             float tLenSq = t.LengthSquared();
             float handedness = 1f;
-            if (tLenSq > 1e-8f)
+            if (float.IsFinite(tLenSq) && tLenSq > 1e-8f)
             {
                 t /= MathF.Sqrt(tLenSq);
-                handedness = System.Numerics.Vector3.Dot(System.Numerics.Vector3.Cross(n, t), tan2[v]) < 0f ? -1f : 1f;
+                float hDot = System.Numerics.Vector3.Dot(System.Numerics.Vector3.Cross(n, t), tan2[v]);
+                handedness = float.IsFinite(hDot) && hDot < 0f ? -1f : 1f;
             }
             else
             {

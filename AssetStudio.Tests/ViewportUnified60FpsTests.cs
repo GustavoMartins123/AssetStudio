@@ -1265,6 +1265,174 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         Assert.True(requestedTextures);
     }
 
+    [Fact]
+    public void FoliageAndCutoutTokenMatching_NeverFalseMatchesUrbanStreetOrSubstrings()
+    {
+        var texMeta = new Dictionary<int, MainWindow.Scene3DFallbackTextureMetadata>
+        {
+            [5] = new(Width: 128, Height: 128, PreserveAlpha: false, HasTransparentPixels: true, HasSrgbGpu: true, HasLinearGpu: false, Version: 1)
+        };
+
+        // Opaque urban/non-foliage materials whose names contain substrings like "tree" ("Street"), "vine" ("divine"),
+        // "fern" ("inferno"), "grate" ("integrate"), or "wire" ("wireless") MUST remain Opaque with AutoAlphaClip=false.
+        string[] opaqueNames =
+        [
+            "StreetRoad", "StreetBuilding", "MainStreet", "StreetSign",
+            "divine_light", "inferno_fx", "integrate_mat", "wireless_tower"
+        ];
+        foreach (string name in opaqueNames)
+        {
+            Assert.Equal(MaterialPbrAlphaMode.Opaque, Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), name, "Universal Render Pipeline/Lit"));
+            var item = new Scene3DRenderItem
+            {
+                Index = 0,
+                TextureIndex = 5,
+                Name = name,
+                MaterialName = name,
+                ShaderName = "Universal Render Pipeline/Lit",
+                AlphaMode = 0,
+                PreserveAlpha = false,
+                IsDoubleSided = false
+            };
+            var fb = MainWindow.BuildFallbackPbrMaterialDataForTest(item, textureMeta: texMeta);
+            Assert.False(fb.AutoAlphaClip, $"Opaque material '{name}' must not false-trigger AutoAlphaClip.");
+            Assert.Equal(2000, fb.RenderQueue);
+        }
+
+        // Real foliage and cutout tokens MUST match cleanly.
+        string[] cutoutNames =
+        [
+            "TreeLeaf", "oak_tree", "pineTree", "Foliage", "Bush",
+            "Universal Render Pipeline/Nature/SpeedTree8", "Custom/AlphaTest_Card", "Alpha_Clip_Mat", "ChainLink_Fence"
+        ];
+        foreach (string name in cutoutNames)
+        {
+            Assert.Equal(MaterialPbrAlphaMode.Mask, Scene3DSceneBuilder.InferSceneAlphaMode(new MaterialPbrSurface(), name, "Universal Render Pipeline/Lit"));
+            var item = new Scene3DRenderItem
+            {
+                Index = 1,
+                TextureIndex = 5,
+                Name = name,
+                MaterialName = name,
+                ShaderName = "Universal Render Pipeline/Lit",
+                AlphaMode = 0,
+                PreserveAlpha = false,
+                IsDoubleSided = false
+            };
+            var fb = MainWindow.BuildFallbackPbrMaterialDataForTest(item, textureMeta: texMeta);
+            Assert.True(fb.AutoAlphaClip, $"Foliage/cutout material '{name}' must enable AutoAlphaClip when base texture has alpha.");
+            Assert.Equal(2450, fb.RenderQueue);
+        }
+    }
+
+    [Fact]
+    public void DeferredGlFallbackSync_ResetsCleanlyAcrossMidStreamModeTogglesAndCancellations()
+    {
+        var control = CreateScene3DControl(out var snapshot, out _);
+        var dispatches = new List<(bool NeedMeshes, bool NeedTextures)>();
+        control.Scene3DGlFallbackSyncRequested += (_, needMeshes, needTextures) =>
+            dispatches.Add((needMeshes, needTextures));
+
+        var payload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv =
+            [
+                0f, 0f, 0f,  0f, 1f, 0f,  0f, 0f,
+                1f, 0f, 0f,  0f, 1f, 0f,  1f, 0f,
+                0f, 0f, 1f,  0f, 1f, 0f,  0f, 1f
+            ],
+            Indices = [0, 1, 2],
+            OccluderMesh = new Scene3DOccluderMesh([0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f], [0, 1, 2])
+        };
+
+        // 1. Stage 1 mesh batch deferred while in LitPbr -> switch to Wireframe dispatches mesh-only sync.
+        control.ApplyScene3DMeshBatch(snapshot, [(0, payload)]);
+        control.SetScene3DDisplayMode(Scene3DDisplayMode.Wireframe);
+        Assert.Single(dispatches);
+        Assert.Equal((true, false), dispatches[0]);
+
+        // 2. Switch back to LitPbr while mesh sync is still in-flight; another mesh batch + Stage 2 texture batch arrive.
+        control.SetScene3DDisplayMode(Scene3DDisplayMode.LitPbr);
+        control.ApplyScene3DMeshBatch(snapshot, [(0, payload)]);
+        control.ApplyScene3DTextureBatch(snapshot, [(0, new byte[4 * 4 * 4], 4, 4, false)]);
+
+        // Completing the first mesh sync while back in LitPbr re-arms meshes because a batch arrived mid-sync.
+        control.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: true, syncedTextures: false, completedSuccessfully: true);
+
+        // 3. Switching to AlbedoOnly dispatches BOTH newly deferred meshes and textures (zero lockout!).
+        control.SetScene3DDisplayMode(Scene3DDisplayMode.AlbedoOnly);
+        Assert.Equal(2, dispatches.Count);
+        Assert.Equal((true, true), dispatches[1]);
+
+        // 4. If texture sync cancels (completedSuccessfully: false), textures stay re-armed for retry!
+        control.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: true, syncedTextures: true, completedSuccessfully: false);
+        control.RequestDeferredGlFallbackSyncIfNeeded();
+        Assert.Equal(3, dispatches.Count);
+        Assert.Equal((true, true), dispatches[2]);
+    }
+
+    [Fact]
+    public async Task EnsureStreamCacheBoundToSnapshot_IsThreadSafeAndPublishesCompleteTextureClassification()
+    {
+        var items = new List<Scene3DRenderItem>(200);
+        for (int i = 0; i < 200; i++)
+        {
+            items.Add(new Scene3DRenderItem
+            {
+                Index = i,
+                MeshIndex = 0,
+                TextureIndex = i,
+                NormalTextureIndex = 1000 + i,
+                MaskTextureIndex = 2000 + i,
+                EmissionTextureIndex = 3000 + i
+            });
+        }
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "ConcurrentStreamBindTest",
+            Items = items
+        };
+
+        var window = (MainWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
+        typeof(MainWindow).GetField("_scene3DStreamCacheLock", PrivateInstance)!.SetValue(window, new object());
+        typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.SetValue(
+            window,
+            Activator.CreateInstance(typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.FieldType));
+        typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshes", PrivateInstance)!.SetValue(
+            window,
+            new Dictionary<int, Scene3DMeshGeometryPayload>());
+
+        using var startGate = new ManualResetEventSlim(false);
+        var observed = new MainWindow.Scene3DStreamTextureUsageMap[16];
+        var tasks = new Task[16];
+        for (int t = 0; t < tasks.Length; t++)
+        {
+            int idx = t;
+            tasks[t] = Task.Run(() =>
+            {
+                startGate.Wait();
+                observed[idx] = window.EnsureStreamCacheBoundToSnapshot(snapshot);
+            });
+        }
+        startGate.Set();
+        await Task.WhenAll(tasks);
+
+        // Every concurrent thread MUST receive the exact same completely populated usage map.
+        var canonical = observed[0];
+        Assert.NotNull(canonical);
+        Assert.Equal(200, canonical.BaseMapIndices.Count);
+        Assert.Equal(400, canonical.SrgbIndices.Count);
+        Assert.Equal(400, canonical.LinearIndices.Count);
+        for (int t = 0; t < observed.Length; t++)
+        {
+            Assert.Same(canonical, observed[t]);
+            Assert.Contains(1199, observed[t].LinearIndices);
+            Assert.Contains(2199, observed[t].LinearIndices);
+            Assert.Contains(199, observed[t].BaseMapIndices);
+            Assert.Contains(3199, observed[t].SrgbIndices);
+        }
+    }
+
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()
     {
         var verts = new[]
