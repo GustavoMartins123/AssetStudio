@@ -248,6 +248,9 @@ internal sealed unsafe class GlDispatchTable
     internal readonly delegate* unmanaged<uint, uint, uint, int, int*, void> GetInternalformativ;
     internal readonly delegate* unmanaged<uint, void> Enable;
     internal readonly delegate* unmanaged<uint, void> Disable;
+    internal readonly delegate* unmanaged<uint, uint, nint> FenceSync;
+    internal readonly delegate* unmanaged<nint, uint, ulong, uint> ClientWaitSync;
+    internal readonly delegate* unmanaged<nint, void> DeleteSync;
     internal readonly delegate* unmanaged<void> Finish;
     internal readonly delegate* unmanaged<void> Flush;
     internal readonly delegate* unmanaged<uint, int, void> PixelStorei;
@@ -316,6 +319,7 @@ internal sealed unsafe class GlDispatchTable
     internal readonly delegate* unmanaged<uint, int, int, int, int, int, int, int, uint, int, void*, void> CompressedTexSubImage3D;
     internal readonly delegate* unmanaged<uint, int, uint, int, int, byte, void> TexImage2DMultisample;
     internal readonly delegate* unmanaged<uint, uint, uint, void> TexBuffer;
+    internal readonly delegate* unmanaged<uint, void> GenerateMipmap;
     internal readonly delegate* unmanaged<uint, int, uint, uint, void*, void> GetTexImage;
     internal readonly delegate* unmanaged<uint, uint, int, int, int, int, uint, uint, int, int, int, int, int, int, int, void> CopyImageSubData;
 
@@ -392,6 +396,9 @@ internal sealed unsafe class GlDispatchTable
         GetInternalformativ = (delegate* unmanaged<uint, uint, uint, int, int*, void>)LoadOptional("glGetInternalformativ");
         Enable = (delegate* unmanaged<uint, void>)LoadRequired("glEnable");
         Disable = (delegate* unmanaged<uint, void>)LoadRequired("glDisable");
+        FenceSync = (delegate* unmanaged<uint, uint, nint>)LoadRequired("glFenceSync");
+        ClientWaitSync = (delegate* unmanaged<nint, uint, ulong, uint>)LoadRequired("glClientWaitSync");
+        DeleteSync = (delegate* unmanaged<nint, void>)LoadRequired("glDeleteSync");
         Finish = (delegate* unmanaged<void>)LoadRequired("glFinish");
         Flush = (delegate* unmanaged<void>)LoadRequired("glFlush");
         PixelStorei = (delegate* unmanaged<uint, int, void>)LoadRequired("glPixelStorei");
@@ -456,6 +463,7 @@ internal sealed unsafe class GlDispatchTable
         CompressedTexSubImage3D = (delegate* unmanaged<uint, int, int, int, int, int, int, int, uint, int, void*, void>)LoadRequired("glCompressedTexSubImage3D");
         TexImage2DMultisample = (delegate* unmanaged<uint, int, uint, int, int, byte, void>)LoadRequired("glTexImage2DMultisample");
         TexBuffer = (delegate* unmanaged<uint, uint, uint, void>)LoadRequired("glTexBuffer");
+        GenerateMipmap = (delegate* unmanaged<uint, void>)LoadRequired("glGenerateMipmap");
         GetTexImage = (delegate* unmanaged<uint, int, uint, uint, void*, void>)LoadRequired("glGetTexImage");
         CopyImageSubData = (delegate* unmanaged<uint, uint, int, int, int, int, uint, uint, int, int, int, int, int, int, int, void>)LoadOptional("glCopyImageSubData");
 

@@ -17,7 +17,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 {
     private const int FrameSize = ShaderPreviewService.RenderSize;
     private const int BokehPointStride = 28;
-    internal const int VertexStride = 224; // 14 * Vector4 (Pos, Nrm, Tan, Col, UV0..7, BlendWeights, BlendIndices)
+    internal const int VertexStride = 240; // 15 * Vector4 (Pos, Nrm, Tan, Col, UV0..7, BlendWeights, BlendIndices, BlendIndicesFloat)
     private static readonly NumericsMatrix4x4 Projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(ShaderPreviewCamera.FieldOfView, 1,
         ShaderPreviewCamera.Near, ShaderPreviewCamera.Far);
     private static readonly NumericsMatrix4x4 ReversedProjection = BuiltInLightingPreview.DepthProjection(Projection, reversedDepth: true);
@@ -1619,15 +1619,33 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     internal static PreviewVertexAttribute[] ExtractVertexAttributes(byte[] bytecode, bool usesSecondaryUv, bool uiElements)
     {
+        const int ZeroFallbackOffset = 176; // Uv7 defaults to (0, 0, 0, 0) for both float4 and uint4 reads.
         if (IsSpirV(bytecode))
         {
+            int uv1Offset = uiElements || usesSecondaryUv ? 80 : 64;
             return
             [
                 new PreviewVertexAttribute("POSITION", 0, 0, 4),
                 new PreviewVertexAttribute("NORMAL", 0, 16, 4),
                 new PreviewVertexAttribute("TANGENT", 0, 32, 4),
                 new PreviewVertexAttribute("COLOR", 0, 48, 4),
-                new PreviewVertexAttribute("TEXCOORD", 0, 64, 4)
+                new PreviewVertexAttribute("TEXCOORD", 0, 64, 4),
+                new PreviewVertexAttribute("TEXCOORD", 1, uv1Offset, 4),
+                new PreviewVertexAttribute("TEXCOORD", 2, 96, 4),
+                new PreviewVertexAttribute("TEXCOORD", 3, 112, 4),
+                new PreviewVertexAttribute("TEXCOORD", 4, 128, 4),
+                new PreviewVertexAttribute("TEXCOORD", 5, 144, 4),
+                new PreviewVertexAttribute("TEXCOORD", 6, 160, 4),
+                new PreviewVertexAttribute("TEXCOORD", 7, 176, 4),
+                new PreviewVertexAttribute("BLENDWEIGHT", 0, 192, 4),
+                new PreviewVertexAttribute("BLENDINDICES", 0, 208, 4),
+                new PreviewVertexAttribute("BINORMAL", 0, ZeroFallbackOffset, 4),
+                new PreviewVertexAttribute("COLOR", 1, ZeroFallbackOffset, 4),
+                new PreviewVertexAttribute("NORMAL", 1, ZeroFallbackOffset, 4),
+                new PreviewVertexAttribute("TANGENT", 1, ZeroFallbackOffset, 4),
+                new PreviewVertexAttribute("BLENDWEIGHT", 1, ZeroFallbackOffset, 4),
+                new PreviewVertexAttribute("BLENDINDICES", 1, ZeroFallbackOffset, 4),
+                new PreviewVertexAttribute("BLENDWEIGHTS", 0, 192, 4)
             ];
         }
         var signature = FindChunk(bytecode, "ISGN"u8);
@@ -1645,36 +1663,37 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             {
                 continue;
             }
-            string upperName = name.ToUpperInvariant();
-            bool uvChannel = semanticIndex <= 7 && upperName == "TEXCOORD";
-            bool isSkinIndices = upperName == "BLENDINDICES" && semanticIndex == 0;
-            bool isSkinWeights = upperName is "BLENDWEIGHT" or "BLENDWEIGHTS" && semanticIndex == 0;
-            bool validComponentType = componentType == 3 /* float */ ||
-                ((isSkinIndices || uvChannel) && componentType is 1 /* uint */ or 2 /* sint */);
-            if (systemValue != 0 || (semanticIndex != 0 && !uvChannel) || !validComponentType)
+            if (systemValue != 0 || componentType is not (1 or 2 or 3))
             {
                 throw new NotSupportedException($"Unsupported DXBC vertex input '{name}{semanticIndex}'.");
             }
+            string upperName = name.ToUpperInvariant();
             int offset = upperName switch
             {
-                "POSITION" => 0,
-                "NORMAL" => 16,
-                "TANGENT" => 32,
-                "COLOR" => 48,
+                "POSITION" => semanticIndex == 0 ? 0 : ZeroFallbackOffset,
+                "NORMAL" => semanticIndex == 0 ? 16 : ZeroFallbackOffset,
+                "TANGENT" => semanticIndex == 0 ? 32 : ZeroFallbackOffset,
+                "BINORMAL" => ZeroFallbackOffset,
+                "COLOR" => semanticIndex == 0 ? 48 : ZeroFallbackOffset,
+                "TEXCOORD" when semanticIndex >= 8 => ZeroFallbackOffset,
                 "TEXCOORD" when uiElements || semanticIndex >= 2 => 64 + (int)semanticIndex * 16,
                 "TEXCOORD" => usesSecondaryUv && semanticIndex == 1 ? 80 : 64,
-                "BLENDWEIGHT" or "BLENDWEIGHTS" => 192,
-                "BLENDINDICES" => 208,
+                "BLENDWEIGHT" or "BLENDWEIGHTS" => semanticIndex == 0 ? 192 : ZeroFallbackOffset,
+                "BLENDINDICES" => semanticIndex == 0
+                    ? (componentType == 3 ? 224 : 208)
+                    : ZeroFallbackOffset,
                 _ => throw new NotSupportedException($"Unsupported DXBC vertex attribute '{name}'.")
             };
-            int components = signature[start + 20] switch
+            byte mask = (byte)(signature[start + 20] & 0x0F);
+            int components = (mask & 0x08) != 0 ? 4
+                : (mask & 0x04) != 0 ? 3
+                : (mask & 0x02) != 0 ? 2
+                : (mask & 0x01) != 0 ? 1
+                : 0;
+            if (components == 0)
             {
-                1 => 1,
-                3 => 2,
-                7 => 3,
-                15 => 4,
-                _ => throw new NotSupportedException($"Unsupported DXBC component mask for '{name}'.")
-            };
+                continue;
+            }
             var attrFormat = componentType is 1 or 2
                 ? PreviewVertexAttributeFormat.UInt32
                 : PreviewVertexAttributeFormat.Float;
@@ -1764,7 +1783,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         NumericsVector4 Uv6 = default,
         NumericsVector4 Uv7 = default,
         NumericsVector4 BlendWeights = default,
-        NumericsVector4 BlendIndices = default);
+        NumericsVector4 BlendIndices = default,
+        NumericsVector4 BlendIndicesFloat = default);
 
     private static (Vertex[], uint[]) BuildPlane() =>
         ([PlaneVertex(-1, -1, 0, 0), PlaneVertex(1, -1, 1, 0), PlaneVertex(1, 1, 1, 1), PlaneVertex(-1, 1, 0, 1)],

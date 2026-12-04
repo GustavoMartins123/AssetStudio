@@ -48,6 +48,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
     private readonly nint _display;
     private readonly nint _config;
     private readonly bool _supportsD3dTextureClientBuffer;
+    private readonly bool _supportsD3dShareHandleClientBuffer;
     private readonly Dictionary<nint, SurfaceSyncState> _trackedSurfaces = new();
 
     private readonly delegate* unmanaged[Stdcall]<nint, int, nint*, int> _queryDisplayAttribExt;
@@ -110,9 +111,11 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         string? clientExts = ReadAnsiString(queryString(0, EglExtensions));
         string? displayExts = ReadAnsiString(queryString(display, EglExtensions));
 
-        if (!HasExtension(displayExts, "EGL_ANGLE_d3d_share_handle_client_buffer"))
+        bool supportsD3dTextureClientBuffer = HasExtension(displayExts, "EGL_ANGLE_d3d_texture_client_buffer");
+        bool supportsD3dShareHandleClientBuffer = HasExtension(displayExts, "EGL_ANGLE_d3d_share_handle_client_buffer");
+        if (!supportsD3dTextureClientBuffer && !supportsD3dShareHandleClientBuffer)
         {
-            UnavailableReason = "EGL display does not support EGL_ANGLE_d3d_share_handle_client_buffer.";
+            UnavailableReason = "EGL display does not support EGL_ANGLE_d3d_texture_client_buffer or EGL_ANGLE_d3d_share_handle_client_buffer.";
             return;
         }
         if (!HasExtension(clientExts, "EGL_EXT_device_query") && !HasExtension(displayExts, "EGL_EXT_device_query"))
@@ -167,7 +170,8 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         _destroySurface = destroySurface;
         _getError = getError;
         _glFlush = (delegate* unmanaged[Stdcall]<void>)ResolveGlProc(lib, getProcAddress, "glFlush");
-        _supportsD3dTextureClientBuffer = HasExtension(displayExts, "EGL_ANGLE_d3d_texture_client_buffer");
+        _supportsD3dTextureClientBuffer = supportsD3dTextureClientBuffer;
+        _supportsD3dShareHandleClientBuffer = supportsD3dShareHandleClientBuffer;
         SupportsKeyedMutex = HasExtension(displayExts, "EGL_ANGLE_keyed_mutex");
         IsAvailable = true;
     }
@@ -289,6 +293,12 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         }
 
         // Fallback path: wrap the DXGI share handle directly via EGL_ANGLE_d3d_share_handle_client_buffer.
+        if (!_supportsD3dShareHandleClientBuffer)
+        {
+            LastEglError = _getError != null ? _getError() : EglSuccess;
+            return false;
+        }
+
         int* attribs = stackalloc int[]
         {
             EglWidth, width,
@@ -316,8 +326,13 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         return true;
     }
 
-    public bool BindTexImage(nint eglSurface)
+    public bool BindTexImage(nint eglSurface) => BindTexImage(eglSurface, timeoutMs: 0u, out _);
+
+    public bool BindTexImage(nint eglSurface, out bool busy) => BindTexImage(eglSurface, timeoutMs: 0u, out busy);
+
+    public bool BindTexImage(nint eglSurface, uint timeoutMs, out bool busy)
     {
+        busy = false;
         if (!IsAvailable || _disposed || eglSurface == 0 || _display == 0 || _bindTexImage == null)
         {
             return false;
@@ -325,16 +340,24 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
 
         SurfaceSyncState? syncState = null;
         bool acquiredHere = false;
-        if (_trackedSurfaces.TryGetValue(eglSurface, out syncState) && syncState.KeyedMutex != 0 && !syncState.IsAcquired)
+        if (_trackedSurfaces.TryGetValue(eglSurface, out syncState))
         {
-            int hr = ((delegate* unmanaged[Stdcall]<nint, ulong, uint, int>)Slot(syncState.KeyedMutex, 8))(
-                syncState.KeyedMutex, 0UL, 100u);
-            if (hr != 0)
+            if (syncState.IsAcquired)
             {
                 return false;
             }
-            syncState.IsAcquired = true;
-            acquiredHere = true;
+            if (syncState.KeyedMutex != 0)
+            {
+                int hr = ((delegate* unmanaged[Stdcall]<nint, ulong, uint, int>)Slot(syncState.KeyedMutex, 8))(
+                    syncState.KeyedMutex, 0UL, timeoutMs);
+                if (hr != 0)
+                {
+                    busy = hr == 0x102; // WAIT_TIMEOUT
+                    return false;
+                }
+                syncState.IsAcquired = true;
+                acquiredHere = true;
+            }
         }
 
         int ok = _bindTexImage(_display, eglSurface, EglBackBuffer);

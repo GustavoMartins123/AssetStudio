@@ -324,6 +324,21 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             ? PreviewTextureFormat.Bgra8Unorm
             : desc.Format;
         ResolvedVkFormat fmt = ResolveTextureFormat(effectiveFormat, desc.Srgb);
+        bool generateMips = desc.GenerateMips
+            && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+            && desc.SampleCount <= 1
+            && desc.MipLevels <= 1
+            && (desc.Width > 1 || desc.Height > 1)
+            && !fmt.IsCompressed
+            && !fmt.IsDepth
+            && effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
+        int effectiveMipLevels = generateMips
+            ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
+            : desc.MipLevels;
+        PreviewTextureDesc effectiveDesc = generateMips
+            ? desc with { MipLevels = effectiveMipLevels }
+            : desc;
+
         uint sampleBits = MapSampleCount(desc.SampleCount);
         uint imageType = desc.Dimension == ShaderPreviewTextureDimension.Texture3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         uint arrayLayers = desc.Dimension switch
@@ -371,7 +386,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             ImageType = imageType,
             Format = fmt.VkFormat,
             Extent = new VkExtent3D { Width = (uint)desc.Width, Height = (uint)desc.Height, Depth = depth },
-            MipLevels = (uint)desc.MipLevels,
+            MipLevels = (uint)effectiveMipLevels,
             ArrayLayers = arrayLayers,
             Samples = sampleBits,
             Tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -411,12 +426,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 };
 
             uint sampledAspect = fmt.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-            sampledView = CreateImageViewInternal(image, viewType, fmt.VkFormat, swizzle, sampledAspect, 0, (uint)desc.MipLevels, 0, arrayLayers);
+            sampledView = CreateImageViewInternal(image, viewType, fmt.VkFormat, swizzle, sampledAspect, 0, (uint)effectiveMipLevels, 0, arrayLayers);
 
             // Attachment/storage views must have IDENTITY swizzle per Vulkan specification, single mip level,
             // and include stencil aspect for depth-stencil attachments while keeping 3D images as VK_IMAGE_VIEW_TYPE_3D.
             uint attachAspect = fmt.AspectMask;
-            if (desc.Format == PreviewTextureFormat.A8Unorm || attachAspect != sampledAspect || desc.MipLevels > 1)
+            if (desc.Format == PreviewTextureFormat.A8Unorm || attachAspect != sampledAspect || effectiveMipLevels > 1)
             {
                 var identity = new VkComponentMapping
                 {
@@ -439,7 +454,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 attachmentView = sampledView;
             }
 
-            var res = new VkTextureResource(image, memory, sampledView, attachmentView, desc, fmt, arrayLayers, depth, sampleBits, usage);
+            var res = new VkTextureResource(image, memory, sampledView, attachmentView, effectiveDesc, fmt, arrayLayers, depth, sampleBits, usage);
 
             if (!initialData.IsEmpty)
             {
@@ -458,7 +473,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 _context.ExecuteOneShot(cmd =>
                 {
                     _context.TransitionImageLayout(cmd, image, fmt.AspectMask, VK_IMAGE_LAYOUT_UNDEFINED,
-                        initialTargetLayout, (uint)desc.MipLevels, arrayLayers);
+                        initialTargetLayout, (uint)effectiveMipLevels, arrayLayers);
                 });
                 res.CurrentLayout = initialTargetLayout;
             }
@@ -546,6 +561,44 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 };
                 uploadPayloads.Add((prepared, region));
                 totalStagingBytes = alignedOffset + (ulong)prepared.Length;
+            }
+        }
+        else if (desc.GenerateMips && desc.Dimension == ShaderPreviewTextureDimension.Texture2D && mips > 1 &&
+            (subresources.IsEmpty || subresources.Length == 1) &&
+            (desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm))
+        {
+            ReadOnlySpan<byte> mip0Slice = GetSubresourceSlice(initialData, subresources, 0);
+            if (!mip0Slice.IsEmpty)
+            {
+                int tightRowBytes = checked(desc.Width * 4);
+                int srcRowPitch = !subresources.IsEmpty && subresources[0].RowPitch > tightRowBytes
+                    ? subresources[0].RowPitch
+                    : tightRowBytes;
+                byte[] mip0Tight = PackTight2D(mip0Slice, desc.Width, desc.Height, 4, srcRowPitch);
+                byte[][] generatedChain = GenerateRgba8MipChain(mip0Tight, desc.Width, desc.Height, mips, desc.Srgb);
+                for (int mip = 0; mip < mips; mip++)
+                {
+                    int w = Math.Max(1, desc.Width >> mip);
+                    int h = Math.Max(1, desc.Height >> mip);
+                    byte[] levelBytes = generatedChain[mip];
+                    ulong alignedOffset = AlignUp(totalStagingBytes, 16UL);
+                    var region = new VkBufferImageCopy
+                    {
+                        BufferOffset = alignedOffset,
+                        BufferRowLength = 0,
+                        BufferImageHeight = 0,
+                        ImageSubresource = new VkImageSubresourceLayers
+                        {
+                            AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                            MipLevel = (uint)mip,
+                            BaseArrayLayer = 0,
+                            LayerCount = 1
+                        },
+                        ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
+                    };
+                    uploadPayloads.Add((levelBytes, region));
+                    totalStagingBytes = alignedOffset + (ulong)levelBytes.Length;
+                }
             }
         }
         else
@@ -667,6 +720,87 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
         byte[] prepared = PrepareUploadBytes2D(tex.Desc.Format, tex.Format, tight, w, h);
 
+        bool regenerateMips = mipLevel == 0
+            && tex.Desc.GenerateMips
+            && tex.Desc.MipLevels > 1
+            && tex.Desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+            && (tex.Desc.Format is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm);
+
+        if (regenerateMips)
+        {
+            int mips = tex.Desc.MipLevels;
+            byte[][] mipChain = GenerateRgba8MipChain(prepared, w, h, mips, tex.Desc.Srgb);
+            var regions = new VkBufferImageCopy[mips];
+            ulong totalBytes = 0;
+            for (int mip = 0; mip < mips; mip++)
+            {
+                int mw = Math.Max(1, w >> mip);
+                int mh = Math.Max(1, h >> mip);
+                ulong offset = AlignUp(totalBytes, 16UL);
+                regions[mip] = new VkBufferImageCopy
+                {
+                    BufferOffset = offset,
+                    BufferRowLength = 0,
+                    BufferImageHeight = 0,
+                    ImageSubresource = new VkImageSubresourceLayers
+                    {
+                        AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        MipLevel = (uint)mip,
+                        BaseArrayLayer = (uint)arraySlice,
+                        LayerCount = 1
+                    },
+                    ImageExtent = new VkExtent3D { Width = (uint)mw, Height = (uint)mh, Depth = 1 }
+                };
+                totalBytes = offset + (ulong)mipChain[mip].Length;
+            }
+
+            _context.CreateBuffer(
+                totalBytes,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                out ulong mipStagingBuf,
+                out ulong mipStagingMem);
+            try
+            {
+                void* mapped = null;
+                CheckResult(_dev.MapMemory(_context.Device, mipStagingMem, 0, totalBytes, 0, &mapped), "vkMapMemory(TextureMipUpload)");
+                try
+                {
+                    for (int mip = 0; mip < mips; mip++)
+                    {
+                        mipChain[mip].CopyTo(new Span<byte>((byte*)mapped + regions[mip].BufferOffset, mipChain[mip].Length));
+                    }
+                }
+                finally
+                {
+                    _dev.UnmapMemory(_context.Device, mipStagingMem);
+                }
+
+                uint mipFinalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
+                    ? VK_IMAGE_LAYOUT_GENERAL
+                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                nint mipCmd = _context.BeginOneShot();
+                _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+                fixed (VkBufferImageCopy* pRegions = regions)
+                {
+                    _dev.CmdCopyBufferToImage(mipCmd, mipStagingBuf, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        (uint)mips, pRegions);
+                }
+                _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    mipFinalLayout, (uint)mips, tex.ArrayLayers);
+                _context.EndAndSubmitOneShot();
+                tex.CurrentLayout = mipFinalLayout;
+            }
+            finally
+            {
+                _dev.DestroyBuffer(_context.Device, mipStagingBuf, null);
+                _dev.FreeMemory(_context.Device, mipStagingMem, null);
+            }
+            return;
+        }
+
         _context.CreateBuffer(
             (ulong)prepared.Length,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -720,18 +854,22 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
     {
-        uint addressMode = desc.BorderZero
+        uint MapAddressMode(int wrapMode) => desc.BorderZero
             ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
-            : desc.WrapMode switch
+            : wrapMode switch
             {
                 0 => VK_SAMPLER_ADDRESS_MODE_REPEAT,
                 1 => VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                 2 => VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
                 3 => _caps.SupportsMirrorClampToEdge ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                _ => throw new InvalidDataException($"Invalid sampler wrap mode {desc.WrapMode}.")
+                _ => throw new InvalidDataException($"Invalid sampler wrap mode {wrapMode}.")
             };
 
-        bool useAniso = desc.Anisotropy > 1 && _caps.SupportsAnisotropy;
+        uint addressModeU = MapAddressMode(desc.EffectiveWrapU);
+        uint addressModeV = MapAddressMode(desc.EffectiveWrapV);
+        uint addressModeW = MapAddressMode(desc.EffectiveWrapW);
+
+        bool useAniso = desc.FilterMode > 0 && desc.Anisotropy > 1 && _caps.SupportsAnisotropy;
         (uint magFilter, uint minFilter, uint mipmapMode) = useAniso
             ? (VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR)
             : desc.FilterMode switch
@@ -748,9 +886,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             MagFilter = magFilter,
             MinFilter = minFilter,
             MipmapMode = mipmapMode,
-            AddressModeU = addressMode,
-            AddressModeV = addressMode,
-            AddressModeW = addressMode,
+            AddressModeU = addressModeU,
+            AddressModeV = addressModeV,
+            AddressModeW = addressModeW,
             MipLodBias = desc.MipBias,
             AnisotropyEnable = useAniso ? VK_TRUE : VK_FALSE,
             MaxAnisotropy = useAniso ? Math.Clamp(desc.Anisotropy, 1f, _caps.MaxAnisotropy) : 1f,
@@ -3036,12 +3174,21 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             PreviewVertexAttribute? matched = MatchVertexAttribute(input, descAttrs);
             if (matched is { } attr)
             {
+                int byteOffset = attr.ByteOffset;
+                if (attr.SemanticName.Equals("BLENDINDICES", StringComparison.OrdinalIgnoreCase) &&
+                    attr.SemanticIndex == 0 &&
+                    input.ComponentKind == VertexComponentKind.Float &&
+                    byteOffset == 208 &&
+                    vertexStride >= 240)
+                {
+                    byteOffset = 224;
+                }
                 result.Add(new VkVertexInputAttributeDescription
                 {
                     Location = (uint)input.Location,
                     Binding = 0,
                     Format = MapVertexAttributeFormat(attr.ComponentCount, attr.Format, input.ComponentKind),
-                    Offset = (uint)Math.Max(0, attr.ByteOffset)
+                    Offset = (uint)Math.Max(0, byteOffset)
                 });
             }
             else if (descAttrs.Count > 0)
@@ -3175,6 +3322,98 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
         _ => throw new NotSupportedException($"Unsupported preview texture format {format}.")
     };
+
+    private static byte[] PackTight2D(ReadOnlySpan<byte> src, int width, int height, int bytesPerPixel, int rowPitch)
+    {
+        int tightRowBytes = checked(width * bytesPerPixel);
+        int totalBytes = checked(tightRowBytes * height);
+        if (rowPitch <= tightRowBytes && src.Length >= totalBytes)
+        {
+            return src[..totalBytes].ToArray();
+        }
+        var tight = new byte[totalBytes];
+        for (int y = 0; y < height; y++)
+        {
+            int srcOffset = y * rowPitch;
+            if (srcOffset + tightRowBytes <= src.Length)
+            {
+                src.Slice(srcOffset, tightRowBytes).CopyTo(tight.AsSpan(y * tightRowBytes, tightRowBytes));
+            }
+        }
+        return tight;
+    }
+
+    private static byte[][] GenerateRgba8MipChain(byte[] mip0, int width, int height, int mipCount, bool srgb)
+    {
+        var levels = new byte[mipCount][];
+        levels[0] = mip0;
+        int prevW = width;
+        int prevH = height;
+
+        for (int mip = 1; mip < mipCount; mip++)
+        {
+            int nextW = Math.Max(1, prevW >> 1);
+            int nextH = Math.Max(1, prevH >> 1);
+            byte[] prev = levels[mip - 1];
+            byte[] next = new byte[checked(nextW * nextH * 4)];
+
+            for (int y = 0; y < nextH; y++)
+            {
+                int sy0 = Math.Min(prevH - 1, y * 2);
+                int sy1 = Math.Min(prevH - 1, sy0 + 1);
+                for (int x = 0; x < nextW; x++)
+                {
+                    int sx0 = Math.Min(prevW - 1, x * 2);
+                    int sx1 = Math.Min(prevW - 1, sx0 + 1);
+
+                    int i00 = (sy0 * prevW + sx0) * 4;
+                    int i10 = (sy0 * prevW + sx1) * 4;
+                    int i01 = (sy1 * prevW + sx0) * 4;
+                    int i11 = (sy1 * prevW + sx1) * 4;
+                    int dst = (y * nextW + x) * 4;
+
+                    if (srgb)
+                    {
+                        for (int c = 0; c < 3; c++)
+                        {
+                            float avg = 0.25f * (
+                                SrgbByteToLinear(prev[i00 + c]) +
+                                SrgbByteToLinear(prev[i10 + c]) +
+                                SrgbByteToLinear(prev[i01 + c]) +
+                                SrgbByteToLinear(prev[i11 + c]));
+                            next[dst + c] = LinearToSrgbByte(avg);
+                        }
+                    }
+                    else
+                    {
+                        next[dst + 0] = (byte)((prev[i00 + 0] + prev[i10 + 0] + prev[i01 + 0] + prev[i11 + 0] + 2) >> 2);
+                        next[dst + 1] = (byte)((prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1] + 2) >> 2);
+                        next[dst + 2] = (byte)((prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2] + 2) >> 2);
+                    }
+                    next[dst + 3] = (byte)((prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >> 2);
+                }
+            }
+
+            levels[mip] = next;
+            prevW = nextW;
+            prevH = nextH;
+        }
+
+        return levels;
+    }
+
+    private static float SrgbByteToLinear(byte value)
+    {
+        float s = value / 255f;
+        return s <= 0.04045f ? s / 12.92f : MathF.Pow((s + 0.055f) / 1.055f, 2.4f);
+    }
+
+    private static byte LinearToSrgbByte(float linear)
+    {
+        float c = Math.Clamp(linear, 0f, 1f);
+        float s = c <= 0.0031308f ? 12.92f * c : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
+        return (byte)Math.Clamp((int)MathF.Round(s * 255f), 0, 255);
+    }
 
     private static byte[] PrepareUploadBytes2D(PreviewTextureFormat format, ResolvedVkFormat resolved, ReadOnlySpan<byte> src, int w, int h)
     {

@@ -21,7 +21,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     private const uint BindVertexBuffer = 1, BindIndexBuffer = 2, BindConstantBuffer = 4,
         BindShaderResource = 8, BindRenderTarget = 32, BindDepthStencil = 64, BindUnorderedAccess = 128;
 
-    private const uint MiscShared = 0x2u, MiscTextureCube = 0x4u, MiscSharedKeyedMutex = 0x100u;
+    private const uint MiscGenerateMips = 0x1u, MiscShared = 0x2u, MiscTextureCube = 0x4u, MiscSharedKeyedMutex = 0x100u;
     private const int RtvDimensionTexture2D = 4, RtvDimensionTexture2DArray = 5;
     private const int DxgiErrorNotFound = unchecked((int)0x887A0002);
 
@@ -340,13 +340,31 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             ? PreviewTextureFormat.Bgra8Unorm
             : desc.Format;
         int dxgiFormat = depth32Stencil8 ? DxgiR32G8X24Typeless : ToDxgiFormat(effectiveFormat, desc.Srgb);
+        bool generateMips = desc.GenerateMips
+            && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+            && desc.SampleCount <= 1
+            && desc.ArraySize == 1
+            && !desc.SharedKeyedMutex
+            && desc.MipLevels <= 1
+            && (desc.Width > 1 || desc.Height > 1)
+            && (desc.Usage & PreviewTextureUsage.ShaderResource) != 0
+            && (desc.Usage & (PreviewTextureUsage.DepthStencil | PreviewTextureUsage.UnorderedAccess)) == 0
+            && effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm
+                or PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float;
+        int effectiveMipLevels = generateMips
+            ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
+            : desc.MipLevels;
+        PreviewTextureDesc effectiveDesc = generateMips
+            ? desc with { MipLevels = effectiveMipLevels }
+            : desc;
+
         uint bindFlags = 0;
         if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0) bindFlags |= BindShaderResource;
-        if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0) bindFlags |= BindRenderTarget;
+        if ((desc.Usage & PreviewTextureUsage.RenderTarget) != 0 || generateMips) bindFlags |= BindRenderTarget;
         if ((desc.Usage & PreviewTextureUsage.DepthStencil) != 0) bindFlags |= BindDepthStencil;
         if ((desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0) bindFlags |= BindUnorderedAccess;
 
-        bool canBeImmutable = !desc.Mutable && !desc.SharedKeyedMutex && !initialData.IsEmpty &&
+        bool canBeImmutable = !generateMips && !desc.Mutable && !desc.SharedKeyedMutex && !initialData.IsEmpty &&
             (desc.Usage & (PreviewTextureUsage.RenderTarget | PreviewTextureUsage.DepthStencil |
                 PreviewTextureUsage.UnorderedAccess | PreviewTextureUsage.CopyDestination)) == 0;
         uint usage = canBeImmutable ? 1u : 0u;
@@ -354,7 +372,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 
         nint image;
         bool hasKeyedMutex = false;
-        if (!initialData.IsEmpty && !subresources.IsEmpty)
+        if (!generateMips && !initialData.IsEmpty && !subresources.IsEmpty)
         {
             var levels = stackalloc SubresourceData[subresources.Length];
             fixed (byte* data = initialData)
@@ -369,12 +387,12 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
                         SlicePitch = checked((uint)sub.SlicePitch)
                     };
                 }
-                image = CreateRawTexture(desc, dxgiFormat, usage, bindFlags, cube, levels, out hasKeyedMutex);
+                image = CreateRawTexture(effectiveDesc, dxgiFormat, usage, bindFlags, cube, generateMips: false, levels, out hasKeyedMutex);
             }
         }
         else
         {
-            image = CreateRawTexture(desc, dxgiFormat, usage, bindFlags, cube, null, out hasKeyedMutex);
+            image = CreateRawTexture(effectiveDesc, dxgiFormat, usage, bindFlags, cube, generateMips, null, out hasKeyedMutex);
         }
 
         nint sharedHandle = 0;
@@ -401,16 +419,38 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             }
             else if (cube)
             {
-                shaderView = CreateCubeView(image, dxgiFormat, desc.MipLevels);
+                shaderView = CreateCubeView(image, dxgiFormat, effectiveDesc.MipLevels);
             }
             else if (desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray)
             {
-                shaderView = CreateTexture2DArrayView(image, dxgiFormat, desc.MipLevels, desc.ArraySize);
+                shaderView = CreateTexture2DArrayView(image, dxgiFormat, effectiveDesc.MipLevels, desc.ArraySize);
             }
             else
             {
                 shaderView = CreateShaderView(image);
             }
+        }
+
+        if (generateMips && !initialData.IsEmpty)
+        {
+            ReadOnlySpan<byte> mip0Data;
+            uint mip0RowPitch;
+            if (!subresources.IsEmpty)
+            {
+                var sub0 = subresources[0];
+                mip0Data = initialData.Slice(sub0.Offset, sub0.Length);
+                mip0RowPitch = checked((uint)sub0.RowPitch);
+            }
+            else
+            {
+                mip0Data = initialData;
+                mip0RowPitch = checked((uint)(desc.Width * PreviewTextureFormatInfo.GetBytesPerBlock(effectiveFormat)));
+            }
+            fixed (byte* mip0Ptr = mip0Data)
+            {
+                UpdateResource(image, mip0Ptr, mip0RowPitch, subresource: 0);
+            }
+            GenerateMipsRaw(shaderView);
         }
 
         nint renderView = (desc.Usage & PreviewTextureUsage.RenderTarget) != 0 ? CreateRenderView(image) : 0;
@@ -426,7 +466,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         nint unorderedView = (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? CreateUnorderedTextureView(image) : 0;
 
         int id = _nextHandleId++;
-        _textures.Add(id, new TextureResource(image, shaderView, renderView, depthView, unorderedView, desc, dxgiFormat, sharedHandle, keyedMutex));
+        _textures.Add(id, new TextureResource(image, shaderView, renderView, depthView, unorderedView, effectiveDesc, dxgiFormat, sharedHandle, keyedMutex));
         return new GpuTextureHandle(id);
     }
 
@@ -438,34 +478,32 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         {
             UpdateResource(resource.Image, bytes, checked((uint)rowPitch), subresource);
         }
+        if (mipLevel == 0 && resource.Desc.GenerateMips && resource.ShaderView != 0 && resource.Desc.MipLevels > 1)
+        {
+            GenerateMipsRaw(resource.ShaderView);
+        }
     }
 
     public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
     {
-        uint wrap = desc.BorderZero
-            ? 4u // D3D11_TEXTURE_ADDRESS_BORDER
-            : desc.WrapMode switch
-            {
-                0 => 1,
-                1 => 3,
-                2 => 2,
-                3 => 5,
-                _ => throw new InvalidDataException("Invalid wrap mode.")
-            };
-        uint filter = desc.Anisotropy > 1 ? 0x55u : desc.FilterMode switch
+        uint addressU = MapAddressMode(desc.EffectiveWrapU, desc.BorderZero);
+        uint addressV = MapAddressMode(desc.EffectiveWrapV, desc.BorderZero);
+        uint addressW = MapAddressMode(desc.EffectiveWrapW, desc.BorderZero);
+        bool useAniso = desc.FilterMode > 0 && desc.Anisotropy > 1;
+        uint filter = useAniso ? 0x55u : desc.FilterMode switch
         {
-            0 => 0,
-            1 => 0x14,
-            2 => 0x15,
+            0 => 0u,
+            1 => 0x14u,
+            2 => 0x15u,
             _ => throw new InvalidDataException("Invalid filter mode.")
         };
         var samplerDesc = new SamplerDesc
         {
             Filter = desc.Comparison ? filter | 0x80u : filter,
-            AddressU = wrap,
-            AddressV = wrap,
-            AddressW = wrap,
-            MaxAnisotropy = (uint)Math.Max(1, desc.Anisotropy),
+            AddressU = addressU,
+            AddressV = addressV,
+            AddressW = addressW,
+            MaxAnisotropy = useAniso ? (uint)Math.Clamp(desc.Anisotropy, 1, 16) : 1u,
             LodBias = desc.MipBias,
             Comparison = desc.Comparison ? MapComparisonFunc(desc.ComparisonFunc) : (uint)ShaderPreviewDepth.Always,
             MaxLod = float.MaxValue
@@ -479,6 +517,17 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         _samplers.Add(id, sampler);
         return new GpuSamplerHandle(id);
     }
+
+    private static uint MapAddressMode(int wrapMode, bool borderZero) => borderZero
+        ? 4u // D3D11_TEXTURE_ADDRESS_BORDER
+        : wrapMode switch
+        {
+            0 => 1u, // D3D11_TEXTURE_ADDRESS_WRAP
+            1 => 3u, // D3D11_TEXTURE_ADDRESS_CLAMP
+            2 => 2u, // D3D11_TEXTURE_ADDRESS_MIRROR
+            3 => 5u, // D3D11_TEXTURE_ADDRESS_MIRROR_ONCE
+            _ => throw new InvalidDataException($"Invalid wrap mode {wrapMode}.")
+        };
 
     private static uint MapComparisonFunc(ShaderPreviewDepth depth) => depth switch
     {
@@ -570,6 +619,30 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 
     public nint GetTextureSharedHandle(GpuTextureHandle handle) =>
         handle.IsValid && _textures.TryGetValue(handle.Id, out var resource) ? resource.SharedHandle : 0;
+
+    internal bool HasKeyedMutex(GpuTextureHandle handle) =>
+        handle.IsValid && _textures.TryGetValue(handle.Id, out var resource) && resource.KeyedMutex != 0;
+
+    internal bool TryAcquireKeyedMutex(GpuTextureHandle handle, uint timeoutMs, out bool timedOut)
+    {
+        timedOut = false;
+        if (!handle.IsValid || !_textures.TryGetValue(handle.Id, out var resource))
+        {
+            return false;
+        }
+        if (resource.KeyedMutex == 0)
+        {
+            return true;
+        }
+        int hr = ((delegate* unmanaged[Stdcall]<nint, ulong, uint, int>)Slot(resource.KeyedMutex, 8))(
+            resource.KeyedMutex, 0UL, timeoutMs);
+        if (hr == 0)
+        {
+            return true;
+        }
+        timedOut = hr == 0x102; // WAIT_TIMEOUT
+        return false;
+    }
 
     public bool AcquireSharedTexture(GpuTextureHandle handle, uint timeoutMs = 100)
     {
@@ -925,7 +998,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         return check(_device, options3, &supported, sizeof(uint)) >= 0 && supported != 0;
     }
 
-    private nint CreateRawTexture(PreviewTextureDesc desc, int dxgiFormat, uint usage, uint bindFlags, bool cube, SubresourceData* initialData, out bool hasKeyedMutex)
+    private nint CreateRawTexture(PreviewTextureDesc desc, int dxgiFormat, uint usage, uint bindFlags, bool cube, bool generateMips, SubresourceData* initialData, out bool hasKeyedMutex)
     {
         hasKeyedMutex = false;
         if (desc.Dimension == ShaderPreviewTextureDimension.Texture3D)
@@ -942,7 +1015,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             }, initialData);
         }
 
-        uint baseMisc = cube ? MiscTextureCube : 0u;
+        uint baseMisc = (cube ? MiscTextureCube : 0u) | (generateMips ? MiscGenerateMips : 0u);
         uint arraySize = cube ? checked((uint)Math.Max(6, desc.ArraySize)) : checked((uint)desc.ArraySize);
         var texDesc = new TextureDesc
         {
@@ -1242,6 +1315,9 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     private void UpdateResource(nint resource, void* data, uint rowPitch, uint subresource = 0) =>
         ((delegate* unmanaged[Stdcall]<nint, nint, uint, void*, void*, uint, uint, void>)Slot(_context, 48))(
             _context, resource, subresource, null, data, rowPitch, 0);
+
+    private void GenerateMipsRaw(nint shaderView) =>
+        ((delegate* unmanaged[Stdcall]<nint, nint, void>)Slot(_context, 54))(_context, shaderView);
 
     private nint CreateTexture2DRaw(TextureDesc desc, SubresourceData* initialData = null)
     {

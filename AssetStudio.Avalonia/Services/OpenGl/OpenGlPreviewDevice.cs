@@ -18,6 +18,13 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 {
     private const uint GL_CLAMP_TO_BORDER = 0x812D;
     private const uint GL_TEXTURE_BORDER_COLOR = 0x1004;
+    private const uint GL_PIXEL_PACK_BUFFER = 0x88EB;
+    private const uint GL_STREAM_READ = 0x88E1;
+    private const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+    private const uint GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001;
+    private const uint GL_ALREADY_SIGNALED = 0x911A;
+    private const uint GL_TIMEOUT_EXPIRED = 0x911B;
+    private const uint GL_CONDITION_SATISFIED = 0x911C;
 
     private readonly OpenGlOffscreenContext _context;
     private readonly GlDispatchTable _gl;
@@ -29,6 +36,10 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly uint _blitReadFbo;
     private readonly uint _blitDrawFbo;
     private readonly uint _emptyVao;
+    private uint _presentPackBuffer;
+    private nint _presentFence;
+    private int _presentBytes;
+    internal bool HasPendingPresentation => _presentFence != 0;
 
     private readonly delegate* unmanaged<uint, uint, void> _glEnablei;
     private readonly delegate* unmanaged<uint, uint, void> _glDisablei;
@@ -308,6 +319,20 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
         GlTextureFormatInfo fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode);
         uint target = ResolveTextureTarget(desc);
+        bool generateMips = desc.GenerateMips
+            && target == GlDispatchTable.GL_TEXTURE_2D
+            && !fmt.IsCompressed
+            && !PreviewTextureFormatInfo.IsDepthFormat(desc.Format)
+            && desc.SampleCount <= 1
+            && desc.MipLevels <= 1
+            && (desc.Width > 1 || desc.Height > 1);
+        int effectiveMipLevels = generateMips
+            ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
+            : desc.MipLevels;
+        PreviewTextureDesc effectiveDesc = generateMips
+            ? desc with { MipLevels = effectiveMipLevels }
+            : desc;
+
         uint glTex = _gl.GenTexture();
         _gl.BindTexture(target, glTex);
         _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
@@ -321,7 +346,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             else
             {
                 _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
-                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, Math.Max(0, desc.MipLevels - 1));
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, Math.Max(0, effectiveMipLevels - 1));
                 _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_NEAREST);
                 _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
                 _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
@@ -342,6 +367,10 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 }
 
                 UploadTextureData(desc, target, fmt, needsCpuDecode, initialData, subresources);
+                if (generateMips)
+                {
+                    _gl.GenerateMipmap(GlDispatchTable.GL_TEXTURE_2D);
+                }
             }
 
             _gl.BindTexture(target, 0);
@@ -355,7 +384,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         int id = _nextHandleId++;
-        _textures.Add(id, new GlTextureResource(glTex, target, desc, fmt));
+        _textures.Add(id, new GlTextureResource(glTex, target, effectiveDesc, fmt));
         return new GpuTextureHandle(id);
     }
 
@@ -604,6 +633,10 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 {
                     _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_2D, mipLevel, 0, 0, w, h,
                         tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                    if (mipLevel == 0 && tex.Desc.GenerateMips && !tex.Format.IsCompressed && tex.Desc.MipLevels > 1)
+                    {
+                        _gl.GenerateMipmap(GlDispatchTable.GL_TEXTURE_2D);
+                    }
                 }
             }
         }
@@ -624,18 +657,22 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
     {
-        uint wrap = desc.BorderZero
+        uint MapWrap(int wrapMode) => desc.BorderZero
             ? GL_CLAMP_TO_BORDER
-            : desc.WrapMode switch
+            : wrapMode switch
             {
                 0 => GlDispatchTable.GL_REPEAT,
                 1 => GlDispatchTable.GL_CLAMP_TO_EDGE,
                 2 => GlDispatchTable.GL_MIRRORED_REPEAT,
                 3 => _caps.SupportsMirrorClampToEdge ? GlDispatchTable.GL_MIRROR_CLAMP_TO_EDGE : GlDispatchTable.GL_CLAMP_TO_EDGE,
-                _ => throw new InvalidDataException($"Invalid sampler wrap mode {desc.WrapMode}.")
+                _ => throw new InvalidDataException($"Invalid sampler wrap mode {wrapMode}.")
             };
 
-        bool useAniso = desc.Anisotropy > 1;
+        uint wrapU = MapWrap(desc.EffectiveWrapU);
+        uint wrapV = MapWrap(desc.EffectiveWrapV);
+        uint wrapW = MapWrap(desc.EffectiveWrapW);
+
+        bool useAniso = desc.FilterMode > 0 && desc.Anisotropy > 1;
         uint minFilter;
         uint magFilter;
         if (useAniso)
@@ -655,9 +692,9 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         uint sampler = _gl.GenSampler();
-        _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)wrap);
-        _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)wrap);
-        _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)wrap);
+        _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)wrapU);
+        _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)wrapV);
+        _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)wrapW);
         if (desc.BorderZero)
         {
             float* border = stackalloc float[] { 0f, 0f, 0f, 0f };
@@ -1729,6 +1766,93 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         // Supported either natively via ARB_shader_viewport_layer_array or via synthesized pass-through Geometry Shader on OpenGL 4.1.
     }
 
+    internal bool TryQueuePresentationReadback(GpuTextureHandle source, int width, int height)
+    {
+        if (HasPendingPresentation)
+        {
+            return false;
+        }
+        var tex = GetTexture(source);
+        int bytes = checked(width * height * 4);
+        if (_presentPackBuffer == 0)
+        {
+            _presentPackBuffer = _gl.GenBuffer();
+        }
+        _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _presentPackBuffer);
+        _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
+        try
+        {
+            if (_presentBytes != bytes)
+            {
+                _gl.BufferData(GL_PIXEL_PACK_BUFFER, bytes, null, GL_STREAM_READ);
+                _presentBytes = bytes;
+            }
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, tex.Target, tex.GlTexture, 0);
+            _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
+            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, null);
+            _gl.CheckError("Queue scene pixels into PBO");
+            _presentFence = _gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (_presentFence == 0)
+            {
+                return false;
+            }
+            _gl.Flush();
+            return true;
+        }
+        finally
+        {
+            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
+        }
+    }
+
+    internal byte[]? TryCompletePresentationReadback(ulong timeoutNanoseconds = 0)
+    {
+        if (!HasPendingPresentation)
+        {
+            return null;
+        }
+        uint flags = timeoutNanoseconds > 0 ? GL_SYNC_FLUSH_COMMANDS_BIT : 0u;
+        uint result = _gl.ClientWaitSync(_presentFence, flags, timeoutNanoseconds);
+        if (result == GL_TIMEOUT_EXPIRED)
+        {
+            return null;
+        }
+        try
+        {
+            if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
+            {
+                return null;
+            }
+            var pixels = new byte[_presentBytes];
+            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, _presentPackBuffer);
+            fixed (byte* destination = pixels)
+            {
+                _gl.GetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, pixels.Length, destination);
+            }
+            _gl.CheckError("Read completed scene PBO");
+            return pixels;
+        }
+        finally
+        {
+            _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            _gl.DeleteSync(_presentFence);
+            _presentFence = 0;
+        }
+    }
+
+    internal void CancelPendingPresentationReadback()
+    {
+        if (_presentFence != 0)
+        {
+            _gl.DeleteSync(_presentFence);
+            _presentFence = 0;
+        }
+    }
+
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
     {
         var tex = GetTexture(source);
@@ -1882,6 +2006,16 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                     _gl.DeleteBuffer(ab.DataBuffer);
                 }
 
+                if (_presentFence != 0)
+                {
+                    _gl.DeleteSync(_presentFence);
+                    _presentFence = 0;
+                }
+                if (_presentPackBuffer != 0)
+                {
+                    _gl.DeleteBuffer(_presentPackBuffer);
+                    _presentPackBuffer = 0;
+                }
                 _gl.DeleteVertexArray(_emptyVao);
                 _gl.DeleteFramebuffer(_drawFbo);
                 _gl.DeleteFramebuffer(_readFbo);

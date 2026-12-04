@@ -129,7 +129,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
     [Fact]
     public void AllEmbeddedDxbcBlobs_HaveValidMagicChecksumsAndParseCleanly()
     {
-        Assert.Equal(12, SceneRendererBuiltinShaders.AllShaders.Count);
+        Assert.Equal(13, SceneRendererBuiltinShaders.AllShaders.Count);
 
         Span<byte> expectedDigest = stackalloc byte[16];
         foreach (var shader in SceneRendererBuiltinShaders.AllShaders)
@@ -164,7 +164,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
     [Fact]
     public void AllBuiltinPipelines_TranspileCleanlyToGlsl450AndGlsl410()
     {
-        Assert.Equal(8, SceneRendererBuiltinShaders.AllPipelines.Count);
+        Assert.Equal(9, SceneRendererBuiltinShaders.AllPipelines.Count);
 
         foreach (var pipe in SceneRendererBuiltinShaders.AllPipelines)
         {
@@ -186,9 +186,18 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                     Assert.Contains(translated.UniformBuffers, u => u.Stage == DxbcShaderStage.Pixel && u.DxbcSlot == SceneFrameCb.Slot && u.Vec4Count == 88);
                     Assert.Contains(translated.UniformBuffers, u => u.Stage == DxbcShaderStage.Pixel && u.DxbcSlot == FallbackObjectCb.Slot && u.Vec4Count == 15);
                     Assert.Contains(translated.CombinedSamplers, s => s.IsShadowComparison && s.TextureSlot == SceneRendererBuiltinShaders.FallbackShadowMapSlot && s.SamplerSlot == SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot);
-                    Assert.Contains(translated.CombinedSamplers, s => s.Dimension == DxbcResourceDimension.TextureCube && s.TextureSlot == SceneRendererBuiltinShaders.FallbackSpecCubeSlot);
+                    Assert.Contains(translated.CombinedSamplers, s => s.TextureSlot == SceneRendererBuiltinShaders.FallbackBaseMapSlot && s.SamplerSlot == SceneRendererBuiltinShaders.FallbackLinearSamplerSlot);
+                    Assert.Contains(translated.CombinedSamplers, s => s.TextureSlot == SceneRendererBuiltinShaders.FallbackLightmapSlot && s.SamplerSlot == SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot);
+                    Assert.Contains(translated.CombinedSamplers, s => s.TextureSlot == SceneRendererBuiltinShaders.FallbackLightmapDirSlot && s.SamplerSlot == SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot);
+                    Assert.Contains(translated.CombinedSamplers, s => s.TextureSlot == SceneRendererBuiltinShaders.FallbackShadowMaskSlot && s.SamplerSlot == SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot);
+                    Assert.Contains(translated.CombinedSamplers, s => s.Dimension == DxbcResourceDimension.TextureCube && s.TextureSlot == SceneRendererBuiltinShaders.FallbackSpecCubeSlot && s.SamplerSlot == SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot);
                     Assert.Contains("sampler2DShadow", translated.Fragment.GlslSource, StringComparison.Ordinal);
                     Assert.Contains("samplerCube", translated.Fragment.GlslSource, StringComparison.Ordinal);
+                }
+                else if (pipe.Name == "ReflectionProbeAtlas")
+                {
+                    Assert.Contains(translated.UniformBuffers, u => u.Stage == DxbcShaderStage.Pixel && u.DxbcSlot == 0 && u.Vec4Count == 2);
+                    Assert.Contains(translated.CombinedSamplers, s => s.Dimension == DxbcResourceDimension.TextureCube && s.TextureSlot == SceneRendererBuiltinShaders.ReflectionProbeAtlasSourceSlot);
                 }
                 else if (pipe.Name == "ScreenSpaceShadowCollect")
                 {
@@ -428,6 +437,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
             device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMaskSlot, whiteTex);
             device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, linearWrapSampler);
             device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmpSampler);
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot, linearClampSampler);
             device.DrawIndexed(groundIdxCount);
 
             // 6. GPU ACES Filmic Tonemap + Linear->sRGB Resolve Pass
@@ -781,6 +791,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
         using (device.EnterContextScope())
         {
             var linearWrap = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 0));
+            var linearClamp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
             var shadowCmp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1, Comparison: true));
             var whiteTex = CreateSolidTexture2D(device, 255, 255, 255, 255);
             var greenLightmap = CreateSolidTexture2D(device, 0, 200, 0, 255);
@@ -836,6 +847,7 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
                 device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMaskSlot, whiteTex);
                 device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, linearWrap);
                 device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmp);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot, linearClamp);
                 device.DrawIndexed(idxCount);
 
                 byte[] bytes = device.ReadPixels(hdrTarget, sz, sz, PreviewTextureFormat.Rgba16Float);
@@ -913,6 +925,264 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void LiveD3D11_FallbackPbr_VertexColorFlag_ClampSampler_AndReflectionProbeAtlas_Work()
+    {
+        if (!IsLiveD3D11Available())
+        {
+            return;
+        }
+
+        const int sz = 16;
+        using var device = new D3D11PreviewDevice();
+        using (device.EnterContextScope())
+        {
+            var pointWrap = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 0));
+            var pointClamp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
+            var linearClamp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            var shadowCmp = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1, Comparison: true));
+            var whiteTex = CreateSolidTexture2D(device, 255, 255, 255, 255);
+            var neutralNormal = CreateSolidTexture2D(device, 128, 128, 255, 255);
+            var blackCube = CreateSolidCubemap(device, NVector4.Zero);
+            var shadowMap = device.CreateTexture(new PreviewTextureDesc(
+                8, 8, PreviewTextureFormat.Depth32Float,
+                PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+                IncludeStencil: false));
+            var hdrTarget = device.CreateTexture(new PreviewTextureDesc(
+                sz, sz, PreviewTextureFormat.Rgba16Float,
+                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            var depthTarget = device.CreateTexture(new PreviewTextureDesc(
+                sz, sz, PreviewTextureFormat.Depth32Float,
+                PreviewTextureUsage.DepthStencil,
+                IncludeStencil: false));
+
+            // 2x1 Red/Blue split texture: u in [0, 0.5) = Red, u in [0.5, 1.0] = Blue
+            byte[] splitBytes = [255, 0, 0, 255, 0, 0, 255, 255];
+            var splitTex = device.CreateTexture(
+                new PreviewTextureDesc(2, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource),
+                splitBytes,
+                [new PreviewTextureSubresource(0, splitBytes.Length, 8, splitBytes.Length)]);
+
+            var pbrPipe = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+                State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.GEqual, ZWrite = true, Blend = false },
+                VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
+                VertexStride: ShaderPreviewRenderer.VertexStride));
+
+            // Quad with bright green splatmap vertex color (0, 1, 0, 0.25)
+            var (vb, ib, idxCount) = CreateHorizontalQuad(device, -1f, 1f, -1f, 1f, y: 0f,
+                vertexColor: new NVector4(0f, 1f, 0f, 0.25f));
+            var camVp = CreateTopDownOrtho(-1f, 1f, -1f, 1f, topY: 4f, bottomY: -1f, reversedZ: true);
+
+            var frame = SceneFrameCb.CreateDefault();
+            frame.ViewProj = camVp;
+            frame.CameraPos = new NVector4(0f, 4f, 0f, 1f);
+            frame.MainLightColor = NVector4.Zero;
+            frame.SpecCubeHdr = NVector4.Zero;
+            var frameCbHandle = device.CreateBuffer<SceneFrameCb>([frame], PreviewBufferKind.Constant, mutable: true);
+            var objCbHandle = device.CreateBuffer<FallbackObjectCb>([FallbackObjectCb.CreateDefault()], PreviewBufferKind.Constant, mutable: true);
+
+            (float R, float G, float B, float A) RenderCenter(in FallbackObjectCb obj, GpuTextureHandle baseTex, GpuTextureHandle lightmapTex)
+            {
+                device.UpdateBuffer<FallbackObjectCb>(objCbHandle, [obj]);
+                device.ClearBindings();
+                device.ClearColor(hdrTarget, NVector4.Zero);
+                device.ClearDepth(depthTarget, 0f);
+                device.SetRenderPass(new PreviewRenderPassDesc(hdrTarget, depthTarget, pbrPipe, 0, 0, sz, sz));
+                device.SetGeometry(vb, ib, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+                device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, frameCbHandle);
+                device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, objCbHandle);
+                device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, frameCbHandle);
+                device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, objCbHandle);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackBaseMapSlot, baseTex);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalMapSlot, neutralNormal);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskMapSlot, whiteTex);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot, whiteTex);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMapSlot, shadowMap);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSpecCubeSlot, blackCube);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLightmapSlot, lightmapTex);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLightmapDirSlot, whiteTex);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMaskSlot, whiteTex);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, pointWrap);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmp);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot, pointClamp);
+                device.DrawIndexed(idxCount);
+
+                byte[] bytes = device.ReadPixels(hdrTarget, sz, sz, PreviewTextureFormat.Rgba16Float);
+                var halves = MemoryMarshal.Cast<byte, Half>(bytes);
+                int idx = ((sz / 2) * sz + (sz / 2)) * 4;
+                return ((float)halves[idx], (float)halves[idx + 1], (float)halves[idx + 2], (float)halves[idx + 3]);
+            }
+
+            // 1. Default (UseVertexColor OFF): ignores green (0,1,0,0.25) splatmap vertex color -> outputs BaseColor (1,1,1,1)
+            var objOff = FallbackObjectCb.CreateDefault();
+            objOff.BaseColor = NVector4.One;
+            objOff.SurfaceFlags = (uint)FallbackSurfaceFlags.Unlit;
+            var offPx = RenderCenter(in objOff, whiteTex, whiteTex);
+            Assert.InRange(offPx.R, 0.95f, 1.05f);
+            Assert.InRange(offPx.G, 0.95f, 1.05f);
+            Assert.InRange(offPx.B, 0.95f, 1.05f);
+            Assert.InRange(offPx.A, 0.95f, 1.05f);
+
+            // 2. UseVertexColor ON: applies vertex color (0,1,0,0.25)
+            var objOn = objOff;
+            objOn.SurfaceFlags = (uint)(FallbackSurfaceFlags.Unlit | FallbackSurfaceFlags.UseVertexColor);
+            var onPx = RenderCenter(in objOn, whiteTex, whiteTex);
+            Assert.InRange(onPx.R, 0.0f, 0.05f);
+            Assert.InRange(onPx.G, 0.95f, 1.05f);
+            Assert.InRange(onPx.B, 0.0f, 0.05f);
+            Assert.InRange(onPx.A, 0.20f, 0.30f);
+
+            // 3. LightmapTex uses LinearClampSampler (s2) while BaseMap keeps LinearSampler (s0, wrap):
+            //    Center pixel has uv0.x = uv1.x = 0.5; offset +0.75 -> u = 1.25.
+            //    Wrap (s0) wraps 1.25 -> 0.25 (Red); Clamp (s2) clamps 1.25 -> 1.0 (Blue).
+            var objWrapBase = FallbackObjectCb.CreateDefault();
+            objWrapBase.BaseColor = NVector4.One;
+            objWrapBase.UvScaleOffset = new NVector4(1f, 1f, 0.75f, 0f);
+            objWrapBase.SurfaceFlags = (uint)FallbackSurfaceFlags.Unlit;
+            var baseWrapPx = RenderCenter(in objWrapBase, splitTex, whiteTex);
+            Assert.True(baseWrapPx.R > 0.9f && baseWrapPx.B < 0.05f,
+                $"Expected BaseMap wrap (s0) to sample Red at u=1.25, got ({baseWrapPx.R:F2},{baseWrapPx.G:F2},{baseWrapPx.B:F2}).");
+
+            var objClampLm = FallbackObjectCb.CreateDefault();
+            objClampLm.BaseColor = NVector4.One;
+            objClampLm.LightmapST = new NVector4(1f, 1f, 0.75f, 0f);
+            objClampLm.SurfaceFlags = (uint)FallbackSurfaceFlags.HasLightmap;
+            var lmClampPx = RenderCenter(in objClampLm, whiteTex, splitTex);
+            Assert.True(lmClampPx.B > 0.9f && lmClampPx.R < 0.05f,
+                $"Expected LightmapTex clamp (s2) to clamp u=1.25 to Blue, got ({lmClampPx.R:F2},{lmClampPx.G:F2},{lmClampPx.B:F2}).");
+
+            // 4. ReflectionProbeAtlasPs octahedral bake renders +Z center (Blue) and -Z corner (Yellow)
+            var coloredCube = CreateColoredFaceCubemap(device);
+            var atlasTarget = device.CreateTexture(new PreviewTextureDesc(
+                16, 16, PreviewTextureFormat.Rgba16Float,
+                PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            var atlasPipe = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.ReflectionProbeAtlasPs),
+                State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.Always, ZWrite = false, Blend = false },
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+            NVector4[] probeCbData = [new NVector4(1f, 1f, 0f, 0f), new NVector4(0f, 16f, 0f, 0f)];
+            var probeCbHandle = device.CreateBuffer<NVector4>(probeCbData, PreviewBufferKind.Constant, mutable: false);
+
+            device.ClearBindings();
+            device.ClearColor(atlasTarget, NVector4.Zero);
+            device.SetRenderPass(new PreviewRenderPassDesc(atlasTarget, default, atlasPipe, 0, 0, 16, 16));
+            device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, probeCbHandle);
+            device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ReflectionProbeAtlasSourceSlot, coloredCube);
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ReflectionProbeAtlasSamplerSlot, linearClamp);
+            device.DrawVertices(3);
+
+            byte[] atlasBytes = device.ReadPixels(atlasTarget, 16, 16, PreviewTextureFormat.Rgba16Float);
+            var atlasHalves = MemoryMarshal.Cast<byte, Half>(atlasBytes);
+            int centerIdx = (8 * 16 + 8) * 4;
+            int cornerIdx = 0; // (0, 0) maps to octahedron corner (-Z = Yellow)
+            Assert.True((float)atlasHalves[centerIdx + 2] > 0.8f && (float)atlasHalves[centerIdx + 0] < 0.2f,
+                $"Expected +Z Blue at octahedral center, got ({(float)atlasHalves[centerIdx]:F2},{(float)atlasHalves[centerIdx + 1]:F2},{(float)atlasHalves[centerIdx + 2]:F2}).");
+            Assert.True((float)atlasHalves[cornerIdx + 0] > 0.8f && (float)atlasHalves[cornerIdx + 1] > 0.8f && (float)atlasHalves[cornerIdx + 2] < 0.2f,
+                $"Expected -Z Yellow at octahedral corner, got ({(float)atlasHalves[cornerIdx]:F2},{(float)atlasHalves[cornerIdx + 1]:F2},{(float)atlasHalves[cornerIdx + 2]:F2}).");
+        }
+    }
+
+    [Fact]
+    public void VertexStrideAndExtractVertexAttributes_Support240BLayout_SecondarySemantics_NonContiguousMasks_AndSpirvParity()
+    {
+        Assert.Equal(240, ShaderPreviewRenderer.VertexStride);
+        Assert.Equal(ShaderPreviewRenderer.VertexStride, Marshal.SizeOf<ShaderPreviewRenderer.Vertex>());
+
+        // Synthetic DXBC ISGN testing BINORMAL, secondary semantics, uint vs float BLENDINDICES, and non-contiguous masks.
+        byte[] dxbcFloatIndices = BuildSyntheticDxbcIsgn(
+        [
+            ("POSITION", 0u, 3u, 0x07),      // xyz -> 3
+            ("BINORMAL", 0u, 3u, 0x07),      // zero fallback (176)
+            ("COLOR", 1u, 3u, 0x0F),         // secondary color -> zero fallback (176)
+            ("NORMAL", 1u, 3u, 0x05),        // non-contiguous x|z -> 3 components, zero fallback (176)
+            ("TANGENT", 1u, 3u, 0x02),       // non-contiguous y -> 2 components, zero fallback (176)
+            ("BLENDWEIGHT", 0u, 3u, 0x0F),   // primary weights -> 192
+            ("BLENDWEIGHT", 1u, 3u, 0x0F),   // secondary weights -> zero fallback (176)
+            ("BLENDINDICES", 0u, 3u, 0x08),  // float indices, non-contiguous w -> 4 components, offset 224
+            ("BLENDINDICES", 1u, 1u, 0x0F)   // secondary uint indices -> zero fallback (176), UInt32
+        ]);
+
+        var attrs = ShaderPreviewRenderer.ExtractVertexAttributes(dxbcFloatIndices, usesSecondaryUv: true, uiElements: false);
+        Assert.Equal(9, attrs.Length);
+        Assert.Equal(new PreviewVertexAttribute("POSITION", 0, 0, 3, PreviewVertexAttributeFormat.Float), attrs[0]);
+        Assert.Equal(new PreviewVertexAttribute("BINORMAL", 0, 176, 3, PreviewVertexAttributeFormat.Float), attrs[1]);
+        Assert.Equal(new PreviewVertexAttribute("COLOR", 1, 176, 4, PreviewVertexAttributeFormat.Float), attrs[2]);
+        Assert.Equal(new PreviewVertexAttribute("NORMAL", 1, 176, 3, PreviewVertexAttributeFormat.Float), attrs[3]);
+        Assert.Equal(new PreviewVertexAttribute("TANGENT", 1, 176, 2, PreviewVertexAttributeFormat.Float), attrs[4]);
+        Assert.Equal(new PreviewVertexAttribute("BLENDWEIGHT", 0, 192, 4, PreviewVertexAttributeFormat.Float), attrs[5]);
+        Assert.Equal(new PreviewVertexAttribute("BLENDWEIGHT", 1, 176, 4, PreviewVertexAttributeFormat.Float), attrs[6]);
+        Assert.Equal(new PreviewVertexAttribute("BLENDINDICES", 0, 224, 4, PreviewVertexAttributeFormat.Float), attrs[7]);
+        Assert.Equal(new PreviewVertexAttribute("BLENDINDICES", 1, 176, 4, PreviewVertexAttributeFormat.UInt32), attrs[8]);
+
+        // UInt BLENDINDICES0 stays at offset 208 with UInt32 format
+        byte[] dxbcUintIndices = BuildSyntheticDxbcIsgn([("BLENDINDICES", 0u, 1u, 0x0F)]);
+        var uintAttrs = ShaderPreviewRenderer.ExtractVertexAttributes(dxbcUintIndices, usesSecondaryUv: false, uiElements: false);
+        Assert.Single(uintAttrs);
+        Assert.Equal(new PreviewVertexAttribute("BLENDINDICES", 0, 208, 4, PreviewVertexAttributeFormat.UInt32), uintAttrs[0]);
+
+        // SPIR-V attribute layout parity: UV0..UV7, BLENDWEIGHT, BLENDINDICES, BINORMAL, secondary semantics
+        byte[] spirvMagic = [0x03, 0x02, 0x23, 0x07, 0, 0, 0, 0];
+        var spirvAttrs = ShaderPreviewRenderer.ExtractVertexAttributes(spirvMagic, usesSecondaryUv: true, uiElements: false);
+        Assert.Contains(spirvAttrs, a => a.SemanticName == "TEXCOORD" && a.SemanticIndex == 1 && a.ByteOffset == 80);
+        Assert.Contains(spirvAttrs, a => a.SemanticName == "TEXCOORD" && a.SemanticIndex == 7 && a.ByteOffset == 176);
+        Assert.Contains(spirvAttrs, a => a.SemanticName == "BLENDWEIGHT" && a.SemanticIndex == 0 && a.ByteOffset == 192);
+        Assert.Contains(spirvAttrs, a => a.SemanticName == "BLENDINDICES" && a.SemanticIndex == 0 && a.ByteOffset == 208);
+        Assert.Contains(spirvAttrs, a => a.SemanticName == "BINORMAL" && a.SemanticIndex == 0 && a.ByteOffset == 176);
+        Assert.Contains(spirvAttrs, a => a.SemanticName == "COLOR" && a.SemanticIndex == 1 && a.ByteOffset == 176);
+    }
+
+    private static byte[] BuildSyntheticDxbcIsgn((string Name, uint Index, uint CompType, byte Mask)[] inputs)
+    {
+        using var isgnMs = new MemoryStream();
+        using (var bw = new BinaryWriter(isgnMs, System.Text.Encoding.ASCII, leaveOpen: true))
+        {
+            bw.Write((uint)inputs.Length);
+            bw.Write(8u); // header size
+            int stringBase = 8 + inputs.Length * 24;
+            var nameOffsets = new uint[inputs.Length];
+            int cursor = stringBase;
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                nameOffsets[i] = (uint)cursor;
+                cursor += inputs[i].Name.Length + 1;
+            }
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                bw.Write(nameOffsets[i]);
+                bw.Write(inputs[i].Index);
+                bw.Write(0u); // systemValue
+                bw.Write(inputs[i].CompType);
+                bw.Write((uint)i); // register
+                bw.Write(inputs[i].Mask);
+                bw.Write(inputs[i].Mask);
+                bw.Write((ushort)0);
+            }
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                bw.Write(System.Text.Encoding.ASCII.GetBytes(inputs[i].Name));
+                bw.Write((byte)0);
+            }
+            while ((isgnMs.Length & 3) != 0) bw.Write((byte)0);
+        }
+        byte[] isgnPayload = isgnMs.ToArray();
+        int totalSize = 32 + 4 + 8 + isgnPayload.Length;
+        byte[] dxbc = new byte[totalSize];
+        dxbc[0] = (byte)'D'; dxbc[1] = (byte)'X'; dxbc[2] = (byte)'B'; dxbc[3] = (byte)'C';
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(20, 4), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(24, 4), (uint)totalSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(28, 4), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(32, 4), 36u);
+        dxbc[36] = (byte)'I'; dxbc[37] = (byte)'S'; dxbc[38] = (byte)'G'; dxbc[39] = (byte)'N';
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(40, 4), (uint)isgnPayload.Length);
+        isgnPayload.CopyTo(dxbc.AsSpan(44));
+        return dxbc;
+    }
+
     private static bool TryCreateComparisonSampler(D3D11PreviewDevice device, ShaderPreviewDepth comparisonFunc, out GpuSamplerHandle handle)
     {
         handle = default;
@@ -965,11 +1235,11 @@ public sealed class SceneRendererBuiltinShadersTests(ITestOutputHelper output)
     }
 
     private static (GpuBufferHandle Vb, GpuBufferHandle Ib, int IndexCount) CreateHorizontalQuad(
-        D3D11PreviewDevice device, float minX, float maxX, float minZ, float maxZ, float y, bool zeroTangent = false)
+        D3D11PreviewDevice device, float minX, float maxX, float minZ, float maxZ, float y, bool zeroTangent = false, NVector4? vertexColor = null)
     {
         var n = new NVector4(0f, 1f, 0f, 0f);
         var t = zeroTangent ? NVector4.Zero : new NVector4(1f, 0f, 0f, 1f);
-        var c = NVector4.One;
+        var c = vertexColor ?? NVector4.One;
         ShaderPreviewRenderer.Vertex[] verts =
         [
             new(new(minX, y, minZ, 1f), n, t, c, new(0f, 1f, 0f, 0f), new(0f, 1f, 0f, 0f)),

@@ -101,6 +101,18 @@ internal static class PreviewTextureFormatInfo
     internal static bool IsDepthFormat(PreviewTextureFormat format) => format is
         PreviewTextureFormat.Depth32Float or
         PreviewTextureFormat.Depth24Stencil8;
+
+    internal static int ComputeFullMipCount(int width, int height)
+    {
+        int mips = 1;
+        int maxDim = Math.Max(width, height);
+        while (maxDim > 1)
+        {
+            maxDim >>= 1;
+            mips++;
+        }
+        return mips;
+    }
 }
 
 internal enum PreviewPrimitiveTopology
@@ -194,7 +206,8 @@ internal readonly record struct PreviewTextureDesc(
     bool Srgb = false,
     bool IncludeStencil = false,
     bool SharedKeyedMutex = false,
-    bool BgraOrder = false);
+    bool BgraOrder = false,
+    bool GenerateMips = false);
 
 internal readonly record struct PreviewTextureSubresource(
     int Offset,
@@ -209,7 +222,14 @@ internal readonly record struct PreviewSamplerDesc(
     float MipBias = 0f,
     bool Comparison = false,
     ShaderPreviewDepth ComparisonFunc = ShaderPreviewDepth.LEqual,
-    bool BorderZero = false);
+    bool BorderZero = false,
+    int WrapV = -1,
+    int WrapW = -1)
+{
+    internal int EffectiveWrapU => WrapMode;
+    internal int EffectiveWrapV => WrapV >= 0 ? WrapV : WrapMode;
+    internal int EffectiveWrapW => WrapW >= 0 ? WrapW : WrapMode;
+}
 
 internal readonly record struct PreviewVertexAttribute(
     string SemanticName,

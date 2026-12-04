@@ -61,6 +61,21 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
         }
         """;
 
+    private const string SampleUvPsHlsl = """
+        Texture2D gTex : register(t0);
+        SamplerState gSamp : register(s0);
+
+        cbuffer SampleUvParams : register(b0)
+        {
+            float4 uUv;
+        };
+
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+        {
+            return gTex.SampleLevel(gSamp, uUv.xy, uUv.z);
+        }
+        """;
+
     [Fact]
     public void D3D11_ComparisonSampler_GEqualVsLEqualAndBorderZero_MatchesReversedZSemantics()
     {
@@ -559,6 +574,8 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
 
             // Frame 1: D3D11 renders (0.8, 0.2, 0.4, 1.0) -> ANGLE GLES samples zero-copy texture & reads back.
             Assert.True(d3d11.AcquireSharedTexture(sharedTarget, timeoutMs: 100));
+            Assert.False(interop.BindTexImage(eglSurface, out bool busy));
+            Assert.True(busy);
             d3d11.ClearColor(sharedTarget, new NumericsVector4(0.8f, 0.2f, 0.4f, 1.0f));
             d3d11.ReleaseSharedTexture(sharedTarget);
             d3d11.Flush();
@@ -569,6 +586,9 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
             glDrawArrays(GlTriangles, 0, 3);
             glReadPixels(8, 8, 1, 1, GlRgba, GlUnsignedByte, readRgba);
             uint err1 = glGetError();
+            Assert.False(d3d11.AcquireSharedTexture(sharedTarget, timeoutMs: 0));
+            Assert.False(d3d11.TryAcquireKeyedMutex(sharedTarget, timeoutMs: 0, out bool timedOut));
+            Assert.True(timedOut);
             Assert.True(interop.ReleaseTexImage(eglSurface),
                 $"ReleaseTexImage (frame 1) failed with EGL error 0x{interop.LastEglError:X4}");
             _output.WriteLine($"ANGLE Frame 1 sampled RGBA=({readRgba[0]}, {readRgba[1]}, {readRgba[2]}, {readRgba[3]}), glErr=0x{err1:X4}");
@@ -621,6 +641,134 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
             if (dummyPbuffer != 0) _ = destroySurface(display, dummyPbuffer);
             _ = terminate(display);
         }
+    }
+
+    [Fact]
+    public void D3D11_SeparateWrapUVW_PointAnisoGuard_AndGpuGenerateMips_Work()
+    {
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        byte[] vsBytecode = CompileHlsl(FullscreenTriVsHlsl, "main", "vs_4_0");
+        byte[] psBytecode = CompileHlsl(SampleUvPsHlsl, "main", "ps_4_0");
+
+        using var device = new D3D11PreviewDevice();
+        using var scope = device.EnterContextScope();
+
+        var colorTarget = device.CreateTexture(new PreviewTextureDesc(
+            4, 4, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        var cb = device.CreateBuffer(new byte[16], PreviewBufferKind.Constant, mutable: true);
+        var pipeline = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            Vertex: new ShaderPreviewStage(vsBytecode, [], []),
+            Fragment: new ShaderPreviewStage(psBytecode, [], []),
+            State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.Always, ZWrite = false },
+            VertexAttributes: [],
+            VertexStride: 0));
+
+        // 1. Separate WrapU/WrapV + FilterMode=0 with Anisotropy>1 stays crisp Point (no forced ANISOTROPIC blend)
+        //    2x2 texture: (0,0)=Red, (1,0)=Green, (0,1)=Blue, (1,1)=White
+        byte[] quad2x2 =
+        [
+            255, 0, 0, 255,    0, 255, 0, 255,
+            0, 0, 255, 255,    255, 255, 255, 255
+        ];
+        var tex2x2 = device.CreateTexture(
+            new PreviewTextureDesc(2, 2, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource),
+            quad2x2,
+            [new PreviewTextureSubresource(0, quad2x2.Length, 8, quad2x2.Length)]);
+
+        // WrapU=0 (Wrap), WrapV=1 (Clamp), FilterMode=0 (Point), Anisotropy=8 (must remain Point!)
+        var wrapUClampV = device.CreateSampler(new PreviewSamplerDesc(
+            FilterMode: 0, WrapMode: 0, Anisotropy: 8, WrapV: 1, WrapW: 1));
+        // WrapU=1 (Clamp), WrapV=0 (Wrap), FilterMode=0 (Point), Anisotropy=8
+        var clampUWrapV = device.CreateSampler(new PreviewSamplerDesc(
+            FilterMode: 0, WrapMode: 1, Anisotropy: 8, WrapV: 0, WrapW: 1));
+
+        byte[] SampleTex(GpuTextureHandle tex, GpuSamplerHandle samp, float u, float v, float lod = 0f)
+        {
+            Span<float> uv = stackalloc float[] { u, v, lod, 0f };
+            device.UpdateBuffer(cb, MemoryMarshal.AsBytes(uv));
+            device.ClearColor(colorTarget, NumericsVector4.Zero);
+            device.SetRenderPass(new PreviewRenderPassDesc(colorTarget, default, pipeline, 0, 0, 4, 4));
+            device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, cb);
+            device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, tex);
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, samp);
+            device.DrawVertices(3);
+            device.ClearBindings();
+            return device.ReadPixels(colorTarget, 4, 4, PreviewTextureFormat.Rgba8Unorm);
+        }
+
+        // At (u=1.25, v=1.25): WrapU->0.25 (col 0), ClampV->1.0 (row 1) => exact Blue (0,0,255,255)
+        byte[] pxBlue = SampleTex(tex2x2, wrapUClampV, 1.25f, 1.25f);
+        Assert.Equal((byte)0, pxBlue[0]);
+        Assert.Equal((byte)0, pxBlue[1]);
+        Assert.Equal((byte)255, pxBlue[2]);
+
+        // At (u=1.25, v=1.25): ClampU->1.0 (col 1), WrapV->0.25 (row 0) => exact Green (0,255,0,255)
+        byte[] pxGreen = SampleTex(tex2x2, clampUWrapV, 1.25f, 1.25f);
+        Assert.Equal((byte)0, pxGreen[0]);
+        Assert.Equal((byte)255, pxGreen[1]);
+        Assert.Equal((byte)0, pxGreen[2]);
+
+        // 2. D3D11 GPU GenerateMips on linear Rgba8Unorm and Srgb=true Rgba8Srgb 4x4 checkerboard
+        byte[] checker = new byte[4 * 4 * 4];
+        for (int y = 0; y < 4; y++)
+        {
+            for (int x = 0; x < 4; x++)
+            {
+                int o = (y * 4 + x) * 4;
+                bool red = ((x + y) & 1) == 0;
+                checker[o + 0] = red ? (byte)255 : (byte)0;
+                checker[o + 1] = 0;
+                checker[o + 2] = red ? (byte)0 : (byte)255;
+                checker[o + 3] = 255;
+            }
+        }
+
+        var linearMipTex = device.CreateTexture(
+            new PreviewTextureDesc(4, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource,
+                Srgb: false, GenerateMips: true),
+            checker,
+            [new PreviewTextureSubresource(0, checker.Length, 16, checker.Length)]);
+
+        var srgbMipTex = device.CreateTexture(
+            new PreviewTextureDesc(4, 4, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource,
+                Srgb: true, GenerateMips: true),
+            checker,
+            [new PreviewTextureSubresource(0, checker.Length, 16, checker.Length)]);
+
+        var mip1Read = device.CreateTexture(new PreviewTextureDesc(
+            2, 2, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource));
+        var mip1SrgbRead = device.CreateTexture(new PreviewTextureDesc(
+            2, 2, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource, Srgb: true));
+        var mip2Read = device.CreateTexture(new PreviewTextureDesc(
+            1, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource));
+
+        device.CopySubresource(linearMipTex, 1, 0, mip1Read, 0, 0);
+        byte[] linMip1 = device.ReadPixels(mip1Read, 2, 2, PreviewTextureFormat.Rgba8Unorm);
+        Assert.InRange(linMip1[0], 124, 132); // Linear average of 255 and 0 = ~128
+        Assert.Equal((byte)0, linMip1[1]);
+        Assert.InRange(linMip1[2], 124, 132);
+
+        device.CopySubresource(srgbMipTex, 1, 0, mip1SrgbRead, 0, 0);
+        byte[] srgbMip1 = device.ReadPixels(mip1SrgbRead, 2, 2, PreviewTextureFormat.Rgba8Unorm);
+        Assert.InRange(srgbMip1[0], 180, 194); // sRGB-aware linear 0.5 -> sRGB ~188
+        Assert.Equal((byte)0, srgbMip1[1]);
+        Assert.InRange(srgbMip1[2], 180, 194);
+
+        // UpdateTexture2D on mip 0 regenerates lower mips automatically
+        byte[] solidGreen = new byte[4 * 4 * 4];
+        for (int i = 0; i < 16; i++) { solidGreen[i * 4 + 1] = 255; solidGreen[i * 4 + 3] = 255; }
+        device.UpdateTexture2D(linearMipTex, solidGreen, rowPitch: 16);
+        device.CopySubresource(linearMipTex, 2, 0, mip2Read, 0, 0);
+        byte[] regeneratedMip2 = device.ReadPixels(mip2Read, 1, 1, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal((byte)0, regeneratedMip2[0]);
+        Assert.Equal((byte)255, regeneratedMip2[1]);
+        Assert.Equal((byte)0, regeneratedMip2[2]);
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
