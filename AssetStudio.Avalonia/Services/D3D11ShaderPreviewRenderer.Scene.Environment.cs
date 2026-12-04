@@ -34,11 +34,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             NumericsVector3 worldPositionUnity,
             NumericsVector3 boxMinUnity,
             NumericsVector3 boxMaxUnity,
+            NumericsVector4 rotation,
             float intensity,
             float blendDistance,
             bool boxProjection,
             int importance,
             bool isHdr,
+            int faceSize,
+            int mipCount,
             ShaderPreviewRenderer.GpuTexture cubemap,
             NumericsVector4 hdrLinear,
             NumericsVector4 hdrGamma,
@@ -47,11 +50,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector3 WorldPositionUnity { get; } = worldPositionUnity;
             public NumericsVector3 BoxMinUnity { get; } = boxMinUnity;
             public NumericsVector3 BoxMaxUnity { get; } = boxMaxUnity;
+            public NumericsVector4 Rotation { get; } = rotation;
             public float Intensity { get; } = intensity;
             public float BlendDistance { get; } = blendDistance;
             public bool BoxProjection { get; } = boxProjection;
             public int Importance { get; } = importance;
             public bool IsHdr { get; } = isHdr;
+            public int FaceSize { get; } = faceSize;
+            public int MipCount { get; } = mipCount;
             public ShaderPreviewRenderer.GpuTexture Cubemap { get; } = cubemap;
             public NumericsVector4 HdrLinear { get; } = hdrLinear;
             public NumericsVector4 HdrGamma { get; } = hdrGamma;
@@ -250,14 +256,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         public void SetReflectionProbes(IReadOnlyList<Scene3DReflectionProbeGpuEntry>? probes)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            _reflectionProbes.Clear();
-            if (probes is null or { Count: 0 })
-            {
-                return;
-            }
 
             using (_device.EnterContextScope())
             {
+                InvalidateProbeAtlas();
+                _reflectionProbes.Clear();
+                if (probes is null or { Count: 0 })
+                {
+                    return;
+                }
+
                 for (int i = 0; i < probes.Count; i++)
                 {
                     var probe = probes[i];
@@ -274,16 +282,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var hdrFallback = useRgbM
                         ? new NumericsVector4(hdrLinear.X, hdrLinear.Y, 0f, 0f)
                         : new NumericsVector4(intensity, 0f, 0f, 0f);
+                    var rotation = probe.WorldToProbeRotationUnity.LengthSquared() > 1e-8f
+                        ? probe.WorldToProbeRotationUnity
+                        : NumericsVector4.UnitW;
 
                     _reflectionProbes.Add(new CompiledReflectionProbe(
                         probe.WorldPositionUnity,
                         probe.BoxMinUnity,
                         probe.BoxMaxUnity,
+                        rotation,
                         intensity,
                         float.IsFinite(probe.BlendDistance) ? MathF.Max(0f, probe.BlendDistance) : 0f,
                         probe.BoxProjection,
                         probe.Importance,
                         probe.IsHdr,
+                        probe.Cubemap.Width,
+                        probe.Cubemap.MipCount,
                         gpuTex,
                         hdrLinear,
                         hdrGamma,
@@ -784,7 +798,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         skyProj,
                         NumericsVector3.Zero,
                         width,
+                        height,
                         frameCtx.Time,
+                        frameCtx.DeltaTime,
                         skyFrameId,
                         frameCtx,
                         in dummyDrawCtx);
@@ -798,7 +814,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         skyProj,
                         NumericsVector3.Zero,
                         width,
+                        height,
                         frameCtx.Time,
+                        frameCtx.DeltaTime,
                         skyFrameId,
                         frameCtx,
                         in dummyDrawCtx);
@@ -939,9 +957,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.SpecCubeHdrLinear = selectedProbe.HdrLinear;
                 drawCtx.SpecCubeHdrGamma = selectedProbe.HdrGamma;
                 drawCtx.SpecCubeHdrFallback = selectedProbe.HdrFallback;
-                drawCtx.SpecCubeBoxMin = new NumericsVector4(selectedProbe.BoxMinUnity, selectedProbe.BoxProjection ? 1f : 0f);
+                drawCtx.SpecCubeBoxMin = new NumericsVector4(selectedProbe.BoxMinUnity, selectedProbe.Importance);
                 drawCtx.SpecCubeBoxMax = new NumericsVector4(selectedProbe.BoxMaxUnity, selectedProbe.BlendDistance);
                 drawCtx.SpecCubeProbePos = new NumericsVector4(selectedProbe.WorldPositionUnity, selectedProbe.BoxProjection ? 1f : 0f);
+                drawCtx.SpecCubeRotation = selectedProbe.Rotation;
             }
             else
             {
@@ -952,6 +971,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.SpecCubeBoxMin = new NumericsVector4(-1000f, -1000f, -1000f, 0f);
                 drawCtx.SpecCubeBoxMax = new NumericsVector4(1000f, 1000f, 1000f, 0f);
                 drawCtx.SpecCubeProbePos = NumericsVector4.Zero;
+                drawCtx.SpecCubeRotation = NumericsVector4.UnitW;
             }
         }
 
@@ -971,6 +991,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _skyboxMaterial = null;
             }
 
+            InvalidateProbeAtlas();
+            ReleaseSampler(_probeAtlasSampler);
+            ReleaseBuffer(_probeBlitConstants);
             ReleaseBuffer(_skyboxCubeVertices);
             ReleaseBuffer(_skyboxCubeIndices);
             ReleaseTexture(_skyboxRawCubemap);
@@ -978,6 +1001,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseSampler(_cubemapLinearClampSampler);
             ReleaseBuffer(_cubemapPrefilterCb);
 
+            _probeAtlasPipeline = default;
+            _probeAtlasSampler = default;
+            _probeBlitConstants = default;
             _skyboxCubeVertices = default;
             _skyboxCubeIndices = default;
             _skyboxCubeInitialized = false;

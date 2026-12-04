@@ -1762,7 +1762,9 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             colors[i] = color4;
             attenuations[i] = atten4;
             spotDirs[i] = spotDir4;
-            occlusionProbes[i] = DefaultOcclusionProbeChannel;
+            occlusionProbes[i] = light.OcclusionProbeChannels != NumericsVector4.Zero
+                ? light.OcclusionProbeChannels
+                : DefaultOcclusionProbeChannel;
             layerMasks[i] = new NumericsVector4(BitConverter.UInt32BitsToSingle(light.RenderingLayerMask), 0f, 0f, 0f);
         }
 
@@ -2254,10 +2256,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
     private static bool IsPackableAdditionalLight(Scene3DLightInfo? light) =>
         light != null
-        && light.IsEnabled
-        && float.IsFinite(light.Intensity)
-        && light.Intensity > 1e-5f
-        && light.Kind is LightType.Directional or LightType.Point or LightType.Spot;
+        && light.IsRealtimeContributor
+        && light.Intensity > 1e-5f;
 
     private static bool HasBoundTexture(IReadOnlyDictionary<string, UnityTexEnv> slots, string name) =>
         slots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull;

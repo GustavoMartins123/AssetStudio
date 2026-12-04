@@ -376,7 +376,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 gpu.VertexAttributes,
                 depthOnly: true,
                 frontCounterClockwise: frontCounterClockwise,
-                keepFragmentForDepthOnly: true);
+                keepFragmentForDepthOnly: true,
+                geometry: pass.Geometry,
+                hull: pass.Hull,
+                domain: pass.Domain);
             _realShadowCasterPipelines.Add(key, pipeline);
             return pipeline;
         }
@@ -529,11 +532,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             bindState.LastMaterialPass = null;
                         }
 
-                        if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices)
+                        var topology = shadowPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
+                        if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices || bindState.LastTopology != topology)
                         {
-                            _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+                            _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, topology);
                             bindState.LastVertexBuffer = mesh.Vertices;
                             bindState.LastIndexBuffer = mesh.Indices;
+                            bindState.LastTopology = topology;
                         }
 
                         if (!ReferenceEquals(bindState.LastMaterialPass, shadowPass))
@@ -542,10 +547,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             var shadowDrawCtx = default(DrawContext);
                             BindCompiledStageResources(realMat, shadowPass, shadowPass.Vertex, ShaderPreviewProgramKind.Vertex,
                                 shadowPass.Gpu.UnusedVertexParameter, lightView, lightOrthoRev, frameCtx.Eye,
-                                ShadowMapSize, frameCtx.Time, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
+                                ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
                             BindCompiledStageResources(realMat, shadowPass, shadowPass.Fragment, ShaderPreviewProgramKind.Pixel,
                                 unusedVertexParameter: null, lightView, lightOrthoRev, frameCtx.Eye,
-                                ShadowMapSize, frameCtx.Time, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
+                                ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
+                            if (shadowPass.Geometry != null)
+                            {
+                                BindCompiledStageResources(realMat, shadowPass, shadowPass.Geometry, ShaderPreviewProgramKind.Geometry,
+                                    null, lightView, lightOrthoRev, frameCtx.Eye,
+                                    ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
+                            }
+                            if (shadowPass.Hull != null)
+                            {
+                                BindCompiledStageResources(realMat, shadowPass, shadowPass.Hull, ShaderPreviewProgramKind.Hull,
+                                    null, lightView, lightOrthoRev, frameCtx.Eye,
+                                    ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
+                            }
+                            if (shadowPass.Domain != null)
+                            {
+                                BindCompiledStageResources(realMat, shadowPass, shadowPass.Domain, ShaderPreviewProgramKind.Domain,
+                                    null, lightView, lightOrthoRev, frameCtx.Eye,
+                                    ShadowMapSize, ShadowMapSize, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in shadowDrawCtx);
+                            }
                             bindState.LastMaterialPass = shadowPass;
                         }
 
@@ -565,11 +588,26 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             UpdateStagePerDrawBuffers(shadowPass.Fragment, ShaderPreviewProgramKind.Pixel,
                                 ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
                         }
+                        if (shadowPass.Geometry is { PerDrawBuffers.Length: > 0 } sgs)
+                        {
+                            UpdateStagePerDrawBuffers(sgs, ShaderPreviewProgramKind.Geometry,
+                                ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                        }
+                        if (shadowPass.Hull is { PerDrawBuffers.Length: > 0 } shs)
+                        {
+                            UpdateStagePerDrawBuffers(shs, ShaderPreviewProgramKind.Hull,
+                                ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                        }
+                        if (shadowPass.Domain is { PerDrawBuffers.Length: > 0 } sds)
+                        {
+                            UpdateStagePerDrawBuffers(sds, ShaderPreviewProgramKind.Domain,
+                                ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
+                        }
 
                         _device.DrawIndexed(mesh.Count);
                         drewRealShadowCaster = true;
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                     {
                         bindState = default;
                         lastFallbackAlphaTex = default;
@@ -591,11 +629,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (item.IsFallbackPbr && _fallbackMaterials.TryGetValue(item.MaterialKey, out var fbMat))
                     {
-                        if (fbMat.Data.IsDoubleSided)
+                        bool fbAlphaClip = fbMat.Data.AlphaMode == 1 || fbMat.Data.AutoAlphaClip;
+                        if (fbMat.Data.IsDoubleSided || fbAlphaClip)
                         {
                             cull = ShaderPreviewCull.Off;
                         }
-                        if (fbMat.Data.AlphaMode == 1)
+                        if (fbAlphaClip)
                         {
                             alphaClip = true;
                             alphaTex = fbMat.BaseMap.Image.IsValid ? fbMat.BaseMap : _shadowFallbackWhiteTex;
@@ -637,11 +676,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         lastFallbackAlphaTex = default;
                     }
 
-                    if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices)
+                    if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices || bindState.LastTopology != PreviewPrimitiveTopology.TriangleList)
                     {
                         _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
                         bindState.LastVertexBuffer = mesh.Vertices;
                         bindState.LastIndexBuffer = mesh.Indices;
+                        bindState.LastTopology = PreviewPrimitiveTopology.TriangleList;
                     }
 
                     var cb = new ShadowCasterCb

@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -34,6 +36,7 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.cs",
             "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.Shadows.cs",
             "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.Environment.cs",
+            "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.ProbeAtlas.cs",
             "AssetStudio.Avalonia/Services/D3D11ShaderPreviewRenderer.Scene.FallbackPbr.cs"
         ];
 
@@ -90,6 +93,11 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
             "unity_SHBr",
             "unity_SHC",
             "unity_SpecCube0_HDR",
+            "unity_SpecCube0_Rotation",
+            "_MainLightLayerMask",
+            "unity_RenderingLayer",
+            "urp_ReflProbes_Count",
+            "urp_ReflProbes_MipScaleOffset",
             "unity_LightmapST",
             "unity_4LightPosX0",
             "unity_LightColor0"
@@ -1310,6 +1318,718 @@ public sealed class UnifiedNativeSceneRendererTests(ITestOutputHelper output)
         int expectedTransSrgb = (int)MathF.Round(D3D11ShaderPreviewRenderer.LinearToSrgbChannel(
             D3D11ShaderPreviewRenderer.AcesToneMap(D3D11ShaderPreviewRenderer.SrgbToLinearChannel(0.5f) * 0.5f)) * 255f);
         Assert.InRange(Math.Abs(biTransPx.R - expectedTransSrgb), 0, 10);
+    }
+
+    [Fact]
+    public void FallbackPbr_IgnoresSplatmapVertexColorsByDefault_AppliesWhenEnabled_AndUsesGpuMipsWithClampSampler_LiveD3D11()
+    {
+        if (!IsLiveD3D11Available()) return;
+
+        var (view, proj, eye) = CreateFrontCamera();
+
+        // Quad with bright red splatmap RGB vertex colors (1, 0, 0, 1) and lightmap UV1 extending below 0 to test s2 clamp sampler.
+        var redVertexQuadVerts = new ShaderPreviewRenderer.Vertex[]
+        {
+            new(new(-1f, -1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), new(1f, 0f, 0f, 1f), new(0f, 0f, 0f, 0f), new(-0.4f, 0.5f, 0f, 0f), BlendWeights: NVector4.UnitX),
+            new(new(1f, -1f, 0f, 1f),  new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), new(1f, 0f, 0f, 1f), new(1f, 0f, 0f, 0f), new(0.2f, 0.5f, 0f, 0f),  BlendWeights: NVector4.UnitX),
+            new(new(1f, 1f, 0f, 1f),   new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), new(1f, 0f, 0f, 1f), new(1f, 1f, 0f, 0f), new(0.2f, 0.5f, 0f, 0f),  BlendWeights: NVector4.UnitX),
+            new(new(-1f, 1f, 0f, 1f),  new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), new(1f, 0f, 0f, 1f), new(0f, 1f, 0f, 0f), new(-0.4f, 0.5f, 0f, 0f), BlendWeights: NVector4.UnitX)
+        };
+        uint[] quadIndices = [0, 2, 1, 0, 3, 2];
+
+        // 32x32 single-mip checkerboard texture (MipCount=1) to exercise GPU GenerateMips + Trilinear + Anisotropy 8 upload.
+        const int checkerSize = 32;
+        var checkerPixels = new byte[checkerSize * checkerSize * 4];
+        for (int y = 0; y < checkerSize; y++)
+        {
+            for (int x = 0; x < checkerSize; x++)
+            {
+                int o = (y * checkerSize + x) * 4;
+                bool white = (((x >> 1) ^ (y >> 1)) & 1) == 0;
+                byte v = white ? (byte)230 : (byte)50;
+                checkerPixels[o + 0] = v;
+                checkerPixels[o + 1] = v;
+                checkerPixels[o + 2] = v;
+                checkerPixels[o + 3] = 255;
+            }
+        }
+        var checkerTex = new ShaderPreviewTexture(checkerSize, checkerSize, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, checkerPixels, 1, 0, 1, 0f);
+
+        // 2x1 lightmap: left texel = bright green, right texel = bright blue (Wrap=0 Repeat on texture so s2 clamp must keep u<0 green!).
+        var lightmapPixels = new byte[] { 0, 255, 0, 255, 0, 0, 255, 255 };
+        var lightmapTex = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, lightmapPixels, 1, 0, 1, 0f);
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMesh(1, redVertexQuadVerts, quadIndices);
+        renderer.SetLightmaps([new Scene3DLightmapGpuEntry(0, lightmapTex, TextureFormat.RGBA32)]);
+        renderer.SetEnvironmentReflection(CreateSolidCubemapTexture(0, 0, 0, 255), TextureFormat.RGBA32, intensity: 0f);
+
+        // Material 1: default UseVertexColor = false (splatmap red vertex colors must be ignored!)
+        renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0.8f, 0.8f, 0.8f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            IsDoubleSided: true,
+            IsUnlit: true));
+
+        // Material 2: explicit UseVertexColor = true (red vertex color multiplies albedo!)
+        renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0.8f, 0.8f, 0.8f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            IsDoubleSided: true,
+            IsUnlit: true,
+            UseVertexColor: true));
+
+        // Material 3: AutoAlphaClip = true (enables AlphaClip + double-sided even when IsDoubleSided=false and AlphaMode=0)
+        renderer.SetFallbackMaterial(3, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0.1f, 0.85f, 0.1f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            AlphaCutoff: 0.5f,
+            AlphaMode: 0,
+            IsDoubleSided: false,
+            IsUnlit: true,
+            BaseMap: CreateHalfAlphaTexture2D(),
+            AutoAlphaClip: true));
+
+        // Material 4: Lightmapped PBR with GPU mipmapped BaseMap + custom WrapU/WrapV -> tests s2 LinearClamp on lightmap!
+        renderer.SetFallbackMaterial(4, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0.95f, 0.95f, 0.95f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(4f, 4f, 0f, 0f),
+            Metallic: 0f,
+            Smoothness: 0f,
+            IsDoubleSided: true,
+            BaseMap: checkerTex,
+            WrapU: 0,
+            WrapV: 1));
+
+        var darkLighting = new Scene3DEffectiveLighting(NVector3.UnitY, NVector3.Zero, NVector3.UnitY, NVector3.Zero, NVector3.Zero, true, "FallbackTests")
+        {
+            MainLightInfo = new Scene3DLightInfo("OffSun", LightType.Directional, new NVector3(0f, -1f, 0f), NVector3.Zero, 0f, 0f, true, ShadowType: 0),
+            Environment = new Scene3DEnvironmentInfo { HasRenderSettings = true, AmbientMode = 3, AmbientSkyColor = NVector3.Zero, AmbientIntensity = 0f, ReflectionIntensity = 0f },
+            UseSceneLights = true
+        };
+
+        var draws = new[]
+        {
+            // Top-left (+0.65, +0.65 LH): UseVertexColor=false -> neutral white/grey
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.45f, 0.45f, 1f) * NMatrix.CreateTranslation(0.65f, 0.65f, 0f),
+                ViewDepth: 3.5f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0),
+            // Top-right (-0.65, +0.65 LH): UseVertexColor=true -> red
+            new Scene3DShaderDraw(1, MaterialKey: 2, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.45f, 0.45f, 1f) * NMatrix.CreateTranslation(-0.65f, 0.65f, 0f),
+                ViewDepth: 3.5f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0),
+            // Bottom-left (+0.65, -0.65 LH): AutoAlphaClip rotated 180° (back-facing!) -> opaque half visible green, alpha half clipped
+            new Scene3DShaderDraw(2, MaterialKey: 3, MeshKey: 1,
+                WorldUnity: NMatrix.CreateRotationY(MathF.PI) * NMatrix.CreateScale(0.45f, 0.45f, 1f) * NMatrix.CreateTranslation(0.65f, -0.65f, 0f),
+                ViewDepth: 3.5f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0),
+            // Bottom-right (-0.65, -0.65 LH): Lightmapped with u<0 + GPU mipmapped checkerboard BaseMap
+            new Scene3DShaderDraw(3, MaterialKey: 4, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.45f, 0.45f, 1f) * NMatrix.CreateTranslation(-0.65f, -0.65f, 0f),
+                ViewDepth: 3.5f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0,
+                LightmapIndex: 0, LightmapScaleOffset: new NVector4(1f, 1f, 0f, 0f))
+        };
+
+        var frame = renderer.Render(draws, view, proj, eye, 128, 128, 0f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UnifiedMode: true),
+            sceneLighting: darkLighting);
+
+        var ignoreVcPx = ReadPixel(frame.RgbaPixels, 128, 36, 36);
+        var applyVcPx = ReadPixel(frame.RgbaPixels, 128, 92, 36);
+        // Bottom-left quad rotated 180° around Y combined with camera X-mirror places opaque half (u < 0.5) at x=26 and alpha-clipped half (u >= 0.5) at x=46.
+        var clipOpaquePx = ReadPixel(frame.RgbaPixels, 128, 26, 92);
+        var clipCutoutPx = ReadPixel(frame.RgbaPixels, 128, 46, 92);
+        // Bottom-right quad left side has UV1.x < 0 -> s2 clamp must stay green (not wrap to blue!).
+        var lmClampedPx = ReadPixel(frame.RgbaPixels, 128, 82, 92);
+
+        _output.WriteLine($"FallbackPbr tests: ignoreVC=({ignoreVcPx.R},{ignoreVcPx.G},{ignoreVcPx.B}), applyVC=({applyVcPx.R},{applyVcPx.G},{applyVcPx.B}), clipOpaque=({clipOpaquePx.R},{clipOpaquePx.G},{clipOpaquePx.B}), clipCutout=({clipCutoutPx.R},{clipCutoutPx.G},{clipCutoutPx.B}), lmClamped=({lmClampedPx.R},{lmClampedPx.G},{lmClampedPx.B})");
+
+        Assert.True(ignoreVcPx.G > 160 && Math.Abs(ignoreVcPx.R - ignoreVcPx.G) <= 8 && Math.Abs(ignoreVcPx.B - ignoreVcPx.G) <= 8,
+            $"Default Fallback PBR must ignore red splatmap vertex color: ({ignoreVcPx.R},{ignoreVcPx.G},{ignoreVcPx.B}).");
+        Assert.True(applyVcPx.R > 160 && applyVcPx.G < 25 && applyVcPx.B < 25,
+            $"UseVertexColor=true must apply red vertex color: ({applyVcPx.R},{applyVcPx.G},{applyVcPx.B}).");
+        Assert.True(clipOpaquePx.G > clipOpaquePx.R + 80 && clipOpaquePx.G > clipOpaquePx.B + 80,
+            $"AutoAlphaClip back-facing opaque half must render green (double-sided): ({clipOpaquePx.R},{clipOpaquePx.G},{clipOpaquePx.B}).");
+        Assert.True(clipCutoutPx.G < clipOpaquePx.G - 50,
+            $"AutoAlphaClip transparent half must be discarded to backdrop: opaqueG={clipOpaquePx.G}, cutoutG={clipCutoutPx.G}.");
+        Assert.True(lmClampedPx.G > lmClampedPx.B + 60,
+            $"s2 LinearClamp sampler must clamp lightmap u<0 to green edge rather than wrapping to blue: ({lmClampedPx.R},{lmClampedPx.G},{lmClampedPx.B}).");
+    }
+
+    [Fact]
+    public void InstancingOn_ProbeVolumesL1_AndRenderingLayers_RenderLiveD3D11()
+    {
+        if (!IsLiveD3D11Available()) return;
+
+        var (view, proj, eye) = CreateFrontCamera();
+        var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
+
+        byte[] vs = CompileHlsl("""
+            cbuffer UnityPerCamera : register(b0) { row_major float4x4 unity_MatrixVP; };
+            cbuffer UnityInstancing_PerDraw0 : register(b1) { row_major float4x4 unity_ObjectToWorld[16]; };
+            struct VsIn { float4 pos : POSITION; uint instanceId : SV_InstanceID; };
+            float4 main(VsIn i) : SV_Position
+            {
+                float4 ws = mul(float4(i.pos.xyz, 1.0), unity_ObjectToWorld[i.instanceId]);
+                return mul(ws, unity_MatrixVP);
+            }
+            """, "main", "vs_4_0");
+        byte[] ps = CompileHlsl("""
+            cbuffer PerFrameLayers : register(b0)
+            {
+                uint _MainLightLayerMask;
+                float _EnableProbeVolumes;
+                float2 _Pad0;
+            };
+            cbuffer PerDrawLayers : register(b1)
+            {
+                uint4 unity_RenderingLayer;
+            };
+            Texture3D _APVResL0_L1Rx : register(t0);
+            SamplerState sampler_APVResL0_L1Rx : register(s0);
+            float4 main(float4 pos : SV_Position) : SV_Target0
+            {
+                float apv = _APVResL0_L1Rx.SampleLevel(sampler_APVResL0_L1Rx, float3(0.5, 0.5, 0.5), 0.0).r;
+                bool match = (unity_RenderingLayer.x & _MainLightLayerMask) != 0u;
+                float3 col = match ? float3(0.08, 0.80 + saturate(apv) * 0.1 + _EnableProbeVolumes * 0.0, 0.08) : float3(0.04, 0.04, 0.04);
+                return float4(col, 1.0);
+            }
+            """, "main", "ps_4_0");
+
+        var apvTex = UrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
+            "_APVResL0_L1Rx", ShaderPreviewTextureDimension.Texture3D, new NVector3(0.2f), reversedZ: true);
+        Assert.NotNull(apvTex);
+        Assert.Equal(ShaderPreviewTextureDimension.Texture3D, apvTex!.Dimension);
+
+        var pass = new LegacyShaderPreviewPass(
+            "URP/InstancedApvLit",
+            "ForwardLit",
+            "UniversalForward",
+            ["INSTANCING_ON", "PROBE_VOLUMES_L1"],
+            new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
+            new ShaderPreviewStage(
+                vs,
+                [
+                    new ShaderPreviewBuffer("UnityPerCamera", 0, 64, [new ShaderPreviewParameter("unity_MatrixVP", 0, 4, 4, true, 1, 0)]),
+                    new ShaderPreviewBuffer("UnityInstancing_PerDraw0", 1, 16 * 64, [new ShaderPreviewParameter("unity_ObjectToWorld", 0, 4, 4, true, 16, 0)])
+                ],
+                []),
+            new ShaderPreviewStage(
+                ps,
+                [
+                    new ShaderPreviewBuffer("PerFrameLayers", 0, 16,
+                    [
+                        new ShaderPreviewParameter("_MainLightLayerMask", 5, 1, 1, false, 1, 0),
+                        new ShaderPreviewParameter("_EnableProbeVolumes", 0, 1, 1, false, 1, 4)
+                    ]),
+                    new ShaderPreviewBuffer("PerDrawLayers", 1, 16,
+                    [
+                        new ShaderPreviewParameter("unity_RenderingLayer", 5, 1, 4, false, 1, 0)
+                    ])
+                ],
+                [new ShaderPreviewTextureBinding("_APVResL0_L1Rx", 0, 0, ShaderPreviewTextureDimension.Texture3D)]));
+
+        var scene = CreateMinimalUrpScene(
+            pass,
+            textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal) { ["_APVResL0_L1Rx"] = apvTex });
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
+
+        var lighting = new Scene3DEffectiveLighting(NVector3.UnitZ, NVector3.One, NVector3.UnitY, NVector3.Zero, NVector3.Zero, true, "LayerTest")
+        {
+            MainLightInfo = new Scene3DLightInfo("LayerSun", LightType.Directional, new NVector3(0f, 0f, -1f), NVector3.One, 1f, 0f, true,
+                DirectionRH: new NVector3(0f, 0f, -1f), ShadowType: 0, IsSun: true, RenderingLayerMask: 1u),
+            UseSceneLights = true
+        };
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMesh(1, quadVerts, quadIndices);
+        renderer.AddMaterial(1, scene);
+
+        var draws = new[]
+        {
+            // Left quad (+0.75 LH): RenderingLayerMask = 1 (matches main light layer 1 -> bright green)
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.5f, 0.5f, 1f) * NMatrix.CreateTranslation(0.75f, 0f, 0f),
+                ViewDepth: 3.5f, CastShadows: 0, ReceiveShadows: 0, RenderingLayerMask: 1u),
+            // Right quad (-0.75 LH): RenderingLayerMask = 2 (does NOT match main light layer 1 -> dark)
+            new Scene3DShaderDraw(1, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.5f, 0.5f, 1f) * NMatrix.CreateTranslation(-0.75f, 0f, 0f),
+                ViewDepth: 3.5f, CastShadows: 0, ReceiveShadows: 0, RenderingLayerMask: 2u)
+        };
+
+        var frame = renderer.Render(draws, view, proj, eye, 128, 128, 0.016f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UnifiedMode: true),
+            sceneLighting: lighting);
+
+        var leftMatched = ReadPixel(frame.RgbaPixels, 128, 32, 64);
+        var rightMasked = ReadPixel(frame.RgbaPixels, 128, 96, 64);
+        _output.WriteLine($"INSTANCING_ON + PROBE_VOLUMES_L1 + Layers: matched=({leftMatched.R},{leftMatched.G},{leftMatched.B}), masked=({rightMasked.R},{rightMasked.G},{rightMasked.B})");
+
+        Assert.True(leftMatched.G > 140 && leftMatched.G > leftMatched.R + 80,
+            $"Matched layer instanced APV quad must render bright green: ({leftMatched.R},{leftMatched.G},{leftMatched.B}).");
+        Assert.True(rightMasked.G < 80,
+            $"Unmatched layer instanced APV quad must be dark: ({rightMasked.R},{rightMasked.G},{rightMasked.B}).");
+    }
+
+    [Fact]
+    public void ProbeAtlas_BakesReflectionProbes_AndSamplesInUrpShader_LiveD3D11()
+    {
+        if (!IsLiveD3D11Available()) return;
+
+        var (view, proj, eye) = CreateFrontCamera();
+        var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
+
+        byte[] vs = CompileHlsl("""
+            cbuffer UnityPerCamera : register(b0) { row_major float4x4 unity_MatrixVP; };
+            cbuffer UnityPerDraw : register(b1) { row_major float4x4 unity_ObjectToWorld; };
+            struct VsIn  { float4 pos : POSITION; float4 uv : TEXCOORD0; };
+            struct VsOut { float4 posCS : SV_Position; float2 uv : TEXCOORD0; };
+            VsOut main(VsIn i)
+            {
+                VsOut o;
+                o.posCS = mul(mul(float4(i.pos.xyz, 1.0), unity_ObjectToWorld), unity_MatrixVP);
+                o.uv = i.uv.xy;
+                return o;
+            }
+            """, "main", "vs_4_0");
+        byte[] ps = CompileHlsl("""
+            cbuffer ForwardPlusProbes : register(b0)
+            {
+                float4 urp_ReflProbes_MipScaleOffset[16];
+                float urp_ReflProbes_Count;
+                float3 _Pad;
+            };
+            Texture2D urp_ReflProbes_Atlas : register(t0);
+            SamplerState sampler_urp_ReflProbes_Atlas : register(s0);
+            float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+            {
+                if (urp_ReflProbes_Count < 1.5) return float4(1.0, 0.0, 0.0, 1.0);
+                // Probe 0 mip 0 is slot 0; Probe 1 mip 0 is slot 7 (MipsPerAtlasProbe = 7).
+                float4 so = uv.x < 0.5 ? urp_ReflProbes_MipScaleOffset[0] : urp_ReflProbes_MipScaleOffset[7];
+                float2 atlasUv = so.zw + so.xy * 0.5;
+                float3 col = urp_ReflProbes_Atlas.SampleLevel(sampler_urp_ReflProbes_Atlas, atlasUv, 0.0).rgb;
+                return float4(col, 1.0);
+            }
+            """, "main", "ps_4_0");
+
+        var fallbackAtlas = UrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
+            "urp_ReflProbes_Atlas", ShaderPreviewTextureDimension.Texture2D, new NVector3(0.05f), reversedZ: true)!;
+
+        var pass = new LegacyShaderPreviewPass(
+            "URP/ForwardPlusProbeAtlas",
+            "ForwardLit",
+            "UniversalForward",
+            ["_FORWARD_PLUS"],
+            new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
+            new ShaderPreviewStage(
+                vs,
+                [
+                    new ShaderPreviewBuffer("UnityPerCamera", 0, 64, [new ShaderPreviewParameter("unity_MatrixVP", 0, 4, 4, true, 1, 0)]),
+                    new ShaderPreviewBuffer("UnityPerDraw", 1, 64, [new ShaderPreviewParameter("unity_ObjectToWorld", 0, 4, 4, true, 1, 0)])
+                ],
+                []),
+            new ShaderPreviewStage(
+                ps,
+                [
+                    new ShaderPreviewBuffer("ForwardPlusProbes", 0, 17 * 16,
+                    [
+                        new ShaderPreviewParameter("urp_ReflProbes_MipScaleOffset", 0, 1, 4, false, 16, 0),
+                        new ShaderPreviewParameter("urp_ReflProbes_Count", 0, 1, 1, false, 1, 16 * 16)
+                    ])
+                ],
+                [new ShaderPreviewTextureBinding("urp_ReflProbes_Atlas", 0, 0, ShaderPreviewTextureDimension.Texture2D)]));
+
+        var scene = CreateMinimalUrpScene(
+            pass,
+            textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal) { ["urp_ReflProbes_Atlas"] = fallbackAtlas });
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMesh(1, quadVerts, quadIndices);
+        renderer.AddMaterial(1, scene);
+        renderer.SetReflectionProbes(
+        [
+            new Scene3DReflectionProbeGpuEntry(
+                new NVector3(0f, 0f, 0f), new NVector3(-5f), new NVector3(5f),
+                Intensity: 1f, BlendDistance: 0f, BoxProjection: false, Importance: 2, IsHdr: false,
+                Cubemap: CreateSolidCubemapTexture(0, 220, 220, 255), SourceFormat: TextureFormat.RGBA32),
+            new Scene3DReflectionProbeGpuEntry(
+                new NVector3(10f, 0f, 0f), new NVector3(5f, -5f, -5f), new NVector3(15f, 5f, 5f),
+                Intensity: 1f, BlendDistance: 0f, BoxProjection: false, Importance: 1, IsHdr: false,
+                Cubemap: CreateSolidCubemapTexture(220, 0, 220, 255), SourceFormat: TextureFormat.RGBA32)
+        ]);
+
+        var frame = renderer.Render(
+            [new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 3.5f, CastShadows: 0, ReceiveShadows: 0)],
+            view, proj, eye, 128, 128, 0f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UnifiedMode: true));
+
+        Assert.True(renderer.HasBakedProbeAtlas);
+        Assert.Equal(2, renderer.BakedProbeAtlasCount);
+
+        // Front quad spans screen center; due to RH->LH X mirror, uv.x < 0.5 is on right side (x=80) and uv.x > 0.5 is on left (x=48).
+        var probe0Px = ReadPixel(frame.RgbaPixels, 128, 80, 64);
+        var probe1Px = ReadPixel(frame.RgbaPixels, 128, 48, 64);
+        _output.WriteLine($"ProbeAtlas live bake: probe0(cyan)=({probe0Px.R},{probe0Px.G},{probe0Px.B}), probe1(magenta)=({probe1Px.R},{probe1Px.G},{probe1Px.B})");
+
+        Assert.True(probe0Px.G > 120 && probe0Px.B > 120 && probe0Px.R < 50,
+            $"Probe 0 atlas tile must sample cyan: ({probe0Px.R},{probe0Px.G},{probe0Px.B}).");
+        Assert.True(probe1Px.R > 120 && probe1Px.B > 120 && probe1Px.G < 50,
+            $"Probe 1 atlas tile must sample magenta: ({probe1Px.R},{probe1Px.G},{probe1Px.B}).");
+    }
+
+    [Fact]
+    public void UvSpaceTangentSynthesis_FullUv0To7_AndSkinData_HandlesMissingTangentsAndMalformedChannels()
+    {
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.m_Name = "TangentAndUvMesh";
+        mesh.m_VertexCount = 4;
+        // Quad lying on YZ plane with normal (+1, 0, 0) in Unity LH (where old constant (1,0,0,1) collapsed cross(N,T)=0!).
+        // Note: Scene3DMeshGeometryBuilder mirrors X to RH and BuildSceneMeshVertices mirrors X back to Unity LH.
+        mesh.m_Vertices =
+        [
+            0f, 0f, 0f,
+            0f, 0f, 1f,
+            0f, 1f, 1f,
+            0f, 1f, 0f
+        ];
+        mesh.m_Normals =
+        [
+            1f, 0f, 0f,
+            1f, 0f, 0f,
+            1f, 0f, 0f,
+            1f, 0f, 0f
+        ];
+        mesh.m_Tangents = null; // Intentionally absent!
+        mesh.m_UV0 = [0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f]; // U increases along +Z, V increases along +Y
+        mesh.m_UV2 =
+        [
+            0.1f, 0.2f, 0.3f, 0.4f,
+            0.5f, 0.6f, 0.7f, 0.8f,
+            0.2f, 0.4f, 0.6f, 0.8f,
+            0.9f, 0.7f, 0.5f, 0.3f
+        ];
+        mesh.m_UV3 = [1f, 2f, 3f, 4f, 5f]; // Malformed length (5 not divisible by vertexCount=4) -> must NOT throw!
+        mesh.m_UV7 = [0.25f, 0.75f, 0.5f, 0.5f, 0.75f, 0.25f, 1f, 0f];
+        mesh.m_Skin =
+        [
+            new BoneWeights4 { weight = [0.75f, 0.25f, 0f, 0f], boneIndex = [3, 7, 0, 0] },
+            new BoneWeights4 { weight = [1f, 0f, 0f, 0f], boneIndex = [1, 0, 0, 0] },
+            new BoneWeights4 { weight = [0.5f, 0.5f, 0f, 0f], boneIndex = [2, 5, 0, 0] },
+            new BoneWeights4 { weight = [1f, 0f, 0f, 0f], boneIndex = [4, 0, 0, 0] }
+        ];
+        mesh.m_Indices = [0, 1, 2, 0, 2, 3];
+        var subMesh = (SubMesh)RuntimeHelpers.GetUninitializedObject(typeof(SubMesh));
+        subMesh.indexCount = 6;
+        subMesh.vertexCount = 4;
+        mesh.m_SubMeshes = [subMesh];
+        typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, true);
+        typeof(Mesh).GetField("m_ProcessLock", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(mesh, new object());
+
+        var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(mesh);
+
+        Assert.Equal(4, vertices.Length);
+        Assert.Equal(6, indices.Length);
+
+        for (int i = 0; i < vertices.Length; i++)
+        {
+            var n = new NVector3(vertices[i].Normal.X, vertices[i].Normal.Y, vertices[i].Normal.Z);
+            var t = new NVector3(vertices[i].Tangent.X, vertices[i].Tangent.Y, vertices[i].Tangent.Z);
+            float tLen = t.Length();
+            float nDotT = MathF.Abs(NVector3.Dot(n, t));
+            float crossLen = NVector3.Cross(n, t).Length();
+            Assert.InRange(tLen, 0.999f, 1.001f);
+            Assert.True(nDotT < 1e-4f, $"Synthesized tangent must be orthogonal to normal (+1,0,0), got dot={nDotT}.");
+            Assert.True(crossLen > 0.999f, $"cross(N, T) must be non-degenerate, got {crossLen}.");
+            Assert.True(vertices[i].Tangent.W is -1f or 1f, $"Tangent handedness w must be +/-1, got {vertices[i].Tangent.W}.");
+            // U increases along +Z, so synthesized tangent must point along +Z!
+            Assert.True(t.Z > 0.99f, $"Expected tangent along +Z (dP/dU), got ({t.X},{t.Y},{t.Z}).");
+        }
+
+        // Verify 4-comp UV2, 2-comp UV7, gracefully zeroed malformed UV3, and m_Skin weights + uint/float bone indices.
+        Assert.Equal(new NVector4(0.1f, 0.2f, 0.3f, 0.4f), vertices[0].Uv2);
+        Assert.Equal(NVector4.Zero, vertices[0].Uv3);
+        Assert.Equal(new NVector4(0.25f, 0.75f, 0f, 0f), vertices[0].Uv7);
+        Assert.Equal(new NVector4(0.75f, 0.25f, 0f, 0f), vertices[0].BlendWeights);
+        Assert.Equal(3, BitConverter.SingleToInt32Bits(vertices[0].BlendIndices.X));
+        Assert.Equal(7, BitConverter.SingleToInt32Bits(vertices[0].BlendIndices.Y));
+        Assert.Equal(3f, vertices[0].BlendIndicesFloat.X);
+        Assert.Equal(7f, vertices[0].BlendIndicesFloat.Y);
+    }
+
+    [Fact]
+    public void Texture3D_AndPerAxisWrapModes_ReadBackAndSample_LiveD3D11()
+    {
+        // Build a 2x2x2 RGBA32 Texture3D: slice z=0 is pure red, slice z=1 is pure blue, with distinct WrapU/WrapV/WrapW.
+        var pixels = new byte[2 * 2 * 2 * 4];
+        for (int z = 0; z < 2; z++)
+        {
+            for (int y = 0; y < 2; y++)
+            {
+                for (int x = 0; x < 2; x++)
+                {
+                    int o = ((z * 4) + (y * 2) + x) * 4;
+                    pixels[o + 0] = z == 0 ? (byte)255 : (byte)0;
+                    pixels[o + 1] = 0;
+                    pixels[o + 2] = z == 1 ? (byte)255 : (byte)0;
+                    pixels[o + 3] = 255;
+                }
+            }
+        }
+
+        var tex3D = (Texture3D)RuntimeHelpers.GetUninitializedObject(typeof(Texture3D));
+        tex3D.m_Name = "SyntheticVolumeLut";
+        tex3D.m_Width = 2;
+        tex3D.m_Height = 2;
+        tex3D.m_Depth = 2;
+        tex3D.m_MipCount = 1;
+        tex3D.m_TextureFormat = TextureFormat.RGBA32;
+        tex3D.m_Format = 4;
+        tex3D.m_ColorSpace = 0;
+        tex3D.version = [6000, 3, 0];
+        tex3D.platform = BuildTarget.StandaloneWindows64;
+        var settings = (GLTextureSettings)RuntimeHelpers.GetUninitializedObject(typeof(GLTextureSettings));
+        settings.m_FilterMode = 2;
+        settings.m_WrapMode = 0; // Repeat U
+        settings.m_WrapV = 1;    // Clamp V
+        settings.m_WrapW = 2;    // Mirror W
+        settings.m_Aniso = 4;
+        settings.m_MipBias = 0f;
+        tex3D.m_TextureSettings = settings;
+        tex3D.image_data = new ResourceReader(pixels);
+
+        var preview = ShaderPreviewService.ReadTexture(tex3D, ShaderPreviewTextureDimension.Texture3D, linearColorSpace: true);
+        Assert.Equal(ShaderPreviewTextureDimension.Texture3D, preview.Dimension);
+        Assert.Equal(2, preview.Width);
+        Assert.Equal(2, preview.Height);
+        Assert.Equal(2, preview.VolumeDepth);
+        Assert.Equal(0, preview.Wrap);
+        Assert.Equal(1, preview.EffectiveWrapV);
+        Assert.Equal(2, preview.EffectiveWrapW);
+        Assert.Equal(4, preview.Anisotropy);
+        Assert.Equal(pixels.Length, preview.Pixels.Length);
+        Assert.Equal((byte)255, preview.Pixels[0]);
+        Assert.Equal((byte)255, preview.Pixels[16 + 2]);
+
+        if (!IsLiveD3D11Available()) return;
+
+        var (view, proj, eye) = CreateFrontCamera();
+        var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
+        byte[] vs = CompileHlsl("""
+            cbuffer UnityPerCamera : register(b0) { row_major float4x4 unity_MatrixVP; };
+            cbuffer UnityPerDraw : register(b1) { row_major float4x4 unity_ObjectToWorld; };
+            struct VsIn  { float4 pos : POSITION; float4 uv : TEXCOORD0; };
+            struct VsOut { float4 posCS : SV_Position; float2 uv : TEXCOORD0; };
+            VsOut main(VsIn i)
+            {
+                VsOut o;
+                o.posCS = mul(mul(float4(i.pos.xyz, 1.0), unity_ObjectToWorld), unity_MatrixVP);
+                o.uv = i.uv.xy;
+                return o;
+            }
+            """, "main", "vs_4_0");
+        byte[] ps = CompileHlsl("""
+            Texture3D _VolumeTex : register(t0);
+            SamplerState sampler_VolumeTex : register(s0);
+            float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+            {
+                float w = uv.x < 0.5 ? 0.1 : 0.9;
+                return float4(_VolumeTex.SampleLevel(sampler_VolumeTex, float3(0.5, 0.5, w), 0.0).rgb, 1.0);
+            }
+            """, "main", "ps_4_0");
+
+        var pass = new LegacyShaderPreviewPass(
+            "URP/VolumeSample",
+            "ForwardLit",
+            "UniversalForward",
+            [],
+            new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
+            new ShaderPreviewStage(
+                vs,
+                [
+                    new ShaderPreviewBuffer("UnityPerCamera", 0, 64, [new ShaderPreviewParameter("unity_MatrixVP", 0, 4, 4, true, 1, 0)]),
+                    new ShaderPreviewBuffer("UnityPerDraw", 1, 64, [new ShaderPreviewParameter("unity_ObjectToWorld", 0, 4, 4, true, 1, 0)])
+                ],
+                []),
+            new ShaderPreviewStage(
+                ps,
+                [],
+                [new ShaderPreviewTextureBinding("_VolumeTex", 0, 0, ShaderPreviewTextureDimension.Texture3D)]));
+
+        var scene = CreateMinimalUrpScene(
+            pass,
+            textures: new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal) { ["_VolumeTex"] = preview });
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMesh(1, quadVerts, quadIndices);
+        renderer.AddMaterial(1, scene);
+
+        var frame = renderer.Render(
+            [new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 3.5f, CastShadows: 0, ReceiveShadows: 0)],
+            view, proj, eye, 128, 128, 0f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UnifiedMode: true));
+
+        var slice0Px = ReadPixel(frame.RgbaPixels, 128, 80, 64);
+        var slice1Px = ReadPixel(frame.RgbaPixels, 128, 48, 64);
+        _output.WriteLine($"Texture3D live sample: slice0(red)=({slice0Px.R},{slice0Px.G},{slice0Px.B}), slice1(blue)=({slice1Px.R},{slice1Px.G},{slice1Px.B})");
+
+        Assert.True(slice0Px.R > slice0Px.B + 120, $"Slice 0 of Texture3D must sample red: ({slice0Px.R},{slice0Px.G},{slice0Px.B}).");
+        Assert.True(slice1Px.B > slice1Px.R + 120, $"Slice 1 of Texture3D must sample blue: ({slice1Px.R},{slice1Px.G},{slice1Px.B}).");
+    }
+
+    [Fact]
+    public void UniversalGBuffer_DeferredMrtAndGrabPass_RenderLiveD3D11()
+    {
+        if (!IsLiveD3D11Available()) return;
+
+        var (view, proj, eye) = CreateFrontCamera();
+        var (quadVerts, quadIndices) = CreateFrontQuadMesh(1f);
+
+        // Deferred-only UniversalGBuffer pass writing 4 MRT outputs (albedo green, normal +Z, emission zero).
+        byte[] gbufVs = CompileHlsl(UrpShadowReceiverVsHlsl, "main", "vs_4_0");
+        byte[] gbufPs = CompileHlsl("""
+            struct GBufferOut
+            {
+                float4 rt0 : SV_Target0;
+                float4 rt1 : SV_Target1;
+                float4 rt2 : SV_Target2;
+                float4 rt3 : SV_Target3;
+            };
+            GBufferOut main(float4 pos : SV_Position, float3 posWS : TEXCOORD0)
+            {
+                GBufferOut o;
+                o.rt0 = float4(0.08, 0.85, 0.08, 1.0);
+                o.rt1 = float4(0.0, 0.0, 0.0, 1.0);
+                o.rt2 = float4(0.0, 0.0, 1.0, 0.5);
+                o.rt3 = float4(0.02, 0.02, 0.02, 1.0);
+                return o;
+            }
+            """, "main", "ps_4_0");
+        var gbufPass = new LegacyShaderPreviewPass(
+            "URP/DeferredOnlyLit",
+            "GBuffer",
+            "UniversalGBuffer",
+            [],
+            new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
+            new ShaderPreviewStage(
+                gbufVs,
+                [
+                    new ShaderPreviewBuffer("UnityPerCamera", 0, 64, [new ShaderPreviewParameter("unity_MatrixVP", 0, 4, 4, true, 1, 0)]),
+                    new ShaderPreviewBuffer("UnityPerDraw", 1, 64, [new ShaderPreviewParameter("unity_ObjectToWorld", 0, 4, 4, true, 1, 0)])
+                ],
+                []),
+            new ShaderPreviewStage(gbufPs, [], []));
+        var deferredScene = CreateMinimalUrpScene(gbufPass, renderQueue: 2000);
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(deferredScene, out string defReason), defReason);
+
+        // GrabPass transparent material sampling _GrabTexture.
+        byte[] grabVs = CompileHlsl(RefractiveWaterVsHlsl, "main", "vs_4_0");
+        byte[] grabPs = CompileHlsl("""
+            Texture2D _GrabTexture : register(t0);
+            SamplerState sampler_GrabTexture : register(s0);
+            float4 main(float4 posCS : SV_Position, float4 scrPos : TEXCOORD0) : SV_Target0
+            {
+                float2 uv = scrPos.xy / max(abs(scrPos.w), 1e-6);
+                float3 grabbed = _GrabTexture.Sample(sampler_GrabTexture, uv).rgb;
+                return float4(grabbed.r, grabbed.g, max(grabbed.b, 0.6), 1.0);
+            }
+            """, "main", "ps_4_0");
+        var grabPass = new LegacyShaderPreviewPass(
+            "Custom/GrabRefract",
+            "Forward",
+            "UniversalForward",
+            [],
+            new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false },
+            new ShaderPreviewStage(
+                grabVs,
+                [
+                    new ShaderPreviewBuffer("UnityPerCamera", 0, 80,
+                    [
+                        new ShaderPreviewParameter("unity_MatrixVP", 0, 4, 4, true, 1, 0),
+                        new ShaderPreviewParameter("_ProjectionParams", 0, 1, 4, false, 1, 64)
+                    ]),
+                    new ShaderPreviewBuffer("UnityPerDraw", 1, 64, [new ShaderPreviewParameter("unity_ObjectToWorld", 0, 4, 4, true, 1, 0)])
+                ],
+                []),
+            new ShaderPreviewStage(
+                grabPs,
+                [],
+                [new ShaderPreviewTextureBinding("_GrabTexture", 0, 0, ShaderPreviewTextureDimension.Texture2D)]));
+        var grabScene = new ShaderPreviewScene(
+            "Custom/GrabRefract",
+            ShaderPreviewGeometry.Sphere,
+            false,
+            [new ShaderPreviewGrab("_GrabTexture", false), new ShaderPreviewDraw(grabPass, new ShaderPreviewLight(NVector3.UnitZ, NVector3.One))],
+            new NVector3(0.1f),
+            [new ShaderPreviewLight(NVector3.UnitZ, NVector3.One)],
+            new Dictionary<string, NVector4>(StringComparer.Ordinal),
+            new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal),
+            [],
+            BuiltInLightingPass.None,
+            null,
+            new HashSet<string>(StringComparer.Ordinal))
+        {
+            UniversalPipeline = true,
+            LinearColorSpace = true,
+            PipelineKind = RenderPipelineKind.Urp,
+            PipelineProvider = UrpRenderPipelineProvider.Instance,
+            RenderQueue = 3000
+        };
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(grabScene, out string grabReason), grabReason);
+
+        var frontSun = new Scene3DLightInfo("FrontSun", LightType.Directional, new NVector3(0f, 0f, -1f), NVector3.One, 1.2f, 0f, true,
+            DirectionRH: new NVector3(0f, 0f, -1f), ShadowType: 0, IsSun: true);
+        var lighting = new Scene3DEffectiveLighting(NVector3.UnitZ, NVector3.One, NVector3.UnitY, NVector3.Zero, NVector3.Zero, true, "DeferredAndGrab")
+        {
+            MainLightInfo = frontSun,
+            UseSceneLights = true
+        };
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMesh(1, quadVerts, quadIndices);
+        renderer.AddMaterial(1, deferredScene);
+        renderer.AddMaterial(2, grabScene);
+        // Forward red fallback quad on the right to verify deferred discard preserves forward opaques!
+        renderer.SetFallbackMaterial(10, new FallbackPbrMaterialData(
+            BaseColorLinear: new NVector4(0.9f, 0.05f, 0.05f, 1f),
+            EmissionColorLinear: NVector4.Zero,
+            UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+            IsDoubleSided: true,
+            IsUnlit: true));
+
+        var draws = new[]
+        {
+            // Left (+0.75 LH): Deferred UniversalGBuffer quad -> green
+            new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.55f, 0.55f, 1f) * NMatrix.CreateTranslation(0.75f, 0f, 0f),
+                ViewDepth: 3.5f, CastShadows: 0, ReceiveShadows: 0),
+            // Right (-0.75 LH): Forward Fallback PBR quad -> red (must survive deferred resolve!)
+            new Scene3DShaderDraw(1, MaterialKey: 10, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.55f, 0.55f, 1f) * NMatrix.CreateTranslation(-0.75f, 0f, 0f),
+                ViewDepth: 3.5f, IsFallbackPbr: true, CastShadows: 0, ReceiveShadows: 0),
+            // Front-left (+0.75, -0.35, +0.2 LH): GrabPass quad over green deferred quad -> preserves green + adds blue = cyan!
+            new Scene3DShaderDraw(2, MaterialKey: 2, MeshKey: 1,
+                WorldUnity: NMatrix.CreateScale(0.35f, 0.25f, 1f) * NMatrix.CreateTranslation(0.75f, -0.30f, 0.2f),
+                ViewDepth: 3.3f, CastShadows: 0, ReceiveShadows: 0)
+        };
+
+        var frame = renderer.Render(draws, view, proj, eye, 128, 128, 0f, CancellationToken.None,
+            options: new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UnifiedMode: true),
+            sceneLighting: lighting);
+
+        var deferredGreenPx = ReadPixel(frame.RgbaPixels, 128, 32, 52);
+        var forwardRedPx = ReadPixel(frame.RgbaPixels, 128, 96, 64);
+        var grabCyanPx = ReadPixel(frame.RgbaPixels, 128, 32, 80);
+        _output.WriteLine($"Deferred + GrabPass: deferredGreen=({deferredGreenPx.R},{deferredGreenPx.G},{deferredGreenPx.B}), forwardRed=({forwardRedPx.R},{forwardRedPx.G},{forwardRedPx.B}), grabCyan=({grabCyanPx.R},{grabCyanPx.G},{grabCyanPx.B})");
+
+        Assert.True(deferredGreenPx.G > deferredGreenPx.R + 80 && deferredGreenPx.G > deferredGreenPx.B + 80,
+            $"Deferred UniversalGBuffer quad must resolve green: ({deferredGreenPx.R},{deferredGreenPx.G},{deferredGreenPx.B}).");
+        Assert.True(forwardRedPx.R > forwardRedPx.G + 100 && forwardRedPx.R > forwardRedPx.B + 100,
+            $"Forward opaque quad must not be clobbered by deferred resolve pass: ({forwardRedPx.R},{forwardRedPx.G},{forwardRedPx.B}).");
+        Assert.True(grabCyanPx.G > 100 && grabCyanPx.B > 120,
+            $"GrabPass transparent quad must read captured deferred green background + blue tint: ({grabCyanPx.R},{grabCyanPx.G},{grabCyanPx.B}).");
     }
 
     // -------------------------------------------------------------------------

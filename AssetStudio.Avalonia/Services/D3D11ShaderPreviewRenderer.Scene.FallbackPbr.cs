@@ -17,7 +17,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ShaderPreviewRenderer.GpuTexture normalMap,
             ShaderPreviewRenderer.GpuTexture maskMap,
             ShaderPreviewRenderer.GpuTexture emissionMap,
+            GpuSamplerHandle materialSampler,
             FallbackSurfaceFlags staticFlags,
+            bool doubleSided,
             bool transparent,
             int renderQueue)
         {
@@ -26,13 +28,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public ShaderPreviewRenderer.GpuTexture NormalMap { get; } = normalMap;
             public ShaderPreviewRenderer.GpuTexture MaskMap { get; } = maskMap;
             public ShaderPreviewRenderer.GpuTexture EmissionMap { get; } = emissionMap;
+            public GpuSamplerHandle MaterialSampler { get; } = materialSampler;
             public FallbackSurfaceFlags StaticFlags { get; } = staticFlags;
+            public bool DoubleSided { get; } = doubleSided;
             public bool Transparent { get; } = transparent;
             public int RenderQueue { get; } = renderQueue;
         }
 
         private readonly Dictionary<int, FallbackSceneMaterial> _fallbackMaterials = new();
         private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
+        private readonly Dictionary<(int WrapU, int WrapV), GpuSamplerHandle> _fallbackMaterialSamplers = new();
 
         private GpuBufferHandle _fallbackFrameCb;
         private GpuBufferHandle _fallbackObjectCb;
@@ -77,26 +82,66 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             using (_device.EnterContextScope())
             {
-                var baseTex = data.BaseMap != null ? GetOrUploadSharedTexture(data.BaseMap, "_FallbackBaseMap") : default;
-                var normalTex = data.NormalMap != null ? GetOrUploadSharedTexture(data.NormalMap, "_FallbackNormalMap") : default;
-                var maskTex = data.MaskMap != null ? GetOrUploadSharedTexture(data.MaskMap, "_FallbackMaskMap") : default;
-                var emissionTex = data.EmissionMap != null ? GetOrUploadSharedTexture(data.EmissionMap, "_FallbackEmissionMap") : default;
+                EnsureFallbackPbrResources();
+
+                var baseTex = data.BaseMap != null ? UploadFallbackTexture(data.BaseMap, "_FallbackBaseMap") : default;
+                var normalTex = data.NormalMap != null ? UploadFallbackTexture(data.NormalMap, "_FallbackNormalMap") : default;
+                var maskTex = data.MaskMap != null ? UploadFallbackTexture(data.MaskMap, "_FallbackMaskMap") : default;
+                var emissionTex = data.EmissionMap != null ? UploadFallbackTexture(data.EmissionMap, "_FallbackEmissionMap") : default;
+
+                int wrapU = data.WrapU >= 0 ? Math.Clamp(data.WrapU, 0, 3) : (data.BaseMap != null ? Math.Clamp(data.BaseMap.Wrap, 0, 3) : 0);
+                int wrapV = data.WrapV >= 0 ? Math.Clamp(data.WrapV, 0, 3) : (data.BaseMap != null ? Math.Clamp(data.BaseMap.EffectiveWrapV, 0, 3) : wrapU);
+                var materialSampler = GetFallbackMaterialSampler(wrapU, wrapV);
+
+                bool alphaClip = data.AlphaMode == 1 || data.AutoAlphaClip;
+                bool doubleSided = data.IsDoubleSided || alphaClip;
 
                 var flags = FallbackSurfaceFlags.None;
-                if (data.AlphaMode == 1) flags |= FallbackSurfaceFlags.AlphaClip;
+                if (alphaClip) flags |= FallbackSurfaceFlags.AlphaClip;
                 if (normalTex.Image.IsValid) flags |= FallbackSurfaceFlags.HasNormalMap;
                 if (maskTex.Image.IsValid && data.MaskMode != FallbackMaskPackingMode.None) flags |= FallbackSurfaceFlags.HasMaskMap;
                 if (emissionTex.Image.IsValid) flags |= FallbackSurfaceFlags.HasEmissionMap;
                 if (data.IsUnlit) flags |= FallbackSurfaceFlags.Unlit;
                 if (data.IsToon) flags |= FallbackSurfaceFlags.Toon;
                 if (data.IsWater) flags |= FallbackSurfaceFlags.Water;
-                if (data.IsDoubleSided) flags |= FallbackSurfaceFlags.DoubleSided;
+                if (doubleSided) flags |= FallbackSurfaceFlags.DoubleSided;
+                if (data.UseVertexColor) flags |= FallbackSurfaceFlags.UseVertexColor;
 
                 bool transparent = data.AlphaMode == 2;
-                int queue = data.RenderQueue > 0 ? data.RenderQueue : (transparent ? 3000 : (data.AlphaMode == 1 ? 2450 : 2000));
+                int queue = data.RenderQueue > 0 ? data.RenderQueue : (transparent ? 3000 : (alphaClip ? 2450 : 2000));
                 _fallbackMaterials[key] = new FallbackSceneMaterial(
-                    data, baseTex, normalTex, maskTex, emissionTex, flags, transparent, queue);
+                    data, baseTex, normalTex, maskTex, emissionTex, materialSampler, flags, doubleSided, transparent, queue);
             }
+        }
+
+        private ShaderPreviewRenderer.GpuTexture UploadFallbackTexture(ShaderPreviewTexture texture, string name)
+        {
+            var prepared = texture with
+            {
+                Filter = 2,
+                Anisotropy = Math.Max(texture.Anisotropy, 8)
+            };
+            return GetOrUploadSharedTexture(prepared, name, generateMips: true);
+        }
+
+        private GpuSamplerHandle GetFallbackMaterialSampler(int wrapU, int wrapV)
+        {
+            if (wrapU == 0 && wrapV == 0)
+            {
+                return _fallbackLinearWrapSampler;
+            }
+
+            var key = (wrapU, wrapV);
+            if (!_fallbackMaterialSamplers.TryGetValue(key, out var sampler))
+            {
+                sampler = _device.CreateSampler(new PreviewSamplerDesc(
+                    FilterMode: 2,
+                    WrapMode: wrapU,
+                    Anisotropy: 8,
+                    WrapV: wrapV));
+                _fallbackMaterialSamplers.Add(key, sampler);
+            }
+            return sampler;
         }
 
         public void RemoveFallbackMaterial(int key)
@@ -114,8 +159,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             _fallbackFrameCb = _device.CreateBuffer<SceneFrameCb>([SceneFrameCb.CreateDefault()], PreviewBufferKind.Constant, mutable: true);
             _fallbackObjectCb = _device.CreateBuffer<FallbackObjectCb>([FallbackObjectCb.CreateDefault()], PreviewBufferKind.Constant, mutable: true);
-            _fallbackLinearWrapSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 0));
-            _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            _fallbackLinearWrapSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 0, Anisotropy: 8));
+            if (!_fallbackLinearClampSampler.IsValid)
+            {
+                _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 1));
+            }
             _fallbackShadowCmpSampler = _device.CreateSampler(new PreviewSamplerDesc(
                 FilterMode: 1,
                 WrapMode: 1,
@@ -189,7 +237,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (!_fallbackLinearClampSampler.IsValid)
             {
-                _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+                _fallbackLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 1));
             }
 
             _postPipelinesInitialized = true;
@@ -399,7 +447,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureFallbackPbrResources();
 
             bool isMirrored = IsMirroredTransform(draw.WorldUnity);
-            var pipeline = GetFallbackPbrPipeline(material.Data.IsDoubleSided, material.Transparent, frontCounterClockwise: !isMirrored);
+            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -418,11 +466,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastMaterialPass = null;
             }
 
-            if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices)
+            if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices || bindState.LastTopology != PreviewPrimitiveTopology.TriangleList)
             {
                 _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
                 bindState.LastVertexBuffer = mesh.Vertices;
                 bindState.LastIndexBuffer = mesh.Indices;
+                bindState.LastTopology = PreviewPrimitiveTopology.TriangleList;
             }
 
             // Refresh SceneFrameCb SpecCubeHdr only if a local reflection probe overrides it.
@@ -432,6 +481,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
             }
 
+            var matSampler = material.MaterialSampler.IsValid ? material.MaterialSampler : _fallbackLinearWrapSampler;
             if (!bindState.IsFallbackBound || pipelineChanged)
             {
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
@@ -442,13 +492,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var shadowTex = frameCtx.ShadowActive && _shadowMap.IsValid ? _shadowMap : _fallbackEmptyShadowMap;
                 var shadowCmp = frameCtx.ShadowActive && _shadowComparisonSampler.IsValid ? _shadowComparisonSampler : _fallbackShadowCmpSampler;
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMapSlot, shadowTex);
-                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, _fallbackLinearWrapSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmp);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot, _fallbackLinearClampSampler);
 
                 bindState.IsFallbackBound = true;
+                bindState.LastFallbackSampler = matSampler;
                 bindState.LastFallbackMaterialKey = int.MinValue;
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
+            }
+            else if (bindState.LastFallbackSampler != matSampler)
+            {
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                bindState.LastFallbackSampler = matSampler;
             }
 
             // Bind per-material textures only when material key changes.
@@ -708,6 +765,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseSampler(_fallbackLinearWrapSampler);
             ReleaseSampler(_fallbackLinearClampSampler);
             ReleaseSampler(_fallbackShadowCmpSampler);
+            foreach (var sampler in _fallbackMaterialSamplers.Values)
+            {
+                ReleaseSampler(sampler);
+            }
+            _fallbackMaterialSamplers.Clear();
             ReleaseTexture(_fallbackWhiteTex.Image);
             ReleaseSampler(_fallbackWhiteTex.Sampler);
             ReleaseTexture(_fallbackNormalTex.Image);

@@ -105,11 +105,11 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
 
         string[] rejectedKeywords =
         [
-            "INSTANCING_ON",
             "DOTS_INSTANCING_ON",
             "PROCEDURAL_INSTANCING_ON",
-            "PROBE_VOLUMES_L1",
-            "PROBE_VOLUMES_L2"
+            "STEREO_INSTANCING_ON",
+            "STEREO_MULTIVIEW_ON",
+            "UNITY_SINGLE_PASS_STEREO"
         ];
 
         foreach (string kw in rejectedKeywords)
@@ -131,20 +131,48 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             Assert.Throws<NotSupportedException>(() => renderer.AddMaterial(1, scene));
         }
 
-        // Instanced array unity_ObjectToWorld[64] without explicit keyword must also be rejected.
+        // Single-instance INSTANCING_ON, PROBE_VOLUMES_L1/L2, and unity_ObjectToWorld[64] are supported in SceneRenderer.
+        string[] supportedKeywords =
+        [
+            "INSTANCING_ON",
+            "PROBE_VOLUMES_L1",
+            "PROBE_VOLUMES_L2"
+        ];
+        foreach (string kw in supportedKeywords)
+        {
+            var pass = new LegacyShaderPreviewPass(
+                "URP/SupportedVariant",
+                "ForwardLit",
+                "UniversalForward",
+                [kw],
+                new ShaderPreviewState(),
+                new ShaderPreviewStage(vs, EngineTestDxbc.StandardVertexBuffers(), []),
+                new ShaderPreviewStage(ps, EngineTestDxbc.SolidColorPixelBuffers(), []));
+            var scene = CreateUrpScene(pass, renderQueue: 2000);
+
+            Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out string reason), reason);
+            using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new DummyDevice());
+            renderer.AddMaterial(1, scene);
+            Assert.True(renderer.HasMaterial(1));
+        }
+
         var instancedCb = new ShaderPreviewBuffer("UnityInstancingPerDraw", Slot: 1, Size: 64 * 64,
             [new ShaderPreviewParameter("unity_ObjectToWorld", Type: 0, Rows: 4, Columns: 4, IsMatrix: true, ArraySize: 64, Offset: 0)]);
         var arrayPass = new LegacyShaderPreviewPass(
             "URP/InstancedArray",
             "ForwardLit",
             "UniversalForward",
-            [],
+            ["INSTANCING_ON"],
             new ShaderPreviewState(),
             new ShaderPreviewStage(vs, [EngineTestDxbc.StandardVertexBuffers()[0], instancedCb], []),
             new ShaderPreviewStage(ps, EngineTestDxbc.SolidColorPixelBuffers(), []));
         var arrayScene = CreateUrpScene(arrayPass, renderQueue: 2000);
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(arrayScene, out string arrayReason));
-        Assert.Contains("unity_ObjectToWorld", arrayReason, StringComparison.Ordinal);
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(arrayScene, out string arrayReason), arrayReason);
+        using (var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new DummyDevice()))
+        {
+            renderer.AddMaterial(1, arrayScene);
+            Assert.True(renderer.HasMaterial(1));
+        }
     }
 
     [Fact]

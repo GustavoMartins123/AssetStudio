@@ -346,7 +346,7 @@ public sealed class Scene3DWaterResolutionTests
     [Fact]
     public void SqliteScene3DLayoutCache_FormatVersion6_RejectsStaleV5EntriesForRebuild()
     {
-        Assert.Equal(7, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(8, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         var tempRoot = Path.Combine(Path.GetTempPath(), $"AssetStudio_layout_v6_{Guid.NewGuid():N}");
         var cacheDir = Path.Combine(tempRoot, "cache");

@@ -807,7 +807,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         }
                     }
                 }
-                var samplers = new Dictionary<int, (int Filter, int Wrap, int Anisotropy, float Bias, bool Comparison)>();
+                var samplers = new Dictionary<int, (int Filter, int Wrap, int WrapV, int WrapW, int Anisotropy, float Bias, bool Comparison)>();
                 foreach (var binding in stage.Textures)
                 {
                     token.ThrowIfCancellationRequested();
@@ -816,7 +816,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         throw new InvalidDataException($"Duplicate texture register t{binding.Slot} for '{binding.Name}'.");
                     }
                     GpuTexture gpu;
-                    (int Filter, int Wrap, int Anisotropy, float Bias, bool Comparison) sampling;
+                    (int Filter, int Wrap, int WrapV, int WrapW, int Anisotropy, float Bias, bool Comparison) sampling;
                     if (operation.Inputs?.TryGetValue(binding.Name, out var input) == true)
                     {
                         if ((operation is ShaderPreviewDraw drawOutput && input == drawOutput.Output) || !renderedTargets.Contains(input))
@@ -824,22 +824,22 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                             throw new InvalidDataException($"Render target '{input.Name}' is unavailable before this pass.");
                         }
                         gpu = GetRenderTarget(input);
-                        sampling = (input.Filter, input.Wrap, 1, 0, false);
+                        sampling = (input.Filter, input.Wrap, input.Wrap, input.Wrap, 1, 0, false);
                     }
                     else if (capturedNames.Contains(binding.Name) && _grabs.TryGetValue(binding.Name, out var grab))
                     {
                         gpu = new GpuTexture(grab, _grabSampler);
-                        sampling = (1, 1, 1, 0, false);
+                        sampling = (1, 1, 1, 1, 1, 0, false);
                     }
                     else if (temporal && binding.Name == TemporalAntialiasingPreview.HistoryTexture)
                     {
                         gpu = GetRenderTarget(TemporalHistory[_historyReadIndex]);
-                        sampling = (1, 1, 1, 0, false);
+                        sampling = (1, 1, 1, 1, 1, 0, false);
                     }
                     else if (IsDepthBlitInput(binding.Name))
                     {
                         gpu = _depthInput;
-                        sampling = (0, 1, 1, 0, false);
+                        sampling = (0, 1, 1, 1, 1, 0, false);
                     }
                     else
                     {
@@ -850,7 +850,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         {
                             throw new InvalidDataException($"Texture '{binding.Name}' is unavailable before this pass.");
                         }
-                        sampling = (texture.Filter, texture.Wrap, texture.Anisotropy, texture.MipBias, texture.Comparison);
+                        sampling = (texture.Filter, texture.Wrap, texture.EffectiveWrapV, texture.EffectiveWrapW, texture.Anisotropy, texture.MipBias, texture.Comparison);
                         if (!_textures.TryGetValue(name, out gpu))
                         {
                             gpu = UploadTexture(_device, texture, name);
@@ -874,7 +874,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 }
                 foreach (var binding in stage.InlineSamplers)
                 {
-                    if (!samplers.TryAdd(binding.Slot, (binding.Filter, binding.Wrap, 1, 0, binding.IsComparison)))
+                    if (!samplers.TryAdd(binding.Slot, (binding.Filter, binding.Wrap, binding.Wrap, binding.Wrap, 1, 0, binding.IsComparison)))
                     {
                         throw new InvalidDataException($"Conflicting inline sampler at s{binding.Slot}.");
                     }
@@ -1313,7 +1313,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         ShaderPreviewParameter? UnusedVertexParameter,
         int ColorTargetCount);
 
-    internal static GpuTexture UploadTexture(IShaderPreviewDevice device, ShaderPreviewTexture texture, string name, bool mutable = false)
+    internal static GpuTexture UploadTexture(IShaderPreviewDevice device, ShaderPreviewTexture texture, string name, bool mutable = false, bool generateMips = false)
     {
         int subresourcesCount = texture.MipCount * texture.ArraySize;
         var levels = new PreviewTextureSubresource[subresourcesCount];
@@ -1339,6 +1339,12 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         {
             throw new InvalidDataException($"Unexpected data after the mips for texture '{name}'.");
         }
+        bool shouldGenerateMips = generateMips
+            && texture.Dimension == ShaderPreviewTextureDimension.Texture2D
+            && texture.MipCount <= 1
+            && texture.ArraySize == 1
+            && !texture.BlockCompressed
+            && (texture.Width > 1 || texture.Height > 1);
         var image = device.CreateTexture(new PreviewTextureDesc(
             Width: texture.Width,
             Height: texture.Height,
@@ -1350,8 +1356,16 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             Depth: Math.Max(1, texture.VolumeDepth),
             SampleCount: 1,
             Mutable: mutable,
-            Srgb: texture.Srgb), texture.Pixels, levels);
-        var sampler = device.CreateSampler(new PreviewSamplerDesc(texture.Filter, texture.Wrap, texture.Anisotropy, texture.MipBias, texture.Comparison));
+            Srgb: texture.Srgb,
+            GenerateMips: shouldGenerateMips), texture.Pixels, levels);
+        var sampler = device.CreateSampler(new PreviewSamplerDesc(
+            texture.Filter,
+            texture.Wrap,
+            texture.Anisotropy,
+            texture.MipBias,
+            texture.Comparison,
+            WrapV: texture.WrapV,
+            WrapW: texture.WrapW));
         return new GpuTexture(image, sampler);
     }
 

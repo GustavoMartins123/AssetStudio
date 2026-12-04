@@ -66,9 +66,8 @@ public sealed class Scene3DShaderViewTests
 
         Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures), out var reason), reason);
 
-        Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
-            CreateScene(new ShaderPreviewOperation[] { new ShaderPreviewGrab("_GrabTexture", false), Draw(pass) }, textures), out reason));
-        Assert.Contains("grab", reason, StringComparison.Ordinal);
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+            CreateScene(new ShaderPreviewOperation[] { new ShaderPreviewGrab("_GrabTexture", false), Draw(pass) }, textures), out reason), reason);
 
         Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, new Dictionary<string, ShaderPreviewTexture>()), out reason));
@@ -77,8 +76,11 @@ public sealed class Scene3DShaderViewTests
         Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
             CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, cameraTextures: new HashSet<string> { "_CameraDepthTexture" }), out _));
 
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
+            CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, ShaderPreviewGeometry.Particles), out reason), reason);
+
         Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(
-            CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, ShaderPreviewGeometry.Particles), out _));
+            CreateScene(new ShaderPreviewOperation[] { Draw(pass) }, textures, ShaderPreviewGeometry.ScreenQuad), out _));
 
         Assert.False(D3D11ShaderPreviewRenderer.SupportsSceneRendering(CreateScene(Array.Empty<ShaderPreviewOperation>(), textures), out reason));
         Assert.Contains("no forward pass", reason, StringComparison.Ordinal);

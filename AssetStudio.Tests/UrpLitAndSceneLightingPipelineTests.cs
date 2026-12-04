@@ -1144,7 +1144,7 @@ public sealed class UrpLitAndSceneLightingPipelineTests
         Assert.Contains("VERTEXLIGHT_ON", dynDraw.Pass.Keywords);
         Assert.DoesNotContain("LIGHTMAP_ON", dynDraw.Pass.Keywords);
 
-        // Graceful fallback retry: feature-rich Scene 3D variant produces geometry stage (incompatible),
+        // Graceful fallback retry: feature-rich Scene 3D variant produces an unpaired Hull stage (incompatible),
         // minimal Scene 3D retry cleanly picks the compatible base variant without throwing.
         var fallbackPass = new SyntheticPassDef(
             "FORWARD",
@@ -1161,18 +1161,32 @@ public sealed class UrpLitAndSceneLightingPipelineTests
                 (["DIRECTIONAL", "SHADOWS_SCREEN"], emptyStage)
             ]);
         var fallbackSub = new ShaderPreviewSubShader(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), "", [fallbackPass]);
+        var unpairedHullOnShadowReader = new SyntheticShaderPreviewReader(
+            "Custom/UnpairedHullOnShadow",
+            [fallbackSub],
+            attachHullWhen: kws => kws.Contains("SHADOWS_SCREEN") ? geomStage : null);
+
+        var recovered = ShaderPreviewService.PrepareFromReader(
+            unpairedHullOnShadowReader,
+            sceneCameraTextures: true,
+            sceneOptions: new Scene3DShaderPrepareOptions(EnableShadows: true, EnableAdditionalLights: true));
+        var recoveredDraw = Assert.Single(recovered.Operations.OfType<ShaderPreviewDraw>());
+        Assert.Null(recoveredDraw.Pass.Hull);
+        Assert.DoesNotContain("SHADOWS_SCREEN", recoveredDraw.Pass.Keywords);
+
+        // Custom isPassCompatible predicate passed to PrepareFromReader steers candidate selection cleanly.
         var geomOnShadowReader = new SyntheticShaderPreviewReader(
             "Custom/GeomOnShadow",
             [fallbackSub],
             attachGeometryWhen: kws => kws.Contains("SHADOWS_SCREEN") ? geomStage : null);
-
-        var recovered = ShaderPreviewService.PrepareFromReader(
+        var predicateFiltered = ShaderPreviewService.PrepareFromReader(
             geomOnShadowReader,
             sceneCameraTextures: true,
-            sceneOptions: new Scene3DShaderPrepareOptions(EnableShadows: true, EnableAdditionalLights: true));
-        var recoveredDraw = Assert.Single(recovered.Operations.OfType<ShaderPreviewDraw>());
-        Assert.Null(recoveredDraw.Pass.Geometry);
-        Assert.DoesNotContain("SHADOWS_SCREEN", recoveredDraw.Pass.Keywords);
+            sceneOptions: new Scene3DShaderPrepareOptions(EnableShadows: true, EnableAdditionalLights: true),
+            isPassCompatible: pass => pass.Geometry == null);
+        var predicateDraw = Assert.Single(predicateFiltered.Operations.OfType<ShaderPreviewDraw>());
+        Assert.Null(predicateDraw.Pass.Geometry);
+        Assert.DoesNotContain("SHADOWS_SCREEN", predicateDraw.Pass.Keywords);
 
         // URP _ADDITIONAL_LIGHTS_VERTEX fallback when per-pixel additional lights & Forward+ are stripped.
         var vertexAddPass = new SyntheticPassDef("ForwardLit", "UniversalForward", new ShaderPreviewState(),
@@ -1745,7 +1759,8 @@ public sealed class UrpLitAndSceneLightingPipelineTests
         string name,
         IReadOnlyList<ShaderPreviewSubShader> subShaders,
         IReadOnlyDictionary<string, string>? textureDefaults = null,
-        Func<IReadOnlyList<string>, ShaderPreviewStage?>? attachGeometryWhen = null) : ShaderPreviewReader
+        Func<IReadOnlyList<string>, ShaderPreviewStage?>? attachGeometryWhen = null,
+        Func<IReadOnlyList<string>, ShaderPreviewStage?>? attachHullWhen = null) : ShaderPreviewReader
     {
         public override string Name { get; } = name;
         public override IReadOnlyDictionary<string, NVector4> Values { get; } = new Dictionary<string, NVector4>(StringComparer.Ordinal);
@@ -1784,7 +1799,8 @@ public sealed class UrpLitAndSceneLightingPipelineTests
             var mergedKeywords = vMatch.Keywords.Concat(pMatch.Keywords).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             return new LegacyShaderPreviewPass(Name, def.PassName, def.Mode, mergedKeywords, def.State, vMatch.Stage, pMatch.Stage)
             {
-                Geometry = attachGeometryWhen?.Invoke(mergedKeywords)
+                Geometry = attachGeometryWhen?.Invoke(mergedKeywords),
+                Hull = attachHullWhen?.Invoke(mergedKeywords)
             };
         }
     }
