@@ -10,6 +10,7 @@ namespace AssetStudio
         private SerializedFile assetsFile;
         private int index = -2; //-2 - Prepare, -1 - Missing
         private int cachedAssetsFileCount = -1;
+        private int cachedFileListRevision;
 
         public PPtr(int fileID, long pathID, SerializedFile assetsFile)
         {
@@ -48,20 +49,26 @@ namespace AssetStudio
                     var assetsFileList = assetsManager.assetsFileList;
                     var assetsFileIndexCache = assetsManager.assetsFileIndexCache;
 
-                    if (index == -2 || (index == -1 && cachedAssetsFileCount != assetsFileList.Count))
+                    if (index == -2 || cachedFileListRevision != assetsManager.FileListRevision
+                        || (index == -1 && cachedAssetsFileCount != assetsFileList.Count))
                     {
                         var m_External = externals[m_FileID - 1];
                         var name = m_External.fileName;
-                        var cacheKey = name + "|" + m_External.pathName;
+                        var sibling = assetsFile.GetStandaloneExternalPath(m_External);
+                        var cacheKey = sibling ?? (name + "|" + m_External.pathName);
                         if (!assetsFileIndexCache.TryGetValue(cacheKey, out index) || index < 0)
                         {
-                            index = assetsFileList.FindIndex(x => IsExternalFileMatch(x, m_External));
+                            index = sibling == null
+                                ? assetsFileList.FindIndex(x => IsExternalFileMatch(x, m_External))
+                                : assetsFileList.FindIndex(x => string.Equals(x.originalPath, sibling,
+                                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
                             if (index >= 0)
                             {
                                 assetsFileIndexCache[cacheKey] = index;
                             }
                         }
                         cachedAssetsFileCount = assetsFileList.Count;
+                        cachedFileListRevision = assetsManager.FileListRevision;
                     }
 
                     if (index >= 0 && index < assetsFileList.Count)
@@ -161,6 +168,10 @@ namespace AssetStudio
             {
                 return false;
             }
+
+            if (assetsFile.m_Externals is { } externals && m_FileID <= externals.Count
+                && assetsFile.GetStandaloneExternalPath(externals[m_FileID - 1]) != null)
+                return false;
 
             var matches = new System.Collections.Generic.List<TObject>();
             var matchFiles = new System.Collections.Generic.List<SerializedFile>();
@@ -305,20 +316,8 @@ namespace AssetStudio
                 }
             }
 
-            var assetsManager = assetsFile.assetsManager;
-            lock (assetsManager.loadLock)
-            {
-                var assetsFileList = assetsManager.assetsFileList;
-                var assetsFileIndexCache = assetsManager.assetsFileIndexCache;
-
-                if (!assetsFileIndexCache.TryGetValue(name, out index))
-                {
-                    index = assetsFileList.FindIndex(x => x.fileName.Equals(name, StringComparison.OrdinalIgnoreCase));
-                    assetsFileIndexCache[name] = index;
-                }
-            }
-
             m_PathID = m_Object.m_PathID;
+            ResetCache();
         }
 
         public bool IsNull => m_PathID == 0 || m_FileID < 0;

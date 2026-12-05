@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
@@ -1393,6 +1394,11 @@ public static class Scene3DSceneBuilder
             }
 
             var assetsManager = ownerSf.assetsManager;
+            if (ownerSf.GetStandaloneExternalPath(ext) is { } sibling)
+            {
+                string name = Path.GetFileName(sibling);
+                return new Scene3DAssetRef(name, pathId, AssetHandle.BuildUniqueID(name, sibling, pathId));
+            }
             var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(ext.fileName);
             if (assetsManager != null
                 && !string.IsNullOrWhiteSpace(normalizedFileName)
@@ -1746,6 +1752,7 @@ public static class Scene3DSceneBuilder
                 Name = entry.Name,
                 SourceMesh = null,
                 MeshSourceFileName = entry.MeshSourceFileName,
+                MeshOriginalPath = entry.MeshOriginalPath,
                 MeshPathId = entry.MeshPathId,
                 FirstSubMesh = entry.FirstSubMesh,
                 SubMeshCount = entry.SubMeshCount,
@@ -1906,6 +1913,7 @@ public static class Scene3DSceneBuilder
             MaterialName = entry.MaterialName ?? string.Empty,
             ShaderName = entry.ShaderName ?? string.Empty,
             MaterialSourceFileName = entry.MaterialSourceFileName ?? string.Empty,
+            MaterialAssetId = entry.MaterialAssetId,
             MaterialPathId = entry.MaterialPathId,
             MeshSourceFileName = uMesh.MeshSourceFileName,
             MeshPathId = uMesh.MeshPathId,
@@ -2002,6 +2010,7 @@ public static class Scene3DSceneBuilder
                 Name = entry.Name,
                 SourceMesh = mesh,
                 MeshSourceFileName = entry.MeshSourceFileName,
+                MeshOriginalPath = entry.MeshOriginalPath,
                 MeshPathId = entry.MeshPathId,
                 FirstSubMesh = entry.FirstSubMesh,
                 SubMeshCount = entry.SubMeshCount,
@@ -2367,6 +2376,7 @@ public static class Scene3DSceneBuilder
                                 Name = string.IsNullOrWhiteSpace(resolvedMesh.m_Name) ? $"Mesh_{uniqueIdx}" : resolvedMesh.m_Name,
                                 SourceMesh = resolvedMesh,
                                 MeshSourceFileName = resolvedMesh.assetsFile?.fileName ?? string.Empty,
+                                MeshOriginalPath = resolvedMesh.assetsFile?.originalPath,
                                 MeshPathId = resolvedMesh.m_PathID,
                                 FirstSubMesh = uniqueFirstSub,
                                 SubMeshCount = uniqueSubCount,
@@ -2447,6 +2457,7 @@ public static class Scene3DSceneBuilder
                             MaterialName = surface.MaterialName ?? string.Empty,
                             ShaderName = surface.ShaderName ?? string.Empty,
                             MaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty,
+                            MaterialAssetId = surface.MaterialAssetId,
                             MaterialPathId = surface.MaterialPathId,
                             MeshSourceFileName = uMesh.MeshSourceFileName,
                             MeshPathId = uMesh.MeshPathId,

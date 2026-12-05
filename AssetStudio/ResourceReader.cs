@@ -86,6 +86,22 @@ namespace AssetStudio
                         return CloneIfFileReader(reader, out shouldDispose);
                     }
 
+                    if (assetsFile?.GetStandaloneSiblingPath(normalizedPath) is { } sibling
+                        && assetsFile.assetsManager is { } manager)
+                    {
+                        var key = NormalizePath(sibling);
+                        lock (manager.loadLock)
+                        {
+                            if (!manager.resourceFileReaders.TryGetValue(key, out reader))
+                            {
+                                reader = new FileReader(sibling);
+                                manager.RegisterResourceFileReader(reader, key);
+                            }
+                        }
+                        needSearch = false;
+                        return CloneIfFileReader(reader, out shouldDispose);
+                    }
+
                     if (assetsFile?.assetsManager != null
                         && assetsFile.assetsManager.resourceFileReaders.TryGetValue(normalizedPath, out var cachedReader)
                         && CanReadRange(cachedReader))

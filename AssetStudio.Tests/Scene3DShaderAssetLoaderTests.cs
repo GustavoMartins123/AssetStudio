@@ -452,7 +452,54 @@ public sealed class Scene3DShaderAssetLoaderTests
     }
 
     [Fact]
-    public void FallbackToGameObjectRenderer_WhenMaterialSourceFileNameIsStaleOrMissing()
+    public void LoosePlayerAssets_ReadTheMaterialDependencyAndResourceFromTheirOwnDirectory()
+    {
+        string dir = CreateTempDirectory("player_origins");
+        try
+        {
+            string game = Directory.CreateDirectory(Path.Combine(dir, "Game")).FullName;
+            string dlc = Directory.CreateDirectory(Path.Combine(dir, "DLC")).FullName;
+            const string file = "sharedassets1.assets";
+            const string resource = file + ".resS";
+            const long id = 504;
+            string ownerPath = Path.Combine(game, "level1");
+            string gamePath = Path.Combine(game, file);
+            string dlcPath = Path.Combine(dlc, file);
+            File.WriteAllBytes(ownerPath, SyntheticSerializedFile.BuildTextAssets([(1L, "Owner", "")], out _));
+            File.WriteAllBytes(gamePath, SyntheticSerializedFile.BuildTextAssets([(id, "Body", "")], out _));
+            File.WriteAllBytes(dlcPath, SyntheticSerializedFile.BuildTextAssets([(id, "ChessPiece", "")], out _));
+            File.WriteAllBytes(Path.Combine(dlc, resource), [11, 12]);
+
+            using var manager = new AssetsManager { LazyLoading = true, AutoLoadExternalDependencies = false };
+            manager.LoadFilesForPreview(dlcPath, ownerPath);
+            Assert.True(manager.TryFindSerializedFile(file, dlcPath, out var dlcFile));
+            Assert.True(manager.TryFindSerializedFile("level1", ownerPath, out var owner));
+            owner.m_Externals.Add(new FileIdentifier { fileName = file, pathName = file });
+            var reference = new PPtr<TextAsset>(1, id, owner);
+            Assert.False(reference.TryGet(out _));
+            Assert.Equal(AssetHandle.BuildUniqueID(file, gamePath, id),
+                Scene3DStreamingSceneAssembler.ResolveTextureUniqueId(owner, 1, id, manager));
+
+            var asset = ShaderPreviewService.ResolveReference(reference, owner,
+                (source, _) => manager.LoadFilesForPreview(source.GetStandaloneExternalPath(source.m_Externals[0])),
+                manager.ResolveHandle, CancellationToken.None);
+            Assert.Equal("Body", asset.m_Name);
+            Assert.Equal(gamePath, asset.assetsFile.originalPath);
+            Assert.True(reference.TryGet(out var resolved));
+            Assert.Same(asset, resolved);
+            Assert.Equal(new byte[] { 11, 12 }, new ResourceReader(resource, dlcFile, 0, 2).GetData());
+            Assert.Throws<FileNotFoundException>(() => new ResourceReader(resource, asset.assetsFile, 0, 2).GetData());
+            File.WriteAllBytes(Path.Combine(game, resource), [21, 22]);
+            Assert.Equal(new byte[] { 21, 22 }, new ResourceReader(resource, asset.assetsFile, 0, 2).GetData());
+        }
+        finally
+        {
+            TryDeleteDirectory(dir);
+        }
+    }
+
+    [Fact]
+    public void RendererProvidesTheMaterialOnlyWhenTheSnapshotHasNoMaterialReference()
     {
         string tempDir = CreateTempDirectory("go_fallback");
         try
@@ -477,7 +524,7 @@ public sealed class Scene3DShaderAssetLoaderTests
             using var mainManager = new AssetsManager { LazyLoading = true };
             var snapshot = new Scene3DPreviewSnapshot { SceneTitle = "FallbackScene" };
 
-            // Stale/missing MaterialSourceFileName + non-zero MaterialPathId, but valid GameObjectPathId.
+            // A stale explicit material must not render a different material from the GameObject.
             var item = new Scene3DRenderItem
             {
                 Index = 0,
@@ -499,8 +546,11 @@ public sealed class Scene3DShaderAssetLoaderTests
                     return null;
                 });
 
-            var prepared = session.TryPrepareMaterial(snapshot, item, cache, CancellationToken.None);
-            Assert.Equal(0, session.MissingMaterialCount);
+            Assert.Null(session.TryPrepareMaterial(snapshot, item, cache, CancellationToken.None));
+            Assert.Equal(1, session.MissingMaterialCount);
+            var rendererItem = new Scene3DRenderItem { SourceFileName = sceneCab, GameObjectPathId = goPathId };
+            var prepared = session.TryPrepareMaterial(snapshot, rendererItem, cache, CancellationToken.None);
+            Assert.Equal(1, session.MissingMaterialCount);
             if (ShaderPreviewRendererFactory.Default.IsAvailable)
             {
                 Assert.NotNull(prepared);

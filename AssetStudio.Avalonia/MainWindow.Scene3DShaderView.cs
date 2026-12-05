@@ -3451,7 +3451,7 @@ public partial class MainWindow
             ? item.MaterialSourceFileName
             : item.SourceFileName;
         var baseKey = item.MaterialPathId != 0
-            ? Scene3DEditKey.Create(materialFile, item.MaterialPathId)
+            ? GetScene3DRenderMaterialKey(item, materialFile)
             : Scene3DEditKey.Create($"renderer:{item.SourceFileName}:{item.MeshIndex}", item.GameObjectPathId);
 
         isLightmapped = item.LightmapIndex >= 0 && declaredLightmaps.Contains(item.LightmapIndex);
@@ -3465,13 +3465,18 @@ public partial class MainWindow
         return true;
     }
 
+    private static Scene3DEditKey GetScene3DRenderMaterialKey(Scene3DRenderItem item, string materialFile) =>
+        string.IsNullOrEmpty(item.MaterialAssetId)
+            ? Scene3DEditKey.Create(materialFile, item.MaterialPathId)
+            : new Scene3DEditKey(item.MaterialAssetId, item.MaterialPathId);
+
     private bool TryGetScene3DShaderFallbackMaterialKey(Scene3DRenderItem item, out int key)
     {
         string materialFile = !string.IsNullOrWhiteSpace(item.MaterialSourceFileName)
             ? item.MaterialSourceFileName
             : item.SourceFileName;
         var baseKey = item.MaterialPathId != 0
-            ? Scene3DEditKey.Create(materialFile, item.MaterialPathId)
+            ? GetScene3DRenderMaterialKey(item, materialFile)
             : Scene3DEditKey.Create($"fb:{item.MaterialName}:{item.ShaderName}", 0L);
 
         var sigKey = new Scene3DFallbackMaterialSignatureKey(

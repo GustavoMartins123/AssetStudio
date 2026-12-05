@@ -41,6 +41,26 @@ namespace AssetStudio
         /// <summary>Number of stripped/empty types attached from externally loaded TypeTree schemas (.tpk / .json).</summary>
         public int ExternalSchemaAttachedCount { get; private set; }
 
+        // Loose Unity player files resolve named siblings inside their own data directory.
+        // A bundle entry has a different physical filename and uses its serialized dependencies.
+        public string? GetStandaloneSiblingPath(string? name)
+        {
+            if (string.IsNullOrEmpty(name) || name is "." or ".." || name.IndexOfAny(['/', '\\', ':']) >= 0
+                || string.IsNullOrEmpty(originalPath) || !Path.IsPathFullyQualified(originalPath)
+                || !string.Equals(fullName, originalPath, StringComparison.Ordinal))
+                return null;
+
+            if (string.Equals(name, fileName, StringComparison.OrdinalIgnoreCase))
+                return originalPath;
+            return Path.Combine(Path.GetDirectoryName(originalPath)!, name);
+        }
+
+        public string? GetStandaloneExternalPath(FileIdentifier external)
+        {
+            var name = string.IsNullOrEmpty(external.pathName) ? external.fileName : external.pathName;
+            return name?.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) == true ? GetStandaloneSiblingPath(name) : null;
+        }
+
         public SerializedFile(FileReader reader, AssetsManager assetsManager)
             : this(reader, assetsManager, requireKnownFormat: false)
         {

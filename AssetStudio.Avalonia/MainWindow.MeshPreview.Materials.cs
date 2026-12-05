@@ -1,4 +1,5 @@
 using AssetStudio;
+using AssetStudio.Avalonia.Services;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -1979,112 +1980,22 @@ public partial class MainWindow
         return ResolveSemanticRelationHandleForPreview(handle) as Texture2D;
     }
 
-    private AssetHandle? FindTextureHandleForPPtr(Material material, PPtr<Texture> textureRef)
+    private AssetHandle? FindTextureHandleForPPtr(Material material, PPtr<Texture> textureRef) =>
+        FindPreviewHandle(material.assetsFile, textureRef, ClassIDType.Texture2D);
+
+    private AssetHandle? FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> materialRef) =>
+        FindPreviewHandle(owner?.assetsFile, materialRef, ClassIDType.Material);
+
+    private AssetHandle? FindPreviewHandle<T>(SerializedFile? owner, PPtr<T>? reference, ClassIDType expectedType)
+        where T : AssetStudio.Object
     {
-        if (material.assetsFile == null || textureRef == null || textureRef.IsNull)
-        {
+        if (owner == null || reference == null || reference.IsNull)
             return null;
-        }
-
-        if (textureRef.TryGetAssetsFile(out var loadedSourceFile))
-        {
-            var handle = assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(loadedSourceFile, textureRef.m_PathID));
-            if (IsTexture2DHandleForPath(handle, textureRef.m_PathID))
-            {
-                return handle;
-            }
-        }
-
-        var candidateFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (textureRef.m_FileID == 0)
-        {
-            candidateFileNames.Add(material.assetsFile.fileName);
-        }
-        else if (textureRef.m_FileID > 0
-            && material.assetsFile.m_Externals != null
-            && textureRef.m_FileID - 1 < material.assetsFile.m_Externals.Count)
-        {
-            var external = material.assetsFile.m_Externals[textureRef.m_FileID - 1];
-            AddCandidateFileName(candidateFileNames, external.fileName);
-            AddCandidateFileName(candidateFileNames, external.pathName);
-
-            if (assetsManager.TryFindSerializedFile(external.fileName, external.pathName, out var sourceFile))
-            {
-                AddCandidateFileName(candidateFileNames, sourceFile.fileName);
-                var handle = assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(sourceFile, textureRef.m_PathID));
-                if (IsTexture2DHandleForPath(handle, textureRef.m_PathID))
-                {
-                    return handle;
-                }
-            }
-        }
-
-        foreach (var fileName in candidateFileNames)
-        {
-            var handle = assetsManager.ProjectIndex
-                .GetHandlesForFile(fileName)
-                .FirstOrDefault(candidate => IsTexture2DHandleForPath(candidate, textureRef.m_PathID));
-            if (handle != null)
-            {
-                return handle;
-            }
-        }
-
-        return null;
-    }
-
-    private AssetHandle? FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> materialRef)
-    {
-        if (owner?.assetsFile == null || materialRef == null || materialRef.IsNull)
-        {
-            return null;
-        }
-
-        if (materialRef.TryGetAssetsFile(out var loadedSourceFile))
-        {
-            var handle = assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(loadedSourceFile, materialRef.m_PathID));
-            if (IsMaterialHandleForPath(handle, materialRef.m_PathID))
-            {
-                return handle;
-            }
-        }
-
-        var candidateFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (materialRef.m_FileID == 0)
-        {
-            candidateFileNames.Add(owner.assetsFile.fileName);
-        }
-        else if (materialRef.m_FileID > 0
-            && owner.assetsFile.m_Externals != null
-            && materialRef.m_FileID - 1 < owner.assetsFile.m_Externals.Count)
-        {
-            var external = owner.assetsFile.m_Externals[materialRef.m_FileID - 1];
-            AddCandidateFileName(candidateFileNames, external.fileName);
-            AddCandidateFileName(candidateFileNames, external.pathName);
-
-            if (assetsManager.TryFindSerializedFile(external.fileName, external.pathName, out var sourceFile))
-            {
-                AddCandidateFileName(candidateFileNames, sourceFile.fileName);
-                var handle = assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(sourceFile, materialRef.m_PathID));
-                if (IsMaterialHandleForPath(handle, materialRef.m_PathID))
-                {
-                    return handle;
-                }
-            }
-        }
-
-        foreach (var fileName in candidateFileNames)
-        {
-            var handle = assetsManager.ProjectIndex
-                .GetHandlesForFile(fileName)
-                .FirstOrDefault(candidate => IsMaterialHandleForPath(candidate, materialRef.m_PathID));
-            if (handle != null)
-            {
-                return handle;
-            }
-        }
-
-        return null;
+        string id = reference.TryGetAssetsFile(out var target)
+            ? AssetHandle.BuildUniqueID(target, reference.m_PathID)
+            : Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(owner, reference.m_FileID, reference.m_PathID).AssetUniqueId;
+        var handle = assetsManager.ProjectIndex.GetHandle(id);
+        return handle?.Type == expectedType ? handle : null;
     }
 
     private static void AddCandidateFileName(HashSet<string> candidates, string? fileNameOrPath)
@@ -2100,11 +2011,6 @@ public partial class MainWindow
         {
             candidates.Add(safeName);
         }
-    }
-
-    private static bool IsTexture2DHandleForPath(AssetHandle? handle, long pathId)
-    {
-        return handle != null && handle.PathID == pathId && handle.Type == ClassIDType.Texture2D;
     }
 
     private static bool IsMaterialHandleForPath(AssetHandle? handle, long pathId)

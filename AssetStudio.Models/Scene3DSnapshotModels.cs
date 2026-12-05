@@ -47,6 +47,7 @@ public sealed class Scene3DUniqueMesh
     public Scene3DMeshGeometryPayload? PreparedGeometry { get; set; }
     public ColliderMeshGeometry? ColliderGeometry { get; init; }
     public string MeshSourceFileName { get; init; } = string.Empty;
+    public string? MeshOriginalPath { get; init; }
     public long MeshPathId { get; init; }
     public int FirstSubMesh { get; init; }
     public int SubMeshCount { get; init; } // <= 0 means all submeshes
@@ -332,6 +333,7 @@ public sealed class Scene3DRenderItem
     public string MaterialName { get; init; } = string.Empty;
     public string ShaderName { get; init; } = string.Empty;
     public string MaterialSourceFileName { get; init; } = string.Empty;
+    public string MaterialAssetId { get; init; } = string.Empty;
     public long MaterialPathId { get; init; }
     public string MeshSourceFileName { get; init; } = string.Empty;
     public long MeshPathId { get; init; }

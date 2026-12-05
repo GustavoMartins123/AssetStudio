@@ -295,7 +295,10 @@ public partial class MainWindow
                 occlusion: occlusionPayload,
                 emission: emissionPayload,
                 materialSourceFileName: m_Material.assetsFile?.fileName ?? string.Empty,
-                materialPathId: m_Material.m_PathID);
+                materialPathId: m_Material.m_PathID)
+            {
+                MaterialAssetId = m_Material.assetsFile == null ? string.Empty : AssetHandle.BuildUniqueID(m_Material.assetsFile, m_Material.m_PathID)
+            };
 
             var pbrDiag = ShaderConversionClassifier.ClassifyPreviewFromSurface(
                 pbrSurface,

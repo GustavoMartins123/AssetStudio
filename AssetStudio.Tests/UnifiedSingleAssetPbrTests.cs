@@ -121,12 +121,14 @@ public sealed class UnifiedSingleAssetPbrTests
             hasNormalTexture: true,
             hasMaskTexture: true,
             hasEmissionTexture: true,
-            baseColorHasAlpha: true);
+            baseColorHasAlpha: true,
+            materialAssetId: "CAB-materials#source#9001");
 
         Assert.Equal("HeroArmorMat", snap.SceneTitle);
         Assert.Equal(1, snap.RendererItemCount);
         Assert.Single(snap.UniqueMeshes);
         Assert.Single(snap.Items);
+        Assert.Equal("CAB-materials#source#9001", snap.Items[0].MaterialAssetId);
         Assert.Equal(4, snap.UniqueTextures.Count);
 
         // Bounds match 0.85 radius sphere

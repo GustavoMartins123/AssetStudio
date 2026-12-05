@@ -97,6 +97,8 @@ namespace AssetStudio
         private string inferredUnityVersion = "";
 
         internal ConcurrentDictionary<string, int> assetsFileIndexCache = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static int nextFileListRevision;
+        internal int FileListRevision { get; private set; } = System.Threading.Interlocked.Increment(ref nextFileListRevision);
         internal ConcurrentDictionary<string, BinaryReader> resourceFileReaders = new ConcurrentDictionary<string, BinaryReader>(StringComparer.OrdinalIgnoreCase);
         // Tracks every registered resource BinaryReader so Clear() disposes overwritten duplicates too.
         private readonly ConcurrentBag<BinaryReader> ownedResourceReaders = new ConcurrentBag<BinaryReader>();
@@ -281,7 +283,7 @@ namespace AssetStudio
                 return false;
             }
 
-            if (TryFindSerializedFile(fileName, null, out _))
+            if (TryFindSerializedFile(fileName, Path.IsPathFullyQualified(fileName) ? fileName : null, out _))
             {
                 return true;
             }
@@ -301,8 +303,10 @@ namespace AssetStudio
                 result = null!;
                 if (!string.IsNullOrEmpty(originalPath))
                 {
-                    result = assetsFileList.FirstOrDefault(file => IsSameAssetSource(file.originalPath, originalPath)
-                        || IsSameAssetSource(file.fullName, originalPath))!;
+                    var leaf = Path.GetFileName(serializedFileName);
+                    result = assetsFileList.FirstOrDefault(file =>
+                        (string.IsNullOrEmpty(leaf) || string.Equals(file.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                        && (IsSameAssetSource(file.originalPath, originalPath) || IsSameAssetSource(file.fullName, originalPath)))!;
                     if (result != null)
                     {
                         return true;
@@ -500,6 +504,7 @@ namespace AssetStudio
             {
                 context.ImportFiles.Add(file);
                 context.ImportFilesHash.TryAdd(Path.GetFileName(file), 0);
+                context.ImportFilesHash.TryAdd(Path.GetFullPath(file), 0);
                 context.Queue.Enqueue(file);
             }
 
@@ -673,7 +678,11 @@ namespace AssetStudio
             for (int wave = 0; wave < maxWaves && totalAutoLoaded < maxDeps && !ShouldStopLoading; wave++)
             {
                 int remainingBudget = maxDeps - totalAutoLoaded;
-                var loadedFileNames = new HashSet<string>(assetsFileListHash.Keys, StringComparer.OrdinalIgnoreCase);
+                HashSet<string> loadedFileNames;
+                lock (loadLock)
+                {
+                    loadedFileNames = assetsFileList.Select(file => file.fileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                }
                 foreach (var skippedExternal in context.SkippedExternalFiles.Keys)
                 {
                     loadedFileNames.Add(skippedExternal);
@@ -792,8 +801,8 @@ namespace AssetStudio
 
         private void LoadAssetsFile(FileReader reader, LoadContext context)
         {
-            var eventHandle = GetAssetsFileLoadEvent(reader.FileName);
-            bool alreadyLoaded = !assetsFileListHash.TryAdd(reader.FileName, 0);
+            var eventHandle = GetAssetsFileLoadEvent(reader.FullPath);
+            bool alreadyLoaded = !assetsFileListHash.TryAdd(reader.FullPath, 0);
 
             if (!alreadyLoaded)
             {
@@ -809,7 +818,6 @@ namespace AssetStudio
                         assetsFileList.Add(assetsFile);
                     }
                     context.LoadedAssetsFiles.Add(assetsFile);
-                    assetsFileListHash.TryAdd(assetsFile.fileName, 0);
                     GetAssetsFileLoadEvent(assetsFile.fileName).Set();
 
                     var readerDir = Path.GetDirectoryName(reader.FullPath);
@@ -825,7 +833,9 @@ namespace AssetStudio
                             continue;
                         }
 
-                        bool containsShared = context.ImportFilesHash.ContainsKey(sharedFileName);
+                        var sibling = assetsFile.GetStandaloneExternalPath(sharedFile);
+                        var dependencyKey = sibling ?? sharedFileName;
+                        bool containsShared = context.ImportFilesHash.ContainsKey(dependencyKey);
 
                         if (!containsShared)
                         {
@@ -848,7 +858,7 @@ namespace AssetStudio
 
                             if (!containsNoExist)
                             {
-                                if (!File.Exists(sharedFilePath))
+                                if (sibling == null && !File.Exists(sharedFilePath))
                                 {
                                     var findFiles = ImportHelper.GetFilesSafe(readerDir, sharedFileName, true);
                                     if (findFiles.Length > 0 && IsPathWithinDirectory(findFiles[0], readerDir))
@@ -858,7 +868,7 @@ namespace AssetStudio
                                 }
                                 if (File.Exists(sharedFilePath) && IsPathWithinDirectory(sharedFilePath, readerDir))
                                 {
-                                    if (TryReserveExternalDependencySlot(context, sharedFileName, assetsFile.m_Externals.Count))
+                                    if (TryReserveExternalDependencySlot(context, dependencyKey, sharedFileName, assetsFile.m_Externals.Count))
                                     {
                                         context.ImportFiles.Add(sharedFilePath);
                                         context.Queue.Enqueue(sharedFilePath);
@@ -877,7 +887,7 @@ namespace AssetStudio
                 }
                 catch (Exception e)
                 {
-                    assetsFileListHash.TryRemove(reader.FileName, out _);
+                    assetsFileListHash.TryRemove(reader.FullPath, out _);
                     eventHandle.Set();
                     context.ReportLoadError($"Error while reading assets file {reader.FullPath}", e);
                     reader.Dispose();
@@ -891,7 +901,7 @@ namespace AssetStudio
             }
         }
 
-        private bool TryReserveExternalDependencySlot(LoadContext context, string sharedFileName, int currentFileExternalsCount)
+        private bool TryReserveExternalDependencySlot(LoadContext context, string dependencyKey, string sharedFileName, int currentFileExternalsCount)
         {
             if (!AutoLoadExternalDependencies)
             {
@@ -901,7 +911,7 @@ namespace AssetStudio
 
             lock (context.CascadePromptLock)
             {
-                if (context.ImportFilesHash.ContainsKey(sharedFileName))
+                if (context.ImportFilesHash.ContainsKey(dependencyKey))
                 {
                     return false;
                 }
@@ -940,7 +950,7 @@ namespace AssetStudio
                     }
                 }
 
-                if (!context.ImportFilesHash.TryAdd(sharedFileName, 0))
+                if (!context.ImportFilesHash.TryAdd(dependencyKey, 0))
                 {
                     return false;
                 }
@@ -2413,7 +2423,7 @@ namespace AssetStudio
                 stream.Dispose();
             }
 
-            assetsFileIndexCache.Clear();
+            InvalidateFileIndices();
             inferredUnityVersion = "";
             LastSkippedExternalDependencyCount = 0;
             if (resetSharedState)
@@ -2427,6 +2437,15 @@ namespace AssetStudio
         {
             Clear();
         }
+
+        private void InvalidateFileIndices()
+        {
+            assetsFileIndexCache.Clear();
+            FileListRevision = System.Threading.Interlocked.Increment(ref nextFileListRevision);
+        }
+
+        private static string GetFileLoadKey(SerializedFile file) =>
+            file.fullName == file.originalPath ? file.fullName : file.fileName;
 
         public void ClearLoadedFilesKeepIndex()
         {
@@ -2456,7 +2475,7 @@ namespace AssetStudio
                 foreach (var file in filesToRemove)
                 {
                     assetsFileList.Remove(file);
-                    assetsFileListHash.TryRemove(file.fileName, out _);
+                    assetsFileListHash.TryRemove(GetFileLoadKey(file), out _);
                 }
 
                 foreach (var eventHandle in assetsFileLoadEvents.Values)
@@ -2472,7 +2491,7 @@ namespace AssetStudio
                     stream.Dispose();
                 }
 
-                assetsFileIndexCache.Clear();
+                InvalidateFileIndices();
             }
 
             if (!keptAnyFile)
@@ -2531,6 +2550,7 @@ namespace AssetStudio
             {
                 context.ImportFiles.Add(file);
                 context.ImportFilesHash.TryAdd(Path.GetFileName(file), 0);
+                context.ImportFilesHash.TryAdd(Path.GetFullPath(file), 0);
                 context.Queue.Enqueue(file);
             }
 
@@ -2885,12 +2905,15 @@ namespace AssetStudio
                     }
 
                     assetsFileList.Remove(assetsFile);
-                    assetsFileListHash.TryRemove(assetsFile.fileName, out _);
-                    if (assetsFileLoadEvents.TryRemove(assetsFile.fileName, out var eventHandle))
+                    var loadKey = GetFileLoadKey(assetsFile);
+                    assetsFileListHash.TryRemove(loadKey, out _);
+                    if (assetsFileLoadEvents.TryRemove(loadKey, out var eventHandle))
                     {
                         eventHandle.Dispose();
                     }
                 }
+                if (readersToClose.Count > 0)
+                    InvalidateFileIndices();
             }
 
             foreach (var reader in readersToClose)

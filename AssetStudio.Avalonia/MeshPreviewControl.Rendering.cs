@@ -73,6 +73,7 @@ namespace AssetStudio.Avalonia
         public MaterialPbrTexturePayload? Occlusion { get; }
         public MaterialPbrTexturePayload? Emission { get; }
         public string MaterialSourceFileName { get; }
+        public string MaterialAssetId { get; init; } = string.Empty;
         public long MaterialPathId { get; }
     }
 
@@ -386,7 +387,8 @@ namespace AssetStudio.Avalonia
                 hasNormalTexture: hasNormalTex,
                 hasMaskTexture: hasMaskTex,
                 hasEmissionTexture: hasEmissionTex,
-                baseColorHasAlpha: baseHasAlpha);
+                baseColorHasAlpha: baseHasAlpha,
+                materialAssetId: payload.MaterialAssetId);
 
             var initialTextures = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(4);
             int texIdx = 0;

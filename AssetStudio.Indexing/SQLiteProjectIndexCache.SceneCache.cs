@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Text;
 using AssetStudio;
@@ -27,6 +28,7 @@ namespace AssetStudio.Indexing
         public bool IsColliderGeometry { get; init; }
         public string Name { get; init; } = string.Empty;
         public string MeshSourceFileName { get; init; } = string.Empty;
+        public string? MeshOriginalPath { get; init; }
         public long MeshPathId { get; init; }
         public int FirstSubMesh { get; init; }
         public int SubMeshCount { get; init; }
@@ -71,6 +73,7 @@ namespace AssetStudio.Indexing
         public string MaterialName { get; init; } = string.Empty;
         public string ShaderName { get; init; } = string.Empty;
         public string MaterialSourceFileName { get; init; } = string.Empty;
+        public string MaterialAssetId { get; init; } = string.Empty;
         public long MaterialPathId { get; init; }
         public ColliderKind? ColliderKind { get; init; }
         public System.Numerics.Matrix4x4 WorldMatrix { get; init; }
@@ -114,7 +117,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 9;
+        internal const int Scene3DLayoutCacheFormatVersion = 10;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -651,6 +654,11 @@ namespace AssetStudio.Indexing
             var materialNames = new List<string>();
             var shaderNameToIndex = new Dictionary<string, short>(StringComparer.Ordinal);
             var shaderNames = new List<string>();
+            var assetOrigins = snapshot.Items.Select(item => item.MaterialAssetId)
+                .Concat(snapshot.UniqueMeshes.Select(mesh => mesh.MeshOriginalPath ?? string.Empty))
+                .Distinct(StringComparer.Ordinal).ToArray();
+            var originIndices = assetOrigins.Select((value, index) => (value, index))
+                .ToDictionary(pair => pair.value, pair => pair.index, StringComparer.Ordinal);
 
             static short InternString(
                 string? value,
@@ -762,6 +770,10 @@ namespace AssetStudio.Indexing
                     bw.Write(shaderNames[i]);
                 }
 
+                bw.Write(assetOrigins.Length);
+                foreach (string origin in assetOrigins)
+                    bw.Write(origin);
+
                 bw.Write(snapshot.UniqueMeshes.Count);
                 for (int u = 0; u < snapshot.UniqueMeshes.Count; u++)
                 {
@@ -781,6 +793,7 @@ namespace AssetStudio.Indexing
                             ? um.MeshPathId
                             : (um.SourceMesh?.m_PathID ?? 0L);
                         bw.Write(InternFileName(mfName));
+                        bw.Write(originIndices[um.MeshOriginalPath ?? string.Empty]);
                         bw.Write(meshPathId);
                         bw.Write(um.FirstSubMesh);
                         bw.Write(um.SubMeshCount);
@@ -867,6 +880,7 @@ namespace AssetStudio.Indexing
                     bw.Write(InternMaterialName(item.MaterialName));
                     bw.Write(InternShaderName(item.ShaderName));
                     bw.Write(InternFileName(item.MaterialSourceFileName));
+                    bw.Write(originIndices[item.MaterialAssetId]);
                     bw.Write(item.MaterialPathId);
                     bw.Write(item.CastShadows);
                     bw.Write(item.ReceiveShadows);
@@ -1045,6 +1059,13 @@ namespace AssetStudio.Indexing
                 shaderNames[i] = br.ReadString();
             }
 
+            int originCount = br.ReadInt32();
+            if (originCount < 0 || originCount > ms.Length - ms.Position)
+                throw new InvalidDataException("Invalid scene asset origin table.");
+            var assetOrigins = new string[originCount];
+            for (int i = 0; i < originCount; i++)
+                assetOrigins[i] = br.ReadString();
+
             int uniqueCount = br.ReadInt32();
             if (uniqueCount < 0 || uniqueCount > 1_000_000)
             {
@@ -1062,6 +1083,7 @@ namespace AssetStudio.Indexing
                 if (kind == 0)
                 {
                     short sfIdx = br.ReadInt16();
+                    string meshOrigin = assetOrigins[br.ReadInt32()];
                     long meshPathId = br.ReadInt64();
                     int firstSub = br.ReadInt32();
                     int subCount = br.ReadInt32();
@@ -1071,6 +1093,7 @@ namespace AssetStudio.Indexing
                         IsColliderGeometry = false,
                         Name = name,
                         MeshSourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty,
+                        MeshOriginalPath = meshOrigin.Length == 0 ? null : meshOrigin,
                         MeshPathId = meshPathId,
                         FirstSubMesh = firstSub,
                         SubMeshCount = subCount,
@@ -1181,6 +1204,7 @@ namespace AssetStudio.Indexing
                 short matNameIdx = br.ReadInt16();
                 short shaderNameIdx = br.ReadInt16();
                 short matSfIdx = br.ReadInt16();
+                string materialAssetId = assetOrigins[br.ReadInt32()];
                 long matPathId = br.ReadInt64();
                 byte castShadows = br.ReadByte();
                 byte receiveShadows = br.ReadByte();
@@ -1221,6 +1245,7 @@ namespace AssetStudio.Indexing
                     MaterialName = (matNameIdx >= 0 && matNameIdx < materialNames.Length) ? materialNames[matNameIdx] : string.Empty,
                     ShaderName = (shaderNameIdx >= 0 && shaderNameIdx < shaderNames.Length) ? shaderNames[shaderNameIdx] : string.Empty,
                     MaterialSourceFileName = (matSfIdx >= 0 && matSfIdx < fileNames.Length) ? fileNames[matSfIdx] : string.Empty,
+                    MaterialAssetId = materialAssetId,
                     MaterialPathId = matPathId,
                     ColliderKind = colKind,
                     WorldMatrix = worldMatrix,

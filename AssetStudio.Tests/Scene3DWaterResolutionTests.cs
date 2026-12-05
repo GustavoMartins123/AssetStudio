@@ -344,7 +344,7 @@ public sealed class Scene3DWaterResolutionTests
     }
 
     [Fact]
-    public void SqliteScene3DLayoutCache_RebuildsLayoutsThatIncludedMeshesWithoutRenderers()
+    public void SqliteScene3DLayoutCache_PreservesAssetOriginsAndRejectsLayoutsWithoutThem()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"AssetStudio_layout_{Guid.NewGuid():N}");
         var cacheDir = Path.Combine(tempRoot, "cache");
@@ -360,6 +360,8 @@ public sealed class Scene3DWaterResolutionTests
             var signature = cache.GetFolderSignature(scan);
             Assert.True(cache.SaveIndexCache(projectDir, signature, scan, "6000.3.18f1", new List<AssetHandle>(), preserveSemanticRelations: false));
 
+            string meshPath = Path.Combine(projectDir, "meshes.bundle");
+            string materialId = AssetHandle.BuildUniqueID("CAB-water", Path.Combine(projectDir, "water.bundle"), 2201L);
             var snap = new Scene3DPreviewSnapshot
             {
                 SceneTitle = "WaterScene",
@@ -370,6 +372,7 @@ public sealed class Scene3DWaterResolutionTests
                         MeshIndex = 0,
                         Name = "WaterPlane",
                         MeshSourceFileName = "CAB-meshes",
+                        MeshOriginalPath = meshPath,
                         MeshPathId = 100L,
                         LocalMin = new System.Numerics.Vector3(-1f, 0f, -1f),
                         LocalMax = new System.Numerics.Vector3(1f, 0f, 1f)
@@ -386,6 +389,7 @@ public sealed class Scene3DWaterResolutionTests
                         MaterialName = "se_water_mat",
                         ShaderName = "Shader Graphs/URP_Water",
                         MaterialSourceFileName = "CAB-water",
+                        MaterialAssetId = materialId,
                         MaterialPathId = 2201L,
                         ShadingMode = Scene3DShadingMode.PbrApproximation,
                         WorldMatrix = System.Numerics.Matrix4x4.Identity,
@@ -406,6 +410,11 @@ public sealed class Scene3DWaterResolutionTests
             Assert.True(cache.SaveCachedScene3DLayout(projectDir, signature, sceneKey, snap));
             Assert.True(cache.TryLoadCachedScene3DLayout(projectDir, signature, sceneKey, out var loaded));
             Assert.NotNull(loaded);
+            Assert.Equal(meshPath, Assert.Single(loaded.UniqueMeshes).MeshOriginalPath);
+            Assert.Equal(materialId, Assert.Single(loaded.Items).MaterialAssetId);
+            var restored = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(loaded, default);
+            Assert.Equal(meshPath, Assert.Single(restored.UniqueMeshes).MeshOriginalPath);
+            Assert.Equal(materialId, Assert.Single(restored.Items).MaterialAssetId);
 
             using (var conn = cache.CreateReadConnection(projectDir))
             {
@@ -413,7 +422,7 @@ public sealed class Scene3DWaterResolutionTests
                 using var writeConn = new SqliteConnection(rwCsb.ToString());
                 writeConn.Open();
                 using var cmd = writeConn.CreateCommand();
-                cmd.CommandText = "UPDATE Scene3DLayoutCache SET FormatVersion = 8 WHERE SceneKey = @sceneKey;";
+                cmd.CommandText = "UPDATE Scene3DLayoutCache SET FormatVersion = 9 WHERE SceneKey = @sceneKey;";
                 cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
                 Assert.Equal(1, cmd.ExecuteNonQuery());
             }

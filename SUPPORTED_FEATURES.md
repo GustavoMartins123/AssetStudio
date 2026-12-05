@@ -4,8 +4,8 @@ This document gives a plain-language overview of what **AssetStudio** supports t
 
 **Where each feature is available:**
 
-- **v0.23.1**: in the latest published release (includes everything from `v0.23.0` plus the fixes and interactive 3D gizmos marked `v0.23.1` below).
-- **main**: changes added after `v0.23.1`. Build from source (see the [README](README.md#build)) or wait for the next release.
+- **v0.23.2** includes the features below. Changes since `v0.23.1` are listed in the [release notes](docs/release-notes/v0.23.2.md).
+- **main** marks changes added after `v0.23.2`. See the [source build instructions](README.md#build).
 
 For per-version evidence see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). For what each export format keeps and loses see [`docs/EXPORT_FORMATS.md`](docs/EXPORT_FORMATS.md). For the command-line tool see [`docs/CLI.md`](docs/CLI.md).
 
@@ -36,11 +36,12 @@ For per-version evidence see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). F
 ### Previews & Playback
 - **Images, Sprites & Fonts** (v0.20.0; mipmap selector & `Texture2DArray` preview in v0.20.1): Texture preview with red/green/blue/alpha channel toggles, mipmap level selector, cropped sprites, standard fonts, bitmap font atlases, and TextMeshPro font atlases.
 - **3D Models, Prefabs, Full Scenes, Avatars & Animations** (v0.20.0; memory-less full-scene 3D preview in v0.21.1; unified PBR renderer & interactive Scene 3D in v0.23.0; interactive X/Y/Z gizmos & preview fixes in v0.23.1): Unified OpenGL Cook-Torrance GGX PBR preview across single `Mesh`, multi-part `ModelGroup`, `Material`, `PrefabInstance`/`GameObject` hierarchies, skinned `Avatar`/`AnimationClip` models, and Full Scenes — featuring normal/mask/emission maps, double-sided/toon/URP/HDRP shading with mode badges, real scene light extraction, diagnostic display modes (`Lit PBR`, `Albedo Only`, `Wireframe` via GLES/ANGLE edge-line EBO & Desktop GL, `Normals`, `Shading Heatmap`), click-to-select 3D picking with direct `Edit Material...`, `Transform` (with interactive 3D Move/Rotate/Scale X/Y/Z viewport gizmos and World/Local toggle in `v0.23.1`), `Export...`, `Dump`, `Refs`, `Hierarchy`, `Mesh`, and `Material` actions, persistent 3D state when switching right-panel tabs, skeleton bones/X-ray overlay, and synchronized animation playback with frame scrubber.
+- **Scene 3D shaders, animation and edits** (v0.23.2). Preview supported compiled Built-in and URP materials with scene lighting, shadows and lightmaps. Play an `AnimationClip` on the selected object and its hierarchy. Keep multiple edits visible, undo or redo them, and send pending edits to the Batch Queue together.
 - **Interactive Live2D Preview** (v0.21.1): Real-time Live2D Cubism 3/4/5 preview inside the GUI with mouse gaze tracking, pan/zoom, and parameter/expression controls.
 - **2D Sprite Animations** (v0.20.0): Animated playback with frame scrubbing and pause/stop controls.
-- **Audio & Video** (v0.20.0; cross-platform native audio backends on main): Built-in audio and video playback with **Play / Pause / Stop**, loop toggle, volume slider, synchronized timers, and seeking, backed by native audio output on Windows (WinMM / OpenAL), Linux (OpenAL / PulseAudio & PipeWire / ALSA), and macOS (CoreAudio / OpenAL).
+- **Audio & Video**. Playback includes play, pause, stop, looping, volume and seeking. Windows uses WinMM or OpenAL. Version `v0.23.2` adds Linux output through OpenAL, PulseAudio (including PipeWire's PulseAudio interface) or ALSA, and macOS output through CoreAudio or OpenAL.
 - **Text & Embedded Media** (v0.20.0): Plain text viewing plus automatic detection and preview of common image, audio, video, and font files stored inside text assets.
-- **Shader & Material Preview** (v0.20.0; fallback mode badges in v0.20.1; cross-platform OpenGL compiled shader preview on main): Visual compiled shader preview for classic Built-in Unity shaders and effects via Direct3D 11 on Windows (`D3D11 Shader`) and OpenGL Core 4.1+ offscreen rendering with DXBC-to-GLSL transpilation on Linux and macOS (`OpenGL Shader`), with explicit indicators showing whether `D3D11 Shader`, `OpenGL Shader`, `PBR Approximation`, `Basic Fallback`, or `ShaderLab Text` mode is active.
+- **Shader & Material Preview**. Version `v0.23.2` adds compiled URP pass support, including Unity 6000.3 shader bindings. Direct3D 11 runs supported DXBC shaders on Windows. The OpenGL backend translates supported DXBC programs to GLSL on Linux and macOS. The Vulkan backend runs supported native SPIR-V programs.
 
 ### Exporting
 - **3D Models & Animations** (v0.20.0; bind-pose skeleton fallback for standalone skinned meshes in v0.23.1): Export to **glTF Binary (`.glb`, default)**, **glTF Separate (`.gltf`)**, **FBX (`.fbx`)**, **OBJ (`.obj`)**, and Unity `.anim` files, including direct export from the 3D preview, **Batch Export Animations**, and automatic bind-pose skeleton synthesis when exporting standalone skinned `Mesh` assets without a paired `SkinnedMeshRenderer` or `Avatar`.
@@ -60,7 +61,7 @@ For per-version evidence see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md). F
 
 ## Partial Support or Known Limits (Still Being Improved)
 
-- **Shader & Material Visual Preview**: Classic Built-in shaders render visually via Direct3D 11 on Windows (`D3D11 Shader`) and via DXBC-to-GLSL transpilation on OpenGL Core 4.1+ offscreen rendering on Linux and macOS (`OpenGL Shader`), while URP, HDRP, Shader Graph, and custom materials use a cross-platform OpenGL Cook-Torrance GGX PBR approximation with explicit mode indicators; hosts without a compatible native backend or heavily customized shaders fall back to PBR approximation, basic shading, or ShaderLab text view.
+- **Shader & Material Visual Preview**. Compiled rendering depends on the shader passes and bytecode included in the player build and the graphics backend available on the host. The preview reports which mode it uses. Coverage varies for HDRP, custom render pipelines and shaders that depend on runtime scripts or camera effects.
 - **Unity 7000.x & Tuanjie**: Unity `7000.0.0a22` and Tuanjie `1.0–1.11.2` (`2022.3.62t19`) are validated against committed real Editor fixtures (`v0.21.0–v0.21.1`), including Tuanjie ACL clip and Virtual Geometry cluster decoding (`v0.21.1`). Encrypted Tuanjie/UnityCN bundles still require a user-supplied key/adapter, and future Unity 7 alpha serialization changes may require updates.
 - **Nintendo Switch Textures**: Standard Tegra X1 block-linear formats (RGBA32, BGRA32, RGBA64/Half/Float, BC1–BC7, ASTC 4x4–12x12) and mip chains are deswizzled and validated; unknown/custom platform blobs fail cleanly with diagnostics instead of outputting corrupted images.
 - **Missing External Files**: When a model, texture, or scene depends on optional or missing bundles that are not in the folder, only the files actually on disk can be previewed or exported.

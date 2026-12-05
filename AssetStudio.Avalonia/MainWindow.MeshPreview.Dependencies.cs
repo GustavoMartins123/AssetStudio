@@ -185,19 +185,20 @@ public partial class MainWindow
                     continue;
                 }
 
-                var externalKey = $"{external.fileName}|{external.pathName}";
+                var sibling = currentFile.GetStandaloneExternalPath(external);
+                var externalKey = sibling ?? $"{external.fileName}|{external.pathName}";
                 if (!processedExternals.Add(externalKey))
                 {
                     continue;
                 }
 
-                if (TryGetLoadedExternalFile(external, out var loadedExternalFile))
+                if (TryGetLoadedExternalFile(external, sibling, out var loadedExternalFile))
                 {
                     pending.Enqueue(loadedExternalFile);
                     continue;
                 }
 
-                var sourcePath = ResolveIndexedExternalSourcePath(external);
+                var sourcePath = sibling ?? ResolveIndexedExternalSourcePath(external);
                 if (string.IsNullOrWhiteSpace(sourcePath))
                 {
                     continue;
@@ -207,8 +208,8 @@ public partial class MainWindow
                 {
                     RemovePendingFileFromProgressiveQueue(sourcePath);
                     assetsManager.LoadFilesForPreview(sourcePath);
-                    assetsManager.WaitForAssetsFileLoaded(external.fileName, 5000);
-                    if (TryGetLoadedExternalFile(external, out loadedExternalFile))
+                    assetsManager.WaitForAssetsFileLoaded(sibling ?? external.fileName, 5000);
+                    if (TryGetLoadedExternalFile(external, sibling, out loadedExternalFile))
                     {
                         pending.Enqueue(loadedExternalFile);
                     }
@@ -229,13 +230,16 @@ public partial class MainWindow
         }
     }
 
-    private bool TryGetLoadedExternalFile(FileIdentifier external, out SerializedFile sourceFile)
+    private bool TryGetLoadedExternalFile(FileIdentifier external, string? sibling, out SerializedFile sourceFile)
     {
         sourceFile = null!;
         if (external == null)
         {
             return false;
         }
+
+        if (sibling != null)
+            return assetsManager.TryFindSerializedFile(external.fileName, sibling, out sourceFile);
 
         if (!string.IsNullOrWhiteSpace(external.fileName)
             && ((assetsManager.TryFindSerializedFile(external.fileName, null, out sourceFile) && sourceFile != null)

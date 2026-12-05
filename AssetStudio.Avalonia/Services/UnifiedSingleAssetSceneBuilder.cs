@@ -161,7 +161,8 @@ public static class UnifiedSingleAssetSceneBuilder
         bool hasNormalTexture = false,
         bool hasMaskTexture = false,
         bool hasEmissionTexture = false,
-        bool baseColorHasAlpha = false)
+        bool baseColorHasAlpha = false,
+        string materialAssetId = "")
     {
         ArgumentNullException.ThrowIfNull(surface);
 
@@ -174,6 +175,7 @@ public static class UnifiedSingleAssetSceneBuilder
             materialName: materialName,
             materialSourceFileName: materialSourceFileName,
             materialPathId: materialPathId,
+            materialAssetId: materialAssetId,
             baseTexAssetId: hasBaseColorTexture ? MaterialSphereBaseTextureId : string.Empty,
             normalTexAssetId: hasNormalTexture ? MaterialSphereNormalTextureId : string.Empty,
             maskTexAssetId: hasMaskTexture ? MaterialSphereMaskTextureId : string.Empty,
@@ -249,6 +251,7 @@ public static class UnifiedSingleAssetSceneBuilder
             MaterialName = resolved.MaterialName,
             ShaderName = resolved.ShaderName,
             MaterialSourceFileName = resolved.MaterialSourceFileName,
+            MaterialAssetId = resolved.MaterialAssetId,
             MaterialPathId = resolved.MaterialPathId,
             WorldMatrix = Matrix4x4.Identity,
             WorldMin = boundsMin,
@@ -370,6 +373,7 @@ public static class UnifiedSingleAssetSceneBuilder
                         Name = subCount > 1 ? $"{partName} [SubMesh {s}]" : partName,
                         PreparedGeometry = payload,
                         MeshSourceFileName = meshSourceFile,
+                        MeshOriginalPath = mesh.assetsFile?.originalPath,
                         MeshPathId = mesh.m_PathID,
                         FirstSubMesh = firstSub,
                         SubMeshCount = sliceCount,
@@ -437,6 +441,7 @@ public static class UnifiedSingleAssetSceneBuilder
                     MaterialName = surface.MaterialName ?? string.Empty,
                     ShaderName = surface.ShaderName ?? string.Empty,
                     MaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty,
+                    MaterialAssetId = surface.MaterialAssetId,
                     MaterialPathId = surface.MaterialPathId,
                     MeshSourceFileName = uMesh.MeshSourceFileName,
                     MeshPathId = uMesh.MeshPathId,
@@ -732,6 +737,7 @@ public static class UnifiedSingleAssetSceneBuilder
                 MaterialName = surface.MaterialName,
                 ShaderName = surface.ShaderName,
                 MaterialSourceFileName = surface.MaterialSourceFileName,
+                MaterialAssetId = surface.MaterialAssetId,
                 MaterialPathId = surface.MaterialPathId,
                 WorldMatrix = Matrix4x4.Identity,
                 WorldMin = localMin,

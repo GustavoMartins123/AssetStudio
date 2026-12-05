@@ -47,7 +47,7 @@ public static class Scene3DStreamingSceneAssembler
             ? InitialMeshStreamBatchSize
             : (streamedSoFar < 48 ? RampMeshStreamBatchSize : DefaultMeshStreamBatchSize);
 
-    internal readonly record struct AssetRefKey(string FileName, long PathId)
+    internal readonly record struct AssetRefKey(string FileName, long PathId, string? OriginalPath = null)
     {
         public bool IsValid => !string.IsNullOrWhiteSpace(FileName) && PathId != 0;
     }
@@ -56,9 +56,11 @@ public static class Scene3DStreamingSceneAssembler
     {
         public static readonly AssetRefKeyComparer Instance = new();
         public bool Equals(AssetRefKey x, AssetRefKey y)
-            => x.PathId == y.PathId && string.Equals(x.FileName, y.FileName, StringComparison.OrdinalIgnoreCase);
+            => x.PathId == y.PathId && string.Equals(x.FileName, y.FileName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.OriginalPath, y.OriginalPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         public int GetHashCode(AssetRefKey obj)
-            => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FileName ?? string.Empty), obj.PathId);
+            => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FileName ?? string.Empty), obj.PathId,
+                (OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).GetHashCode(obj.OriginalPath ?? string.Empty));
     }
 
     private sealed class PendingRendererRecord
@@ -201,6 +203,8 @@ public static class Scene3DStreamingSceneAssembler
 
             var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(key.FileName);
             var effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName;
+            if (key.OriginalPath != null)
+                return new Scene3DAssetRef(effectiveFileName, key.PathId, AssetHandle.BuildUniqueID(effectiveFileName, key.OriginalPath, key.PathId));
             string uniqueId;
             if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(effectiveFileName, key.PathId, out _, out _, out var indexedUid, out var indexedOrigin)
                 && !string.IsNullOrWhiteSpace(indexedUid))
@@ -500,9 +504,9 @@ public static class Scene3DStreamingSceneAssembler
             }
 
             totalToStream++;
-            var diskPath = !string.IsNullOrWhiteSpace(um.MeshSourceFileName)
+            var diskPath = um.MeshOriginalPath ?? (!string.IsNullOrWhiteSpace(um.MeshSourceFileName)
                 ? resolveDiskPathByFileName(um.MeshSourceFileName)
-                : null;
+                : null);
             if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
             {
                 if (!byDiskPath.TryGetValue(diskPath, out var list))
@@ -653,7 +657,7 @@ public static class Scene3DStreamingSceneAssembler
             Mesh? mesh = um.SourceMesh;
             if (mesh == null
                 && !string.IsNullOrWhiteSpace(um.MeshSourceFileName)
-                && mainAssetsManager.TryFindSerializedFile(um.MeshSourceFileName, null, out var sf)
+                && mainAssetsManager.TryFindSerializedFile(um.MeshSourceFileName, um.MeshOriginalPath, out var sf)
                 && sf != null)
             {
                 if (sf.TryGetObject(um.MeshPathId, out var existingObj) && existingObj is Mesh existingMesh)
@@ -1006,7 +1010,7 @@ public static class Scene3DStreamingSceneAssembler
             foreach (var key in frontier)
             {
                 if (!attempted.Add(key)) continue;
-                var diskPath = resolveDiskPathByFileName(key.FileName);
+                var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
                 if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
                 {
                     if (!byDiskPath.TryGetValue(diskPath, out var list))
@@ -1065,7 +1069,7 @@ public static class Scene3DStreamingSceneAssembler
             for (int i = 0; i < noDiskKeys.Count; i++)
             {
                 var key = noDiskKeys[i];
-                if (mainAssetsManager.TryFindSerializedFile(key.FileName, null, out var sf) && sf != null)
+                if (mainAssetsManager.TryFindSerializedFile(key.FileName, key.OriginalPath, out var sf) && sf != null)
                 {
                     Material? mat = null;
                     if (sf.TryGetObject(key.PathId, out var existing) && existing is Material existingMat)
@@ -1113,7 +1117,7 @@ public static class Scene3DStreamingSceneAssembler
             var noDiskShaderKeys = new List<AssetRefKey>();
             foreach (var sk in shaderKeys)
             {
-                var diskPath = resolveDiskPathByFileName(sk.FileName);
+                var diskPath = sk.OriginalPath ?? resolveDiskPathByFileName(sk.FileName);
                 if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
                 {
                     if (!shadersByDisk.TryGetValue(diskPath, out var list))
@@ -1156,7 +1160,7 @@ public static class Scene3DStreamingSceneAssembler
             for (int i = 0; i < noDiskShaderKeys.Count; i++)
             {
                 var sk = noDiskShaderKeys[i];
-                if (mainAssetsManager.TryFindSerializedFile(sk.FileName, null, out var sf) && sf != null)
+                if (mainAssetsManager.TryFindSerializedFile(sk.FileName, sk.OriginalPath, out var sf) && sf != null)
                 {
                     Shader? shader = null;
                     if (sf.TryGetObject(sk.PathId, out var existing) && existing is Shader existingShader)
@@ -1190,7 +1194,6 @@ public static class Scene3DStreamingSceneAssembler
                     rootKey,
                     rawMaterials,
                     rawShaders,
-                    mainAssetsManager,
                     shouldPreserveMaterialTextureAlpha,
                     sqliteCache,
                     cacheFolder,
@@ -1389,7 +1392,6 @@ public static class Scene3DStreamingSceneAssembler
         AssetRefKey rootKey,
         Dictionary<AssetRefKey, RawMaterialData> rawMaterials,
         Dictionary<AssetRefKey, RawShaderData> rawShaders,
-        AssetsManager mainAssetsManager,
         Func<Material?, string?, bool> shouldPreserveMaterialTextureAlpha,
         SQLiteProjectIndexCache? sqliteCache,
         string? cacheFolder,
@@ -1448,14 +1450,6 @@ public static class Scene3DStreamingSceneAssembler
                     if (sh.HasTransparentTag) shaderHasTransparentTag = true;
                     if (sh.ForwardPassIsBlend) shaderForwardPassIsBlend = true;
                     if (sh.HasCullOff) shaderHasCullOff = true;
-                }
-                else if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(node.ShaderRef.FileName, node.ShaderRef.PathId, out _, out _, out var shUid, out _))
-                {
-                    var name = mainAssetsManager.ProjectIndex?.GetHandle(shUid)?.Name;
-                    if (!string.IsNullOrWhiteSpace(name))
-                    {
-                        resolvedShaderName = name.Trim();
-                    }
                 }
             }
 
@@ -1762,7 +1756,11 @@ public static class Scene3DStreamingSceneAssembler
         string normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(key.FileName);
         string effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName;
         string? lookupId = null;
-        if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(effectiveFileName, key.PathId, out _, out _, out var indexedUid, out var indexedOrigin))
+        if (key.OriginalPath != null)
+        {
+            lookupId = AssetHandle.BuildUniqueID(effectiveFileName, key.OriginalPath, key.PathId);
+        }
+        else if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(effectiveFileName, key.PathId, out _, out _, out var indexedUid, out var indexedOrigin))
         {
             lookupId = indexedUid;
             if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
@@ -2034,7 +2032,7 @@ public static class Scene3DStreamingSceneAssembler
 
         foreach (var key in meshKeys)
         {
-            var diskPath = resolveDiskPathByFileName(key.FileName);
+            var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
             if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
             {
                 if (!byDiskPath.TryGetValue(diskPath, out var list))
@@ -2144,7 +2142,7 @@ public static class Scene3DStreamingSceneAssembler
         for (int i = 0; i < noDiskKeys.Count; i++)
         {
             var key = noDiskKeys[i];
-            if (mainAssetsManager.TryFindSerializedFile(key.FileName, null, out var sf) && sf != null)
+            if (mainAssetsManager.TryFindSerializedFile(key.FileName, key.OriginalPath, out var sf) && sf != null)
             {
                 Mesh? mesh = null;
                 if (sf.TryGetObject(key.PathId, out var existing) && existing is Mesh existingMesh)
@@ -2333,7 +2331,13 @@ public static class Scene3DStreamingSceneAssembler
             string effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : matRef.FileName;
             string indexedMaterialName = string.Empty;
 
-            if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+            if (matRef.OriginalPath != null)
+            {
+                string id = AssetHandle.BuildUniqueID(effectiveFileName, matRef.OriginalPath, matRef.PathId);
+                if (mainAssetsManager.ProjectIndex.GetHandle(id) is { Type: ClassIDType.Material } material)
+                    indexedMaterialName = material.Name;
+            }
+            else if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
                 effectiveFileName,
                 matRef.PathId,
                 out _,
@@ -2409,6 +2413,7 @@ public static class Scene3DStreamingSceneAssembler
                         Name = string.IsNullOrWhiteSpace(meta.Name) ? $"Mesh_{uniqueIdx}" : meta.Name,
                         SourceMesh = null,
                         MeshSourceFileName = rec.MeshRef.FileName,
+                        MeshOriginalPath = rec.MeshRef.OriginalPath,
                         MeshPathId = rec.MeshRef.PathId,
                         FirstSubMesh = uniqueFirstSub,
                         SubMeshCount = uniqueSubCount,
@@ -2515,6 +2520,9 @@ public static class Scene3DStreamingSceneAssembler
                     MaterialName = effectiveMaterialName,
                     ShaderName = surface.ShaderName ?? string.Empty,
                     MaterialSourceFileName = effectiveMaterialSourceFileName,
+                    MaterialAssetId = unresolvedMatRef.OriginalPath != null
+                        ? AssetHandle.BuildUniqueID(unresolvedMatRef.FileName, unresolvedMatRef.OriginalPath, unresolvedMatRef.PathId)
+                        : surface.MaterialAssetId,
                     MaterialPathId = effectiveMaterialPathId,
                     MeshSourceFileName = uMesh.MeshSourceFileName,
                     MeshPathId = uMesh.MeshPathId,
@@ -2746,13 +2754,17 @@ public static class Scene3DStreamingSceneAssembler
         if (fileId == 0)
         {
             var normalizedOwner = AssetIndexArena.NormalizeSerializedFileName(ownerSf.fileName);
-            return new AssetRefKey(string.IsNullOrWhiteSpace(normalizedOwner) ? ownerSf.fileName : normalizedOwner, pathId);
+            return new AssetRefKey(string.IsNullOrWhiteSpace(normalizedOwner) ? ownerSf.fileName : normalizedOwner,
+                pathId, ownerSf.GetStandaloneSiblingPath(ownerSf.fileName));
         }
 
         if (fileId > 0 && ownerSf.m_Externals != null && fileId - 1 < ownerSf.m_Externals.Count)
         {
             var ext = ownerSf.m_Externals[fileId - 1];
             if (ext == null) return default;
+
+            if (ownerSf.GetStandaloneExternalPath(ext) is { } sibling)
+                return new AssetRefKey(Path.GetFileName(sibling), pathId, sibling);
 
             var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(ext.fileName);
             if (!string.IsNullOrWhiteSpace(normalizedFileName)
@@ -2790,9 +2802,13 @@ public static class Scene3DStreamingSceneAssembler
         AssetsManager mainAssetsManager)
     {
         if (ownerSf == null || pathId == 0) return string.Empty;
+        if (fileId == 0)
+            return AssetHandle.BuildUniqueID(ownerSf, pathId);
 
         var texRef = ResolvePPtrRef(ownerSf, fileId, pathId, mainAssetsManager, ClassIDType.UnknownType);
         if (!texRef.IsValid) return string.Empty;
+        if (texRef.OriginalPath != null)
+            return AssetHandle.BuildUniqueID(texRef.FileName, texRef.OriginalPath, pathId);
 
         var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(texRef.FileName);
         var effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : texRef.FileName;
