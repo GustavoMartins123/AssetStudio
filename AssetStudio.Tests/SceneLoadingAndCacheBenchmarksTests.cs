@@ -1579,12 +1579,15 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
         combined.m_Vertices = new float[4000 * 3];
         combined.m_Normals = new float[4000 * 3];
         combined.m_UV0 = new float[4000 * 2];
+        combined.m_UV1 = new float[4000 * 4];
         for (int v = 0; v < 4000; v++)
         {
             combined.m_Vertices[v * 3 + 0] = v * 0.1f;
             combined.m_Vertices[v * 3 + 1] = 0f;
             combined.m_Vertices[v * 3 + 2] = 0f;
             combined.m_Normals[v * 3 + 1] = 1f;
+            combined.m_UV1[v * 4] = v;
+            combined.m_UV1[v * 4 + 1] = -v;
         }
 
         // SubMesh 1 uses ONLY 4 vertices (3996..3999) out of 4,000!
@@ -1594,20 +1597,40 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
         combined.m_Vertices[(b + 2) * 3 + 0] = 2f; combined.m_Vertices[(b + 2) * 3 + 1] = 2f; combined.m_Vertices[(b + 2) * 3 + 2] = 0f;
         combined.m_Vertices[(b + 3) * 3 + 0] = 0f; combined.m_Vertices[(b + 3) * 3 + 1] = 2f; combined.m_Vertices[(b + 3) * 3 + 2] = 0f;
 
-        combined.m_Indices = [0u, 1u, 2u, (uint)(b + 0), (uint)(b + 1), (uint)(b + 2), (uint)(b + 0), (uint)(b + 2), (uint)(b + 3)];
+        // The slice has invalid normals, while the rest of the source mesh has authored normals.
+        Array.Clear(combined.m_Normals, b * 3, 4 * 3);
+        combined.m_UV0[(b - 1) * 2] = float.NaN;
+        combined.m_Indices = [0u, 1u, 2u, (uint)b, (uint)(b + 1), (uint)(b + 2), (uint)b, (uint)(b + 2), (uint)(b + 3),
+            (uint)(b - 1), (uint)b, (uint)(b + 1)];
         combined.m_SubMeshes =
         [
             new SubMesh { firstByte = 0, indexCount = 3, topology = GfxPrimitiveType.Triangles },
-            new SubMesh { firstByte = 6, indexCount = 6, topology = GfxPrimitiveType.Triangles }
+            new SubMesh { firstByte = 6, indexCount = 9, topology = GfxPrimitiveType.Triangles }
         ];
         typeof(Mesh).GetField("m_DataProcessed", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(combined, true);
 
-        var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(combined, firstSubMesh: 1, subMeshCount: 1);
+        _ = Scene3DMeshGeometryBuilder.BuildFromMesh(combined, firstSubMesh: 1, subMeshCount: 1);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(combined, 1, 1, null, null, false, out var sourceVertices);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < combined.m_VertexCount * sizeof(float),
+            $"Packing four vertices allocated {allocated:N0} bytes for a {combined.m_VertexCount:N0}-vertex source.");
         Assert.True(payload.IsValid);
         // Compacted from 4,000 vertices down to 4 vertices (1,000x memory savings)!
         Assert.Equal(4 * Scene3DMeshGeometryBuilder.VertexFloatStride, payload.InterleavedPosNormUv.Length);
-        Assert.Equal(6, payload.Indices.Length);
-        Assert.All(payload.Indices, idx => Assert.InRange(idx, 0, 3));
+        Assert.Equal(new[] { b, b + 2, b + 1, b + 3 }, sourceVertices);
+        Assert.Equal(new[] { 0, 1, 2, 0, 3, 1 }, payload.Indices);
+        for (int i = 0; i < sourceVertices!.Length; i++)
+        {
+            Assert.Equal((float)sourceVertices[i], payload.Uv1![2 * i]);
+            Assert.Equal((float)-sourceVertices[i], payload.Uv1[2 * i + 1]);
+            int normalOffset = i * Scene3DMeshGeometryBuilder.VertexFloatStride + 3;
+            float nx = payload.InterleavedPosNormUv[normalOffset];
+            float ny = payload.InterleavedPosNormUv[normalOffset + 1];
+            float nz = payload.InterleavedPosNormUv[normalOffset + 2];
+            Assert.True(float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz));
+            Assert.InRange(MathF.Abs(MathF.Sqrt(nx * nx + ny * ny + nz * nz) - 1f), 0f, 1e-4f);
+        }
         Assert.NotNull(payload.OccluderMesh);
         Assert.Equal(4, payload.OccluderMesh!.VertexCount);
         Assert.Equal(2, payload.OccluderMesh.TriangleCount);

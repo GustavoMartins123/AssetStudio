@@ -1557,6 +1557,53 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         Assert.Equal(Scene3DStreamingSceneAssembler.DefaultMeshStreamBatchSize, Scene3DStreamingSceneAssembler.ResolveAdaptiveMeshStreamBatchSize(48));
     }
 
+    [Fact]
+    public void StreamedMeshAndTextureBatches_WhenShaderViewDisabled_DoNotStageBytesOrLeakBackpressure()
+    {
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "map_000_kyoten",
+            UniqueMeshes =
+            [
+                new Scene3DUniqueMesh { MeshIndex = 0, MeshPathId = 1, MeshSourceFileName = "a.assets" }
+            ],
+            Items =
+            [
+                new Scene3DRenderItem { Index = 0, MeshIndex = 0, TextureIndex = 0, Name = "Floor", IsActive = true }
+            ]
+        };
+
+        var window = (MainWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
+        typeof(MainWindow).GetField("_scene3DStreamCacheLock", PrivateInstance)!.SetValue(window, new object());
+        typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.SetValue(
+            window,
+            Activator.CreateInstance(typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.FieldType));
+        var pendingFastMeshes = new Dictionary<int, Scene3DMeshGeometryPayload>();
+        typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshes", PrivateInstance)!.SetValue(window, pendingFastMeshes);
+        typeof(MainWindow).GetField("_scene3DShaderEnabledFlag", PrivateInstance)!.SetValue(window, false);
+
+        var largePayload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv = new float[8 * 1024 * 8],
+            Indices = [0, 1, 2],
+            OccluderMesh = new Scene3DOccluderMesh([0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f], [0, 1, 2])
+        };
+
+        for (int i = 0; i < 120; i++)
+        {
+            window.OnScene3DShaderStreamedMeshBatch(snapshot, [(i, largePayload)]);
+        }
+
+        window.OnScene3DShaderStreamedTextureBatch(snapshot, [(0, new byte[16], 2, 2, false)]);
+
+        Assert.Empty(pendingFastMeshes);
+        Assert.Equal(0L, (long)typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshBytes", PrivateInstance)!.GetValue(window)!);
+        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderHadStreamedMeshesForSnapshot", PrivateInstance)!.GetValue(window)!);
+        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderNeedsPostStreamMeshResync", PrivateInstance)!.GetValue(window)!);
+        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderHadStreamedTexturesForSnapshot", PrivateInstance)!.GetValue(window)!);
+        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderNeedsPostStreamTextureResync", PrivateInstance)!.GetValue(window)!);
+    }
+
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()
     {
         var verts = new[]

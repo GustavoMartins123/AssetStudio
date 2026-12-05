@@ -92,31 +92,40 @@ public static class Scene3DMeshGeometryBuilder
 
         int uvStride = mesh.Uv0Stride;
         bool hasInvalidUv0 = false;
+        int[]? indices = null;
+        if (subMeshCount > 0 && mesh.m_SubMeshes is { Length: > 1 })
+        {
+            // Static batches share a vertex buffer. Resolve the slice before packing its attributes.
+            indices = ExtractMeshSubMeshIndices(mesh, firstSubMesh, subMeshCount, vCount, uvStride != 0, uvStride);
+            if (indices.Length < 3)
+            {
+                return Scene3DMeshGeometryPayload.Empty;
+            }
+            if (indices.Length < (long)vCount * 3)
+            {
+                sourceVertexIndices = CompactSubMeshIndices(indices, vCount);
+            }
+        }
 
+        int packedVertexCount = sourceVertexIndices?.Length ?? vCount;
         float[]? uv1 = null;
+        int uv1Stride = 0;
         if (mesh.m_UV1 != null && mesh.m_VertexCount > 0 && mesh.m_UV1.Length % mesh.m_VertexCount == 0)
         {
-            int uv1Stride = mesh.m_UV1.Length / mesh.m_VertexCount;
+            uv1Stride = mesh.m_UV1.Length / mesh.m_VertexCount;
             if (uv1Stride is >= 2 and <= 4 && mesh.m_UV1.Length >= vCount * uv1Stride)
             {
-                uv1 = new float[vCount * 2];
-                for (int v = 0; v < vCount; v++)
-                {
-                    int u1o = v * uv1Stride;
-                    float u = mesh.m_UV1[u1o];
-                    float vv = mesh.m_UV1[u1o + 1];
-                    uv1[v * 2] = float.IsFinite(u) ? u : 0f;
-                    uv1[v * 2 + 1] = float.IsFinite(vv) ? vv : 0f;
-                }
+                uv1 = new float[packedVertexCount * 2];
             }
         }
 
         int validNormalCount = 0;
-        var verts = new float[vCount * VertexFloatStride];
-        for (int v = 0; v < vCount; v++)
+        var verts = new float[packedVertexCount * VertexFloatStride];
+        for (int v = 0; v < packedVertexCount; v++)
         {
+            int sourceIndex = sourceVertexIndices == null ? v : sourceVertexIndices[v];
             int o = v * VertexFloatStride;
-            int po = v * posStride;
+            int po = sourceIndex * posStride;
             float vx = sourceVertices[po + 0];
             float vy = sourceVertices[po + 1];
             float vz = sourceVertices[po + 2];
@@ -127,7 +136,7 @@ public static class Scene3DMeshGeometryBuilder
             verts[o + 2] = float.IsFinite(vz) ? vz : 0f;
             if (hasNormals)
             {
-                int no = v * normStride;
+                int no = sourceIndex * normStride;
                 float nx = sourceNormals![no + 0];
                 float ny = sourceNormals[no + 1];
                 float nz = sourceNormals[no + 2];
@@ -165,9 +174,9 @@ public static class Scene3DMeshGeometryBuilder
 
             if (uvStride != 0)
             {
-                if (mesh.HasFiniteUv0(v, uvStride))
+                if (mesh.HasFiniteUv0(sourceIndex, uvStride))
                 {
-                    int uo = v * uvStride;
+                    int uo = sourceIndex * uvStride;
                     verts[o + 6] = mesh.m_UV0![uo + 0];
                     verts[o + 7] = mesh.m_UV0[uo + 1];
                 }
@@ -176,37 +185,28 @@ public static class Scene3DMeshGeometryBuilder
                     hasInvalidUv0 = true;
                 }
             }
+            if (uv1 != null)
+            {
+                int u1o = sourceIndex * uv1Stride;
+                float u = mesh.m_UV1![u1o];
+                float vv = mesh.m_UV1[u1o + 1];
+                uv1[v * 2] = float.IsFinite(u) ? u : 0f;
+                uv1[v * 2 + 1] = float.IsFinite(vv) ? vv : 0f;
+            }
         }
 
-        int[] indices = ExtractMeshSubMeshIndices(mesh, firstSubMesh, subMeshCount, vCount, hasInvalidUv0, uvStride);
+        indices ??= ExtractMeshSubMeshIndices(mesh, firstSubMesh, subMeshCount, vCount, hasInvalidUv0, uvStride);
         if (indices.Length < 3)
         {
             return Scene3DMeshGeometryPayload.Empty;
         }
 
-        // Compact vertices when a static-batched submesh slice references only a small subset of a large shared vertex buffer!
-        // This dramatically cuts VRAM and CPU staging size for static-batched Unity levels.
-        if (subMeshCount > 0 && mesh.m_SubMeshes is { Length: > 1 } && indices.Length < vCount * 3)
-        {
-            sourceVertexIndices = CompactInterleavedSubMesh(ref verts, indices);
-            if (uv1 != null && sourceVertexIndices != null)
-            {
-                var compactUv1 = new float[sourceVertexIndices.Length * 2];
-                for (int i = 0; i < sourceVertexIndices.Length; i++)
-                {
-                    int src = sourceVertexIndices[i];
-                    compactUv1[i * 2] = uv1[src * 2];
-                    compactUv1[i * 2 + 1] = uv1[src * 2 + 1];
-                }
-                uv1 = compactUv1;
-            }
-        }
-
-        if ((!hasNormals || validNormalCount == 0) && indices.Length >= 3)
+        // Only normals copied into this submesh slice can be used for its winding and lighting.
+        if (validNormalCount == 0)
         {
             ComputeSmoothNormalsInPlace(verts, indices);
         }
-        else if (!deformedFrame && hasNormals && validNormalCount > 0 && indices.Length >= 3)
+        else if (!deformedFrame)
         {
             EnsureTriangleWindingMatchesVertexNormals(verts, indices);
         }
@@ -291,49 +291,41 @@ public static class Scene3DMeshGeometryBuilder
         };
     }
 
-    private static int[]? CompactInterleavedSubMesh(ref float[] verts, int[] indices)
+    private static int[]? CompactSubMeshIndices(int[] indices, int sourceVertexCount)
     {
-        int srcVertexCount = verts.Length / VertexFloatStride;
-        if (srcVertexCount <= 0)
+        int min = indices[0], max = indices[0];
+        foreach (int index in indices)
         {
-            return null;
+            min = Math.Min(min, index);
+            max = Math.Max(max, index);
         }
 
-        var remap = new int[srcVertexCount];
-        Array.Fill(remap, -1);
+        // Indices have already been validated. A static slice usually occupies a small contiguous range.
+        var remap = new int[max - min + 1];
         int usedCount = 0;
-        for (int i = 0; i < indices.Length; i++)
+        foreach (int index in indices)
         {
-            int srcIdx = indices[i];
-            if ((uint)srcIdx >= (uint)srcVertexCount) continue;
-            if (remap[srcIdx] < 0)
+            ref int slot = ref remap[index - min];
+            if (slot == 0)
             {
-                remap[srcIdx] = usedCount++;
+                slot = ++usedCount;
             }
         }
 
-        // Only compact when it actually saves meaningful memory (at least 25% reduction).
-        if (usedCount <= 0 || usedCount * 4 >= srcVertexCount * 3)
+        if ((long)usedCount * 4 >= (long)sourceVertexCount * 3)
         {
             return null;
         }
 
-        var compact = new float[usedCount * VertexFloatStride];
         var sourceVertices = new int[usedCount];
-        for (int s = 0; s < srcVertexCount; s++)
-        {
-            int dst = remap[s];
-            if (dst < 0) continue;
-            sourceVertices[dst] = s;
-            Array.Copy(verts, s * VertexFloatStride, compact, dst * VertexFloatStride, VertexFloatStride);
-        }
-
         for (int i = 0; i < indices.Length; i++)
         {
-            indices[i] = remap[indices[i]];
+            int source = indices[i];
+            int packed = remap[source - min] - 1;
+            indices[i] = packed;
+            sourceVertices[packed] = source;
         }
 
-        verts = compact;
         return sourceVertices;
     }
 

@@ -198,7 +198,9 @@ public partial class MainWindow
     private readonly Dictionary<int, Scene3DShaderMeshTier> _scene3DShaderMeshTiers = new();
     private readonly HashSet<int> _scene3DShaderDispatchedFastMeshIndices = new();
     private readonly ConcurrentDictionary<int, byte> _scene3DShaderFastUploadedMeshIndices = new();
-    private readonly SemaphoreSlim _scene3DShaderFastMeshConvertGate = new(2, 2);
+    private readonly SemaphoreSlim _scene3DShaderFastMeshConvertGate = new(
+        Math.Max(2, Math.Min(4, Environment.ProcessorCount)),
+        Math.Max(2, Math.Min(4, Environment.ProcessorCount)));
     private readonly Dictionary<int, Scene3DMeshGeometryPayload> _scene3DShaderDispatchedSessionMeshes = new();
     private readonly HashSet<int> _scene3DShaderUploadedSessionMeshKeys = new();
     private readonly Dictionary<int, Scene3DAnimatedMeshFrame> _scene3DShaderDispatchedAnimatedMeshes = new();
@@ -211,13 +213,13 @@ public partial class MainWindow
     private volatile Scene3DStreamTextureUsageMap? _scene3DShaderStreamUsageMap;
     private readonly ConcurrentDictionary<int, Scene3DFallbackTextureMetadata> _scene3DShaderFallbackTextureMeta = new();
     private readonly ConcurrentDictionary<int, Scene3DStagedFallbackTexture> _scene3DShaderStagedFallbackTextures = new();
+    private volatile bool _scene3DShaderEnabledFlag;
     private volatile bool _scene3DShaderHadStreamedTexturesForSnapshot;
     private volatile bool _scene3DShaderNeedsPostStreamTextureResync;
     private volatile bool _scene3DShaderHadStreamedMeshesForSnapshot;
     private volatile bool _scene3DShaderNeedsPostStreamMeshResync;
     private readonly Dictionary<int, Scene3DMeshGeometryPayload> _scene3DShaderPendingFastMeshes = new();
     private long _scene3DShaderPendingFastMeshBytes;
-    private long _scene3DShaderInFlightFastMeshBytes;
     private int _scene3DShaderFallbackTextureSeq;
 
     // Scene environment GPU state (lightmaps, reflection probes, skybox)
@@ -271,8 +273,10 @@ public partial class MainWindow
         }
 
         _scene3DShaderHooksAttached = true;
+        _scene3DShaderEnabledFlag = ViewModel.Scene3DPreview.IsShaderViewEnabled;
         ViewModel.Scene3DPreview.ShaderViewToggled += enabled =>
         {
+            _scene3DShaderEnabledFlag = enabled;
             if (enabled)
             {
                 StartScene3DShaderView();
@@ -345,10 +349,12 @@ public partial class MainWindow
         EnsureScene3DShaderGlHooksAttached();
         if (!ViewModel.Scene3DPreview.IsShaderViewAvailable || IsWindowClosingOrClosed)
         {
+            _scene3DShaderEnabledFlag = false;
             ViewModel.Scene3DPreview.IsShaderViewEnabled = false;
             return;
         }
 
+        _scene3DShaderEnabledFlag = ViewModel.Scene3DPreview.IsShaderViewEnabled;
         if (!ViewModel.Scene3DPreview.IsSceneModeActive)
         {
             return;
@@ -376,6 +382,7 @@ public partial class MainWindow
 
     private void StopScene3DShaderView(bool synchronousDispose = false)
     {
+        _scene3DShaderEnabledFlag = ViewModel.Scene3DPreview.IsShaderViewEnabled;
         _scene3DShaderGeneration++;
         _scene3DShaderTimer?.Stop();
 
@@ -453,7 +460,6 @@ public partial class MainWindow
         _scene3DShaderMeshTiers.Clear();
         _scene3DShaderDispatchedFastMeshIndices.Clear();
         _scene3DShaderFastUploadedMeshIndices.Clear();
-        Interlocked.Exchange(ref _scene3DShaderInFlightFastMeshBytes, 0);
         _scene3DShaderDispatchedSessionMeshes.Clear();
         _scene3DShaderUploadedSessionMeshKeys.Clear();
         _scene3DShaderDispatchedAnimatedMeshes.Clear();
@@ -622,7 +628,7 @@ public partial class MainWindow
         return _scene3DShaderDrawStateSnapshot;
     }
 
-    private void OnScene3DShaderStreamedTextureBatch(
+    internal void OnScene3DShaderStreamedTextureBatch(
         Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch)
     {
@@ -633,6 +639,11 @@ public partial class MainWindow
 
         var usageMap = EnsureStreamCacheBoundToSnapshot(snapshot);
         _scene3DShaderHadStreamedTexturesForSnapshot = true;
+        if (!_scene3DShaderEnabledFlag)
+        {
+            _scene3DShaderNeedsPostStreamTextureResync = true;
+            return;
+        }
 
         var validEntries = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(batch.Count);
         for (int i = 0; i < batch.Count; i++)
@@ -820,18 +831,7 @@ public partial class MainWindow
         }, prepToken);
     }
 
-    private long GetPendingScene3DShaderFastMeshUploadBytes()
-    {
-        long staged;
-        lock (_scene3DStreamCacheLock)
-        {
-            staged = _scene3DShaderPendingFastMeshBytes;
-        }
-
-        return Math.Max(0L, staged) + Math.Max(0L, Volatile.Read(ref _scene3DShaderInFlightFastMeshBytes));
-    }
-
-    private void OnScene3DShaderStreamedMeshBatch(
+    internal void OnScene3DShaderStreamedMeshBatch(
         Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch)
     {
@@ -842,37 +842,18 @@ public partial class MainWindow
 
         EnsureStreamCacheBoundToSnapshot(snapshot);
         _scene3DShaderHadStreamedMeshesForSnapshot = true;
-        var toUpload = new List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>(batch.Count);
-        bool anyUncachedByStageLimit = false;
-        lock (_scene3DStreamCacheLock)
+        if (!_scene3DShaderEnabledFlag)
         {
-            if (!ReferenceEquals(_scene3DShaderStreamUsageMap?.Snapshot, snapshot))
+            _scene3DShaderNeedsPostStreamMeshResync = true;
+            return;
+        }
+
+        var toUpload = new List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>(batch.Count);
+        for (int i = 0; i < batch.Count; i++)
+        {
+            var entry = batch[i];
+            if (entry.MeshIndex >= 0 && entry.Payload != null && entry.Payload.IsValid)
             {
-                return;
-            }
-
-            for (int i = 0; i < batch.Count; i++)
-            {
-                var entry = batch[i];
-                if (entry.MeshIndex < 0 || entry.Payload == null || !entry.Payload.IsValid)
-                {
-                    continue;
-                }
-
-                if (!_scene3DShaderPendingFastMeshes.ContainsKey(entry.MeshIndex))
-                {
-                    long bytes = entry.Payload.EstimatedCpuBytes;
-                    if (_scene3DShaderPendingFastMeshBytes + bytes <= Scene3DShaderMaxPendingFastMeshBytes)
-                    {
-                        _scene3DShaderPendingFastMeshes[entry.MeshIndex] = entry.Payload;
-                        _scene3DShaderPendingFastMeshBytes += bytes;
-                    }
-                    else
-                    {
-                        anyUncachedByStageLimit = true;
-                    }
-                }
-
                 toUpload.Add(entry);
             }
         }
@@ -881,6 +862,9 @@ public partial class MainWindow
         {
             return;
         }
+
+        bool workerReadyForSnapshot = _scene3DShaderWorker != null && ReferenceEquals(_scene3DShaderSnapshot, snapshot);
+        bool anyUncachedByStageLimit = !workerReadyForSnapshot && StagePendingFastMeshes(snapshot, toUpload);
 
         Dispatcher.UIThread.Post(() =>
         {
@@ -892,12 +876,17 @@ public partial class MainWindow
 
             if (!ViewModel.Scene3DPreview.IsShaderViewEnabled)
             {
+                _scene3DShaderEnabledFlag = false;
                 _scene3DShaderNeedsPostStreamMeshResync = true;
                 return;
             }
 
             if (_scene3DShaderWorker == null || !ReferenceEquals(snapshot, _scene3DShaderSnapshot))
             {
+                if (workerReadyForSnapshot)
+                {
+                    anyUncachedByStageLimit = StagePendingFastMeshes(snapshot, toUpload);
+                }
                 if (anyUncachedByStageLimit)
                 {
                     _scene3DShaderNeedsPostStreamMeshResync = true;
@@ -915,6 +904,42 @@ public partial class MainWindow
                 _scene3DShaderGeneration,
                 _scene3DShaderPrepCts?.Token ?? CancellationToken.None);
         }, DispatcherPriority.Render);
+    }
+
+    private bool StagePendingFastMeshes(
+        Scene3DPreviewSnapshot snapshot,
+        IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> entries)
+    {
+        bool anyUncachedByStageLimit = false;
+        lock (_scene3DStreamCacheLock)
+        {
+            if (!ReferenceEquals(_scene3DShaderStreamUsageMap?.Snapshot, snapshot))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                if (_scene3DShaderPendingFastMeshes.ContainsKey(entry.MeshIndex))
+                {
+                    continue;
+                }
+
+                long bytes = entry.Payload.EstimatedCpuBytes;
+                if (_scene3DShaderPendingFastMeshBytes + bytes <= Scene3DShaderMaxPendingFastMeshBytes)
+                {
+                    _scene3DShaderPendingFastMeshes[entry.MeshIndex] = entry.Payload;
+                    _scene3DShaderPendingFastMeshBytes += bytes;
+                }
+                else
+                {
+                    anyUncachedByStageLimit = true;
+                }
+            }
+        }
+
+        return anyUncachedByStageLimit;
     }
 
     internal static Scene3DStreamTextureUsageMap BuildStreamTextureUsageMap(Scene3DPreviewSnapshot snapshot)
@@ -1007,6 +1032,32 @@ public partial class MainWindow
         }
     }
 
+    private void RemovePendingFastMeshes(
+        Scene3DPreviewSnapshot? snapshot,
+        IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> entries)
+    {
+        if (snapshot == null || entries.Count == 0)
+        {
+            return;
+        }
+
+        lock (_scene3DStreamCacheLock)
+        {
+            if (!ReferenceEquals(_scene3DShaderStreamUsageMap?.Snapshot, snapshot) || _scene3DShaderPendingFastMeshes.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (_scene3DShaderPendingFastMeshes.Remove(entries[i].MeshIndex, out var removedPayload))
+                {
+                    _scene3DShaderPendingFastMeshBytes = Math.Max(0L, _scene3DShaderPendingFastMeshBytes - removedPayload.EstimatedCpuBytes);
+                }
+            }
+        }
+    }
+
     private List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> SnapshotPendingFastMeshes(Scene3DPreviewSnapshot snapshot)
     {
         lock (_scene3DStreamCacheLock)
@@ -1031,8 +1082,8 @@ public partial class MainWindow
         int generation,
         CancellationToken prepToken)
     {
+        var activeSnap = _scene3DShaderSnapshot;
         List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>? eligible = null;
-        long batchBytes = 0;
         for (int i = 0; i < batch.Count; i++)
         {
             var item = batch[i];
@@ -1041,18 +1092,13 @@ public partial class MainWindow
             {
                 eligible ??= new List<(int, Scene3DMeshGeometryPayload)>(batch.Count);
                 eligible.Add(item);
-                batchBytes += item.Payload.EstimatedCpuBytes;
             }
         }
 
         if (eligible == null || eligible.Count == 0)
         {
+            RemovePendingFastMeshes(activeSnap, batch);
             return;
-        }
-
-        if (batchBytes > 0)
-        {
-            Interlocked.Add(ref _scene3DShaderInFlightFastMeshBytes, batchBytes);
         }
 
         _ = Task.Run(async () =>
@@ -1113,17 +1159,11 @@ public partial class MainWindow
                     return applied;
                 }, prepToken).ConfigureAwait(false);
 
-                var activeSnap = _scene3DShaderSnapshot;
                 if (uploadedIndices.Count > 0)
                 {
                     for (int i = 0; i < uploadedIndices.Count; i++)
                     {
-                        int idx = uploadedIndices[i];
-                        _scene3DShaderFastUploadedMeshIndices[idx] = 0;
-                        if (activeSnap != null)
-                        {
-                            RemovePendingFastMesh(activeSnap, idx);
-                        }
+                        _scene3DShaderFastUploadedMeshIndices[uploadedIndices[i]] = 0;
                     }
                 }
             }
@@ -1135,14 +1175,7 @@ public partial class MainWindow
             }
             finally
             {
-                if (batchBytes > 0)
-                {
-                    long remaining = Interlocked.Add(ref _scene3DShaderInFlightFastMeshBytes, -batchBytes);
-                    if (remaining < 0)
-                    {
-                        Interlocked.Exchange(ref _scene3DShaderInFlightFastMeshBytes, 0);
-                    }
-                }
+                RemovePendingFastMeshes(activeSnap, eligible);
 
                 var capturedUploaded = uploadedIndices;
                 Dispatcher.UIThread.Post(() =>
@@ -1884,7 +1917,7 @@ public partial class MainWindow
                             OnScene3DShaderStreamedMeshBatch(snapshot, batch);
                         }
                     },
-                    getPendingUploadBytes: GetPendingScene3DShaderFastMeshUploadBytes,
+                    getPendingUploadBytes: null,
                     cancellationToken: prepToken,
                     meshIndexFilter: idx =>
                         !skipIndices.Contains(idx)

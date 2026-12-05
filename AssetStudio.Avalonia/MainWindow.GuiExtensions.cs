@@ -1107,7 +1107,7 @@ public partial class MainWindow
                             snapshot: snapshot,
                             resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
                             onMeshBatch: batch => GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch),
-                            getPendingUploadBytes: () => GLPreviewControl.GetPendingScene3DMeshUploadBytes() + GetPendingScene3DShaderFastMeshUploadBytes(),
+                            getPendingUploadBytes: GLPreviewControl.GetPendingScene3DMeshUploadBytes,
                             onProgress: (done, total) =>
                             {
                                 streamedMeshCount = done;
