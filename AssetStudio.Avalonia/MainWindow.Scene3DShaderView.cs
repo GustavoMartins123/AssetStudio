@@ -23,7 +23,7 @@ public partial class MainWindow
     private const int Scene3DShaderMaxLoggedWarningsPerSession = 12;
     private const long Scene3DShaderMaxPendingFastMeshBytes = 64L * 1024 * 1024;
 
-    private enum Scene3DShaderAssetState { Pending, Ready, Unsupported }
+    private enum Scene3DShaderAssetState { Pending, Ready, Unsupported, InvalidTexture }
     internal enum Scene3DShaderMeshTier { None, FastUploaded, FullReady, Unsupported }
 
     private sealed class Scene3DShaderDeviceInitializationException(string message, Exception innerException)
@@ -117,7 +117,7 @@ public partial class MainWindow
     private sealed class Scene3DShaderDrawStateSnapshot
     {
         public static readonly Scene3DShaderDrawStateSnapshot Empty = new(
-            new HashSet<int>(),
+            new Dictionary<int, Scene3DShaderAssetState>(),
             new HashSet<int>(),
             new HashSet<int>(),
             new HashSet<int>(),
@@ -128,7 +128,7 @@ public partial class MainWindow
             Array.Empty<Scene3DReflectionProbeBounds>());
 
         public Scene3DShaderDrawStateSnapshot(
-            HashSet<int> readyMaterials,
+            Dictionary<int, Scene3DShaderAssetState> materialStates,
             HashSet<int> animatedMaterials,
             HashSet<int> readyFallbackMaterials,
             HashSet<int> readyLiveOverrideMaterials,
@@ -138,7 +138,7 @@ public partial class MainWindow
             HashSet<int> validLightmaps,
             Scene3DReflectionProbeBounds[] reflectionProbes)
         {
-            ReadyMaterials = readyMaterials;
+            MaterialStates = materialStates;
             AnimatedMaterials = animatedMaterials;
             ReadyFallbackMaterials = readyFallbackMaterials;
             ReadyLiveOverrideMaterials = readyLiveOverrideMaterials;
@@ -147,9 +147,12 @@ public partial class MainWindow
             UploadedAnimatedMeshes = uploadedAnimatedMeshes;
             ValidLightmaps = validLightmaps;
             ReflectionProbes = reflectionProbes;
+            HasAnyRenderablePair = (materialStates.ContainsValue(Scene3DShaderAssetState.Ready)
+                || readyFallbackMaterials.Count > 0 || readyLiveOverrideMaterials.Count > 0)
+                && (readyMeshes.Count > 0 || uploadedSessionMeshes.Count > 0 || uploadedAnimatedMeshes.Count > 0);
         }
 
-        public HashSet<int> ReadyMaterials { get; }
+        public Dictionary<int, Scene3DShaderAssetState> MaterialStates { get; }
         public HashSet<int> AnimatedMaterials { get; }
         public HashSet<int> ReadyFallbackMaterials { get; }
         public HashSet<int> ReadyLiveOverrideMaterials { get; }
@@ -159,9 +162,7 @@ public partial class MainWindow
         public HashSet<int> ValidLightmaps { get; }
         public Scene3DReflectionProbeBounds[] ReflectionProbes { get; }
 
-        public bool HasAnyRenderablePair =>
-            (ReadyMaterials.Count > 0 || ReadyFallbackMaterials.Count > 0 || ReadyLiveOverrideMaterials.Count > 0)
-            && (ReadyMeshes.Count > 0 || UploadedSessionMeshes.Count > 0 || UploadedAnimatedMeshes.Count > 0);
+        public bool HasAnyRenderablePair { get; }
     }
 
     private readonly record struct Scene3DShaderRenderOutcome(
@@ -596,15 +597,6 @@ public partial class MainWindow
             return _scene3DShaderDrawStateSnapshot;
         }
 
-        var readyMaterials = new HashSet<int>();
-        foreach (var kvp in _scene3DShaderMaterialStates)
-        {
-            if (kvp.Value == Scene3DShaderAssetState.Ready)
-            {
-                readyMaterials.Add(kvp.Key);
-            }
-        }
-
         var readyMeshes = new HashSet<int>();
         foreach (var kvp in _scene3DShaderMeshTiers)
         {
@@ -615,7 +607,7 @@ public partial class MainWindow
         }
 
         _scene3DShaderDrawStateSnapshot = new Scene3DShaderDrawStateSnapshot(
-            readyMaterials,
+            new Dictionary<int, Scene3DShaderAssetState>(_scene3DShaderMaterialStates),
             new HashSet<int>(_scene3DShaderAnimatedMaterials),
             new HashSet<int>(_scene3DShaderReadyFallbackMaterials),
             new HashSet<int>(_scene3DShaderReadyLiveOverrideMaterials),
@@ -1578,8 +1570,13 @@ public partial class MainWindow
                 }
             }
             else if (TryGetScene3DShaderRealMaterialKey(item, out int realMatKey, out _, out _, out _)
-                && drawState.ReadyMaterials.Contains(realMatKey))
+                && drawState.MaterialStates.TryGetValue(realMatKey, out var state)
+                && state is Scene3DShaderAssetState.Ready or Scene3DShaderAssetState.InvalidTexture)
             {
+                if (state == Scene3DShaderAssetState.InvalidTexture)
+                {
+                    continue;
+                }
                 selectedMaterialKey = realMatKey;
                 isFallbackPbr = false;
             }
@@ -2608,7 +2605,7 @@ public partial class MainWindow
             return;
         }
 
-        bool anyReady = false;
+        bool needsRedraw = false;
         bool stateChanged = false;
         for (int i = 0; i < outcomes.Count; i++)
         {
@@ -2622,7 +2619,7 @@ public partial class MainWindow
             stateChanged = true;
             if (outcome.State == Scene3DShaderAssetState.Ready)
             {
-                anyReady = true;
+                needsRedraw = true;
                 if (outcome.IsAnimated)
                 {
                     _scene3DShaderAnimatedMaterials.Add(outcome.MaterialKey);
@@ -2643,6 +2640,7 @@ public partial class MainWindow
             }
             else
             {
+                needsRedraw |= outcome.State == Scene3DShaderAssetState.InvalidTexture;
                 _scene3DShaderAnimatedMaterials.Remove(outcome.MaterialKey);
                 _scene3DShaderMaterialsRequiringFullMesh.Remove(outcome.MaterialKey);
             }
@@ -2653,7 +2651,7 @@ public partial class MainWindow
             _scene3DShaderDrawStateDirty = true;
         }
 
-        if (anyReady)
+        if (needsRedraw)
         {
             _scene3DShaderAssetsChanged = true;
             UpdateScene3DShaderStatus(_scene3DShaderLastRenderedCount, force: false);
@@ -2874,7 +2872,10 @@ public partial class MainWindow
                                             $"mat:{work.MaterialKey}",
                                             ex.Message,
                                             $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
-                                        groupOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
+                                        var state = ex is Scene3DMaterialTextureException
+                                            ? Scene3DShaderAssetState.InvalidTexture
+                                            : Scene3DShaderAssetState.Unsupported;
+                                        groupOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
                                     }
 
                                     // Commit incrementally every 4 materials so real shaders show up immediately.

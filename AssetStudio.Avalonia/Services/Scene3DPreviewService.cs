@@ -2197,7 +2197,7 @@ public static class Scene3DSceneBuilder
             bool hasMultiComponents = components is { Length: > 1 };
             bool hasNonTransformSingleComponent = components is { Length: 1 }
                 && (go.m_Transform == null || components[0].m_PathID != go.m_Transform.m_PathID);
-            if (renderer == null && go.m_MeshFilter == null && !hasMultiComponents && !hasNonTransformSingleComponent)
+            if (renderer == null && !hasMultiComponents && !hasNonTransformSingleComponent)
             {
                 continue;
             }
@@ -2241,7 +2241,7 @@ public static class Scene3DSceneBuilder
                 }
             }
 
-            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null && probes == null)
+            if (renderer == null && colliders == null && lights == null && probes == null)
             {
                 continue;
             }
@@ -2478,61 +2478,6 @@ public static class Scene3DSceneBuilder
                         rendererCounted = true;
                     }
                 }
-            }
-            else if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh.TryGet(out var orphanMesh))
-            {
-                // MeshFilter without explicit Renderer (e.g. minimal test fixture)
-                var key = new UniqueMeshKey(orphanMesh, 0, 0);
-                if (!meshKeyToIndex.TryGetValue(key, out int uniqueIdx))
-                {
-                    orphanMesh.EnsureProcessed();
-                    if (orphanMesh.m_VertexCount <= 0 || orphanMesh.m_Vertices is not { Length: >= 3 })
-                    {
-                        goto CollectColliders;
-                    }
-                    ComputeLocalBoundsForSubMeshes(orphanMesh, 0, 0, out var localMin, out var localMax);
-                    uniqueIdx = uniqueMeshes.Count;
-                    uniqueMeshes.Add(new Scene3DUniqueMesh
-                    {
-                        MeshIndex = uniqueIdx,
-                        Name = orphanMesh.m_Name ?? $"Mesh_{uniqueIdx}",
-                        SourceMesh = orphanMesh,
-                        MeshSourceFileName = orphanMesh.assetsFile?.fileName ?? string.Empty,
-                        MeshPathId = orphanMesh.m_PathID,
-                        LocalMin = localMin,
-                        LocalMax = localMax
-                    });
-                    meshKeyToIndex[key] = uniqueIdx;
-                }
-
-                var uMesh = uniqueMeshes[uniqueIdx];
-                TransformAabb(uMesh.LocalMin, uMesh.LocalMax, world, out var wMin, out var wMax);
-                items.Add(new Scene3DRenderItem
-                {
-                    Index = items.Count,
-                    MeshIndex = uniqueIdx,
-                    Name = string.IsNullOrWhiteSpace(go.m_Name) ? (orphanMesh.m_Name ?? string.Empty) : go.m_Name,
-                    HierarchyPath = path,
-                    Layer = layer,
-                    LayerName = layerName,
-                    IsActive = effectiveActive,
-                    IsCollider = false,
-                    ShadingMode = Scene3DShadingMode.BasicFallback,
-                    MeshSourceFileName = uMesh.MeshSourceFileName,
-                    MeshPathId = uMesh.MeshPathId,
-                    SourceMesh = orphanMesh,
-                    WorldMatrix = world,
-                    WorldMin = wMin,
-                    WorldMax = wMax,
-                    Tint = effectiveActive
-                        ? new System.Numerics.Vector4(0.80f, 0.82f, 0.86f, 1.0f)
-                        : new System.Numerics.Vector4(0.55f, 0.60f, 0.72f, 0.45f),
-                    GameObjectPathId = go.m_PathID,
-                    SourceFileName = sourceFile
-                });
-                ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
-                layerCounts[layer]++;
-                rendererCount++;
             }
 
         CollectColliders:

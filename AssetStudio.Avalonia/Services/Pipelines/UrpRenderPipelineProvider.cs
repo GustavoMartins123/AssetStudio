@@ -640,6 +640,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         in PipelineUniformContext ctx,
         out NumericsVector4 value)
     {
+        if (name == "_AdditionalShadowParams")
+        {
+            // URP uses w = -1 for a light with no shadow atlas slice. Zero selects slice 0.
+            value = new NumericsVector4(0f, 0f, 0f, -1f);
+            return true;
+        }
+
         // URP array uniforms (UnityPerDraw, AdditionalLights, Forward+ ZBin/Tile CBuffer arrays, reflection probes).
         if (arraySize > 1)
         {
@@ -672,7 +679,6 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 case "_AdditionalLightsLayerMasks":
                     value = new NumericsVector4(AllLightLayerMaskFloat, 0, 0, 0);
                     return true;
-                case "_AdditionalLightsShadowParams":
                 case "_AdditionalLightsShadowOffset0":
                 case "_AdditionalLightsShadowOffset1":
                 case "_AdditionalLightsShadowFadeParams":

@@ -18,6 +18,8 @@ namespace AssetStudio.Avalonia.Services;
 
 public sealed record ShaderPreviewFrame(int Width, int Height, byte[] RgbaPixels);
 
+internal sealed class Scene3DMaterialTextureException(string message, Exception cause) : IOException(message, cause);
+
 public sealed record Scene3DShaderPrepareOptions(
     bool EnableShadows = true,
     bool EnableAdditionalLights = true,
@@ -1020,8 +1022,13 @@ internal static partial class ShaderPreviewService
                         texture = ReadTexture(asset, dimension, linearColorSpace: linearColorSpace, cache: cache);
                     }
                 }
+                catch (Exception ex) when (sceneCameraTextures && ex is IOException or InvalidDataException or NotSupportedException)
+                {
+                    throw new Scene3DMaterialTextureException(
+                        $"Material '{material.m_Name}', texture '{name}' (FileID {slot.m_Texture.m_FileID}, PathID {slot.m_Texture.m_PathID}): {ex.Message}", ex);
+                }
                 catch (Exception ex) when (ex is NotSupportedException or InvalidDataException
-                    && (sceneCameraTextures || pipelineProvider.AllowSoftUniformFallbacks || !IsPrimaryColorTexture(name)))
+                    && (pipelineProvider.AllowSoftUniformFallbacks || !IsPrimaryColorTexture(name)))
                 {
                     Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
                 }

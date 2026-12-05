@@ -2379,7 +2379,9 @@ namespace AssetStudio
             Clear(resetSharedState: true);
         }
 
-        internal void Clear(bool resetSharedState)
+        /// <param name="resetSharedState">Use false for a reader inside an active project.
+        /// Other readers can still hold handles from the process-wide asset origin table.</param>
+        public void Clear(bool resetSharedState)
         {
             if (resetSharedState)
             {

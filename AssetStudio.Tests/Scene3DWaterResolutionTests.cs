@@ -344,11 +344,9 @@ public sealed class Scene3DWaterResolutionTests
     }
 
     [Fact]
-    public void SqliteScene3DLayoutCache_FormatVersion6_RejectsStaleV5EntriesForRebuild()
+    public void SqliteScene3DLayoutCache_RebuildsLayoutsThatIncludedMeshesWithoutRenderers()
     {
-        Assert.Equal(8, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
-
-        var tempRoot = Path.Combine(Path.GetTempPath(), $"AssetStudio_layout_v6_{Guid.NewGuid():N}");
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"AssetStudio_layout_{Guid.NewGuid():N}");
         var cacheDir = Path.Combine(tempRoot, "cache");
         var projectDir = Path.Combine(tempRoot, "project");
         Directory.CreateDirectory(cacheDir);
@@ -364,7 +362,7 @@ public sealed class Scene3DWaterResolutionTests
 
             var snap = new Scene3DPreviewSnapshot
             {
-                SceneTitle = "WaterSceneV6",
+                SceneTitle = "WaterScene",
                 UniqueMeshes =
                 [
                     new Scene3DUniqueMesh
@@ -406,17 +404,16 @@ public sealed class Scene3DWaterResolutionTests
 
             const string sceneKey = "file:CAB-level2";
             Assert.True(cache.SaveCachedScene3DLayout(projectDir, signature, sceneKey, snap));
-            Assert.True(cache.TryLoadCachedScene3DLayout(projectDir, signature, sceneKey, out var v6Loaded));
-            Assert.NotNull(v6Loaded);
+            Assert.True(cache.TryLoadCachedScene3DLayout(projectDir, signature, sceneKey, out var loaded));
+            Assert.NotNull(loaded);
 
-            // Simulate a pre-fix v5 cached row -> MUST miss so scene rebuilds with fixed resolver!
             using (var conn = cache.CreateReadConnection(projectDir))
             {
                 var rwCsb = new SqliteConnectionStringBuilder(conn.ConnectionString) { Mode = SqliteOpenMode.ReadWrite };
                 using var writeConn = new SqliteConnection(rwCsb.ToString());
                 writeConn.Open();
                 using var cmd = writeConn.CreateCommand();
-                cmd.CommandText = "UPDATE Scene3DLayoutCache SET FormatVersion = 5 WHERE SceneKey = @sceneKey;";
+                cmd.CommandText = "UPDATE Scene3DLayoutCache SET FormatVersion = 8 WHERE SceneKey = @sceneKey;";
                 cmd.Parameters.AddWithValue("@sceneKey", sceneKey);
                 Assert.Equal(1, cmd.ExecuteNonQuery());
             }

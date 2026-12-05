@@ -791,7 +791,7 @@ public static class Scene3DStreamingSceneAssembler
             bool hasMultiComponents = components is { Length: > 1 };
             bool hasNonTransformSingleComponent = components is { Length: 1 }
                 && (go.m_Transform == null || components[0].m_PathID != go.m_Transform.m_PathID);
-            if (renderer == null && go.m_MeshFilter == null && !hasMultiComponents && !hasNonTransformSingleComponent)
+            if (renderer == null && !hasMultiComponents && !hasNonTransformSingleComponent)
             {
                 continue;
             }
@@ -834,7 +834,7 @@ public static class Scene3DStreamingSceneAssembler
                 }
             }
 
-            if (renderer == null && go.m_MeshFilter == null && colliders == null && lights == null && probes == null)
+            if (renderer == null && colliders == null && lights == null && probes == null)
             {
                 continue;
             }
@@ -919,26 +919,6 @@ public static class Scene3DStreamingSceneAssembler
                             SourceFileName = sourceFile
                         });
                     }
-                }
-            }
-            else if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh != null && !go.m_MeshFilter.m_Mesh.IsNull)
-            {
-                var meshRef = ResolvePPtrRef(go.m_MeshFilter.assetsFile, go.m_MeshFilter.m_Mesh.m_FileID, go.m_MeshFilter.m_Mesh.m_PathID, mainAssetsManager, ClassIDType.Mesh);
-                if (meshRef.IsValid)
-                {
-                    pendingRenderers.Add(new PendingRendererRecord
-                    {
-                        Name = go.m_Name ?? string.Empty,
-                        HierarchyPath = path,
-                        Layer = layer,
-                        EffectiveActive = effectiveActive,
-                        RendererEnabled = true,
-                        WorldMatrix = world,
-                        MeshRef = meshRef,
-                        MaterialRefs = Array.Empty<AssetRefKey>(),
-                        GameObjectPathId = go.m_PathID,
-                        SourceFileName = sourceFile
-                    });
                 }
             }
 

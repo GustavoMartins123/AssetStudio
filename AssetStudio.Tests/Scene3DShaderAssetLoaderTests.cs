@@ -19,6 +19,26 @@ public sealed class Scene3DShaderAssetLoaderTests
     private const string Fixture70000RelativePath = "7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture";
 
     [Fact]
+    public void ClosingAStreamingBundlePreservesTextureReferencesInOtherOpenReaders()
+    {
+        string path = UnityFixtureCorpus.File(Fixture60003RelativePath);
+        using var materialReader = Scene3DEphemeralBundleReader.Open(path);
+        Assert.NotNull(materialReader);
+        var file = materialReader.SerializedFiles.First(f => f.m_Objects.Any(o => o.classID == (int)ClassIDType.Texture2D));
+        var texture = file.m_Objects.First(o => o.classID == (int)ClassIDType.Texture2D);
+        var index = file.assetsManager.ProjectIndex;
+        index.AddRecord(file.fileName, file.originalPath, texture.m_PathID, "Albedo", ClassIDType.Texture2D, sourceFile: file);
+        Assert.NotNull(index.GetHandle(file, texture.m_PathID));
+
+        using (var streamingReader = Scene3DEphemeralBundleReader.Open(path, serializedFilesOnly: true))
+        {
+            Assert.NotNull(streamingReader);
+        }
+
+        Assert.Equal(texture.m_PathID, index.GetHandle(file, texture.m_PathID)?.PathID);
+    }
+
+    [Fact]
     public void MultiSerializedFileBundle_LoadsMaterialFromSecondSerializedFileAndSiblingFallback()
     {
         string tempDir = CreateTempDirectory("multi_sf");

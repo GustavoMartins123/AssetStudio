@@ -816,7 +816,19 @@ public sealed class Scene3DEnvironmentExtractionTests
         lms.m_Lightmaps = [new LightmapData { m_Lightmap = new PPtr<Texture2D>(0, 8601, sf), m_DirLightmap = new PPtr<Texture2D>(0, 8602, sf), m_ShadowMask = new PPtr<Texture2D>(0, 8603, sf) }];
         sf.AddObject(lms);
 
-        var roots = new[] { floorGo, shadowOnlyGo, sunLightGo, otherDirGo, spotGo, probeGo };
+        var filterOnly = CreateGoWithTransform(sf, ref nextId, "WaterTriggerMesh",
+            new AssetStudio.Vector3(0f, 0f, 0f), new AssetStudio.Quaternion(0f, 0f, 0f, 1f),
+            new AssetStudio.Vector3(1f, 1f, 1f), out var filterTransform);
+        var filter = (MeshFilter)RuntimeHelpers.GetUninitializedObject(typeof(MeshFilter));
+        filter.assetsFile = sf;
+        filter.m_PathID = nextId++;
+        filter.type = ClassIDType.MeshFilter;
+        filter.m_GameObject = new PPtr<GameObject>(0, filterOnly.m_PathID, sf);
+        filter.m_Mesh = new PPtr<Mesh>(0, cube.m_PathID, sf);
+        sf.AddObject(filter);
+        filterOnly.m_MeshFilter = filter;
+        filterOnly.m_Components = [new PPtr<Component>(0, filterTransform.m_PathID, sf), new PPtr<Component>(0, filter.m_PathID, sf)];
+        var roots = new[] { floorGo, shadowOnlyGo, sunLightGo, otherDirGo, spotGo, probeGo, filterOnly };
 
         // Test BOTH eager and streaming pipelines
         var eagerSnap = Scene3DSceneBuilder.BuildFromRootGameObjects(roots, "FullEnvEager");
@@ -827,6 +839,7 @@ public sealed class Scene3DEnvironmentExtractionTests
 
         foreach (var snap in new[] { eagerSnap, streamedSnap })
         {
+            Assert.DoesNotContain(snap.Items, i => i.GameObjectPathId == filterOnly.m_PathID);
             Assert.NotNull(snap.Environment);
             Assert.True(snap.Environment!.HasRenderSettings);
             Assert.True(snap.Environment.FogEnabled);
@@ -915,16 +928,14 @@ public sealed class Scene3DEnvironmentExtractionTests
     }
 
     [Fact]
-    public void SqliteScene3DLayoutCache_V8_RoundTripsEnvironmentLightmapsReflectionProbesExtendedLightsAndRendererFields()
+    public void SqliteScene3DLayoutCache_RoundTripsEnvironmentLightmapsReflectionProbesExtendedLightsAndRendererFields()
     {
-        Assert.Equal(8, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
-
         var sh = new float[27];
         for (int i = 0; i < 27; i++) sh[i] = (i + 1) * 0.03f;
 
         var original = new Scene3DPreviewSnapshot
         {
-            SceneTitle = "V8RoundTripScene",
+            SceneTitle = "RoundTripScene",
             UniqueMeshes =
             [
                 new Scene3DUniqueMesh

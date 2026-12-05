@@ -112,6 +112,28 @@ public sealed class UrpLitAndSceneLightingPipelineTests
         Assert.Contains(atlas.Pixels, static b => b < 200);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(256)]
+    public void UrpAdditionalLightsWithoutShadowSlices_BindNegativeSliceIndices(int lightCapacity)
+    {
+        var light = new ShaderPreviewLight(NVector3.UnitY, NVector3.One);
+        var context = CreateUniformContext(RenderPipelineKind.Urp, UrpRenderPipelineProvider.Instance, light);
+        var buffer = new ShaderPreviewBuffer("LightShadows", 7, lightCapacity * 16,
+            [new ShaderPreviewParameter("_AdditionalShadowParams", 0, 1, 4, false, lightCapacity, 0)]);
+
+        var bytes = ShaderPreviewService.BindConstants(
+            context.Scene, context.Draw, buffer, context.View, context.Projection, context.Eye, context.Size,
+            new HashSet<string>(), 0f, 0f, null, null, null, null, null);
+
+        var parameters = MemoryMarshal.Cast<byte, NVector4>(bytes);
+        Assert.Equal(lightCapacity, parameters.Length);
+        foreach (var entry in parameters)
+        {
+            Assert.Equal(new NVector4(0f, 0f, 0f, -1f), entry);
+        }
+    }
+
     [Fact]
     public void UrpSingleMaterialPreview_ResolvesProjectionParams_ForwardAndReversedZBufferParams_AndOcclusionChannel()
     {
@@ -1344,6 +1366,11 @@ public sealed class UrpLitAndSceneLightingPipelineTests
 
         var recoveredTexScene = ShaderPreviewService.PrepareFromReader(bumpReader, material: brokenMat);
         Assert.Equal([128, 128, 255, 255], recoveredTexScene.Textures["_BumpMap"].Pixels[..4]);
+
+        var error = Assert.Throws<Scene3DMaterialTextureException>(() =>
+            ShaderPreviewService.PrepareFromReader(bumpReader, material: brokenMat, sceneCameraTextures: true));
+        Assert.Contains("_BumpMap", error.Message);
+        Assert.Contains("5555", error.Message);
     }
 
     [Fact]

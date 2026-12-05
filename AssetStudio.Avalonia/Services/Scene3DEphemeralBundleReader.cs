@@ -313,7 +313,7 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
 
         try
         {
-            _localManager.Dispose();
+            _localManager.Clear(resetSharedState: false);
         }
         catch
         {
@@ -421,13 +421,13 @@ public static class Scene3DEphemeralBundleReader
 
                 default:
                     reader.Dispose();
-                    localManager.Dispose();
+                    localManager.Clear(resetSharedState: false);
                     return null;
             }
 
             if (serializedFiles.Count == 0)
             {
-                localManager.Dispose();
+                localManager.Clear(resetSharedState: false);
                 return null;
             }
 
@@ -436,7 +436,7 @@ public static class Scene3DEphemeralBundleReader
         catch (Exception ex)
         {
             Logger.Warning($"Ephemeral bundle open failed for '{Path.GetFileName(diskPath)}': {ex.Message}");
-            try { localManager.Dispose(); } catch { }
+            try { localManager.Clear(resetSharedState: false); } catch { }
             return null;
         }
     }
