@@ -434,6 +434,44 @@ namespace AssetStudio.Tests
         // =====================================================================
 
         [Fact]
+        public void UrpLocalVolume_ReadsStrippedBoxGeometryAndRejectsUnknownLayouts()
+        {
+            using var manager = new AssetsManager();
+            var file = CreateSyntheticSerializedFile(manager, "volume", "2022.3.40f1");
+            using var payload = new MemoryStream();
+            using (var writer = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true))
+            {
+                writer.Write(new byte[36]); // GameObject, material and layer overrides
+                writer.Write(new byte[] { 0, 0, 0, 0, 1, 0, 0, 0 }); // trigger, contacts and enabled
+                foreach (float value in new[] { 2f, 4f, 6f, -1f, 0.5f, 3f })
+                    writer.Write(value);
+            }
+            var collider = CreateRawObjectWithPayload(file, ClassIDType.BoxCollider, 1, payload.ToArray());
+            using var reader = collider.reader;
+            reader.serializedType = new SerializedType
+            {
+                classID = (int)ClassIDType.BoxCollider,
+                m_OldTypeHash = Convert.FromHexString("0730F39EF0F79864D19173DEABE1150B")
+            };
+
+            var fields = UrpCameraColorReader.ReadLocalColliderFields(reader, manager.TypeTreeStore);
+            Assert.Equal((byte)1, fields["m_Enabled"]);
+            Assert.Equal(new Vector3(2f, 4f, 6f), Vector("m_Size"));
+            Assert.Equal(new Vector3(-1f, 0.5f, 3f), Vector("m_Center"));
+            reader.byteSize--;
+            Assert.Throws<InvalidDataException>(() => UrpCameraColorReader.ReadLocalColliderFields(reader, manager.TypeTreeStore));
+            reader.byteSize++;
+            reader.serializedType.m_OldTypeHash = new byte[16];
+            Assert.Throws<InvalidDataException>(() => UrpCameraColorReader.ReadLocalColliderFields(reader, manager.TypeTreeStore));
+
+            Vector3 Vector(string name)
+            {
+                var vector = EffectPreviewAssets.Fields(fields, name);
+                return new(EffectPreviewAssets.Float(vector, "x"), EffectPreviewAssets.Float(vector, "y"), EffectPreviewAssets.Float(vector, "z"));
+            }
+        }
+
+        [Fact]
         public void ColliderMeshConverter_BoxSphereCapsuleAllDirectionsAndMeshCollider_ProduceValidGeometryAndObj()
         {
             var tempRoot = CreateTempDirectory("block4_colliders");
