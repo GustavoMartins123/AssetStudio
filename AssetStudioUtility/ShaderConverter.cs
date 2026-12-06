@@ -1673,6 +1673,27 @@ namespace AssetStudio
                                 sb.Append(assembly.Replace("\\", "\\\\").Replace("\"", "\\\""));
                                 break;
                             }
+                            if (MultiIrShaderExtractor.TryExtractDxContainer(m_ProgramCode, out var dxContainer, out var dxFormat, m_Version))
+                            {
+                                if (dxFormat == ShaderIrFormat.Dxil)
+                                {
+                                    sb.Append("// shader disassembly not supported on DXIL");
+                                    break;
+                                }
+                                if (dxFormat == ShaderIrFormat.Dxbc && OperatingSystem.IsWindows())
+                                {
+                                    try
+                                    {
+                                        var assembly = DxbcDisassembler.Disassemble(dxContainer);
+                                        sb.Append(assembly.Replace("\\", "\\\\").Replace("\"", "\\\""));
+                                        break;
+                                    }
+                                    catch (InvalidDataException)
+                                    {
+                                        // Fall through to standard DXBC comment if D3DDisassemble rejects malformed bytecode.
+                                    }
+                                }
+                            }
                             sb.Append("// shader disassembly not supported on DXBC");
                             break;
                         }

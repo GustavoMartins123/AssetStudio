@@ -607,6 +607,826 @@ namespace AssetStudio.Tests
             Assert.Equal(1, glbValidation.SkinCount);
         }
 
+        [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        public void RealUnityWindowsFixtures_AllTextureExportFormats_MatchTruthAndFormatHeaders(string fixtureRelativePath)
+        {
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+            using var manager = new AssetsManager();
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+
+            var textures = sf.Objects.OfType<Texture2D>().ToDictionary(t => t.m_Name, t => t, StringComparer.Ordinal);
+            var rgbaTex = textures["tex_rgba32"];
+            var dxt5Tex = textures["tex_dxt5"];
+            var mipsTex = textures["tex_mips"];
+
+            using var expectedTruth = ImageExtensions.DecodeBgraUnpremul(
+                File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern64.png")));
+            Assert.NotNull(expectedTruth);
+            Assert.Equal(64, expectedTruth!.Width);
+            Assert.Equal(64, expectedTruth.Height);
+
+            using var temp = new TempDirectory();
+
+            foreach (var (tex, isExactLosslessSource) in new[] { (rgbaTex, true), (dxt5Tex, false) })
+            {
+                string label = $"{fixtureRelativePath}/{tex.m_Name}";
+
+                // 1) PNG
+                using (var pngStream = tex.ConvertToStream(ImageFormat.Png, flip: true, unpackNormalMap: false))
+                {
+                    Assert.NotNull(pngStream);
+                    var pngBytes = pngStream!.ToArray();
+                    Assert.True(pngBytes.Length > 8 && pngBytes.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }),
+                        $"{label}: invalid PNG signature.");
+                    using var decoded = ImageExtensions.DecodeBgraUnpremul(pngBytes);
+                    AssertDecodedPatternBitmap(decoded, expectedTruth, isExactLosslessSource, allowLossyTolerance: false, label + " PNG");
+                }
+
+                // 2) TGA (32-bit uncompressed BGRA, top-left origin)
+                using (var tgaStream = tex.ConvertToStream(ImageFormat.Tga, flip: true, unpackNormalMap: false))
+                {
+                    Assert.NotNull(tgaStream);
+                    var tgaBytes = tgaStream!.ToArray();
+                    Assert.Equal(18 + 64 * 64 * 4, tgaBytes.Length);
+                    Assert.Equal(0, tgaBytes[0]); // ID length
+                    Assert.Equal(0, tgaBytes[1]); // Color map type
+                    Assert.Equal(2, tgaBytes[2]); // Uncompressed true-color
+                    Assert.Equal((ushort)64, BinaryPrimitives.ReadUInt16LittleEndian(tgaBytes.AsSpan(12, 2)));
+                    Assert.Equal((ushort)64, BinaryPrimitives.ReadUInt16LittleEndian(tgaBytes.AsSpan(14, 2)));
+                    Assert.Equal(32, tgaBytes[16]); // 32bpp
+                    Assert.Equal(0x28, tgaBytes[17]); // Top-left origin + 8 alpha bits
+                    using var decoded = ImageExtensions.CreateBgraUnpremulBitmap(tgaBytes.AsSpan(18), 64, 64, flipVertical: false);
+                    AssertDecodedPatternBitmap(decoded, expectedTruth, isExactLosslessSource, allowLossyTolerance: false, label + " TGA");
+                }
+
+                // 3) BMP (32-bit uncompressed BI_RGB BGRA, bottom-up)
+                using (var bmpStream = tex.ConvertToStream(ImageFormat.Bmp, flip: true, unpackNormalMap: false))
+                {
+                    Assert.NotNull(bmpStream);
+                    var bmpBytes = bmpStream!.ToArray();
+                    Assert.Equal(54 + 64 * 64 * 4, bmpBytes.Length);
+                    Assert.Equal((byte)'B', bmpBytes[0]);
+                    Assert.Equal((byte)'M', bmpBytes[1]);
+                    Assert.Equal((uint)bmpBytes.Length, BinaryPrimitives.ReadUInt32LittleEndian(bmpBytes.AsSpan(2, 4)));
+                    Assert.Equal(54u, BinaryPrimitives.ReadUInt32LittleEndian(bmpBytes.AsSpan(10, 4)));
+                    Assert.Equal(40u, BinaryPrimitives.ReadUInt32LittleEndian(bmpBytes.AsSpan(14, 4)));
+                    Assert.Equal(64, BinaryPrimitives.ReadInt32LittleEndian(bmpBytes.AsSpan(18, 4)));
+                    Assert.Equal(64, BinaryPrimitives.ReadInt32LittleEndian(bmpBytes.AsSpan(22, 4)));
+                    Assert.Equal((ushort)32, BinaryPrimitives.ReadUInt16LittleEndian(bmpBytes.AsSpan(28, 2)));
+                    Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(bmpBytes.AsSpan(30, 4)));
+                    using var decoded = ImageExtensions.CreateBgraUnpremulBitmap(bmpBytes.AsSpan(54), 64, 64, flipVertical: true);
+                    AssertDecodedPatternBitmap(decoded, expectedTruth, isExactLosslessSource, allowLossyTolerance: false, label + " BMP");
+                    using var skBmp = SKBitmap.Decode(bmpBytes);
+                    Assert.NotNull(skBmp);
+                    Assert.Equal(64, skBmp!.Width);
+                    Assert.Equal(64, skBmp.Height);
+                }
+
+                // 4) JPEG (lossy)
+                using (var jpgStream = tex.ConvertToStream(ImageFormat.Jpeg, flip: true, unpackNormalMap: false))
+                {
+                    Assert.NotNull(jpgStream);
+                    var jpgBytes = jpgStream!.ToArray();
+                    Assert.True(jpgBytes.Length > 4);
+                    Assert.Equal((byte)0xFF, jpgBytes[0]);
+                    Assert.Equal((byte)0xD8, jpgBytes[1]);
+                    Assert.Equal((byte)0xFF, jpgBytes[2]);
+                    Assert.Equal((byte)0xFF, jpgBytes[^2]);
+                    Assert.Equal((byte)0xD9, jpgBytes[^1]);
+                    using var decoded = ImageExtensions.DecodeBgraUnpremul(jpgBytes);
+                    AssertDecodedPatternBitmap(decoded, expectedTruth, isExactLosslessSource, allowLossyTolerance: true, label + " JPEG");
+                }
+
+                // 5) WebP (default lossy + lossless file export)
+                using (var webpStream = tex.ConvertToStream(ImageFormat.Webp, flip: true, unpackNormalMap: false))
+                {
+                    Assert.NotNull(webpStream);
+                    var webpBytes = webpStream!.ToArray();
+                    Assert.True(webpBytes.Length > 12);
+                    Assert.Equal("RIFF", Encoding.ASCII.GetString(webpBytes, 0, 4));
+                    Assert.Equal("WEBP", Encoding.ASCII.GetString(webpBytes, 8, 4));
+                    using var decoded = ImageExtensions.DecodeBgraUnpremul(webpBytes);
+                    AssertDecodedPatternBitmap(decoded, expectedTruth, isExactLosslessSource, allowLossyTolerance: true, label + " WebP-lossy");
+                }
+
+                var losslessWebpPath = Path.Combine(temp.Path, $"{tex.m_Name}_lossless.webp");
+                Assert.True(AssetExportHelper.ExportTextureToFile(tex, losslessWebpPath, ImageFormat.Webp, isKnownNormalMap: false, webpQuality: 100, webpLossless: true));
+                var losslessWebpBytes = File.ReadAllBytes(losslessWebpPath);
+                Assert.Equal("RIFF", Encoding.ASCII.GetString(losslessWebpBytes, 0, 4));
+                Assert.Equal("WEBP", Encoding.ASCII.GetString(losslessWebpBytes, 8, 4));
+                using (var decodedLosslessWebp = ImageExtensions.DecodeBgraUnpremul(losslessWebpBytes))
+                {
+                    AssertDecodedPatternBitmap(decodedLosslessWebp, expectedTruth, isExactLosslessSource, allowLossyTolerance: false, label + " WebP-lossless");
+                }
+
+                // 6) OpenEXR (HalfFloat + Float32 via HdrTextureExporter)
+                foreach (var exrFmt in new[] { ExrPixelFormat.HalfFloat, ExrPixelFormat.Float32 })
+                {
+                    var exrPath = Path.Combine(temp.Path, $"{tex.m_Name}_{exrFmt}.exr");
+                    var exrRes = HdrTextureExporter.ExportTextureToExr(tex, exrPath, exrFmt, flipVertical: true);
+                    Assert.True(exrRes.Success, $"{label} EXR ({exrFmt}) failed: {exrRes.ErrorMessage}");
+                    var exrBytes = File.ReadAllBytes(exrPath);
+                    Assert.Equal(HdrTextureExporter.ExrMagicNumber, BinaryPrimitives.ReadUInt32LittleEndian(exrBytes.AsSpan(0, 4)));
+                    Assert.Equal(HdrTextureExporter.ExrVersion2SinglePartScanline, BinaryPrimitives.ReadUInt32LittleEndian(exrBytes.AsSpan(4, 4)));
+                    using var exrMs = new MemoryStream(exrBytes);
+                    Assert.True(HdrTextureExporter.TryReadExrForValidation(exrMs, out int exrW, out int exrH, out var exrFloats),
+                        $"{label} EXR ({exrFmt}) failed OpenEXR header/scanline validation.");
+                    Assert.Equal(64, exrW);
+                    Assert.Equal(64, exrH);
+                    AssertFloatRgbaMatchesTruth(exrFloats, expectedTruth, isSrgb: tex.m_ColorSpace == 1, isExactLosslessSource,
+                        tolerance: exrFmt == ExrPixelFormat.Float32 ? 1e-4f : 2e-3f, label + $" EXR-{exrFmt}");
+                }
+
+                // 7) IEEE-754 Float32 TIFF via HdrTextureExporter
+                var tiffPath = Path.Combine(temp.Path, $"{tex.m_Name}.tif");
+                var tiffRes = HdrTextureExporter.ExportTextureToFloat32Tiff(tex, tiffPath, flipVertical: true);
+                Assert.True(tiffRes.Success, $"{label} TIFF failed: {tiffRes.ErrorMessage}");
+                var tiffFloats = ValidateAndReadFloat32Tiff(File.ReadAllBytes(tiffPath), expectedWidth: 64, expectedHeight: 64, label + " TIFF");
+                AssertFloatRgbaMatchesTruth(tiffFloats, expectedTruth, isSrgb: tex.m_ColorSpace == 1, isExactLosslessSource, tolerance: 1e-4f, label + " TIFF");
+            }
+
+            // 8) CLI --image-format coverage for tga, jpeg, bmp, webp on real bundle
+            foreach (var (cliFormat, expectedExt, expectedMagic) in new[]
+            {
+                ("tga", ".tga", (byte[]?)null),
+                ("jpeg", ".jpeg", new byte[] { 0xFF, 0xD8, 0xFF }),
+                ("bmp", ".bmp", new byte[] { (byte)'B', (byte)'M' }),
+                ("webp", ".webp", new byte[] { (byte)'R', (byte)'I', (byte)'F', (byte)'F' })
+            })
+            {
+                var cliOut = Path.Combine(temp.Path, $"cli_{cliFormat}");
+                using var stdout = new StringWriter();
+                using var stderr = new StringWriter();
+                int exit = CLI.CliRunner.Run(
+                    ["export", bundlePath, "--type", "Texture2D", "--filter", "tex_rgba32", "--image-format", cliFormat, "--output", cliOut, "--no-local-profiles", "--no-decompression-cache"],
+                    stdout,
+                    stderr);
+                Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI --image-format {cliFormat} failed ({exit}): {stderr}");
+                var exportedPath = Path.Combine(cliOut, "Texture2D", "tex_rgba32" + expectedExt);
+                Assert.True(File.Exists(exportedPath), $"{fixtureRelativePath}: missing CLI output {exportedPath}");
+                var bytes = File.ReadAllBytes(exportedPath);
+                Assert.True(bytes.Length > 64);
+                if (expectedMagic != null)
+                {
+                    Assert.True(bytes.AsSpan(0, expectedMagic.Length).SequenceEqual(expectedMagic),
+                        $"{fixtureRelativePath} CLI {cliFormat}: header mismatch.");
+                }
+                else
+                {
+                    Assert.Equal(18 + 64 * 64 * 4, bytes.Length);
+                    Assert.Equal((ushort)64, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(12, 2)));
+                }
+            }
+
+            // 9) Mipmap chain export on real mipmapped Texture2D (tex_mips)
+            var mipOut = Path.Combine(temp.Path, "mips");
+            var mipExport = TextureMipmapService.ExportMipChain(mipsTex, mipOut, ImageFormat.Png);
+            Assert.True(mipExport.TotalMipLevels > 1);
+            Assert.Equal(mipExport.TotalMipLevels, mipExport.ExportedMipLevels);
+            Assert.Equal(0, mipExport.SkippedMipLevels);
+            Assert.NotNull(mipExport.ManifestPath);
+            Assert.True(File.Exists(mipExport.ManifestPath));
+            using (var manifestDoc = JsonDocument.Parse(File.ReadAllText(mipExport.ManifestPath!, Encoding.UTF8)))
+            {
+                Assert.Equal(mipExport.TotalMipLevels, manifestDoc.RootElement.GetProperty("exportedMipCount").GetInt32());
+            }
+        }
+
+        [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        public void RealUnityWindowsFixtures_All3DModelExportFormats_GltfFbxAndStandaloneSkinnedMesh(string fixtureRelativePath)
+        {
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+            using var manager = new AssetsManager();
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+
+            var rootGo = Assert.Single(sf.Objects.OfType<GameObject>(), g => g.m_Name == "FixtureRoot");
+            var skinnedMesh = Assert.Single(sf.Objects.OfType<Mesh>(), m => m.m_Name == "fixture_skinned");
+            var animClip = Assert.Single(sf.Objects.OfType<AnimationClip>(), a => a.m_Name == "fixture_move");
+
+            using var temp = new TempDirectory();
+
+            // 1) Non-binary glTF (.gltf + .bin + external textures) via ModelExporter
+            var gltfDir = Path.Combine(temp.Path, "gltf_direct");
+            Directory.CreateDirectory(gltfDir);
+            var gltfPath = Path.Combine(gltfDir, "FixtureRoot.gltf");
+            var modelConverter = new ModelConverter(rootGo, ImageFormat.Png, new[] { animClip });
+            ModelExporter.ExportGltf(gltfPath, modelConverter, binary: false, skins: true, animation: true, blendShape: true);
+
+            var gltfValidation = Gltf2StructuralValidator.ValidateGltfFile(gltfPath);
+            Assert.True(gltfValidation.IsValid, $"{fixtureRelativePath} glTF invalid: {string.Join(Environment.NewLine, gltfValidation.Errors)}");
+            Assert.Equal(2, gltfValidation.MeshCount);
+            Assert.Equal(1, gltfValidation.SkinCount);
+            Assert.True(gltfValidation.NodeCount >= 4);
+            Assert.True(gltfValidation.MaterialCount >= 2);
+            Assert.True(gltfValidation.TextureCount >= 1);
+            Assert.True(gltfValidation.AccessorCount > 0);
+            Assert.True(gltfValidation.AnimationCount >= 1);
+
+            using (var gltfJson = JsonDocument.Parse(File.ReadAllText(gltfPath, Encoding.UTF8)))
+            {
+                var buffers = gltfJson.RootElement.GetProperty("buffers");
+                Assert.True(buffers.GetArrayLength() >= 1);
+                var binUri = buffers[0].GetProperty("uri").GetString();
+                Assert.False(string.IsNullOrWhiteSpace(binUri));
+                Assert.True(File.Exists(Path.Combine(gltfDir, Uri.UnescapeDataString(binUri!))), $"{fixtureRelativePath}: missing glTF external buffer '{binUri}'.");
+
+                var images = gltfJson.RootElement.GetProperty("images");
+                Assert.True(images.GetArrayLength() >= 1);
+                foreach (var img in images.EnumerateArray())
+                {
+                    var imgUri = img.GetProperty("uri").GetString();
+                    Assert.False(string.IsNullOrWhiteSpace(imgUri));
+                    var imgPath = Path.Combine(gltfDir, Uri.UnescapeDataString(imgUri!));
+                    Assert.True(File.Exists(imgPath), $"{fixtureRelativePath}: missing glTF external texture '{imgUri}'.");
+                    using var bmp = SKBitmap.Decode(File.ReadAllBytes(imgPath));
+                    Assert.NotNull(bmp);
+                    Assert.Equal(64, bmp!.Width);
+                    Assert.Equal(64, bmp.Height);
+                }
+            }
+
+            // 2) CLI non-binary glTF: export --type Animator --model-format gltf
+            var cliGltfOut = Path.Combine(temp.Path, "cli_gltf");
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int exit = CLI.CliRunner.Run(
+                    ["export", bundlePath, "--type", "Animator", "--model-format", "gltf", "--output", cliGltfOut, "--no-local-profiles", "--no-decompression-cache"],
+                    stdout,
+                    stderr);
+                Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI glTF export failed ({exit}): {stderr}");
+            }
+            var cliGltfPath = Path.Combine(cliGltfOut, "Animator", "FixtureRoot.gltf");
+            Assert.True(File.Exists(cliGltfPath), $"{fixtureRelativePath}: missing CLI Animator/FixtureRoot.gltf");
+            var cliGltfValidation = Gltf2StructuralValidator.ValidateGltfFile(cliGltfPath);
+            Assert.True(cliGltfValidation.IsValid, $"{fixtureRelativePath} CLI glTF invalid: {string.Join(Environment.NewLine, cliGltfValidation.Errors)}");
+            Assert.Equal(2, cliGltfValidation.MeshCount);
+            Assert.Equal(1, cliGltfValidation.SkinCount);
+
+            // 3) Binary FBX via ModelExporter (rigged prefab + meshes + skin + blendshape + materials + animation)
+            var fbxDir = Path.Combine(temp.Path, "fbx_direct");
+            Directory.CreateDirectory(fbxDir);
+            var fbxPath = Path.Combine(fbxDir, "FixtureRoot.fbx");
+            ModelExporter.ExportFbx(
+                fbxPath,
+                modelConverter,
+                skins: true,
+                animation: true,
+                blendShape: true,
+                castToBone: false,
+                boneSize: 10f,
+                scaleFactor: 1f,
+                versionIndex: 4,
+                isAscii: false,
+                combineMeshes: false,
+                writeExportReport: true);
+
+            var directFbx = ParseBinaryFbxStrict(fbxPath, fixtureRelativePath + " direct FBX");
+            Assert.Equal(7400, directFbx.Version);
+            Assert.Equal(0, directFbx.ObjectsWithDoubleColonCount);
+            Assert.True(directFbx.HasTakesNode);
+            Assert.True(directFbx.DefinitionCounts.GetValueOrDefault("Geometry") >= 3); // 2 meshes + 1 blendshape target
+            Assert.True(directFbx.DefinitionCounts.GetValueOrDefault("Material") >= 2);
+            Assert.True(directFbx.DefinitionCounts.GetValueOrDefault("Deformer") >= 4); // Skin + 2 Clusters + BlendShape + Channel
+            Assert.True(directFbx.DefinitionCounts.GetValueOrDefault("AnimationStack") >= 1);
+            Assert.Contains("FixtureRoot\0\u0001Model", directFbx.ObjectNames);
+            Assert.Contains("child\0\u0001Model", directFbx.ObjectNames);
+            Assert.Contains("bone0\0\u0001Model", directFbx.ObjectNames);
+            Assert.Contains("bone1\0\u0001Model", directFbx.ObjectNames);
+            Assert.Contains("fixture_mat\0\u0001Material", directFbx.ObjectNames);
+            Assert.Contains("fixture_standard\0\u0001Material", directFbx.ObjectNames);
+            Assert.Contains("fixture_move\0\u0001AnimStack", directFbx.ObjectNames);
+            Assert.Contains("Total1", directFbx.ClusterModes);
+            Assert.True(directFbx.ClusterIndices.Count >= 2);
+            Assert.All(directFbx.ClusterIndices, idx => Assert.NotEmpty(idx));
+            Assert.NotEmpty(directFbx.ShapeVertices);
+
+            var fbxReportPath = Path.Combine(fbxDir, "FixtureRoot.fbx-export-report.txt");
+            Assert.True(File.Exists(fbxReportPath));
+            var fbxReport = File.ReadAllText(fbxReportPath, Encoding.UTF8);
+            Assert.Contains("Exported skins: 1", fbxReport, StringComparison.Ordinal);
+            Assert.Contains("Active FBX skin clusters: 2", fbxReport, StringComparison.Ordinal);
+
+            // 4) CLI binary FBX: export --type Animator --model-format fbx
+            var cliFbxOut = Path.Combine(temp.Path, "cli_fbx");
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int exit = CLI.CliRunner.Run(
+                    ["export", bundlePath, "--type", "Animator", "--model-format", "fbx", "--output", cliFbxOut, "--no-local-profiles", "--no-decompression-cache"],
+                    stdout,
+                    stderr);
+                Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI FBX export failed ({exit}): {stderr}");
+            }
+            var cliFbxPath = Path.Combine(cliFbxOut, "Animator", "FixtureRoot.fbx");
+            Assert.True(File.Exists(cliFbxPath), $"{fixtureRelativePath}: missing CLI Animator/FixtureRoot.fbx");
+            var cliFbx = ParseBinaryFbxStrict(cliFbxPath, fixtureRelativePath + " CLI FBX");
+            Assert.Equal(0, cliFbx.ObjectsWithDoubleColonCount);
+            Assert.True(cliFbx.DefinitionCounts.GetValueOrDefault("Geometry") >= 3);
+            Assert.True(cliFbx.DefinitionCounts.GetValueOrDefault("Material") >= 2);
+            Assert.True(cliFbx.DefinitionCounts.GetValueOrDefault("Deformer") >= 4);
+            Assert.Contains("FixtureRoot\0\u0001Model", cliFbx.ObjectNames);
+            Assert.Contains("fixture_mat\0\u0001Material", cliFbx.ObjectNames);
+            Assert.Contains("Total1", cliFbx.ClusterModes);
+            Assert.NotEmpty(cliFbx.ShapeVertices);
+
+            // 5) Standalone skinned Mesh FBX + GLB export (automatic bind-pose skeleton synthesis)
+            var standaloneConverter = ModelConverter.CreateFromModelGroup(
+                "fixture_skinned",
+                rootGameObject: null,
+                new[] { skinnedMesh },
+                renderers: null,
+                avatar: null,
+                animationClips: null,
+                imageFormat: ImageFormat.Png);
+            Assert.Single(standaloneConverter.MeshList);
+            Assert.NotNull(standaloneConverter.MeshList[0].BoneList);
+            Assert.Equal(2, standaloneConverter.MeshList[0].BoneList!.Count);
+            Assert.NotNull(standaloneConverter.RootFrame.FindChild("BindPoseSkeleton", recursive: false));
+
+            var standaloneFbxPath = Path.Combine(temp.Path, "fixture_skinned_standalone.fbx");
+            ModelExporter.ExportFbx(
+                standaloneFbxPath,
+                standaloneConverter,
+                skins: true,
+                animation: false,
+                blendShape: true,
+                castToBone: false,
+                boneSize: 10f,
+                scaleFactor: 1f,
+                versionIndex: 4,
+                isAscii: false,
+                writeExportReport: true);
+            var standaloneFbx = ParseBinaryFbxStrict(standaloneFbxPath, fixtureRelativePath + " standalone skinned FBX");
+            Assert.Contains("BindPoseSkeleton\0\u0001Model", standaloneFbx.ObjectNames);
+            Assert.True(standaloneFbx.DefinitionCounts.GetValueOrDefault("Geometry") >= 2); // mesh + raise blendshape
+            Assert.True(standaloneFbx.DefinitionCounts.GetValueOrDefault("Deformer") >= 4);
+            Assert.Contains("Total1", standaloneFbx.ClusterModes);
+            Assert.NotEmpty(standaloneFbx.ShapeVertices);
+
+            var standaloneGlbPath = Path.Combine(temp.Path, "fixture_skinned_standalone.glb");
+            ModelExporter.ExportGltf(standaloneGlbPath, standaloneConverter, binary: true, skins: true, animation: false, blendShape: true);
+            var standaloneGlbValidation = Gltf2StructuralValidator.ValidateGlbFile(standaloneGlbPath);
+            Assert.True(standaloneGlbValidation.IsValid, $"{fixtureRelativePath} standalone skinned GLB invalid: {string.Join(Environment.NewLine, standaloneGlbValidation.Errors)}");
+            Assert.Equal(1, standaloneGlbValidation.MeshCount);
+            Assert.Equal(1, standaloneGlbValidation.SkinCount);
+        }
+
+        [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        public void RealUnityWindowsFixtures_UnityPrefabAndUnityPackageExport_ValidUstarAndYaml(string fixtureRelativePath)
+        {
+            using var manager = new AssetsManager();
+            manager.LoadFiles(UnityFixtureCorpus.File(fixtureRelativePath));
+            var sf = Assert.Single(manager.assetsFileList);
+
+            var rootGo = Assert.Single(sf.Objects.OfType<GameObject>(), g => g.m_Name == "FixtureRoot");
+            using var temp = new TempDirectory();
+
+            var prefabStageDir = Path.Combine(temp.Path, "prefab_project");
+            var pkgPath = Path.Combine(temp.Path, "FixtureRoot.unitypackage");
+            var exporter = new UnityProjectExporterService();
+            var prefabResult = exporter.ExportPrefabToUnityProject(
+                rootGo,
+                new UnityProjectExportOptions
+                {
+                    OutputDirectory = prefabStageDir,
+                    SceneName = "FixtureRoot",
+                    UnityVersion = sf.unityVersion,
+                    IncludeInactive = true,
+                    AlsoBuildUnityPackage = true,
+                    UnityPackageOutputPath = pkgPath,
+                    WriteManifest = true
+                });
+
+            Assert.True(prefabResult.Success, $"{fixtureRelativePath} prefab export failed: {prefabResult.ErrorMessage}");
+            Assert.False(prefabResult.IsPartial, $"{fixtureRelativePath}: prefab export unexpectedly partial.");
+            Assert.Equal(ExportOutcomeStatus.Completed, prefabResult.Status);
+            Assert.Empty(prefabResult.TruncationDiagnostics);
+            Assert.NotNull(prefabResult.PrefabFilePath);
+            Assert.True(File.Exists(prefabResult.PrefabFilePath));
+            Assert.True(File.Exists(pkgPath));
+            Assert.NotNull(prefabResult.Manifest);
+            Assert.Empty(prefabResult.Manifest!.MissingAssets);
+            Assert.Equal(4, prefabResult.Manifest.Statistics.GameObjects); // FixtureRoot, child, bone0, bone1
+            Assert.Equal(2, prefabResult.Manifest.Statistics.UniqueMeshes);
+            Assert.Equal(2, prefabResult.Manifest.Statistics.UniqueMaterials);
+            Assert.True(prefabResult.Manifest.Statistics.UniqueTextures >= 1);
+            Assert.Equal(1, prefabResult.Manifest.Statistics.MonoBehaviours);
+
+            var prefabYaml = File.ReadAllText(prefabResult.PrefabFilePath!, Encoding.UTF8);
+            Assert.StartsWith("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n", prefabYaml.Replace("\r\n", "\n"), StringComparison.Ordinal);
+            Assert.Contains("GameObject:", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("m_Name: FixtureRoot", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("m_Name: child", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("m_Name: bone0", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("m_Name: bone1", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("MeshFilter:", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("MeshRenderer:", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("SkinnedMeshRenderer:", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("m_Bones:", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("m_RootBone:", prefabYaml, StringComparison.Ordinal);
+
+            // MonoBehaviour Unity YAML content inside the exported prefab
+            Assert.Contains("MonoBehaviour:", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("intValue: 42", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("floatValue: 3.25", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("longValue: -1234567890123", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("flag: 1", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("smallByte: 200", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("text: hello fixture", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("mode: 5", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("nestedArray:", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("tag: one", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("tag: two", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("label: main", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("side: 3", prefabYaml, StringComparison.Ordinal);
+            Assert.Contains("label: small", prefabYaml, StringComparison.Ordinal);
+
+            // Inspect .unitypackage via built-in inspector AND raw gzipped POSIX USTAR TarReader
+            var inspection = UnityPackageExporterService.InspectUnityPackage(pkgPath);
+            Assert.True(inspection.IsValid, $"{fixtureRelativePath} .unitypackage invalid: {inspection.ErrorMessage}");
+            Assert.True(inspection.AssetCount >= 6); // prefab + 2 mats + 2 meshes + >=1 texture
+
+            var tarEntries = ReadUnityPackageTarEntries(pkgPath);
+            Assert.Contains(tarEntries.Keys, k => k.EndsWith("/FixtureRoot.prefab", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(tarEntries.Keys, k => k.EndsWith("/fixture_mat.mat", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(tarEntries.Keys, k => k.EndsWith("/fixture_standard.mat", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(tarEntries.Keys, k => k.EndsWith("/fixture_grid.fbx", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(tarEntries.Keys, k => k.EndsWith("/fixture_skinned.fbx", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(tarEntries.Keys, k => k.EndsWith("/tex_rgba32.png", StringComparison.OrdinalIgnoreCase));
+
+            foreach (var (assetPath, entry) in tarEntries)
+            {
+                Assert.Equal(32, entry.Guid.Length);
+                Assert.Contains("fileFormatVersion: 2", Encoding.UTF8.GetString(entry.MetaBytes), StringComparison.Ordinal);
+                Assert.Contains($"guid: {entry.Guid}", Encoding.UTF8.GetString(entry.MetaBytes), StringComparison.Ordinal);
+                if (assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                {
+                    var packedPrefab = Encoding.UTF8.GetString(entry.AssetBytes);
+                    Assert.Contains("%YAML 1.1", packedPrefab, StringComparison.Ordinal);
+                    Assert.Contains("m_Name: FixtureRoot", packedPrefab, StringComparison.Ordinal);
+                    Assert.Contains("intValue: 42", packedPrefab, StringComparison.Ordinal);
+                }
+                else if (assetPath.EndsWith(".mat", StringComparison.OrdinalIgnoreCase))
+                {
+                    var packedMat = Encoding.UTF8.GetString(entry.AssetBytes);
+                    Assert.Contains("%YAML 1.1", packedMat, StringComparison.Ordinal);
+                    Assert.Contains("Material:", packedMat, StringComparison.Ordinal);
+                }
+                else if (assetPath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase))
+                {
+                    Assert.True(entry.AssetBytes.Length > 27);
+                    Assert.Equal("Kaydara FBX Binary  \0\u001a\0", Encoding.ASCII.GetString(entry.AssetBytes, 0, 23));
+                }
+                else if (assetPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var bmp = SKBitmap.Decode(entry.AssetBytes);
+                    Assert.NotNull(bmp);
+                    Assert.Equal(64, bmp!.Width);
+                    Assert.Equal(64, bmp.Height);
+                }
+            }
+
+            // Also validate Unity Scene (.unity) export on the same real hierarchy
+            var sceneStageDir = Path.Combine(temp.Path, "scene_project");
+            var sceneResult = exporter.ExportSceneToUnityProject(
+                new[] { rootGo },
+                new UnityProjectExportOptions
+                {
+                    OutputDirectory = sceneStageDir,
+                    SceneName = "FixtureScene",
+                    UnityVersion = sf.unityVersion,
+                    IncludeInactive = true,
+                    WriteManifest = true
+                });
+            Assert.True(sceneResult.Success, $"{fixtureRelativePath} scene export failed: {sceneResult.ErrorMessage}");
+            Assert.True(File.Exists(sceneResult.SceneFilePath));
+            var sceneYaml = File.ReadAllText(sceneResult.SceneFilePath, Encoding.UTF8);
+            Assert.Contains("%YAML 1.1", sceneYaml, StringComparison.Ordinal);
+            Assert.Contains("OcclusionCullingSettings:", sceneYaml, StringComparison.Ordinal);
+            Assert.Contains("m_Name: FixtureRoot", sceneYaml, StringComparison.Ordinal);
+            Assert.Contains("intValue: 42", sceneYaml, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        public void RealUnityWindowsFixtures_AudioMonoBehaviourAnimationControllerMaterialAndShader_FullContentValidation(string fixtureRelativePath)
+        {
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+            using var manager = new AssetsManager();
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+
+            using var temp = new TempDirectory();
+            var directOut = Path.Combine(temp.Path, "direct");
+            var preserveAudioOut = Path.Combine(temp.Path, "preserve_audio");
+            var cliOut = Path.Combine(temp.Path, "cli");
+            Directory.CreateDirectory(directOut);
+            Directory.CreateDirectory(preserveAudioOut);
+
+            var ctx = new ExportConversionContext(new List<SerializedFile> { sf });
+            var convertOptions = new ExportOptionsState { ConvertTextureFormat = ImageFormat.Png, ConvertAudio = true };
+            var preserveAudioOptions = new ExportOptionsState { ConvertTextureFormat = ImageFormat.Png, ConvertAudio = false };
+
+            // Run CLI export for AudioClip, MonoBehaviour, AnimationClip, AnimatorController, Material, Shader
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int exit = CLI.CliRunner.Run(
+                    ["export", bundlePath, "--type", "AudioClip,MonoBehaviour,AnimationClip,AnimatorController,Material,Shader", "--output", cliOut, "--no-local-profiles", "--no-decompression-cache"],
+                    stdout,
+                    stderr);
+                Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI export failed ({exit}): {stderr}");
+                Assert.DoesNotContain("failed", stdout.ToString(), StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 1) AudioClip content validation for ALL 4 clips (sine_pcm, stereo_pcm, sine_vorbis, sine_adpcm)
+            var audioClips = sf.Objects.OfType<AudioClip>().ToDictionary(a => a.m_Name, a => a, StringComparer.Ordinal);
+            Assert.Equal(4, audioClips.Count);
+
+            // 1a) sine_pcm & stereo_pcm byte-exact vs Truth
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_mono.wav")),
+                File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "sine_pcm.wav")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")),
+                File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "stereo_pcm.wav")));
+
+            // 1b) sine_vorbis -> .ogg via AudioClipConverter, AssetExportService (PreserveEncoding), and CLI
+            var vorbisClip = audioClips["sine_vorbis"];
+            Assert.Equal(AudioCompressionFormat.Vorbis, vorbisClip.m_CompressionFormat);
+            var directOgg = new AudioClipConverter(vorbisClip).ConvertToOgg();
+            Assert.NotNull(directOgg);
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(vorbisClip, vorbisClip.m_Name), preserveAudioOut, ctx, preserveAudioOptions));
+            var serviceOggPath = Path.Combine(preserveAudioOut, "sine_vorbis.ogg");
+            var cliOggPath = Path.Combine(cliOut, "AudioClip", "sine_vorbis.ogg");
+            Assert.True(File.Exists(serviceOggPath));
+            Assert.True(File.Exists(cliOggPath));
+            var serviceOgg = File.ReadAllBytes(serviceOggPath);
+            var cliOgg = File.ReadAllBytes(cliOggPath);
+            Assert.Equal(directOgg, serviceOgg);
+            Assert.Equal(directOgg, cliOgg);
+            ValidateOggVorbisStream(directOgg!, expectedChannels: 1, expectedSampleRate: 44100, minGranuleSamples: 20000, fixtureRelativePath + "/sine_vorbis");
+
+            // 1c) sine_adpcm -> .wav via AudioClipConverter, AssetExportService (ConvertAudio=true), and CLI
+            var adpcmClip = audioClips["sine_adpcm"];
+            Assert.Equal(AudioCompressionFormat.ADPCM, adpcmClip.m_CompressionFormat);
+            var directAdpcmWav = new AudioClipConverter(adpcmClip).ConvertToWav();
+            Assert.NotNull(directAdpcmWav);
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(adpcmClip, adpcmClip.m_Name), directOut, ctx, convertOptions));
+            var serviceAdpcmPath = Path.Combine(directOut, "sine_adpcm.wav");
+            var cliAdpcmPath = Path.Combine(cliOut, "AudioClip", "sine_adpcm.wav");
+            Assert.True(File.Exists(serviceAdpcmPath));
+            Assert.True(File.Exists(cliAdpcmPath));
+            var serviceAdpcmWav = File.ReadAllBytes(serviceAdpcmPath);
+            var cliAdpcmWav = File.ReadAllBytes(cliAdpcmPath);
+            Assert.Equal(directAdpcmWav, serviceAdpcmWav);
+            Assert.Equal(directAdpcmWav, cliAdpcmWav);
+            ValidateDecodedSineWav(directAdpcmWav!, expectedChannels: 1, expectedSampleRate: 44100, expectedFreqHz: 440.0, fixtureRelativePath + "/sine_adpcm");
+
+            // 2) MonoBehaviour JSON (fixture_data AND FixtureBehaviour) via AssetExportService AND CLI
+            var fixtureData = sf.Objects.OfType<MonoBehaviour>().Single(m => m.m_Name == "fixture_data");
+            var fixtureBehaviour = sf.Objects.OfType<MonoBehaviour>().Single(m => m.m_Name != "fixture_data");
+
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(fixtureData, "fixture_data"), directOut, ctx, convertOptions));
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(fixtureBehaviour, "FixtureBehaviour"), directOut, ctx, convertOptions));
+
+            foreach (var fixtureDataJsonPath in new[]
+            {
+                Path.Combine(directOut, "fixture_data.json"),
+                Path.Combine(cliOut, "MonoBehaviour", "fixture_data.json")
+            })
+            {
+                Assert.True(File.Exists(fixtureDataJsonPath), $"{fixtureRelativePath}: missing {fixtureDataJsonPath}");
+                var jsonText = File.ReadAllText(fixtureDataJsonPath, Encoding.UTF8);
+                using var doc = JsonDocument.Parse(jsonText);
+                Assert.Equal("fixture data", doc.RootElement.GetProperty("title").GetString());
+                var nums = doc.RootElement.GetProperty("numbers").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+                Assert.Equal(new[] { 5, 6, 7 }, nums);
+                Assert.Contains("FixtureSquare", jsonText, StringComparison.Ordinal);
+                Assert.Contains("\"side\": 11", jsonText, StringComparison.Ordinal);
+            }
+
+            var cliMonoFiles = Directory.GetFiles(Path.Combine(cliOut, "MonoBehaviour"), "*.json");
+            Assert.Equal(2, cliMonoFiles.Length);
+            var cliFixtureBehaviourJsonPath = Assert.Single(cliMonoFiles, p => !Path.GetFileName(p).Equals("fixture_data.json", StringComparison.OrdinalIgnoreCase));
+
+            foreach (var behaviourJsonPath in new[]
+            {
+                Path.Combine(directOut, "FixtureBehaviour.json"),
+                cliFixtureBehaviourJsonPath
+            })
+            {
+                Assert.True(File.Exists(behaviourJsonPath), $"{fixtureRelativePath}: missing {behaviourJsonPath}");
+                var jsonText = File.ReadAllText(behaviourJsonPath, Encoding.UTF8);
+                using var doc = JsonDocument.Parse(jsonText);
+                var root = doc.RootElement;
+                Assert.Equal(42, root.GetProperty("intValue").GetInt32());
+                Assert.Equal(3.25f, root.GetProperty("floatValue").GetSingle(), 4);
+                Assert.Equal(-1234567890123L, root.GetProperty("longValue").GetInt64());
+                var flagEl = root.GetProperty("flag");
+                Assert.True(flagEl.ValueKind == JsonValueKind.True || (flagEl.ValueKind == JsonValueKind.Number && flagEl.GetInt32() == 1));
+                Assert.Equal(200, root.GetProperty("smallByte").GetInt32());
+                Assert.Equal("hello fixture", root.GetProperty("text").GetString());
+                Assert.Equal(5, root.GetProperty("mode").GetInt32());
+                Assert.Equal(new[] { "a", "b" }, root.GetProperty("names").EnumerateArray().Select(e => e.GetString()).ToArray());
+                Assert.Equal(9, root.GetProperty("nested").GetProperty("id").GetInt32());
+                Assert.Equal("nested", root.GetProperty("nested").GetProperty("tag").GetString());
+                var nestedArr = root.GetProperty("nestedArray").EnumerateArray().ToArray();
+                Assert.Equal(2, nestedArr.Length);
+                Assert.Equal("one", nestedArr[0].GetProperty("tag").GetString());
+                Assert.Equal("two", nestedArr[1].GetProperty("tag").GetString());
+                // [SerializeReference] polymorphic instances serialized in ManagedReferencesRegistry (v1 on 2019.4, v2 on 2021.3+)
+                Assert.Contains("FixtureCircle", jsonText, StringComparison.Ordinal);
+                Assert.Contains("\"label\": \"main\"", jsonText, StringComparison.Ordinal);
+                Assert.Contains("FixtureSquare", jsonText, StringComparison.Ordinal);
+                Assert.Contains("\"side\": 3", jsonText, StringComparison.Ordinal);
+                Assert.Contains("\"label\": \"small\"", jsonText, StringComparison.Ordinal);
+            }
+
+            // 3) AnimationClip .anim YAML + AnimationClipMetadataService JSON metadata
+            var animClip = Assert.Single(sf.Objects.OfType<AnimationClip>());
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(animClip, animClip.m_Name), directOut, ctx, convertOptions));
+            foreach (var animPath in new[]
+            {
+                Path.Combine(directOut, "fixture_move.anim"),
+                Path.Combine(cliOut, "AnimationClip", "fixture_move.anim")
+            })
+            {
+                var animText = File.ReadAllText(animPath, Encoding.UTF8);
+                Assert.Contains("%YAML 1.1", animText, StringComparison.Ordinal);
+                Assert.Contains("AnimationClip:", animText, StringComparison.Ordinal);
+                Assert.Contains("m_Name: fixture_move", animText, StringComparison.Ordinal);
+                Assert.Contains("m_SampleRate: 60", animText, StringComparison.Ordinal);
+                Assert.Contains("m_StopTime: 1", animText, StringComparison.Ordinal);
+                Assert.Contains("path: child", animText, StringComparison.Ordinal);
+            }
+
+            var clipMeta = AnimationClipMetadataService.ExtractMetadata(animClip, ctx.BonePathHash);
+            Assert.Equal("fixture_move", clipMeta.Name);
+            Assert.Equal(60f, clipMeta.SampleRate);
+            Assert.Equal(1f, clipMeta.StopTime);
+            Assert.Equal(1f, clipMeta.DurationSeconds, precision: 4);
+            Assert.Equal(2, clipMeta.Curves.TotalGenericBindings);
+            Assert.Equal(1, clipMeta.Curves.TransformPositionBindings);
+            Assert.Equal(1, clipMeta.Curves.TransformEulerBindings);
+            Assert.Contains("child", clipMeta.AnimatedPaths);
+
+            var clipMetaJson = AnimationClipMetadataService.SerializeToJson(clipMeta);
+            using (var metaDoc = JsonDocument.Parse(clipMetaJson))
+            {
+                Assert.Equal("fixture_move", metaDoc.RootElement.GetProperty("name").GetString());
+                Assert.Equal(60f, metaDoc.RootElement.GetProperty("sampleRate").GetSingle(), 4);
+                Assert.Equal(1f, metaDoc.RootElement.GetProperty("durationSeconds").GetSingle(), 4);
+                Assert.Equal(2, metaDoc.RootElement.GetProperty("curves").GetProperty("totalGenericBindings").GetInt32());
+            }
+
+            var clipMetaDir = Path.Combine(temp.Path, "clip_meta");
+            var batchMeta = AnimationClipMetadataService.ExportBatchMetadataJson(new[] { animClip }, clipMetaDir, ctx.BonePathHash);
+            Assert.Equal(1, batchMeta.ExportedCount);
+            Assert.Empty(batchMeta.Errors);
+            var exportedMetaPath = Assert.Single(batchMeta.ExportedFiles);
+            Assert.EndsWith("fixture_move.anim.json", exportedMetaPath, StringComparison.OrdinalIgnoreCase);
+            using (var fileMetaDoc = JsonDocument.Parse(File.ReadAllText(exportedMetaPath, Encoding.UTF8)))
+            {
+                Assert.Equal("fixture_move", fileMetaDoc.RootElement.GetProperty("name").GetString());
+            }
+
+            // 4) AnimatorController .controller YAML + AnimatorGraphService .dot & .json
+            var controller = Assert.Single(sf.Objects.OfType<AnimatorController>());
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(controller, controller.m_Name), directOut, ctx, convertOptions));
+            foreach (var ctrlPath in new[]
+            {
+                Path.Combine(directOut, "fixture_ctrl.controller"),
+                Path.Combine(cliOut, "AnimatorController", "fixture_ctrl.controller")
+            })
+            {
+                var ctrlText = File.ReadAllText(ctrlPath, Encoding.UTF8);
+                Assert.Contains("%YAML 1.1", ctrlText, StringComparison.Ordinal);
+                Assert.Contains("AnimatorController:", ctrlText, StringComparison.Ordinal);
+                Assert.Contains("m_Name: fixture_ctrl", ctrlText, StringComparison.Ordinal);
+                Assert.Contains("fixture_move", ctrlText, StringComparison.Ordinal);
+            }
+
+            var graphDoc = AnimatorGraphService.BuildDocument(controller);
+            Assert.Equal("fixture_ctrl", graphDoc.ControllerName);
+            Assert.NotEmpty(graphDoc.Layers);
+            Assert.Contains(graphDoc.Layers[0].States, s => s.PrimaryClipName == "fixture_move");
+
+            var dotPath = Path.Combine(temp.Path, "fixture_ctrl.dot");
+            var graphJsonPath = Path.Combine(temp.Path, "fixture_ctrl.graph.json");
+            AnimatorGraphService.WriteGraphvizDotFile(graphDoc, dotPath);
+            AnimatorGraphService.ExportToJson(graphDoc, graphJsonPath);
+
+            var dotText = File.ReadAllText(dotPath, Encoding.UTF8);
+            Assert.StartsWith("digraph \"fixture_ctrl\" {", dotText, StringComparison.Ordinal);
+            Assert.Contains("L0_ENTRY [label=\"Entry\"", dotText, StringComparison.Ordinal);
+            Assert.Contains("L0_S0 [label=", dotText, StringComparison.Ordinal);
+            Assert.Contains("L0_ENTRY -> L0_S0", dotText, StringComparison.Ordinal);
+            Assert.Contains("fixture_move", dotText, StringComparison.Ordinal);
+
+            using (var graphJson = JsonDocument.Parse(File.ReadAllText(graphJsonPath, Encoding.UTF8)))
+            {
+                Assert.Equal("fixture_ctrl", graphJson.RootElement.GetProperty("controllerName").GetString());
+                var layers = graphJson.RootElement.GetProperty("layers");
+                Assert.Equal(1, layers.GetArrayLength());
+                Assert.Contains("fixture_move", layers[0].GetRawText(), StringComparison.Ordinal);
+            }
+
+            // 5) Material .mat YAML (fixture_mat & fixture_standard) via AssetExportService AND CLI
+            var materials = sf.Objects.OfType<Material>().ToDictionary(m => m.m_Name, m => m, StringComparer.Ordinal);
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(materials["fixture_mat"], "fixture_mat"), directOut, ctx, convertOptions));
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(materials["fixture_standard"], "fixture_standard"), directOut, ctx, convertOptions));
+
+            foreach (var matPath in new[]
+            {
+                Path.Combine(directOut, "fixture_mat.mat"),
+                Path.Combine(cliOut, "Material", "fixture_mat.mat")
+            })
+            {
+                var matText = File.ReadAllText(matPath, Encoding.UTF8);
+                Assert.Contains("%YAML 1.1", matText, StringComparison.Ordinal);
+                Assert.Contains("Material:", matText, StringComparison.Ordinal);
+                Assert.Contains("m_Name: fixture_mat", matText, StringComparison.Ordinal);
+                Assert.Contains("- _Tint: {r: 0.1, g: 0.2, b: 0.3, a: 0.4}", matText, StringComparison.Ordinal);
+                Assert.Contains("- _Strength: 1.75", matText, StringComparison.Ordinal);
+                Assert.Contains("- _MainTex:", matText, StringComparison.Ordinal);
+            }
+
+            foreach (var stdMatPath in new[]
+            {
+                Path.Combine(directOut, "fixture_standard.mat"),
+                Path.Combine(cliOut, "Material", "fixture_standard.mat")
+            })
+            {
+                var stdMatText = File.ReadAllText(stdMatPath, Encoding.UTF8);
+                Assert.Contains("%YAML 1.1", stdMatText, StringComparison.Ordinal);
+                Assert.Contains("Material:", stdMatText, StringComparison.Ordinal);
+                Assert.Contains("m_Name: fixture_standard", stdMatText, StringComparison.Ordinal);
+                Assert.Contains("m_Shader: {fileID: 46, guid: 0000000000000000f0000000000000000, type: 0}", stdMatText, StringComparison.Ordinal);
+                Assert.Contains("- _Color: {r: 0, g: 1, b: 1, a: 1}", stdMatText, StringComparison.Ordinal);
+            }
+
+            // 6) Shader .shader export (Fixture/Unlit & Standard) incl. Windows DXBC disassembly
+            foreach (var shader in sf.Objects.OfType<Shader>())
+            {
+                var name = shader.m_ParsedForm?.m_Name ?? shader.m_Name;
+                Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(shader, name), directOut, ctx, convertOptions));
+            }
+
+            foreach (var (shaderFile, expectedHeader, extraTokens) in new[]
+            {
+                ("Fixture_Unlit.shader", "Shader \"Fixture/Unlit\"", new[] { "_Tint", "_Strength" }),
+                ("Standard.shader", "Shader \"Standard\"", Array.Empty<string>())
+            })
+            {
+                foreach (var shaderPath in new[]
+                {
+                    Path.Combine(directOut, shaderFile),
+                    Path.Combine(cliOut, "Shader", shaderFile)
+                })
+                {
+                    Assert.True(File.Exists(shaderPath), $"{fixtureRelativePath}: missing exported shader {shaderPath}");
+                    var shaderText = File.ReadAllText(shaderPath, Encoding.UTF8);
+                    Assert.Contains(expectedHeader, shaderText, StringComparison.Ordinal);
+                    foreach (var token in extraTokens)
+                    {
+                        Assert.Contains(token, shaderText, StringComparison.Ordinal);
+                    }
+
+                    if (OperatingSystem.IsWindows())
+                    {
+                        Assert.Contains("vs_4_0", shaderText, StringComparison.Ordinal);
+                        Assert.Contains("ps_4_0", shaderText, StringComparison.Ordinal);
+                        Assert.DoesNotContain("disassembly not supported", shaderText, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+        }
+
         [Fact]
         public void RealUnity6000_5PlayerAndSpritesFixtures_ExportContentVerification()
         {
@@ -2556,6 +3376,506 @@ namespace AssetStudio.Tests
             Span<byte> buf = stackalloc byte[8];
             BinaryPrimitives.WriteInt64BigEndian(buf, v);
             s.Write(buf);
+        }
+
+        private static void AssertDecodedPatternBitmap(
+            SKBitmap? decoded,
+            SKBitmap expectedTruth,
+            bool isExactLosslessSource,
+            bool allowLossyTolerance,
+            string context)
+        {
+            Assert.NotNull(decoded);
+            Assert.Equal(expectedTruth.Width, decoded!.Width);
+            Assert.Equal(expectedTruth.Height, decoded.Height);
+
+            // Top-left 6x6 region is pure white in Truth/pattern64.png
+            var corner = decoded.GetPixel(1, 1);
+            Assert.True(corner.Red >= 240 && corner.Green >= 240 && corner.Blue >= 240,
+                $"{context}: expected near-white top-left corner, got RGBA({corner.Red},{corner.Green},{corner.Blue},{corner.Alpha}).");
+
+            if (isExactLosslessSource && !allowLossyTolerance)
+            {
+                for (int y = 0; y < expectedTruth.Height; y++)
+                {
+                    for (int x = 0; x < expectedTruth.Width; x++)
+                    {
+                        Assert.Equal(expectedTruth.GetPixel(x, y), decoded.GetPixel(x, y));
+                    }
+                }
+                return;
+            }
+
+            long sumAbsRgbErr = 0;
+            int minR = 255, maxR = 0, minG = 255, maxG = 0;
+            for (int y = 0; y < expectedTruth.Height; y++)
+            {
+                for (int x = 0; x < expectedTruth.Width; x++)
+                {
+                    var e = expectedTruth.GetPixel(x, y);
+                    var a = decoded.GetPixel(x, y);
+                    sumAbsRgbErr += Math.Abs(e.Red - a.Red) + Math.Abs(e.Green - a.Green) + Math.Abs(e.Blue - a.Blue);
+                    if (a.Red < minR) minR = a.Red;
+                    if (a.Red > maxR) maxR = a.Red;
+                    if (a.Green < minG) minG = a.Green;
+                    if (a.Green > maxG) maxG = a.Green;
+                }
+            }
+
+            double meanChannelErr = sumAbsRgbErr / (double)(expectedTruth.Width * expectedTruth.Height * 3);
+            Assert.True(meanChannelErr < 15.0, $"{context}: mean RGB error {meanChannelErr:F2} exceeded threshold.");
+            Assert.True(maxR - minR >= 200 && maxG - minG >= 200,
+                $"{context}: expected full gradient color spread, got R=[{minR}..{maxR}], G=[{minG}..{maxG}].");
+        }
+
+        private static void AssertFloatRgbaMatchesTruth(
+            float[] rgbaFloats,
+            SKBitmap expectedTruth,
+            bool isSrgb,
+            bool isExactLosslessSource,
+            float tolerance,
+            string context)
+        {
+            static float SrgbToLinear(float c) => c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+
+            Assert.Equal(expectedTruth.Width * expectedTruth.Height * 4, rgbaFloats.Length);
+            int cornerIdx = (1 * expectedTruth.Width + 1) * 4;
+            Assert.True(rgbaFloats[cornerIdx] >= 0.85f && rgbaFloats[cornerIdx + 1] >= 0.85f && rgbaFloats[cornerIdx + 2] >= 0.85f,
+                $"{context}: expected near-white top-left float corner, got ({rgbaFloats[cornerIdx]:F3},{rgbaFloats[cornerIdx + 1]:F3},{rgbaFloats[cornerIdx + 2]:F3},{rgbaFloats[cornerIdx + 3]:F3}).");
+
+            if (isExactLosslessSource)
+            {
+                for (int y = 0; y < expectedTruth.Height; y++)
+                {
+                    for (int x = 0; x < expectedTruth.Width; x++)
+                    {
+                        var e = expectedTruth.GetPixel(x, y);
+                        float expR = isSrgb ? SrgbToLinear(e.Red / 255f) : e.Red / 255f;
+                        float expG = isSrgb ? SrgbToLinear(e.Green / 255f) : e.Green / 255f;
+                        float expB = isSrgb ? SrgbToLinear(e.Blue / 255f) : e.Blue / 255f;
+                        float expA = e.Alpha / 255f;
+                        int o = (y * expectedTruth.Width + x) * 4;
+                        Assert.True(MathF.Abs(rgbaFloats[o + 0] - expR) <= tolerance, $"{context}: R mismatch at ({x},{y}) expected={expR:F5} actual={rgbaFloats[o + 0]:F5}");
+                        Assert.True(MathF.Abs(rgbaFloats[o + 1] - expG) <= tolerance, $"{context}: G mismatch at ({x},{y}) expected={expG:F5} actual={rgbaFloats[o + 1]:F5}");
+                        Assert.True(MathF.Abs(rgbaFloats[o + 2] - expB) <= tolerance, $"{context}: B mismatch at ({x},{y}) expected={expB:F5} actual={rgbaFloats[o + 2]:F5}");
+                        Assert.True(MathF.Abs(rgbaFloats[o + 3] - expA) <= tolerance, $"{context}: A mismatch at ({x},{y}) expected={expA:F5} actual={rgbaFloats[o + 3]:F5}");
+                    }
+                }
+            }
+            else
+            {
+                double sumErr = 0;
+                for (int y = 0; y < expectedTruth.Height; y++)
+                {
+                    for (int x = 0; x < expectedTruth.Width; x++)
+                    {
+                        var e = expectedTruth.GetPixel(x, y);
+                        double expR = isSrgb ? SrgbToLinear(e.Red / 255f) : e.Red / 255.0;
+                        double expG = isSrgb ? SrgbToLinear(e.Green / 255f) : e.Green / 255.0;
+                        double expB = isSrgb ? SrgbToLinear(e.Blue / 255f) : e.Blue / 255.0;
+                        int o = (y * expectedTruth.Width + x) * 4;
+                        sumErr += Math.Abs(rgbaFloats[o + 0] - expR)
+                                + Math.Abs(rgbaFloats[o + 1] - expG)
+                                + Math.Abs(rgbaFloats[o + 2] - expB);
+                    }
+                }
+                double meanErr = sumErr / (expectedTruth.Width * expectedTruth.Height * 3.0);
+                Assert.True(meanErr < 0.06, $"{context}: mean float RGB error {meanErr:F4} exceeded threshold.");
+            }
+        }
+
+        private static float[] ValidateAndReadFloat32Tiff(byte[] bytes, int expectedWidth, int expectedHeight, string context)
+        {
+            Assert.True(bytes.Length >= 176, $"{context}: TIFF too short.");
+            Assert.Equal((byte)'I', bytes[0]);
+            Assert.Equal((byte)'I', bytes[1]);
+            Assert.Equal((ushort)42, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(2, 2)));
+            uint ifdOffset = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4, 4));
+            ushort entryCount = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan((int)ifdOffset, 2));
+            Assert.Equal(12, entryCount);
+
+            var tags = new Dictionary<ushort, uint>();
+            int prevTag = -1;
+            for (int i = 0; i < entryCount; i++)
+            {
+                int pos = (int)ifdOffset + 2 + i * 12;
+                ushort tag = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(pos, 2));
+                uint valOrOff = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(pos + 8, 4));
+                Assert.True(tag > prevTag, $"{context}: TIFF IFD tags not strictly ascending.");
+                prevTag = tag;
+                tags[tag] = valOrOff;
+            }
+
+            Assert.Equal((uint)expectedWidth, tags[256]);
+            Assert.Equal((uint)expectedHeight, tags[257]);
+            Assert.Equal(1u, tags[259] & 0xFFFFu); // Compression = None
+            Assert.Equal(2u, tags[262] & 0xFFFFu); // Photometric = RGB
+            Assert.Equal(4u, tags[277] & 0xFFFFu); // SamplesPerPixel = 4
+            Assert.Equal(2u, tags[338] & 0xFFFFu); // ExtraSamples = Unassociated alpha
+
+            uint bpsOffset = tags[258];
+            uint sfOffset = tags[339];
+            for (int c = 0; c < 4; c++)
+            {
+                Assert.Equal((ushort)32, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan((int)bpsOffset + c * 2, 2)));
+                Assert.Equal((ushort)3, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan((int)sfOffset + c * 2, 2)));
+            }
+
+            uint stripOffset = tags[273];
+            uint stripBytes = tags[279];
+            int floatCount = expectedWidth * expectedHeight * 4;
+            Assert.Equal((uint)(floatCount * 4), stripBytes);
+            Assert.True(bytes.Length >= (int)(stripOffset + stripBytes));
+
+            var floats = new float[floatCount];
+            for (int i = 0; i < floatCount; i++)
+            {
+                floats[i] = BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan((int)stripOffset + i * 4, 4));
+            }
+            return floats;
+        }
+
+        private sealed class ParsedBinaryFbxSummary
+        {
+            public int Version { get; set; }
+            public int ObjectsWithDoubleColonCount { get; set; }
+            public bool HasTakesNode { get; set; }
+            public Dictionary<string, int> DefinitionCounts { get; } = new(StringComparer.Ordinal);
+            public List<string> ObjectNames { get; } = new();
+            public HashSet<string> ClusterModes { get; } = new(StringComparer.Ordinal);
+            public List<int[]> ClusterIndices { get; } = new();
+            public List<double[]> ShapeVertices { get; } = new();
+        }
+
+        private static ParsedBinaryFbxSummary ParseBinaryFbxStrict(string path, string context)
+        {
+            var info = new ParsedBinaryFbxSummary();
+            using var fs = File.OpenRead(path);
+            using var br = new BinaryReader(fs, Encoding.UTF8);
+
+            Assert.True(fs.Length > 27, $"{context}: FBX file too small ({fs.Length} bytes).");
+            string magic = Encoding.ASCII.GetString(br.ReadBytes(23));
+            Assert.Equal("Kaydara FBX Binary  \0\u001a\0", magic);
+            info.Version = br.ReadInt32();
+            Assert.True(info.Version >= 7100, $"{context}: unexpected FBX version {info.Version}.");
+
+            bool use64Bit = info.Version >= 7500;
+            while (fs.Position < fs.Length)
+            {
+                if (!ReadBinaryFbxNode(br, info, use64Bit, parentName: null, depth: 0, contextObjType: null))
+                {
+                    break;
+                }
+            }
+
+            return info;
+        }
+
+        private static bool ReadBinaryFbxNode(
+            BinaryReader br,
+            ParsedBinaryFbxSummary info,
+            bool use64Bit,
+            string? parentName,
+            int depth,
+            string? contextObjType)
+        {
+            ulong endOffset = use64Bit ? br.ReadUInt64() : br.ReadUInt32();
+            ulong numProps = use64Bit ? br.ReadUInt64() : br.ReadUInt32();
+            ulong propListLen = use64Bit ? br.ReadUInt64() : br.ReadUInt32();
+            byte nameLen = br.ReadByte();
+            if (endOffset == 0 && numProps == 0 && propListLen == 0 && nameLen == 0)
+            {
+                return false;
+            }
+
+            string name = Encoding.UTF8.GetString(br.ReadBytes(nameLen));
+            var props = new List<object>();
+
+            for (ulong p = 0; p < numProps; p++)
+            {
+                char tc = (char)br.ReadByte();
+                switch (tc)
+                {
+                    case 'C': props.Add(br.ReadByte() != 0); break;
+                    case 'Y': props.Add(br.ReadInt16()); break;
+                    case 'I': props.Add(br.ReadInt32()); break;
+                    case 'L': props.Add(br.ReadInt64()); break;
+                    case 'F': props.Add(br.ReadSingle()); break;
+                    case 'D': props.Add(br.ReadDouble()); break;
+                    case 'S':
+                    {
+                        int len = br.ReadInt32();
+                        props.Add(Encoding.UTF8.GetString(br.ReadBytes(len)));
+                        break;
+                    }
+                    case 'R':
+                    {
+                        int len = br.ReadInt32();
+                        props.Add(br.ReadBytes(len));
+                        break;
+                    }
+                    case 'd':
+                    case 'f':
+                    case 'i':
+                    case 'l':
+                    case 'b':
+                    {
+                        int elemCount = br.ReadInt32();
+                        int enc = br.ReadInt32();
+                        int compLen = br.ReadInt32();
+                        byte[] raw = br.ReadBytes(compLen);
+                        if (enc == 1)
+                        {
+                            using var ms = new MemoryStream(raw);
+                            using var z = new ZLibStream(ms, CompressionMode.Decompress);
+                            using var outMs = new MemoryStream();
+                            z.CopyTo(outMs);
+                            raw = outMs.ToArray();
+                        }
+                        if (tc == 'd')
+                        {
+                            var arr = new double[elemCount];
+                            Buffer.BlockCopy(raw, 0, arr, 0, elemCount * sizeof(double));
+                            props.Add(arr);
+                        }
+                        else if (tc == 'i')
+                        {
+                            var arr = new int[elemCount];
+                            Buffer.BlockCopy(raw, 0, arr, 0, elemCount * sizeof(int));
+                            props.Add(arr);
+                        }
+                        else
+                        {
+                            props.Add(raw);
+                        }
+                        break;
+                    }
+                    default:
+                        throw new InvalidDataException($"Unknown FBX property type '{tc}' in node '{name}'.");
+                }
+            }
+
+            if (depth == 0 && name == "Takes")
+            {
+                info.HasTakesNode = true;
+            }
+
+            string? childContext = contextObjType;
+            if (parentName == "Definitions" && name == "ObjectType" && props.Count > 0 && props[0] is string otName)
+            {
+                childContext = "Def:" + otName;
+            }
+            else if (contextObjType != null && contextObjType.StartsWith("Def:", StringComparison.Ordinal) && name == "Count" && props.Count > 0 && props[0] is int otCount)
+            {
+                info.DefinitionCounts[contextObjType.Substring(4)] = otCount;
+            }
+
+            if (parentName == "Objects")
+            {
+                if (props.Count >= 2 && props[1] is string objName)
+                {
+                    info.ObjectNames.Add(objName);
+                    if (!objName.Contains("\0\u0001", StringComparison.Ordinal) && objName.Contains("::", StringComparison.Ordinal))
+                    {
+                        info.ObjectsWithDoubleColonCount++;
+                    }
+                }
+                if (name == "Geometry" && props.Count >= 3 && props[2] as string == "Shape")
+                {
+                    childContext = "Shape";
+                }
+                else if (name == "Deformer" && props.Count >= 3 && props[2] as string == "Cluster")
+                {
+                    childContext = "Cluster";
+                }
+            }
+
+            if (contextObjType == "Shape" && name == "Vertices" && props.Count > 0 && props[0] is double[] shapeV)
+            {
+                info.ShapeVertices.Add(shapeV);
+            }
+            if (contextObjType == "Cluster")
+            {
+                if (name == "Mode" && props.Count > 0 && props[0] is string mode)
+                    info.ClusterModes.Add(mode);
+                else if (name == "Indexes" && props.Count > 0 && props[0] is int[] cIdx)
+                    info.ClusterIndices.Add(cIdx);
+            }
+
+            while ((ulong)br.BaseStream.Position < endOffset)
+            {
+                if (!ReadBinaryFbxNode(br, info, use64Bit, name, depth + 1, childContext))
+                {
+                    break;
+                }
+            }
+
+            Assert.Equal(endOffset, (ulong)br.BaseStream.Position);
+            return true;
+        }
+
+        private static Dictionary<string, (string Guid, byte[] AssetBytes, byte[] MetaBytes)> ReadUnityPackageTarEntries(string packagePath)
+        {
+            var rawEntries = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            using (var gzip = new GZipStream(File.OpenRead(packagePath), CompressionMode.Decompress))
+            using (var tar = new System.Formats.Tar.TarReader(gzip))
+            {
+                while (tar.GetNextEntry() is { } entry)
+                {
+                    if (entry.DataStream == null)
+                    {
+                        continue;
+                    }
+                    using var ms = new MemoryStream();
+                    entry.DataStream.CopyTo(ms);
+                    var normalizedName = entry.Name.Replace('\\', '/').TrimStart('.', '/');
+                    rawEntries[normalizedName] = ms.ToArray();
+                }
+            }
+
+            var result = new Dictionary<string, (string Guid, byte[] AssetBytes, byte[] MetaBytes)>(StringComparer.Ordinal);
+            foreach (var guid in rawEntries.Keys.Select(k => k.Split('/')[0]).Distinct(StringComparer.Ordinal))
+            {
+                Assert.True(rawEntries.TryGetValue(guid + "/pathname", out var pathnameBytes), $"Missing pathname for GUID '{guid}'.");
+                Assert.True(rawEntries.TryGetValue(guid + "/asset.meta", out var metaBytes), $"Missing asset.meta for GUID '{guid}'.");
+                var assetPath = Encoding.UTF8.GetString(pathnameBytes!).Split('\n')[0].Trim();
+                if (rawEntries.TryGetValue(guid + "/asset", out var assetBytes))
+                {
+                    result[assetPath] = (guid, assetBytes, metaBytes!);
+                }
+            }
+
+            return result;
+        }
+
+        private static void ValidateOggVorbisStream(
+            byte[] oggBytes,
+            int expectedChannels,
+            int expectedSampleRate,
+            long minGranuleSamples,
+            string context)
+        {
+            Assert.True(oggBytes.Length > 64, $"{context}: Ogg stream too short ({oggBytes.Length} bytes).");
+            int pos = 0;
+            int pageCount = 0;
+            bool sawBos = false;
+            bool sawEos = false;
+            bool sawIdent = false;
+            bool sawComment = false;
+            bool sawSetup = false;
+            long maxGranule = 0;
+
+            while (pos < oggBytes.Length)
+            {
+                Assert.True(pos + 27 <= oggBytes.Length, $"{context}: truncated Ogg page header at {pos}.");
+                Assert.Equal("OggS", Encoding.ASCII.GetString(oggBytes, pos, 4));
+                Assert.Equal(0, oggBytes[pos + 4]); // Ogg version 0
+                byte headerType = oggBytes[pos + 5];
+                long granule = BinaryPrimitives.ReadInt64LittleEndian(oggBytes.AsSpan(pos + 6, 8));
+                byte segmentCount = oggBytes[pos + 26];
+                Assert.True(pos + 27 + segmentCount <= oggBytes.Length, $"{context}: truncated Ogg segment table at page {pageCount}.");
+
+                int bodyLen = 0;
+                for (int s = 0; s < segmentCount; s++)
+                {
+                    bodyLen += oggBytes[pos + 27 + s];
+                }
+                int bodyStart = pos + 27 + segmentCount;
+                Assert.True(bodyStart + bodyLen <= oggBytes.Length, $"{context}: truncated Ogg page payload at page {pageCount}.");
+
+                if (pageCount == 0)
+                {
+                    Assert.True((headerType & 0x02) != 0, $"{context}: first Ogg page missing BOS flag.");
+                    sawBos = true;
+                    Assert.True(bodyLen >= 30, $"{context}: Vorbis identification packet too short.");
+                    Assert.Equal(0x01, oggBytes[bodyStart]);
+                    Assert.Equal("vorbis", Encoding.ASCII.GetString(oggBytes, bodyStart + 1, 6));
+                    uint vorbisVersion = BinaryPrimitives.ReadUInt32LittleEndian(oggBytes.AsSpan(bodyStart + 7, 4));
+                    byte channels = oggBytes[bodyStart + 11];
+                    uint sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(oggBytes.AsSpan(bodyStart + 12, 4));
+                    Assert.Equal(0u, vorbisVersion);
+                    Assert.Equal((byte)expectedChannels, channels);
+                    Assert.Equal((uint)expectedSampleRate, sampleRate);
+                    sawIdent = true;
+                }
+                else
+                {
+                    var bodySpan = oggBytes.AsSpan(bodyStart, bodyLen);
+                    if (bodySpan.IndexOf(new byte[] { 0x03, (byte)'v', (byte)'o', (byte)'r', (byte)'b', (byte)'i', (byte)'s' }) >= 0)
+                    {
+                        sawComment = true;
+                    }
+                    if (bodySpan.IndexOf(new byte[] { 0x05, (byte)'v', (byte)'o', (byte)'r', (byte)'b', (byte)'i', (byte)'s' }) >= 0)
+                    {
+                        sawSetup = true;
+                    }
+                }
+
+                if ((headerType & 0x04) != 0)
+                {
+                    sawEos = true;
+                }
+                if (granule > maxGranule)
+                {
+                    maxGranule = granule;
+                }
+
+                pos = bodyStart + bodyLen;
+                pageCount++;
+            }
+
+            Assert.True(sawBos && sawIdent, $"{context}: missing Vorbis BOS/identification header.");
+            Assert.True(sawComment, $"{context}: missing Vorbis comment header.");
+            Assert.True(sawSetup, $"{context}: missing Vorbis setup header.");
+            Assert.True(sawEos, $"{context}: missing Ogg EOS page.");
+            Assert.True(pageCount >= 3, $"{context}: expected at least 3 Ogg pages, got {pageCount}.");
+            Assert.True(maxGranule >= minGranuleSamples, $"{context}: granule position {maxGranule} < expected {minGranuleSamples}.");
+        }
+
+        private static void ValidateDecodedSineWav(
+            byte[] wavBytes,
+            int expectedChannels,
+            int expectedSampleRate,
+            double expectedFreqHz,
+            string context)
+        {
+            Assert.True(wavBytes.Length > 44, $"{context}: WAV too short ({wavBytes.Length} bytes).");
+            Assert.Equal("RIFF", Encoding.ASCII.GetString(wavBytes, 0, 4));
+            Assert.Equal("WAVE", Encoding.ASCII.GetString(wavBytes, 8, 4));
+            Assert.Equal("fmt ", Encoding.ASCII.GetString(wavBytes, 12, 4));
+            Assert.Equal((short)1, BinaryPrimitives.ReadInt16LittleEndian(wavBytes.AsSpan(20, 2))); // PCM
+            Assert.Equal((short)expectedChannels, BinaryPrimitives.ReadInt16LittleEndian(wavBytes.AsSpan(22, 2)));
+            Assert.Equal(expectedSampleRate, BinaryPrimitives.ReadInt32LittleEndian(wavBytes.AsSpan(24, 4)));
+            Assert.Equal((short)16, BinaryPrimitives.ReadInt16LittleEndian(wavBytes.AsSpan(34, 2))); // 16-bit
+            Assert.Equal("data", Encoding.ASCII.GetString(wavBytes, 36, 4));
+            int dataBytes = BinaryPrimitives.ReadInt32LittleEndian(wavBytes.AsSpan(40, 4));
+            Assert.True(dataBytes >= 40000 && wavBytes.Length >= 44 + dataBytes,
+                $"{context}: unexpected WAV data chunk size {dataBytes} (total {wavBytes.Length}).");
+
+            int sampleCount = dataBytes / 2;
+            int peak = 0;
+            double sumSq = 0;
+            int zeroCrossings = 0;
+            short prev = 0;
+            for (int i = 0; i < sampleCount; i++)
+            {
+                short sample = BinaryPrimitives.ReadInt16LittleEndian(wavBytes.AsSpan(44 + i * 2, 2));
+                int abs = Math.Abs((int)sample);
+                if (abs > peak) peak = abs;
+                sumSq += (double)sample * sample;
+                if (i > 0 && ((prev < 0 && sample >= 0) || (prev >= 0 && sample < 0)))
+                {
+                    zeroCrossings++;
+                }
+                prev = sample;
+            }
+
+            double rms = Math.Sqrt(sumSq / sampleCount);
+            double durationSec = sampleCount / (double)(expectedSampleRate * expectedChannels);
+            double estFreqHz = zeroCrossings / (2.0 * durationSec);
+            Assert.True(peak >= 5000, $"{context}: decoded ADPCM WAV appears silent (peak={peak}).");
+            Assert.InRange(rms, 4000.0, 12000.0);
+            Assert.InRange(estFreqHz, expectedFreqHz * 0.85, expectedFreqHz * 1.15);
         }
 
         private sealed class TempDirectory : IDisposable
