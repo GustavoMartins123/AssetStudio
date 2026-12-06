@@ -86,6 +86,17 @@ hdr_terrain_project() {
     fi
 }
 
+video_project() {
+    local ver=$1 project="$WORK/asfix-video-$1"
+    ensure_project "$ver" "$project" "$HERE/Video"
+    if [ -f "$OUT/6000.5/fixture/Truth/fixture_video.webm" ] && [ ! -f "$project/FixtureVideo.webm" ]; then
+        cp "$OUT/6000.5/fixture/Truth/fixture_video.webm" "$project/FixtureVideo.webm"
+    fi
+    if [ ! -f "$project/Truth/fixture_video.webm" ]; then
+        run_method "$ver" "$project" "$WIN" MakeVideoFixture.Build "$ver-video-prepare"
+    fi
+}
+
 export_roundtrip_packages() {
     local stage="$WORK/asfix-roundtrip-export"
     rm -rf "$stage"
@@ -166,17 +177,21 @@ PH60="$WORK/asfix-hdrterrain-$V60"
 PH22="$WORK/asfix-hdrterrain-$V22"
 PH21="$WORK/asfix-hdrterrain-$V21"
 PH19="$WORK/asfix-hdrterrain-$V19"
+PV60="$WORK/asfix-video-$V60"
+PV22="$WORK/asfix-video-$V22"
 
 rm -rf "$P7/Out/$WIN/lz4" "$P7/Out/$WIN/lzma" "$P7/Out/$WIN/raw-notypetree" \
     "$P5/Out/$WIN/lz4" "$P5/Out/$WIN/lzma" "$P5/Out/$WIN/raw-notypetree" "$P5/Out/$WIN/extracted" \
-    "$P5/Out/Android/lz4" "$P5/Out/Android/lzma" "$P5/Out/Android/raw-notypetree" "$P5/Out/Player-Mono" \
+    "$P5/Out/Android/lz4" "$P5/Out/Android/lzma" "$P5/Out/Android/raw-notypetree" \
+    "$P5/Out/WebGL/lz4" "$P5/Out/WebGL/lzma" "$P5/Out/WebGL/raw-notypetree" "$P5/Out/Player-Mono" \
     "$P3/Out/$WIN/lz4" "$P3/Out/$WIN/lzma" "$P3/Out/$WIN/raw-notypetree" \
     "$P60/Out/$WIN/lz4" "$P60/Out/$WIN/lzma" "$P60/Out/$WIN/raw-notypetree" \
     "$P22/Out/$WIN/lz4" "$P22/Out/$WIN/lzma" "$P22/Out/$WIN/raw-notypetree" "$P22/Out/Player-Mono" \
     "$P21/Out/$WIN/lz4" "$P21/Out/$WIN/lzma" "$P21/Out/$WIN/raw-notypetree" \
     "$P19/Out/$WIN/lz4" "$P19/Out/$WIN/lzma" "$P19/Out/$WIN/raw-notypetree" "$P19/Out/Player-Mono" \
     "$PS5/Out" "$PS60/Out" "$PS22/Out" "$PS21/Out" "$PS19/Out" \
-    "$PH60/Out" "$PH22/Out" "$PH21/Out" "$PH19/Out"
+    "$PH60/Out" "$PH22/Out" "$PH21/Out" "$PH19/Out" \
+    "$PV60/Out" "$PV22/Out"
 
 fixture_project "$V7"
 run_method "$V7" "$P7" "$WIN" MakeAllFixture.BuildBundles "$V7-$WIN-bundles"
@@ -186,6 +201,7 @@ run_method "$V5" "$P5" "$WIN" MakeAllFixture.BuildBundles "$V5-$WIN-bundles"
 run_method "$V5" "$P5" "$WIN" MakeExtractedFixture.Build "$V5-extracted"
 run_method "$V5" "$P5" "$WIN" MakePlayerFixture.BuildMono "$V5-player-mono"
 run_method "$V5" "$P5" Android MakeAllFixture.BuildBundles "$V5-Android-bundles"
+run_method "$V5" "$P5" WebGL MakeAllFixture.BuildBundles "$V5-WebGL-bundles"
 
 fixture_project "$V3"
 run_method "$V3" "$P3" "$WIN" MakeAllFixture.BuildBundles "$V3-$WIN-bundles"
@@ -232,6 +248,12 @@ run_method "$V21" "$PH21" "$WIN" MakeHdrTerrainFixture.BuildBundles "$V21-hdrter
 hdr_terrain_project "$V19"
 run_method "$V19" "$PH19" "$WIN" MakeHdrTerrainFixture.BuildBundles "$V19-hdrterrain-$WIN"
 
+video_project "$V60"
+run_method "$V60" "$PV60" "$WIN" MakeVideoFixture.BuildBundles "$V60-video-$WIN"
+
+video_project "$V22"
+run_method "$V22" "$PV22" "$WIN" MakeVideoFixture.BuildBundles "$V22-video-$WIN"
+
 export_roundtrip_packages
 editor_roundtrip "$V3"
 editor_roundtrip "$V60"
@@ -246,6 +268,7 @@ put "$P5/Out/$WIN/raw-notypetree/fixture" 6000.5/fixture/$WIN/raw-notypetree/fix
 put "$P5/Out/$WIN/extracted/fixture" 6000.5/fixture/$WIN/extracted/fixture "$V5" "$WIN" "Scriptable Build Pipeline, ContentBuildFlags.ExtractTypeTree"
 put "$P5/Out/$WIN/extracted/typetrees.bin" 6000.5/fixture/$WIN/extracted/typetrees.bin "$V5" "$WIN" "CombineExtractedTypeTreeData"
 put "$P5/Out/Android/lz4/fixture" 6000.5/fixture/Android/lz4/fixture "$V5" Android "ChunkBasedCompression (LZ4)"
+put "$P5/Out/WebGL/lz4/fixture" 6000.5/fixture/WebGL/lz4/fixture "$V5" WebGL "ChunkBasedCompression (LZ4)"
 for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
     put "$P5/Out/Player-Mono/FixtureGame_Data/$name" 6000.5/player-mono/$name "$V5" "$WIN" "Player, Mono"
 done
@@ -255,12 +278,14 @@ put "$P3/Out/$WIN/lz4/fixture" 6000.3/fixture/$WIN/lz4/fixture "$V3" "$WIN" "Chu
 put "$P60/Out/$WIN/lz4/fixture" 6000.0/fixture/$WIN/lz4/fixture "$V60" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$PS60/Out/$WIN/sprites" 6000.0/$WIN/sprites "$V60" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$PH60/Out/$WIN/hdr-terrain" 6000.0/$WIN/hdr-terrain "$V60" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
+put "$PV60/Out/$WIN/video" 6000.0/$WIN/video "$V60" "$WIN" "ChunkBasedCompression (LZ4), VideoClip"
 put "$P22/Out/$WIN/lz4/fixture" 2022.3/fixture/$WIN/lz4/fixture "$V22" "$WIN" "ChunkBasedCompression (LZ4)"
 for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
     put "$P22/Out/Player-Mono/FixtureGame_Data/$name" 2022.3/player-mono/$name "$V22" "$WIN" "Player, Mono"
 done
 put "$PS22/Out/$WIN/sprites" 2022.3/$WIN/sprites "$V22" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$PH22/Out/$WIN/hdr-terrain" 2022.3/$WIN/hdr-terrain "$V22" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
+put "$PV22/Out/$WIN/video" 2022.3/$WIN/video "$V22" "$WIN" "ChunkBasedCompression (LZ4), VideoClip"
 put "$P21/Out/$WIN/lz4/fixture" 2021.3/fixture/$WIN/lz4/fixture "$V21" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$PS21/Out/$WIN/sprites" 2021.3/$WIN/sprites "$V21" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$PH21/Out/$WIN/hdr-terrain" 2021.3/$WIN/hdr-terrain "$V21" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
@@ -282,6 +307,7 @@ put "$WORK/asfix-roundtrip-$V22/roundtrip_report.json" editor-roundtrip/2022.3/r
 for truth in "$P5"/Truth/*; do
     put "$truth" "6000.5/fixture/Truth/$(basename "$truth")" "$V5" source "source data written by MakeAllFixture.Build"
 done
+put "$PV60/Truth/fixture_video.webm" "6000.5/fixture/Truth/fixture_video.webm" "$V60" source "source data written by MakeVideoFixture.Build"
 cp "$HERE/Fonts/OFL.txt" "$OUT/FONT-OFL.txt"
 write_manifest
 echo "Corpus written to $OUT (${#MANIFEST_ROWS[@]} files)"

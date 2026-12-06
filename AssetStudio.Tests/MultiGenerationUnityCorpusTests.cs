@@ -197,15 +197,18 @@ namespace AssetStudio.Tests
         [InlineData("2022.3/player-mono/sharedassets0.assets", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2022.3/StandaloneWindows64/sprites", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2022.3/StandaloneWindows64/hdr-terrain", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2022.3/StandaloneWindows64/video", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.0/StandaloneWindows64/sprites", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.0/StandaloneWindows64/hdr-terrain", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("6000.0/StandaloneWindows64/video", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null, "6000.3.18f1", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lzma/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/extracted/fixture", "6000.5/fixture/StandaloneWindows64/extracted/typetrees.bin", "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/Android/lz4/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.Android)]
+        [InlineData("6000.5/fixture/WebGL/lz4/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.WebGL)]
         [InlineData("6000.5/player-mono/sharedassets0.assets", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/StandaloneWindows64/sprites", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/Android/sprites", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.Android)]
@@ -240,6 +243,7 @@ namespace AssetStudio.Tests
                 ClassIDType.Texture2D,
                 ClassIDType.Texture2DArray,
                 ClassIDType.AudioClip,
+                ClassIDType.VideoClip,
                 ClassIDType.TextAsset,
                 ClassIDType.Mesh,
                 ClassIDType.Material,
@@ -312,6 +316,7 @@ namespace AssetStudio.Tests
                 ClassIDType.Texture2D,
                 ClassIDType.Texture2DArray,
                 ClassIDType.AudioClip,
+                ClassIDType.VideoClip,
                 ClassIDType.TextAsset,
                 ClassIDType.Mesh,
                 ClassIDType.Material,
@@ -1689,6 +1694,7 @@ namespace AssetStudio.Tests
             {
                 ClassIDType.Texture2D,
                 ClassIDType.AudioClip,
+                ClassIDType.VideoClip,
                 ClassIDType.TextAsset,
                 ClassIDType.Mesh,
                 ClassIDType.Material,
@@ -2062,6 +2068,270 @@ namespace AssetStudio.Tests
             Assert.Single(strippedTerrainData.m_SplatDatabase.m_AlphaTextures);
             Assert.Equal(2, strippedLayers.Count);
             Assert.All(strippedLayers, l => Assert.False(l.IsTruncated, $"{fixtureRelativePath}: stripped TerrainLayer '{l.m_Name}' truncated."));
+        }
+
+        [Theory]
+        [InlineData("2022.3/StandaloneWindows64/video", "2022.3.62f3")]
+        [InlineData("6000.0/StandaloneWindows64/video", "6000.0.85f2")]
+        public void RealUnityVideoClipFixtures_ReadExportCliAndPreviewInspectionVerification(
+            string fixtureRelativePath,
+            string expectedUnityVersion)
+        {
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+            var truthBytes = File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/fixture_video.webm"));
+            Assert.True(truthBytes.Length > 64 && truthBytes.Length < 15_000);
+            Assert.Equal(new byte[] { 0x1A, 0x45, 0xDF, 0xA3 }, truthBytes.Take(4).ToArray());
+
+            using var manager = new AssetsManager();
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+            Assert.StartsWith(expectedUnityVersion, sf.unityVersion, StringComparison.Ordinal);
+            Assert.Equal(SerializedFileFormatVersion.LargeFilesSupport, sf.header.m_Version);
+            Assert.Equal(BuildTarget.StandaloneWindows64, sf.m_TargetPlatform);
+
+            var videoClip = Assert.Single(sf.Objects.OfType<VideoClip>());
+            Assert.Equal("fixture_video", videoClip.m_Name);
+            Assert.Equal(32u, videoClip.m_Width);
+            Assert.Equal(32u, videoClip.m_Height);
+            Assert.Equal(6UL, videoClip.m_FrameCount);
+            Assert.InRange(videoClip.m_FrameRate, 29.9, 30.1);
+            Assert.EndsWith("fixture_video.webm", videoClip.m_OriginalPath, StringComparison.OrdinalIgnoreCase);
+            Assert.False(videoClip.HasAudio);
+            Assert.NotNull(videoClip.m_ExternalResources);
+            Assert.False(string.IsNullOrEmpty(videoClip.m_ExternalResources.m_Source));
+            Assert.Equal(truthBytes.Length, videoClip.m_ExternalResources.m_Size);
+
+            // 1) Byte-exact embedded resource bytes & WebM/VP8 header signature
+            var embeddedBytes = videoClip.m_VideoData.GetData();
+            Assert.Equal(truthBytes, embeddedBytes);
+            Assert.Contains("webm", Encoding.ASCII.GetString(embeddedBytes, 0, Math.Min(embeddedBytes.Length, 128)), StringComparison.Ordinal);
+            Assert.Contains("V_VP8", Encoding.ASCII.GetString(embeddedBytes, 0, Math.Min(embeddedBytes.Length, 512)), StringComparison.Ordinal);
+
+            // 2) Preview inspection metadata (no transcode required)
+            var headerSlice = embeddedBytes.AsSpan(0, Math.Min(embeddedBytes.Length, 512));
+            var previewInfo = VideoPreviewService.InspectVideoClip(videoClip, headerSlice);
+            Assert.Equal(".webm", previewInfo.RecommendedExtension);
+            Assert.Contains("WebM", previewInfo.ContainerFormat, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("VP8", previewInfo.VideoCodec, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(32, previewInfo.Width);
+            Assert.Equal(32, previewInfo.Height);
+            Assert.Equal(6UL, previewInfo.FrameCount);
+            Assert.InRange(previewInfo.EstimatedDurationSeconds, 0.19, 0.21);
+            Assert.False(previewInfo.HasAudio);
+            Assert.True(previewInfo.IsNativelySupportedByFFmpeg);
+            Assert.False(previewInfo.RequiresProxyTranscode);
+
+            // 3) Standard export service writes byte-exact .webm
+            using var temp = new TempDirectory();
+            var guiOutDir = Path.Combine(temp.Path, "gui");
+            Directory.CreateDirectory(guiOutDir);
+            var ctx = new ExportConversionContext(new List<SerializedFile> { sf });
+            var options = new ExportOptionsState();
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(videoClip, videoClip.m_Name), guiOutDir, ctx, options));
+            var guiExportedPath = Path.Combine(guiOutDir, "fixture_video.webm");
+            Assert.True(File.Exists(guiExportedPath), $"{fixtureRelativePath}: missing GUI exported fixture_video.webm");
+            Assert.Equal(truthBytes, File.ReadAllBytes(guiExportedPath));
+
+            // 4) CLI export writes byte-exact VideoClip/fixture_video.webm
+            var cliOutDir = Path.Combine(temp.Path, "cli");
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            int exit = CLI.CliRunner.Run(
+                ["export", bundlePath, "--type", "VideoClip", "--output", cliOutDir, "--no-local-profiles", "--no-decompression-cache"],
+                stdout,
+                stderr);
+            Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI export failed ({exit}): {stderr}");
+            Assert.DoesNotContain("failed", stdout.ToString(), StringComparison.OrdinalIgnoreCase);
+            var cliExportedPath = Path.Combine(cliOutDir, "VideoClip", "fixture_video.webm");
+            Assert.True(File.Exists(cliExportedPath), $"{fixtureRelativePath}: missing CLI exported VideoClip/fixture_video.webm");
+            Assert.Equal(truthBytes, File.ReadAllBytes(cliExportedPath));
+
+            // 5) Stripped-TypeTree binary reader consumes exact bytes and preserves all VideoClip metadata
+            using var strippedManager = new AssetsManager();
+            strippedManager.LoadFiles(bundlePath);
+            var strippedSf = Assert.Single(strippedManager.assetsFileList);
+            foreach (var st in strippedSf.m_Types)
+            {
+                st.m_Type = null;
+            }
+
+            VideoClip? strippedVideo = null;
+            foreach (var info in strippedSf.m_Objects)
+            {
+                var reader = new ObjectReader(strippedSf.reader, strippedSf, info);
+                reader.Reset();
+                var obj = AssetsManager.CreateObjectFromReader(reader);
+                long consumed = reader.Position - info.byteStart;
+                Assert.True(consumed <= info.byteSize, $"{fixtureRelativePath} (stripped): {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                if (obj is VideoClip vc)
+                {
+                    Assert.Equal(info.byteSize, consumed);
+                    strippedVideo = vc;
+                }
+            }
+
+            Assert.NotNull(strippedVideo);
+            Assert.Equal("fixture_video", strippedVideo!.m_Name);
+            Assert.Equal(32u, strippedVideo.m_Width);
+            Assert.Equal(32u, strippedVideo.m_Height);
+            Assert.Equal(6UL, strippedVideo.m_FrameCount);
+            Assert.InRange(strippedVideo.m_FrameRate, 29.9, 30.1);
+            Assert.Equal(truthBytes, strippedVideo.m_VideoData.GetData());
+        }
+
+        [Fact]
+        public void RealUnity6000_5WebGLFixture_ReadExportAndCliVerification()
+        {
+            const string fixtureRelativePath = "6000.5/fixture/WebGL/lz4/fixture";
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+
+            using var manager = new AssetsManager();
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+
+            Assert.Equal(SerializedFileFormatVersion.ExtractableTypeTree, sf.header.m_Version);
+            Assert.StartsWith("6000.5.10f1", sf.unityVersion, StringComparison.Ordinal);
+            Assert.Equal(BuildTarget.WebGL, sf.m_TargetPlatform);
+            Assert.Equal(0, sf.ExternalTypeTreeCount);
+            Assert.Equal(42, sf.Objects.Count);
+
+            // 1) Byte-exact TextAsset & Font verification
+            var texts = sf.Objects.OfType<TextAsset>().ToDictionary(t => t.m_Name, t => t, StringComparer.Ordinal);
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt")), texts["notes"].m_Script);
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/blob.bytes")), texts["blob"].m_Script);
+            var font = Assert.Single(sf.Objects.OfType<Font>());
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.FiraCodeFont), font.m_FontData);
+
+            // 2) WebGL Texture2D (RGBA32 / NPOT / mipmaps), Texture2DArray, and Cubemap verification
+            var textures = sf.Objects.OfType<Texture2D>().ToDictionary(t => t.m_Name, t => t, StringComparer.Ordinal);
+            foreach (var texName in new[] { "tex_rgba32", "tex_dxt1", "tex_dxt5", "tex_bc7", "tex_mips" })
+            {
+                Assert.Equal(TextureFormat.RGBA32, textures[texName].m_TextureFormat);
+                AssertTextureMatchesTruthPng(textures[texName], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern64.png"));
+            }
+            Assert.True(textures["tex_mips"].m_MipCount > 1, $"{fixtureRelativePath}: expected mipmaps on tex_mips.");
+            Assert.Equal(TextureFormat.RGBA32, textures["tex_npot"].m_TextureFormat);
+            AssertTextureMatchesTruthPng(textures["tex_npot"], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern50x30.png"));
+
+            var texArray = Assert.Single(sf.Objects.OfType<Texture2DArray>());
+            Assert.Equal((32, 32, 3), (texArray.m_Width, texArray.m_Height, texArray.m_Depth));
+            Assert.False(texArray.IsTruncated);
+
+            var cubemap = Assert.Single(sf.Objects.OfType<Cubemap>());
+            Assert.Equal((32, 32, 6), (cubemap.Image.m_Width, cubemap.Image.m_Height, cubemap.Image.m_ImageCount));
+
+            // 3) Real Unity WebGL AudioClip assets (AAC .m4a ISO BMFF payload)
+            var audioClips = sf.Objects.OfType<AudioClip>().ToDictionary(a => a.m_Name, a => a, StringComparer.Ordinal);
+            Assert.Equal(4, audioClips.Count);
+            foreach (var clipName in new[] { "sine_pcm", "sine_vorbis", "sine_adpcm", "stereo_pcm" })
+            {
+                var clip = audioClips[clipName];
+                Assert.Equal(AudioCompressionFormat.AAC, clip.m_CompressionFormat);
+                var converter = new AudioClipConverter(clip);
+                Assert.Equal(".m4a", converter.GetExtensionName());
+                var audioBytes = clip.m_AudioData.GetData();
+                Assert.True(audioBytes.Length > 1024, $"{fixtureRelativePath}/{clipName}: expected non-empty AAC .m4a data.");
+                Assert.Equal("ftyp"u8.ToArray(), audioBytes.AsSpan(4, 4).ToArray());
+            }
+
+            // 4) Mesh OBJ truth verification + skinned mesh + FixtureRoot GLB structural validation
+            using var temp = new TempDirectory();
+            var meshes = sf.Objects.OfType<Mesh>().ToDictionary(m => m.m_Name, m => m, StringComparer.Ordinal);
+            AssertGridMeshObjMatchesTruth(meshes["fixture_grid"], UnityFixtureCorpus.File("6000.5/fixture/Truth/fixture_grid.txt"), temp.Path, fixtureRelativePath);
+
+            var skinnedMesh = meshes["fixture_skinned"];
+            skinnedMesh.EnsureProcessed();
+            Assert.Equal(9, skinnedMesh.m_VertexCount);
+            Assert.Equal(2, skinnedMesh.m_SubMeshes.Length);
+            Assert.Equal(2, skinnedMesh.m_BindPose?.Length);
+
+            var rootGo = Assert.Single(sf.Objects.OfType<GameObject>(), g => g.m_Name == "FixtureRoot");
+            var glbPath = Path.Combine(temp.Path, "FixtureRoot.glb");
+            ModelExporter.ExportGltf(glbPath, new ModelConverter(rootGo, ImageFormat.Png), binary: true);
+            var glbValidation = Gltf2StructuralValidator.ValidateGlbFile(glbPath);
+            Assert.True(glbValidation.IsValid, $"{fixtureRelativePath} GLB invalid: {string.Join(Environment.NewLine, glbValidation.Errors)}");
+            Assert.Equal(2, glbValidation.MeshCount);
+            Assert.Equal(1, glbValidation.SkinCount);
+
+            // 5) Full CLI export (--type all) on real WebGL bundle
+            var cliOut = Path.Combine(temp.Path, "cli");
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            int exit = CLI.CliRunner.Run(
+                ["export", bundlePath, "--type", "all", "--output", cliOut, "--no-local-profiles", "--no-decompression-cache"],
+                stdout,
+                stderr);
+            Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI export failed ({exit}): {stderr}");
+            Assert.DoesNotContain("failed", stdout.ToString(), StringComparison.OrdinalIgnoreCase);
+
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt")),
+                File.ReadAllBytes(Path.Combine(cliOut, "TextAsset", "notes.txt")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/blob.bytes")),
+                File.ReadAllBytes(Path.Combine(cliOut, "TextAsset", "blob.bytes")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.FiraCodeFont),
+                File.ReadAllBytes(Path.Combine(cliOut, "Font", "fixture_font.ttf")));
+            foreach (var audioFile in new[] { "sine_pcm.m4a", "sine_vorbis.m4a", "sine_adpcm.m4a", "stereo_pcm.m4a" })
+            {
+                var m4aPath = Path.Combine(cliOut, "AudioClip", audioFile);
+                Assert.True(File.Exists(m4aPath), $"{fixtureRelativePath}: missing CLI AudioClip/{audioFile}");
+                Assert.Equal("ftyp"u8.ToArray(), File.ReadAllBytes(m4aPath).AsSpan(4, 4).ToArray());
+            }
+            Assert.Equal(6, Directory.GetFiles(Path.Combine(cliOut, "Texture2D"), "*.png").Length);
+            Assert.Equal(3, Directory.GetFiles(Path.Combine(cliOut, "Texture2DArray"), "*.png").Length);
+            Assert.Equal(6, Directory.GetFiles(Path.Combine(cliOut, "Cubemap"), "*.png").Length);
+            Assert.True(File.Exists(Path.Combine(cliOut, "Mesh", "fixture_grid.obj")));
+            Assert.True(File.Exists(Path.Combine(cliOut, "Mesh", "fixture_skinned.obj")));
+            Assert.Contains("Shader \"Fixture/Unlit\"", File.ReadAllText(Path.Combine(cliOut, "Shader", "Fixture_Unlit.shader"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("Material:", File.ReadAllText(Path.Combine(cliOut, "Material", "fixture_mat.mat"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("path: child", File.ReadAllText(Path.Combine(cliOut, "AnimationClip", "fixture_move.anim"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("AnimatorController:", File.ReadAllText(Path.Combine(cliOut, "AnimatorController", "fixture_ctrl.controller"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("\"title\": \"fixture data\"", File.ReadAllText(Path.Combine(cliOut, "MonoBehaviour", "fixture_data.json"), Encoding.UTF8), StringComparison.Ordinal);
+            var cliGlb = Path.Combine(cliOut, "Animator", "FixtureRoot.glb");
+            Assert.True(Gltf2StructuralValidator.ValidateGlbFile(cliGlb).IsValid);
+
+            // 6) Stripped-TypeTree binary reader check on WebGL bundle
+            using var strippedManager = new AssetsManager();
+            strippedManager.LoadFiles(bundlePath);
+            var strippedSf = Assert.Single(strippedManager.assetsFileList);
+            foreach (var st in strippedSf.m_Types)
+            {
+                st.m_Type = null;
+            }
+
+            var exactByteClasses = new HashSet<ClassIDType>
+            {
+                ClassIDType.Texture2D,
+                ClassIDType.Texture2DArray,
+                ClassIDType.AudioClip,
+                ClassIDType.TextAsset,
+                ClassIDType.Mesh,
+                ClassIDType.Material,
+                ClassIDType.AnimationClip,
+                ClassIDType.AnimatorController
+            };
+
+            foreach (var info in strippedSf.m_Objects)
+            {
+                var reader = new ObjectReader(strippedSf.reader, strippedSf, info);
+                reader.Reset();
+                var obj = AssetsManager.CreateObjectFromReader(reader);
+                long consumed = reader.Position - info.byteStart;
+                Assert.True(consumed <= info.byteSize, $"{fixtureRelativePath} (stripped): {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                if (exactByteClasses.Contains(reader.type))
+                {
+                    Assert.True(consumed == info.byteSize, $"{fixtureRelativePath} (stripped): {reader.type} {info.m_PathID} read {consumed}/{info.byteSize}");
+                }
+                if (obj is MeshRenderer mr)
+                {
+                    Assert.False(mr.IsTruncated);
+                    Assert.False(mr.UsedTypeTreeFallback);
+                }
+                else if (obj is SkinnedMeshRenderer smr)
+                {
+                    Assert.False(smr.IsTruncated);
+                    Assert.False(smr.UsedTypeTreeFallback);
+                }
+            }
         }
 
         // =========================================================================

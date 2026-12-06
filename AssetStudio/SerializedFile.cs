@@ -61,6 +61,46 @@ namespace AssetStudio
             return name?.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) == true ? GetStandaloneSiblingPath(name) : null;
         }
 
+        public const uint MaxPlausibleFormatVersion = 99;
+
+        /// <summary>
+        /// Classifies a raw serialized file format version, separating supported Unity formats,
+        /// plausible unrecognized/newer Unity format versions, and corrupt garbage values.
+        /// </summary>
+        public static AssetReadClassification ClassifyFormatVersion(uint rawVersion)
+        {
+            TryClassifyFormatVersion(rawVersion, out var classification, out _);
+            return classification;
+        }
+
+        /// <summary>
+        /// Classifies a raw serialized file format version and returns a diagnostic explanation.
+        /// Returns <c>true</c> when <paramref name="rawVersion"/> is supported by <see cref="SerializedFile"/>.
+        /// </summary>
+        public static bool TryClassifyFormatVersion(
+            uint rawVersion,
+            out AssetReadClassification classification,
+            out string diagnosticReason)
+        {
+            if (rawVersion == 0 || rawVersion > MaxPlausibleFormatVersion)
+            {
+                classification = AssetReadClassification.CorruptData;
+                diagnosticReason = $"Format version 0x{rawVersion:X8} ({rawVersion}) is outside plausible Unity serialized file range (1..{MaxPlausibleFormatVersion}).";
+                return false;
+            }
+
+            if (rawVersion is 2 or 3 or (>= 5 and <= 23) or 28)
+            {
+                classification = AssetReadClassification.Supported;
+                diagnosticReason = $"Supported Unity serialized file format {rawVersion}.";
+                return true;
+            }
+
+            classification = AssetReadClassification.VersionIncompatible;
+            diagnosticReason = $"Unrecognized or unsupported Unity serialized file format {rawVersion} (supported formats: 2-3, 5-23, 28).";
+            return false;
+        }
+
         public SerializedFile(FileReader reader, AssetsManager assetsManager)
             : this(reader, assetsManager, requireKnownFormat: false)
         {
@@ -79,11 +119,19 @@ namespace AssetStudio
             header = new SerializedFileHeader();
             header.m_MetadataSize = reader.ReadUInt32();
             header.m_FileSize = reader.ReadUInt32();
-            header.m_Version = (SerializedFileFormatVersion)reader.ReadUInt32();
-            if ((requireKnownFormat && header.m_Version < SerializedFileFormatVersion.Unknown_8) ||
-                (header.m_Version > SerializedFileFormatVersion.ExtractableTypeTree &&
-                 header.m_Version != SerializedFileFormatVersion.SharedTypeTrees))
-                throw new NotSupportedException($"Unsupported serialized file format {(uint)header.m_Version}.");
+            uint rawFormatVersion = reader.ReadUInt32();
+            header.m_Version = (SerializedFileFormatVersion)rawFormatVersion;
+            if (!TryClassifyFormatVersion(rawFormatVersion, out var formatClassification, out var formatReason))
+            {
+                if (formatClassification == AssetReadClassification.CorruptData)
+                {
+                    throw new InvalidDataException($"Corrupt serialized file format version 0x{rawFormatVersion:X8} ({rawFormatVersion}) in {fileName}: {formatReason}");
+                }
+
+                throw new NotSupportedException($"Unsupported serialized file format {rawFormatVersion} in {fileName}: {formatReason}");
+            }
+            if (requireKnownFormat && header.m_Version < SerializedFileFormatVersion.Unknown_8)
+                throw new NotSupportedException($"Unsupported serialized file format {rawFormatVersion} in {fileName}: strict format validation requires version 8 or newer.");
             header.m_DataOffset = reader.ReadUInt32();
 
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_9)
