@@ -1,0 +1,4416 @@
+#nullable enable
+using System;
+using System.Buffers.Binary;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using K4os.Compression.LZ4;
+
+namespace AssetStudio.Editing;
+
+public enum AssetEditCommandKind
+{
+    ReplaceTextAsset = 0,
+    ReplaceTexture2D = 1,
+    ModifyMaterialProperty = 2,
+    ModifyTransform = 3,
+    ModifyMonoBehaviourField = 4,
+    ReplaceRawObjectPayload = 5,
+    ReplaceAudioClip = 6,
+    ModifyAnimationClip = 7,
+    GenericSerializedField = 8
+}
+
+public enum EditSupportLevel
+{
+    Supported = 0,
+    Experimental = 1,
+    ReadOnly = 2
+}
+
+public enum ContainerCompressionKind
+{
+    Unknown = 0,
+    None = 1,
+    Lz4 = 2,
+    Lz4HC = 3,
+    Lzma = 4,
+    Lzham = 5,
+    Zstd = 6,
+    GZip = 7,
+    Brotli = 8
+}
+
+public enum ContainerStorageKind
+{
+    Unknown = 0,
+    StandaloneSerializedFile = 1,
+    UnityFsBundle = 2,
+    EncryptedUnityFsReversible = 3,
+    EncryptedUnityFsReadOnly = 4,
+    LegacyUnityWebOrRaw = 5,
+    WebFile = 6,
+    SplitArchive = 7,
+    StreamingOnly = 8,
+    ArchiveContainer = 9
+}
+
+public enum AssetEditValidationSeverity
+{
+    Info = 0,
+    Warning = 1,
+    Error = 2
+}
+
+public sealed record AssetEditValidationIssue(
+    string Code,
+    AssetEditValidationSeverity Severity,
+    string Message,
+    string? FieldPath = null);
+
+public sealed record GenericSerializedFieldPatch(
+    string FieldPath,
+    string ValueText,
+    string? ExpectedTypeTreeType = null);
+
+/// <summary>
+/// Non-throwing parameter carrier for Texture2D replacement validation when inputs have not yet been
+/// validated into a <see cref="Texture2DReplacementSpec"/>.
+/// </summary>
+public sealed record Texture2DEditRequest(
+    int Width,
+    int Height,
+    TextureFormat Format,
+    byte[] ImageData,
+    int MipCount = 1,
+    bool? WriteToStreamedResS = null,
+    string? ResSFileName = null)
+{
+    public Texture2DReplacementSpec ToReplacementSpec() =>
+        new(Width, Height, Format, ImageData, MipCount, WriteToStreamedResS, ResSFileName);
+}
+
+public sealed class AssetEditTarget
+{
+    public string ContainerFilePath { get; init; } = string.Empty;
+    public string SerializedFileName { get; init; } = string.Empty;
+    public long PathId { get; init; }
+    public ClassIDType ClassId { get; init; }
+    public string AssetName { get; init; } = string.Empty;
+    public string ScopedKey { get; init; } = string.Empty;
+    public string OriginalObjectSha256 { get; init; } = string.Empty;
+    public long OriginalByteSize { get; init; }
+
+    public static AssetEditTarget FromObject(
+        Object asset,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        if (asset.assetsFile == null)
+        {
+            throw new ArgumentException("Asset is not associated with a SerializedFile.", nameof(asset));
+        }
+
+        if (!asset.assetsFile.ObjectInfoDic.TryGetValue(asset.m_PathID, out var info))
+        {
+            throw new InvalidDataException($"PathID {asset.m_PathID} was not found in '{asset.assetsFile.fileName}'.");
+        }
+
+        return FromObjectInfo(
+            asset.assetsFile,
+            info,
+            ExtractAssetName(asset),
+            containerFilePath,
+            baseDirectory,
+            explicitFileScopeKey);
+    }
+
+    public static AssetEditTarget FromObjectInfo(
+        SerializedFile sourceFile,
+        ObjectInfo info,
+        string? assetName = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(sourceFile);
+        ArgumentNullException.ThrowIfNull(info);
+
+        string resolvedContainerPath = ResolveContainerPath(sourceFile, containerFilePath);
+        string fileScopeKey = !string.IsNullOrWhiteSpace(explicitFileScopeKey)
+            ? NormalizeScopeKey(explicitFileScopeKey!)
+            : ComputeCanonicalFileScopeKey(sourceFile, baseDirectory);
+        string scopedKey = string.Create(CultureInfo.InvariantCulture, $"{fileScopeKey}#{info.m_PathID}");
+
+        byte[] rawBytes = ReadRawObjectBytes(sourceFile, info);
+        string sha256 = ComputeSha256Hex(rawBytes);
+
+        return new AssetEditTarget
+        {
+            ContainerFilePath = resolvedContainerPath,
+            SerializedFileName = sourceFile.fileName ?? string.Empty,
+            PathId = info.m_PathID,
+            ClassId = (ClassIDType)info.classID,
+            AssetName = assetName ?? string.Empty,
+            ScopedKey = scopedKey,
+            OriginalObjectSha256 = sha256,
+            OriginalByteSize = info.byteSize
+        };
+    }
+
+    public static string ComputeCanonicalFileScopeKey(SerializedFile file, string? baseDirectory = null)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+
+        string sourcePath = !string.IsNullOrWhiteSpace(file.originalPath)
+            ? file.originalPath
+            : file.fullName ?? string.Empty;
+        string normalizedSource = NormalizeRelativeOrCanonicalPath(sourcePath, baseDirectory);
+        string fileName = !string.IsNullOrWhiteSpace(file.fileName)
+            ? file.fileName.Trim().Replace('\\', '/')
+            : ExtractFileName(normalizedSource);
+
+        StringComparison pathCmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        bool isStandalone = !string.IsNullOrWhiteSpace(file.originalPath)
+            && !string.IsNullOrWhiteSpace(file.fullName)
+            && string.Equals(
+                file.fullName.Replace('\\', '/'),
+                file.originalPath.Replace('\\', '/'),
+                pathCmp);
+
+        if (string.IsNullOrWhiteSpace(normalizedSource))
+        {
+            return NormalizeScopeKey(string.IsNullOrWhiteSpace(fileName) ? "unknown" : fileName);
+        }
+
+        if (isStandalone
+            || string.IsNullOrWhiteSpace(fileName)
+            || string.Equals(ExtractFileName(normalizedSource), fileName, pathCmp))
+        {
+            return NormalizeScopeKey(normalizedSource);
+        }
+
+        return NormalizeScopeKey($"{normalizedSource}::{fileName}");
+    }
+
+    public static string ExtractAssetName(Object? asset) => asset switch
+    {
+        GameObject go => go.m_Name ?? string.Empty,
+        NamedObject named => named.m_Name ?? string.Empty,
+        MonoBehaviour mb => mb.m_Name ?? string.Empty,
+        _ => string.Empty
+    };
+
+    public static string ComputeSha256Hex(ReadOnlySpan<byte> data) =>
+        Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+    internal static byte[] ReadRawObjectBytes(SerializedFile sourceFile, ObjectInfo info)
+    {
+        using var ms = new MemoryStream(checked((int)Math.Min(info.byteSize, int.MaxValue)));
+        sourceFile.WriteRawObject(info, ms);
+        return ms.ToArray();
+    }
+
+    private static string ResolveContainerPath(SerializedFile file, string? explicitContainerPath)
+    {
+        string raw = !string.IsNullOrWhiteSpace(explicitContainerPath)
+            ? explicitContainerPath!
+            : (!string.IsNullOrWhiteSpace(file.originalPath) ? file.originalPath : file.fullName ?? string.Empty);
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return Path.GetFullPath(raw);
+        }
+        catch
+        {
+            return raw.Trim();
+        }
+    }
+
+    private static string NormalizeScopeKey(string raw) =>
+        string.IsNullOrWhiteSpace(raw) ? "unknown" : raw.Trim().Replace('\\', '/');
+
+    private static string NormalizeRelativeOrCanonicalPath(string path, string? baseDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = path.Trim();
+        try
+        {
+            string fullPath = Path.GetFullPath(trimmed);
+            if (!string.IsNullOrWhiteSpace(baseDirectory))
+            {
+                string fullBase = Path.GetFullPath(baseDirectory);
+                string relative = Path.GetRelativePath(fullBase, fullPath);
+                if (!string.IsNullOrWhiteSpace(relative)
+                    && !relative.StartsWith("..", StringComparison.Ordinal)
+                    && !Path.IsPathRooted(relative))
+                {
+                    return relative.Replace('\\', '/');
+                }
+            }
+
+            return fullPath.Replace('\\', '/');
+        }
+        catch
+        {
+            return trimmed.Replace('\\', '/');
+        }
+    }
+
+    private static string ExtractFileName(string normalizedPath)
+    {
+        if (string.IsNullOrEmpty(normalizedPath))
+        {
+            return string.Empty;
+        }
+
+        int slash = normalizedPath.LastIndexOf('/');
+        return slash >= 0 ? normalizedPath[(slash + 1)..] : normalizedPath;
+    }
+}
+
+public sealed class AssetEditStateSnapshot
+{
+    private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
+    {
+        WriteIndented = false,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly byte[]? _rawBytes;
+
+    public AssetEditStateSnapshot(
+        string summary,
+        string payloadSha256,
+        long byteSize,
+        object? typedValue = null,
+        string? serializedSnapshotJson = null,
+        byte[]? rawBytes = null,
+        IReadOnlyDictionary<string, string>? metadata = null)
+    {
+        Summary = summary ?? string.Empty;
+        PayloadSha256 = payloadSha256 ?? string.Empty;
+        ByteSize = byteSize;
+        TypedValue = typedValue;
+        SerializedSnapshotJson = serializedSnapshotJson;
+        _rawBytes = rawBytes != null ? (byte[])rawBytes.Clone() : null;
+        Metadata = metadata != null
+            ? new Dictionary<string, string>(metadata, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+    }
+
+    public string Summary { get; }
+    public string PayloadSha256 { get; }
+    public long ByteSize { get; }
+
+    [JsonIgnore]
+    public object? TypedValue { get; }
+
+    public string? SerializedSnapshotJson { get; }
+    public bool HasRawBytes => _rawBytes != null;
+    public IReadOnlyDictionary<string, string> Metadata { get; }
+
+    public byte[]? GetRawBytesCopy() => _rawBytes != null ? (byte[])_rawBytes.Clone() : null;
+
+    public static AssetEditStateSnapshot FromBytes(
+        byte[] bytes,
+        string summary,
+        object? typedValue = null,
+        IReadOnlyDictionary<string, string>? metadata = null,
+        string? serializedSnapshotJson = null)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        byte[] clone = (byte[])bytes.Clone();
+        return new AssetEditStateSnapshot(
+            summary: summary,
+            payloadSha256: AssetEditTarget.ComputeSha256Hex(clone),
+            byteSize: clone.LongLength,
+            typedValue: typedValue ?? clone,
+            serializedSnapshotJson: serializedSnapshotJson,
+            rawBytes: clone,
+            metadata: metadata);
+    }
+
+    public static AssetEditStateSnapshot FromTypedValue(
+        object? typedValue,
+        string summary,
+        byte[]? canonicalBytes = null,
+        IReadOnlyDictionary<string, string>? metadata = null,
+        string? serializedSnapshotJson = null)
+    {
+        string json = serializedSnapshotJson ?? SerializeSummaryObject(typedValue, summary, metadata);
+        byte[] hashSource = canonicalBytes ?? Encoding.UTF8.GetBytes(json);
+        return new AssetEditStateSnapshot(
+            summary: summary,
+            payloadSha256: AssetEditTarget.ComputeSha256Hex(hashSource),
+            byteSize: canonicalBytes?.LongLength ?? hashSource.LongLength,
+            typedValue: typedValue,
+            serializedSnapshotJson: json,
+            rawBytes: canonicalBytes,
+            metadata: metadata);
+    }
+
+    public static AssetEditStateSnapshot CaptureFromObject(
+        Object asset,
+        SerializedFile sourceFile,
+        AssetEditCommandKind kind,
+        string? fieldPath = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(sourceFile);
+
+        if (!sourceFile.ObjectInfoDic.TryGetValue(asset.m_PathID, out var info))
+        {
+            throw new InvalidDataException($"PathID {asset.m_PathID} was not found in '{sourceFile.fileName}'.");
+        }
+
+        byte[] rawObjectBytes = AssetEditTarget.ReadRawObjectBytes(sourceFile, info);
+        var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["classId"] = asset.type.ToString(),
+            ["pathId"] = asset.m_PathID.ToString(CultureInfo.InvariantCulture),
+            ["objectByteSize"] = info.byteSize.ToString(CultureInfo.InvariantCulture)
+        };
+
+        object? typedSnapshot = null;
+        string summary;
+        string? snapshotJson = null;
+
+        switch (asset)
+        {
+            case TextAsset textAsset:
+                byte[] scriptCopy = textAsset.m_Script != null ? (byte[])textAsset.m_Script.Clone() : Array.Empty<byte>();
+                typedSnapshot = scriptCopy;
+                metadata["scriptByteLength"] = scriptCopy.Length.ToString(CultureInfo.InvariantCulture);
+                metadata["scriptSha256"] = AssetEditTarget.ComputeSha256Hex(scriptCopy);
+                summary = string.Create(CultureInfo.InvariantCulture, $"TextAsset '{textAsset.m_Name}' ({scriptCopy.Length} byte(s))");
+                snapshotJson = JsonSerializer.Serialize(new
+                {
+                    name = textAsset.m_Name ?? string.Empty,
+                    scriptByteLength = scriptCopy.Length,
+                    scriptSha256 = metadata["scriptSha256"]
+                }, SnapshotJsonOptions);
+                break;
+
+            case Texture2D tex:
+                metadata["width"] = tex.m_Width.ToString(CultureInfo.InvariantCulture);
+                metadata["height"] = tex.m_Height.ToString(CultureInfo.InvariantCulture);
+                metadata["format"] = tex.m_TextureFormat.ToString();
+                metadata["mipCount"] = tex.m_MipCount.ToString(CultureInfo.InvariantCulture);
+                metadata["streamed"] = (!string.IsNullOrEmpty(tex.m_StreamData?.path) && tex.m_StreamData.size > 0).ToString();
+                summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Texture2D '{tex.m_Name}' ({tex.m_Width}x{tex.m_Height} {tex.m_TextureFormat}, {tex.m_MipCount} mip(s))");
+                snapshotJson = JsonSerializer.Serialize(new
+                {
+                    name = tex.m_Name ?? string.Empty,
+                    width = tex.m_Width,
+                    height = tex.m_Height,
+                    format = tex.m_TextureFormat.ToString(),
+                    mipCount = tex.m_MipCount,
+                    streamPath = tex.m_StreamData?.path ?? string.Empty
+                }, SnapshotJsonOptions);
+                break;
+
+            case Material mat:
+                metadata["floatCount"] = (mat.m_SavedProperties?.m_Floats?.Length ?? 0).ToString(CultureInfo.InvariantCulture);
+                metadata["colorCount"] = (mat.m_SavedProperties?.m_Colors?.Length ?? 0).ToString(CultureInfo.InvariantCulture);
+                metadata["texEnvCount"] = (mat.m_SavedProperties?.m_TexEnvs?.Length ?? 0).ToString(CultureInfo.InvariantCulture);
+                metadata["customRenderQueue"] = mat.m_CustomRenderQueue.ToString(CultureInfo.InvariantCulture);
+                summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Material '{mat.m_Name}' (queue={mat.m_CustomRenderQueue}, floats={metadata["floatCount"]}, colors={metadata["colorCount"]})");
+                snapshotJson = JsonSerializer.Serialize(new
+                {
+                    name = mat.m_Name ?? string.Empty,
+                    customRenderQueue = mat.m_CustomRenderQueue,
+                    enableInstancingVariants = mat.m_EnableInstancingVariants,
+                    doubleSidedGI = mat.m_DoubleSidedGI,
+                    floats = mat.m_SavedProperties?.m_Floats?.ToDictionary(static kv => kv.Key, static kv => kv.Value),
+                    ints = mat.m_SavedProperties?.m_Ints?.ToDictionary(static kv => kv.Key, static kv => kv.Value),
+                    colors = mat.m_SavedProperties?.m_Colors?.ToDictionary(static kv => kv.Key, static kv => new[] { kv.Value.R, kv.Value.G, kv.Value.B, kv.Value.A })
+                }, SnapshotJsonOptions);
+                break;
+
+            case Transform transform:
+                typedSnapshot = new TransformEditSpec
+                {
+                    LocalRotation = transform.m_LocalRotation,
+                    LocalPosition = transform.m_LocalPosition,
+                    LocalScale = transform.m_LocalScale
+                };
+                summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{asset.type} pos=({transform.m_LocalPosition.X:0.###}, {transform.m_LocalPosition.Y:0.###}, {transform.m_LocalPosition.Z:0.###}), scale=({transform.m_LocalScale.X:0.###}, {transform.m_LocalScale.Y:0.###}, {transform.m_LocalScale.Z:0.###})");
+                snapshotJson = JsonSerializer.Serialize(new
+                {
+                    localPosition = new[] { transform.m_LocalPosition.X, transform.m_LocalPosition.Y, transform.m_LocalPosition.Z },
+                    localRotation = new[] { transform.m_LocalRotation.X, transform.m_LocalRotation.Y, transform.m_LocalRotation.Z, transform.m_LocalRotation.W },
+                    localScale = new[] { transform.m_LocalScale.X, transform.m_LocalScale.Y, transform.m_LocalScale.Z }
+                }, SnapshotJsonOptions);
+                break;
+
+            case AudioClip audioClip:
+                metadata["channels"] = audioClip.m_Channels.ToString(CultureInfo.InvariantCulture);
+                metadata["frequency"] = audioClip.m_Frequency.ToString(CultureInfo.InvariantCulture);
+                metadata["bitsPerSample"] = audioClip.m_BitsPerSample.ToString(CultureInfo.InvariantCulture);
+                metadata["compressionFormat"] = audioClip.m_CompressionFormat.ToString();
+                summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"AudioClip '{audioClip.m_Name}' ({audioClip.m_Channels}ch {audioClip.m_Frequency}Hz {audioClip.m_Length:0.###}s)");
+                snapshotJson = JsonSerializer.Serialize(new
+                {
+                    name = audioClip.m_Name ?? string.Empty,
+                    channels = audioClip.m_Channels,
+                    frequency = audioClip.m_Frequency,
+                    bitsPerSample = audioClip.m_BitsPerSample,
+                    length = audioClip.m_Length,
+                    compressionFormat = audioClip.m_CompressionFormat.ToString()
+                }, SnapshotJsonOptions);
+                break;
+
+            case AnimationClip animClip:
+                metadata["sampleRate"] = animClip.m_SampleRate.ToString(CultureInfo.InvariantCulture);
+                metadata["wrapMode"] = animClip.m_WrapMode.ToString(CultureInfo.InvariantCulture);
+                metadata["legacy"] = animClip.m_Legacy.ToString();
+                summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"AnimationClip '{animClip.m_Name}' ({animClip.m_SampleRate:0.###} fps, legacy={animClip.m_Legacy})");
+                snapshotJson = JsonSerializer.Serialize(new
+                {
+                    name = animClip.m_Name ?? string.Empty,
+                    sampleRate = animClip.m_SampleRate,
+                    wrapMode = animClip.m_WrapMode,
+                    legacy = animClip.m_Legacy
+                }, SnapshotJsonOptions);
+                break;
+
+            default:
+                summary = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{asset.type} PathID {asset.m_PathID} ({rawObjectBytes.Length} byte(s))");
+                break;
+        }
+
+        if (!string.IsNullOrWhiteSpace(fieldPath)
+            && info.serializedType?.m_Type is { m_Nodes.Count: > 0 } typeTree
+            && TypeTreeFieldPatcher.TryReadFieldText(sourceFile, info, typeTree, fieldPath!, out string? currentFieldValue))
+        {
+            metadata["fieldPath"] = fieldPath!;
+            metadata["fieldBeforeValue"] = currentFieldValue ?? string.Empty;
+        }
+
+        return new AssetEditStateSnapshot(
+            summary: summary,
+            payloadSha256: AssetEditTarget.ComputeSha256Hex(rawObjectBytes),
+            byteSize: rawObjectBytes.LongLength,
+            typedValue: typedSnapshot,
+            serializedSnapshotJson: snapshotJson,
+            rawBytes: rawObjectBytes,
+            metadata: metadata);
+    }
+
+    private static string SerializeSummaryObject(
+        object? typedValue,
+        string summary,
+        IReadOnlyDictionary<string, string>? metadata)
+    {
+        try
+        {
+            if (typedValue is TransformEditSpec tSpec)
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    localPosition = tSpec.LocalPosition.HasValue ? new[] { tSpec.LocalPosition.Value.X, tSpec.LocalPosition.Value.Y, tSpec.LocalPosition.Value.Z } : null,
+                    localRotation = tSpec.LocalRotation.HasValue ? new[] { tSpec.LocalRotation.Value.X, tSpec.LocalRotation.Value.Y, tSpec.LocalRotation.Value.Z, tSpec.LocalRotation.Value.W } : null,
+                    localScale = tSpec.LocalScale.HasValue ? new[] { tSpec.LocalScale.Value.X, tSpec.LocalScale.Value.Y, tSpec.LocalScale.Value.Z } : null
+                }, SnapshotJsonOptions);
+            }
+
+            if (typedValue is MaterialEditSpec mSpec)
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    colors = mSpec.Colors?.ToDictionary(static kv => kv.Key, static kv => new[] { kv.Value.R, kv.Value.G, kv.Value.B, kv.Value.A }),
+                    floats = mSpec.Floats,
+                    ints = mSpec.Ints,
+                    textures = mSpec.Textures?.Select(static t => new
+                    {
+                        t.PropertyName,
+                        t.FileId,
+                        t.PathId,
+                        scale = t.Scale.HasValue ? new[] { t.Scale.Value.X, t.Scale.Value.Y } : null,
+                        offset = t.Offset.HasValue ? new[] { t.Offset.Value.X, t.Offset.Value.Y } : null
+                    }),
+                    removeProperties = mSpec.RemoveProperties,
+                    shaderPPtr = mSpec.ShaderPPtr.HasValue ? new { mSpec.ShaderPPtr.Value.FileId, mSpec.ShaderPPtr.Value.PathId } : null,
+                    mSpec.CustomRenderQueue,
+                    mSpec.EnableInstancingVariants,
+                    mSpec.DoubleSidedGI,
+                    mSpec.AddValidKeywords,
+                    mSpec.RemoveValidKeywords
+                }, SnapshotJsonOptions);
+            }
+
+            if (typedValue is IReadOnlyList<MonoBehaviourFieldPatch> mbPatches)
+            {
+                return JsonSerializer.Serialize(mbPatches, SnapshotJsonOptions);
+            }
+
+            if (typedValue is IReadOnlyList<GenericSerializedFieldPatch> genericPatches)
+            {
+                return JsonSerializer.Serialize(genericPatches, SnapshotJsonOptions);
+            }
+
+            return JsonSerializer.Serialize(new { summary, metadata }, SnapshotJsonOptions);
+        }
+        catch
+        {
+            return JsonSerializer.Serialize(new { summary }, SnapshotJsonOptions);
+        }
+    }
+}
+
+public sealed record AssetEditCapabilityQuery(
+    ClassIDType ClassId,
+    string UnityVersion,
+    SerializedFileFormatVersion FormatVersion,
+    bool HasTypeTrees,
+    ContainerCompressionKind CompressionKind,
+    ContainerStorageKind StorageKind,
+    AssetEditCommandKind? CommandKind = null,
+    bool IsLittleEndian = true,
+    BuildTarget TargetPlatform = BuildTarget.StandaloneWindows64,
+    bool HasExternalTypeTree = false,
+    bool HasUnresolvedExternalTypeTrees = false,
+    bool? HasObjectTypeTree = null,
+    long ObjectByteOffset = 0,
+    long ObjectByteSize = 0,
+    long ContainerByteLength = 0)
+{
+    public static AssetEditCapabilityQuery FromSerializedFile(
+        SerializedFile sourceFile,
+        ObjectInfo? objectInfo,
+        AssetEditCommandKind? commandKind = null,
+        ContainerCompressionKind? compressionKind = null,
+        ContainerStorageKind? storageKind = null,
+        bool hasExternalTypeTree = false)
+    {
+        ArgumentNullException.ThrowIfNull(sourceFile);
+
+        bool fileHasTypeTrees = sourceFile.m_Types != null
+            && sourceFile.m_Types.Any(static t => t.m_Type is { m_Nodes.Count: > 0 });
+        bool objHasTypeTree = objectInfo?.serializedType?.m_Type is { m_Nodes.Count: > 0 };
+        bool isLittleEndian = sourceFile.header.m_Version >= SerializedFileFormatVersion.Unknown_9
+            ? sourceFile.header.m_Endianess == 0
+            : sourceFile.reader?.Endian != EndianType.BigEndian;
+
+        ContainerStorageKind resolvedStorage = storageKind ?? InferStorageKind(sourceFile);
+        ContainerCompressionKind resolvedCompression = compressionKind
+            ?? (resolvedStorage == ContainerStorageKind.StandaloneSerializedFile
+                ? ContainerCompressionKind.None
+                : ContainerCompressionKind.Lz4);
+
+        long containerLength = 0;
+        try
+        {
+            if (sourceFile.reader?.BaseStream?.CanSeek == true)
+            {
+                containerLength = sourceFile.reader.BaseStream.Length;
+            }
+        }
+        catch
+        {
+            containerLength = 0;
+        }
+
+        return new AssetEditCapabilityQuery(
+            ClassId: objectInfo != null ? (ClassIDType)objectInfo.classID : ClassIDType.UnknownType,
+            UnityVersion: sourceFile.unityVersion ?? string.Empty,
+            FormatVersion: sourceFile.header.m_Version,
+            HasTypeTrees: fileHasTypeTrees,
+            CompressionKind: resolvedCompression,
+            StorageKind: resolvedStorage,
+            CommandKind: commandKind,
+            IsLittleEndian: isLittleEndian,
+            TargetPlatform: sourceFile.m_TargetPlatform,
+            HasExternalTypeTree: hasExternalTypeTree,
+            HasUnresolvedExternalTypeTrees: sourceFile.ExternalTypeTreeCount > 0,
+            HasObjectTypeTree: objectInfo != null ? objHasTypeTree : null,
+            ObjectByteOffset: objectInfo?.byteStart ?? 0,
+            ObjectByteSize: objectInfo?.byteSize ?? 0,
+            ContainerByteLength: containerLength);
+    }
+
+    private static ContainerStorageKind InferStorageKind(SerializedFile file)
+    {
+        string origPath = file.originalPath ?? string.Empty;
+        string fullName = file.fullName ?? string.Empty;
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (!string.IsNullOrWhiteSpace(origPath) && File.Exists(origPath))
+        {
+            var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(origPath);
+            if (probe.StorageKind != ContainerStorageKind.Unknown)
+            {
+                return probe.StorageKind;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(origPath)
+            && !string.IsNullOrWhiteSpace(fullName)
+            && string.Equals(origPath.Replace('\\', '/'), fullName.Replace('\\', '/'), cmp))
+        {
+            return ContainerStorageKind.StandaloneSerializedFile;
+        }
+
+        return ContainerStorageKind.UnityFsBundle;
+    }
+}
+
+public sealed record AssetEditCapabilityAssessment(
+    EditSupportLevel SupportLevel,
+    string Reason,
+    IReadOnlyList<string> InvariantRequirements,
+    AssetEditCapabilityQuery Query)
+{
+    public bool CanWrite => SupportLevel != EditSupportLevel.ReadOnly;
+    public bool IsBlocked => SupportLevel == EditSupportLevel.ReadOnly;
+}
+
+public sealed record ContainerCapabilityProbeResult(
+    string FilePath,
+    ContainerStorageKind StorageKind,
+    ContainerCompressionKind CompressionKind,
+    uint? BundleFormatVersion,
+    string? BundleSignature,
+    string? ReEncryptProfileId,
+    string DiagnosticReason);
+
+/// <summary>
+/// Central edit capability and invariant-refusal registry. Classifies containers, serialized file
+/// formats, engine versions, TypeTree availability, and Unity classes into Supported, Experimental,
+/// or ReadOnly, refusing mutations before any bytes are written whenever invariants cannot be guaranteed.
+/// </summary>
+public sealed class AssetEditCapabilityRegistry
+{
+    public static AssetEditCapabilityRegistry Default { get; } = new();
+
+    private static readonly string[] CoreSerializedFileInvariants =
+    {
+        "Preserve little-endian format 22/23 header layout and exact 64-bit m_FileSize.",
+        "Preserve 8-byte object alignment and zero-only inter-object padding.",
+        "Keep every unaffected object PathID, ClassID, ByteSize, and raw payload bit-for-bit identical.",
+        "Preserve m_Externals and all PPtr references across unaffected objects."
+    };
+
+    private static readonly string[] UnityFsBundleInvariants =
+    {
+        "Preserve UnityFS v6-v8 container header, directory entry order, flags, and inter-entry alignment.",
+        "Re-read repacked bundle blocks and verify every untouched directory entry byte-for-byte."
+    };
+
+    private static readonly string[] TypeTreeInvariants =
+    {
+        "Require complete TypeTree layout for the target object; never drop unknown trailing fields.",
+        "Verify exact TypeTree byte consumption matches object byteSize before and after mutation."
+    };
+
+    public AssetEditCapabilityAssessment Assess(
+        ClassIDType classId,
+        string unityVersion,
+        SerializedFileFormatVersion formatVersion,
+        bool hasTypeTrees,
+        ContainerCompressionKind compressionKind,
+        ContainerStorageKind storageKind,
+        AssetEditCommandKind? commandKind = null,
+        bool isLittleEndian = true,
+        BuildTarget targetPlatform = BuildTarget.StandaloneWindows64,
+        bool hasExternalTypeTree = false,
+        long objectByteOffset = 0,
+        long objectByteSize = 0,
+        long containerByteLength = 0)
+    {
+        var query = new AssetEditCapabilityQuery(
+            ClassId: classId,
+            UnityVersion: unityVersion ?? string.Empty,
+            FormatVersion: formatVersion,
+            HasTypeTrees: hasTypeTrees,
+            CompressionKind: compressionKind,
+            StorageKind: storageKind,
+            CommandKind: commandKind,
+            IsLittleEndian: isLittleEndian,
+            TargetPlatform: targetPlatform,
+            HasExternalTypeTree: hasExternalTypeTree,
+            ObjectByteOffset: objectByteOffset,
+            ObjectByteSize: objectByteSize,
+            ContainerByteLength: containerByteLength);
+        return Assess(query);
+    }
+
+    public AssetEditCapabilityAssessment AssessSerializedFileObject(
+        SerializedFile sourceFile,
+        ObjectInfo? objectInfo,
+        AssetEditCommandKind? commandKind = null,
+        ContainerCompressionKind? compressionKind = null,
+        ContainerStorageKind? storageKind = null,
+        bool hasExternalTypeTree = false)
+    {
+        ArgumentNullException.ThrowIfNull(sourceFile);
+
+        ContainerStorageKind? resolvedStorage = storageKind;
+        ContainerCompressionKind? resolvedCompression = compressionKind;
+        if ((!resolvedStorage.HasValue || !resolvedCompression.HasValue)
+            && !string.IsNullOrWhiteSpace(sourceFile.originalPath)
+            && File.Exists(sourceFile.originalPath))
+        {
+            var probe = ProbeContainerCapabilities(sourceFile.originalPath);
+            resolvedStorage ??= probe.StorageKind;
+            resolvedCompression ??= probe.CompressionKind;
+        }
+
+        var query = AssetEditCapabilityQuery.FromSerializedFile(
+            sourceFile,
+            objectInfo,
+            commandKind,
+            resolvedCompression,
+            resolvedStorage,
+            hasExternalTypeTree);
+        return Assess(query);
+    }
+
+    public AssetEditCapabilityAssessment Assess(AssetEditCapabilityQuery query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        // 1. Corrupt, negative, or out-of-bounds object layout
+        if (query.ObjectByteOffset < 0 || query.ObjectByteSize < 0)
+        {
+            return Refused(
+                query,
+                $"Object bounds are negative (offset={query.ObjectByteOffset}, size={query.ObjectByteSize}); refusing write to prevent corruption.",
+                CoreSerializedFileInvariants);
+        }
+
+        if (query.ContainerByteLength > 0)
+        {
+            if ((query.ObjectByteOffset > 0 && query.ObjectByteSize == 0)
+                || query.ObjectByteSize > query.ContainerByteLength
+                || query.ObjectByteOffset > query.ContainerByteLength - query.ObjectByteSize)
+            {
+                return Refused(
+                    query,
+                    $"Object range [{query.ObjectByteOffset}..{query.ObjectByteOffset + query.ObjectByteSize}) is empty or exceeds container length ({query.ContainerByteLength} bytes).",
+                    CoreSerializedFileInvariants);
+            }
+        }
+
+        // 2. Endianness invariant
+        if (!query.IsLittleEndian)
+        {
+            return Refused(
+                query,
+                "Big-endian SerializedFile editing is not supported; refusing write to preserve byte-order invariants.",
+                CoreSerializedFileInvariants);
+        }
+
+        // 3. Storage kind invariant
+        switch (query.StorageKind)
+        {
+            case ContainerStorageKind.StandaloneSerializedFile:
+            case ContainerStorageKind.UnityFsBundle:
+            case ContainerStorageKind.EncryptedUnityFsReversible:
+                break;
+
+            case ContainerStorageKind.SplitArchive:
+                return Refused(
+                    query,
+                    "Split-archive containers (.splitN) cannot be rewritten in-place without an explicit split-archive rewriter; marked ReadOnly.",
+                    UnityFsBundleInvariants);
+
+            case ContainerStorageKind.StreamingOnly:
+                return Refused(
+                    query,
+                    "Streaming-only containers do not support safe full-container verification and rewriting; marked ReadOnly.",
+                    UnityFsBundleInvariants);
+
+            case ContainerStorageKind.EncryptedUnityFsReadOnly:
+                return Refused(
+                    query,
+                    "Container is encrypted by a read-only decryption provider without reversible re-encryption support; marked ReadOnly.",
+                    UnityFsBundleInvariants);
+
+            case ContainerStorageKind.LegacyUnityWebOrRaw:
+                return Refused(
+                    query,
+                    "Legacy UnityWeb/UnityRaw bundle formats are ReadOnly; only UnityFS v6-v8 containers support verified repacking.",
+                    UnityFsBundleInvariants);
+
+            case ContainerStorageKind.WebFile:
+            case ContainerStorageKind.ArchiveContainer:
+            case ContainerStorageKind.Unknown:
+            default:
+                return Refused(
+                    query,
+                    $"Container storage kind '{query.StorageKind}' has no verified invariant-preserving writer; marked ReadOnly.",
+                    UnityFsBundleInvariants);
+        }
+
+        // 4. Compression kind invariant
+        if (query.StorageKind == ContainerStorageKind.StandaloneSerializedFile
+            && query.CompressionKind != ContainerCompressionKind.None)
+        {
+            return Refused(
+                query,
+                $"Standalone SerializedFile cannot use container compression '{query.CompressionKind}'; expected None.",
+                CoreSerializedFileInvariants);
+        }
+
+        switch (query.CompressionKind)
+        {
+            case ContainerCompressionKind.None:
+            case ContainerCompressionKind.Lz4:
+            case ContainerCompressionKind.Lz4HC:
+            case ContainerCompressionKind.Lzma:
+                break;
+
+            case ContainerCompressionKind.Lzham:
+            case ContainerCompressionKind.Zstd:
+            case ContainerCompressionKind.GZip:
+            case ContainerCompressionKind.Brotli:
+            case ContainerCompressionKind.Unknown:
+            default:
+                return Refused(
+                    query,
+                    $"Container compression '{query.CompressionKind}' is not supported for invariant-preserving repacking; marked ReadOnly.",
+                    UnityFsBundleInvariants);
+        }
+
+        // 5. SerializedFile format version invariant (object splicing supports formats 22 and 23)
+        if (query.FormatVersion is not (SerializedFileFormatVersion.LargeFilesSupport or SerializedFileFormatVersion.ExtractableTypeTree))
+        {
+            return Refused(
+                query,
+                $"SerializedFile format version {(uint)query.FormatVersion} ({query.FormatVersion}) is ReadOnly; verified object patching requires format 22 or 23.",
+                CoreSerializedFileInvariants);
+        }
+
+        // 6. Platform & Unity engine version invariants
+        if (query.TargetPlatform is BuildTarget.NoTarget or BuildTarget.UnknownPlatform)
+        {
+            return Refused(
+                query,
+                $"Target platform '{query.TargetPlatform}' is ReadOnly; editor/unknown platform layouts are refused to prevent prefix misalignment.",
+                CoreSerializedFileInvariants);
+        }
+
+        if (!IsSupportedEngineVersion(query.UnityVersion, out bool isTuanjie))
+        {
+            return Refused(
+                query,
+                $"Unity version '{query.UnityVersion}' is stripped or outside the verified editing range (Unity 2020-2023, 6000.x, or supported Tuanjie releases).",
+                CoreSerializedFileInvariants);
+        }
+
+        bool effectiveHasTypeTree = (query.HasObjectTypeTree ?? query.HasTypeTrees) || query.HasExternalTypeTree;
+        var invariants = new List<string>(CoreSerializedFileInvariants);
+        if (query.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible)
+        {
+            invariants.AddRange(UnityFsBundleInvariants);
+        }
+        if (query.CompressionKind == ContainerCompressionKind.Lzma)
+        {
+            invariants.Add("LZMA source bundles are repacked into verified UnityFS chunk-based LZ4/LZ4HC or uncompressed storage blocks.");
+        }
+
+        // 7. Command- and class-specific invariants
+        if (query.CommandKind.HasValue)
+        {
+            return AssessCommandCapability(query, effectiveHasTypeTree, isTuanjie, invariants);
+        }
+
+        return AssessClassCapability(query, effectiveHasTypeTree, isTuanjie, invariants);
+    }
+
+    public static ContainerCapabilityProbeResult ProbeContainerCapabilities(string containerFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(containerFilePath))
+        {
+            return new ContainerCapabilityProbeResult(
+                string.Empty,
+                ContainerStorageKind.Unknown,
+                ContainerCompressionKind.Unknown,
+                null,
+                null,
+                null,
+                "Container file path is empty.");
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(containerFilePath);
+        }
+        catch (Exception ex)
+        {
+            return new ContainerCapabilityProbeResult(
+                containerFilePath,
+                ContainerStorageKind.Unknown,
+                ContainerCompressionKind.Unknown,
+                null,
+                null,
+                null,
+                $"Invalid container path: {ex.Message}");
+        }
+
+        string fileName = Path.GetFileName(fullPath);
+        if (IsSplitArchiveFileName(fileName))
+        {
+            return new ContainerCapabilityProbeResult(
+                fullPath,
+                ContainerStorageKind.SplitArchive,
+                ContainerCompressionKind.Unknown,
+                null,
+                null,
+                null,
+                $"File '{fileName}' is a Unity split-archive fragment.");
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            return new ContainerCapabilityProbeResult(
+                fullPath,
+                ContainerStorageKind.Unknown,
+                ContainerCompressionKind.Unknown,
+                null,
+                null,
+                null,
+                $"Container file does not exist on disk: '{fullPath}'.");
+        }
+
+        using var fs = File.Open(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var plainReader = FileReader.OpenPlain(fullPath, fs);
+
+        switch (plainReader.FileType)
+        {
+            case FileType.AssetsFile:
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.StandaloneSerializedFile,
+                    ContainerCompressionKind.None,
+                    null,
+                    null,
+                    null,
+                    "Standalone Unity SerializedFile.");
+
+            case FileType.BundleFile:
+                return ProbePlainBundleHeader(fullPath, fs, reEncryptProfileId: null, isEncrypted: false);
+
+            case FileType.WebFile:
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.WebFile,
+                    ContainerCompressionKind.None,
+                    null,
+                    "UnityWebData1.0",
+                    null,
+                    "Unity WebFile container is ReadOnly.");
+
+            case FileType.GZipFile:
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.ArchiveContainer,
+                    ContainerCompressionKind.GZip,
+                    null,
+                    null,
+                    null,
+                    "GZip-compressed container is ReadOnly.");
+
+            case FileType.BrotliFile:
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.ArchiveContainer,
+                    ContainerCompressionKind.Brotli,
+                    null,
+                    null,
+                    null,
+                    "Brotli-compressed container is ReadOnly.");
+
+            case FileType.ZipFile:
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.ArchiveContainer,
+                    ContainerCompressionKind.Unknown,
+                    null,
+                    null,
+                    null,
+                    "ZIP archive container is ReadOnly.");
+        }
+
+        // Check if encrypted with a known decryption profile
+        if (DecryptionHelper.TryFindMatchingProfile(fullPath, out DecryptionProfile? matchedProfile, out string? appliedProviderId))
+        {
+            if (matchedProfile != null && SymmetricBundleEncryptor.CanEncrypt(matchedProfile, out _))
+            {
+                fs.Position = 0;
+                using Stream? decrypted = DecryptionHelper.CheckAndDecryptStream(fs, fullPath, out _, out _);
+                if (decrypted != null && !ReferenceEquals(decrypted, fs))
+                {
+                    return ProbePlainBundleHeader(fullPath, decrypted, matchedProfile.Id, isEncrypted: true);
+                }
+            }
+
+            return new ContainerCapabilityProbeResult(
+                fullPath,
+                ContainerStorageKind.EncryptedUnityFsReadOnly,
+                ContainerCompressionKind.Unknown,
+                null,
+                null,
+                null,
+                $"Encrypted container handled by read-only provider '{appliedProviderId ?? matchedProfile?.Id ?? "unknown"}'.");
+        }
+
+        return new ContainerCapabilityProbeResult(
+            fullPath,
+            ContainerStorageKind.Unknown,
+            ContainerCompressionKind.Unknown,
+            null,
+            null,
+            null,
+            "Unrecognized or encrypted container format.");
+    }
+
+    private static ContainerCapabilityProbeResult ProbePlainBundleHeader(
+        string fullPath,
+        Stream stream,
+        string? reEncryptProfileId,
+        bool isEncrypted)
+    {
+        stream.Position = 0;
+        var reader = new EndianBinaryReader(stream, EndianType.BigEndian);
+        string signature = reader.ReadStringToNull();
+        uint version = reader.ReadUInt32();
+        _ = reader.ReadStringToNull(); // unityVersion
+        _ = reader.ReadStringToNull(); // unityRevision
+
+        if (signature == "UnityArchive")
+        {
+            return new ContainerCapabilityProbeResult(
+                fullPath,
+                ContainerStorageKind.ArchiveContainer,
+                ContainerCompressionKind.Unknown,
+                version,
+                signature,
+                reEncryptProfileId,
+                "UnityArchive container is ReadOnly.");
+        }
+
+        if (signature is "UnityWeb" or "UnityRaw" or "TuanjieWeb" && version != 6)
+        {
+            return new ContainerCapabilityProbeResult(
+                fullPath,
+                ContainerStorageKind.LegacyUnityWebOrRaw,
+                ContainerCompressionKind.Unknown,
+                version,
+                signature,
+                reEncryptProfileId,
+                $"Legacy {signature} v{version} bundle is ReadOnly.");
+        }
+
+        if (signature != "UnityFS" || version is < 6 or > 8)
+        {
+            return new ContainerCapabilityProbeResult(
+                fullPath,
+                ContainerStorageKind.Unknown,
+                ContainerCompressionKind.Unknown,
+                version,
+                signature,
+                reEncryptProfileId,
+                $"Unsupported bundle format '{signature}' v{version} (supported writable formats: UnityFS v6-v8).");
+        }
+
+        long headerSize = reader.ReadInt64();
+        uint compressedBlocksInfoSize = reader.ReadUInt32();
+        uint uncompressedBlocksInfoSize = reader.ReadUInt32();
+        ArchiveFlags flags = (ArchiveFlags)reader.ReadUInt32();
+
+        if (TuanjieDetector.HasUnityCnEncryptionFlags(flags))
+        {
+            return new ContainerCapabilityProbeResult(
+                fullPath,
+                ContainerStorageKind.EncryptedUnityFsReadOnly,
+                ContainerCompressionKind.Unknown,
+                version,
+                signature,
+                reEncryptProfileId,
+                $"UnityFS container uses non-reversible encryption flags (0x{(uint)flags:X}).");
+        }
+
+        ContainerCompressionKind compression = MapArchiveCompression(flags, stream, reader, version, compressedBlocksInfoSize, uncompressedBlocksInfoSize);
+        ContainerStorageKind storage = isEncrypted
+            ? ContainerStorageKind.EncryptedUnityFsReversible
+            : ContainerStorageKind.UnityFsBundle;
+
+        return new ContainerCapabilityProbeResult(
+            fullPath,
+            storage,
+            compression,
+            version,
+            signature,
+            reEncryptProfileId,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"UnityFS v{version} container ({compression}, headerSize={headerSize})."));
+    }
+
+    private static ContainerCompressionKind MapArchiveCompression(
+        ArchiveFlags flags,
+        Stream stream,
+        EndianBinaryReader reader,
+        uint version,
+        uint compressedBlocksInfoSize,
+        uint uncompressedBlocksInfoSize)
+    {
+        var headerComp = (CompressionType)(flags & ArchiveFlags.CompressionTypeMask);
+        ContainerCompressionKind resolved = MapCompressionType(headerComp);
+
+        // Inspect storage blocks inside blocksInfo to accurately detect LZMA / Zstd / Lzham payload blocks
+        // even when blocksInfo itself is LZ4HC or uncompressed.
+        try
+        {
+            if (version >= 7)
+            {
+                reader.AlignStream(16);
+            }
+
+            if (compressedBlocksInfoSize == 0
+                || compressedBlocksInfoSize > int.MaxValue
+                || uncompressedBlocksInfoSize > 16 * 1024 * 1024)
+            {
+                return resolved;
+            }
+
+            if ((flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
+            {
+                if (stream.Length < compressedBlocksInfoSize)
+                {
+                    return ContainerCompressionKind.Unknown;
+                }
+                stream.Position = stream.Length - compressedBlocksInfoSize;
+            }
+
+            if (stream.Length - stream.Position < compressedBlocksInfoSize)
+            {
+                return ContainerCompressionKind.Unknown;
+            }
+
+            byte[] compBytes = reader.ReadBytes(checked((int)compressedBlocksInfoSize));
+
+            // Check Zstd magic (0xFD2FB528 LE) on blocksInfo when compression type is non-standard
+            if (headerComp is not (CompressionType.None or CompressionType.Lzma or CompressionType.Lz4 or CompressionType.Lz4HC))
+            {
+                if (compBytes.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(compBytes) == 0xFD2FB528u)
+                {
+                    return ContainerCompressionKind.Zstd;
+                }
+                return headerComp == CompressionType.Lzham
+                    ? ContainerCompressionKind.Lzham
+                    : ContainerCompressionKind.Unknown;
+            }
+
+            byte[]? uncompressedTable = null;
+            switch (headerComp)
+            {
+                case CompressionType.None:
+                    uncompressedTable = compBytes;
+                    break;
+                case CompressionType.Lz4:
+                case CompressionType.Lz4HC:
+                    uncompressedTable = new byte[checked((int)uncompressedBlocksInfoSize)];
+                    int decoded = LZ4Codec.Decode(compBytes, 0, compBytes.Length, uncompressedTable, 0, uncompressedTable.Length);
+                    if (decoded != uncompressedTable.Length)
+                    {
+                        return ContainerCompressionKind.Unknown;
+                    }
+                    break;
+                case CompressionType.Lzma:
+                    using (var inMs = new MemoryStream(compBytes, writable: false))
+                    using (var outMs = new MemoryStream(checked((int)uncompressedBlocksInfoSize)))
+                    {
+                        SevenZipHelper.StreamDecompress(inMs, outMs, compressedBlocksInfoSize, uncompressedBlocksInfoSize);
+                        uncompressedTable = outMs.ToArray();
+                    }
+                    break;
+            }
+
+            if (uncompressedTable == null || uncompressedTable.Length < 20)
+            {
+                return resolved;
+            }
+
+            using var tableMs = new MemoryStream(uncompressedTable, writable: false);
+            using var tableReader = new EndianBinaryReader(tableMs, EndianType.BigEndian);
+            _ = tableReader.ReadBytes(16); // UncompressedDataHash
+            int blockCount = tableReader.ReadInt32();
+            if (blockCount < 0 || (long)blockCount * 10 > uncompressedTable.Length - tableMs.Position)
+            {
+                return resolved;
+            }
+
+            bool sawLzma = false;
+            bool sawLz4 = false;
+            bool sawLz4Hc = false;
+            for (int i = 0; i < blockCount; i++)
+            {
+                _ = tableReader.ReadUInt32(); // uncompressedSize
+                _ = tableReader.ReadUInt32(); // compressedSize
+                var blockFlags = (StorageBlockFlags)tableReader.ReadUInt16();
+                var blockComp = (CompressionType)(blockFlags & StorageBlockFlags.CompressionTypeMask);
+                switch (blockComp)
+                {
+                    case CompressionType.None:
+                        break;
+                    case CompressionType.Lzma:
+                        sawLzma = true;
+                        break;
+                    case CompressionType.Lz4:
+                        sawLz4 = true;
+                        break;
+                    case CompressionType.Lz4HC:
+                        sawLz4Hc = true;
+                        break;
+                    case CompressionType.Lzham:
+                        return ContainerCompressionKind.Lzham;
+                    default:
+                        return ContainerCompressionKind.Unknown;
+                }
+            }
+
+            if (sawLzma) return ContainerCompressionKind.Lzma;
+            if (sawLz4Hc) return ContainerCompressionKind.Lz4HC;
+            if (sawLz4) return ContainerCompressionKind.Lz4;
+            return blockCount > 0 ? ContainerCompressionKind.None : resolved;
+        }
+        catch
+        {
+            return resolved;
+        }
+    }
+
+    private static ContainerCompressionKind MapCompressionType(CompressionType compressionType) => compressionType switch
+    {
+        CompressionType.None => ContainerCompressionKind.None,
+        CompressionType.Lzma => ContainerCompressionKind.Lzma,
+        CompressionType.Lz4 => ContainerCompressionKind.Lz4,
+        CompressionType.Lz4HC => ContainerCompressionKind.Lz4HC,
+        CompressionType.Lzham => ContainerCompressionKind.Lzham,
+        _ => ContainerCompressionKind.Unknown
+    };
+
+    private static AssetEditCapabilityAssessment AssessCommandCapability(
+        AssetEditCapabilityQuery query,
+        bool effectiveHasTypeTree,
+        bool isTuanjie,
+        List<string> invariants)
+    {
+        switch (query.CommandKind!.Value)
+        {
+            case AssetEditCommandKind.ReplaceTextAsset:
+                if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.TextAsset)
+                {
+                    return Refused(query, $"ReplaceTextAsset requires ClassIDType.TextAsset, got {query.ClassId}.", invariants);
+                }
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "TextAsset replacement is verified for little-endian format 22/23 containers.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.ReplaceTexture2D:
+                if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.Texture2D)
+                {
+                    return Refused(query, $"ReplaceTexture2D requires ClassIDType.Texture2D, got {query.ClassId}.", invariants);
+                }
+                if (effectiveHasTypeTree)
+                {
+                    invariants.AddRange(TypeTreeInvariants);
+                }
+                invariants.Add("Preserve inline or .resS sidecar streaming metadata and verify exact pixel payload read-back.");
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "Texture2D replacement is verified for both TypeTree and binary format 22/23 layouts.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.ModifyMaterialProperty:
+                if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.Material)
+                {
+                    return Refused(query, $"ModifyMaterialProperty requires ClassIDType.Material, got {query.ClassId}.", invariants);
+                }
+                if (effectiveHasTypeTree)
+                {
+                    invariants.AddRange(TypeTreeInvariants);
+                }
+                invariants.Add("Preserve untouched shader properties, texture slots, keywords, and trailing variant fields.");
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "Material property editing is verified for both TypeTree and binary format 22/23 layouts.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.ModifyTransform:
+                if (query.ClassId != ClassIDType.UnknownType
+                    && query.ClassId is not (ClassIDType.Transform or ClassIDType.RectTransform))
+                {
+                    return Refused(query, $"ModifyTransform requires Transform or RectTransform, got {query.ClassId}.", invariants);
+                }
+                invariants.Add("Preserve m_GameObject, m_Children, m_Father PPtrs and all trailing RectTransform bytes verbatim.");
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "Transform/RectTransform editing patches local TRS floats in place while preserving trailing bytes verbatim.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.ModifyMonoBehaviourField:
+                if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.MonoBehaviour)
+                {
+                    return Refused(query, $"ModifyMonoBehaviourField requires ClassIDType.MonoBehaviour, got {query.ClassId}.", invariants);
+                }
+                if (!effectiveHasTypeTree)
+                {
+                    return Refused(
+                        query,
+                        "MonoBehaviour editing requires an embedded or external TypeTree/assembly layout; stripped-TypeTree MonoBehaviour is ReadOnly.",
+                        TypeTreeInvariants);
+                }
+                invariants.AddRange(TypeTreeInvariants);
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "MonoBehaviour field editing is verified via TypeTree traversal with exact byte-for-byte preservation of untouched fields.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.GenericSerializedField:
+                if (!effectiveHasTypeTree)
+                {
+                    return Refused(
+                        query,
+                        "Generic serialized field editing requires a complete TypeTree; stripped-TypeTree files are ReadOnly to prevent dropping unknown fields or corrupting offsets.",
+                        TypeTreeInvariants);
+                }
+                if (query.HasUnresolvedExternalTypeTrees && !query.HasExternalTypeTree && query.HasObjectTypeTree != true)
+                {
+                    return Refused(
+                        query,
+                        "SerializedFile has unresolved external TypeTrees; attach the TypeTree schema before editing generic serialized fields.",
+                        TypeTreeInvariants);
+                }
+                invariants.AddRange(TypeTreeInvariants);
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    $"Generic TypeTree field editing is supported for {query.ClassId} with complete TypeTree schema.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.ReplaceAudioClip:
+                if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.AudioClip)
+                {
+                    return Refused(query, $"ReplaceAudioClip requires ClassIDType.AudioClip, got {query.ClassId}.", invariants);
+                }
+                invariants.Add("Preserve AudioClip streaming resource offsets and verify audio payload bytes on read-back.");
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "AudioClip replacement is verified for format 22/23 containers.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.ModifyAnimationClip:
+                if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.AnimationClip)
+                {
+                    return Refused(query, $"ModifyAnimationClip requires ClassIDType.AnimationClip, got {query.ClassId}.", invariants);
+                }
+                if (isTuanjie)
+                {
+                    return Refused(
+                        query,
+                        "Tuanjie custom AnimationClip binary layouts are ReadOnly.",
+                        invariants);
+                }
+                if (effectiveHasTypeTree)
+                {
+                    invariants.AddRange(TypeTreeInvariants);
+                }
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "AnimationClip editing is verified for standard Unity format 22/23 layouts.",
+                    invariants,
+                    query);
+
+            case AssetEditCommandKind.ReplaceRawObjectPayload:
+                invariants.Add("Raw object replacement is Experimental; caller must ensure exact Unity binary layout compatibility.");
+                if (effectiveHasTypeTree)
+                {
+                    invariants.Add("Replacement payload must satisfy exact TypeTree byte consumption.");
+                }
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Experimental,
+                    "Raw object payload replacement bypasses typed field serialization and requires explicit opt-in.",
+                    invariants,
+                    query);
+
+            default:
+                return Refused(query, $"Unsupported edit command kind '{query.CommandKind}'.", invariants);
+        }
+    }
+
+    private static AssetEditCapabilityAssessment AssessClassCapability(
+        AssetEditCapabilityQuery query,
+        bool effectiveHasTypeTree,
+        bool isTuanjie,
+        List<string> invariants)
+    {
+        switch (query.ClassId)
+        {
+            case ClassIDType.TextAsset:
+            case ClassIDType.Texture2D:
+            case ClassIDType.Material:
+            case ClassIDType.Transform:
+            case ClassIDType.RectTransform:
+            case ClassIDType.GameObject:
+            case ClassIDType.AudioClip:
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    $"Dedicated verified editor available for {query.ClassId}.",
+                    invariants,
+                    query);
+
+            case ClassIDType.AnimationClip:
+                if (isTuanjie)
+                {
+                    return Refused(query, "Tuanjie custom AnimationClip layouts are ReadOnly.", invariants);
+                }
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "Dedicated verified editor available for AnimationClip.",
+                    invariants,
+                    query);
+
+            case ClassIDType.MonoBehaviour:
+                if (!effectiveHasTypeTree)
+                {
+                    return Refused(
+                        query,
+                        "MonoBehaviour without embedded or external TypeTree/assembly layout is ReadOnly.",
+                        TypeTreeInvariants);
+                }
+                invariants.AddRange(TypeTreeInvariants);
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    "TypeTree-driven MonoBehaviour field editing is supported.",
+                    invariants,
+                    query);
+
+            default:
+                if (!effectiveHasTypeTree)
+                {
+                    return Refused(
+                        query,
+                        $"Class '{query.ClassId}' has no dedicated binary editor and TypeTrees are stripped; marked ReadOnly.",
+                        TypeTreeInvariants);
+                }
+                invariants.AddRange(TypeTreeInvariants);
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Experimental,
+                    $"Class '{query.ClassId}' has no dedicated structured editor; only TypeTree-driven generic field editing is available.",
+                    invariants,
+                    query);
+        }
+    }
+
+    private static AssetEditCapabilityAssessment Refused(
+        AssetEditCapabilityQuery query,
+        string reason,
+        IReadOnlyList<string> invariants) =>
+        new(EditSupportLevel.ReadOnly, reason, invariants.ToArray(), query);
+
+    private static bool IsSupportedEngineVersion(string? unityVersion, out bool isTuanjie)
+    {
+        isTuanjie = false;
+        if (string.IsNullOrWhiteSpace(unityVersion))
+        {
+            return false;
+        }
+
+        string trimmed = unityVersion.Trim();
+        if (string.Equals(trimmed, "0.0.0", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (TuanjieDetector.TryParseTuanjieVersion(trimmed, out _))
+        {
+            isTuanjie = true;
+            return true;
+        }
+
+        int dot = trimmed.IndexOf('.');
+        if (dot <= 0 || !int.TryParse(trimmed.AsSpan(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out int major))
+        {
+            return false;
+        }
+
+        if (major is >= 2020 and <= 2023)
+        {
+            return true;
+        }
+
+        if (major == 6000)
+        {
+            int secondDot = trimmed.IndexOf('.', dot + 1);
+            if (secondDot > dot + 1
+                && int.TryParse(trimmed.AsSpan(dot + 1, secondDot - dot - 1), NumberStyles.None, CultureInfo.InvariantCulture, out int minor))
+            {
+                return minor <= 9;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsSplitArchiveFileName(string fileName)
+    {
+        int idx = fileName.LastIndexOf(".split", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0 || idx + 6 >= fileName.Length)
+        {
+            return false;
+        }
+
+        for (int i = idx + 6; i < fileName.Length; i++)
+        {
+            if (!char.IsAsciiDigit(fileName[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
+
+public sealed class AssetEditValidationResult
+{
+    public AssetEditValidationResult(
+        bool isValid,
+        EditSupportLevel supportLevel,
+        IReadOnlyList<AssetEditValidationIssue> issues,
+        AssetEditCapabilityAssessment? capabilityAssessment,
+        DateTimeOffset? validatedUtc = null)
+    {
+        IsValid = isValid;
+        SupportLevel = supportLevel;
+        Issues = issues ?? Array.Empty<AssetEditValidationIssue>();
+        BlockingReasons = Issues
+            .Where(static i => i.Severity == AssetEditValidationSeverity.Error)
+            .Select(static i => i.Message)
+            .ToArray();
+        CapabilityAssessment = capabilityAssessment;
+        ValidatedUtc = validatedUtc ?? DateTimeOffset.UtcNow;
+    }
+
+    public bool IsValid { get; }
+    public EditSupportLevel SupportLevel { get; }
+    public IReadOnlyList<AssetEditValidationIssue> Issues { get; }
+    public IReadOnlyList<string> BlockingReasons { get; }
+    public AssetEditCapabilityAssessment? CapabilityAssessment { get; }
+    public DateTimeOffset ValidatedUtc { get; }
+
+    public string ToSummaryString()
+    {
+        if (IsValid)
+        {
+            return $"Valid ({SupportLevel}, {Issues.Count} notice(s))";
+        }
+
+        return $"Invalid ({SupportLevel}): {string.Join("; ", BlockingReasons)}";
+    }
+}
+
+public sealed class AssetEditCommand
+{
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    public AssetEditCommand(
+        AssetEditCommandKind kind,
+        AssetEditTarget target,
+        string fieldPath,
+        AssetEditStateSnapshot beforeState,
+        AssetEditStateSnapshot afterState,
+        string? description = null,
+        string? commandId = null,
+        DateTimeOffset? createdUtc = null,
+        TypeTree? externalTypeTree = null,
+        bool allowExperimental = false,
+        AssetEditValidationResult? validationResult = null)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(beforeState);
+        ArgumentNullException.ThrowIfNull(afterState);
+
+        CommandId = string.IsNullOrWhiteSpace(commandId) ? Guid.NewGuid().ToString("N") : commandId.Trim();
+        Kind = kind;
+        Target = target;
+        FieldPath = fieldPath?.Trim() ?? string.Empty;
+        BeforeState = beforeState;
+        AfterState = afterState;
+        CreatedUtc = createdUtc ?? DateTimeOffset.UtcNow;
+        Description = string.IsNullOrWhiteSpace(description)
+            ? BuildDefaultDescription(kind, target, FieldPath, afterState)
+            : description.Trim();
+        ExternalTypeTree = externalTypeTree;
+        AllowExperimental = allowExperimental;
+        ValidationResult = validationResult;
+    }
+
+    public string CommandId { get; }
+    public AssetEditCommandKind Kind { get; }
+    public AssetEditTarget Target { get; }
+    public string FieldPath { get; }
+    public AssetEditStateSnapshot BeforeState { get; }
+    public AssetEditStateSnapshot AfterState { get; }
+    public DateTimeOffset CreatedUtc { get; }
+    public string Description { get; }
+
+    [JsonIgnore]
+    public TypeTree? ExternalTypeTree { get; }
+
+    public bool AllowExperimental { get; }
+    public AssetEditValidationResult? ValidationResult { get; private set; }
+
+    public static AssetEditCommand CreateReplaceTextAsset(
+        TextAsset asset,
+        byte[] replacementBytes,
+        bool requireValidUtf8 = false,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(replacementBytes);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ReplaceTextAsset);
+        var meta = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["requireValidUtf8"] = requireValidUtf8 ? "true" : "false",
+            ["scriptByteLength"] = replacementBytes.Length.ToString(CultureInfo.InvariantCulture)
+        };
+        var after = AssetEditStateSnapshot.FromBytes(
+            replacementBytes,
+            string.Create(CultureInfo.InvariantCulture, $"TextAsset payload ({replacementBytes.Length} byte(s))"),
+            typedValue: (byte[])replacementBytes.Clone(),
+            metadata: meta);
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ReplaceTextAsset,
+            target,
+            fieldPath: "m_Script",
+            before,
+            after,
+            description);
+    }
+
+    public static AssetEditCommand CreateReplaceTextAsset(
+        TextAsset asset,
+        string replacementText,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(replacementText);
+        return CreateReplaceTextAsset(
+            asset,
+            Encoding.UTF8.GetBytes(replacementText),
+            requireValidUtf8: true,
+            description,
+            containerFilePath,
+            baseDirectory,
+            explicitFileScopeKey);
+    }
+
+    public static AssetEditCommand CreateReplaceTexture2D(
+        Texture2D asset,
+        Texture2DReplacementSpec replacement,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(replacement);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ReplaceTexture2D);
+        var meta = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["width"] = replacement.Width.ToString(CultureInfo.InvariantCulture),
+            ["height"] = replacement.Height.ToString(CultureInfo.InvariantCulture),
+            ["format"] = replacement.Format.ToString(),
+            ["mipCount"] = replacement.MipCount.ToString(CultureInfo.InvariantCulture),
+            ["writeToStreamedResS"] = replacement.WriteToStreamedResS?.ToString() ?? "preserve"
+        };
+        var after = AssetEditStateSnapshot.FromBytes(
+            replacement.ImageData,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Texture2D {replacement.Width}x{replacement.Height} {replacement.Format} ({replacement.MipCount} mip(s))"),
+            typedValue: replacement,
+            metadata: meta);
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ReplaceTexture2D,
+            target,
+            fieldPath: "image data",
+            before,
+            after,
+            description);
+    }
+
+    public static AssetEditCommand CreateReplaceTexture2D(
+        Texture2D asset,
+        Texture2DEditRequest request,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(request);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ReplaceTexture2D);
+        byte[] safeBytes = request.ImageData ?? Array.Empty<byte>();
+        var meta = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["width"] = request.Width.ToString(CultureInfo.InvariantCulture),
+            ["height"] = request.Height.ToString(CultureInfo.InvariantCulture),
+            ["format"] = request.Format.ToString(),
+            ["mipCount"] = request.MipCount.ToString(CultureInfo.InvariantCulture)
+        };
+        var after = AssetEditStateSnapshot.FromBytes(
+            safeBytes,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Texture2D {request.Width}x{request.Height} {request.Format} ({request.MipCount} mip(s))"),
+            typedValue: request,
+            metadata: meta);
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ReplaceTexture2D,
+            target,
+            fieldPath: "image data",
+            before,
+            after,
+            description);
+    }
+
+    public static AssetEditCommand CreateModifyMaterialProperty(
+        Material asset,
+        MaterialEditSpec spec,
+        string? fieldPath = null,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(spec);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ModifyMaterialProperty, fieldPath);
+        string resolvedFieldPath = !string.IsNullOrWhiteSpace(fieldPath) ? fieldPath!.Trim() : DeriveMaterialFieldPath(spec);
+        var after = AssetEditStateSnapshot.FromTypedValue(
+            spec,
+            $"Material '{asset.m_Name}' ({resolvedFieldPath})");
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ModifyMaterialProperty,
+            target,
+            resolvedFieldPath,
+            before,
+            after,
+            description);
+    }
+
+    public static AssetEditCommand CreateModifyTransform(
+        Transform asset,
+        TransformEditSpec spec,
+        string? fieldPath = null,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(spec);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ModifyTransform, fieldPath);
+        string resolvedFieldPath = !string.IsNullOrWhiteSpace(fieldPath) ? fieldPath!.Trim() : DeriveTransformFieldPath(spec);
+        var after = AssetEditStateSnapshot.FromTypedValue(
+            spec,
+            TransformGameObjectEditor.DescribeTransformSpec(spec));
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ModifyTransform,
+            target,
+            resolvedFieldPath,
+            before,
+            after,
+            description);
+    }
+
+    public static AssetEditCommand CreateModifyMonoBehaviourField(
+        MonoBehaviour asset,
+        string fieldPath,
+        string newValueText,
+        TypeTree? externalTypeTree = null,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        return CreateModifyMonoBehaviourField(
+            asset,
+            new[] { new MonoBehaviourFieldPatch(fieldPath, newValueText) },
+            externalTypeTree,
+            description,
+            containerFilePath,
+            baseDirectory,
+            explicitFileScopeKey);
+    }
+
+    public static AssetEditCommand CreateModifyMonoBehaviourField(
+        MonoBehaviour asset,
+        IReadOnlyList<MonoBehaviourFieldPatch> patches,
+        TypeTree? externalTypeTree = null,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(patches);
+
+        var copy = patches.ToArray();
+        string resolvedFieldPath = copy.Length == 1
+            ? (copy[0]?.FieldPath ?? string.Empty).Trim()
+            : string.Join(", ", copy.Where(static p => p != null).Select(static p => p.FieldPath.Trim()));
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(
+            asset,
+            asset.assetsFile,
+            AssetEditCommandKind.ModifyMonoBehaviourField,
+            copy.Length == 1 ? resolvedFieldPath : null);
+        var after = AssetEditStateSnapshot.FromTypedValue(
+            copy,
+            string.Create(CultureInfo.InvariantCulture, $"MonoBehaviour {copy.Length} field patch(es) ({resolvedFieldPath})"));
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ModifyMonoBehaviourField,
+            target,
+            resolvedFieldPath,
+            before,
+            after,
+            description,
+            externalTypeTree: externalTypeTree);
+    }
+
+    public static AssetEditCommand CreateGenericSerializedField(
+        Object asset,
+        string fieldPath,
+        string newValueText,
+        string? expectedTypeTreeType = null,
+        TypeTree? externalTypeTree = null,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        return CreateGenericSerializedField(
+            asset,
+            new[] { new GenericSerializedFieldPatch(fieldPath, newValueText, expectedTypeTreeType) },
+            externalTypeTree,
+            description,
+            containerFilePath,
+            baseDirectory,
+            explicitFileScopeKey);
+    }
+
+    public static AssetEditCommand CreateGenericSerializedField(
+        Object asset,
+        IReadOnlyList<GenericSerializedFieldPatch> patches,
+        TypeTree? externalTypeTree = null,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(patches);
+
+        var copy = patches.ToArray();
+        string resolvedFieldPath = copy.Length == 1
+            ? (copy[0]?.FieldPath ?? string.Empty).Trim()
+            : string.Join(", ", copy.Where(static p => p != null).Select(static p => p.FieldPath.Trim()));
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(
+            asset,
+            asset.assetsFile,
+            AssetEditCommandKind.GenericSerializedField,
+            copy.Length == 1 ? resolvedFieldPath : null);
+        var after = AssetEditStateSnapshot.FromTypedValue(
+            copy,
+            string.Create(CultureInfo.InvariantCulture, $"{asset.type} {copy.Length} field patch(es) ({resolvedFieldPath})"));
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.GenericSerializedField,
+            target,
+            resolvedFieldPath,
+            before,
+            after,
+            description,
+            externalTypeTree: externalTypeTree);
+    }
+
+    public static AssetEditCommand CreateReplaceAudioClip(
+        AudioClip asset,
+        AudioClipReplacementSpec replacement,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(replacement);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ReplaceAudioClip);
+        var after = AssetEditStateSnapshot.FromBytes(
+            replacement.PayloadBytes,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"AudioClip {replacement.Channels}ch {replacement.Frequency}Hz {replacement.LengthSeconds:0.###}s ({replacement.CompressionFormat})"),
+            typedValue: replacement);
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ReplaceAudioClip,
+            target,
+            fieldPath: "m_AudioData",
+            before,
+            after,
+            description);
+    }
+
+    public static AssetEditCommand CreateModifyAnimationClip(
+        AnimationClip asset,
+        AnimationClipReplacementSpec replacement,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(replacement);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ModifyAnimationClip);
+        var after = AssetEditStateSnapshot.FromTypedValue(
+            replacement,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"AnimationClip '{replacement.ClipName ?? asset.m_Name}' ({replacement.TotalCurveCount} curve(s))"));
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ModifyAnimationClip,
+            target,
+            fieldPath: "AnimationClip",
+            before,
+            after,
+            description);
+    }
+
+    public static AssetEditCommand CreateReplaceRawObjectPayload(
+        Object asset,
+        byte[] replacementObjectBytes,
+        bool allowExperimental = true,
+        string? description = null,
+        string? containerFilePath = null,
+        string? baseDirectory = null,
+        string? explicitFileScopeKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(replacementObjectBytes);
+
+        var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ReplaceRawObjectPayload);
+        var after = AssetEditStateSnapshot.FromBytes(
+            replacementObjectBytes,
+            string.Create(CultureInfo.InvariantCulture, $"Raw {asset.type} payload ({replacementObjectBytes.Length} byte(s))"),
+            typedValue: (byte[])replacementObjectBytes.Clone());
+
+        return new AssetEditCommand(
+            AssetEditCommandKind.ReplaceRawObjectPayload,
+            target,
+            fieldPath: string.Empty,
+            before,
+            after,
+            description,
+            allowExperimental: allowExperimental);
+    }
+
+    /// <summary>
+    /// Builds an inverse command that restores <see cref="BeforeState"/> when raw or typed before-state
+    /// data was captured.
+    /// </summary>
+    public AssetEditCommand? CreateInverseCommand()
+    {
+        if (Kind == AssetEditCommandKind.ReplaceTextAsset && BeforeState.TypedValue is byte[] origTextBytes)
+        {
+            var restoreAfter = AssetEditStateSnapshot.FromBytes(
+                origTextBytes,
+                $"Revert to {BeforeState.Summary}",
+                typedValue: (byte[])origTextBytes.Clone());
+            return new AssetEditCommand(
+                AssetEditCommandKind.ReplaceTextAsset,
+                Target,
+                FieldPath,
+                beforeState: AfterState,
+                afterState: restoreAfter,
+                description: $"Revert {Description}",
+                externalTypeTree: ExternalTypeTree,
+                allowExperimental: AllowExperimental);
+        }
+
+        if (Kind == AssetEditCommandKind.ModifyTransform && BeforeState.TypedValue is TransformEditSpec origTransformSpec)
+        {
+            var restoreAfter = AssetEditStateSnapshot.FromTypedValue(
+                origTransformSpec,
+                $"Revert to {BeforeState.Summary}");
+            return new AssetEditCommand(
+                AssetEditCommandKind.ModifyTransform,
+                Target,
+                FieldPath,
+                beforeState: AfterState,
+                afterState: restoreAfter,
+                description: $"Revert {Description}",
+                externalTypeTree: ExternalTypeTree,
+                allowExperimental: AllowExperimental);
+        }
+
+        byte[]? origRaw = BeforeState.GetRawBytesCopy();
+        if (origRaw != null && origRaw.Length > 0)
+        {
+            var restoreAfter = AssetEditStateSnapshot.FromBytes(
+                origRaw,
+                $"Revert raw payload to {BeforeState.Summary}",
+                typedValue: origRaw);
+            return new AssetEditCommand(
+                AssetEditCommandKind.ReplaceRawObjectPayload,
+                Target,
+                fieldPath: string.Empty,
+                beforeState: AfterState,
+                afterState: restoreAfter,
+                description: $"Revert {Description}",
+                externalTypeTree: ExternalTypeTree,
+                allowExperimental: true);
+        }
+
+        return null;
+    }
+
+    public AssetEditValidationResult Validate(
+        Object obj,
+        SerializedFile sourceFile,
+        AssetEditCapabilityRegistry? registry = null)
+    {
+        return Validate(obj, sourceFile, registry, compressionKind: null, storageKind: null);
+    }
+
+    public AssetEditValidationResult Validate(
+        Object obj,
+        SerializedFile sourceFile,
+        AssetEditCapabilityRegistry? registry,
+        ContainerCompressionKind? compressionKind,
+        ContainerStorageKind? storageKind)
+    {
+        ArgumentNullException.ThrowIfNull(obj);
+        ArgumentNullException.ThrowIfNull(sourceFile);
+
+        var effectiveRegistry = registry ?? AssetEditCapabilityRegistry.Default;
+        var issues = new List<AssetEditValidationIssue>();
+
+        // 1. Target object identity checks
+        if (obj.m_PathID != Target.PathId)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TARGET_PATHID_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"Object PathID {obj.m_PathID} does not match command target PathID {Target.PathId}."));
+        }
+
+        if (obj.type != Target.ClassId)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TARGET_CLASS_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"Object class '{obj.type}' does not match command target class '{Target.ClassId}'."));
+        }
+
+        if (!sourceFile.ObjectInfoDic.TryGetValue(Target.PathId, out var objInfo))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TARGET_NOT_IN_SERIALIZED_FILE",
+                AssetEditValidationSeverity.Error,
+                $"PathID {Target.PathId} was not found in SerializedFile '{sourceFile.fileName}'."));
+            var missingResult = new AssetEditValidationResult(false, EditSupportLevel.ReadOnly, issues, null);
+            ValidationResult = missingResult;
+            return missingResult;
+        }
+
+        if (objInfo.classID != (int)Target.ClassId)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "OBJECTINFO_CLASS_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"SerializedFile ObjectInfo class '{(ClassIDType)objInfo.classID}' does not match target class '{Target.ClassId}'."));
+        }
+
+        // Verify original object SHA-256 hasn't drifted if captured
+        if (!string.IsNullOrWhiteSpace(Target.OriginalObjectSha256))
+        {
+            byte[] currentRaw = AssetEditTarget.ReadRawObjectBytes(sourceFile, objInfo);
+            string currentSha = AssetEditTarget.ComputeSha256Hex(currentRaw);
+            if (!string.Equals(currentSha, Target.OriginalObjectSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "TARGET_HASH_MISMATCH",
+                    AssetEditValidationSeverity.Error,
+                    $"Target object PathID {Target.PathId} raw bytes changed since staging (expected SHA-256 {Target.OriginalObjectSha256}, actual {currentSha})."));
+            }
+        }
+
+        // 2. Capability & invariant assessment
+        bool hasExternalTypeTree = ExternalTypeTree is { m_Nodes.Count: > 0 };
+        var capability = effectiveRegistry.AssessSerializedFileObject(
+            sourceFile,
+            objInfo,
+            commandKind: Kind,
+            compressionKind: compressionKind,
+            storageKind: storageKind,
+            hasExternalTypeTree: hasExternalTypeTree);
+
+        if (capability.SupportLevel == EditSupportLevel.ReadOnly)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "CAPABILITY_READ_ONLY",
+                AssetEditValidationSeverity.Error,
+                capability.Reason,
+                FieldPath));
+        }
+        else if (capability.SupportLevel == EditSupportLevel.Experimental)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "CAPABILITY_EXPERIMENTAL",
+                AllowExperimental ? AssetEditValidationSeverity.Warning : AssetEditValidationSeverity.Error,
+                AllowExperimental
+                    ? $"Experimental edit permitted by explicit opt-in: {capability.Reason}"
+                    : $"Experimental edit requires explicit opt-in: {capability.Reason}",
+                FieldPath));
+        }
+
+        // 3. Command-specific payload, field existence, and value-bounds validation
+        ValidateCommandPayload(obj, sourceFile, objInfo, issues);
+
+        bool isValid = !issues.Any(static i => i.Severity == AssetEditValidationSeverity.Error);
+        var result = new AssetEditValidationResult(isValid, capability.SupportLevel, issues, capability);
+        ValidationResult = result;
+        return result;
+    }
+
+    private void ValidateCommandPayload(
+        Object obj,
+        SerializedFile sourceFile,
+        ObjectInfo objInfo,
+        List<AssetEditValidationIssue> issues)
+    {
+        switch (Kind)
+        {
+            case AssetEditCommandKind.ReplaceTextAsset:
+                ValidateTextAssetCommand(obj, issues);
+                break;
+
+            case AssetEditCommandKind.ReplaceTexture2D:
+                ValidateTexture2DCommand(obj, issues);
+                break;
+
+            case AssetEditCommandKind.ModifyMaterialProperty:
+                ValidateMaterialCommand(obj, sourceFile, issues);
+                break;
+
+            case AssetEditCommandKind.ModifyTransform:
+                ValidateTransformCommand(obj, issues);
+                break;
+
+            case AssetEditCommandKind.ModifyMonoBehaviourField:
+                ValidateMonoBehaviourCommand(obj, sourceFile, objInfo, issues);
+                break;
+
+            case AssetEditCommandKind.GenericSerializedField:
+                ValidateGenericSerializedFieldCommand(sourceFile, objInfo, issues);
+                break;
+
+            case AssetEditCommandKind.ReplaceAudioClip:
+                ValidateAudioClipCommand(obj, issues);
+                break;
+
+            case AssetEditCommandKind.ModifyAnimationClip:
+                ValidateAnimationClipCommand(obj, issues);
+                break;
+
+            case AssetEditCommandKind.ReplaceRawObjectPayload:
+                ValidateRawObjectPayloadCommand(sourceFile, objInfo, issues);
+                break;
+
+            default:
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_COMMAND_KIND",
+                    AssetEditValidationSeverity.Error,
+                    $"Unsupported command kind '{Kind}'."));
+                break;
+        }
+    }
+
+    private void ValidateTextAssetCommand(Object obj, List<AssetEditValidationIssue> issues)
+    {
+        if (obj is not TextAsset)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"ReplaceTextAsset expects a TextAsset instance, found '{obj.GetType().Name}'."));
+            return;
+        }
+
+        byte[]? bytes = AfterState.TypedValue as byte[] ?? AfterState.GetRawBytesCopy();
+        if (bytes == null)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_TEXT_PAYLOAD",
+                AssetEditValidationSeverity.Error,
+                "ReplaceTextAsset command requires a non-null byte[] payload in AfterState."));
+            return;
+        }
+
+        if (bytes.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "PAYLOAD_TOO_LARGE",
+                AssetEditValidationSeverity.Error,
+                $"TextAsset replacement size ({bytes.Length} bytes) exceeds the {SerializedFileObjectPatcher.DefaultSizeLimit} byte editing limit."));
+        }
+
+        if (AfterState.Metadata.TryGetValue("requireValidUtf8", out string? reqUtf8)
+            && string.Equals(reqUtf8, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                _ = StrictUtf8.GetString(bytes);
+            }
+            catch (DecoderFallbackException ex)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "INVALID_UTF8",
+                    AssetEditValidationSeverity.Error,
+                    $"TextAsset payload is not valid UTF-8: {ex.Message}",
+                    "m_Script"));
+            }
+        }
+    }
+
+    private void ValidateTexture2DCommand(Object obj, List<AssetEditValidationIssue> issues)
+    {
+        if (obj is not Texture2D)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"ReplaceTexture2D expects a Texture2D instance, found '{obj.GetType().Name}'."));
+            return;
+        }
+
+        int width;
+        int height;
+        TextureFormat format;
+        int mipCount;
+        byte[]? imageData;
+
+        if (AfterState.TypedValue is Texture2DReplacementSpec spec)
+        {
+            width = spec.Width;
+            height = spec.Height;
+            format = spec.Format;
+            mipCount = spec.MipCount;
+            imageData = spec.ImageData;
+        }
+        else if (AfterState.TypedValue is Texture2DEditRequest req)
+        {
+            width = req.Width;
+            height = req.Height;
+            format = req.Format;
+            mipCount = req.MipCount;
+            imageData = req.ImageData;
+        }
+        else
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_TEXTURE_SPEC",
+                AssetEditValidationSeverity.Error,
+                "ReplaceTexture2D requires a Texture2DReplacementSpec or Texture2DEditRequest in AfterState."));
+            return;
+        }
+
+        if (width <= 0 || width > 16384)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "INVALID_TEXTURE_WIDTH",
+                AssetEditValidationSeverity.Error,
+                $"Texture2D width ({width}) must be between 1 and 16384.",
+                "m_Width"));
+        }
+
+        if (height <= 0 || height > 16384)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "INVALID_TEXTURE_HEIGHT",
+                AssetEditValidationSeverity.Error,
+                $"Texture2D height ({height}) must be between 1 and 16384.",
+                "m_Height"));
+        }
+
+        if (!Enum.IsDefined(typeof(TextureFormat), format))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "INVALID_TEXTURE_FORMAT",
+                AssetEditValidationSeverity.Error,
+                $"Texture2D format '{(int)format}' is not a valid Unity TextureFormat.",
+                "m_TextureFormat"));
+        }
+
+        if (width > 0 && height > 0)
+        {
+            int maxMips = Texture2DReplacementSpec.ComputeMaxMipCount(width, height);
+            if (mipCount < 1 || mipCount > maxMips)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "INVALID_MIP_COUNT",
+                    AssetEditValidationSeverity.Error,
+                    $"Texture2D mip count ({mipCount}) must be between 1 and {maxMips} for {width}x{height}.",
+                    "m_MipCount"));
+            }
+        }
+
+        if (imageData == null || imageData.Length == 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "EMPTY_TEXTURE_PAYLOAD",
+                AssetEditValidationSeverity.Error,
+                "Texture2D replacement image data cannot be empty.",
+                "image data"));
+        }
+        else if (imageData.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "PAYLOAD_TOO_LARGE",
+                AssetEditValidationSeverity.Error,
+                $"Texture2D image data ({imageData.Length} bytes) exceeds the {SerializedFileObjectPatcher.DefaultSizeLimit} byte editing limit.",
+                "image data"));
+        }
+        else if (width > 0 && height > 0 && mipCount >= 1
+                 && TryComputeExactUncompressedTextureBytes(width, height, mipCount, format, out long expectedBytes)
+                 && imageData.LongLength != expectedBytes)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TEXTURE_BYTE_LENGTH_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"Texture2D payload length ({imageData.LongLength} bytes) does not match expected {expectedBytes} bytes for {width}x{height} {format} ({mipCount} mip(s)).",
+                "image data"));
+        }
+    }
+
+    private void ValidateMaterialCommand(Object obj, SerializedFile sourceFile, List<AssetEditValidationIssue> issues)
+    {
+        if (obj is not Material)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"ModifyMaterialProperty expects a Material instance, found '{obj.GetType().Name}'."));
+            return;
+        }
+
+        if (AfterState.TypedValue is not MaterialEditSpec spec)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_MATERIAL_SPEC",
+                AssetEditValidationSeverity.Error,
+                "ModifyMaterialProperty requires a MaterialEditSpec in AfterState."));
+            return;
+        }
+
+        bool hasAnyChange =
+            (spec.Colors is { Count: > 0 })
+            || (spec.Floats is { Count: > 0 })
+            || (spec.Ints is { Count: > 0 })
+            || (spec.Textures is { Count: > 0 })
+            || (spec.RemoveProperties is { Count: > 0 })
+            || spec.ShaderPPtr.HasValue
+            || spec.CustomRenderQueue.HasValue
+            || spec.EnableInstancingVariants.HasValue
+            || spec.DoubleSidedGI.HasValue
+            || (spec.AddValidKeywords is { Count: > 0 })
+            || (spec.RemoveValidKeywords is { Count: > 0 });
+
+        if (!hasAnyChange)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "EMPTY_MATERIAL_EDIT",
+                AssetEditValidationSeverity.Error,
+                "MaterialEditSpec must specify at least one property, texture, shader, keyword, or render-state change."));
+        }
+
+        if (spec.Floats != null)
+        {
+            foreach (var kv in spec.Floats)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "INVALID_PROPERTY_NAME",
+                        AssetEditValidationSeverity.Error,
+                        "Material float property name cannot be empty.",
+                        "m_SavedProperties.m_Floats"));
+                }
+                if (!float.IsFinite(kv.Value))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "NON_FINITE_FLOAT",
+                        AssetEditValidationSeverity.Error,
+                        $"Material float property '{kv.Key}' must be finite (got {kv.Value}).",
+                        $"m_SavedProperties.m_Floats.{kv.Key}"));
+                }
+            }
+        }
+
+        if (spec.Colors != null)
+        {
+            foreach (var kv in spec.Colors)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "INVALID_PROPERTY_NAME",
+                        AssetEditValidationSeverity.Error,
+                        "Material color property name cannot be empty.",
+                        "m_SavedProperties.m_Colors"));
+                }
+                Color c = kv.Value;
+                if (!float.IsFinite(c.R) || !float.IsFinite(c.G) || !float.IsFinite(c.B) || !float.IsFinite(c.A))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "NON_FINITE_COLOR",
+                        AssetEditValidationSeverity.Error,
+                        $"Material color property '{kv.Key}' contains non-finite RGBA component(s).",
+                        $"m_SavedProperties.m_Colors.{kv.Key}"));
+                }
+            }
+        }
+
+        if (spec.Ints is { Count: > 0 })
+        {
+            if (sourceFile.version.Length > 0 && sourceFile.version[0] < 2021)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_MATERIAL_INTS",
+                    AssetEditValidationSeverity.Error,
+                    $"Material m_SavedProperties.m_Ints requires Unity 2021.1 or newer (file version is '{sourceFile.unityVersion}').",
+                    "m_SavedProperties.m_Ints"));
+            }
+
+            foreach (var kv in spec.Ints)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "INVALID_PROPERTY_NAME",
+                        AssetEditValidationSeverity.Error,
+                        "Material integer property name cannot be empty.",
+                        "m_SavedProperties.m_Ints"));
+                }
+            }
+        }
+
+        if (spec.Textures != null)
+        {
+            foreach (var tex in spec.Textures)
+            {
+                if (tex == null || string.IsNullOrWhiteSpace(tex.PropertyName))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "INVALID_TEXTURE_PROPERTY",
+                        AssetEditValidationSeverity.Error,
+                        "Material texture patch must specify a non-empty PropertyName.",
+                        "m_SavedProperties.m_TexEnvs"));
+                    continue;
+                }
+
+                if (tex.Scale.HasValue && (!float.IsFinite(tex.Scale.Value.X) || !float.IsFinite(tex.Scale.Value.Y)))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "NON_FINITE_VECTOR2",
+                        AssetEditValidationSeverity.Error,
+                        $"Material texture '{tex.PropertyName}' Scale must contain finite floats.",
+                        $"m_SavedProperties.m_TexEnvs.{tex.PropertyName}.m_Scale"));
+                }
+
+                if (tex.Offset.HasValue && (!float.IsFinite(tex.Offset.Value.X) || !float.IsFinite(tex.Offset.Value.Y)))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "NON_FINITE_VECTOR2",
+                        AssetEditValidationSeverity.Error,
+                        $"Material texture '{tex.PropertyName}' Offset must contain finite floats.",
+                        $"m_SavedProperties.m_TexEnvs.{tex.PropertyName}.m_Offset"));
+                }
+            }
+        }
+
+        if (spec.RemoveProperties != null)
+        {
+            foreach (string prop in spec.RemoveProperties)
+            {
+                if (string.IsNullOrWhiteSpace(prop))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "INVALID_PROPERTY_NAME",
+                        AssetEditValidationSeverity.Error,
+                        "Material RemoveProperties cannot contain empty or whitespace property names.",
+                        "m_SavedProperties"));
+                }
+            }
+        }
+
+        ValidateKeywords(spec.AddValidKeywords, "AddValidKeywords", issues);
+        ValidateKeywords(spec.RemoveValidKeywords, "RemoveValidKeywords", issues);
+    }
+
+    private static void ValidateKeywords(IReadOnlyList<string>? keywords, string group, List<AssetEditValidationIssue> issues)
+    {
+        if (keywords == null)
+        {
+            return;
+        }
+
+        foreach (string kw in keywords)
+        {
+            if (string.IsNullOrWhiteSpace(kw) || kw.Any(char.IsWhiteSpace))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "INVALID_SHADER_KEYWORD",
+                    AssetEditValidationSeverity.Error,
+                    $"Material {group} contains empty or whitespace-delimited keyword '{kw}'.",
+                    "m_ValidKeywords"));
+            }
+        }
+    }
+
+    private void ValidateTransformCommand(Object obj, List<AssetEditValidationIssue> issues)
+    {
+        if (obj is not Transform)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"ModifyTransform expects a Transform or RectTransform instance, found '{obj.GetType().Name}'."));
+            return;
+        }
+
+        if (AfterState.TypedValue is not TransformEditSpec spec)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_TRANSFORM_SPEC",
+                AssetEditValidationSeverity.Error,
+                "ModifyTransform requires a TransformEditSpec in AfterState."));
+            return;
+        }
+
+        if (!spec.HasChanges)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "EMPTY_TRANSFORM_EDIT",
+                AssetEditValidationSeverity.Error,
+                "TransformEditSpec must specify at least one of LocalPosition, LocalRotation, or LocalScale."));
+        }
+
+        if (spec.LocalPosition.HasValue)
+        {
+            var p = spec.LocalPosition.Value;
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "NON_FINITE_VECTOR3",
+                    AssetEditValidationSeverity.Error,
+                    $"Transform LocalPosition components must be finite floats (got ({p.X}, {p.Y}, {p.Z})).",
+                    "m_LocalPosition"));
+            }
+        }
+
+        if (spec.LocalRotation.HasValue)
+        {
+            var r = spec.LocalRotation.Value;
+            if (!float.IsFinite(r.X) || !float.IsFinite(r.Y) || !float.IsFinite(r.Z) || !float.IsFinite(r.W))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "NON_FINITE_QUATERNION",
+                    AssetEditValidationSeverity.Error,
+                    $"Transform LocalRotation components must be finite floats (got ({r.X}, {r.Y}, {r.Z}, {r.W})).",
+                    "m_LocalRotation"));
+            }
+            else
+            {
+                float normSq = r.X * r.X + r.Y * r.Y + r.Z * r.Z + r.W * r.W;
+                if (normSq <= 1e-12f)
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "DEGENERATE_QUATERNION",
+                        AssetEditValidationSeverity.Error,
+                        "Transform LocalRotation cannot be a zero-length quaternion.",
+                        "m_LocalRotation"));
+                }
+            }
+        }
+
+        if (spec.LocalScale.HasValue)
+        {
+            var s = spec.LocalScale.Value;
+            if (!float.IsFinite(s.X) || !float.IsFinite(s.Y) || !float.IsFinite(s.Z))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "NON_FINITE_VECTOR3",
+                    AssetEditValidationSeverity.Error,
+                    $"Transform LocalScale components must be finite floats (got ({s.X}, {s.Y}, {s.Z})).",
+                    "m_LocalScale"));
+            }
+        }
+    }
+
+    private void ValidateMonoBehaviourCommand(
+        Object obj,
+        SerializedFile sourceFile,
+        ObjectInfo objInfo,
+        List<AssetEditValidationIssue> issues)
+    {
+        if (obj is not MonoBehaviour)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"ModifyMonoBehaviourField expects a MonoBehaviour instance, found '{obj.GetType().Name}'."));
+            return;
+        }
+
+        if (AfterState.TypedValue is not IReadOnlyList<MonoBehaviourFieldPatch> patches || patches.Count == 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "EMPTY_MONOBEHAVIOUR_PATCHES",
+                AssetEditValidationSeverity.Error,
+                "ModifyMonoBehaviourField requires at least one MonoBehaviourFieldPatch in AfterState."));
+            return;
+        }
+
+        var typeTree = ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+        if (typeTree == null || typeTree.m_Nodes.Count == 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_TYPETREE",
+                AssetEditValidationSeverity.Error,
+                "MonoBehaviour has no embedded or external TypeTree; refusing write to preserve layout invariants.",
+                FieldPath));
+            return;
+        }
+
+        var genericPatches = patches
+            .Select(static p => new GenericSerializedFieldPatch(p?.FieldPath ?? string.Empty, p?.ValueText ?? string.Empty))
+            .ToArray();
+        TypeTreeFieldPatcher.ValidatePatches(sourceFile, objInfo, typeTree, genericPatches, issues);
+    }
+
+    private void ValidateGenericSerializedFieldCommand(
+        SerializedFile sourceFile,
+        ObjectInfo objInfo,
+        List<AssetEditValidationIssue> issues)
+    {
+        if (AfterState.TypedValue is not IReadOnlyList<GenericSerializedFieldPatch> patches || patches.Count == 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "EMPTY_GENERIC_PATCHES",
+                AssetEditValidationSeverity.Error,
+                "GenericSerializedField requires at least one GenericSerializedFieldPatch in AfterState."));
+            return;
+        }
+
+        var typeTree = ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+        if (typeTree == null || typeTree.m_Nodes.Count == 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_TYPETREE",
+                AssetEditValidationSeverity.Error,
+                $"Object PathID {objInfo.m_PathID} ({(ClassIDType)objInfo.classID}) has no TypeTree; generic serialized field editing is refused.",
+                FieldPath));
+            return;
+        }
+
+        TypeTreeFieldPatcher.ValidatePatches(sourceFile, objInfo, typeTree, patches, issues);
+    }
+
+    private void ValidateAudioClipCommand(Object obj, List<AssetEditValidationIssue> issues)
+    {
+        if (obj is not AudioClip)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"ReplaceAudioClip expects an AudioClip instance, found '{obj.GetType().Name}'."));
+            return;
+        }
+
+        if (AfterState.TypedValue is not AudioClipReplacementSpec spec)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_AUDIOCLIP_SPEC",
+                AssetEditValidationSeverity.Error,
+                "ReplaceAudioClip requires an AudioClipReplacementSpec in AfterState."));
+            return;
+        }
+
+        if (spec.PayloadBytes.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "PAYLOAD_TOO_LARGE",
+                AssetEditValidationSeverity.Error,
+                $"AudioClip replacement size ({spec.PayloadBytes.Length} bytes) exceeds editing limit."));
+        }
+    }
+
+    private void ValidateAnimationClipCommand(Object obj, List<AssetEditValidationIssue> issues)
+    {
+        if (obj is not AnimationClip)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"ModifyAnimationClip expects an AnimationClip instance, found '{obj.GetType().Name}'."));
+            return;
+        }
+
+        if (AfterState.TypedValue is not AnimationClipReplacementSpec spec)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_ANIMATIONCLIP_SPEC",
+                AssetEditValidationSeverity.Error,
+                "ModifyAnimationClip requires an AnimationClipReplacementSpec in AfterState."));
+            return;
+        }
+
+        if (spec.SampleRate.HasValue && (!float.IsFinite(spec.SampleRate.Value) || spec.SampleRate.Value <= 0f))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "INVALID_SAMPLE_RATE",
+                AssetEditValidationSeverity.Error,
+                $"AnimationClip sample rate ({spec.SampleRate.Value}) must be finite and positive.",
+                "m_SampleRate"));
+        }
+    }
+
+    private void ValidateRawObjectPayloadCommand(
+        SerializedFile sourceFile,
+        ObjectInfo objInfo,
+        List<AssetEditValidationIssue> issues)
+    {
+        byte[]? rawPayload = AfterState.TypedValue as byte[] ?? AfterState.GetRawBytesCopy();
+        if (rawPayload == null || rawPayload.Length == 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "EMPTY_RAW_PAYLOAD",
+                AssetEditValidationSeverity.Error,
+                "ReplaceRawObjectPayload requires a non-empty replacement byte[] payload."));
+            return;
+        }
+
+        if (rawPayload.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "PAYLOAD_TOO_LARGE",
+                AssetEditValidationSeverity.Error,
+                $"Raw payload size ({rawPayload.Length} bytes) exceeds editing limit ({SerializedFileObjectPatcher.DefaultSizeLimit} bytes)."));
+            return;
+        }
+
+        var typeTree = ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+        if (typeTree is { m_Nodes.Count: > 0 })
+        {
+            try
+            {
+                using var ms = new MemoryStream(rawPayload, writable: false);
+                using var fr = FileReader.OpenPlain("validate_raw.assets", ms);
+                fr.Endian = EndianType.LittleEndian;
+                var syntheticInfo = new ObjectInfo
+                {
+                    byteStart = 0,
+                    byteSize = checked((uint)rawPayload.Length),
+                    classID = objInfo.classID,
+                    typeID = objInfo.typeID,
+                    m_PathID = objInfo.m_PathID,
+                    serializedType = objInfo.serializedType
+                };
+                var reader = new ObjectReader(fr, sourceFile, syntheticInfo);
+                reader.Reset();
+                _ = TypeTreeHelper.ReadType(typeTree, reader);
+                if (reader.Position != rawPayload.Length)
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "RAW_PAYLOAD_TYPETREE_SIZE_MISMATCH",
+                        AssetEditValidationSeverity.Error,
+                        $"Raw replacement payload TypeTree consumed {reader.Position} of {rawPayload.Length} bytes."));
+                }
+            }
+            catch (Exception ex)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "RAW_PAYLOAD_TYPETREE_PARSE_FAILED",
+                    AssetEditValidationSeverity.Error,
+                    $"Raw replacement payload failed TypeTree parse validation: {ex.Message}"));
+            }
+        }
+    }
+
+    private static bool TryComputeExactUncompressedTextureBytes(
+        int width,
+        int height,
+        int mipCount,
+        TextureFormat format,
+        out long expectedBytes)
+    {
+        int bytesPerPixel = format switch
+        {
+            TextureFormat.Alpha8 or TextureFormat.R8 => 1,
+            TextureFormat.ARGB4444 or TextureFormat.RGB565 or TextureFormat.RGBA4444 or TextureFormat.R16 or TextureFormat.RG16 or TextureFormat.RHalf => 2,
+            TextureFormat.RGB24 or TextureFormat.BGR24 => 3,
+            TextureFormat.RGBA32 or TextureFormat.ARGB32 or TextureFormat.BGRA32 or TextureFormat.RGHalf or TextureFormat.RFloat or TextureFormat.RG32 or TextureFormat.RGB9e5Float => 4,
+            TextureFormat.RGB48 => 6,
+            TextureFormat.RGBAHalf or TextureFormat.RGFloat or TextureFormat.RGBA64 => 8,
+            TextureFormat.RGBFloat => 12,
+            TextureFormat.RGBAFloat or TextureFormat.ARGBFloat => 16,
+            _ => 0
+        };
+
+        if (bytesPerPixel == 0)
+        {
+            expectedBytes = 0;
+            return false;
+        }
+
+        long total = 0;
+        int w = width;
+        int h = height;
+        for (int m = 0; m < mipCount; m++)
+        {
+            total = checked(total + (long)w * h * bytesPerPixel);
+            w = Math.Max(1, w >> 1);
+            h = Math.Max(1, h >> 1);
+        }
+
+        expectedBytes = total;
+        return true;
+    }
+
+    internal static string DeriveMaterialFieldPath(MaterialEditSpec spec)
+    {
+        var keys = new List<string>();
+        if (spec.Colors != null) keys.AddRange(spec.Colors.Keys.Select(static k => $"m_Colors.{k}"));
+        if (spec.Floats != null) keys.AddRange(spec.Floats.Keys.Select(static k => $"m_Floats.{k}"));
+        if (spec.Ints != null) keys.AddRange(spec.Ints.Keys.Select(static k => $"m_Ints.{k}"));
+        if (spec.Textures != null) keys.AddRange(spec.Textures.Where(static t => t != null).Select(static t => $"m_TexEnvs.{t.PropertyName}"));
+        if (spec.RemoveProperties != null) keys.AddRange(spec.RemoveProperties.Select(static k => $"remove:{k}"));
+        if (spec.ShaderPPtr.HasValue) keys.Add("m_Shader");
+        if (spec.CustomRenderQueue.HasValue) keys.Add("m_CustomRenderQueue");
+        if (spec.EnableInstancingVariants.HasValue) keys.Add("m_EnableInstancingVariants");
+        if (spec.DoubleSidedGI.HasValue) keys.Add("m_DoubleSidedGI");
+        if (spec.AddValidKeywords is { Count: > 0 } || spec.RemoveValidKeywords is { Count: > 0 }) keys.Add("m_ValidKeywords");
+        return keys.Count > 0 ? string.Join(", ", keys) : "m_SavedProperties";
+    }
+
+    private static string DeriveTransformFieldPath(TransformEditSpec spec)
+    {
+        var parts = new List<string>(3);
+        if (spec.LocalPosition.HasValue) parts.Add("m_LocalPosition");
+        if (spec.LocalRotation.HasValue) parts.Add("m_LocalRotation");
+        if (spec.LocalScale.HasValue) parts.Add("m_LocalScale");
+        return parts.Count > 0 ? string.Join(", ", parts) : "Transform";
+    }
+
+    private static string BuildDefaultDescription(
+        AssetEditCommandKind kind,
+        AssetEditTarget target,
+        string fieldPath,
+        AssetEditStateSnapshot afterState)
+    {
+        string targetLabel = string.IsNullOrWhiteSpace(target.AssetName)
+            ? $"{target.ClassId}#{target.PathId}"
+            : $"{target.ClassId} '{target.AssetName}'#{target.PathId}";
+        return string.IsNullOrWhiteSpace(fieldPath)
+            ? $"{kind} on {targetLabel}: {afterState.Summary}"
+            : $"{kind} ({fieldPath}) on {targetLabel}: {afterState.Summary}";
+    }
+}
+
+/// <summary>
+/// Deterministic in-memory staging queue for typed <see cref="AssetEditCommand"/> edits with
+/// full Undo/Redo support and coalescing inspection, performing zero disk writes.
+/// </summary>
+public sealed class AssetEditCommandHistory
+{
+    private readonly List<AssetEditCommand> _active = new();
+    private readonly Stack<AssetEditCommand> _redo = new();
+
+    public bool CanUndo => _active.Count > 0;
+    public bool CanRedo => _redo.Count > 0;
+    public int ActiveCount => _active.Count;
+    public int RedoCount => _redo.Count;
+    public bool HasPendingEdits => _active.Count > 0;
+
+    public void Stage(AssetEditCommand command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        _active.Add(command);
+        _redo.Clear();
+    }
+
+    public AssetEditCommand? Undo()
+    {
+        if (_active.Count == 0)
+        {
+            return null;
+        }
+
+        int lastIdx = _active.Count - 1;
+        AssetEditCommand popped = _active[lastIdx];
+        _active.RemoveAt(lastIdx);
+        _redo.Push(popped);
+        return popped;
+    }
+
+    public AssetEditCommand? Redo()
+    {
+        if (_redo.Count == 0)
+        {
+            return null;
+        }
+
+        AssetEditCommand restored = _redo.Pop();
+        _active.Add(restored);
+        return restored;
+    }
+
+    public void Clear()
+    {
+        _active.Clear();
+        _redo.Clear();
+    }
+
+    public IReadOnlyList<AssetEditCommand> GetActiveCommands() => _active.ToArray();
+
+    /// <summary>
+    /// Coalesces redundant whole-object or identical-field commands targeting the same asset while
+    /// preserving the initial <see cref="AssetEditCommand.BeforeState"/> and final <see cref="AssetEditCommand.AfterState"/>.
+    /// </summary>
+    public IReadOnlyList<AssetEditCommand> GetCoalescedCommands()
+    {
+        if (_active.Count <= 1)
+        {
+            return _active.ToArray();
+        }
+
+        var result = new List<AssetEditCommand>(_active.Count);
+        foreach (var cmd in _active)
+        {
+            int mergeIdx = FindCoalesceTargetIndex(result, cmd);
+            if (mergeIdx < 0)
+            {
+                result.Add(cmd);
+                continue;
+            }
+
+            AssetEditCommand prev = result[mergeIdx];
+            AssetEditCommand merged = CoalescePair(prev, cmd);
+            result[mergeIdx] = merged;
+        }
+
+        return result;
+    }
+
+    public IReadOnlyList<AssetEditTarget> GetAffectedTargets()
+    {
+        var seen = new HashSet<TargetIdentityKey>(TargetIdentityKeyComparer.Instance);
+        var targets = new List<AssetEditTarget>();
+        foreach (var cmd in _active)
+        {
+            var key = new TargetIdentityKey(
+                cmd.Target.ContainerFilePath ?? string.Empty,
+                cmd.Target.SerializedFileName ?? string.Empty,
+                cmd.Target.PathId);
+            if (seen.Add(key))
+            {
+                targets.Add(cmd.Target);
+            }
+        }
+        return targets;
+    }
+
+    public IReadOnlyList<string> GetAffectedContainerPaths()
+    {
+        var comparer = SafePathValidator.PathComparer;
+        return _active
+            .Select(static c => c.Target.ContainerFilePath)
+            .Where(static p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(comparer)
+            .OrderBy(static p => p, comparer)
+            .ToArray();
+    }
+
+    private readonly record struct TargetIdentityKey(string ContainerFilePath, string SerializedFileName, long PathId);
+
+    private sealed class TargetIdentityKeyComparer : IEqualityComparer<TargetIdentityKey>
+    {
+        public static TargetIdentityKeyComparer Instance { get; } = new();
+
+        public bool Equals(TargetIdentityKey x, TargetIdentityKey y) =>
+            x.PathId == y.PathId
+            && string.Equals(x.SerializedFileName, y.SerializedFileName, StringComparison.OrdinalIgnoreCase)
+            && SafePathValidator.PathComparer.Equals(x.ContainerFilePath, y.ContainerFilePath);
+
+        public int GetHashCode(TargetIdentityKey obj)
+        {
+            var hash = new HashCode();
+            hash.Add(obj.ContainerFilePath, SafePathValidator.PathComparer);
+            hash.Add(obj.SerializedFileName, StringComparer.OrdinalIgnoreCase);
+            hash.Add(obj.PathId);
+            return hash.ToHashCode();
+        }
+    }
+
+    private static int FindCoalesceTargetIndex(List<AssetEditCommand> existing, AssetEditCommand incoming)
+    {
+        // Only coalesce against the latest command touching the exact same object so cross-command
+        // ordering on the same object is never inverted.
+        for (int i = existing.Count - 1; i >= 0; i--)
+        {
+            var prev = existing[i];
+            if (!TargetsSameObject(prev.Target, incoming.Target))
+            {
+                continue;
+            }
+
+            if (prev.Kind != incoming.Kind)
+            {
+                return -1;
+            }
+
+            return incoming.Kind switch
+            {
+                AssetEditCommandKind.ReplaceTextAsset => i,
+                AssetEditCommandKind.ReplaceTexture2D => i,
+                AssetEditCommandKind.ReplaceAudioClip => i,
+                AssetEditCommandKind.ModifyAnimationClip => i,
+                AssetEditCommandKind.ReplaceRawObjectPayload => i,
+                AssetEditCommandKind.ModifyTransform => i,
+                AssetEditCommandKind.ModifyMonoBehaviourField => i,
+                AssetEditCommandKind.GenericSerializedField => i,
+                AssetEditCommandKind.ModifyMaterialProperty => i,
+                _ => -1
+            };
+        }
+
+        return -1;
+    }
+
+    private static AssetEditCommand CoalescePair(AssetEditCommand earlier, AssetEditCommand later)
+    {
+        if (earlier.Kind == AssetEditCommandKind.ModifyMaterialProperty
+            && earlier.AfterState.TypedValue is MaterialEditSpec earlierMat
+            && later.AfterState.TypedValue is MaterialEditSpec laterMat)
+        {
+            var mergedMat = MergeMaterialSpecs(earlierMat, laterMat);
+            string mergedFieldPath = AssetEditCommand.DeriveMaterialFieldPath(mergedMat);
+            var mergedAfter = AssetEditStateSnapshot.FromTypedValue(
+                mergedMat,
+                $"Material '{earlier.Target.AssetName}' ({mergedFieldPath})");
+            return new AssetEditCommand(
+                earlier.Kind,
+                earlier.Target,
+                fieldPath: mergedFieldPath,
+                beforeState: earlier.BeforeState,
+                afterState: mergedAfter,
+                description: later.Description,
+                commandId: later.CommandId,
+                createdUtc: later.CreatedUtc,
+                externalTypeTree: later.ExternalTypeTree ?? earlier.ExternalTypeTree,
+                allowExperimental: earlier.AllowExperimental || later.AllowExperimental);
+        }
+
+        if (earlier.Kind == AssetEditCommandKind.ModifyTransform
+            && earlier.AfterState.TypedValue is TransformEditSpec earlierSpec
+            && later.AfterState.TypedValue is TransformEditSpec laterSpec)
+        {
+            var combinedSpec = new TransformEditSpec
+            {
+                LocalPosition = laterSpec.LocalPosition ?? earlierSpec.LocalPosition,
+                LocalRotation = laterSpec.LocalRotation ?? earlierSpec.LocalRotation,
+                LocalScale = laterSpec.LocalScale ?? earlierSpec.LocalScale
+            };
+            var mergedAfter = AssetEditStateSnapshot.FromTypedValue(
+                combinedSpec,
+                TransformGameObjectEditor.DescribeTransformSpec(combinedSpec));
+            return new AssetEditCommand(
+                earlier.Kind,
+                earlier.Target,
+                fieldPath: string.Equals(earlier.FieldPath, later.FieldPath, StringComparison.Ordinal)
+                    ? later.FieldPath
+                    : $"{earlier.FieldPath}, {later.FieldPath}",
+                beforeState: earlier.BeforeState,
+                afterState: mergedAfter,
+                description: later.Description,
+                commandId: later.CommandId,
+                createdUtc: later.CreatedUtc,
+                externalTypeTree: later.ExternalTypeTree ?? earlier.ExternalTypeTree,
+                allowExperimental: earlier.AllowExperimental || later.AllowExperimental);
+        }
+
+        if (earlier.Kind == AssetEditCommandKind.ModifyMonoBehaviourField
+            && earlier.AfterState.TypedValue is IReadOnlyList<MonoBehaviourFieldPatch> earlierMb
+            && later.AfterState.TypedValue is IReadOnlyList<MonoBehaviourFieldPatch> laterMb)
+        {
+            var ordered = new List<MonoBehaviourFieldPatch>();
+            var indexByPath = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var p in earlierMb.Concat(laterMb))
+            {
+                string key = p.FieldPath.Trim();
+                if (indexByPath.TryGetValue(key, out int existingIdx))
+                {
+                    ordered[existingIdx] = p;
+                }
+                else
+                {
+                    indexByPath[key] = ordered.Count;
+                    ordered.Add(p);
+                }
+            }
+
+            string mergedPath = string.Join(", ", ordered.Select(static p => p.FieldPath.Trim()));
+            var mergedAfter = AssetEditStateSnapshot.FromTypedValue(
+                ordered.ToArray(),
+                string.Create(CultureInfo.InvariantCulture, $"MonoBehaviour {ordered.Count} field patch(es) ({mergedPath})"));
+            return new AssetEditCommand(
+                earlier.Kind,
+                earlier.Target,
+                mergedPath,
+                beforeState: earlier.BeforeState,
+                afterState: mergedAfter,
+                description: later.Description,
+                commandId: later.CommandId,
+                createdUtc: later.CreatedUtc,
+                externalTypeTree: later.ExternalTypeTree ?? earlier.ExternalTypeTree,
+                allowExperimental: earlier.AllowExperimental || later.AllowExperimental);
+        }
+
+        if (earlier.Kind == AssetEditCommandKind.GenericSerializedField
+            && earlier.AfterState.TypedValue is IReadOnlyList<GenericSerializedFieldPatch> earlierGen
+            && later.AfterState.TypedValue is IReadOnlyList<GenericSerializedFieldPatch> laterGen)
+        {
+            var ordered = new List<GenericSerializedFieldPatch>();
+            var indexByPath = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var p in earlierGen.Concat(laterGen))
+            {
+                string key = p.FieldPath.Trim();
+                if (indexByPath.TryGetValue(key, out int existingIdx))
+                {
+                    ordered[existingIdx] = p;
+                }
+                else
+                {
+                    indexByPath[key] = ordered.Count;
+                    ordered.Add(p);
+                }
+            }
+
+            string mergedPath = string.Join(", ", ordered.Select(static p => p.FieldPath.Trim()));
+            var mergedAfter = AssetEditStateSnapshot.FromTypedValue(
+                ordered.ToArray(),
+                string.Create(CultureInfo.InvariantCulture, $"{earlier.Target.ClassId} {ordered.Count} field patch(es) ({mergedPath})"));
+            return new AssetEditCommand(
+                earlier.Kind,
+                earlier.Target,
+                mergedPath,
+                beforeState: earlier.BeforeState,
+                afterState: mergedAfter,
+                description: later.Description,
+                commandId: later.CommandId,
+                createdUtc: later.CreatedUtc,
+                externalTypeTree: later.ExternalTypeTree ?? earlier.ExternalTypeTree,
+                allowExperimental: earlier.AllowExperimental || later.AllowExperimental);
+        }
+
+        return new AssetEditCommand(
+            later.Kind,
+            earlier.Target,
+            later.FieldPath,
+            beforeState: earlier.BeforeState,
+            afterState: later.AfterState,
+            description: later.Description,
+            commandId: later.CommandId,
+            createdUtc: later.CreatedUtc,
+            externalTypeTree: later.ExternalTypeTree ?? earlier.ExternalTypeTree,
+            allowExperimental: earlier.AllowExperimental || later.AllowExperimental);
+    }
+
+    private static MaterialEditSpec MergeMaterialSpecs(MaterialEditSpec earlier, MaterialEditSpec later)
+    {
+        var laterRemoved = later.RemoveProperties != null
+            ? new HashSet<string>(later.RemoveProperties, StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+
+        Dictionary<string, Color>? colors = MergePropertyDictionary(earlier.Colors, later.Colors, laterRemoved);
+        Dictionary<string, float>? floats = MergePropertyDictionary(earlier.Floats, later.Floats, laterRemoved);
+        Dictionary<string, int>? ints = MergePropertyDictionary(earlier.Ints, later.Ints, laterRemoved);
+
+        List<MaterialTexturePatch>? textures = null;
+        if (earlier.Textures is { Count: > 0 } || later.Textures is { Count: > 0 })
+        {
+            textures = new List<MaterialTexturePatch>();
+            var indexByName = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (earlier.Textures != null)
+            {
+                foreach (var tex in earlier.Textures)
+                {
+                    if (tex == null || laterRemoved.Contains(tex.PropertyName))
+                    {
+                        continue;
+                    }
+                    indexByName[tex.PropertyName] = textures.Count;
+                    textures.Add(tex);
+                }
+            }
+            if (later.Textures != null)
+            {
+                foreach (var tex in later.Textures)
+                {
+                    if (tex == null)
+                    {
+                        continue;
+                    }
+                    if (indexByName.TryGetValue(tex.PropertyName, out int existingIdx))
+                    {
+                        var prev = textures[existingIdx];
+                        textures[existingIdx] = new MaterialTexturePatch(
+                            tex.PropertyName,
+                            FileId: tex.FileId ?? prev.FileId,
+                            PathId: tex.PathId ?? prev.PathId,
+                            Scale: tex.Scale ?? prev.Scale,
+                            Offset: tex.Offset ?? prev.Offset);
+                    }
+                    else
+                    {
+                        indexByName[tex.PropertyName] = textures.Count;
+                        textures.Add(tex);
+                    }
+                }
+            }
+            if (textures.Count == 0)
+            {
+                textures = null;
+            }
+        }
+
+        // Preserve removals from earlier unless later explicitly sets that property again, plus all removals from later
+        List<string>? removeProperties = null;
+        if (earlier.RemoveProperties is { Count: > 0 } || later.RemoveProperties is { Count: > 0 })
+        {
+            var laterAddedProps = new HashSet<string>(StringComparer.Ordinal);
+            if (later.Colors != null) foreach (var k in later.Colors.Keys) laterAddedProps.Add(k);
+            if (later.Floats != null) foreach (var k in later.Floats.Keys) laterAddedProps.Add(k);
+            if (later.Ints != null) foreach (var k in later.Ints.Keys) laterAddedProps.Add(k);
+            if (later.Textures != null) foreach (var t in later.Textures) if (t != null) laterAddedProps.Add(t.PropertyName);
+
+            var mergedRemovals = new List<string>();
+            var seenRemovals = new HashSet<string>(StringComparer.Ordinal);
+            if (earlier.RemoveProperties != null)
+            {
+                foreach (var p in earlier.RemoveProperties)
+                {
+                    if (!laterAddedProps.Contains(p) && seenRemovals.Add(p))
+                    {
+                        mergedRemovals.Add(p);
+                    }
+                }
+            }
+            if (later.RemoveProperties != null)
+            {
+                foreach (var p in later.RemoveProperties)
+                {
+                    if (seenRemovals.Add(p))
+                    {
+                        mergedRemovals.Add(p);
+                    }
+                }
+            }
+            if (mergedRemovals.Count > 0)
+            {
+                removeProperties = mergedRemovals;
+            }
+        }
+
+        // Merge keyword additions/removals sequentially
+        List<string>? addKeywords = null;
+        List<string>? removeKeywords = null;
+        if (earlier.AddValidKeywords is { Count: > 0 }
+            || earlier.RemoveValidKeywords is { Count: > 0 }
+            || later.AddValidKeywords is { Count: > 0 }
+            || later.RemoveValidKeywords is { Count: > 0 })
+        {
+            var adds = new List<string>();
+            var addSet = new HashSet<string>(StringComparer.Ordinal);
+            var removes = new List<string>();
+            var removeSet = new HashSet<string>(StringComparer.Ordinal);
+
+            void ApplyKeywordBatch(IReadOnlyList<string>? toAdd, IReadOnlyList<string>? toRemove)
+            {
+                if (toAdd != null)
+                {
+                    foreach (var kw in toAdd)
+                    {
+                        if (removeSet.Remove(kw))
+                        {
+                            removes.Remove(kw);
+                        }
+                        if (addSet.Add(kw))
+                        {
+                            adds.Add(kw);
+                        }
+                    }
+                }
+                if (toRemove != null)
+                {
+                    foreach (var kw in toRemove)
+                    {
+                        if (addSet.Remove(kw))
+                        {
+                            adds.Remove(kw);
+                        }
+                        if (removeSet.Add(kw))
+                        {
+                            removes.Add(kw);
+                        }
+                    }
+                }
+            }
+
+            ApplyKeywordBatch(earlier.AddValidKeywords, earlier.RemoveValidKeywords);
+            ApplyKeywordBatch(later.AddValidKeywords, later.RemoveValidKeywords);
+
+            if (adds.Count > 0) addKeywords = adds;
+            if (removes.Count > 0) removeKeywords = removes;
+        }
+
+        return new MaterialEditSpec
+        {
+            Colors = colors,
+            Floats = floats,
+            Ints = ints,
+            Textures = textures,
+            RemoveProperties = removeProperties,
+            ShaderPPtr = later.ShaderPPtr ?? earlier.ShaderPPtr,
+            CustomRenderQueue = later.CustomRenderQueue ?? earlier.CustomRenderQueue,
+            EnableInstancingVariants = later.EnableInstancingVariants ?? earlier.EnableInstancingVariants,
+            DoubleSidedGI = later.DoubleSidedGI ?? earlier.DoubleSidedGI,
+            AddValidKeywords = addKeywords,
+            RemoveValidKeywords = removeKeywords
+        };
+    }
+
+    private static Dictionary<string, T>? MergePropertyDictionary<T>(
+        IReadOnlyDictionary<string, T>? earlier,
+        IReadOnlyDictionary<string, T>? later,
+        HashSet<string> laterRemoved)
+    {
+        if (earlier is not { Count: > 0 } && later is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var merged = new Dictionary<string, T>(StringComparer.Ordinal);
+        if (earlier != null)
+        {
+            foreach (var kv in earlier)
+            {
+                if (!laterRemoved.Contains(kv.Key))
+                {
+                    merged[kv.Key] = kv.Value;
+                }
+            }
+        }
+        if (later != null)
+        {
+            foreach (var kv in later)
+            {
+                merged[kv.Key] = kv.Value;
+            }
+        }
+        return merged.Count > 0 ? merged : null;
+    }
+
+    private static bool TargetsSameObject(AssetEditTarget a, AssetEditTarget b)
+    {
+        return a.PathId == b.PathId
+            && string.Equals(a.SerializedFileName, b.SerializedFileName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(a.ContainerFilePath, b.ContainerFilePath, SafePathValidator.PathComparison);
+    }
+}
+
+/// <summary>
+/// General TypeTree-driven field validator and byte-preserving object rewriter for any Unity class
+/// with a complete TypeTree schema. Untouched fields are copied byte-for-byte verbatim.
+/// </summary>
+internal static class TypeTreeFieldPatcher
+{
+    public static bool TryReadFieldText(
+        SerializedFile sourceFile,
+        ObjectInfo info,
+        TypeTree typeTree,
+        string fieldPath,
+        out string? valueText)
+    {
+        valueText = null;
+        if (string.IsNullOrWhiteSpace(fieldPath) || typeTree.m_Nodes.Count == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var clonedReader = sourceFile.reader.Clone();
+            var objReader = new ObjectReader(clonedReader, sourceFile, info);
+            objReader.Reset();
+            var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
+            if (TryResolveParsedValue(parsed, fieldPath.Trim(), out object? val))
+            {
+                valueText = Convert.ToString(val, CultureInfo.InvariantCulture);
+                return true;
+            }
+        }
+        catch
+        {
+            // Best-effort snapshot capture
+        }
+
+        return false;
+    }
+
+    public static void ValidatePatches(
+        SerializedFile sourceFile,
+        ObjectInfo info,
+        TypeTree typeTree,
+        IReadOnlyList<GenericSerializedFieldPatch> patches,
+        List<AssetEditValidationIssue> issues)
+    {
+        var nodes = typeTree.m_Nodes;
+        if (nodes.Count == 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "MISSING_TYPETREE",
+                AssetEditValidationSeverity.Error,
+                "TypeTree contains zero nodes."));
+            return;
+        }
+
+        var patchByPath = new Dictionary<string, GenericSerializedFieldPatch>(StringComparer.Ordinal);
+        foreach (var patch in patches)
+        {
+            if (patch == null || string.IsNullOrWhiteSpace(patch.FieldPath))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "EMPTY_FIELD_PATH",
+                    AssetEditValidationSeverity.Error,
+                    "Every serialized field patch must specify a non-empty FieldPath."));
+                continue;
+            }
+
+            string normalized = patch.FieldPath.Trim();
+            if (!patchByPath.TryAdd(normalized, patch))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "DUPLICATE_FIELD_PATH",
+                    AssetEditValidationSeverity.Error,
+                    $"Duplicate field patch targeting '{normalized}'.",
+                    normalized));
+            }
+        }
+
+        if (patchByPath.Count == 0)
+        {
+            return;
+        }
+
+        var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+        var matchedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        try
+        {
+            using var clonedReader = sourceFile.reader.Clone();
+            var reader = new ObjectReader(clonedReader, sourceFile, info);
+            reader.Reset();
+
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                ValidateNode(nodes, nextSibling, reader, ref i, string.Empty, patchByPath, matchedPaths, issues, depth: 0);
+            }
+
+            if (reader.Position != info.byteStart + info.byteSize)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "TYPETREE_SIZE_MISMATCH",
+                    AssetEditValidationSeverity.Error,
+                    $"TypeTree consumed {reader.Position - info.byteStart} of {info.byteSize} bytes for PathID {info.m_PathID}; refusing write to prevent offset drift."));
+            }
+        }
+        catch (Exception ex)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "TYPETREE_WALK_FAILED",
+                AssetEditValidationSeverity.Error,
+                $"Failed to validate TypeTree layout for PathID {info.m_PathID}: {ex.Message}"));
+            return;
+        }
+
+        foreach (var kv in patchByPath)
+        {
+            if (!matchedPaths.Contains(kv.Key)
+                && !issues.Any(i => string.Equals(i.FieldPath, kv.Key, StringComparison.Ordinal) && i.Severity == AssetEditValidationSeverity.Error))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "FIELD_PATH_NOT_FOUND",
+                    AssetEditValidationSeverity.Error,
+                    $"Field path '{kv.Key}' was not found in TypeTree for {(ClassIDType)info.classID} PathID {info.m_PathID}.",
+                    kv.Key));
+            }
+        }
+    }
+
+    public static byte[] PatchSerializedFileBytes(
+        byte[] originalSerializedBytes,
+        long pathId,
+        ClassIDType expectedClassId,
+        IReadOnlyList<GenericSerializedFieldPatch> patches,
+        TypeTree? externalTypeTree = null)
+    {
+        if (patches == null || patches.Count == 0)
+        {
+            throw new ArgumentException("At least one generic serialized field patch is required.", nameof(patches));
+        }
+
+        var patchMap = new Dictionary<string, GenericSerializedFieldPatch>(StringComparer.Ordinal);
+        foreach (var p in patches)
+        {
+            if (p == null || string.IsNullOrWhiteSpace(p.FieldPath))
+            {
+                throw new ArgumentException("Every generic serialized field patch must specify a non-empty FieldPath.", nameof(patches));
+            }
+            patchMap[p.FieldPath.Trim()] = p;
+        }
+
+        return SerializedFileObjectPatcher.PatchSingleObject(
+            originalSerializedBytes,
+            pathId,
+            expectedClassId,
+            ctx =>
+            {
+                var typeTree = externalTypeTree ?? ctx.TargetInfo.serializedType?.m_Type;
+                if (typeTree == null || typeTree.m_Nodes.Count == 0)
+                {
+                    throw new NotSupportedException(
+                        $"Generic serialized field editing for {(ClassIDType)ctx.TargetInfo.classID} PathID {pathId} requires a complete TypeTree.");
+                }
+
+                return RewriteObjectByTypeTree(ctx, typeTree, patchMap);
+            },
+            verifyEditedObject: (verifiedCtx, _) =>
+            {
+                var typeTree = externalTypeTree ?? verifiedCtx.TargetInfo.serializedType?.m_Type
+                    ?? throw new NotSupportedException("Missing TypeTree during generic serialized field verification.");
+                using var ms = new MemoryStream(verifiedCtx.FileBytes, writable: false);
+                using var fr = FileReader.OpenPlain("verify_generic.assets", ms);
+                fr.Endian = EndianType.LittleEndian;
+                var objReader = new ObjectReader(fr, verifiedCtx.SerializedFile, verifiedCtx.TargetInfo);
+                var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
+                if (objReader.Position - verifiedCtx.TargetInfo.byteStart != verifiedCtx.TargetInfo.byteSize)
+                {
+                    throw new InvalidDataException(
+                        $"Edited object TypeTree consumed {objReader.Position - verifiedCtx.TargetInfo.byteStart} of {verifiedCtx.TargetInfo.byteSize} bytes.");
+                }
+
+                foreach (var kv in patchMap)
+                {
+                    VerifyPatchedValue(parsed, kv.Key, kv.Value.ValueText);
+                }
+            });
+    }
+
+    private static void ValidateNode(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        ref int i,
+        string parentPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues,
+        int depth)
+    {
+        TypeTreeHelper.ValidateDepth(depth);
+        var node = nodes[i];
+        string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
+        bool align = (node.m_MetaFlag & 0x4000) != 0;
+
+        if (IsScalarOrStringType(node.m_Type))
+        {
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            if (patchMap.TryGetValue(currentPath, out var patch))
+            {
+                matchedPaths.Add(currentPath);
+                ValidateScalarPatch(node, patch, currentPath, issues);
+            }
+            return;
+        }
+
+        if (node.m_Type is "TypelessData" or "map" or "ReferencedObject")
+        {
+            foreach (var key in patchMap.Keys)
+            {
+                if (key == currentPath
+                    || key.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                    || key.StartsWith(currentPath + "[", StringComparison.Ordinal))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "UNSUPPORTED_FIELD_TYPE",
+                        AssetEditValidationSeverity.Error,
+                        $"Direct generic editing of '{node.m_Type}' field '{key}' is not supported.",
+                        key));
+                }
+            }
+
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            return;
+        }
+
+        int nodeEnd = nextSibling[i];
+        if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
+        {
+            var arrayNode = nodes[i + 1];
+            bool arrayAlign = (arrayNode.m_MetaFlag & 0x4000) != 0;
+            int arrayEnd = nextSibling[i + 1];
+
+            string arrPrefix = currentPath + "[";
+            var arrayTargets = patchMap.Keys.Where(k => k.StartsWith(arrPrefix, StringComparison.Ordinal)).ToList();
+            if (arrayTargets.Count == 0)
+            {
+                if (patchMap.ContainsKey(currentPath))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "NON_LEAF_FIELD_TARGET",
+                        AssetEditValidationSeverity.Error,
+                        $"Cannot assign a scalar value directly to array container '{currentPath}'; specify an element index such as '{currentPath}[0]'.",
+                        currentPath));
+                }
+
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                return;
+            }
+
+            int size = reader.ReadInt32();
+            reader.CheckArrayLength(size);
+
+            // Check index bounds upfront
+            foreach (string targetKey in arrayTargets)
+            {
+                int close = targetKey.IndexOf(']', arrPrefix.Length);
+                if (close < 0 || !int.TryParse(targetKey.AsSpan(arrPrefix.Length, close - arrPrefix.Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "INVALID_ARRAY_INDEX",
+                        AssetEditValidationSeverity.Error,
+                        $"Invalid array index syntax in field path '{targetKey}'.",
+                        targetKey));
+                }
+                else if (idx < 0 || idx >= size)
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "ARRAY_INDEX_OUT_OF_RANGE",
+                        AssetEditValidationSeverity.Error,
+                        $"Array index {idx} in '{targetKey}' is out of bounds for array length {size}.",
+                        targetKey));
+                }
+            }
+
+            int elemNodeIdx = i + 3;
+            if (elemNodeIdx >= arrayEnd)
+            {
+                throw new InvalidDataException($"Invalid Array TypeTree layout for '{currentPath}'.");
+            }
+
+            for (int elem = 0; elem < size; elem++)
+            {
+                int tmp = elemNodeIdx;
+                string elemPath = $"{currentPath}[{elem}]";
+                ValidateArrayElement(nodes, nextSibling, reader, ref tmp, elemPath, patchMap, matchedPaths, issues, depth + 1);
+            }
+
+            if (align || arrayAlign)
+            {
+                reader.AlignStream();
+            }
+
+            i = nodeEnd - 1;
+            return;
+        }
+
+        if (patchMap.ContainsKey(currentPath))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "NON_LEAF_FIELD_TARGET",
+                AssetEditValidationSeverity.Error,
+                $"Cannot assign a scalar value directly to composite struct '{currentPath}' ({node.m_Type}); specify a leaf member path.",
+                currentPath));
+        }
+
+        string structPrefix = currentPath + ".";
+        if (!patchMap.Keys.Any(k => k.StartsWith(structPrefix, StringComparison.Ordinal)))
+        {
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            return;
+        }
+
+        for (int child = i + 1; child < nodeEnd; child++)
+        {
+            ValidateNode(nodes, nextSibling, reader, ref child, currentPath, patchMap, matchedPaths, issues, depth + 1);
+        }
+
+        if (align)
+        {
+            reader.AlignStream();
+        }
+
+        i = nodeEnd - 1;
+    }
+
+    private static void ValidateArrayElement(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        ref int elemIndex,
+        string elemPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues,
+        int depth)
+    {
+        var node = nodes[elemIndex];
+        bool align = (node.m_MetaFlag & 0x4000) != 0;
+
+        if (IsScalarOrStringType(node.m_Type))
+        {
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
+            if (patchMap.TryGetValue(elemPath, out var patch))
+            {
+                matchedPaths.Add(elemPath);
+                ValidateScalarPatch(node, patch, elemPath, issues);
+            }
+            return;
+        }
+
+        int nodeEnd = nextSibling[elemIndex];
+        string prefix = elemPath + ".";
+        if (!patchMap.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)))
+        {
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
+            return;
+        }
+
+        for (int child = elemIndex + 1; child < nodeEnd; child++)
+        {
+            ValidateNode(nodes, nextSibling, reader, ref child, elemPath, patchMap, matchedPaths, issues, depth + 1);
+        }
+
+        if (align)
+        {
+            reader.AlignStream();
+        }
+
+        elemIndex = nodeEnd - 1;
+    }
+
+    private static void ValidateScalarPatch(
+        TypeTreeNode node,
+        GenericSerializedFieldPatch patch,
+        string fieldPath,
+        List<AssetEditValidationIssue> issues)
+    {
+        if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+            && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "FIELD_TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"Field '{fieldPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.",
+                fieldPath));
+            return;
+        }
+
+        try
+        {
+            using var scratch = new MemoryStream(32);
+            WriteScalarValue(scratch, node, patch.ValueText, fieldPath);
+        }
+        catch (Exception ex)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "INVALID_FIELD_VALUE",
+                AssetEditValidationSeverity.Error,
+                ex.Message,
+                fieldPath));
+        }
+    }
+
+    private static byte[] RewriteObjectByTypeTree(
+        SerializedObjectContext ctx,
+        TypeTree typeTree,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap)
+    {
+        var nodes = typeTree.m_Nodes;
+        var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+        var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
+
+        using var inMs = new MemoryStream(ctx.FileBytes, writable: false);
+        using var inFr = FileReader.OpenPlain("generic.assets", inMs);
+        inFr.Endian = EndianType.LittleEndian;
+        var reader = new ObjectReader(inFr, ctx.SerializedFile, ctx.TargetInfo);
+        reader.Reset();
+
+        using var outMs = new MemoryStream(checked((int)ctx.TargetInfo.byteSize) + 128);
+        long objStart = ctx.TargetInfo.byteStart;
+
+        for (int i = 1; i < nodes.Count; i++)
+        {
+            RewriteNode(nodes, nextSibling, reader, ctx.FileBytes, outMs, ref i, string.Empty, patchMap, appliedPaths, depth: 0);
+        }
+
+        if (reader.Position != objStart + ctx.TargetInfo.byteSize)
+        {
+            throw new InvalidDataException($"TypeTree consumed {reader.Position - objStart} of {ctx.TargetInfo.byteSize} bytes.");
+        }
+
+        var missing = patchMap.Keys.Where(k => !appliedPaths.Contains(k)).ToList();
+        if (missing.Count > 0)
+        {
+            throw new InvalidDataException($"Serialized field path(s) not found: {string.Join(", ", missing)}.");
+        }
+
+        return outMs.ToArray();
+    }
+
+    private static void RewriteNode(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        byte[] sourceBytes,
+        MemoryStream outMs,
+        ref int i,
+        string parentPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> appliedPaths,
+        int depth)
+    {
+        TypeTreeHelper.ValidateDepth(depth);
+        var node = nodes[i];
+        string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
+        bool align = (node.m_MetaFlag & 0x4000) != 0;
+
+        if (IsScalarOrStringType(node.m_Type))
+        {
+            long fieldStart = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            long fieldEnd = reader.Position;
+
+            if (patchMap.TryGetValue(currentPath, out var patch))
+            {
+                if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+                    && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException($"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
+                }
+                WriteScalarValue(outMs, node, patch.ValueText, currentPath);
+                if (node.m_Type != "string" && align)
+                {
+                    AlignStream4(outMs);
+                }
+                appliedPaths.Add(currentPath);
+            }
+            else
+            {
+                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
+            }
+            return;
+        }
+
+        if (node.m_Type is "TypelessData" or "map" or "ReferencedObject")
+        {
+            if (patchMap.Keys.Any(k => k == currentPath || k.StartsWith(currentPath + ".", StringComparison.Ordinal) || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException($"Direct editing of '{node.m_Type}' field '{currentPath}' is not supported.");
+            }
+            long startPos = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            return;
+        }
+
+        int nodeEnd = nextSibling[i];
+        if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
+        {
+            var arrayNode = nodes[i + 1];
+            bool arrayAlign = (arrayNode.m_MetaFlag & 0x4000) != 0;
+            int arrayEnd = nextSibling[i + 1];
+
+            string arrPrefix = currentPath + "[";
+            if (!patchMap.Keys.Any(k => k.StartsWith(arrPrefix, StringComparison.Ordinal)))
+            {
+                long startPos = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+                return;
+            }
+
+            int size = reader.ReadInt32();
+            reader.CheckArrayLength(size);
+            WriteInt32LE(outMs, size);
+
+            int elemNodeIdx = i + 3;
+            if (elemNodeIdx >= arrayEnd)
+            {
+                throw new InvalidDataException($"Invalid Array TypeTree layout for '{currentPath}'.");
+            }
+
+            for (int elem = 0; elem < size; elem++)
+            {
+                int tmp = elemNodeIdx;
+                string elemPath = $"{currentPath}[{elem}]";
+                RewriteArrayElement(nodes, nextSibling, reader, sourceBytes, outMs, ref tmp, elemPath, patchMap, appliedPaths, depth + 1);
+            }
+
+            if (align || arrayAlign)
+            {
+                reader.AlignStream();
+                AlignStream4(outMs);
+            }
+
+            i = nodeEnd - 1;
+            return;
+        }
+
+        string structPrefix = currentPath + ".";
+        if (!patchMap.Keys.Any(k => k.StartsWith(structPrefix, StringComparison.Ordinal)))
+        {
+            long startPos = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            return;
+        }
+
+        for (int child = i + 1; child < nodeEnd; child++)
+        {
+            RewriteNode(nodes, nextSibling, reader, sourceBytes, outMs, ref child, currentPath, patchMap, appliedPaths, depth + 1);
+        }
+
+        if (align)
+        {
+            reader.AlignStream();
+            AlignStream4(outMs);
+        }
+
+        i = nodeEnd - 1;
+    }
+
+    private static void RewriteArrayElement(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        byte[] sourceBytes,
+        MemoryStream outMs,
+        ref int elemIndex,
+        string elemPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> appliedPaths,
+        int depth)
+    {
+        var node = nodes[elemIndex];
+        bool align = (node.m_MetaFlag & 0x4000) != 0;
+
+        if (IsScalarOrStringType(node.m_Type))
+        {
+            long startPos = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
+            long endPos = reader.Position;
+
+            if (patchMap.TryGetValue(elemPath, out var patch))
+            {
+                if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+                    && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException($"Field '{elemPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
+                }
+                WriteScalarValue(outMs, node, patch.ValueText, elemPath);
+                if (node.m_Type != "string" && align)
+                {
+                    AlignStream4(outMs);
+                }
+                appliedPaths.Add(elemPath);
+            }
+            else
+            {
+                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(endPos - startPos)));
+            }
+            return;
+        }
+
+        int nodeEnd = nextSibling[elemIndex];
+        string prefix = elemPath + ".";
+        if (!patchMap.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)))
+        {
+            long startPos = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
+            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            return;
+        }
+
+        for (int child = elemIndex + 1; child < nodeEnd; child++)
+        {
+            RewriteNode(nodes, nextSibling, reader, sourceBytes, outMs, ref child, elemPath, patchMap, appliedPaths, depth + 1);
+        }
+
+        if (align)
+        {
+            reader.AlignStream();
+            AlignStream4(outMs);
+        }
+
+        elemIndex = nodeEnd - 1;
+    }
+
+    private static bool IsScalarOrStringType(string typeName) => typeName is
+        "SInt8" or "UInt8" or "char" or
+        "short" or "SInt16" or "UInt16" or "unsigned short" or
+        "int" or "SInt32" or "UInt32" or "unsigned int" or "Type*" or
+        "long long" or "SInt64" or "UInt64" or "unsigned long long" or "FileSize" or
+        "float" or "double" or "bool" or "string";
+
+    private static void WriteScalarValue(MemoryStream outMs, TypeTreeNode node, string text, string fieldPath)
+    {
+        if (text == null)
+        {
+            throw new InvalidDataException($"Field '{fieldPath}' ({node.m_Type}) value cannot be null.");
+        }
+
+        var inv = CultureInfo.InvariantCulture;
+        try
+        {
+            switch (node.m_Type)
+            {
+                case "SInt8":
+                    outMs.WriteByte(unchecked((byte)sbyte.Parse(text, inv)));
+                    break;
+                case "UInt8":
+                    outMs.WriteByte(ParseUInt8OrBool(text, inv));
+                    break;
+                case "char":
+                    if (text.Length != 1)
+                    {
+                        throw new FormatException("char field requires exactly one character.");
+                    }
+                    if (node.m_ByteSize == 2)
+                    {
+                        Span<byte> b2 = stackalloc byte[2];
+                        BinaryPrimitives.WriteUInt16LittleEndian(b2, text[0]);
+                        outMs.Write(b2);
+                    }
+                    else
+                    {
+                        outMs.WriteByte(checked((byte)text[0]));
+                    }
+                    break;
+                case "short":
+                case "SInt16":
+                    {
+                        Span<byte> b = stackalloc byte[2];
+                        BinaryPrimitives.WriteInt16LittleEndian(b, short.Parse(text, inv));
+                        outMs.Write(b);
+                        break;
+                    }
+                case "UInt16":
+                case "unsigned short":
+                    {
+                        Span<byte> b = stackalloc byte[2];
+                        BinaryPrimitives.WriteUInt16LittleEndian(b, ushort.Parse(text, inv));
+                        outMs.Write(b);
+                        break;
+                    }
+                case "int":
+                case "SInt32":
+                    WriteInt32LE(outMs, int.Parse(text, inv));
+                    break;
+                case "UInt32":
+                case "unsigned int":
+                case "Type*":
+                    {
+                        Span<byte> b = stackalloc byte[4];
+                        BinaryPrimitives.WriteUInt32LittleEndian(b, uint.Parse(text, inv));
+                        outMs.Write(b);
+                        break;
+                    }
+                case "long long":
+                case "SInt64":
+                    {
+                        Span<byte> b = stackalloc byte[8];
+                        BinaryPrimitives.WriteInt64LittleEndian(b, long.Parse(text, inv));
+                        outMs.Write(b);
+                        break;
+                    }
+                case "UInt64":
+                case "unsigned long long":
+                case "FileSize":
+                    {
+                        Span<byte> b = stackalloc byte[8];
+                        BinaryPrimitives.WriteUInt64LittleEndian(b, ulong.Parse(text, inv));
+                        outMs.Write(b);
+                        break;
+                    }
+                case "float":
+                    {
+                        float f = float.Parse(text, inv);
+                        if (!float.IsFinite(f))
+                        {
+                            throw new FormatException($"float field '{fieldPath}' requires a finite value (got '{text}').");
+                        }
+                        Span<byte> b = stackalloc byte[4];
+                        BinaryPrimitives.WriteSingleLittleEndian(b, f);
+                        outMs.Write(b);
+                        break;
+                    }
+                case "double":
+                    {
+                        double d = double.Parse(text, inv);
+                        if (!double.IsFinite(d))
+                        {
+                            throw new FormatException($"double field '{fieldPath}' requires a finite value (got '{text}').");
+                        }
+                        Span<byte> b = stackalloc byte[8];
+                        BinaryPrimitives.WriteDoubleLittleEndian(b, d);
+                        outMs.Write(b);
+                        break;
+                    }
+                case "bool":
+                    {
+                        bool parsedBool = text.Trim().ToLowerInvariant() switch
+                        {
+                            "true" or "1" => true,
+                            "false" or "0" => false,
+                            _ => throw new FormatException($"Invalid bool value '{text}'.")
+                        };
+                        outMs.WriteByte(parsedBool ? (byte)1 : (byte)0);
+                        break;
+                    }
+                case "string":
+                    {
+                        byte[] utf8 = Encoding.UTF8.GetBytes(text);
+                        if (utf8.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+                        {
+                            throw new OverflowException($"String length ({utf8.Length} bytes) exceeds editing limit.");
+                        }
+                        WriteInt32LE(outMs, utf8.Length);
+                        if (utf8.Length > 0)
+                        {
+                            outMs.Write(utf8);
+                        }
+                        AlignStream4(outMs);
+                        break;
+                    }
+                default:
+                    throw new NotSupportedException($"Unsupported TypeTree field type '{node.m_Type}' at '{fieldPath}'.");
+            }
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException)
+        {
+            throw new InvalidDataException($"Cannot parse value '{text}' for field '{fieldPath}' ({node.m_Type}): {ex.Message}", ex);
+        }
+    }
+
+    private static bool TryResolveParsedValue(OrderedDictionary root, string fieldPath, out object? value)
+    {
+        object? current = root;
+        foreach (var segment in SplitPathSegments(fieldPath))
+        {
+            if (segment.Index.HasValue)
+            {
+                if (current is not OrderedDictionary dict || !dict.Contains(segment.Name))
+                {
+                    value = null;
+                    return false;
+                }
+                if (dict[segment.Name] is not IList arr || segment.Index.Value < 0 || segment.Index.Value >= arr.Count)
+                {
+                    value = null;
+                    return false;
+                }
+                current = arr[segment.Index.Value];
+            }
+            else
+            {
+                if (current is not OrderedDictionary dict || !dict.Contains(segment.Name))
+                {
+                    value = null;
+                    return false;
+                }
+                current = dict[segment.Name];
+            }
+        }
+
+        value = current;
+        return true;
+    }
+
+    private static void VerifyPatchedValue(OrderedDictionary root, string fieldPath, string expectedText)
+    {
+        if (!TryResolveParsedValue(root, fieldPath, out object? current))
+        {
+            throw new InvalidDataException($"Verification could not find field '{fieldPath}'.");
+        }
+
+        var inv = CultureInfo.InvariantCulture;
+        bool matches = current switch
+        {
+            string s => string.Equals(s, expectedText, StringComparison.Ordinal),
+            bool b => b == (expectedText.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) || expectedText.Trim() == "1"),
+            sbyte v => v == sbyte.Parse(expectedText, inv),
+            byte v => v == ParseUInt8OrBool(expectedText, inv),
+            char c => expectedText.Length == 1 && c == expectedText[0],
+            short v => v == short.Parse(expectedText, inv),
+            ushort v => v == ushort.Parse(expectedText, inv),
+            int v => v == int.Parse(expectedText, inv),
+            uint v => v == uint.Parse(expectedText, inv),
+            long v => v == long.Parse(expectedText, inv),
+            ulong v => v == ulong.Parse(expectedText, inv),
+            float v => BitConverter.SingleToInt32Bits(v) == BitConverter.SingleToInt32Bits(float.Parse(expectedText, inv)),
+            double v => BitConverter.DoubleToInt64Bits(v) == BitConverter.DoubleToInt64Bits(double.Parse(expectedText, inv)),
+            _ => false
+        };
+
+        if (!matches)
+        {
+            throw new InvalidDataException($"Verification mismatch at '{fieldPath}': read back '{current}', expected '{expectedText}'.");
+        }
+    }
+
+    private static IEnumerable<(string Name, int? Index)> SplitPathSegments(string path)
+    {
+        foreach (var raw in path.Split('.'))
+        {
+            int bracket = raw.IndexOf('[');
+            if (bracket >= 0 && raw.EndsWith(']'))
+            {
+                string name = raw[..bracket];
+                int idx = int.Parse(raw[(bracket + 1)..^1], CultureInfo.InvariantCulture);
+                yield return (name, idx);
+            }
+            else
+            {
+                yield return (raw, null);
+            }
+        }
+    }
+
+    private static byte ParseUInt8OrBool(string text, IFormatProvider formatProvider)
+    {
+        string trimmed = text.Trim();
+        if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)) return 1;
+        if (trimmed.Equals("false", StringComparison.OrdinalIgnoreCase)) return 0;
+        return byte.Parse(trimmed, formatProvider);
+    }
+
+    private static void AlignStream4(MemoryStream ms)
+    {
+        while ((ms.Position & 3) != 0)
+        {
+            ms.WriteByte(0);
+        }
+    }
+
+    private static void WriteInt32LE(Stream s, int value)
+    {
+        Span<byte> buf = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(buf, value);
+        s.Write(buf);
+    }
+}
