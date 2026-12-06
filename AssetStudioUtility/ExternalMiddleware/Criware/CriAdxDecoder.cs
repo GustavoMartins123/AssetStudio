@@ -1,0 +1,655 @@
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.Text;
+
+namespace AssetStudio.ExternalMiddleware.Criware
+{
+    public sealed class CriAdxHeader
+    {
+        public byte EncodingType { get; init; }
+        public byte BlockSize { get; init; }
+        public byte SampleBitDepth { get; init; }
+        public int ChannelCount { get; init; }
+        public int SampleRate { get; init; }
+        public uint TotalSamples { get; init; }
+        public ushort HighpassFrequency { get; init; }
+        public byte Version { get; init; }
+        public byte Flags { get; init; }
+        public ushort CopyrightOffset { get; init; }
+        public int DataOffset { get; init; }
+        public bool IsEncrypted { get; init; }
+        public bool HasLoop { get; init; }
+        public uint LoopStartSample { get; init; }
+        public uint LoopEndSample { get; init; }
+        public double DurationSeconds => SampleRate > 0 ? (double)TotalSamples / SampleRate : 0d;
+    }
+
+    public sealed class CriAdxDecodeResult
+    {
+        public bool Success { get; init; }
+        public byte[] WavBytes { get; init; } = Array.Empty<byte>();
+        public CriAdxHeader? Header { get; init; }
+        public long DecodedSamplesPerChannel { get; init; }
+        public bool SmplChunkWritten { get; init; }
+        public string? Diagnostic { get; init; }
+    }
+
+    public sealed class CriHcaHeader
+    {
+        public int VersionMajor { get; init; }
+        public int VersionMinor { get; init; }
+        public ushort HeaderSize { get; init; }
+        public int Channels { get; init; }
+        public int SampleRate { get; init; }
+        public uint FrameCount { get; init; }
+        public ushort EncoderDelay { get; init; }
+        public ushort EncoderPadding { get; init; }
+        public long SampleCount { get; init; }
+        public double DurationSeconds => SampleRate > 0 ? (double)SampleCount / SampleRate : 0d;
+        public ushort FrameSize { get; init; }
+        public bool HasLoop { get; init; }
+        public uint LoopStartSample { get; init; }
+        public uint LoopEndSample { get; init; }
+        public ushort CipherType { get; init; }
+        public bool HasMaskedHeader { get; init; }
+        public bool HasAwbSubkey { get; init; }
+        public bool IsEncrypted => HasMaskedHeader || CipherType != 0 || HasAwbSubkey;
+        public string? Comment { get; init; }
+    }
+
+    public static class CriAdxDecoder
+    {
+        public const int MinimumHeaderSize = 20;
+
+        public static bool IsAdxStream(ReadOnlySpan<byte> data)
+        {
+            return data.Length >= MinimumHeaderSize
+                && data[0] == 0x80
+                && data[1] == 0x00;
+        }
+
+        public static bool TryParseHeader(
+            ReadOnlySpan<byte> data,
+            out CriAdxHeader? header,
+            out string? diagnostic)
+        {
+            header = null;
+            diagnostic = null;
+
+            if (!IsAdxStream(data))
+            {
+                diagnostic = "Stream does not start with a valid CRI ADX (0x8000) header.";
+                return false;
+            }
+
+            ushort copyrightOffset = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(2, 2));
+            int dataOffset = copyrightOffset + 4;
+            if (copyrightOffset < 16 || dataOffset > data.Length)
+            {
+                diagnostic = $"CRI ADX header copyright offset ({copyrightOffset}) is out of range for stream length ({data.Length}).";
+                return false;
+            }
+
+            byte encodingType = data[4];
+            byte blockSize = data[5];
+            byte sampleBitDepth = data[6];
+            byte channelCount = data[7];
+            uint sampleRate = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(8, 4));
+            uint totalSamples = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(12, 4));
+            ushort highpassFrequency = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(16, 2));
+            byte version = data[18];
+            byte flags = data[19];
+
+            if (channelCount == 0 || channelCount > 8)
+            {
+                diagnostic = $"CRI ADX channel count ({channelCount}) is invalid.";
+                return false;
+            }
+
+            if (sampleRate == 0 || sampleRate > 384000)
+            {
+                diagnostic = $"CRI ADX sample rate ({sampleRate}) is out of supported range.";
+                return false;
+            }
+
+            bool isEncrypted = flags == 0x08 || flags == 0x09;
+            bool hasLoop = false;
+            uint loopStart = 0;
+            uint loopEnd = 0;
+
+            if (version == 3 && copyrightOffset >= 0x2C && data.Length >= 0x2C)
+            {
+                uint loopEnabled = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(0x18, 4));
+                if (loopEnabled == 1)
+                {
+                    loopStart = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(0x1C, 4));
+                    loopEnd = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(0x24, 4));
+                    hasLoop = loopEnd > loopStart;
+                }
+            }
+            else if (version == 4 && copyrightOffset >= 0x38 && data.Length >= 0x38)
+            {
+                uint loopEnabled = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(0x24, 4));
+                if (loopEnabled == 1)
+                {
+                    loopStart = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(0x28, 4));
+                    loopEnd = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(0x30, 4));
+                    hasLoop = loopEnd > loopStart;
+                }
+            }
+
+            header = new CriAdxHeader
+            {
+                EncodingType = encodingType,
+                BlockSize = blockSize,
+                SampleBitDepth = sampleBitDepth,
+                ChannelCount = channelCount,
+                SampleRate = (int)sampleRate,
+                TotalSamples = totalSamples,
+                HighpassFrequency = highpassFrequency,
+                Version = version,
+                Flags = flags,
+                CopyrightOffset = copyrightOffset,
+                DataOffset = dataOffset,
+                IsEncrypted = isEncrypted,
+                HasLoop = hasLoop,
+                LoopStartSample = loopStart,
+                LoopEndSample = loopEnd
+            };
+
+            return true;
+        }
+
+        public static CriAdxDecodeResult DecodeToWav(
+            ReadOnlySpan<byte> adxData,
+            double? maxDurationSeconds = null,
+            long? maxOutputBytes = null,
+            bool embedSmplLoopChunk = true)
+        {
+            if (!TryParseHeader(adxData, out var header, out var diagnostic) || header == null)
+            {
+                return new CriAdxDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = diagnostic ?? "Invalid CRI ADX header."
+                };
+            }
+
+            if (header.IsEncrypted)
+            {
+                return new CriAdxDecodeResult
+                {
+                    Success = false,
+                    Header = header,
+                    Diagnostic = $"CRI ADX stream is encrypted (flags=0x{header.Flags:X2}); decoding is skipped to respect content protection."
+                };
+            }
+
+            if (header.EncodingType != 3 && header.EncodingType != 4)
+            {
+                return new CriAdxDecodeResult
+                {
+                    Success = false,
+                    Header = header,
+                    Diagnostic = $"CRI ADX encoding type {header.EncodingType} is not supported for PCM decoding (only standard ADX v3/v4 ADPCM is decoded)."
+                };
+            }
+
+            if (header.Version != 3 && header.Version != 4 && header.Version != 5)
+            {
+                return new CriAdxDecodeResult
+                {
+                    Success = false,
+                    Header = header,
+                    Diagnostic = $"Unsupported CRI ADX version {header.Version}."
+                };
+            }
+
+            if (header.BlockSize < 3 || header.SampleBitDepth != 4)
+            {
+                return new CriAdxDecodeResult
+                {
+                    Success = false,
+                    Header = header,
+                    Diagnostic = $"Unsupported CRI ADX block layout (blockSize={header.BlockSize}, bitDepth={header.SampleBitDepth})."
+                };
+            }
+
+            long samplesToDecode = header.TotalSamples;
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d)
+            {
+                long capped = (long)Math.Ceiling(maxDurationSeconds.Value * header.SampleRate);
+                if (capped < samplesToDecode)
+                {
+                    samplesToDecode = Math.Max(0L, capped);
+                }
+            }
+
+            int channels = header.ChannelCount;
+            long pcmByteCount = checked(samplesToDecode * channels * 2L);
+            bool writeSmpl = embedSmplLoopChunk
+                && header.HasLoop
+                && header.LoopEndSample > header.LoopStartSample
+                && header.LoopEndSample <= samplesToDecode;
+
+            const int wavHeaderSize = 44;
+            const int smplChunkTotalSize = 68; // 8-byte chunk header + 60-byte payload
+            long totalWavBytes = wavHeaderSize + pcmByteCount + (writeSmpl ? smplChunkTotalSize : 0);
+
+            if (maxOutputBytes.HasValue && totalWavBytes > maxOutputBytes.Value)
+            {
+                return new CriAdxDecodeResult
+                {
+                    Success = false,
+                    Header = header,
+                    Diagnostic = $"Decoded WAV size ({totalWavBytes} bytes) exceeds configured safety limit ({maxOutputBytes.Value} bytes)."
+                };
+            }
+
+            if (totalWavBytes > int.MaxValue)
+            {
+                return new CriAdxDecodeResult
+                {
+                    Success = false,
+                    Header = header,
+                    Diagnostic = $"Decoded WAV size ({totalWavBytes} bytes) exceeds maximum in-memory buffer size."
+                };
+            }
+
+            var wav = new byte[(int)totalWavBytes];
+            WriteWavHeader(wav.AsSpan(0, wavHeaderSize), channels, header.SampleRate, (uint)pcmByteCount, (uint)(totalWavBytes - 8));
+
+            ComputeCoefficients(header.HighpassFrequency, header.SampleRate, out int coef1, out int coef2);
+
+            int samplesPerBlock = (header.BlockSize - 2) * 2;
+            int blockSize = header.BlockSize;
+            int frameGroupBytes = blockSize * channels;
+            int dataPos = header.DataOffset;
+
+            Span<int> hist1 = stackalloc int[channels];
+            Span<int> hist2 = stackalloc int[channels];
+            hist1.Clear();
+            hist2.Clear();
+
+            long decodedSamples = 0;
+            int pcmWriteBase = wavHeaderSize;
+
+            while (decodedSamples < samplesToDecode && dataPos + frameGroupBytes <= adxData.Length)
+            {
+                int blockSamples = (int)Math.Min(samplesPerBlock, samplesToDecode - decodedSamples);
+
+                for (int ch = 0; ch < channels; ch++)
+                {
+                    ReadOnlySpan<byte> block = adxData.Slice(dataPos + ch * blockSize, blockSize);
+                    ushort rawScale = BinaryPrimitives.ReadUInt16BigEndian(block.Slice(0, 2));
+                    int scale = header.EncodingType == 4
+                        ? (int)Math.Clamp(Math.Pow(2.0, rawScale & 0x1FFF), 1.0, 32768.0)
+                        : (rawScale & 0x1FFF) + 1;
+
+                    int h1 = hist1[ch];
+                    int h2 = hist2[ch];
+                    int s = 0;
+
+                    for (int b = 2; b < blockSize && s < blockSamples; b++)
+                    {
+                        byte packed = block[b];
+
+                        int hi = (packed >> 4) & 0x0F;
+                        if (hi >= 8)
+                        {
+                            hi -= 16;
+                        }
+
+                        int predicted = (coef1 * h1 + coef2 * h2) >> 12;
+                        int sample = Math.Clamp(hi * scale + predicted, short.MinValue, short.MaxValue);
+                        h2 = h1;
+                        h1 = sample;
+
+                        int outOffset = pcmWriteBase + (int)((decodedSamples + s) * channels + ch) * 2;
+                        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(outOffset, 2), (short)sample);
+                        s++;
+
+                        if (s >= blockSamples)
+                        {
+                            break;
+                        }
+
+                        int lo = packed & 0x0F;
+                        if (lo >= 8)
+                        {
+                            lo -= 16;
+                        }
+
+                        predicted = (coef1 * h1 + coef2 * h2) >> 12;
+                        sample = Math.Clamp(lo * scale + predicted, short.MinValue, short.MaxValue);
+                        h2 = h1;
+                        h1 = sample;
+
+                        outOffset = pcmWriteBase + (int)((decodedSamples + s) * channels + ch) * 2;
+                        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(outOffset, 2), (short)sample);
+                        s++;
+                    }
+
+                    hist1[ch] = h1;
+                    hist2[ch] = h2;
+                }
+
+                decodedSamples += blockSamples;
+                dataPos += frameGroupBytes;
+            }
+
+            if (writeSmpl)
+            {
+                WriteWavSmplChunk(
+                    wav.AsSpan(wavHeaderSize + (int)pcmByteCount, smplChunkTotalSize),
+                    header.LoopStartSample,
+                    header.LoopEndSample,
+                    header.SampleRate);
+            }
+
+            return new CriAdxDecodeResult
+            {
+                Success = true,
+                WavBytes = wav,
+                Header = header,
+                DecodedSamplesPerChannel = decodedSamples,
+                SmplChunkWritten = writeSmpl
+            };
+        }
+
+        private static void ComputeCoefficients(ushort highpassFrequency, int sampleRate, out int coef1, out int coef2)
+        {
+            if (highpassFrequency == 0 || sampleRate <= 0)
+            {
+                coef1 = 0;
+                coef2 = 0;
+                return;
+            }
+
+            double a = Math.Sqrt(2.0) - Math.Cos(2.0 * Math.PI * highpassFrequency / sampleRate);
+            double b = Math.Sqrt(2.0) - 1.0;
+            double c = (a - Math.Sqrt(Math.Max(0.0, (a + b) * (a - b)))) / b;
+            coef1 = (int)Math.Floor(c * 8192.0);
+            coef2 = (int)Math.Floor(c * c * -4096.0);
+        }
+
+        private static void WriteWavHeader(Span<byte> header, int channels, int sampleRate, uint dataSize, uint riffSize)
+        {
+            header[0] = (byte)'R';
+            header[1] = (byte)'I';
+            header[2] = (byte)'F';
+            header[3] = (byte)'F';
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), riffSize);
+            header[8] = (byte)'W';
+            header[9] = (byte)'A';
+            header[10] = (byte)'V';
+            header[11] = (byte)'E';
+
+            header[12] = (byte)'f';
+            header[13] = (byte)'m';
+            header[14] = (byte)'t';
+            header[15] = (byte)' ';
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(16, 4), 16u);
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(20, 2), 1); // PCM
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(22, 2), (ushort)channels);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(24, 4), (uint)sampleRate);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(28, 4), (uint)(sampleRate * channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(32, 2), (ushort)(channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(34, 2), 16);
+
+            header[36] = (byte)'d';
+            header[37] = (byte)'a';
+            header[38] = (byte)'t';
+            header[39] = (byte)'a';
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(40, 4), dataSize);
+        }
+
+        private static void WriteWavSmplChunk(Span<byte> span, uint loopStartSample, uint loopEndSample, int sampleRate)
+        {
+            const uint smplPayloadSize = 60u;
+            span[0] = (byte)'s';
+            span[1] = (byte)'m';
+            span[2] = (byte)'p';
+            span[3] = (byte)'l';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), smplPayloadSize);
+
+            uint samplePeriodNs = sampleRate > 0
+                ? (uint)Math.Clamp((long)Math.Round(1_000_000_000.0 / sampleRate), 1L, uint.MaxValue)
+                : 22676u;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(8, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(12, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(16, 4), samplePeriodNs);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(20, 4), 60u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(28, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(32, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(36, 4), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(40, 4), 0u);
+
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(44, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(48, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(52, 4), loopStartSample);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(56, 4), loopEndSample);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(60, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(64, 4), 0u);
+        }
+    }
+
+    public static class CriHcaInspector
+    {
+        public static bool IsHcaStream(ReadOnlySpan<byte> data)
+        {
+            return data.Length >= 8
+                && (data[0] & 0x7F) == (byte)'H'
+                && (data[1] & 0x7F) == (byte)'C'
+                && (data[2] & 0x7F) == (byte)'A'
+                && (data[3] & 0x7F) == 0;
+        }
+
+        public static bool TryInspect(
+            ReadOnlySpan<byte> data,
+            ushort awbSubkey,
+            out CriHcaHeader? header,
+            out string? diagnostic)
+        {
+            header = null;
+            diagnostic = null;
+
+            if (!IsHcaStream(data))
+            {
+                diagnostic = "Stream does not start with a valid CRI HCA header.";
+                return false;
+            }
+
+            bool hasMaskedHeader = ((data[0] | data[1] | data[2] | data[3]) & 0x80) != 0;
+            ushort version = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(4, 2));
+            ushort headerSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(6, 2));
+
+            if (headerSize < 16 || headerSize > data.Length)
+            {
+                diagnostic = $"CRI HCA declared header size ({headerSize}) is invalid for stream length ({data.Length}).";
+                return false;
+            }
+
+            int channels = 0;
+            int sampleRate = 0;
+            uint frameCount = 0;
+            ushort encoderDelay = 0;
+            ushort encoderPadding = 0;
+            ushort frameSize = 0;
+            bool hasLoop = false;
+            uint loopStartFrame = 0;
+            uint loopEndFrame = 0;
+            ushort preLoopSamples = 0;
+            ushort postLoopSamples = 0;
+            ushort cipherType = 0;
+            string? comment = null;
+            bool sawFmt = false;
+
+            int pos = 8;
+            int headerLimit = Math.Max(8, headerSize - 2); // exclude trailing 2-byte CRC16
+
+            while (pos + 4 <= headerLimit)
+            {
+                byte c0 = (byte)(data[pos] & 0x7F);
+                byte c1 = (byte)(data[pos + 1] & 0x7F);
+                byte c2 = (byte)(data[pos + 2] & 0x7F);
+                byte c3 = (byte)(data[pos + 3] & 0x7F);
+
+                if (c0 == (byte)'f' && c1 == (byte)'m' && c2 == (byte)'t' && c3 == (byte)' ')
+                {
+                    if (pos + 16 > headerSize)
+                    {
+                        break;
+                    }
+
+                    channels = data[pos + 4];
+                    sampleRate = (data[pos + 5] << 16) | (data[pos + 6] << 8) | data[pos + 7];
+                    frameCount = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(pos + 8, 4));
+                    encoderDelay = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 12, 2));
+                    encoderPadding = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 14, 2));
+                    sawFmt = true;
+                    pos += 16;
+                }
+                else if (c0 == (byte)'c' && c1 == (byte)'o' && c2 == (byte)'m' && c3 == (byte)'p')
+                {
+                    if (pos + 16 > headerSize)
+                    {
+                        break;
+                    }
+
+                    frameSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2));
+                    pos += 16;
+                }
+                else if (c0 == (byte)'d' && c1 == (byte)'e' && c2 == (byte)'c' && c3 == (byte)' ')
+                {
+                    if (pos + 12 > headerSize)
+                    {
+                        break;
+                    }
+
+                    frameSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2));
+                    pos += 12;
+                }
+                else if (c0 == (byte)'v' && c1 == (byte)'b' && c2 == (byte)'r' && c3 == (byte)' ')
+                {
+                    pos += 8;
+                }
+                else if (c0 == (byte)'a' && c1 == (byte)'t' && c2 == (byte)'h' && c3 == (byte)' ')
+                {
+                    pos += 6;
+                }
+                else if (c0 == (byte)'l' && c1 == (byte)'o' && c2 == (byte)'o' && c3 == (byte)'p')
+                {
+                    if (pos + 16 > headerSize)
+                    {
+                        break;
+                    }
+
+                    loopStartFrame = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(pos + 4, 4));
+                    loopEndFrame = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(pos + 8, 4));
+                    preLoopSamples = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 12, 2));
+                    postLoopSamples = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 14, 2));
+                    hasLoop = loopEndFrame >= loopStartFrame;
+                    pos += 16;
+                }
+                else if (c0 == (byte)'c' && c1 == (byte)'i' && c2 == (byte)'p' && c3 == (byte)'h')
+                {
+                    if (pos + 6 > headerSize)
+                    {
+                        break;
+                    }
+
+                    cipherType = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2));
+                    pos += 6;
+                }
+                else if (c0 == (byte)'r' && c1 == (byte)'v' && c2 == (byte)'a' && c3 == (byte)' ')
+                {
+                    pos += 8;
+                }
+                else if (c0 == (byte)'c' && c1 == (byte)'o' && c2 == (byte)'m' && c3 == (byte)'m')
+                {
+                    if (pos + 5 > headerSize)
+                    {
+                        break;
+                    }
+
+                    byte len = data[pos + 4];
+                    if (pos + 5 + len > headerSize)
+                    {
+                        break;
+                    }
+
+                    if (len > 0)
+                    {
+                        ReadOnlySpan<byte> textSpan = data.Slice(pos + 5, len);
+                        int nullPos = textSpan.IndexOf((byte)0);
+                        if (nullPos >= 0)
+                        {
+                            textSpan = textSpan.Slice(0, nullPos);
+                        }
+
+                        comment = Encoding.UTF8.GetString(textSpan);
+                    }
+
+                    pos += 5 + len;
+                }
+                else if (c0 == (byte)'p' && c1 == (byte)'a' && c2 == (byte)'d' && c3 == (byte)' ')
+                {
+                    break;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (!sawFmt)
+            {
+                diagnostic = "CRI HCA header is missing required 'fmt ' chunk.";
+                return false;
+            }
+
+            long rawSamples = (long)frameCount * 1024L - encoderDelay - encoderPadding;
+            long sampleCount = Math.Max(0L, rawSamples);
+
+            uint loopStartSample = 0;
+            uint loopEndSample = 0;
+            if (hasLoop)
+            {
+                long start = (long)loopStartFrame * 1024L + preLoopSamples - encoderDelay;
+                long end = ((long)loopEndFrame + 1L) * 1024L - postLoopSamples - encoderDelay;
+                start = Math.Clamp(start, 0L, sampleCount);
+                end = Math.Clamp(end, start, sampleCount);
+                loopStartSample = (uint)Math.Min(start, uint.MaxValue);
+                loopEndSample = (uint)Math.Min(end, uint.MaxValue);
+                hasLoop = loopEndSample > loopStartSample;
+            }
+
+            header = new CriHcaHeader
+            {
+                VersionMajor = (version >> 8) & 0xFF,
+                VersionMinor = version & 0xFF,
+                HeaderSize = headerSize,
+                Channels = channels,
+                SampleRate = sampleRate,
+                FrameCount = frameCount,
+                EncoderDelay = encoderDelay,
+                EncoderPadding = encoderPadding,
+                SampleCount = sampleCount,
+                FrameSize = frameSize,
+                HasLoop = hasLoop,
+                LoopStartSample = loopStartSample,
+                LoopEndSample = loopEndSample,
+                CipherType = cipherType,
+                HasMaskedHeader = hasMaskedHeader,
+                HasAwbSubkey = awbSubkey != 0,
+                Comment = comment
+            };
+
+            return true;
+        }
+    }
+}
