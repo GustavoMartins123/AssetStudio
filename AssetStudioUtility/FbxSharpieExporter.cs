@@ -25,6 +25,9 @@ namespace AssetStudio
         private bool _castToBone;
         private bool _exportMeshes;
         private bool _writeExportReport;
+        private bool _deterministicTimestamps;
+        private bool _useRelativeTexturePaths;
+        private AssetStudio.Interchange.FbxAxisMetadata? _axisMetadata;
         private float _boneSize;
         private string? _exportDirectory;
         private ImportedFrame? _rootFrame;
@@ -94,6 +97,13 @@ namespace AssetStudio
 
         public FbxSharpieExporter(string fileName, float scaleFactor, int versionIndex, bool isAscii, bool is60Fps,
             bool exportSkins = true, bool exportAnimations = true, bool exportBlendShape = true, bool castToBone = false, float boneSize = 10f, bool exportMeshes = true, bool writeExportReport = true)
+            : this(fileName, scaleFactor, versionIndex, isAscii, is60Fps, exportSkins, exportAnimations, exportBlendShape, castToBone, boneSize, exportMeshes, writeExportReport, axisMetadata: null, deterministicTimestamps: !isAscii, useRelativeTexturePaths: false)
+        {
+        }
+
+        public FbxSharpieExporter(string fileName, float scaleFactor, int versionIndex, bool isAscii, bool is60Fps,
+            bool exportSkins, bool exportAnimations, bool exportBlendShape, bool castToBone, float boneSize, bool exportMeshes, bool writeExportReport,
+            AssetStudio.Interchange.FbxAxisMetadata? axisMetadata, bool deterministicTimestamps = true, bool useRelativeTexturePaths = true)
         {
             _scaleFactor = scaleFactor;
             _versionIndex = versionIndex;
@@ -106,6 +116,9 @@ namespace AssetStudio
             _boneSize = boneSize;
             _exportMeshes = exportMeshes;
             _writeExportReport = writeExportReport;
+            _axisMetadata = axisMetadata;
+            _deterministicTimestamps = deterministicTimestamps;
+            _useRelativeTexturePaths = useRelativeTexturePaths;
             _document = new FbxDocument();
             _document.Version = versionIndex >= 5 ? (FbxVersion)7500 : FbxVersion.v7_4;
 
@@ -1334,7 +1347,8 @@ namespace AssetStudio
             AddSimpleNode(texNode, "Version", 202);
             AddSimpleNode(texNode, "TextureName", FormatObjectName(texture.Name, "Texture"));
             AddSimpleNode(texNode, "Media", FormatObjectName(texture.Name, "Video"));
-            AddSimpleNode(texNode, "FileName", fileName);
+            var fbxFileNameValue = _useRelativeTexturePaths ? relativeFileName : fileName;
+            AddSimpleNode(texNode, "FileName", fbxFileNameValue);
             AddSimpleNode(texNode, "RelativeFilename", relativeFileName);
 
             double scaleX = (scale.X == 0f && scale.Y == 0f) ? 1.0 : SanitizeFinite(scale.X);
@@ -1352,7 +1366,7 @@ namespace AssetStudio
             videoNode.AddProperty(new StringToken("Clip"));
             AddSimpleNode(videoNode, "Type", "Clip");
             AddSimpleNode(videoNode, "UseMipMap", 0);
-            AddSimpleNode(videoNode, "Filename", fileName);
+            AddSimpleNode(videoNode, "Filename", fbxFileNameValue);
             AddSimpleNode(videoNode, "RelativeFilename", relativeFileName);
             _objects.AddNode(videoNode);
 
@@ -2301,7 +2315,7 @@ namespace AssetStudio
             // Autodesk FBX SDK validates the binary footer FootId against FileId + CreationTime.
             // Use the canonical Blender/Autodesk paired timestamp ("1970-01-01 10:00:00:000") for binary FBX
             // so Unity's FBXImporter and Autodesk tools accept the binary stream without "File is corrupted".
-            var now = _isAscii
+            var now = (_isAscii && !_deterministicTimestamps)
                 ? DateTime.UtcNow
                 : new DateTime(1970, 1, 1, 10, 0, 0, 0, DateTimeKind.Utc);
             var header = N("FBXHeaderExtension");
@@ -2596,19 +2610,28 @@ namespace AssetStudio
 
             var props = N("Properties70");
             _globalSettingsProps = props;
-            props.AddNode(MakeIntP("UpAxis", 1));
-            props.AddNode(MakeIntP("UpAxisSign", 1));
-            props.AddNode(MakeIntP("FrontAxis", 2));
-            props.AddNode(MakeIntP("FrontAxisSign", 1));
-            props.AddNode(MakeIntP("CoordAxis", 0));
-            props.AddNode(MakeIntP("CoordAxisSign", 1));
+            int upAxis = _axisMetadata?.UpAxis ?? 1;
+            int upAxisSign = _axisMetadata?.UpAxisSign ?? 1;
+            int frontAxis = _axisMetadata?.FrontAxis ?? 2;
+            int frontAxisSign = _axisMetadata?.FrontAxisSign ?? 1;
+            int coordAxis = _axisMetadata?.CoordAxis ?? 0;
+            int coordAxisSign = _axisMetadata?.CoordAxisSign ?? 1;
+
+            props.AddNode(MakeIntP("UpAxis", upAxis));
+            props.AddNode(MakeIntP("UpAxisSign", upAxisSign));
+            props.AddNode(MakeIntP("FrontAxis", frontAxis));
+            props.AddNode(MakeIntP("FrontAxisSign", frontAxisSign));
+            props.AddNode(MakeIntP("CoordAxis", coordAxis));
+            props.AddNode(MakeIntP("CoordAxisSign", coordAxisSign));
             props.AddNode(MakeIntP("OriginalUpAxis", -1));
             props.AddNode(MakeIntP("OriginalUpAxisSign", 1));
 
             props.AddNode(MakeStringP("source", "Unity3D"));
             props.AddNode(MakeStringP("platform", "Windows"));
 
-            double effectiveUnitScale = 100.0 * SanitizeDouble(scaleFactor);
+            double effectiveUnitScale = _axisMetadata.HasValue && double.IsFinite(_axisMetadata.Value.UnitScaleFactor) && _axisMetadata.Value.UnitScaleFactor > 0.0
+                ? _axisMetadata.Value.UnitScaleFactor
+                : 100.0 * SanitizeDouble(scaleFactor);
             if (effectiveUnitScale <= 0)
                 effectiveUnitScale = 100.0;
 

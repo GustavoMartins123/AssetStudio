@@ -95,7 +95,11 @@ namespace AssetStudio.CLI
             string[] subArgs = args.Skip(1).ToArray();
             if (subArgs.Any(IsHelpToken))
             {
-                if (!CliAnalysisCommands.TryPrintCommandHelp(command, subArgs, stdout))
+                if (string.Equals(command, "batch-export", StringComparison.OrdinalIgnoreCase))
+                {
+                    CliBatchExportCommand.PrintHelp(stdout);
+                }
+                else if (!CliAnalysisCommands.TryPrintCommandHelp(command, subArgs, stdout))
                 {
                     PrintUsage(stdout);
                 }
@@ -178,6 +182,7 @@ namespace AssetStudio.CLI
                     "list" => RunList(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "inspect" => RunInspect(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "export" => RunExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
+                    "batch-export" => CliBatchExportCommand.Run(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "export-object" => RunObjectExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "extract-bundle" => RunExtractBundle(subArgs, stdout, stderr, cancellationToken),
                     "deps" => CliAnalysisCommands.RunDeps(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
@@ -1623,6 +1628,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <substring>] [--format text|json|jsonl|csv]");
             writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name>] [--format text|json]");
             writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--filter <substring>] [--file <serialized file name> --path-id <id>] [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--assemblies <Managed folder>] [--format text|json] [--report <json file>] [--dry-run]");
+            writer.WriteLine($"  AssetStudio.CLI {CliBatchExportCommand.Usage}");
             writer.WriteLine($"      export types: {CliAssetExporter.SupportedTypeList}");
             writer.WriteLine("      without --type: all supported types for a selection, or Texture2D, Texture2DArray, TextAsset and Mesh for bulk export");
             writer.WriteLine("      exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 3=partial failure, 130=cancelled");
