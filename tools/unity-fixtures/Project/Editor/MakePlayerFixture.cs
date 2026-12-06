@@ -43,14 +43,25 @@ public static class MakePlayerFixture
         {
             scenes = new[] { ScenePath },
             target = BuildTarget.StandaloneWindows64,
-            locationPathName = $"Out/{folder}/FixtureGame.exe",
+            locationPathName = string.Format("Out/{0}/FixtureGame.exe", folder),
             options = BuildOptions.None,
         };
+#if UNITY_2018_1_OR_NEWER
         var report = BuildPipeline.BuildPlayer(options);
-        Debug.Log($"FIXTURE_PLAYER {folder} {report.summary.result} {report.summary.totalSize} bytes errors={report.summary.totalErrors}");
+        Debug.Log(string.Format("FIXTURE_PLAYER {0} {1} {2} bytes errors={3}", folder, report.summary.result, report.summary.totalSize, report.summary.totalErrors));
+#else
+        var error = BuildPipeline.BuildPlayer(options);
+        Debug.Log(string.Format("FIXTURE_PLAYER {0} {1}", folder, string.IsNullOrEmpty(error) ? "Succeeded" : error));
+#endif
     }
 
-    public static void BuildMono() => Build(ScriptingImplementation.Mono2x, "Player-Mono");
+    public static void BuildMono()
+    {
+        Build(ScriptingImplementation.Mono2x, "Player-Mono");
+    }
 
-    public static void BuildIl2Cpp() => Build(ScriptingImplementation.IL2CPP, "Player-IL2CPP");
+    public static void BuildIl2Cpp()
+    {
+        Build(ScriptingImplementation.IL2CPP, "Player-IL2CPP");
+    }
 }

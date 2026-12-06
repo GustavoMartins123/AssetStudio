@@ -49,6 +49,8 @@ public class FixtureBehaviour : MonoBehaviour
     public Material mat;
     public AnimationCurve curve = AnimationCurve.Linear(0, 0, 1, 2);
     public Gradient gradient = new Gradient();
+#if UNITY_2019_3_OR_NEWER
     [SerializeReference] public IFixtureShape shape;
     [SerializeReference] public List<IFixtureShape> shapes = new List<IFixtureShape>();
+#endif
 }

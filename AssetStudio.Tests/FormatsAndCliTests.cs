@@ -715,23 +715,43 @@ namespace AssetStudio.Tests
             using var ms = new MemoryStream();
             using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
             WriteTextureHeader(bw, name, unityVersion);
-            bw.Write(0); // m_ColorSpace
-            bw.Write(formatValue); // m_Format
-            bw.Write(width);
-            bw.Write(height);
-            bw.Write(depth);
-            bw.Write(mipCount);
-            bw.Write(dataSize);
-            // GLTextureSettings (2017+)
-            bw.Write(1);
-            bw.Write(1);
-            bw.Write(0f);
-            bw.Write(0);
-            bw.Write(0);
-            bw.Write(0);
-            if (major > 2020 || (major == 2020 && minor >= 2))
+            if (major < 2019)
             {
-                bw.Write(0); // m_UsageMode
+                bw.Write(width);
+                bw.Write(height);
+                bw.Write(depth);
+                bw.Write(formatValue); // m_Format (TextureFormat)
+                bw.Write(mipCount);
+                bw.Write(dataSize);
+                // GLTextureSettings (2017+)
+                bw.Write(1);
+                bw.Write(1);
+                bw.Write(0f);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(1); // m_ColorSpace
+            }
+            else
+            {
+                bw.Write(0); // m_ColorSpace
+                bw.Write(formatValue); // m_Format (GraphicsFormat)
+                bw.Write(width);
+                bw.Write(height);
+                bw.Write(depth);
+                bw.Write(mipCount);
+                bw.Write(dataSize);
+                // GLTextureSettings (2017+)
+                bw.Write(1);
+                bw.Write(1);
+                bw.Write(0f);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                if (major > 2020 || (major == 2020 && minor >= 2))
+                {
+                    bw.Write(0); // m_UsageMode
+                }
             }
             bw.Write(true); // m_IsReadable
             AlignWriter4(bw);

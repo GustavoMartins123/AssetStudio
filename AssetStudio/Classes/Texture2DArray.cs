@@ -38,7 +38,9 @@ namespace AssetStudio
             image_data = new ResourceReader(Array.Empty<byte>());
 
             long objectEnd = Math.Min(reader.byteStart + reader.byteSize, reader.BaseStream.Length);
-            if (reader.Position + 28 > objectEnd)
+            bool pre2019Layout = version.Length > 0 && version[0] < 2019;
+            int headerBytes = pre2019Layout ? 24 : 28;
+            if (reader.Position + headerBytes > objectEnd)
             {
                 IsTruncated = true;
                 Logger.Warning($"Texture2DArray '{m_Name}' (PathID {m_PathID}): truncated header.");
@@ -47,20 +49,34 @@ namespace AssetStudio
 
             try
             {
-                m_ColorSpace = reader.ReadInt32();
-                m_Format = reader.ReadInt32();
-                m_Width = reader.ReadInt32();
-                m_Height = reader.ReadInt32();
-                m_Depth = reader.ReadInt32();
-                m_MipCount = reader.ReadInt32();
-                // Unity added mipmap limit fields (m_MipsStripped, m_IgnoreMipmapLimit, m_MipmapLimitGroupName) to Texture2D in 2022.2,
-                // while Texture2DArray gained them in 2023.2 / Unity 6 (verified against real Unity 2022.3.62f3 and 6000.0.85f2 builds).
                 bool mipmapLimitLayout = !reader.IsTuanjie && (version[0] > 2023 || (version[0] == 2023 && version[1] >= 2));
-                if (mipmapLimitLayout)
+                if (pre2019Layout)
                 {
-                    var m_MipsStripped = reader.ReadInt32();
+                    // Unity 5.4-2018.4 serialized m_Width/m_Height/m_Depth before m_Format and placed m_ColorSpace after m_TextureSettings
+                    // (verified against real Unity 2017.4.40f1 and 2018.4.36f1 Editor builds).
+                    m_Width = reader.ReadInt32();
+                    m_Height = reader.ReadInt32();
+                    m_Depth = reader.ReadInt32();
+                    m_Format = reader.ReadInt32();
+                    m_MipCount = reader.ReadInt32();
+                    m_DataSize = reader.ReadUInt32();
                 }
-                m_DataSize = reader.ReadUInt32();
+                else
+                {
+                    m_ColorSpace = reader.ReadInt32();
+                    m_Format = reader.ReadInt32();
+                    m_Width = reader.ReadInt32();
+                    m_Height = reader.ReadInt32();
+                    m_Depth = reader.ReadInt32();
+                    m_MipCount = reader.ReadInt32();
+                    // Unity added mipmap limit fields (m_MipsStripped, m_IgnoreMipmapLimit, m_MipmapLimitGroupName) to Texture2D in 2022.2,
+                    // while Texture2DArray gained them in 2023.2 / Unity 6 (verified against real Unity 2022.3.62f3 and 6000.0.85f2 builds).
+                    if (mipmapLimitLayout)
+                    {
+                        var m_MipsStripped = reader.ReadInt32();
+                    }
+                    m_DataSize = reader.ReadUInt32();
+                }
 
                 ResolveTextureFormat();
 
@@ -71,6 +87,17 @@ namespace AssetStudio
                     return;
                 }
                 m_TextureSettings = new GLTextureSettings(reader);
+
+                if (pre2019Layout)
+                {
+                    if (reader.Position + 4 > objectEnd)
+                    {
+                        IsTruncated = true;
+                        Logger.Warning($"Texture2DArray '{m_Name}' (PathID {m_PathID}): truncated m_ColorSpace.");
+                        return;
+                    }
+                    m_ColorSpace = reader.ReadInt32();
+                }
 
                 if (version[0] > 2020 || (version[0] == 2020 && version[1] >= 2)) // 2020.2 and up
                 {

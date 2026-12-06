@@ -13,7 +13,10 @@ V3=6000.3.18f1
 V60=6000.0.85f2
 V22=2022.3.62f3
 V21=2021.3.45f2
+V20=2020.3.48f1
 V19=2019.4.41f2
+V18=2018.4.36f1
+V17=2017.4.40f1
 WIN=StandaloneWindows64
 MANIFEST_ROWS=()
 
@@ -33,10 +36,26 @@ unity() {
     fi
 }
 
+unity_gfx() {
+    local ver=$1 log=$2 exe="$EDITORS/$1/Editor/Unity.exe"
+    shift 2
+    if [ ! -f "$exe" ]; then exe="$EDITORS/$ver/Editor/Unity"; fi
+    if ! "$exe" -batchmode "$@" -quit -logFile "$(native_path "$LOGS/$log.log")"; then
+        echo "Unity $ver failed ($*); see $LOGS/$log.log" >&2
+        exit 1
+    fi
+}
+
 run_method() {
     local ver=$1 project=$2 target=$3 method=$4 log=$5
     echo "== $ver $target $method"
     unity "$ver" "$log" -projectPath "$(native_path "$project")" -buildTarget "$target" -executeMethod "$method"
+}
+
+run_method_gfx() {
+    local ver=$1 project=$2 target=$3 method=$4 log=$5
+    echo "== $ver $target $method"
+    unity_gfx "$ver" "$log" -projectPath "$(native_path "$project")" -buildTarget "$target" -executeMethod "$method"
 }
 
 ensure_project() {
@@ -65,8 +84,15 @@ fixture_project() {
     if [ "$ver" = "$V5" ]; then
         ensure_scriptable_build_pipeline "$project"
     fi
+    if [ "$ver" = "$V22" ]; then
+        cp -r "$HERE/Platforms"/. "$project/Assets/"
+    fi
     if [ ! -f "$project/Truth/pattern64.png" ]; then
-        run_method "$ver" "$project" "$WIN" MakeAllFixture.Build "$ver-prepare"
+        if [ "$ver" = "$V17" ]; then
+            run_method_gfx "$ver" "$project" "$WIN" MakeAllFixture.Build "$ver-prepare"
+        else
+            run_method "$ver" "$project" "$WIN" MakeAllFixture.Build "$ver-prepare"
+        fi
     fi
 }
 
@@ -167,7 +193,10 @@ P3="$WORK/asfix-$V3"
 P60="$WORK/asfix-$V60"
 P22="$WORK/asfix-$V22"
 P21="$WORK/asfix-$V21"
+P20="$WORK/asfix-$V20"
 P19="$WORK/asfix-$V19"
+P18="$WORK/asfix-$V18"
+P17="$WORK/asfix-$V17"
 PS5="$WORK/asfix-sprites-$V5"
 PS60="$WORK/asfix-sprites-$V60"
 PS22="$WORK/asfix-sprites-$V22"
@@ -186,9 +215,17 @@ rm -rf "$P7/Out/$WIN/lz4" "$P7/Out/$WIN/lzma" "$P7/Out/$WIN/raw-notypetree" \
     "$P5/Out/WebGL/lz4" "$P5/Out/WebGL/lzma" "$P5/Out/WebGL/raw-notypetree" "$P5/Out/Player-Mono" \
     "$P3/Out/$WIN/lz4" "$P3/Out/$WIN/lzma" "$P3/Out/$WIN/raw-notypetree" \
     "$P60/Out/$WIN/lz4" "$P60/Out/$WIN/lzma" "$P60/Out/$WIN/raw-notypetree" \
-    "$P22/Out/$WIN/lz4" "$P22/Out/$WIN/lzma" "$P22/Out/$WIN/raw-notypetree" "$P22/Out/Player-Mono" \
+    "$P22/Out/$WIN/lz4" "$P22/Out/$WIN/lzma" "$P22/Out/$WIN/raw-notypetree" \
+    "$P22/Out/Android/lz4" "$P22/Out/Android/lzma" "$P22/Out/Android/raw-notypetree" \
+    "$P22/Out/iOS/lz4" \
+    "$P22/Out/StandaloneLinux64/lz4" "$P22/Out/StandaloneLinux64/lzma" "$P22/Out/StandaloneLinux64/raw-notypetree" \
+    "$P22/Out/StandaloneOSX/lz4" "$P22/Out/StandaloneOSX/lzma" "$P22/Out/StandaloneOSX/raw-notypetree" \
+    "$P22/Out/WebGL/lz4" "$P22/Out/WebGL/lzma" "$P22/Out/WebGL/raw-notypetree" "$P22/Out/Player-Mono" \
     "$P21/Out/$WIN/lz4" "$P21/Out/$WIN/lzma" "$P21/Out/$WIN/raw-notypetree" \
+    "$P20/Out/$WIN/lz4" "$P20/Out/$WIN/lzma" "$P20/Out/$WIN/raw-notypetree" \
     "$P19/Out/$WIN/lz4" "$P19/Out/$WIN/lzma" "$P19/Out/$WIN/raw-notypetree" "$P19/Out/Player-Mono" \
+    "$P18/Out/$WIN/lz4" "$P18/Out/$WIN/lzma" "$P18/Out/$WIN/raw-notypetree" \
+    "$P17/Out/$WIN/lz4" "$P17/Out/$WIN/lzma" "$P17/Out/$WIN/raw-notypetree" \
     "$PS5/Out" "$PS60/Out" "$PS22/Out" "$PS21/Out" "$PS19/Out" \
     "$PH60/Out" "$PH22/Out" "$PH21/Out" "$PH19/Out" \
     "$PV60/Out" "$PV22/Out"
@@ -212,13 +249,27 @@ run_method "$V60" "$P60" "$WIN" MakeAllFixture.BuildBundles "$V60-$WIN-bundles"
 fixture_project "$V22"
 run_method "$V22" "$P22" "$WIN" MakeAllFixture.BuildBundles "$V22-$WIN-bundles"
 run_method "$V22" "$P22" "$WIN" MakePlayerFixture.BuildMono "$V22-player-mono"
+run_method "$V22" "$P22" Android MakeAllFixture.BuildBundles "$V22-Android-bundles"
+run_method "$V22" "$P22" iOS MakePlatformFixture.ConfigureIosAndBuild "$V22-iOS-bundles"
+run_method "$V22" "$P22" StandaloneLinux64 MakeAllFixture.BuildBundles "$V22-StandaloneLinux64-bundles"
+run_method "$V22" "$P22" StandaloneOSX MakeAllFixture.BuildBundles "$V22-StandaloneOSX-bundles"
+run_method "$V22" "$P22" WebGL MakeAllFixture.BuildBundles "$V22-WebGL-bundles"
 
 fixture_project "$V21"
 run_method "$V21" "$P21" "$WIN" MakeAllFixture.BuildBundles "$V21-$WIN-bundles"
 
+fixture_project "$V20"
+run_method "$V20" "$P20" "$WIN" MakeAllFixture.BuildBundles "$V20-$WIN-bundles"
+
 fixture_project "$V19"
 run_method "$V19" "$P19" "$WIN" MakeAllFixture.BuildBundles "$V19-$WIN-bundles"
 run_method "$V19" "$P19" "$WIN" MakePlayerFixture.BuildMono "$V19-player-mono"
+
+fixture_project "$V18"
+run_method "$V18" "$P18" "$WIN" MakeAllFixture.BuildBundles "$V18-$WIN-bundles"
+
+fixture_project "$V17"
+run_method "$V17" "$P17" "$WIN" MakeAllFixture.BuildBundles "$V17-$WIN-bundles"
 
 sprite_project "$V5"
 run_method "$V5" "$PS5" "$WIN" MakeSpriteFixture.BuildBundles "$V5-sprites-$WIN"
@@ -229,6 +280,7 @@ run_method "$V60" "$PS60" "$WIN" MakeSpriteFixture.BuildBundles "$V60-sprites-$W
 
 sprite_project "$V22"
 run_method "$V22" "$PS22" "$WIN" MakeSpriteFixture.BuildBundles "$V22-sprites-$WIN"
+run_method "$V22" "$PS22" Android MakeSpriteFixture.BuildBundles "$V22-sprites-Android"
 
 sprite_project "$V21"
 run_method "$V21" "$PS21" "$WIN" MakeSpriteFixture.BuildBundles "$V21-sprites-$WIN"
@@ -280,21 +332,30 @@ put "$PS60/Out/$WIN/sprites" 6000.0/$WIN/sprites "$V60" "$WIN" "ChunkBasedCompre
 put "$PH60/Out/$WIN/hdr-terrain" 6000.0/$WIN/hdr-terrain "$V60" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
 put "$PV60/Out/$WIN/video" 6000.0/$WIN/video "$V60" "$WIN" "ChunkBasedCompression (LZ4), VideoClip"
 put "$P22/Out/$WIN/lz4/fixture" 2022.3/fixture/$WIN/lz4/fixture "$V22" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P22/Out/Android/lz4/fixture" 2022.3/fixture/Android/lz4/fixture "$V22" Android "ChunkBasedCompression (LZ4)"
+put "$P22/Out/iOS/lz4/fixture" 2022.3/fixture/iOS/lz4/fixture "$V22" iOS "ChunkBasedCompression (LZ4)"
+put "$P22/Out/StandaloneLinux64/lz4/fixture" 2022.3/fixture/StandaloneLinux64/lz4/fixture "$V22" StandaloneLinux64 "ChunkBasedCompression (LZ4)"
+put "$P22/Out/StandaloneOSX/lz4/fixture" 2022.3/fixture/StandaloneOSX/lz4/fixture "$V22" StandaloneOSX "ChunkBasedCompression (LZ4)"
+put "$P22/Out/WebGL/lz4/fixture" 2022.3/fixture/WebGL/lz4/fixture "$V22" WebGL "ChunkBasedCompression (LZ4)"
 for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
     put "$P22/Out/Player-Mono/FixtureGame_Data/$name" 2022.3/player-mono/$name "$V22" "$WIN" "Player, Mono"
 done
 put "$PS22/Out/$WIN/sprites" 2022.3/$WIN/sprites "$V22" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
+put "$PS22/Out/Android/sprites" 2022.3/Android/sprites "$V22" Android "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$PH22/Out/$WIN/hdr-terrain" 2022.3/$WIN/hdr-terrain "$V22" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
 put "$PV22/Out/$WIN/video" 2022.3/$WIN/video "$V22" "$WIN" "ChunkBasedCompression (LZ4), VideoClip"
 put "$P21/Out/$WIN/lz4/fixture" 2021.3/fixture/$WIN/lz4/fixture "$V21" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$PS21/Out/$WIN/sprites" 2021.3/$WIN/sprites "$V21" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$PH21/Out/$WIN/hdr-terrain" 2021.3/$WIN/hdr-terrain "$V21" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
+put "$P20/Out/$WIN/lz4/fixture" 2020.3/fixture/$WIN/lz4/fixture "$V20" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$P19/Out/$WIN/lz4/fixture" 2019.4/fixture/$WIN/lz4/fixture "$V19" "$WIN" "ChunkBasedCompression (LZ4)"
 for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
     put "$P19/Out/Player-Mono/FixtureGame_Data/$name" 2019.4/player-mono/$name "$V19" "$WIN" "Player, Mono"
 done
 put "$PS19/Out/$WIN/sprites" 2019.4/$WIN/sprites "$V19" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$PH19/Out/$WIN/hdr-terrain" 2019.4/$WIN/hdr-terrain "$V19" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
+put "$P18/Out/$WIN/lz4/fixture" 2018.4/fixture/$WIN/lz4/fixture "$V18" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P17/Out/$WIN/lz4/fixture" 2017.4/fixture/$WIN/lz4/fixture "$V17" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$WORK/asfix-roundtrip-export/scene-package.json" editor-roundtrip/scene-package.json "$V3" "$WIN" "UnityProjectExporterService scene package contents imported by Unity"
 put "$WORK/asfix-roundtrip-export/prefab-package.json" editor-roundtrip/prefab-package.json "$V3" "$WIN" "UnityProjectExporterService prefab package contents imported by Unity"
 put "$WORK/asfix-roundtrip-$V3/roundtrip_report.json" editor-roundtrip/roundtrip_report.json "$V3" "$WIN" "UnityRoundtripVerifier report after importing both packages"

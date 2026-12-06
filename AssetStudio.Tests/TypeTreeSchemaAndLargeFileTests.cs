@@ -106,9 +106,17 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/Android/lz4/fixture")]
+        [InlineData("2022.3/fixture/iOS/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneLinux64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneOSX/lz4/fixture")]
+        [InlineData("2022.3/fixture/WebGL/lz4/fixture")]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
@@ -138,7 +146,10 @@ namespace AssetStudio.Tests
         {
             var generationPaths = new[]
             {
+                ("2017.4", "2017.4/fixture/StandaloneWindows64/lz4/fixture"),
+                ("2018.4", "2018.4/fixture/StandaloneWindows64/lz4/fixture"),
                 ("2019.4", "2019.4/fixture/StandaloneWindows64/lz4/fixture"),
+                ("2020.3", "2020.3/fixture/StandaloneWindows64/lz4/fixture"),
                 ("2021.3", "2021.3/fixture/StandaloneWindows64/lz4/fixture"),
                 ("2022.3", "2022.3/fixture/StandaloneWindows64/lz4/fixture"),
                 ("6000.0", "6000.0/fixture/StandaloneWindows64/lz4/fixture"),

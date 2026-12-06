@@ -196,11 +196,20 @@ namespace AssetStudio.Tests
         [InlineData("6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", null)]
         [InlineData("6000.5/fixture/StandaloneWindows64/extracted/fixture", "6000.5/fixture/StandaloneWindows64/extracted/typetrees.bin")]
         [InlineData("6000.5/fixture/Android/lz4/fixture", null)]
+        [InlineData("6000.5/fixture/WebGL/lz4/fixture", null)]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2022.3/fixture/Android/lz4/fixture", null)]
+        [InlineData("2022.3/fixture/iOS/lz4/fixture", null)]
+        [InlineData("2022.3/fixture/StandaloneLinux64/lz4/fixture", null)]
+        [InlineData("2022.3/fixture/StandaloneOSX/lz4/fixture", null)]
+        [InlineData("2022.3/fixture/WebGL/lz4/fixture", null)]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", null)]
         public void EmbeddedFont_IsTheFreelyLicensedFiraCode(string bundle, string? typeTreeArchive)
         {
             var files = typeTreeArchive == null

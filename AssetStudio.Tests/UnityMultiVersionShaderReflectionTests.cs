@@ -55,7 +55,10 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", 2)]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", 2)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", 2)]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture", 2)]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", 2)]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", 2)]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", 2)]
@@ -104,11 +107,13 @@ namespace AssetStudio.Tests
             }
         }
 
-        [Fact]
-        public void Unity6000_5_AndroidFixture_ExtractsValidSpirVAndGlslEsAndParsesVulkanParameterBlobs()
+        [Theory]
+        [InlineData("6000.5/fixture/Android/lz4/fixture")]
+        [InlineData("2022.3/fixture/Android/lz4/fixture")]
+        public void UnityAndroidFixtures_ExtractValidSpirVAndGlslEsAndParseVulkanParameterBlobs(string fixturePath)
         {
             using var manager = new AssetsManager { LazyLoading = true };
-            manager.LoadFiles(UnityFixtureCorpus.File("6000.5/fixture/Android/lz4/fixture"));
+            manager.LoadFiles(UnityFixtureCorpus.File(fixturePath));
 
             var shaders = manager.ProjectIndex.GetHandles()
                 .Where(h => h.Type == ClassIDType.Shader)
@@ -212,6 +217,133 @@ namespace AssetStudio.Tests
 
             Assert.True(totalSpirVStages >= 120, $"Expected >=120 decoded Android SPIR-V stages, got {totalSpirVStages}.");
             Assert.True(sawFixtureUnlitVulkanBindings);
+        }
+
+        [Fact]
+        public void Unity2022_3_IosMacLinuxAndWebGlFixtures_ExtractRealMetalOpenGlCoreVulkanAndGlslEsPrograms()
+        {
+            // 1) Real Unity 2022.3 iOS & macOS bundles -> Metal source/AIR programs
+            foreach (var metalFixture in new[]
+            {
+                "2022.3/fixture/iOS/lz4/fixture",
+                "2022.3/fixture/StandaloneOSX/lz4/fixture"
+            })
+            {
+                using var manager = new AssetsManager { LazyLoading = true };
+                manager.LoadFiles(UnityFixtureCorpus.File(metalFixture));
+                var shaders = manager.ProjectIndex.GetHandles()
+                    .Where(h => h.Type == ClassIDType.Shader)
+                    .Select(h => Assert.IsType<Shader>(manager.ResolveHandle(h)))
+                    .ToArray();
+                Assert.Equal(2, shaders.Length);
+
+                foreach (var shader in shaders)
+                {
+                    Assert.Contains(ShaderCompilerPlatform.Metal, shader.platforms);
+                    Assert.Equal(
+                        ShaderCompilerPlatform.Metal,
+                        MultiIrShaderExtractor.SelectBestPlatformForBackend(shader, TargetGraphicsBackend.Metal));
+
+                    var metalPrograms = MultiIrShaderExtractor.ExtractForBackend(shader, TargetGraphicsBackend.Metal);
+                    Assert.NotEmpty(metalPrograms);
+                    foreach (var program in metalPrograms)
+                    {
+                        Assert.Equal(ShaderCompilerPlatform.Metal, program.Platform);
+                        Assert.NotNull(program.Vertex);
+                        Assert.NotNull(program.Fragment);
+                        Assert.True(program.Vertex!.Format is ShaderIrFormat.MetalSource or ShaderIrFormat.MetalAir);
+                        Assert.True(program.Fragment!.Format is ShaderIrFormat.MetalSource or ShaderIrFormat.MetalAir);
+                        if (program.Vertex.Format == ShaderIrFormat.MetalSource)
+                        {
+                            Assert.Contains("vertex ", program.Vertex.SourceText, StringComparison.Ordinal);
+                        }
+                        if (program.Fragment.Format == ShaderIrFormat.MetalSource)
+                        {
+                            Assert.Contains("fragment ", program.Fragment.SourceText, StringComparison.Ordinal);
+                        }
+                    }
+                }
+            }
+
+            // 2) Real Unity 2022.3 Linux bundle -> OpenGLCore GLSL + Vulkan SMOL-V -> executable SPIR-V
+            using (var linuxManager = new AssetsManager { LazyLoading = true })
+            {
+                linuxManager.LoadFiles(UnityFixtureCorpus.File("2022.3/fixture/StandaloneLinux64/lz4/fixture"));
+                var shaders = linuxManager.ProjectIndex.GetHandles()
+                    .Where(h => h.Type == ClassIDType.Shader)
+                    .Select(h => Assert.IsType<Shader>(linuxManager.ResolveHandle(h)))
+                    .ToArray();
+                Assert.Equal(2, shaders.Length);
+
+                int linuxSpirVStages = 0;
+                foreach (var shader in shaders)
+                {
+                    Assert.Contains(ShaderCompilerPlatform.OpenGLCore, shader.platforms);
+                    Assert.Contains(ShaderCompilerPlatform.Vulkan, shader.platforms);
+                    Assert.Equal(
+                        ShaderCompilerPlatform.OpenGLCore,
+                        MultiIrShaderExtractor.SelectBestPlatformForBackend(shader, TargetGraphicsBackend.OpenGL));
+                    Assert.Equal(
+                        ShaderCompilerPlatform.Vulkan,
+                        MultiIrShaderExtractor.SelectBestPlatformForBackend(shader, TargetGraphicsBackend.Vulkan));
+
+                    var glPrograms = MultiIrShaderExtractor.ExtractForBackend(shader, TargetGraphicsBackend.OpenGL);
+                    Assert.NotEmpty(glPrograms);
+                    foreach (var program in glPrograms)
+                    {
+                        Assert.Equal(ShaderCompilerPlatform.OpenGLCore, program.Platform);
+                        Assert.NotNull(program.Vertex);
+                        Assert.NotNull(program.Fragment);
+                        Assert.Equal(ShaderIrFormat.GlslCore, program.Vertex!.Format);
+                        Assert.Equal(ShaderIrFormat.GlslCore, program.Fragment!.Format);
+                        Assert.Contains("#version ", program.Vertex.SourceText, StringComparison.Ordinal);
+                        Assert.Contains("#version ", program.Fragment.SourceText, StringComparison.Ordinal);
+                    }
+
+                    var vkPrograms = MultiIrShaderExtractor.ExtractForBackend(shader, TargetGraphicsBackend.Vulkan);
+                    Assert.NotEmpty(vkPrograms);
+                    foreach (var program in vkPrograms)
+                    {
+                        foreach (var stage in program.Stages)
+                        {
+                            linuxSpirVStages++;
+                            Assert.Equal(ShaderIrFormat.SpirV, stage.Format);
+                            using var ms = new MemoryStream(stage.Payload, writable: false);
+                            var module = Module.ReadFrom(ms);
+                            Assert.True(module.Header.Bound > 0);
+                        }
+                    }
+                }
+                Assert.True(linuxSpirVStages >= 80, $"Expected >=80 decoded Linux SPIR-V stages, got {linuxSpirVStages}.");
+            }
+
+            // 3) Real Unity 2022.3 WebGL bundle -> GLES3Plus split GLSL ES
+            using (var webglManager = new AssetsManager { LazyLoading = true })
+            {
+                webglManager.LoadFiles(UnityFixtureCorpus.File("2022.3/fixture/WebGL/lz4/fixture"));
+                var shaders = webglManager.ProjectIndex.GetHandles()
+                    .Where(h => h.Type == ClassIDType.Shader)
+                    .Select(h => Assert.IsType<Shader>(webglManager.ResolveHandle(h)))
+                    .ToArray();
+                Assert.Equal(2, shaders.Length);
+
+                foreach (var shader in shaders)
+                {
+                    Assert.Contains(ShaderCompilerPlatform.GLES3Plus, shader.platforms);
+                    var glesPrograms = MultiIrShaderExtractor.ExtractForBackend(shader, TargetGraphicsBackend.OpenGLES);
+                    Assert.NotEmpty(glesPrograms);
+                    foreach (var program in glesPrograms)
+                    {
+                        Assert.Equal(ShaderCompilerPlatform.GLES3Plus, program.Platform);
+                        Assert.NotNull(program.Vertex);
+                        Assert.NotNull(program.Fragment);
+                        Assert.Equal(ShaderIrFormat.GlslEs, program.Vertex!.Format);
+                        Assert.Equal(ShaderIrFormat.GlslEs, program.Fragment!.Format);
+                        Assert.Contains("#version 300 es", program.Vertex.SourceText, StringComparison.Ordinal);
+                        Assert.Contains("#version 300 es", program.Fragment.SourceText, StringComparison.Ordinal);
+                    }
+                }
+            }
         }
 
         [Fact]

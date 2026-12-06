@@ -186,16 +186,25 @@ namespace AssetStudio.Tests
         // =========================================================================
 
         [Theory]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", null, "2017.4.40f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", null, "2018.4.36f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
         [InlineData("2019.4/player-mono/sharedassets0.assets", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
         [InlineData("2019.4/StandaloneWindows64/sprites", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
         [InlineData("2019.4/StandaloneWindows64/hdr-terrain", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture", null, "2020.3.48f1", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null, "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2021.3/StandaloneWindows64/sprites", null, "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2021.3/StandaloneWindows64/hdr-terrain", null, "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2022.3/fixture/Android/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.Android)]
+        [InlineData("2022.3/fixture/iOS/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.iOS)]
+        [InlineData("2022.3/fixture/StandaloneLinux64/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneLinux64)]
+        [InlineData("2022.3/fixture/StandaloneOSX/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneOSX)]
+        [InlineData("2022.3/fixture/WebGL/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.WebGL)]
         [InlineData("2022.3/player-mono/sharedassets0.assets", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2022.3/StandaloneWindows64/sprites", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2022.3/Android/sprites", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.Android)]
         [InlineData("2022.3/StandaloneWindows64/hdr-terrain", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2022.3/StandaloneWindows64/video", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
@@ -293,9 +302,17 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/Android/lz4/fixture")]
+        [InlineData("2022.3/fixture/iOS/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneLinux64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneOSX/lz4/fixture")]
+        [InlineData("2022.3/fixture/WebGL/lz4/fixture")]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
@@ -387,21 +404,28 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
-        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
-        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
-        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
-        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
-        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
-        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
-        [InlineData("6000.5/fixture/StandaloneWindows64/lzma/fixture", null, false, true)]
-        [InlineData("6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", null, false, false)]
-        [InlineData("6000.5/fixture/StandaloneWindows64/extracted/fixture", "6000.5/fixture/StandaloneWindows64/extracted/typetrees.bin", false, true)]
-        [InlineData("6000.5/fixture/Android/lz4/fixture", null, true, true)]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true, false)]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true, false)]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
+        [InlineData("2022.3/fixture/Android/lz4/fixture", null, true, true, true)]
+        [InlineData("2022.3/fixture/StandaloneLinux64/lz4/fixture", null, false, true, true)]
+        [InlineData("2022.3/fixture/StandaloneOSX/lz4/fixture", null, false, true, true)]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lzma/fixture", null, false, true, true)]
+        [InlineData("6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", null, false, false, false)]
+        [InlineData("6000.5/fixture/StandaloneWindows64/extracted/fixture", "6000.5/fixture/StandaloneWindows64/extracted/typetrees.bin", false, true, true)]
+        [InlineData("6000.5/fixture/Android/lz4/fixture", null, true, true, true)]
         public void RealUnity6000_3And6000_5Fixtures_ExportContentVerification(
             string fixtureRelativePath,
             string? typeTreeArchiveRelativePath,
             bool isAndroidBundle,
-            bool expectMonoBehaviourJson)
+            bool expectMonoBehaviourJson,
+            bool expectSerializeReference)
         {
 
             var inputs = typeTreeArchiveRelativePath == null
@@ -568,20 +592,27 @@ namespace AssetStudio.Tests
                     Assert.Equal("fixture data", doc.RootElement.GetProperty("title").GetString());
                     var fixtureDataDump = fixtureData.Dump();
                     Assert.NotNull(fixtureDataDump);
-                    Assert.Contains("int side = 11", fixtureDataDump!, StringComparison.Ordinal);
-
                     var fixtureBehaviour = sf.Objects.OfType<MonoBehaviour>().Single(m => m.m_Name != "fixture_data");
                     var behaviourDump = fixtureBehaviour.Dump();
                     Assert.NotNull(behaviourDump);
-                    Assert.Contains("string label = \"main\"", behaviourDump!, StringComparison.Ordinal);
-                    Assert.Contains("int side = 3", behaviourDump!, StringComparison.Ordinal);
-                    Assert.Contains("string label = \"small\"", behaviourDump!, StringComparison.Ordinal);
+                    Assert.Contains("int intValue = 42", behaviourDump!, StringComparison.Ordinal);
+                    Assert.Contains("string text = \"hello fixture\"", behaviourDump!, StringComparison.Ordinal);
+                    if (expectSerializeReference)
+                    {
+                        Assert.Contains("int side = 11", fixtureDataDump!, StringComparison.Ordinal);
+                        Assert.Contains("string label = \"main\"", behaviourDump!, StringComparison.Ordinal);
+                        Assert.Contains("int side = 3", behaviourDump!, StringComparison.Ordinal);
+                        Assert.Contains("string label = \"small\"", behaviourDump!, StringComparison.Ordinal);
+                    }
                 }
             }
         }
 
         [Theory]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
@@ -638,7 +669,10 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
@@ -830,7 +864,10 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
@@ -1017,13 +1054,16 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
-        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
-        public void RealUnityWindowsFixtures_UnityPrefabAndUnityPackageExport_ValidUstarAndYaml(string fixtureRelativePath)
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", false)]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", false)]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", true)]
+        public void RealUnityWindowsFixtures_UnityPrefabAndUnityPackageExport_ValidUstarAndYaml(string fixtureRelativePath, bool expectSerializeReference)
         {
             using var manager = new AssetsManager();
             manager.LoadFiles(UnityFixtureCorpus.File(fixtureRelativePath));
@@ -1088,9 +1128,12 @@ namespace AssetStudio.Tests
             Assert.Contains("nestedArray:", prefabYaml, StringComparison.Ordinal);
             Assert.Contains("tag: one", prefabYaml, StringComparison.Ordinal);
             Assert.Contains("tag: two", prefabYaml, StringComparison.Ordinal);
-            Assert.Contains("label: main", prefabYaml, StringComparison.Ordinal);
-            Assert.Contains("side: 3", prefabYaml, StringComparison.Ordinal);
-            Assert.Contains("label: small", prefabYaml, StringComparison.Ordinal);
+            if (expectSerializeReference)
+            {
+                Assert.Contains("label: main", prefabYaml, StringComparison.Ordinal);
+                Assert.Contains("side: 3", prefabYaml, StringComparison.Ordinal);
+                Assert.Contains("label: small", prefabYaml, StringComparison.Ordinal);
+            }
 
             // Inspect .unitypackage via built-in inspector AND raw gzipped POSIX USTAR TarReader
             var inspection = UnityPackageExporterService.InspectUnityPackage(pkgPath);
@@ -1159,13 +1202,16 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
-        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
-        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
-        public void RealUnityWindowsFixtures_AudioMonoBehaviourAnimationControllerMaterialAndShader_FullContentValidation(string fixtureRelativePath)
+        [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", false)]
+        [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", false)]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", true)]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", true)]
+        public void RealUnityWindowsFixtures_AudioMonoBehaviourAnimationControllerMaterialAndShader_FullContentValidation(string fixtureRelativePath, bool expectSerializeReference)
         {
             var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
             using var manager = new AssetsManager();
@@ -1256,8 +1302,11 @@ namespace AssetStudio.Tests
                 Assert.Equal("fixture data", doc.RootElement.GetProperty("title").GetString());
                 var nums = doc.RootElement.GetProperty("numbers").EnumerateArray().Select(e => e.GetInt32()).ToArray();
                 Assert.Equal(new[] { 5, 6, 7 }, nums);
-                Assert.Contains("FixtureSquare", jsonText, StringComparison.Ordinal);
-                Assert.Contains("\"side\": 11", jsonText, StringComparison.Ordinal);
+                if (expectSerializeReference)
+                {
+                    Assert.Contains("FixtureSquare", jsonText, StringComparison.Ordinal);
+                    Assert.Contains("\"side\": 11", jsonText, StringComparison.Ordinal);
+                }
             }
 
             var cliMonoFiles = Directory.GetFiles(Path.Combine(cliOut, "MonoBehaviour"), "*.json");
@@ -1289,12 +1338,15 @@ namespace AssetStudio.Tests
                 Assert.Equal(2, nestedArr.Length);
                 Assert.Equal("one", nestedArr[0].GetProperty("tag").GetString());
                 Assert.Equal("two", nestedArr[1].GetProperty("tag").GetString());
-                // [SerializeReference] polymorphic instances serialized in ManagedReferencesRegistry (v1 on 2019.4, v2 on 2021.3+)
-                Assert.Contains("FixtureCircle", jsonText, StringComparison.Ordinal);
-                Assert.Contains("\"label\": \"main\"", jsonText, StringComparison.Ordinal);
-                Assert.Contains("FixtureSquare", jsonText, StringComparison.Ordinal);
-                Assert.Contains("\"side\": 3", jsonText, StringComparison.Ordinal);
-                Assert.Contains("\"label\": \"small\"", jsonText, StringComparison.Ordinal);
+                // [SerializeReference] polymorphic instances serialized in ManagedReferencesRegistry (v1 on 2019.4, v2 on 2020.3+)
+                if (expectSerializeReference)
+                {
+                    Assert.Contains("FixtureCircle", jsonText, StringComparison.Ordinal);
+                    Assert.Contains("\"label\": \"main\"", jsonText, StringComparison.Ordinal);
+                    Assert.Contains("FixtureSquare", jsonText, StringComparison.Ordinal);
+                    Assert.Contains("\"side\": 3", jsonText, StringComparison.Ordinal);
+                    Assert.Contains("\"label\": \"small\"", jsonText, StringComparison.Ordinal);
+                }
             }
 
             // 3) AnimationClip .anim YAML + AnimationClipMetadataService JSON metadata
@@ -1531,6 +1583,7 @@ namespace AssetStudio.Tests
         [InlineData("2019.4/StandaloneWindows64/sprites", false)]
         [InlineData("2021.3/StandaloneWindows64/sprites", false)]
         [InlineData("2022.3/StandaloneWindows64/sprites", false)]
+        [InlineData("2022.3/Android/sprites", true)]
         [InlineData("6000.0/StandaloneWindows64/sprites", false)]
         [InlineData("6000.5/StandaloneWindows64/sprites", false)]
         [InlineData("6000.5/Android/sprites", true)]
@@ -1584,6 +1637,14 @@ namespace AssetStudio.Tests
                 var atlas = Assert.Single(sf.Objects.OfType<SpriteAtlas>());
                 Assert.Equal("FixtureAtlas", atlas.m_Name);
                 Assert.Equal(12, atlas.m_PackedSprites.Length);
+
+                if (isLossyAndroidAtlas)
+                {
+                    var atlasTextures = sf.Objects.OfType<Texture2D>().ToList();
+                    Assert.Equal(2, atlasTextures.Count);
+                    Assert.All(atlasTextures, t => Assert.Equal(TextureFormat.ETC_RGB4, t.m_TextureFormat));
+                    Assert.Contains(atlasTextures, t => t.m_Name.EndsWith("_alpha", StringComparison.Ordinal));
+                }
 
                 var sprites = sf.Objects.OfType<Sprite>().ToDictionary(s => s.m_Name, s => s, StringComparer.Ordinal);
                 Assert.Equal(12, sprites.Count);
@@ -2179,18 +2240,22 @@ namespace AssetStudio.Tests
             Assert.Equal(truthBytes, strippedVideo.m_VideoData.GetData());
         }
 
-        [Fact]
-        public void RealUnity6000_5WebGLFixture_ReadExportAndCliVerification()
+        [Theory]
+        [InlineData("2022.3/fixture/WebGL/lz4/fixture", "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport)]
+        [InlineData("6000.5/fixture/WebGL/lz4/fixture", "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree)]
+        public void RealUnityWebGLFixtures_ReadExportAndCliVerification(
+            string fixtureRelativePath,
+            string expectedUnityVersion,
+            SerializedFileFormatVersion expectedFormat)
         {
-            const string fixtureRelativePath = "6000.5/fixture/WebGL/lz4/fixture";
             var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
 
             using var manager = new AssetsManager();
             manager.LoadFiles(bundlePath);
             var sf = Assert.Single(manager.assetsFileList);
 
-            Assert.Equal(SerializedFileFormatVersion.ExtractableTypeTree, sf.header.m_Version);
-            Assert.StartsWith("6000.5.10f1", sf.unityVersion, StringComparison.Ordinal);
+            Assert.Equal(expectedFormat, sf.header.m_Version);
+            Assert.StartsWith(expectedUnityVersion, sf.unityVersion, StringComparison.Ordinal);
             Assert.Equal(BuildTarget.WebGL, sf.m_TargetPlatform);
             Assert.Equal(0, sf.ExternalTypeTreeCount);
             Assert.Equal(42, sf.Objects.Count);
@@ -2332,6 +2397,161 @@ namespace AssetStudio.Tests
                     Assert.False(smr.UsedTypeTreeFallback);
                 }
             }
+        }
+
+        [Theory]
+        [InlineData("2022.3/fixture/Android/lz4/fixture", BuildTarget.Android, TextureFormat.ETC2_RGB, TextureFormat.ETC2_RGBA8, TextureFormat.ASTC_RGB_6x6)]
+        [InlineData("2022.3/fixture/iOS/lz4/fixture", BuildTarget.iOS, TextureFormat.PVRTC_RGBA4, TextureFormat.ASTC_RGB_4x4, TextureFormat.ASTC_RGB_6x6)]
+        [InlineData("2022.3/fixture/StandaloneLinux64/lz4/fixture", BuildTarget.StandaloneLinux64, TextureFormat.DXT1, TextureFormat.DXT5, TextureFormat.BC7)]
+        [InlineData("2022.3/fixture/StandaloneOSX/lz4/fixture", BuildTarget.StandaloneOSX, TextureFormat.DXT1, TextureFormat.DXT5, TextureFormat.BC7)]
+        public void RealUnity2022_3MultiPlatformFixtures_ReadDecodeExportAndCliVerification(
+            string fixtureRelativePath,
+            BuildTarget expectedPlatform,
+            TextureFormat expectedDxt1Format,
+            TextureFormat expectedDxt5Format,
+            TextureFormat expectedBc7Format)
+        {
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+
+            using var manager = new AssetsManager();
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+
+            Assert.Equal(SerializedFileFormatVersion.LargeFilesSupport, sf.header.m_Version);
+            Assert.StartsWith("2022.3.62f3", sf.unityVersion, StringComparison.Ordinal);
+            Assert.Equal(expectedPlatform, sf.m_TargetPlatform);
+            Assert.Equal(0, sf.ExternalTypeTreeCount);
+            Assert.Equal(42, sf.Objects.Count);
+
+            // 1) Byte-exact TextAsset & Font verification
+            var texts = sf.Objects.OfType<TextAsset>().ToDictionary(t => t.m_Name, t => t, StringComparer.Ordinal);
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt")), texts["notes"].m_Script);
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/blob.bytes")), texts["blob"].m_Script);
+            var font = Assert.Single(sf.Objects.OfType<Font>());
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.FiraCodeFont), font.m_FontData);
+
+            // 2) Platform Texture2D formats: uncompressed pixel-exact + native compressed decode (ETC2/ASTC/PVRTC/DXT/BC7)
+            var textures = sf.Objects.OfType<Texture2D>().ToDictionary(t => t.m_Name, t => t, StringComparer.Ordinal);
+            Assert.Equal(TextureFormat.RGBA32, textures["tex_rgba32"].m_TextureFormat);
+            AssertTextureMatchesTruthPng(textures["tex_rgba32"], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern64.png"));
+            Assert.Equal(TextureFormat.RGBA32, textures["tex_npot"].m_TextureFormat);
+            AssertTextureMatchesTruthPng(textures["tex_npot"], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern50x30.png"));
+            Assert.True(textures["tex_mips"].m_MipCount > 1, $"{fixtureRelativePath}: expected mipmaps on tex_mips.");
+            AssertTextureMatchesTruthPng(textures["tex_mips"], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern64.png"));
+
+            Assert.Equal(expectedDxt1Format, textures["tex_dxt1"].m_TextureFormat);
+            Assert.Equal(expectedDxt5Format, textures["tex_dxt5"].m_TextureFormat);
+            Assert.Equal(expectedBc7Format, textures["tex_bc7"].m_TextureFormat);
+
+            foreach (var compressedName in new[] { "tex_dxt1", "tex_dxt5", "tex_bc7" })
+            {
+                var tex = textures[compressedName];
+                using var pngStream = tex.ConvertToStream(ImageFormat.Png, flip: true, unpackNormalMap: false);
+                Assert.NotNull(pngStream);
+                using var decoded = SKBitmap.Decode(pngStream!.ToArray());
+                Assert.NotNull(decoded);
+                Assert.Equal(64, decoded!.Width);
+                Assert.Equal(64, decoded.Height);
+                var corner = decoded.GetPixel(1, 1);
+                int minChannel = tex.m_TextureFormat == TextureFormat.PVRTC_RGBA4 ? 200 : 240;
+                Assert.True(corner.Red >= minChannel && corner.Green >= minChannel && corner.Blue >= minChannel,
+                    $"{fixtureRelativePath}/{compressedName} ({tex.m_TextureFormat}): expected near-white top-left corner, got RGBA({corner.Red},{corner.Green},{corner.Blue},{corner.Alpha})");
+            }
+
+            var texArray = Assert.Single(sf.Objects.OfType<Texture2DArray>());
+            Assert.Equal((32, 32, 3), (texArray.m_Width, texArray.m_Height, texArray.m_Depth));
+            Assert.False(texArray.IsTruncated);
+
+            var cubemap = Assert.Single(sf.Objects.OfType<Cubemap>());
+            Assert.Equal((32, 32, 6), (cubemap.Image.m_Width, cubemap.Image.m_Height, cubemap.Image.m_ImageCount));
+
+            // 3) AudioClip verification (PCM byte-exact WAV, Vorbis OGG, ADPCM WAV)
+            var audioClips = sf.Objects.OfType<AudioClip>().ToDictionary(a => a.m_Name, a => a, StringComparer.Ordinal);
+            Assert.Equal(4, audioClips.Count);
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_mono.wav")),
+                new AudioClipConverter(audioClips["sine_pcm"]).ConvertToWav());
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")),
+                new AudioClipConverter(audioClips["stereo_pcm"]).ConvertToWav());
+            var vorbisOgg = new AudioClipConverter(audioClips["sine_vorbis"]).ConvertToOgg();
+            Assert.NotNull(vorbisOgg);
+            ValidateOggVorbisStream(vorbisOgg!, expectedChannels: 1, expectedSampleRate: 44100, minGranuleSamples: 20000, fixtureRelativePath + "/sine_vorbis");
+            var adpcmWav = new AudioClipConverter(audioClips["sine_adpcm"]).ConvertToWav();
+            Assert.NotNull(adpcmWav);
+            ValidateDecodedSineWav(adpcmWav!, expectedChannels: 1, expectedSampleRate: 44100, expectedFreqHz: 440.0, fixtureRelativePath + "/sine_adpcm");
+
+            // 4) Mesh OBJ truth verification + skinned mesh + GLB & binary FBX + Shader export
+            using var temp = new TempDirectory();
+            var meshes = sf.Objects.OfType<Mesh>().ToDictionary(m => m.m_Name, m => m, StringComparer.Ordinal);
+            AssertGridMeshObjMatchesTruth(meshes["fixture_grid"], UnityFixtureCorpus.File("6000.5/fixture/Truth/fixture_grid.txt"), temp.Path, fixtureRelativePath);
+
+            var skinnedMesh = meshes["fixture_skinned"];
+            skinnedMesh.EnsureProcessed();
+            Assert.Equal(9, skinnedMesh.m_VertexCount);
+            Assert.Equal(2, skinnedMesh.m_SubMeshes.Length);
+            Assert.Equal(2, skinnedMesh.m_BindPose?.Length);
+
+            var rootGo = Assert.Single(sf.Objects.OfType<GameObject>(), g => g.m_Name == "FixtureRoot");
+            var glbPath = Path.Combine(temp.Path, "FixtureRoot.glb");
+            var modelConverter = new ModelConverter(rootGo, ImageFormat.Png);
+            ModelExporter.ExportGltf(glbPath, modelConverter, binary: true);
+            var glbValidation = Gltf2StructuralValidator.ValidateGlbFile(glbPath);
+            Assert.True(glbValidation.IsValid, $"{fixtureRelativePath} GLB invalid: {string.Join(Environment.NewLine, glbValidation.Errors)}");
+            Assert.Equal(2, glbValidation.MeshCount);
+            Assert.Equal(1, glbValidation.SkinCount);
+
+            var fbxPath = Path.Combine(temp.Path, "FixtureRoot.fbx");
+            ModelExporter.ExportFbx(
+                fbxPath,
+                modelConverter,
+                skins: true,
+                animation: false,
+                blendShape: true,
+                castToBone: false,
+                boneSize: 10f,
+                scaleFactor: 1f,
+                versionIndex: 4,
+                isAscii: false);
+            var fbxInfo = ParseBinaryFbxStrict(fbxPath, fixtureRelativePath + " FBX");
+            Assert.Equal(7400, fbxInfo.Version);
+            Assert.Equal(0, fbxInfo.ObjectsWithDoubleColonCount);
+            Assert.True(fbxInfo.DefinitionCounts.GetValueOrDefault("Geometry") >= 3);
+
+            // 5) Full CLI export (--type all) on real platform bundle
+            var cliOut = Path.Combine(temp.Path, "cli");
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            int exit = CLI.CliRunner.Run(
+                ["export", bundlePath, "--type", "all", "--output", cliOut, "--no-local-profiles", "--no-decompression-cache"],
+                stdout,
+                stderr);
+            Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI export failed ({exit}): {stderr}");
+            Assert.DoesNotContain("failed", stdout.ToString(), StringComparison.OrdinalIgnoreCase);
+
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt")),
+                File.ReadAllBytes(Path.Combine(cliOut, "TextAsset", "notes.txt")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/blob.bytes")),
+                File.ReadAllBytes(Path.Combine(cliOut, "TextAsset", "blob.bytes")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.FiraCodeFont),
+                File.ReadAllBytes(Path.Combine(cliOut, "Font", "fixture_font.ttf")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_mono.wav")),
+                File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "sine_pcm.wav")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")),
+                File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "stereo_pcm.wav")));
+            Assert.True(File.Exists(Path.Combine(cliOut, "AudioClip", "sine_vorbis.ogg")));
+            Assert.True(File.Exists(Path.Combine(cliOut, "AudioClip", "sine_adpcm.wav")));
+            Assert.Equal(6, Directory.GetFiles(Path.Combine(cliOut, "Texture2D"), "*.png").Length);
+            Assert.Equal(3, Directory.GetFiles(Path.Combine(cliOut, "Texture2DArray"), "*.png").Length);
+            Assert.Equal(6, Directory.GetFiles(Path.Combine(cliOut, "Cubemap"), "*.png").Length);
+            Assert.True(File.Exists(Path.Combine(cliOut, "Mesh", "fixture_grid.obj")));
+            Assert.True(File.Exists(Path.Combine(cliOut, "Mesh", "fixture_skinned.obj")));
+            Assert.Contains("Shader \"Fixture/Unlit\"", File.ReadAllText(Path.Combine(cliOut, "Shader", "Fixture_Unlit.shader"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("Shader \"Standard\"", File.ReadAllText(Path.Combine(cliOut, "Shader", "Standard.shader"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("Material:", File.ReadAllText(Path.Combine(cliOut, "Material", "fixture_mat.mat"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("path: child", File.ReadAllText(Path.Combine(cliOut, "AnimationClip", "fixture_move.anim"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("AnimatorController:", File.ReadAllText(Path.Combine(cliOut, "AnimatorController", "fixture_ctrl.controller"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("\"title\": \"fixture data\"", File.ReadAllText(Path.Combine(cliOut, "MonoBehaviour", "fixture_data.json"), Encoding.UTF8), StringComparison.Ordinal);
+            var cliGlb = Path.Combine(cliOut, "Animator", "FixtureRoot.glb");
+            Assert.True(Gltf2StructuralValidator.ValidateGlbFile(cliGlb).IsValid);
         }
 
         // =========================================================================
