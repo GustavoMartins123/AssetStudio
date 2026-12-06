@@ -9,6 +9,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using static AssetStudio.ImportHelper;
 
 namespace AssetStudio
@@ -93,6 +94,85 @@ namespace AssetStudio
         /// <summary>TypeTrees loaded from extracted TypeTree data archives (Unity 6000.5+ ExtractTypeTree builds).</summary>
         public TypeTreeStore TypeTreeStore { get; } = new TypeTreeStore();
 
+        private AssetReaderLimits readerLimits = AssetReaderLimits.Default;
+        /// <summary>Configurable resource and recursion safety limits applied when reading containers, bundles, and TypeTrees.</summary>
+        public AssetReaderLimits ReaderLimits
+        {
+            get => readerLimits;
+            set => readerLimits = value ?? throw new ArgumentNullException(nameof(value));
+        }
+
+        private readonly object diagnosticsLock = new object();
+        private readonly List<AssetDiagnostic> diagnostics = new List<AssetDiagnostic>();
+        private long sessionGeneration;
+
+        /// <summary>Thread-safe snapshot of structured diagnostics recorded for the active session.</summary>
+        public IReadOnlyList<AssetDiagnostic> Diagnostics
+        {
+            get
+            {
+                lock (diagnosticsLock)
+                {
+                    return diagnostics.Count == 0
+                        ? Array.Empty<AssetDiagnostic>()
+                        : Array.AsReadOnly(diagnostics.ToArray());
+                }
+            }
+        }
+
+        /// <summary>Clears all accumulated session diagnostics.</summary>
+        public void ClearDiagnostics()
+        {
+            lock (diagnosticsLock)
+            {
+                diagnostics.Clear();
+            }
+        }
+
+        /// <summary>Monotonically increasing session generation used to guard against stale concurrent loads.</summary>
+        public long SessionGeneration => Interlocked.Read(ref sessionGeneration);
+
+        /// <summary>Advances the active session generation so any superseded in-flight load cannot commit stale state.</summary>
+        public long AdvanceSessionGeneration() => Interlocked.Increment(ref sessionGeneration);
+
+        internal void RecordDiagnostic(AssetDiagnostic diagnostic)
+        {
+            if (diagnostic == null)
+            {
+                return;
+            }
+
+            lock (diagnosticsLock)
+            {
+                diagnostics.Add(diagnostic);
+            }
+        }
+
+        private void RecordDiagnosticIfCurrent(LoadContext context, AssetDiagnostic diagnostic)
+        {
+            if (IsGenerationStale(context))
+            {
+                return;
+            }
+
+            RecordDiagnostic(diagnostic);
+        }
+
+        private bool IsGenerationStale(LoadContext context) =>
+            Interlocked.Read(ref sessionGeneration) != context.SessionGeneration;
+
+        private bool IsCanceledOrSuperseded(LoadContext context) =>
+            context.CancellationToken.IsCancellationRequested || IsGenerationStale(context);
+
+        private void ThrowIfCanceledOrSuperseded(LoadContext context)
+        {
+            context.CancellationToken.ThrowIfCancellationRequested();
+            if (IsGenerationStale(context))
+            {
+                throw new OperationCanceledException("Load operation was superseded by a newer session generation.");
+            }
+        }
+
         private readonly object unityVersionInferenceLock = new object();
         private string inferredUnityVersion = "";
 
@@ -121,24 +201,83 @@ namespace AssetStudio
             public readonly ConcurrentDictionary<string, byte> ImportFilesHash = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentDictionary<string, byte> NoExistFiles = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentBag<Stream> BundleStreams = new ConcurrentBag<Stream>();
+            public readonly ConcurrentBag<Stream> TrackedBundleStreams = new ConcurrentBag<Stream>();
             public readonly ConcurrentBag<BinaryReader> IsolatedResourceReaders = new ConcurrentBag<BinaryReader>();
+            public readonly ConcurrentBag<BinaryReader> TrackedResourceReaders = new ConcurrentBag<BinaryReader>();
             public readonly ConcurrentDictionary<string, byte> SkippedExternalFiles = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            public readonly ConcurrentQueue<AssetDiagnostic> Diagnostics = new ConcurrentQueue<AssetDiagnostic>();
             public readonly bool IsolateStreams;
             public readonly bool AllowExternalCascadeGuard;
             public readonly bool SerializedFilesOnly;
             public readonly bool SkipDecompressionCache;
+            public readonly AssetReaderLimits Limits;
+            public readonly CancellationToken CancellationToken;
+            public readonly long SessionGeneration;
+            public readonly bool TrackExplicitUnsupportedFiles;
+            public readonly bool AllowCompanionResourceFiles;
+            public readonly HashSet<string>? ExplicitInputPaths;
+            public readonly Action<AssetDiagnostic>? OnDiagnostic;
             public bool StrictInput { get; init; }
             public bool ReportFailures { get; init; }
             public string? ExplicitInput { get; init; }
             public Exception? FirstLoadError;
+            public int LoadedTypeTreeArchivesCount;
+            private long _nestedExtractedBytes;
 
-            public void ReportLoadError(string message, Exception error)
+            public long NestedExtractedBytes => Interlocked.Read(ref _nestedExtractedBytes);
+
+            public void AddDiagnostic(AssetDiagnostic diagnostic)
+            {
+                if (diagnostic == null)
+                {
+                    return;
+                }
+
+                Diagnostics.Enqueue(diagnostic);
+                OnDiagnostic?.Invoke(diagnostic);
+            }
+
+            public long AddNestedExtractedBytesOrThrow(long bytes, string sourcePath, AssetOperationStage stage = AssetOperationStage.Decompression)
+            {
+                if (bytes <= 0)
+                {
+                    return NestedExtractedBytes;
+                }
+
+                long updated = Interlocked.Add(ref _nestedExtractedBytes, bytes);
+                if (updated > Limits.MaxNestedContainerExtractedBytes)
+                {
+                    throw AssetLimitViolation.Create(
+                        AssetDiagnosticCode.NestedVolumeExceeded,
+                        stage,
+                        $"Cumulative extracted volume from nested containers ({updated} bytes) exceeds configured limit ({Limits.MaxNestedContainerExtractedBytes} bytes) while reading '{sourcePath}'.",
+                        sourcePath);
+                }
+
+                return updated;
+            }
+
+            public void ReportLoadError(
+                string message,
+                Exception error,
+                string? filePath = null,
+                AssetOperationStage defaultStage = AssetOperationStage.Read,
+                string? engineVersion = null,
+                long? byteOffset = null)
             {
                 Logger.Error(message, error);
+                var diagnostic = CreateDiagnosticFromException(
+                    error,
+                    filePath,
+                    defaultStage,
+                    engineVersion: engineVersion,
+                    byteOffset: byteOffset);
+                AddDiagnostic(diagnostic);
                 if (ReportFailures)
-                    System.Threading.Interlocked.CompareExchange(ref FirstLoadError,
+                    Interlocked.CompareExchange(ref FirstLoadError,
                         new InvalidDataException($"{message}: {error.Message}", error), null);
             }
+
             public readonly object CascadePromptLock = new object();
             public int TotalCount;
             public int EnqueuedExternalCount;
@@ -148,13 +287,13 @@ namespace AssetStudio
 
             public System.Threading.Tasks.Task GetQueueChangedTask()
             {
-                return System.Threading.Volatile.Read(ref _queueChangedTcs).Task;
+                return Volatile.Read(ref _queueChangedTcs).Task;
             }
 
             public void SignalQueueChanged()
             {
                 var next = new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
-                var previous = System.Threading.Interlocked.Exchange(ref _queueChangedTcs, next);
+                var previous = Interlocked.Exchange(ref _queueChangedTcs, next);
                 previous.TrySetResult(true);
             }
 
@@ -163,14 +302,161 @@ namespace AssetStudio
                 bool isolateStreams = false,
                 bool allowExternalCascadeGuard = false,
                 bool serializedFilesOnly = false,
-                bool skipDecompressionCache = false)
+                bool skipDecompressionCache = false,
+                AssetReaderLimits? limits = null,
+                CancellationToken cancellationToken = default,
+                long sessionGeneration = 0,
+                bool trackExplicitUnsupportedFiles = false,
+                bool allowCompanionResourceFiles = false,
+                HashSet<string>? explicitInputPaths = null,
+                Action<AssetDiagnostic>? onDiagnostic = null)
             {
                 TotalCount = totalCount;
                 IsolateStreams = isolateStreams;
                 AllowExternalCascadeGuard = allowExternalCascadeGuard;
                 SerializedFilesOnly = serializedFilesOnly;
                 SkipDecompressionCache = skipDecompressionCache;
+                Limits = limits ?? AssetReaderLimits.Default;
+                CancellationToken = cancellationToken;
+                SessionGeneration = sessionGeneration;
+                TrackExplicitUnsupportedFiles = trackExplicitUnsupportedFiles;
+                AllowCompanionResourceFiles = allowCompanionResourceFiles;
+                ExplicitInputPaths = explicitInputPaths;
+                OnDiagnostic = onDiagnostic;
             }
+        }
+
+        private static AssetDiagnostic CreateDiagnosticFromException(
+            Exception error,
+            string? filePath,
+            AssetOperationStage defaultStage,
+            long? objectPathId = null,
+            ClassIDType? assetType = null,
+            string? engineVersion = null,
+            long? byteOffset = null)
+        {
+            if (AssetLimitViolation.TryExtract(error, out var limitCode, out var limitStage, out var limitPath, out var limitOffset))
+            {
+                return new AssetDiagnostic(
+                    limitCode,
+                    limitStage,
+                    AssetDiagnosticSeverity.Error,
+                    error.Message,
+                    FilePath: limitPath ?? filePath,
+                    ObjectPathId: objectPathId,
+                    AssetType: assetType,
+                    EngineVersion: engineVersion,
+                    ByteOffset: limitOffset ?? byteOffset);
+            }
+
+            if (error is OperationCanceledException)
+            {
+                return new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    defaultStage,
+                    AssetDiagnosticSeverity.Info,
+                    string.IsNullOrWhiteSpace(error.Message) ? "Operation was canceled." : error.Message,
+                    FilePath: filePath,
+                    ObjectPathId: objectPathId,
+                    AssetType: assetType,
+                    EngineVersion: engineVersion,
+                    ByteOffset: byteOffset);
+            }
+
+            string code;
+            AssetOperationStage stage = defaultStage;
+            string message = string.IsNullOrWhiteSpace(error.Message) ? error.GetType().Name : error.Message;
+
+            if (error is NotSupportedException)
+            {
+                code = message.Contains("version", StringComparison.OrdinalIgnoreCase)
+                    && !message.Contains("UnityArchive", StringComparison.OrdinalIgnoreCase)
+                    ? AssetDiagnosticCode.VersionIncompatible
+                    : AssetDiagnosticCode.FormatUnsupported;
+            }
+            else if (error is EndOfStreamException)
+            {
+                code = AssetDiagnosticCode.ReadTruncated;
+            }
+            else if (error is IOException)
+            {
+                if (message.Contains("Unsupported compression", StringComparison.OrdinalIgnoreCase))
+                {
+                    code = AssetDiagnosticCode.FormatUnsupported;
+                    stage = AssetOperationStage.Decompression;
+                }
+                else if (defaultStage == AssetOperationStage.Decompression
+                    || message.Contains("decompression", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("Lz4", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("Zstd", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("LZMA", StringComparison.OrdinalIgnoreCase))
+                {
+                    code = AssetDiagnosticCode.DecompressCorrupt;
+                    stage = AssetOperationStage.Decompression;
+                }
+                else
+                {
+                    code = AssetDiagnosticCode.ReadFailed;
+                }
+            }
+            else if (error is InvalidDataException)
+            {
+                if (message.Contains("TypeTree", StringComparison.OrdinalIgnoreCase)
+                    && message.Contains("depth", StringComparison.OrdinalIgnoreCase))
+                {
+                    code = AssetDiagnosticCode.TypeTreeDepthExceeded;
+                    stage = AssetOperationStage.Decoding;
+                }
+                else if (message.Contains("TypeTree", StringComparison.OrdinalIgnoreCase)
+                    && (message.Contains("missing", StringComparison.OrdinalIgnoreCase) || message.Contains("empty", StringComparison.OrdinalIgnoreCase)))
+                {
+                    code = AssetDiagnosticCode.TypeTreeMissing;
+                    stage = AssetOperationStage.Decoding;
+                }
+                else if ((message.Contains("limit", StringComparison.OrdinalIgnoreCase) || message.Contains("expansion", StringComparison.OrdinalIgnoreCase))
+                    && (defaultStage == AssetOperationStage.Decompression
+                        || message.Contains("LZ4", StringComparison.OrdinalIgnoreCase)
+                        || message.Contains("Zstd", StringComparison.OrdinalIgnoreCase)
+                        || message.Contains("LZMA", StringComparison.OrdinalIgnoreCase)
+                        || message.Contains("decompressed", StringComparison.OrdinalIgnoreCase)
+                        || message.Contains("uncompressed", StringComparison.OrdinalIgnoreCase)
+                        || message.Contains("blocks info", StringComparison.OrdinalIgnoreCase)))
+                {
+                    code = AssetDiagnosticCode.DecompressLimitExceeded;
+                    stage = AssetOperationStage.Decompression;
+                }
+                else if (message.Contains("range", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("bounds", StringComparison.OrdinalIgnoreCase)
+                    || message.Contains("offset", StringComparison.OrdinalIgnoreCase))
+                {
+                    code = AssetDiagnosticCode.ObjectBoundsExceeded;
+                }
+                else
+                {
+                    code = defaultStage == AssetOperationStage.Decompression
+                        ? AssetDiagnosticCode.DecompressCorrupt
+                        : defaultStage == AssetOperationStage.Decoding
+                            ? AssetDiagnosticCode.DecodeFailed
+                            : AssetDiagnosticCode.ReadFailed;
+                }
+            }
+            else
+            {
+                code = defaultStage == AssetOperationStage.Decoding
+                    ? AssetDiagnosticCode.DecodeFailed
+                    : AssetDiagnosticCode.ReadFailed;
+            }
+
+            return new AssetDiagnostic(
+                code,
+                stage,
+                AssetDiagnosticSeverity.Error,
+                message,
+                FilePath: filePath,
+                ObjectPathId: objectPathId,
+                AssetType: assetType,
+                EngineVersion: engineVersion,
+                ByteOffset: byteOffset);
         }
 
         private static string NormalizeResourceKey(string value)
@@ -232,6 +518,33 @@ namespace AssetStudio
             if (context != null && context.IsolateStreams)
             {
                 context.IsolatedResourceReaders.Add(reader);
+                return;
+            }
+
+            if (context != null)
+            {
+                lock (loadLock)
+                {
+                    if (IsCanceledOrSuperseded(context))
+                    {
+                        try { reader.Close(); } catch { }
+                        return;
+                    }
+
+                    context.TrackedResourceReaders.Add(reader);
+                    ownedResourceReaders.Add(reader);
+                    foreach (var key in keys)
+                    {
+                        if (string.IsNullOrEmpty(key))
+                        {
+                            continue;
+                        }
+
+                        resourceFileReaders[key] = reader;
+                        var normalizedKey = NormalizeResourceKey(key);
+                        resourceFileReaders[normalizedKey] = reader;
+                    }
+                }
                 return;
             }
 
@@ -345,9 +658,108 @@ namespace AssetStudio
             LoadFilesAsync(files).GetAwaiter().GetResult();
         }
 
+        public void LoadFiles(string?[] files, CancellationToken cancellationToken)
+        {
+            LoadFilesAsync(files, cancellationToken).GetAwaiter().GetResult();
+        }
+
         public async System.Threading.Tasks.Task LoadFilesAsync(params string?[] files)
         {
-            await LoadFilesAsync(false, files);
+            await LoadFilesAsync(false, files, CancellationToken.None);
+        }
+
+        public async System.Threading.Tasks.Task LoadFilesAsync(string?[] files, CancellationToken cancellationToken)
+        {
+            await LoadFilesAsync(false, files, cancellationToken);
+        }
+
+        public AssetOperationResult<int> LoadFilesWithResult(string[] files, CancellationToken cancellationToken = default)
+        {
+            return LoadFilesWithResultAsync(files, cancellationToken).GetAwaiter().GetResult();
+        }
+
+        public async System.Threading.Tasks.Task<AssetOperationResult<int>> LoadFilesWithResultAsync(string[] files, CancellationToken cancellationToken = default)
+        {
+            long startGeneration = SessionGeneration;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                var cancelDiag = new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Info,
+                    "File load was canceled before starting.");
+                RecordDiagnostic(cancelDiag);
+                return AssetOperationResult<int>.Canceled(new[] { cancelDiag }, value: 0);
+            }
+
+            DisableMemoryPressureCheck = false;
+            ShouldStopLoading = false;
+            if (files == null || files.Length == 0)
+            {
+                return AssetOperationResult<int>.Succeeded(0);
+            }
+
+            var nonEmptyFiles = files.Where(f => !string.IsNullOrWhiteSpace(f)).ToArray();
+            if (nonEmptyFiles.Length == 0)
+            {
+                return AssetOperationResult<int>.Succeeded(0);
+            }
+
+            var path = Path.GetDirectoryName(Path.GetFullPath(nonEmptyFiles[0]));
+            lock (loadLock)
+            {
+                if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
+                {
+                    ProjectRoot = path;
+                }
+            }
+
+            var dirComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            foreach (var dir in nonEmptyFiles
+                .Select(f => Path.GetDirectoryName(Path.GetFullPath(f)))
+                .Where(d => !string.IsNullOrEmpty(d))
+                .Select(d => d!)
+                .Distinct(dirComparer))
+            {
+                if (cancellationToken.IsCancellationRequested || Interlocked.Read(ref sessionGeneration) != startGeneration)
+                {
+                    var cancelDiag = new AssetDiagnostic(
+                        AssetDiagnosticCode.OperationCanceled,
+                        AssetOperationStage.Read,
+                        AssetDiagnosticSeverity.Info,
+                        "File load was canceled before opening files.");
+                    if (Interlocked.Read(ref sessionGeneration) == startGeneration)
+                    {
+                        RecordDiagnostic(cancelDiag);
+                    }
+                    return AssetOperationResult<int>.Canceled(new[] { cancelDiag }, value: 0);
+                }
+
+                MergeSplitAssets(dir);
+            }
+
+            var toReadFile = ProcessingSplitFiles(nonEmptyFiles);
+            var explicitPaths = new HashSet<string>(
+                toReadFile.Select(static f =>
+                {
+                    try { return Path.GetFullPath(f); }
+                    catch { return f; }
+                }),
+                dirComparer);
+
+            return await LoadWithResultCoreAsync(
+                toReadFile,
+                highPriority: false,
+                allowAutoDependencies: AutoLoadCatalogDependencies && !LazyLoading,
+                allowExternalCascadeGuard: !LazyLoading,
+                serializedFilesOnly: false,
+                skipDecompressionCache: false,
+                explicitInput: toReadFile.Length == 1 ? toReadFile[0] : null,
+                trackExplicitUnsupportedFiles: true,
+                allowCompanionResourceFiles: toReadFile.Length > 1,
+                explicitInputPaths: explicitPaths,
+                startGeneration: startGeneration,
+                cancellationToken: cancellationToken);
         }
 
         public async System.Threading.Tasks.Task LoadFilesForConnectionsAsync(params string?[] files)
@@ -394,11 +806,21 @@ namespace AssetStudio
 
         public void LoadFilesForPreview(params string?[] files)
         {
-            LoadFilesAsync(true, files).GetAwaiter().GetResult();
+            LoadFilesAsync(true, files, CancellationToken.None).GetAwaiter().GetResult();
         }
 
-        private async System.Threading.Tasks.Task LoadFilesAsync(bool highPriority, params string?[] files)
+        private async System.Threading.Tasks.Task LoadFilesAsync(bool highPriority, string?[] files, CancellationToken cancellationToken = default)
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                RecordDiagnostic(new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Info,
+                    "File load was canceled before starting."));
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             DisableMemoryPressureCheck = false;
             ShouldStopLoading = false;
             if (files == null || files.Length == 0)
@@ -410,10 +832,14 @@ namespace AssetStudio
             {
                 return;
             }
+            long startGeneration = SessionGeneration;
             var path = Path.GetDirectoryName(Path.GetFullPath(nonEmptyFiles[0]));
-            if (string.IsNullOrEmpty(ProjectRoot))
+            lock (loadLock)
             {
-                ProjectRoot = path;
+                if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
+                {
+                    ProjectRoot = path;
+                }
             }
             // In Lazy preview loads for non-split files, skip scanning the entire bundle directory for *.split0
             // on every single asset click (cold folder indexing already merges split assets upfront).
@@ -429,6 +855,15 @@ namespace AssetStudio
                     .Select(d => d!)
                     .Distinct(dirComparer))
                 {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        RecordDiagnostic(new AssetDiagnostic(
+                            AssetDiagnosticCode.OperationCanceled,
+                            AssetOperationStage.Read,
+                            AssetDiagnosticSeverity.Info,
+                            "File load was canceled before opening files."));
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
                     MergeSplitAssets(dir);
                 }
             }
@@ -438,29 +873,148 @@ namespace AssetStudio
                 highPriority,
                 allowAutoDependencies: AutoLoadCatalogDependencies && !LazyLoading,
                 allowExternalCascadeGuard: !LazyLoading,
-                explicitInput: toReadFile.Length == 1 ? toReadFile[0] : null);
+                explicitInput: toReadFile.Length == 1 ? toReadFile[0] : null,
+                cancellationToken: cancellationToken,
+                startGeneration: startGeneration);
         }
 
         public void LoadFolder(string path)
         {
-            LoadFolderAsync(path).GetAwaiter().GetResult();
+            LoadFolderAsync(path, CancellationToken.None).GetAwaiter().GetResult();
+        }
+
+        public void LoadFolder(string path, CancellationToken cancellationToken)
+        {
+            LoadFolderAsync(path, cancellationToken).GetAwaiter().GetResult();
         }
 
         public async System.Threading.Tasks.Task LoadFolderAsync(string path)
         {
-            DisableMemoryPressureCheck = false;
-            ShouldStopLoading = false;
-            if (string.IsNullOrEmpty(ProjectRoot))
-            {
-                ProjectRoot = Path.GetFullPath(path);
-            }
-            MergeSplitAssets(path, true);
-            var files = ImportHelper.GetFilesSafe(path, "*.*", true);
-            var toReadFile = ProcessingSplitFiles(files);
-            await LoadAsync(toReadFile, highPriority: false, allowAutoDependencies: false, allowExternalCascadeGuard: false);
+            await LoadFolderAsync(path, CancellationToken.None);
         }
 
-        private async System.Threading.Tasks.Task YieldForUserInteractionIfNeededAsync(bool highPriority = false)
+        public async System.Threading.Tasks.Task LoadFolderAsync(string path, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                RecordDiagnostic(new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Info,
+                    "Folder load was canceled before starting.",
+                    FilePath: path));
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            DisableMemoryPressureCheck = false;
+            ShouldStopLoading = false;
+            long startGeneration = SessionGeneration;
+            lock (loadLock)
+            {
+                if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
+                {
+                    ProjectRoot = Path.GetFullPath(path);
+                }
+            }
+            MergeSplitAssets(path, true);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                RecordDiagnostic(new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Info,
+                    "Folder load was canceled before enumerating files.",
+                    FilePath: path));
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            var files = ImportHelper.GetFilesSafe(path, "*.*", true);
+            var toReadFile = ProcessingSplitFiles(files);
+            await LoadAsync(
+                toReadFile,
+                highPriority: false,
+                allowAutoDependencies: false,
+                allowExternalCascadeGuard: false,
+                cancellationToken: cancellationToken,
+                startGeneration: startGeneration);
+        }
+
+        public AssetOperationResult<int> LoadFolderWithResult(string path, CancellationToken cancellationToken = default)
+        {
+            return LoadFolderWithResultAsync(path, cancellationToken).GetAwaiter().GetResult();
+        }
+
+        public async System.Threading.Tasks.Task<AssetOperationResult<int>> LoadFolderWithResultAsync(string path, CancellationToken cancellationToken = default)
+        {
+            long startGeneration = SessionGeneration;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                var cancelDiag = new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Info,
+                    "Folder load was canceled before starting.",
+                    FilePath: path);
+                RecordDiagnostic(cancelDiag);
+                return AssetOperationResult<int>.Canceled(new[] { cancelDiag }, value: 0);
+            }
+
+            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            {
+                var missingDiag = new AssetDiagnostic(
+                    AssetDiagnosticCode.ReadFailed,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Error,
+                    $"Folder '{path}' does not exist.",
+                    FilePath: path);
+                RecordDiagnostic(missingDiag);
+                return AssetOperationResult<int>.Failed(missingDiag, value: 0);
+            }
+
+            DisableMemoryPressureCheck = false;
+            ShouldStopLoading = false;
+            var fullFolderPath = Path.GetFullPath(path);
+            lock (loadLock)
+            {
+                if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
+                {
+                    ProjectRoot = fullFolderPath;
+                }
+            }
+
+            MergeSplitAssets(fullFolderPath, true);
+            if (cancellationToken.IsCancellationRequested || Interlocked.Read(ref sessionGeneration) != startGeneration)
+            {
+                var cancelDiag = new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Info,
+                    "Folder load was canceled before scanning directory.",
+                    FilePath: fullFolderPath);
+                if (Interlocked.Read(ref sessionGeneration) == startGeneration)
+                {
+                    RecordDiagnostic(cancelDiag);
+                }
+                return AssetOperationResult<int>.Canceled(new[] { cancelDiag }, value: 0);
+            }
+
+            var files = ImportHelper.GetFilesSafe(fullFolderPath, "*.*", true);
+            var toReadFile = ProcessingSplitFiles(files);
+            return await LoadWithResultCoreAsync(
+                toReadFile,
+                highPriority: false,
+                allowAutoDependencies: false,
+                allowExternalCascadeGuard: false,
+                serializedFilesOnly: false,
+                skipDecompressionCache: false,
+                explicitInput: null,
+                trackExplicitUnsupportedFiles: false,
+                allowCompanionResourceFiles: true,
+                explicitInputPaths: null,
+                startGeneration: startGeneration,
+                cancellationToken: cancellationToken);
+        }
+
+        private async System.Threading.Tasks.Task YieldForUserInteractionIfNeededAsync(bool highPriority = false, CancellationToken cancellationToken = default)
         {
             if (!LazyLoading || highPriority)
             {
@@ -473,9 +1027,9 @@ namespace AssetStudio
                 return;
             }
 
-            while (!ShouldStopLoading && shouldYield())
+            while (!ShouldStopLoading && !cancellationToken.IsCancellationRequested && shouldYield())
             {
-                await System.Threading.Tasks.Task.Delay(40);
+                await System.Threading.Tasks.Task.Delay(40, cancellationToken);
             }
         }
 
@@ -486,19 +1040,34 @@ namespace AssetStudio
             bool allowExternalCascadeGuard = false,
             bool serializedFilesOnly = false,
             bool skipDecompressionCache = false,
-            string? explicitInput = null)
+            string? explicitInput = null,
+            CancellationToken cancellationToken = default,
+            long? startGeneration = null)
         {
+            long generation = startGeneration ?? SessionGeneration;
             LastSkippedExternalDependencyCount = 0;
+            LoadContext? contextRef = null;
             var context = new LoadContext(
                 files.Length,
                 isolateStreams: false,
                 allowExternalCascadeGuard: allowExternalCascadeGuard,
                 serializedFilesOnly: serializedFilesOnly,
-                skipDecompressionCache: skipDecompressionCache)
+                skipDecompressionCache: skipDecompressionCache,
+                limits: ReaderLimits,
+                cancellationToken: cancellationToken,
+                sessionGeneration: generation,
+                onDiagnostic: d =>
+                {
+                    if (contextRef != null)
+                    {
+                        RecordDiagnosticIfCurrent(contextRef, d);
+                    }
+                })
             {
                 ReportFailures = ReportInputFailures,
                 ExplicitInput = explicitInput == null ? null : Path.GetFullPath(explicitInput)
             };
+            contextRef = context;
 
             foreach (var file in files)
             {
@@ -515,25 +1084,246 @@ namespace AssetStudio
                 ? GetConfiguredThreadCountOrDefault("ASSETSTUDIO_LAZY_LOAD_THREADS", DefaultLazyLoadThreadCount)
                 : GetConfiguredThreadCount("ASSETSTUDIO_LOAD_THREADS", DefaultLoadThreadRatio);
 
-            await DrainLoadQueueAsync(context, highPriority, configuredThreadCount, () => System.Threading.Interlocked.Increment(ref completedCount));
-
-            if (allowAutoDependencies && AutoLoadCatalogDependencies && !LazyLoading && !ShouldStopLoading)
+            try
             {
-                await ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, configuredThreadCount, () => System.Threading.Interlocked.Increment(ref completedCount));
+                await DrainLoadQueueAsync(context, highPriority, configuredThreadCount, () => Interlocked.Increment(ref completedCount));
+
+                if (IsCanceledOrSuperseded(context))
+                {
+                    RollbackContext(context);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        var cancelDiag = new AssetDiagnostic(
+                            AssetDiagnosticCode.OperationCanceled,
+                            AssetOperationStage.Read,
+                            AssetDiagnosticSeverity.Info,
+                            "Load operation was canceled.");
+                        context.AddDiagnostic(cancelDiag);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    return;
+                }
+
+                if (allowAutoDependencies && AutoLoadCatalogDependencies && !LazyLoading && !ShouldStopLoading)
+                {
+                    await ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, configuredThreadCount, () => Interlocked.Increment(ref completedCount));
+                }
+
+                if (IsCanceledOrSuperseded(context))
+                {
+                    RollbackContext(context);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        var cancelDiag = new AssetDiagnostic(
+                            AssetDiagnosticCode.OperationCanceled,
+                            AssetOperationStage.Read,
+                            AssetDiagnosticSeverity.Info,
+                            "Load operation was canceled.");
+                        context.AddDiagnostic(cancelDiag);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    return;
+                }
+
+                if (context.FirstLoadError is { } error) throw error;
+                LastSkippedExternalDependencyCount = context.SkippedExternalFiles.Count;
+                if (LastSkippedExternalDependencyCount > 0)
+                {
+                    Logger.Info($"Skipped {LastSkippedExternalDependencyCount} external .assets dependency file(s) due to cascade settings.");
+                }
+
+                await ReadAssetsAsync(highPriority, context);
+
+                if (IsCanceledOrSuperseded(context))
+                {
+                    RollbackContext(context);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        var cancelDiag = new AssetDiagnostic(
+                            AssetDiagnosticCode.OperationCanceled,
+                            AssetOperationStage.Decoding,
+                            AssetDiagnosticSeverity.Info,
+                            "Asset reading was canceled.");
+                        context.AddDiagnostic(cancelDiag);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    return;
+                }
+
+                if (!LazyLoading)
+                {
+                    ProcessAssets(context);
+                }
+
+                if (IsCanceledOrSuperseded(context))
+                {
+                    RollbackContext(context);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        var cancelDiag = new AssetDiagnostic(
+                            AssetDiagnosticCode.OperationCanceled,
+                            AssetOperationStage.ReferenceResolution,
+                            AssetDiagnosticSeverity.Info,
+                            "Asset processing was canceled.");
+                        context.AddDiagnostic(cancelDiag);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                RollbackContext(context);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    if (!context.Diagnostics.Any(static d => d.Code == AssetDiagnosticCode.OperationCanceled))
+                    {
+                        context.AddDiagnostic(new AssetDiagnostic(
+                            AssetDiagnosticCode.OperationCanceled,
+                            AssetOperationStage.Read,
+                            AssetDiagnosticSeverity.Info,
+                            "Load operation was canceled."));
+                    }
+                    throw;
+                }
+            }
+        }
+
+        private async System.Threading.Tasks.Task<AssetOperationResult<int>> LoadWithResultCoreAsync(
+            string[] files,
+            bool highPriority,
+            bool allowAutoDependencies,
+            bool allowExternalCascadeGuard,
+            bool serializedFilesOnly,
+            bool skipDecompressionCache,
+            string? explicitInput,
+            bool trackExplicitUnsupportedFiles,
+            bool allowCompanionResourceFiles,
+            HashSet<string>? explicitInputPaths,
+            long startGeneration,
+            CancellationToken cancellationToken)
+        {
+            LastSkippedExternalDependencyCount = 0;
+            LoadContext? contextRef = null;
+            var context = new LoadContext(
+                files.Length,
+                isolateStreams: false,
+                allowExternalCascadeGuard: allowExternalCascadeGuard,
+                serializedFilesOnly: serializedFilesOnly,
+                skipDecompressionCache: skipDecompressionCache,
+                limits: ReaderLimits,
+                cancellationToken: cancellationToken,
+                sessionGeneration: startGeneration,
+                trackExplicitUnsupportedFiles: trackExplicitUnsupportedFiles,
+                allowCompanionResourceFiles: allowCompanionResourceFiles,
+                explicitInputPaths: explicitInputPaths,
+                onDiagnostic: d =>
+                {
+                    if (contextRef != null)
+                    {
+                        RecordDiagnosticIfCurrent(contextRef, d);
+                    }
+                })
+            {
+                ReportFailures = false,
+                ExplicitInput = explicitInput == null ? null : Path.GetFullPath(explicitInput)
+            };
+            contextRef = context;
+
+            foreach (var file in files)
+            {
+                context.ImportFiles.Add(file);
+                context.ImportFilesHash.TryAdd(Path.GetFileName(file), 0);
+                context.ImportFilesHash.TryAdd(Path.GetFullPath(file), 0);
+                context.Queue.Enqueue(file);
             }
 
-            if (context.FirstLoadError is { } error) throw error;
-            LastSkippedExternalDependencyCount = context.SkippedExternalFiles.Count;
-            if (LastSkippedExternalDependencyCount > 0)
+            Progress.Reset();
+
+            int completedCount = 0;
+            int configuredThreadCount = LazyLoading
+                ? GetConfiguredThreadCountOrDefault("ASSETSTUDIO_LAZY_LOAD_THREADS", DefaultLazyLoadThreadCount)
+                : GetConfiguredThreadCount("ASSETSTUDIO_LOAD_THREADS", DefaultLoadThreadRatio);
+
+            try
             {
-                Logger.Info($"Skipped {LastSkippedExternalDependencyCount} external .assets dependency file(s) due to cascade settings.");
+                await DrainLoadQueueAsync(context, highPriority, configuredThreadCount, () => Interlocked.Increment(ref completedCount));
+                if (IsCanceledOrSuperseded(context))
+                {
+                    return BuildCanceledResultAndRollback(context, AssetOperationStage.Read);
+                }
+
+                if (allowAutoDependencies && AutoLoadCatalogDependencies && !LazyLoading && !ShouldStopLoading)
+                {
+                    await ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, configuredThreadCount, () => Interlocked.Increment(ref completedCount));
+                }
+                if (IsCanceledOrSuperseded(context))
+                {
+                    return BuildCanceledResultAndRollback(context, AssetOperationStage.Read);
+                }
+
+                LastSkippedExternalDependencyCount = context.SkippedExternalFiles.Count;
+                if (LastSkippedExternalDependencyCount > 0)
+                {
+                    Logger.Info($"Skipped {LastSkippedExternalDependencyCount} external .assets dependency file(s) due to cascade settings.");
+                }
+
+                await ReadAssetsAsync(highPriority, context);
+                if (IsCanceledOrSuperseded(context))
+                {
+                    return BuildCanceledResultAndRollback(context, AssetOperationStage.Decoding);
+                }
+
+                if (!LazyLoading)
+                {
+                    ProcessAssets(context);
+                }
+                if (IsCanceledOrSuperseded(context))
+                {
+                    return BuildCanceledResultAndRollback(context, AssetOperationStage.ReferenceResolution);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return BuildCanceledResultAndRollback(context, AssetOperationStage.Read);
             }
 
-            await ReadAssetsAsync(highPriority, context);
-            if (!LazyLoading)
+            var diags = context.Diagnostics.ToArray();
+            int loadedCount = context.LoadedAssetsFiles.Count + Volatile.Read(ref context.LoadedTypeTreeArchivesCount);
+            var errorDiags = diags.Where(static d => d.Severity == AssetDiagnosticSeverity.Error).ToArray();
+
+            if (errorDiags.Length == 0)
             {
-                ProcessAssets();
+                return AssetOperationResult<int>.Succeeded(loadedCount, diags);
             }
+
+            if (loadedCount > 0)
+            {
+                return AssetOperationResult<int>.Partial(loadedCount, diags);
+            }
+
+            if (errorDiags.All(static d => d.Code == AssetDiagnosticCode.FormatUnsupported || d.Code == AssetDiagnosticCode.VersionIncompatible))
+            {
+                return AssetOperationResult<int>.UnsupportedFormat(diags, value: 0);
+            }
+
+            return AssetOperationResult<int>.Failed(diags, value: 0);
+        }
+
+        private AssetOperationResult<int> BuildCanceledResultAndRollback(LoadContext context, AssetOperationStage stage)
+        {
+            RollbackContext(context);
+            if (!context.Diagnostics.Any(static d => d.Code == AssetDiagnosticCode.OperationCanceled))
+            {
+                var reason = IsGenerationStale(context)
+                    ? "Load operation was superseded by a newer session."
+                    : "Load operation was canceled.";
+                context.AddDiagnostic(new AssetDiagnostic(
+                    AssetDiagnosticCode.OperationCanceled,
+                    stage,
+                    AssetDiagnosticSeverity.Info,
+                    reason));
+            }
+            return AssetOperationResult<int>.Canceled(context.Diagnostics.ToArray(), value: 0);
         }
 
         private async System.Threading.Tasks.Task DrainLoadQueueAsync(
@@ -562,9 +1352,9 @@ namespace AssetStudio
                     {
                         while (true)
                         {
-                            await YieldForUserInteractionIfNeededAsync(highPriority);
+                            await YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
 
-                            if (ShouldStopLoading)
+                            if (ShouldStopLoading || IsCanceledOrSuperseded(context))
                             {
                                 break;
                             }
@@ -573,14 +1363,14 @@ namespace AssetStudio
                             {
                                 ThrowIfMemoryPressureTooHigh("loading files");
 
-                                if (ShouldStopLoading)
+                                if (ShouldStopLoading || IsCanceledOrSuperseded(context))
                                 {
                                     break;
                                 }
 
                                 if (!isWorkerActive)
                                 {
-                                    System.Threading.Interlocked.Increment(ref activeWorkers);
+                                    Interlocked.Increment(ref activeWorkers);
                                     isWorkerActive = true;
                                 }
 
@@ -588,11 +1378,12 @@ namespace AssetStudio
                                 {
                                     if (lazyLoadGateForOperation != null)
                                     {
-                                        await lazyLoadGateForOperation.WaitAsync();
+                                        await lazyLoadGateForOperation.WaitAsync(context.CancellationToken);
                                     }
 
                                     try
                                     {
+                                        ThrowIfCanceledOrSuperseded(context);
                                         LoadFile(file, context);
                                     }
                                     finally
@@ -600,12 +1391,16 @@ namespace AssetStudio
                                         lazyLoadGateForOperation?.Release();
                                     }
                                 }
+                                catch (OperationCanceledException)
+                                {
+                                    break;
+                                }
                                 catch (Exception ex)
                                 {
-                                    context.ReportLoadError($"Error loading file {file}", ex);
+                                    context.ReportLoadError($"Error loading file {file}", ex, filePath: file, defaultStage: AssetOperationStage.Read);
                                 }
                                 var completed = incrementCompletedCount();
-                                Progress.Report(completed, System.Threading.Volatile.Read(ref context.TotalCount));
+                                Progress.Report(completed, Volatile.Read(ref context.TotalCount));
                             }
                             else
                             {
@@ -613,24 +1408,31 @@ namespace AssetStudio
                                 if (isWorkerActive)
                                 {
                                     isWorkerActive = false;
-                                    if (System.Threading.Interlocked.Decrement(ref activeWorkers) == 0 && context.Queue.IsEmpty)
+                                    if (Interlocked.Decrement(ref activeWorkers) == 0 && context.Queue.IsEmpty)
                                     {
                                         context.SignalQueueChanged();
                                         break;
                                     }
                                 }
-                                else if (System.Threading.Volatile.Read(ref activeWorkers) == 0 && context.Queue.IsEmpty)
+                                else if (Volatile.Read(ref activeWorkers) == 0 && context.Queue.IsEmpty)
                                 {
                                     context.SignalQueueChanged();
                                     break;
                                 }
 
-                                if (!context.Queue.IsEmpty || ShouldStopLoading)
+                                if (!context.Queue.IsEmpty || ShouldStopLoading || IsCanceledOrSuperseded(context))
                                 {
                                     continue;
                                 }
 
-                                await waitTask;
+                                try
+                                {
+                                    await waitTask.WaitAsync(context.CancellationToken);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -675,7 +1477,7 @@ namespace AssetStudio
             int totalAutoLoaded = 0;
             const int maxWaves = 4;
 
-            for (int wave = 0; wave < maxWaves && totalAutoLoaded < maxDeps && !ShouldStopLoading; wave++)
+            for (int wave = 0; wave < maxWaves && totalAutoLoaded < maxDeps && !ShouldStopLoading && !IsCanceledOrSuperseded(context); wave++)
             {
                 int remainingBudget = maxDeps - totalAutoLoaded;
                 HashSet<string> loadedFileNames;
@@ -751,51 +1553,240 @@ namespace AssetStudio
 
         private void LoadFile(string fullName, LoadContext context)
         {
+            ThrowIfCanceledOrSuperseded(context);
             var reader = new FileReader(fullName);
-            LoadFile(reader, context);
+            LoadFile(reader, context, containerDepth: 0);
         }
 
         internal void LoadScriptingInput(FileReader reader)
         {
-            var context = new LoadContext(1, skipDecompressionCache: true) { StrictInput = true };
+            var context = new LoadContext(
+                1,
+                skipDecompressionCache: true,
+                limits: ReaderLimits,
+                sessionGeneration: SessionGeneration)
+            {
+                StrictInput = true
+            };
             if (reader.FileType != FileType.AssetsFile && reader.FileType != FileType.BundleFile)
             {
                 reader.Dispose();
                 throw new NotSupportedException("Expected a serialized Unity file or bundle.");
             }
-            LoadFile(reader, context);
-            ResolveExternalTypeTrees(context.LoadedAssetsFiles);
+            LoadFile(reader, context, containerDepth: 0);
+            ResolveExternalTypeTrees(context.LoadedAssetsFiles, context);
             if (assetsFileList.Count == 0)
                 throw new InvalidDataException("The input contains no serialized asset files.");
         }
 
-        private void LoadFile(FileReader reader, LoadContext context)
+        private static void EnsureContainerNestingDepth(int containerDepth, string sourcePath, LoadContext context)
         {
+            if (containerDepth > context.Limits.MaxContainerNestingDepth)
+            {
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.NestingDepthExceeded,
+                    AssetOperationStage.Read,
+                    $"Container nesting depth {containerDepth} exceeds configured limit ({context.Limits.MaxContainerNestingDepth}) while opening '{sourcePath}'.",
+                    sourcePath);
+            }
+        }
+
+        private FileReader DecompressContainerStreamWithLimits(FileReader reader, bool isBrotli, LoadContext context, int nextContainerDepth)
+        {
+            using (reader)
+            {
+                EnsureContainerNestingDepth(nextContainerDepth, reader.FullPath, context);
+                ThrowIfCanceledOrSuperseded(context);
+                Stream decompressor = isBrotli
+                    ? new BrotliStream(reader.BaseStream, CompressionMode.Decompress)
+                    : new GZipStream(reader.BaseStream, CompressionMode.Decompress);
+                using (decompressor)
+                {
+                    var stream = CopyContainerEntryWithLimits(
+                        decompressor,
+                        reader.FullPath,
+                        isBrotli ? "brotli" : "gzip",
+                        reader.BaseStream.CanSeek ? reader.BaseStream.Length : 4096L,
+                        context,
+                        countTowardNestedVolume: true);
+                    try
+                    {
+                        return new FileReader(reader.FullPath, stream);
+                    }
+                    catch
+                    {
+                        stream.Dispose();
+                        throw;
+                    }
+                }
+            }
+        }
+
+        private Stream CopyContainerEntryWithLimits(
+            Stream source,
+            string sourcePath,
+            string kind,
+            long sizeHintBytes,
+            LoadContext context,
+            bool countTowardNestedVolume)
+        {
+            long remainingNestedBudget = countTowardNestedVolume
+                ? context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes
+                : long.MaxValue;
+            if (countTowardNestedVolume && remainingNestedBudget <= 0)
+            {
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.NestedVolumeExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Cumulative extracted volume from nested containers ({context.NestedExtractedBytes} bytes) exceeds configured limit ({context.Limits.MaxNestedContainerExtractedBytes} bytes) while reading '{sourcePath}'.",
+                    sourcePath);
+            }
+
+            long cappedHint = Math.Min(Math.Max(sizeHintBytes, 4096L), 16L * 1024 * 1024);
+            if (countTowardNestedVolume)
+            {
+                cappedHint = Math.Min(cappedHint, Math.Max(4096L, remainingNestedBudget));
+            }
+
+            Stream output = new MemoryStream((int)cappedHint);
+            var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(81920);
+            try
+            {
+                long totalWritten = 0;
+                int bytesRead;
+                while ((bytesRead = source.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    ThrowIfCanceledOrSuperseded(context);
+                    totalWritten += bytesRead;
+                    if (totalWritten > ImportHelper.MaxDecompressedSize)
+                    {
+                        throw AssetLimitViolation.Create(
+                            AssetDiagnosticCode.DecompressLimitExceeded,
+                            AssetOperationStage.Decompression,
+                            $"Decompressed {kind} stream '{Path.GetFileName(sourcePath)}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.",
+                            sourcePath);
+                    }
+                    if (countTowardNestedVolume)
+                    {
+                        context.AddNestedExtractedBytesOrThrow(bytesRead, sourcePath, AssetOperationStage.Decompression);
+                    }
+
+                    if (output is MemoryStream && BundleFile.ShouldUseTemporaryStream(totalWritten))
+                    {
+                        var tempStream = BundleFile.CreateTemporaryStream(sourcePath, kind);
+                        try
+                        {
+                            output.Position = 0;
+                            output.CopyTo(tempStream);
+                        }
+                        catch
+                        {
+                            tempStream.Dispose();
+                            throw;
+                        }
+                        output.Dispose();
+                        output = tempStream;
+                    }
+
+                    output.Write(buffer, 0, bytesRead);
+                }
+
+                output.Position = 0;
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        private void LoadFile(FileReader reader, LoadContext context, int containerDepth = 0)
+        {
+            if (IsCanceledOrSuperseded(context))
+            {
+                reader.Dispose();
+                ThrowIfCanceledOrSuperseded(context);
+            }
+
             switch (reader.FileType)
             {
                 case FileType.AssetsFile:
                     LoadAssetsFile(reader, context);
                     break;
                 case FileType.BundleFile:
-                    LoadBundleFile(reader, context);
+                    LoadBundleFile(reader, context, originalPath: null, containerDepth: containerDepth + 1);
                     break;
                 case FileType.WebFile:
-                    LoadWebFile(reader, context);
+                    LoadWebFile(reader, context, containerDepth: containerDepth + 1);
                     break;
                 case FileType.GZipFile:
-                    LoadFile(DecompressGZip(reader), context);
-                    break;
+                    {
+                        FileReader decompressed;
+                        try
+                        {
+                            decompressed = DecompressContainerStreamWithLimits(reader, isBrotli: false, context, containerDepth + 1);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            context.ReportLoadError($"Error while decompressing GZip stream {reader.FullPath}", ex, filePath: reader.FullPath, defaultStage: AssetOperationStage.Decompression);
+                            return;
+                        }
+                        LoadFile(decompressed, context, containerDepth + 1);
+                        break;
+                    }
                 case FileType.BrotliFile:
-                    LoadFile(DecompressBrotli(reader), context);
-                    break;
+                    {
+                        FileReader decompressed;
+                        try
+                        {
+                            decompressed = DecompressContainerStreamWithLimits(reader, isBrotli: true, context, containerDepth + 1);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            context.ReportLoadError($"Error while decompressing Brotli stream {reader.FullPath}", ex, filePath: reader.FullPath, defaultStage: AssetOperationStage.Decompression);
+                            return;
+                        }
+                        LoadFile(decompressed, context, containerDepth + 1);
+                        break;
+                    }
                 case FileType.ZipFile:
-                    LoadZipFile(reader, context);
+                    LoadZipFile(reader, context, containerDepth: containerDepth + 1);
                     break;
                 default:
-                    reader.Dispose();
-                    if (context.ReportFailures && reader.FullPath == context.ExplicitInput)
-                        throw new NotSupportedException($"Unrecognized Unity input '{reader.FullPath}'.");
-                    break;
+                    {
+                        var fullPath = reader.FullPath;
+                        var fileName = reader.FileName;
+                        reader.Dispose();
+                        if (context.ReportFailures && fullPath == context.ExplicitInput)
+                            throw new NotSupportedException($"Unrecognized Unity input '{fullPath}'.");
+                        if (context.TrackExplicitUnsupportedFiles
+                            && containerDepth == 0
+                            && (context.ExplicitInputPaths == null || context.ExplicitInputPaths.Contains(fullPath))
+                            && !(context.AllowCompanionResourceFiles && IsKnownResourceFileName(fileName)))
+                        {
+                            context.AddDiagnostic(new AssetDiagnostic(
+                                AssetDiagnosticCode.FormatUnsupported,
+                                AssetOperationStage.Read,
+                                AssetDiagnosticSeverity.Error,
+                                $"Unrecognized or unsupported Unity input format '{fileName}'.",
+                                FilePath: fullPath,
+                                ByteOffset: 0));
+                        }
+                        break;
+                    }
             }
         }
 
@@ -807,14 +1798,32 @@ namespace AssetStudio
             if (!alreadyLoaded)
             {
                 Logger.Info($"Loading {reader.FullPath}");
+                string? parsedVersion = null;
                 try
                 {
+                    ThrowIfCanceledOrSuperseded(context);
                     var assetsFile = new SerializedFile(reader, this, context.StrictInput);
+                    parsedVersion = assetsFile.unityVersion;
+                    if (assetsFile.m_Objects.Count > context.Limits.MaxObjectCount)
+                    {
+                        throw AssetLimitViolation.Create(
+                            AssetDiagnosticCode.LimitExceeded,
+                            AssetOperationStage.Read,
+                            $"SerializedFile '{assetsFile.fileName}' contains {assetsFile.m_Objects.Count} objects, exceeding configured MaxObjectCount ({context.Limits.MaxObjectCount}).",
+                            assetsFile.originalPath ?? assetsFile.fullName);
+                    }
                     if (!context.StrictInput)
                         CheckStrippedVersion(assetsFile);
-                    
+                    parsedVersion = assetsFile.unityVersion;
+
                     lock (loadLock)
                     {
+                        if (IsCanceledOrSuperseded(context))
+                        {
+                            assetsFile.Objects.Clear();
+                            assetsFile.ObjectsDic.Clear();
+                            throw new OperationCanceledException(context.CancellationToken);
+                        }
                         assetsFileList.Add(assetsFile);
                     }
                     context.LoadedAssetsFiles.Add(assetsFile);
@@ -823,6 +1832,11 @@ namespace AssetStudio
                     var readerDir = Path.GetDirectoryName(reader.FullPath);
                     foreach (var sharedFile in assetsFile.m_Externals)
                     {
+                        if (IsCanceledOrSuperseded(context))
+                        {
+                            break;
+                        }
+
                         var sharedFileName = sharedFile.fileName;
                         if (string.IsNullOrEmpty(sharedFileName)
                             || sharedFileName == "."
@@ -872,7 +1886,7 @@ namespace AssetStudio
                                     {
                                         context.ImportFiles.Add(sharedFilePath);
                                         context.Queue.Enqueue(sharedFilePath);
-                                        System.Threading.Interlocked.Increment(ref context.TotalCount);
+                                        Interlocked.Increment(ref context.TotalCount);
                                         context.SignalQueueChanged();
                                     }
                                 }
@@ -885,11 +1899,25 @@ namespace AssetStudio
                     }
                     eventHandle.Set();
                 }
-                catch (Exception e)
+                catch (OperationCanceledException)
                 {
                     assetsFileListHash.TryRemove(reader.FullPath, out _);
                     eventHandle.Set();
-                    context.ReportLoadError($"Error while reading assets file {reader.FullPath}", e);
+                    reader.Dispose();
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    long? byteOffset = TryGetReaderPosition(reader);
+                    assetsFileListHash.TryRemove(reader.FullPath, out _);
+                    eventHandle.Set();
+                    context.ReportLoadError(
+                        $"Error while reading assets file {reader.FullPath}",
+                        e,
+                        filePath: reader.FullPath,
+                        defaultStage: AssetOperationStage.Read,
+                        engineVersion: string.IsNullOrWhiteSpace(parsedVersion) ? null : parsedVersion,
+                        byteOffset: byteOffset);
                     reader.Dispose();
                     if (context.StrictInput) throw;
                 }
@@ -960,6 +1988,23 @@ namespace AssetStudio
             }
         }
 
+        private static long? TryGetReaderPosition(FileReader? reader)
+        {
+            if (reader == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return reader.BaseStream.CanSeek ? reader.Position : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private void LoadAssetsFromMemory(FileReader reader, LoadContext context, string? originalPath, string? unityVersion = null)
         {
             var eventHandle = GetAssetsFileLoadEvent(reader.FileName);
@@ -967,8 +2012,10 @@ namespace AssetStudio
 
             if (!alreadyLoaded)
             {
+                string? parsedVersion = unityVersion;
                 try
                 {
+                    ThrowIfCanceledOrSuperseded(context);
                     var assetsFile = new SerializedFile(reader, this, context.StrictInput);
                     if (!string.IsNullOrEmpty(originalPath))
                     {
@@ -979,11 +2026,27 @@ namespace AssetStudio
                     {
                         assetsFile.SetVersion(unityVersion);
                     }
+                    parsedVersion = string.IsNullOrWhiteSpace(assetsFile.unityVersion) ? unityVersion : assetsFile.unityVersion;
+                    if (assetsFile.m_Objects.Count > context.Limits.MaxObjectCount)
+                    {
+                        throw AssetLimitViolation.Create(
+                            AssetDiagnosticCode.LimitExceeded,
+                            AssetOperationStage.Read,
+                            $"SerializedFile '{assetsFile.fileName}' contains {assetsFile.m_Objects.Count} objects, exceeding configured MaxObjectCount ({context.Limits.MaxObjectCount}).",
+                            originalPath ?? reader.FullPath);
+                    }
                     if (!context.StrictInput)
                         CheckStrippedVersion(assetsFile);
-                    
+                    parsedVersion = assetsFile.unityVersion;
+
                     lock (loadLock)
                     {
+                        if (IsCanceledOrSuperseded(context))
+                        {
+                            assetsFile.Objects.Clear();
+                            assetsFile.ObjectsDic.Clear();
+                            throw new OperationCanceledException(context.CancellationToken);
+                        }
                         assetsFileList.Add(assetsFile);
                     }
                     context.LoadedAssetsFiles.Add(assetsFile);
@@ -991,11 +2054,25 @@ namespace AssetStudio
                     GetAssetsFileLoadEvent(assetsFile.fileName).Set();
                     eventHandle.Set();
                 }
-                catch (Exception e)
+                catch (OperationCanceledException)
                 {
                     assetsFileListHash.TryRemove(reader.FileName, out _);
                     eventHandle.Set();
-                    context.ReportLoadError($"Error while reading assets file {reader.FullPath} from {Path.GetFileName(originalPath)}", e);
+                    reader.Dispose();
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    long? byteOffset = TryGetReaderPosition(reader);
+                    assetsFileListHash.TryRemove(reader.FileName, out _);
+                    eventHandle.Set();
+                    context.ReportLoadError(
+                        $"Error while reading assets file {reader.FullPath} from {Path.GetFileName(originalPath)}",
+                        e,
+                        filePath: originalPath ?? reader.FullPath,
+                        defaultStage: AssetOperationStage.Read,
+                        engineVersion: string.IsNullOrWhiteSpace(parsedVersion) ? null : parsedVersion,
+                        byteOffset: byteOffset);
                     reader.Dispose();
                     if (context.StrictInput) throw;
                 }
@@ -1009,26 +2086,79 @@ namespace AssetStudio
             }
         }
 
-        private void LoadBundleFile(FileReader reader, LoadContext context, string? originalPath = null)
+        private void LoadBundleFile(FileReader reader, LoadContext context, string? originalPath = null, int containerDepth = 1)
         {
             Logger.Info("Loading " + reader.FullPath);
             BundleFile? bundleFile = null;
             int handedOffCount = 0;
+            bool blocksStreamHandedOff = false;
+            string effectivePath = originalPath ?? reader.FullPath;
             try
             {
+                EnsureContainerNestingDepth(containerDepth, effectivePath, context);
+                ThrowIfCanceledOrSuperseded(context);
+
                 bool skipDecompressionCache = context.SkipDecompressionCache || (LazyLoading && context.IsolateStreams);
                 bool serializedFilesOnly = context.SerializedFilesOnly || (LazyLoading && context.IsolateStreams);
-                bundleFile = new BundleFile(
-                    reader,
-                    decompressionCache: skipDecompressionCache ? null : DecompressionCache,
-                    allowParallelDecompression: true,
-                    lowMemoryThresholdOverride: null,
-                    serializedFilesOnly: serializedFilesOnly);
+
+                AssetReaderLimits bundleLimits = context.Limits;
+                bool tightenedForNestedVolume = false;
+                if (containerDepth > 1)
+                {
+                    long remainingNested = context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes;
+                    if (remainingNested <= 0)
+                    {
+                        throw AssetLimitViolation.Create(
+                            AssetDiagnosticCode.NestedVolumeExceeded,
+                            AssetOperationStage.Decompression,
+                            $"Cumulative extracted volume from nested containers ({context.NestedExtractedBytes} bytes) exceeds configured limit ({context.Limits.MaxNestedContainerExtractedBytes} bytes) while reading '{effectivePath}'.",
+                            effectivePath);
+                    }
+                    if (remainingNested < bundleLimits.MaxBundleTotalDecompressedBytes || remainingNested < bundleLimits.MaxBlockDecompressedBytes)
+                    {
+                        bundleLimits = bundleLimits.With(
+                            maxBlockDecompressedBytes: Math.Min(bundleLimits.MaxBlockDecompressedBytes, remainingNested),
+                            maxBundleTotalDecompressedBytes: Math.Min(bundleLimits.MaxBundleTotalDecompressedBytes, remainingNested));
+                        tightenedForNestedVolume = true;
+                    }
+                }
+
+                try
+                {
+                    bundleFile = new BundleFile(
+                        reader,
+                        decompressionCache: skipDecompressionCache ? null : DecompressionCache,
+                        allowParallelDecompression: true,
+                        lowMemoryThresholdOverride: null,
+                        serializedFilesOnly: serializedFilesOnly,
+                        lazyBlockDecompression: false,
+                        limits: bundleLimits);
+                }
+                catch (InvalidDataException limitEx) when (tightenedForNestedVolume
+                    && AssetLimitViolation.TryExtract(limitEx, out var code, out _, out _, out var offset)
+                    && code == AssetDiagnosticCode.DecompressLimitExceeded)
+                {
+                    throw AssetLimitViolation.Create(
+                        AssetDiagnosticCode.NestedVolumeExceeded,
+                        AssetOperationStage.Decompression,
+                        $"Nested bundle '{effectivePath}' decompressed volume exceeds configured nested container limit ({context.Limits.MaxNestedContainerExtractedBytes} bytes).",
+                        effectivePath,
+                        offset,
+                        limitEx);
+                }
+
+                if (containerDepth > 1 && bundleFile.TotalUncompressedBytes > 0)
+                {
+                    context.AddNestedExtractedBytesOrThrow(bundleFile.TotalUncompressedBytes, effectivePath, AssetOperationStage.Decompression);
+                }
+
                 if (TypeTreeStore.IsTypeTreeArchive(bundleFile))
                 {
                     int added = TypeTreeStore.AddArchive(bundleFile, reader.FileName);
                     handedOffCount = bundleFile.fileList.Length;
+                    blocksStreamHandedOff = true;
                     bundleFile.Dispose();
+                    Interlocked.Increment(ref context.LoadedTypeTreeArchivesCount);
                     Logger.Info($"Loaded {added} TypeTree(s) from TypeTree data archive {reader.FileName}");
                     return;
                 }
@@ -1037,15 +2167,26 @@ namespace AssetStudio
                     if (context.IsolateStreams)
                     {
                         context.BundleStreams.Add(bundleFile.BlocksStream);
+                        blocksStreamHandedOff = true;
                     }
                     else
                     {
-                        bundleStreams.Add(bundleFile.BlocksStream);
+                        lock (loadLock)
+                        {
+                            if (IsCanceledOrSuperseded(context))
+                            {
+                                throw new OperationCanceledException(context.CancellationToken);
+                            }
+                            context.TrackedBundleStreams.Add(bundleFile.BlocksStream);
+                            bundleStreams.Add(bundleFile.BlocksStream);
+                            blocksStreamHandedOff = true;
+                        }
                     }
                 }
                 var baseDir = Path.GetDirectoryName(reader.FullPath);
                 for (int i = 0; i < bundleFile.fileList.Length; i++)
                 {
+                    ThrowIfCanceledOrSuperseded(context);
                     var file = bundleFile.fileList[i];
                     if (serializedFilesOnly && IsKnownResourceFileName(file.fileName ?? file.path))
                     {
@@ -1069,7 +2210,19 @@ namespace AssetStudio
                     handedOffCount = i + 1;
                     if (subReader.FileType == FileType.AssetsFile)
                     {
-                        LoadAssetsFromMemory(subReader, context, originalPath ?? reader.FullPath, bundleFile.m_Header.unityRevision);
+                        LoadAssetsFromMemory(subReader, context, effectivePath, bundleFile.m_Header.unityRevision);
+                    }
+                    else if (!context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) == 0 && subReader.FileType == FileType.BundleFile)
+                    {
+                        LoadBundleFile(subReader, context, effectivePath, containerDepth + 1);
+                    }
+                    else if (!context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) == 0 && subReader.FileType == FileType.ZipFile)
+                    {
+                        LoadZipFile(subReader, context, containerDepth + 1);
+                    }
+                    else if (!context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) == 0 && subReader.FileType == FileType.WebFile)
+                    {
+                        LoadWebFile(subReader, context, containerDepth + 1);
                     }
                     else if ((context.StrictInput || context.ReportFailures) && (bundleFile.DirectoryNodes[i].flags & 4) != 0)
                     {
@@ -1082,27 +2235,36 @@ namespace AssetStudio
                     }
                     else
                     {
-                        RegisterResourceFileReader(subReader, context, file.fileName, file.path, subReader.FullPath); //TODO
+                        RegisterResourceFileReader(subReader, context, file.fileName, file.path, subReader.FullPath);
                     }
                 }
 
-                LoadFollowingBundleSegments(reader, bundleFile, context, originalPath ?? reader.FullPath);
+                LoadFollowingBundleSegments(reader, bundleFile, context, effectivePath, containerDepth);
+            }
+            catch (OperationCanceledException)
+            {
+                DisposeUnhandedBundleResources(bundleFile, handedOffCount, blocksStreamHandedOff);
+                throw;
             }
             catch (Exception e)
             {
-                if (bundleFile?.fileList != null)
-                {
-                    for (int i = handedOffCount; i < bundleFile.fileList.Length; i++)
-                    {
-                        bundleFile.fileList[i]?.stream?.Dispose();
-                    }
-                }
+                long? byteOffset = TryGetReaderPosition(reader);
+                DisposeUnhandedBundleResources(bundleFile, handedOffCount, blocksStreamHandedOff);
                 var str = $"Error while reading bundle file {reader.FullPath}";
                 if (originalPath != null)
                 {
                     str += $" from {Path.GetFileName(originalPath)}";
                 }
-                context.ReportLoadError(str, e);
+                var stage = e is NotSupportedException or EndOfStreamException
+                    ? AssetOperationStage.Read
+                    : (e is IOException || AssetLimitViolation.TryExtract(e, out _, out _, out _, out _) ? AssetOperationStage.Decompression : AssetOperationStage.Read);
+                context.ReportLoadError(
+                    str,
+                    e,
+                    filePath: effectivePath,
+                    defaultStage: stage,
+                    engineVersion: string.IsNullOrWhiteSpace(bundleFile?.m_Header?.unityRevision) ? null : bundleFile!.m_Header.unityRevision,
+                    byteOffset: byteOffset);
                 if (context.StrictInput) throw;
             }
             finally
@@ -1111,15 +2273,38 @@ namespace AssetStudio
             }
         }
 
+        private static void DisposeUnhandedBundleResources(BundleFile? bundleFile, int handedOffCount, bool blocksStreamHandedOff)
+        {
+            if (bundleFile == null)
+            {
+                return;
+            }
+
+            if (bundleFile.fileList != null)
+            {
+                for (int i = handedOffCount; i < bundleFile.fileList.Length; i++)
+                {
+                    try { bundleFile.fileList[i]?.stream?.Dispose(); } catch { }
+                }
+            }
+
+            if (!blocksStreamHandedOff && bundleFile.BlocksStream != null)
+            {
+                try { bundleFile.BlocksStream.Dispose(); } catch { }
+                bundleFile.BlocksStream = null;
+            }
+        }
+
         /// <summary>
-        /// Loads UnityFS bundles stored back to back in one file (BUNDLE-02). Each following bundle is read
+        /// Loads UnityFS bundles stored back to back in one file. Each following bundle is read
         /// through a window over the same file under a virtual name, so it never shares a decompression cache
         /// entry with the first bundle, while its assets keep the real file path so lazy mode can reopen them.
         /// </summary>
-        private void LoadFollowingBundleSegments(FileReader reader, BundleFile firstBundle, LoadContext context, string physicalPath)
+        private void LoadFollowingBundleSegments(FileReader reader, BundleFile firstBundle, LoadContext context, string physicalPath, int containerDepth)
         {
             foreach (var segment in BundleFile.FindFollowingSegments(reader.BaseStream, firstBundle))
             {
+                ThrowIfCanceledOrSuperseded(context);
                 Logger.Info($"Found additional bundle {segment.Index} at offset 0x{segment.Offset:X} ({segment.Size} bytes) in {reader.FileName}");
                 var segmentReader = BundleFile.OpenSegmentReader(reader, segment);
                 if (segmentReader.FileType != FileType.BundleFile)
@@ -1128,22 +2313,29 @@ namespace AssetStudio
                     return;
                 }
 
-                LoadBundleFile(segmentReader, context, physicalPath);
+                LoadBundleFile(segmentReader, context, physicalPath, containerDepth);
             }
         }
 
-        private void LoadWebFile(FileReader reader, LoadContext context)
+        private void LoadWebFile(FileReader reader, LoadContext context, int containerDepth = 1)
         {
             Logger.Info("Loading " + reader.FullPath);
             WebFile? webFile = null;
             int handedOffCount = 0;
             try
             {
+                EnsureContainerNestingDepth(containerDepth, reader.FullPath, context);
+                ThrowIfCanceledOrSuperseded(context);
                 webFile = new WebFile(reader);
                 var baseDir = Path.GetDirectoryName(reader.FullPath);
                 for (int i = 0; i < webFile.fileList.Length; i++)
                 {
+                    ThrowIfCanceledOrSuperseded(context);
                     var file = webFile.fileList[i];
+                    if (containerDepth > 1 && file.stream.CanSeek)
+                    {
+                        context.AddNestedExtractedBytesOrThrow(file.stream.Length, BuildSafeContainerPath(baseDir, file.path), AssetOperationStage.Read);
+                    }
                     var dummyPath = BuildSafeContainerPath(baseDir, file.path);
                     FileReader subReader;
                     try
@@ -1163,13 +2355,16 @@ namespace AssetStudio
                             LoadAssetsFromMemory(subReader, context, reader.FullPath);
                             break;
                         case FileType.BundleFile:
-                            LoadBundleFile(subReader, context, reader.FullPath);
+                            LoadBundleFile(subReader, context, reader.FullPath, containerDepth + 1);
                             break;
                         case FileType.WebFile:
-                            LoadWebFile(subReader, context);
+                            LoadWebFile(subReader, context, containerDepth + 1);
+                            break;
+                        case FileType.ZipFile:
+                            LoadZipFile(subReader, context, containerDepth + 1);
                             break;
                         case FileType.ResourceFile:
-                            RegisterResourceFileReader(subReader, context, file.fileName, file.path, subReader.FullPath); //TODO
+                            RegisterResourceFileReader(subReader, context, file.fileName, file.path, subReader.FullPath);
                             break;
                         default:
                             subReader.Dispose();
@@ -1177,7 +2372,7 @@ namespace AssetStudio
                     }
                 }
             }
-            catch (Exception e)
+            catch (OperationCanceledException)
             {
                 if (webFile?.fileList != null)
                 {
@@ -1186,7 +2381,19 @@ namespace AssetStudio
                         webFile.fileList[i]?.stream?.Dispose();
                     }
                 }
-                context.ReportLoadError($"Error while reading web file {reader.FullPath}", e);
+                throw;
+            }
+            catch (Exception e)
+            {
+                long? byteOffset = TryGetReaderPosition(reader);
+                if (webFile?.fileList != null)
+                {
+                    for (int i = handedOffCount; i < webFile.fileList.Length; i++)
+                    {
+                        webFile.fileList[i]?.stream?.Dispose();
+                    }
+                }
+                context.ReportLoadError($"Error while reading web file {reader.FullPath}", e, filePath: reader.FullPath, defaultStage: AssetOperationStage.Read, byteOffset: byteOffset);
             }
             finally
             {
@@ -1194,11 +2401,13 @@ namespace AssetStudio
             }
         }
 
-        private void LoadZipFile(FileReader reader, LoadContext context)
+        private void LoadZipFile(FileReader reader, LoadContext context, int containerDepth = 1)
         {
             Logger.Info("Loading " + reader.FileName);
             try
             {
+                EnsureContainerNestingDepth(containerDepth, reader.FullPath, context);
+                ThrowIfCanceledOrSuperseded(context);
                 var readerDir = Path.GetDirectoryName(reader.FullPath) ?? string.Empty;
                 var zipEntryBaseDir = Path.Combine(readerDir, reader.FileName);
                 using (ZipArchive archive = new ZipArchive(reader.BaseStream, ZipArchiveMode.Read))
@@ -1231,6 +2440,7 @@ namespace AssetStudio
                     // merge split files and load the result
                     foreach (string basePath in splitFiles)
                     {
+                        ThrowIfCanceledOrSuperseded(context);
                         Stream? splitStream = null;
                         try
                         {
@@ -1246,8 +2456,22 @@ namespace AssetStudio
                                 totalSize += entry.Length;
                                 if (totalSize > ImportHelper.MaxDecompressedSize)
                                 {
-                                    throw new InvalidDataException($"Zip split file '{basePath}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.");
+                                    throw AssetLimitViolation.Create(
+                                        AssetDiagnosticCode.DecompressLimitExceeded,
+                                        AssetOperationStage.Decompression,
+                                        $"Zip split file '{basePath}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.",
+                                        safeSplitPath);
                                 }
+                            }
+
+                            long remainingBudget = context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes;
+                            if (remainingBudget <= 0)
+                            {
+                                throw AssetLimitViolation.Create(
+                                    AssetDiagnosticCode.NestedVolumeExceeded,
+                                    AssetOperationStage.Decompression,
+                                    $"Cumulative extracted volume from nested containers ({context.NestedExtractedBytes} bytes) exceeds configured limit ({context.Limits.MaxNestedContainerExtractedBytes} bytes) while reading '{safeSplitPath}'.",
+                                    safeSplitPath);
                             }
 
                             if (BundleFile.ShouldUseTemporaryStream(totalSize))
@@ -1256,7 +2480,7 @@ namespace AssetStudio
                             }
                             else
                             {
-                                var initialCapacity = (int)Math.Min(Math.Max(totalSize, 0L), 16L * 1024 * 1024);
+                                var initialCapacity = (int)Math.Min(Math.Min(Math.Max(totalSize, 0L), 16L * 1024 * 1024), Math.Max(4096L, remainingBudget));
                                 splitStream = new MemoryStream(initialCapacity);
                             }
 
@@ -1276,11 +2500,17 @@ namespace AssetStudio
                                         int bytesRead;
                                         while ((bytesRead = entryStream.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
                                         {
+                                            ThrowIfCanceledOrSuperseded(context);
                                             totalWritten += bytesRead;
                                             if (totalWritten > ImportHelper.MaxDecompressedSize)
                                             {
-                                                throw new InvalidDataException($"Zip split file '{basePath}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.");
+                                                throw AssetLimitViolation.Create(
+                                                    AssetDiagnosticCode.DecompressLimitExceeded,
+                                                    AssetOperationStage.Decompression,
+                                                    $"Zip split file '{basePath}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.",
+                                                    safeSplitPath);
                                             }
+                                            context.AddNestedExtractedBytesOrThrow(bytesRead, safeSplitPath, AssetOperationStage.Decompression);
                                             if (splitStream is MemoryStream && BundleFile.ShouldUseTemporaryStream(totalWritten))
                                             {
                                                 var tempStream = BundleFile.CreateTemporaryStream(safeSplitPath, "split");
@@ -1309,16 +2539,30 @@ namespace AssetStudio
                             splitStream.Seek(0, SeekOrigin.Begin);
                             FileReader entryReader = new FileReader(safeSplitPath, splitStream);
                             splitStream = null; // ownership transferred to entryReader
-                            LoadFile(entryReader, context);
+                            LoadFile(entryReader, context, containerDepth);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            splitStream?.Dispose();
+                            throw;
+                        }
+                        catch (InvalidDataException limitEx) when (AssetLimitViolation.TryExtract(limitEx, out var limitCode, out var limitStage, out var limitPath, out _))
+                        {
+                            splitStream?.Dispose();
+                            context.ReportLoadError($"Error while reading zip split file {basePath}", limitEx, filePath: limitPath ?? reader.FullPath, defaultStage: limitStage);
+                            if (limitCode == AssetDiagnosticCode.NestedVolumeExceeded)
+                            {
+                                break;
+                            }
                         }
                         catch (Exception e)
                         {
                             splitStream?.Dispose();
-                            context.ReportLoadError($"Error while reading zip split file {basePath}", e);
+                            context.ReportLoadError($"Error while reading zip split file {basePath}", e, filePath: reader.FullPath, defaultStage: AssetOperationStage.Decompression);
                         }
                     }
 
-                    // Load the entries (BUNDLE-08). Android packages keep everything Unity reads under an "assets/"
+                    // Load archive entries. Android packages keep everything Unity reads under an "assets/"
                     // folder, so classes.dex, lib/*.so, res/ and META-INF/ are skipped instead of being decompressed
                     // and held as resources. Entries stored without compression (how Android builds keep bundles,
                     // serialized files and .resS) are read in place as a window over the package, with no copy.
@@ -1327,6 +2571,7 @@ namespace AssetStudio
                     var storedEntries = packagePath != null ? ZipStoredEntryIndex.TryCreate(reader.BaseStream) : null;
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
+                        ThrowIfCanceledOrSuperseded(context);
                         if (string.IsNullOrEmpty(entry.Name))
                         {
                             continue;
@@ -1336,20 +2581,20 @@ namespace AssetStudio
                             continue;
                         }
                         Stream? streamReader = null;
+                        string dummyPath = BuildSafeContainerPath(zipEntryBaseDir, entry.FullName);
                         try
                         {
-                            string dummyPath = BuildSafeContainerPath(zipEntryBaseDir, entry.FullName);
-
                             if (storedEntries != null
                                 && storedEntries.TryGetStoredData(entry.FullName, out var dataOffset, out var dataSize))
                             {
+                                context.AddNestedExtractedBytesOrThrow(dataSize, dummyPath, AssetOperationStage.Read);
                                 streamReader = new SubStream(packagePath!, dataOffset, dataSize);
                             }
                             else
                             {
                                 using (Stream entryStream = entry.Open())
                                 {
-                                    streamReader = ImportHelper.CopyDecompressedWithLimits(entryStream, dummyPath, "zipentry", Math.Max(0L, entry.Length));
+                                    streamReader = CopyContainerEntryWithLimits(entryStream, dummyPath, "zipentry", Math.Max(0L, entry.Length), context, countTowardNestedVolume: true);
                                 }
                             }
 
@@ -1362,20 +2607,39 @@ namespace AssetStudio
                             }
                             else
                             {
-                                LoadFile(entryReader, context);
+                                LoadFile(entryReader, context, containerDepth);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            streamReader?.Dispose();
+                            throw;
+                        }
+                        catch (InvalidDataException limitEx) when (AssetLimitViolation.TryExtract(limitEx, out var limitCode, out var limitStage, out var limitPath, out _))
+                        {
+                            streamReader?.Dispose();
+                            context.ReportLoadError($"Error while reading zip entry {entry.FullName}", limitEx, filePath: limitPath ?? dummyPath, defaultStage: limitStage);
+                            if (limitCode == AssetDiagnosticCode.NestedVolumeExceeded)
+                            {
+                                break;
                             }
                         }
                         catch (Exception e)
                         {
                             streamReader?.Dispose();
-                            context.ReportLoadError($"Error while reading zip entry {entry.FullName}", e);
+                            context.ReportLoadError($"Error while reading zip entry {entry.FullName}", e, filePath: dummyPath, defaultStage: AssetOperationStage.Decompression);
                         }
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception e)
             {
-                context.ReportLoadError($"Error while reading zip file {reader.FileName}", e);
+                long? byteOffset = TryGetReaderPosition(reader);
+                context.ReportLoadError($"Error while reading zip file {reader.FileName}", e, filePath: reader.FullPath, defaultStage: AssetOperationStage.Read, byteOffset: byteOffset);
             }
             finally
             {
@@ -2393,43 +3657,186 @@ namespace AssetStudio
         /// Other readers can still hold handles from the process-wide asset origin table.</param>
         public void Clear(bool resetSharedState)
         {
+            AdvanceSessionGeneration();
+
             if (resetSharedState)
             {
                 DisableMemoryPressureCheck = false;
                 ShouldStopLoading = false;
             }
-            LazyLoading = false;
-            ProjectRoot = null;
-            LruCache.Clear();
-            ProjectIndex.Clear();
-            foreach (var assetsFile in assetsFileList)
+
+            List<SerializedFile> filesToDispose;
+            List<ManualResetEventSlim> eventsToDispose;
+            List<Stream> streamsToDispose;
+
+            lock (loadLock)
+            {
+                LazyLoading = false;
+                ProjectRoot = null;
+                LruCache.Clear();
+                ProjectIndex.Clear();
+
+                filesToDispose = new List<SerializedFile>(assetsFileList);
+                assetsFileList.Clear();
+                assetsFileListHash.Clear();
+
+                eventsToDispose = new List<ManualResetEventSlim>(assetsFileLoadEvents.Values);
+                assetsFileLoadEvents.Clear();
+
+                DisposeResourceReaders();
+
+                streamsToDispose = new List<Stream>();
+                while (bundleStreams.TryTake(out var stream))
+                {
+                    if (stream != null)
+                    {
+                        streamsToDispose.Add(stream);
+                    }
+                }
+
+                InvalidateFileIndices();
+                inferredUnityVersion = "";
+                LastSkippedExternalDependencyCount = 0;
+            }
+
+            ClearDiagnostics();
+
+            foreach (var assetsFile in filesToDispose)
             {
                 assetsFile.Objects.Clear();
                 assetsFile.ObjectsDic.Clear();
-                assetsFile.reader?.Close();
+                try
+                {
+                    assetsFile.reader?.Close();
+                }
+                catch
+                {
+                }
             }
-            assetsFileList.Clear();
-            assetsFileListHash.Clear();
-            foreach (var eventHandle in assetsFileLoadEvents.Values)
+
+            foreach (var eventHandle in eventsToDispose)
             {
-                eventHandle.Dispose();
+                try
+                {
+                    eventHandle.Dispose();
+                }
+                catch
+                {
+                }
             }
-            assetsFileLoadEvents.Clear();
 
-            DisposeResourceReaders();
-
-            while (bundleStreams.TryTake(out var stream))
+            foreach (var stream in streamsToDispose)
             {
-                stream.Dispose();
+                try
+                {
+                    stream.Dispose();
+                }
+                catch
+                {
+                }
             }
 
-            InvalidateFileIndices();
-            inferredUnityVersion = "";
-            LastSkippedExternalDependencyCount = 0;
             if (resetSharedState)
             {
                 DecryptionHelper.ClearSessionCaches();
                 AssetHandle.ClearSourceHashCache();
+            }
+        }
+
+        private void RollbackContext(LoadContext context)
+        {
+            var readersToClose = new List<FileReader>();
+            var resourceReadersToClose = new HashSet<BinaryReader>(ReferenceEqualityComparer.Instance);
+            var eventsToDispose = new List<ManualResetEventSlim>();
+
+            lock (loadLock)
+            {
+                bool isCurrentSession = !IsGenerationStale(context);
+                foreach (var assetsFile in context.LoadedAssetsFiles)
+                {
+                    if (assetsFile == null)
+                    {
+                        continue;
+                    }
+
+                    bool removed = assetsFileList.Remove(assetsFile);
+                    if (removed || isCurrentSession)
+                    {
+                        ProjectIndex.Arena.DetachSourceFile(assetsFile);
+                        assetsFile.Objects.Clear();
+                        assetsFile.ObjectsDic.Clear();
+                        if (assetsFile.reader != null)
+                        {
+                            readersToClose.Add(assetsFile.reader);
+                        }
+
+                        if (isCurrentSession)
+                        {
+                            var loadKey = GetFileLoadKey(assetsFile);
+                            assetsFileListHash.TryRemove(loadKey, out _);
+                            assetsFileListHash.TryRemove(assetsFile.fullName, out _);
+                            assetsFileListHash.TryRemove(assetsFile.fileName, out _);
+                            if (assetsFileLoadEvents.TryRemove(loadKey, out var evt))
+                            {
+                                eventsToDispose.Add(evt);
+                            }
+                        }
+                    }
+                }
+
+                if (readersToClose.Count > 0 && isCurrentSession)
+                {
+                    InvalidateFileIndices();
+                }
+
+                while (context.TrackedResourceReaders.TryTake(out var trackedReader))
+                {
+                    if (trackedReader != null)
+                    {
+                        resourceReadersToClose.Add(trackedReader);
+                    }
+                }
+
+                if (resourceReadersToClose.Count > 0)
+                {
+                    foreach (var pair in resourceFileReaders.ToArray())
+                    {
+                        if (resourceReadersToClose.Contains(pair.Value))
+                        {
+                            ((ICollection<KeyValuePair<string, BinaryReader>>)resourceFileReaders).Remove(pair);
+                        }
+                    }
+                }
+            }
+
+            foreach (var reader in readersToClose)
+            {
+                try { reader.Close(); } catch { }
+            }
+
+            foreach (var resourceReader in resourceReadersToClose)
+            {
+                try { resourceReader.Close(); } catch { }
+            }
+
+            foreach (var evt in eventsToDispose)
+            {
+                try { evt.Dispose(); } catch { }
+            }
+
+            while (context.IsolatedResourceReaders.TryTake(out var isoReader))
+            {
+                try { isoReader?.Close(); } catch { }
+            }
+
+            while (context.TrackedBundleStreams.TryTake(out var stream))
+            {
+                try { stream?.Dispose(); } catch { }
+            }
+
+            while (context.BundleStreams.TryTake(out var stream))
+            {
+                try { stream?.Dispose(); } catch { }
             }
         }
 
@@ -2513,7 +3920,7 @@ namespace AssetStudio
 
             if (!LazyLoading)
             {
-                await LoadFilesAsync(highPriority, filePath);
+                await LoadFilesAsync(highPriority, new[] { filePath }, CancellationToken.None);
                 return;
             }
 
@@ -2545,7 +3952,11 @@ namespace AssetStudio
                 return;
             }
 
-            var context = new LoadContext(toReadFiles.Length, isolateStreams: true);
+            var context = new LoadContext(
+                toReadFiles.Length,
+                isolateStreams: true,
+                limits: ReaderLimits,
+                sessionGeneration: SessionGeneration);
             foreach (var file in toReadFiles)
             {
                 context.ImportFiles.Add(file);
@@ -3196,7 +4607,7 @@ namespace AssetStudio
 
         // Attaches extracted TypeTrees and external schemas to every loaded file (they can be loaded before
         // or after the bundles) and warns about the files being read that still miss ExtractTypeTree hashes.
-        private void ResolveExternalTypeTrees(IEnumerable<SerializedFile> filesBeingRead)
+        private void ResolveExternalTypeTrees(IEnumerable<SerializedFile> filesBeingRead, LoadContext? context = null)
         {
             SerializedFile[] loaded;
             lock (loadLock)
@@ -3215,7 +4626,23 @@ namespace AssetStudio
             {
                 if (file.ExternalTypeTreeCount > 0)
                 {
-                    Logger.Warning($"{file.fileName}: {file.ExternalTypeTreeCount} type(s) keep their TypeTree in a separate TypeTree data archive (Unity ExtractTypeTree build). Open that archive together with the bundles to read script fields.");
+                    var message = $"{file.fileName}: {file.ExternalTypeTreeCount} type(s) keep their TypeTree in a separate TypeTree data archive (Unity ExtractTypeTree build). Open that archive together with the bundles to read script fields.";
+                    Logger.Warning(message);
+                    var warning = new AssetDiagnostic(
+                        AssetDiagnosticCode.TypeTreeMissing,
+                        AssetOperationStage.Read,
+                        AssetDiagnosticSeverity.Warning,
+                        message,
+                        FilePath: file.originalPath ?? file.fullName,
+                        EngineVersion: string.IsNullOrWhiteSpace(file.unityVersion) ? null : file.unityVersion);
+                    if (context != null)
+                    {
+                        context.AddDiagnostic(warning);
+                    }
+                    else
+                    {
+                        RecordDiagnostic(warning);
+                    }
                 }
             }
         }
@@ -3244,7 +4671,7 @@ namespace AssetStudio
         {
             Logger.Info("Read assets...");
 
-            ResolveExternalTypeTrees(context.LoadedAssetsFiles);
+            ResolveExternalTypeTrees(context.LoadedAssetsFiles, context);
             var filesForRead = context.LoadedAssetsFiles.ToArray();
             var progressCount = filesForRead.Sum(x => x.m_Objects.Count);
             int progressValue = 0;
@@ -3259,21 +4686,29 @@ namespace AssetStudio
                 var maxDegreeOfParallelism = highPriority ? 1 : configuredReadThreads;
                 var lazyReadGateForOperation = highPriority ? null : GetLazyReadGate(configuredReadThreads);
                 var deferredExternalContainers = new ConcurrentBag<(SerializedFile File, AssetHandleOrigin Origin, List<(PPtr<Object> PPtr, string Container)> Containers)>();
-                using (var semaphore = new System.Threading.SemaphoreSlim(maxDegreeOfParallelism))
+                using (var semaphore = new SemaphoreSlim(maxDegreeOfParallelism))
                 {
                     var tasks = unprocessedFiles.Select(async assetsFile =>
                     {
-                        await semaphore.WaitAsync();
+                        if (IsCanceledOrSuperseded(context))
+                        {
+                            return;
+                        }
+                        await semaphore.WaitAsync(context.CancellationToken);
                         try
                         {
                             if (lazyReadGateForOperation != null)
                             {
-                                await lazyReadGateForOperation.WaitAsync();
+                                await lazyReadGateForOperation.WaitAsync(context.CancellationToken);
                             }
 
                             try
                             {
-                            await YieldForUserInteractionIfNeededAsync(highPriority);
+                            await YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
+                            if (IsCanceledOrSuperseded(context))
+                            {
+                                return;
+                            }
 
                             // Lookup cached handles using O(1) dictionary index
                             if (ProjectIndex.Arena.TryBindCachedSourceFile(assetsFile, attachSourceFile: true, IsSameAssetSource))
@@ -3289,22 +4724,22 @@ namespace AssetStudio
                                 for (int objectIndex = 0; objectIndex < assetsFile.m_Objects.Count; objectIndex++)
                                 {
                                     var objectInfo = assetsFile.m_Objects[objectIndex];
-                                    if ((System.Threading.Volatile.Read(ref progressValue) & 0x3f) == 0)
+                                    if ((Volatile.Read(ref progressValue) & 0x3f) == 0)
                                     {
-                                        await YieldForUserInteractionIfNeededAsync(highPriority);
+                                        await YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
                                     }
 
-                                    if (ShouldStopLoading)
+                                    if (ShouldStopLoading || IsCanceledOrSuperseded(context))
                                     {
                                         break;
                                     }
 
-                                    if ((System.Threading.Volatile.Read(ref progressValue) & 0xff) == 0)
+                                    if ((Volatile.Read(ref progressValue) & 0xff) == 0)
                                     {
                                         ThrowIfMemoryPressureTooHigh("reading assets (lazy)");
                                     }
 
-                                    if (ShouldStopLoading)
+                                    if (ShouldStopLoading || IsCanceledOrSuperseded(context))
                                     {
                                         break;
                                     }
@@ -3353,11 +4788,11 @@ namespace AssetStudio
 
                                     AddLazyIndexedRecord(fileOrigin, objectInfo, type, name, sourceFile: assetsFile);
 
-                                    var currentProgress = System.Threading.Interlocked.Increment(ref progressValue);
+                                    var currentProgress = Interlocked.Increment(ref progressValue);
                                     Progress.Report(currentProgress, progressCount);
                                 }
 
-                                if (localContainers != null && localContainers.Count > 0)
+                                if (!IsCanceledOrSuperseded(context) && localContainers != null && localContainers.Count > 0)
                                 {
                                     ApplyLazyContainersToProjectIndex(assetsFile, fileOrigin, localContainers);
                                     for (int c = 0; c < localContainers.Count; c++)
@@ -3384,7 +4819,7 @@ namespace AssetStudio
                     await System.Threading.Tasks.Task.WhenAll(tasks);
                 }
 
-                while (deferredExternalContainers.TryTake(out var deferred))
+                while (!IsCanceledOrSuperseded(context) && deferredExternalContainers.TryTake(out var deferred))
                 {
                     ApplyLazyContainersToProjectIndex(deferred.File, deferred.Origin, deferred.Containers);
                 }
@@ -3393,11 +4828,17 @@ namespace AssetStudio
 
             var parallelOptions = new System.Threading.Tasks.ParallelOptions
             {
-                MaxDegreeOfParallelism = GetConfiguredThreadCount("ASSETSTUDIO_READ_THREADS", DefaultReadThreadRatio)
+                MaxDegreeOfParallelism = GetConfiguredThreadCount("ASSETSTUDIO_READ_THREADS", DefaultReadThreadRatio),
+                CancellationToken = context.CancellationToken
             };
 
             foreach (var assetsFile in ClaimUnprocessedFiles(filesForRead))
             {
+                if (IsCanceledOrSuperseded(context))
+                {
+                    break;
+                }
+
                 var localObjects = new Object?[assetsFile.m_Objects.Count];
 
                 System.Threading.Tasks.Parallel.For(
@@ -3408,18 +4849,18 @@ namespace AssetStudio
                     (objectIndex, state, localReader) =>
                     {
                         var objectInfo = assetsFile.m_Objects[objectIndex];
-                        if (ShouldStopLoading)
+                        if (ShouldStopLoading || IsCanceledOrSuperseded(context))
                         {
                             state.Stop();
                             return localReader;
                         }
 
-                        if ((System.Threading.Volatile.Read(ref progressValue) & 0xff) == 0)
+                        if ((Volatile.Read(ref progressValue) & 0xff) == 0)
                         {
                             ThrowIfMemoryPressureTooHigh("reading assets");
                         }
 
-                        if (ShouldStopLoading)
+                        if (ShouldStopLoading || IsCanceledOrSuperseded(context))
                         {
                             state.Stop();
                             return localReader;
@@ -3433,9 +4874,18 @@ namespace AssetStudio
                         }
                         catch (Exception e)
                         {
-                            var errCount = System.Threading.Interlocked.Increment(ref errorCount);
+                            var errCount = Interlocked.Increment(ref errorCount);
                             if (errCount <= 100)
                             {
+                                context.AddDiagnostic(CreateDiagnosticFromException(
+                                    e,
+                                    filePath: assetsFile.originalPath ?? assetsFile.fullName,
+                                    defaultStage: AssetOperationStage.Decoding,
+                                    objectPathId: objectInfo.m_PathID,
+                                    assetType: objectReader.type,
+                                    engineVersion: string.IsNullOrWhiteSpace(assetsFile.unityVersion) ? null : assetsFile.unityVersion,
+                                    byteOffset: objectInfo.byteStart));
+
                                 var sb = new StringBuilder();
                                 sb.AppendLine("Unable to load object")
                                     .AppendLine($"Assets {assetsFile.fileName}")
@@ -3454,10 +4904,9 @@ namespace AssetStudio
 
                                 if (errCount <= 20)
                                 {
-                                    // TODO: REMOVE LATER - Hex dump for Unity 6 debugging only
                                     try
                                     {
-                                        objectReader.Reset(); // go back to start
+                                        objectReader.Reset();
                                         int bytesToRead = Math.Min((int)objectInfo.byteSize, 1024);
                                         var rawBytes = objectReader.ReadBytes(bytesToRead);
                                         var hexDump = BitConverter.ToString(rawBytes).Replace("-", " ");
@@ -3468,7 +4917,6 @@ namespace AssetStudio
                                     {
                                         sb.AppendLine($"Failed to dump bytes: {ex2.Message}");
                                     }
-                                    // END TODO: REMOVE LATER
                                 }
 
                                 sb.Append(e);
@@ -3480,13 +4928,18 @@ namespace AssetStudio
                             }
                         }
 
-                        var currentProgress = System.Threading.Interlocked.Increment(ref progressValue);
+                        var currentProgress = Interlocked.Increment(ref progressValue);
                         Progress.Report(currentProgress, progressCount);
 
                         return localReader;
                     },
                     localReader => localReader.Dispose()
                 );
+
+                if (IsCanceledOrSuperseded(context))
+                {
+                    break;
+                }
 
                 foreach (var obj in localObjects)
                 {
@@ -3761,20 +5214,36 @@ namespace AssetStudio
             return true;
         }
 
-        private void ProcessAssets()
+        private void ProcessAssets(LoadContext? context = null)
         {
             Logger.Info("Process Assets...");
 
+            SerializedFile[] snapshot;
+            lock (loadLock)
+            {
+                if (context != null && IsCanceledOrSuperseded(context))
+                {
+                    return;
+                }
+                snapshot = assetsFileList.ToArray();
+            }
+
             var processOptions = new System.Threading.Tasks.ParallelOptions
             {
-                MaxDegreeOfParallelism = GetConfiguredThreadCount("ASSETSTUDIO_PROCESS_THREADS", DefaultReadThreadRatio)
+                MaxDegreeOfParallelism = GetConfiguredThreadCount("ASSETSTUDIO_PROCESS_THREADS", DefaultReadThreadRatio),
+                CancellationToken = context?.CancellationToken ?? CancellationToken.None
             };
 
-            var spriteAtlasEntries = new List<KeyValuePair<KeyValuePair<Guid, long>, SpriteAtlas>>?[assetsFileList.Count];
+            var spriteAtlasEntries = new List<KeyValuePair<KeyValuePair<Guid, long>, SpriteAtlas>>?[snapshot.Length];
 
-            System.Threading.Tasks.Parallel.For(0, assetsFileList.Count, processOptions, fileIndex =>
+            System.Threading.Tasks.Parallel.For(0, snapshot.Length, processOptions, fileIndex =>
             {
-                var assetsFile = assetsFileList[fileIndex];
+                if (context != null && IsCanceledOrSuperseded(context))
+                {
+                    return;
+                }
+
+                var assetsFile = snapshot[fileIndex];
                 List<KeyValuePair<KeyValuePair<Guid, long>, SpriteAtlas>>? entries = null;
                 foreach (var obj in assetsFile.Objects)
                 {
@@ -3791,6 +5260,11 @@ namespace AssetStudio
                 spriteAtlasEntries[fileIndex] = entries;
             });
 
+            if (context != null && IsCanceledOrSuperseded(context))
+            {
+                return;
+            }
+
             var spriteAtlasCache = new Dictionary<KeyValuePair<Guid, long>, SpriteAtlas>();
             foreach (var entries in spriteAtlasEntries)
             {
@@ -3805,13 +5279,18 @@ namespace AssetStudio
                 }
             }
 
-            var gameObjects = assetsFileList
+            var gameObjects = snapshot
                 .SelectMany(assetsFile => assetsFile.Objects)
                 .OfType<GameObject>()
                 .ToArray();
 
             System.Threading.Tasks.Parallel.ForEach(gameObjects, processOptions, m_GameObject =>
             {
+                if (context != null && IsCanceledOrSuperseded(context))
+                {
+                    return;
+                }
+
                 foreach (var pptr in m_GameObject.m_Components)
                 {
                     if (pptr.TryGet(out var m_Component))
@@ -3841,8 +5320,13 @@ namespace AssetStudio
                 }
             });
 
-            foreach (var assetsFile in assetsFileList)
+            foreach (var assetsFile in snapshot)
             {
+                if (context != null && IsCanceledOrSuperseded(context))
+                {
+                    return;
+                }
+
                 foreach (var obj in assetsFile.Objects)
                 {
                     if (obj is SpriteAtlas m_SpriteAtlas)

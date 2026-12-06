@@ -92,6 +92,8 @@ namespace AssetStudio
         private readonly int? editSizeLimit;
         private readonly bool allowParallelDecompression;
         private readonly long? lowMemoryThresholdOverride;
+        private readonly AssetReaderLimits readerLimits;
+        private readonly bool hasExplicitLimits;
 
         public StreamFile[] fileList = Array.Empty<StreamFile>();
         public Stream? BlocksStream { get; set; }
@@ -101,16 +103,22 @@ namespace AssetStudio
         public bool UsedPartialDecompression { get; private set; }
         public bool UsedLazyBlockDecompression { get; private set; }
         public int DecompressedBlockCount { get; private set; }
+        internal long TotalUncompressedBytes { get; private set; }
         public EngineVariant EngineVariant { get; private set; } = EngineVariant.Unknown;
         public bool IsTuanjie => EngineVariant == EngineVariant.Tuanjie;
 
         public BundleFile(FileReader reader)
-            : this(reader, null, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false, lazyBlockDecompression: false)
+            : this(reader, null, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false, lazyBlockDecompression: false, editSizeLimit: null, limits: null)
+        {
+        }
+
+        public BundleFile(FileReader reader, AssetReaderLimits? limits)
+            : this(reader, null, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false, lazyBlockDecompression: false, editSizeLimit: null, limits: limits)
         {
         }
 
         public BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache)
-            : this(reader, decompressionCache, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false, lazyBlockDecompression: false)
+            : this(reader, decompressionCache, allowParallelDecompression: true, lowMemoryThresholdOverride: null, serializedFilesOnly: false, lazyBlockDecompression: false, editSizeLimit: null, limits: null)
         {
         }
 
@@ -121,21 +129,35 @@ namespace AssetStudio
             long? lowMemoryThresholdOverride = null,
             bool serializedFilesOnly = false,
             bool lazyBlockDecompression = false)
-            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, null)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: null)
+        {
+        }
+
+        public BundleFile(
+            FileReader reader,
+            DecompressedBundleCache? decompressionCache,
+            bool allowParallelDecompression,
+            long? lowMemoryThresholdOverride,
+            bool serializedFilesOnly,
+            bool lazyBlockDecompression,
+            AssetReaderLimits? limits)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits)
         {
         }
 
         internal BundleFile(FileReader reader, int editSizeLimit)
-            : this(reader, null, false, long.MaxValue, false, false, editSizeLimit)
+            : this(reader, null, false, long.MaxValue, false, false, editSizeLimit, limits: null)
         {
         }
 
         private BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache,
-            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit)
+            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit, AssetReaderLimits? limits)
         {
             this.editSizeLimit = editSizeLimit;
             this.allowParallelDecompression = allowParallelDecompression;
             this.lowMemoryThresholdOverride = lowMemoryThresholdOverride;
+            this.hasExplicitLimits = limits != null && !ReferenceEquals(limits, AssetReaderLimits.Default);
+            this.readerLimits = limits ?? AssetReaderLimits.Default;
             m_Header = new Header();
             m_Header.signature = reader.ReadStringToNull();
             m_Header.version = reader.ReadUInt32();
@@ -157,6 +179,7 @@ namespace AssetStudio
                             goto case "UnityFS";
                         }
                         ReadHeaderAndBlocksInfo(reader);
+                        ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
                         if (decompressionCache != null
                             && HasCompressedBlocks()
                             && !string.IsNullOrEmpty(reader.FullPath)
@@ -279,6 +302,7 @@ namespace AssetStudio
                                 ArchiveFlags.BlocksInfoAtTheEnd | ArchiveFlags.BlockInfoNeedPaddingAtStart)) != 0))
                             throw new NotSupportedException("Unsupported UnityFS flags, metadata size or multi-bundle input.");
                         ReadBlocksInfoAndDirectory(reader);
+                        ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: !editSizeLimit.HasValue && (serializedFilesOnly || lazyBlockDecompression));
                         if (editSizeLimit.HasValue)
                         {
                             long size = m_BlocksInfo.Sum(b => (long)b.uncompressedSize);
@@ -309,6 +333,15 @@ namespace AssetStudio
                         if (lazyBlockDecompression && !serializedFilesOnly && TryReadFilesLazyBlocks(reader))
                         {
                             break;
+                        }
+                        if (TotalUncompressedBytes > readerLimits.MaxBundleTotalDecompressedBytes)
+                        {
+                            throw AssetLimitViolation.Create(
+                                AssetDiagnosticCode.DecompressLimitExceeded,
+                                AssetOperationStage.Decompression,
+                                $"Bundle total uncompressed size {TotalUncompressedBytes} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.",
+                                reader.FullPath,
+                                reader.BaseStream.CanSeek ? reader.Position : null);
                         }
                         if (decompressionCache != null
                             && HasCompressedBlocks()
@@ -748,6 +781,7 @@ namespace AssetStudio
         private void ReadBlocksAndDirectory(EndianBinaryReader reader, Stream blocksStream)
         {
             var isCompressed = m_Header.signature == "UnityWeb";
+            long totalDecompressed = 0;
             foreach (var blockInfo in m_BlocksInfo)
             {
                 if (blockInfo.compressedSize > int.MaxValue)
@@ -770,7 +804,36 @@ namespace AssetStudio
                         {
                             using (var decompressStream = SevenZipHelper.StreamDecompress(memoryStream))
                             {
-                                decompressStream.CopyTo(blocksStream);
+                                var copyBuffer = ArrayPool<byte>.Shared.Rent(81920);
+                                try
+                                {
+                                    long blockWritten = 0;
+                                    int bytesRead;
+                                    while ((bytesRead = decompressStream.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
+                                    {
+                                        blockWritten += bytesRead;
+                                        totalDecompressed += bytesRead;
+                                        if (blockWritten > readerLimits.MaxBlockDecompressedBytes)
+                                        {
+                                            throw AssetLimitViolation.Create(
+                                                AssetDiagnosticCode.DecompressLimitExceeded,
+                                                AssetOperationStage.Decompression,
+                                                $"Legacy bundle decompressed block size {blockWritten} exceeds configured limit of {readerLimits.MaxBlockDecompressedBytes} bytes.");
+                                        }
+                                        if (totalDecompressed > readerLimits.MaxBundleTotalDecompressedBytes)
+                                        {
+                                            throw AssetLimitViolation.Create(
+                                                AssetDiagnosticCode.DecompressLimitExceeded,
+                                                AssetOperationStage.Decompression,
+                                                $"Legacy bundle total decompressed size {totalDecompressed} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.");
+                                        }
+                                        blocksStream.Write(copyBuffer, 0, bytesRead);
+                                    }
+                                }
+                                finally
+                                {
+                                    ArrayPool<byte>.Shared.Return(copyBuffer);
+                                }
                             }
                         }
                     }
@@ -781,6 +844,21 @@ namespace AssetStudio
                 }
                 else
                 {
+                    if (compressedSize > readerLimits.MaxBlockDecompressedBytes)
+                    {
+                        throw AssetLimitViolation.Create(
+                            AssetDiagnosticCode.DecompressLimitExceeded,
+                            AssetOperationStage.Decompression,
+                            $"Legacy bundle block size {compressedSize} exceeds configured limit of {readerLimits.MaxBlockDecompressedBytes} bytes.");
+                    }
+                    totalDecompressed += compressedSize;
+                    if (totalDecompressed > readerLimits.MaxBundleTotalDecompressedBytes)
+                    {
+                        throw AssetLimitViolation.Create(
+                            AssetDiagnosticCode.DecompressLimitExceeded,
+                            AssetOperationStage.Decompression,
+                            $"Legacy bundle total size {totalDecompressed} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.");
+                    }
                     var buffer = BigArrayPool<byte>.Shared.Rent(compressedSize);
                     try
                     {
@@ -793,6 +871,7 @@ namespace AssetStudio
                     }
                 }
             }
+            TotalUncompressedBytes = totalDecompressed;
             blocksStream.Position = 0;
             var blocksReader = new EndianBinaryReader(blocksStream);
             var nodesCount = blocksReader.ReadInt32();
@@ -920,9 +999,15 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid compressed blocks info size {m_Header.compressedBlocksInfoSize} (file length {reader.BaseStream.Length}).");
             }
-            if (m_Header.uncompressedBlocksInfoSize > MaxUncompressedBlocksInfoSize)
+            long maxBlocksInfoSize = Math.Min(MaxUncompressedBlocksInfoSize, readerLimits.MaxBlockDecompressedBytes);
+            if (m_Header.uncompressedBlocksInfoSize > maxBlocksInfoSize)
             {
-                throw new InvalidDataException($"Invalid uncompressed blocks info size {m_Header.uncompressedBlocksInfoSize} (exceeds safety limit of {MaxUncompressedBlocksInfoSize} bytes).");
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.DecompressLimitExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Invalid uncompressed blocks info size {m_Header.uncompressedBlocksInfoSize} (exceeds safety limit of {maxBlocksInfoSize} bytes).",
+                    (reader as FileReader)?.FullPath,
+                    reader.BaseStream.CanSeek ? reader.Position : null);
             }
             var compressedBlocksInfoSize = (int)m_Header.compressedBlocksInfoSize;
             if ((m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
@@ -985,7 +1070,7 @@ namespace AssetStudio
                             throw new IOException($"Unsupported compression type {compressionType}");
                         }
 
-                        ValidateZstdBlockBounds(blocksInfoBytes, blocksInfoBytes.Length, m_Header.uncompressedBlocksInfoSize);
+                        ValidateZstdBlockBounds(blocksInfoBytes, blocksInfoBytes.Length, m_Header.uncompressedBlocksInfoSize, readerLimits.MaxBlockDecompressedBytes);
                         var uncompressedBytes = new byte[uncompressedSize];
                         DecompressZstdExact(null, blocksInfoBytes, blocksInfoBytes.Length, uncompressedBytes, (int)uncompressedSize);
                         blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes);
@@ -1138,6 +1223,7 @@ namespace AssetStudio
             int blockCount = m_BlocksInfo.Length;
             var neededBlocks = new bool[blockCount];
             int neededBlockCount = 0;
+            long neededUncompressedBytes = 0;
 
             for (int n = 0; n < selectedNodes.Count; n++)
             {
@@ -1168,6 +1254,16 @@ namespace AssetStudio
                     {
                         neededBlocks[b] = true;
                         neededBlockCount++;
+                        neededUncompressedBytes += m_BlocksInfo[b].uncompressedSize;
+                        if (neededUncompressedBytes > readerLimits.MaxBundleTotalDecompressedBytes)
+                        {
+                            throw AssetLimitViolation.Create(
+                                AssetDiagnosticCode.DecompressLimitExceeded,
+                                AssetOperationStage.Decompression,
+                                $"Bundle partial decompressed size {neededUncompressedBytes} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.",
+                                (reader as FileReader)?.FullPath,
+                                reader.BaseStream.CanSeek ? reader.Position : null);
+                        }
                     }
                 }
             }
@@ -1551,6 +1647,56 @@ namespace AssetStudio
             return true;
         }
 
+        private void ValidateBundleDecompressionLimits(FileReader reader, bool allowDeferredTotalLimit)
+        {
+            long totalUncompressed = 0;
+            long? streamPos = reader.BaseStream.CanSeek ? reader.Position : null;
+            for (int i = 0; i < m_BlocksInfo.Length; i++)
+            {
+                var block = m_BlocksInfo[i];
+                var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+                bool isStandardCompression = compressionType == CompressionType.None
+                    || compressionType == CompressionType.Lzma
+                    || compressionType == CompressionType.Lz4
+                    || compressionType == CompressionType.Lz4HC;
+
+                if ((isStandardCompression || hasExplicitLimits || block.uncompressedSize <= int.MaxValue)
+                    && block.uncompressedSize > readerLimits.MaxBlockDecompressedBytes)
+                {
+                    throw AssetLimitViolation.Create(
+                        AssetDiagnosticCode.DecompressLimitExceeded,
+                        AssetOperationStage.Decompression,
+                        $"Bundle storage block {i} uncompressed size {block.uncompressedSize} exceeds configured limit of {readerLimits.MaxBlockDecompressedBytes} bytes.",
+                        reader.FullPath,
+                        streamPos);
+                }
+
+                if (totalUncompressed > long.MaxValue - block.uncompressedSize)
+                {
+                    throw AssetLimitViolation.Create(
+                        AssetDiagnosticCode.DecompressLimitExceeded,
+                        AssetOperationStage.Decompression,
+                        "Bundle total uncompressed size overflows 64-bit bounds.",
+                        reader.FullPath,
+                        streamPos);
+                }
+
+                totalUncompressed += block.uncompressedSize;
+            }
+
+            TotalUncompressedBytes = totalUncompressed;
+
+            if ((!allowDeferredTotalLimit || hasExplicitLimits) && totalUncompressed > readerLimits.MaxBundleTotalDecompressedBytes)
+            {
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.DecompressLimitExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Bundle total uncompressed size {totalUncompressed} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.",
+                    reader.FullPath,
+                    streamPos);
+            }
+        }
+
         private const uint MaxSingleZstdBlockBytes = 256u * 1024u * 1024u;
 
         internal static void ValidateLz4BlockBounds(uint compressedSize, uint uncompressedSize)
@@ -1571,12 +1717,16 @@ namespace AssetStudio
             }
         }
 
-        private static void ValidateZstdBlockBounds(byte[] compressedBuffer, int compressedSize, uint uncompressedSize)
+        private static void ValidateZstdBlockBounds(byte[] compressedBuffer, int compressedSize, uint uncompressedSize, long maxBlockBytes = MaxSingleZstdBlockBytes)
         {
-            if (uncompressedSize > MaxSingleZstdBlockBytes
+            long effectiveMax = Math.Min(maxBlockBytes, int.MaxValue);
+            if (uncompressedSize > effectiveMax
                 || (uncompressedSize > 16u * 1024u * 1024u && (long)uncompressedSize > (long)compressedSize * 1024L))
             {
-                throw new InvalidDataException($"Zstd block uncompressed size {uncompressedSize} exceeds safety limit for {compressedSize} compressed bytes.");
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.DecompressLimitExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Zstd block uncompressed size {uncompressedSize} exceeds safety limit ({effectiveMax} bytes) for {compressedSize} compressed bytes.");
             }
 
             if (TryReadZstdFrameContentSize(compressedBuffer.AsSpan(0, compressedSize), out ulong frameContentSize)
@@ -2123,7 +2273,7 @@ namespace AssetStudio
                                     throw new IOException($"Unsupported compression type {compressionType}");
                                 }
 
-                                ValidateZstdBlockBounds(compressedBuffer, compressedSize, blockInfo.uncompressedSize);
+                                ValidateZstdBlockBounds(compressedBuffer, compressedSize, blockInfo.uncompressedSize, readerLimits.MaxBlockDecompressedBytes);
 
                                 var uncompressedSize = (int)blockInfo.uncompressedSize;
                                 if (uncompressedBuffer == null || uncompressedBuffer.Length < uncompressedSize)
