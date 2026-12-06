@@ -168,6 +168,11 @@ namespace AssetStudio.Tests
         [InlineData("2019.4/StandaloneWindows64/hdr-terrain", null)]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("5.6/fixture/StandaloneWindows64/lzma/fixture", null)]
+        [InlineData("5.6/fixture/StandaloneWindows64/raw-notypetree/fixture", null)]
+        [InlineData("5.6/player-mono/sharedassets0.assets", null)]
+        [InlineData("5.6/StandaloneWindows64/sprites", null)]
         public void RealUnityFixture_EveryObjectReadsWithinItsSizeAndTypeTreesMatchExactly(string bundle, string? typeTreeArchive)
         {
             var bundlePath = UnityFixtureCorpus.File(bundle);

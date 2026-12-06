@@ -966,6 +966,11 @@ namespace AssetStudio.Indexing
             dropCmd.ExecuteNonQuery();
         }
 
+        internal static void CreateSchemaForRecovery(SqliteConnection conn, bool caseSensitivePaths)
+        {
+            CreateSchema(conn, caseSensitivePaths);
+        }
+
         private static void CreateSchema(SqliteConnection conn, bool caseSensitivePaths)
         {
             using (var cmd = conn.CreateCommand())

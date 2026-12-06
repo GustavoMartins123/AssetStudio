@@ -504,6 +504,117 @@ namespace AssetStudio
             }
         }
 
+        private static int ReadExact(Stream stream, Span<byte> destination)
+        {
+            int totalRead = 0;
+            while (totalRead < destination.Length)
+            {
+                int read = stream.Read(destination.Slice(totalRead));
+                if (read <= 0)
+                {
+                    break;
+                }
+                totalRead += read;
+            }
+            return totalRead;
+        }
+
+        public int ReadData(Span<byte> destination)
+        {
+            if (offset < 0 || size < 0 || size > int.MaxValue)
+            {
+                throw new InvalidDataException($"Invalid resource range (offset {offset}, size {size}) for {path}.");
+            }
+            if (size > destination.Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(destination), $"Destination buffer ({destination.Length} bytes) is smaller than resource size ({size} bytes).");
+            }
+
+            int toRead = (int)size;
+            if (toRead == 0)
+            {
+                return 0;
+            }
+
+            if (rawData != null)
+            {
+                if (toRead > rawData.Length)
+                {
+                    throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} (length {rawData.Length}).");
+                }
+                rawData.AsSpan(0, toRead).CopyTo(destination);
+                return toRead;
+            }
+
+            var targetSlice = destination.Slice(0, toRead);
+            var binaryReader = GetReader(out var shouldDispose);
+            try
+            {
+                int read;
+                if (shouldDispose)
+                {
+                    ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
+                    binaryReader.BaseStream.Position = offset;
+                    read = ReadExact(binaryReader.BaseStream, targetSlice);
+                }
+                else
+                {
+                    lock (SyncRoot)
+                    {
+                        ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
+                        binaryReader.BaseStream.Position = offset;
+                        read = ReadExact(binaryReader.BaseStream, targetSlice);
+                    }
+                }
+
+                if (read != toRead)
+                {
+                    throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} at offset {offset}. Read {read} bytes.");
+                }
+
+                if (EnableXorInversionHeuristic && ShouldApplyXorInversionHeuristic(targetSlice))
+                {
+                    ApplyXorInversionInPlace(targetSlice);
+                }
+
+                return toRead;
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    binaryReader.Dispose();
+                }
+            }
+        }
+
+        public PooledByteBuffer GetDataPooled(
+            MemoryBudgetTracker? memoryBudget = null,
+            MemoryBudgetCategory category = MemoryBudgetCategory.ReadBufferPool,
+            WorkPriority priority = WorkPriority.Batch,
+            CancellationToken cancellationToken = default)
+        {
+            if (offset < 0 || size < 0 || size > int.MaxValue)
+            {
+                throw new InvalidDataException($"Invalid resource range (offset {offset}, size {size}) for {path}.");
+            }
+
+            var buffer = PooledByteBuffer.Rent((int)size, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
+            try
+            {
+                if (size > 0)
+                {
+                    ReadData(buffer.Span);
+                }
+                return buffer;
+            }
+            catch
+            {
+                buffer.Dispose();
+                throw;
+            }
+        }
+
         public byte[] GetData()
         {
             if (offset < 0 || size < 0 || size > int.MaxValue)
@@ -741,8 +852,21 @@ namespace AssetStudio
 
         public void WriteData(string path)
         {
+            WriteData(path, memoryBudget: null);
+        }
+
+        public void WriteData(
+            string path,
+            MemoryBudgetTracker? memoryBudget,
+            WorkPriority priority = WorkPriority.Batch,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (rawData != null)
             {
+                using var ioSlot = memoryBudget != null
+                    ? memoryBudget.AcquireIoSlotAsync(priority, cancellationToken).AsTask().GetAwaiter().GetResult()
+                    : null;
                 using (var writer = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
                     writer.Write(rawData, 0, (int)size);
@@ -750,12 +874,38 @@ namespace AssetStudio
                 return;
             }
 
+            using var ioLease = memoryBudget != null
+                ? memoryBudget.AcquireIoSlotAsync(priority, cancellationToken).AsTask().GetAwaiter().GetResult()
+                : null;
             var binaryReader = GetReader(out var shouldDispose);
             try
             {
                 binaryReader.BaseStream.Position = offset;
                 using (var writer = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
+                    if (memoryBudget != null && size > 0)
+                    {
+                        int chunkSize = (int)Math.Min(Math.Min(size, 128L * 1024L), memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
+                        if (chunkSize > 0)
+                        {
+                            using var chunk = memoryBudget.RentBuffer(chunkSize, MemoryBudgetCategory.Export, priority, cancellationToken: cancellationToken);
+                            long remaining = size;
+                            while (remaining > 0)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                int toRead = (int)Math.Min(chunk.Length, remaining);
+                                int read = binaryReader.BaseStream.Read(chunk.Array, 0, toRead);
+                                if (read <= 0)
+                                {
+                                    break;
+                                }
+                                writer.Write(chunk.Array, 0, read);
+                                remaining -= read;
+                            }
+                            return;
+                        }
+                    }
+
                     binaryReader.BaseStream.CopyTo(writer, size);
                 }
             }

@@ -106,6 +106,7 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
@@ -146,6 +147,7 @@ namespace AssetStudio.Tests
         {
             var generationPaths = new[]
             {
+                ("5.6", "5.6/fixture/StandaloneWindows64/lz4/fixture"),
                 ("2017.4", "2017.4/fixture/StandaloneWindows64/lz4/fixture"),
                 ("2018.4", "2018.4/fixture/StandaloneWindows64/lz4/fixture"),
                 ("2019.4", "2019.4/fixture/StandaloneWindows64/lz4/fixture"),
@@ -191,6 +193,16 @@ namespace AssetStudio.Tests
                     Assert.True(doc.RootElement.GetProperty("hasDifferences").GetBoolean());
                     Assert.Equal(report.TypeDiffs.Count, doc.RootElement.GetProperty("typeDiffs").GetArrayLength());
                 }
+
+                // Concrete real schema evolution #0: 5.6 -> 2017.4 removed TextAsset.m_PathName and expanded GLTextureSettings wrap axes.
+                var diff56To2017 = TypeTreeSchemaDiff.Compare(filesByGen["5.6"], filesByGen["2017.4"]);
+                var textAssetDiff = diff56To2017.FindTypeDiff(ClassIDType.TextAsset);
+                Assert.NotNull(textAssetDiff);
+                Assert.Contains(textAssetDiff!.RemovedFields, f => f.Path == "Base.m_PathName");
+                var tex2dDiff56 = diff56To2017.FindTypeDiff(ClassIDType.Texture2D);
+                Assert.NotNull(tex2dDiff56);
+                Assert.Contains(tex2dDiff56!.RemovedFields, f => f.Path == "Base.m_TextureSettings.m_WrapMode");
+                Assert.Contains(tex2dDiff56.AddedFields, f => f.Path == "Base.m_TextureSettings.m_WrapU");
 
                 // Concrete real schema evolution #1: 2022.3 -> 6000.0 Texture2DArray added mipmap limit fields.
                 var diff2022To6000 = TypeTreeSchemaDiff.Compare(filesByGen["2022.3"], filesByGen["6000.0"]);

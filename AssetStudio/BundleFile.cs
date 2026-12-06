@@ -94,6 +94,7 @@ namespace AssetStudio
         private readonly long? lowMemoryThresholdOverride;
         private readonly AssetReaderLimits readerLimits;
         private readonly bool hasExplicitLimits;
+        private readonly MemoryBudgetTracker? memoryBudget;
 
         public StreamFile[] fileList = Array.Empty<StreamFile>();
         public Stream? BlocksStream { get; set; }
@@ -141,23 +142,37 @@ namespace AssetStudio
             bool serializedFilesOnly,
             bool lazyBlockDecompression,
             AssetReaderLimits? limits)
-            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits, memoryBudget: null)
+        {
+        }
+
+        public BundleFile(
+            FileReader reader,
+            DecompressedBundleCache? decompressionCache,
+            bool allowParallelDecompression,
+            long? lowMemoryThresholdOverride,
+            bool serializedFilesOnly,
+            bool lazyBlockDecompression,
+            AssetReaderLimits? limits,
+            MemoryBudgetTracker? memoryBudget)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits, memoryBudget: memoryBudget)
         {
         }
 
         internal BundleFile(FileReader reader, int editSizeLimit)
-            : this(reader, null, false, long.MaxValue, false, false, editSizeLimit, limits: null)
+            : this(reader, null, false, long.MaxValue, false, false, editSizeLimit, limits: null, memoryBudget: null)
         {
         }
 
         private BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache,
-            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit, AssetReaderLimits? limits)
+            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit, AssetReaderLimits? limits, MemoryBudgetTracker? memoryBudget = null)
         {
             this.editSizeLimit = editSizeLimit;
             this.allowParallelDecompression = allowParallelDecompression;
             this.lowMemoryThresholdOverride = lowMemoryThresholdOverride;
             this.hasExplicitLimits = limits != null && !ReferenceEquals(limits, AssetReaderLimits.Default);
             this.readerLimits = limits ?? AssetReaderLimits.Default;
+            this.memoryBudget = memoryBudget;
             m_Header = new Header();
             m_Header.signature = reader.ReadStringToNull();
             m_Header.version = reader.ReadUInt32();
@@ -590,7 +605,8 @@ namespace AssetStudio
             }
 
             Stream blocksStream;
-            if (ShouldUseTemporaryStream(uncompressedSizeSum, lowMemoryThresholdOverride))
+            if (ShouldUseTemporaryStream(uncompressedSizeSum, lowMemoryThresholdOverride)
+                || (memoryBudget != null && uncompressedSizeSum > memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)))
             {
                 /*var memoryMappedFile = MemoryMappedFile.CreateNew(null, uncompressedSizeSum);
                 assetsDataStream = memoryMappedFile.CreateViewStream();*/
@@ -1010,11 +1026,16 @@ namespace AssetStudio
                     reader.BaseStream.CanSeek ? reader.Position : null);
             }
             var compressedBlocksInfoSize = (int)m_Header.compressedBlocksInfoSize;
+            using var blocksInfoBuffer = RentScratchBuffer(compressedBlocksInfoSize, MemoryBudgetCategory.ReadBufferPool);
+            blocksInfoBytes = blocksInfoBuffer != null ? blocksInfoBuffer.Array : Array.Empty<byte>();
             if ((m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
             {
                 var position = reader.Position;
                 reader.Position = reader.BaseStream.Length - compressedBlocksInfoSize;
-                blocksInfoBytes = reader.ReadBytes(compressedBlocksInfoSize);
+                if (compressedBlocksInfoSize > 0)
+                {
+                    ReadExact(reader, blocksInfoBytes, compressedBlocksInfoSize);
+                }
                 reader.Position = position;
             }
             else //0x40 BlocksAndDirectoryInfoCombined
@@ -1023,98 +1044,110 @@ namespace AssetStudio
                 {
                     throw new EndOfStreamException($"Compressed blocks info size {compressedBlocksInfoSize} exceeds remaining bundle stream.");
                 }
-                blocksInfoBytes = reader.ReadBytes(compressedBlocksInfoSize);
+                if (compressedBlocksInfoSize > 0)
+                {
+                    ReadExact(reader, blocksInfoBytes, compressedBlocksInfoSize);
+                }
             }
-            if (blocksInfoBytes.Length != compressedBlocksInfoSize)
-            {
-                throw new EndOfStreamException($"Unexpected end of bundle while reading blocks info: expected {compressedBlocksInfoSize}, got {blocksInfoBytes.Length}.");
-            }
-            MemoryStream blocksInfoUncompresseddStream;
-            var uncompressedSize = m_Header.uncompressedBlocksInfoSize;
-            var compressionType = (CompressionType)(m_Header.flags & ArchiveFlags.CompressionTypeMask);
-            switch (compressionType)
-            {
-                case CompressionType.None:
-                    {
-                        blocksInfoUncompresseddStream = new MemoryStream(blocksInfoBytes);
-                        break;
-                    }
-                case CompressionType.Lzma:
-                    {
-                        int initialCapacity = (int)Math.Min(uncompressedSize, Math.Max((long)compressedBlocksInfoSize * 8L, 64L * 1024L));
-                        blocksInfoUncompresseddStream = new MemoryStream(initialCapacity);
-                        using (var blocksInfoCompressedStream = new MemoryStream(blocksInfoBytes))
-                        {
-                            SevenZipHelper.StreamDecompress(blocksInfoCompressedStream, blocksInfoUncompresseddStream, m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
-                        }
-                        blocksInfoUncompresseddStream.Position = 0;
-                        break;
-                    }
-                case CompressionType.Lz4:
-                case CompressionType.Lz4HC:
-                    {
-                        ValidateLz4BlockBounds(m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
-                        var uncompressedBytes = new byte[uncompressedSize];
-                        var numWrite = LZ4Codec.Decode(blocksInfoBytes, uncompressedBytes);
-                        if (numWrite != uncompressedSize)
-                        {
-                            throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
-                        }
-                        blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes);
-                        break;
-                    }
-                default:
-                    {
-                        if (!IsZstdFrame(blocksInfoBytes, blocksInfoBytes.Length))
-                        {
-                            throw new IOException($"Unsupported compression type {compressionType}");
-                        }
 
-                        ValidateZstdBlockBounds(blocksInfoBytes, blocksInfoBytes.Length, m_Header.uncompressedBlocksInfoSize, readerLimits.MaxBlockDecompressedBytes);
-                        var uncompressedBytes = new byte[uncompressedSize];
-                        DecompressZstdExact(null, blocksInfoBytes, blocksInfoBytes.Length, uncompressedBytes, (int)uncompressedSize);
-                        blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes);
-                        break;
-                    }
-            }
-            using (var blocksInfoReader = new EndianBinaryReader(blocksInfoUncompresseddStream))
+            PooledByteBuffer? uncompressedInfoBuffer = null;
+            try
             {
-                UncompressedDataHash = blocksInfoReader.ReadBytes(16);
-                var blocksInfoCount = blocksInfoReader.ReadInt32();
-                if (blocksInfoCount < 0 || (long)blocksInfoCount * entrySize > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
+                MemoryStream blocksInfoUncompresseddStream;
+                var uncompressedSize = m_Header.uncompressedBlocksInfoSize;
+                var compressionType = (CompressionType)(m_Header.flags & ArchiveFlags.CompressionTypeMask);
+                switch (compressionType)
                 {
-                    throw new InvalidDataException($"Invalid bundle blocks info count {blocksInfoCount}.");
-                }
-                m_BlocksInfo = new StorageBlock[blocksInfoCount];
-                for (int i = 0; i < blocksInfoCount; i++)
-                {
-                    m_BlocksInfo[i] = new StorageBlock
-                    {
-                        uncompressedSize = blocksInfoReader.ReadUInt32(),
-                        compressedSize = blocksInfoReader.ReadUInt32(),
-                        flags = (StorageBlockFlags)blocksInfoReader.ReadUInt16(),
-                        compressedOffset = m_Header.version == 9 ? blocksInfoReader.ReadInt64() : null
-                    };
-                }
+                    case CompressionType.None:
+                        {
+                            blocksInfoUncompresseddStream = new MemoryStream(blocksInfoBytes, 0, compressedBlocksInfoSize, writable: false);
+                            break;
+                        }
+                    case CompressionType.Lzma:
+                        {
+                            int initialCapacity = (int)Math.Min(uncompressedSize, Math.Max((long)compressedBlocksInfoSize * 8L, 64L * 1024L));
+                            blocksInfoUncompresseddStream = new MemoryStream(initialCapacity);
+                            using (var blocksInfoCompressedStream = new MemoryStream(blocksInfoBytes, 0, compressedBlocksInfoSize, writable: false))
+                            {
+                                SevenZipHelper.StreamDecompress(blocksInfoCompressedStream, blocksInfoUncompresseddStream, m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
+                            }
+                            blocksInfoUncompresseddStream.Position = 0;
+                            break;
+                        }
+                    case CompressionType.Lz4:
+                    case CompressionType.Lz4HC:
+                        {
+                            ValidateLz4BlockBounds(m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
+                            uncompressedInfoBuffer = RentScratchBuffer((int)uncompressedSize, MemoryBudgetCategory.Decompression, allowBlocking: false);
+                            var uncompressedBytes = uncompressedInfoBuffer != null ? uncompressedInfoBuffer.Array : Array.Empty<byte>();
+                            var numWrite = uncompressedSize == 0
+                                ? 0
+                                : LZ4Codec.Decode(blocksInfoBytes, 0, compressedBlocksInfoSize, uncompressedBytes, 0, (int)uncompressedSize);
+                            if (numWrite != uncompressedSize)
+                            {
+                                throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
+                            }
+                            blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes, 0, (int)uncompressedSize, writable: false);
+                            break;
+                        }
+                    default:
+                        {
+                            if (!IsZstdFrame(blocksInfoBytes, compressedBlocksInfoSize))
+                            {
+                                throw new IOException($"Unsupported compression type {compressionType}");
+                            }
 
-                var nodesCount = blocksInfoReader.ReadInt32();
-                if (nodesCount < 0 || (long)nodesCount * 21 > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
-                {
-                    throw new InvalidDataException($"Invalid bundle directory node count {nodesCount}.");
+                            ValidateZstdBlockBounds(blocksInfoBytes, compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize, readerLimits.MaxBlockDecompressedBytes);
+                            uncompressedInfoBuffer = RentScratchBuffer((int)uncompressedSize, MemoryBudgetCategory.Decompression, allowBlocking: false);
+                            var uncompressedBytes = uncompressedInfoBuffer != null ? uncompressedInfoBuffer.Array : Array.Empty<byte>();
+                            DecompressZstdExact(null, blocksInfoBytes, compressedBlocksInfoSize, uncompressedBytes, (int)uncompressedSize);
+                            blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes, 0, (int)uncompressedSize, writable: false);
+                            break;
+                        }
                 }
-                m_DirectoryInfo = new Node[nodesCount];
-                for (int i = 0; i < nodesCount; i++)
+                using (var blocksInfoReader = new EndianBinaryReader(blocksInfoUncompresseddStream))
                 {
-                    m_DirectoryInfo[i] = new Node
+                    UncompressedDataHash = blocksInfoReader.ReadBytes(16);
+                    var blocksInfoCount = blocksInfoReader.ReadInt32();
+                    if (blocksInfoCount < 0 || (long)blocksInfoCount * entrySize > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
                     {
-                        offset = blocksInfoReader.ReadInt64(),
-                        size = blocksInfoReader.ReadInt64(),
-                        flags = blocksInfoReader.ReadUInt32(),
-                        path = blocksInfoReader.ReadStringToNull(),
-                    };
+                        throw new InvalidDataException($"Invalid bundle blocks info count {blocksInfoCount}.");
+                    }
+                    m_BlocksInfo = new StorageBlock[blocksInfoCount];
+                    for (int i = 0; i < blocksInfoCount; i++)
+                    {
+                        m_BlocksInfo[i] = new StorageBlock
+                        {
+                            uncompressedSize = blocksInfoReader.ReadUInt32(),
+                            compressedSize = blocksInfoReader.ReadUInt32(),
+                            flags = (StorageBlockFlags)blocksInfoReader.ReadUInt16(),
+                            compressedOffset = m_Header.version == 9 ? blocksInfoReader.ReadInt64() : null
+                        };
+                    }
+
+                    var nodesCount = blocksInfoReader.ReadInt32();
+                    if (nodesCount < 0 || (long)nodesCount * 21 > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
+                    {
+                        throw new InvalidDataException($"Invalid bundle directory node count {nodesCount}.");
+                    }
+                    m_DirectoryInfo = new Node[nodesCount];
+                    for (int i = 0; i < nodesCount; i++)
+                    {
+                        m_DirectoryInfo[i] = new Node
+                        {
+                            offset = blocksInfoReader.ReadInt64(),
+                            size = blocksInfoReader.ReadInt64(),
+                            flags = blocksInfoReader.ReadUInt32(),
+                            path = blocksInfoReader.ReadStringToNull(),
+                        };
+                    }
+                    if ((m_Header.version == 9 || editSizeLimit.HasValue) && blocksInfoReader.Position != blocksInfoUncompresseddStream.Length)
+                        throw new NotSupportedException("Unknown trailing UnityFS directory metadata.");
                 }
-                if ((m_Header.version == 9 || editSizeLimit.HasValue) && blocksInfoReader.Position != blocksInfoUncompresseddStream.Length)
-                    throw new NotSupportedException("Unknown trailing UnityFS directory metadata.");
+            }
+            finally
+            {
+                uncompressedInfoBuffer?.Dispose();
             }
             if ((m_Header.flags & ArchiveFlags.BlockInfoNeedPaddingAtStart) != 0)
             {
@@ -1939,11 +1972,44 @@ namespace AssetStudio
 
                 var blocksInfo = m_BlocksInfo;
                 var blockExceptions = new Exception?[blockCount];
+                int maxParallel = Math.Max(1, Math.Min(Environment.ProcessorCount, blockCount));
+                MemoryLease? decompressionLease = null;
+                if (memoryBudget != null)
+                {
+                    maxParallel = Math.Max(1, Math.Min(maxParallel, memoryBudget.Policy.MaxCpuConcurrency));
+                    long maxSingleBlockBytes = 0;
+                    for (int i = 0; i < blockCount; i++)
+                    {
+                        long blockWorking = (long)blocksInfo[i].compressedSize + blocksInfo[i].uncompressedSize;
+                        if (blockWorking > maxSingleBlockBytes)
+                        {
+                            maxSingleBlockBytes = blockWorking;
+                        }
+                    }
+
+                    long effectiveCap = memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
+                    if (dstBuffer == null && maxSingleBlockBytes > 0)
+                    {
+                        int budgetParallel = (int)Math.Clamp(effectiveCap / maxSingleBlockBytes, 1L, maxParallel);
+                        maxParallel = Math.Min(maxParallel, budgetParallel);
+                    }
+
+                    long leaseBytes = dstBuffer != null
+                        ? Math.Min(totalUncompressedSize, effectiveCap)
+                        : Math.Min(maxSingleBlockBytes * maxParallel, effectiveCap);
+                    if (leaseBytes > 0)
+                    {
+                        decompressionLease = memoryBudget.Acquire(leaseBytes, MemoryBudgetCategory.Decompression);
+                    }
+                }
+
                 var parallelOptions = new ParallelOptions
                 {
-                    MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount, blockCount))
+                    MaxDegreeOfParallelism = maxParallel
                 };
 
+                try
+                {
                 Parallel.For<ParallelBlockScratch>(
                     0,
                     blockCount,
@@ -2063,6 +2129,11 @@ namespace AssetStudio
                         return scratch;
                     },
                     scratch => scratch.Dispose());
+                }
+                finally
+                {
+                    decompressionLease?.Dispose();
+                }
 
                 for (int i = 0; i < blockCount; i++)
                 {
@@ -2170,12 +2241,60 @@ namespace AssetStudio
             }
         }
 
+        private PooledByteBuffer? RentScratchBuffer(int size, MemoryBudgetCategory category, bool allowBlocking = true)
+        {
+            if (size <= 0)
+            {
+                return null;
+            }
+
+            if (memoryBudget != null && size <= memoryBudget.Policy.GetEffectiveCategoryCapBytes(category))
+            {
+                if (allowBlocking)
+                {
+                    return memoryBudget.RentBuffer(size, category);
+                }
+
+                // Secondary scratch buffers acquired while already holding a primary lease must never
+                // block on another lease, preventing self-deadlock (MaxMemoryConcurrentLeases == 1) and
+                // multi-worker hold-and-wait deadlocks under tight budgets.
+                if (memoryBudget.TryRentBuffer(size, out var secondaryBuffer, category) && secondaryBuffer != null)
+                {
+                    return secondaryBuffer;
+                }
+            }
+
+            return PooledByteBuffer.Rent(size, tracker: null, category: category);
+        }
+
         private void ReadBlocksSequential(EndianBinaryReader reader, Stream blocksStream)
         {
             long dataStart = reader.Position;
             byte[]? compressedBuffer = null;
             byte[]? uncompressedBuffer = null;
             ZstdSharp.Decompressor? zstdDecompressor = null;
+            MemoryLease? decompressionLease = null;
+            if (memoryBudget != null && m_BlocksInfo.Length > 0)
+            {
+                long maxBlockWorking = 0;
+                for (int i = 0; i < m_BlocksInfo.Length; i++)
+                {
+                    long working = (long)m_BlocksInfo[i].compressedSize + m_BlocksInfo[i].uncompressedSize;
+                    if (working > maxBlockWorking)
+                    {
+                        maxBlockWorking = working;
+                    }
+                }
+
+                long effectiveCap = memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
+                long desiredBytes = blocksStream is MemoryStream
+                    ? Math.Min(Math.Max(TotalUncompressedBytes, maxBlockWorking), effectiveCap)
+                    : Math.Min(maxBlockWorking, effectiveCap);
+                if (desiredBytes > 0)
+                {
+                    decompressionLease = memoryBudget.Acquire(desiredBytes, MemoryBudgetCategory.Decompression);
+                }
+            }
             try
             {
                 foreach (var blockInfo in m_BlocksInfo)
@@ -2297,6 +2416,7 @@ namespace AssetStudio
             }
             finally
             {
+                decompressionLease?.Dispose();
                 zstdDecompressor?.Dispose();
                 if (compressedBuffer != null)
                 {

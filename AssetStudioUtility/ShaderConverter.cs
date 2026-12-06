@@ -1631,8 +1631,19 @@ namespace AssetStudio
                     case ShaderGpuProgramType.DX9PixelSM20:
                     case ShaderGpuProgramType.DX9PixelSM30:
                         {
-                            /*var shaderBytecode = new ShaderBytecode(m_ProgramCode);
-                            sb.Append(shaderBytecode.Disassemble());*/
+                            if (OperatingSystem.IsWindows())
+                            {
+                                try
+                                {
+                                    var assembly = DxbcDisassembler.Disassemble(m_ProgramCode);
+                                    sb.Append(assembly.Replace("\\", "\\\\").Replace("\"", "\\\""));
+                                    break;
+                                }
+                                catch (InvalidDataException)
+                                {
+                                    // Fall through to standard comment if D3DDisassemble rejects malformed bytecode.
+                                }
+                            }
                             sb.Append("// shader disassembly not supported on DXBC");
                             break;
                         }

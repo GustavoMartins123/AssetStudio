@@ -55,6 +55,9 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture", 2)]
+        [InlineData("5.6/fixture/StandaloneWindows64/raw-notypetree/fixture", 2)]
+        [InlineData("5.6/player-mono/sharedassets0.assets", 3)]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", 2)]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", 2)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", 2)]

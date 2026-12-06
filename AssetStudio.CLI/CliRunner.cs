@@ -95,7 +95,10 @@ namespace AssetStudio.CLI
             string[] subArgs = args.Skip(1).ToArray();
             if (subArgs.Any(IsHelpToken))
             {
-                PrintUsage(stdout);
+                if (!CliAnalysisCommands.TryPrintCommandHelp(command, subArgs, stdout))
+                {
+                    PrintUsage(stdout);
+                }
                 return ExitSuccess;
             }
 
@@ -177,6 +180,10 @@ namespace AssetStudio.CLI
                     "export" => RunExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "export-object" => RunObjectExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "extract-bundle" => RunExtractBundle(subArgs, stdout, stderr, cancellationToken),
+                    "deps" => CliAnalysisCommands.RunDeps(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
+                    "impact" => CliAnalysisCommands.RunImpact(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
+                    "snapshot" => CliAnalysisCommands.RunSnapshot(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
+                    "compare" or "diff" => CliAnalysisCommands.RunCompare(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     _ => InvalidArg(stderr, $"Unknown command '{command}'.")
                 };
             }
@@ -1413,11 +1420,11 @@ namespace AssetStudio.CLI
             }
         }
 
-        private static AssetsManager CreateHeadlessAssetsManager(bool useDecompressionCache, string targetPath, TextWriter stderr)
+        internal static AssetsManager CreateHeadlessAssetsManager(bool useDecompressionCache, string targetPath, TextWriter stderr, bool lazyLoading = true)
         {
             var assetsManager = new AssetsManager
             {
-                LazyLoading = true,
+                LazyLoading = lazyLoading,
                 ReportInputFailures = true,
                 AutoLoadCatalogDependencies = false,
                 AutoLoadExternalDependencies = false
@@ -1509,7 +1516,7 @@ namespace AssetStudio.CLI
             }
         }
 
-        private static bool TryParseClassId(string raw, TextWriter stderr, out ClassIDType classId)
+        internal static bool TryParseClassId(string raw, TextWriter stderr, out ClassIDType classId)
         {
             if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int numeric))
             {
@@ -1580,7 +1587,7 @@ namespace AssetStudio.CLI
             }
         }
 
-        private static string EscapeCsv(string value)
+        internal static string EscapeCsv(string value)
         {
             if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 0)
             {
@@ -1628,6 +1635,7 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  {CliCaching.DisableOption}  always decompress from scratch (cache folder override: {CliCaching.CacheDirectoryVariable})");
             writer.WriteLine("External TypeTree schemas: list/inspect/export/export-object can load external schemas for stripped builds;");
             writer.WriteLine($"  {CliModdingCommands.TypeTreeOption} <.tpk|.json|directory>  load external TypeTree schemas (repeatable)");
+            CliAnalysisCommands.WriteStructuredCommandsUsage(writer);
         }
     }
 }

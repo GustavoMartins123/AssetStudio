@@ -419,6 +419,7 @@
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
+          "AssetStudio.Analysis": "[0.17.1, )",
           "AssetStudio.UseCases": "[0.17.1, )",
           "AssetStudioUtility": "[0.17.1, )",
           "Newtonsoft.Json": "[13.0.3, )"

@@ -186,6 +186,11 @@ namespace AssetStudio.Tests
         // =========================================================================
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture", null, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
+        [InlineData("5.6/fixture/StandaloneWindows64/lzma/fixture", null, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
+        [InlineData("5.6/fixture/StandaloneWindows64/raw-notypetree/fixture", null, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
+        [InlineData("5.6/player-mono/sharedassets0.assets", null, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
+        [InlineData("5.6/StandaloneWindows64/sprites", null, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", null, "2017.4.40f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", null, "2018.4.36f1", SerializedFileFormatVersion.RefactorTypeData, BuildTarget.StandaloneWindows64)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
@@ -302,6 +307,8 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("5.6/fixture/StandaloneWindows64/raw-notypetree/fixture")]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
@@ -404,6 +411,9 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture", null, false, true, false)]
+        [InlineData("5.6/fixture/StandaloneWindows64/lzma/fixture", null, false, true, false)]
+        [InlineData("5.6/fixture/StandaloneWindows64/raw-notypetree/fixture", null, false, false, false)]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true, false)]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true, false)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
@@ -609,6 +619,7 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
@@ -669,6 +680,7 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
@@ -864,6 +876,7 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
@@ -1054,6 +1067,7 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture", false)]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", false)]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", false)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", true)]
@@ -1202,6 +1216,7 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture", false)]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", false)]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", false)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", true)]
@@ -1734,7 +1749,188 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        public void RealUnity56LegacySpritesFixture_ExtractAllSpritesAndSpriteRendererWithExactBinaryReads()
+        {
+            const string spriteBundleRelativePath = "5.6/StandaloneWindows64/sprites";
+            var expectedShapes = new Dictionary<string, (int Width, int Height)>(StringComparer.Ordinal)
+            {
+                ["wide_a"] = (96, 20),
+                ["tall_b"] = (20, 96),
+                ["wide_c"] = (72, 18),
+                ["tall_d"] = (18, 72),
+                ["box_e"] = (40, 28),
+                ["box_f"] = (28, 40),
+                ["wide_g"] = (120, 14),
+                ["tall_h"] = (14, 120),
+                ["ring_i"] = (48, 48),
+                ["ell_j"] = (50, 34),
+                ["ell_k"] = (34, 50),
+                ["bar_l"] = (88, 24)
+            };
+
+            SpriteHelper.ClearAtlasCache();
+            try
+            {
+                using var manager = new AssetsManager();
+                manager.LoadFiles(UnityFixtureCorpus.File(spriteBundleRelativePath));
+                var sf = Assert.Single(manager.assetsFileList);
+
+                Assert.StartsWith("5.6.7f1", sf.unityVersion, StringComparison.Ordinal);
+                Assert.Equal(SerializedFileFormatVersion.RefactorTypeData, sf.header.m_Version);
+
+                var spriteRendererObj = Assert.Single(sf.Objects, o => o.type == ClassIDType.SpriteRenderer);
+                var spriteRendererDict = spriteRendererObj.ToType();
+                Assert.NotNull(spriteRendererDict);
+                var spriteRef = Assert.IsAssignableFrom<System.Collections.IDictionary>(spriteRendererDict!["m_Sprite"]);
+                long boundSpritePathId = Convert.ToInt64(spriteRef["m_PathID"], CultureInfo.InvariantCulture);
+                Assert.True(sf.TryGetObject(boundSpritePathId, out var boundSpriteObj));
+                var boundSprite = Assert.IsType<Sprite>(boundSpriteObj);
+                Assert.Equal("wide_a", boundSprite.m_Name);
+
+                // Verify exact-byte reads both with embedded TypeTrees and with TypeTrees stripped.
+                foreach (bool stripTypeTree in new[] { false, true })
+                {
+                    if (stripTypeTree)
+                    {
+                        foreach (var st in sf.m_Types) st.m_Type = null;
+                    }
+
+                    foreach (var info in sf.m_Objects)
+                    {
+                        var reader = new ObjectReader(sf.reader, sf, info);
+                        reader.Reset();
+                        AssetsManager.CreateObjectFromReader(reader);
+                        long consumed = reader.Position - info.byteStart;
+                        Assert.True(consumed <= info.byteSize, $"{spriteBundleRelativePath} (strip={stripTypeTree}): {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                        if (reader.type is ClassIDType.Sprite or ClassIDType.Texture2D)
+                        {
+                            Assert.Equal(info.byteSize, consumed);
+                        }
+                        if (!stripTypeTree && info.serializedType?.m_Type != null)
+                        {
+                            reader.Reset();
+                            TypeTreeHelper.ReadType(info.serializedType.m_Type, reader);
+                            Assert.Equal(info.byteSize, reader.Position - info.byteStart);
+                        }
+                    }
+                }
+
+                var sprites = sf.Objects.OfType<Sprite>().ToDictionary(s => s.m_Name, s => s, StringComparer.Ordinal);
+                Assert.Equal(12, sprites.Count);
+
+                foreach (var (name, (expectedW, expectedH)) in expectedShapes)
+                {
+                    Assert.True(sprites.TryGetValue(name, out var sprite), $"{spriteBundleRelativePath}: missing sprite '{name}'.");
+
+                    using (var img = sprite!.GetImage())
+                    {
+                        Assert.NotNull(img);
+                        Assert.InRange(img!.Width, 1, expectedW);
+                        Assert.InRange(img.Height, 1, expectedH);
+                        using var pngStream = img.ConvertToStream(ImageFormat.Png);
+                        Assert.NotNull(pngStream);
+                        using var decoded = SKBitmap.Decode(pngStream!.ToArray());
+                        Assert.NotNull(decoded);
+                        Assert.Equal(img.Width, decoded!.Width);
+                        Assert.Equal(img.Height, decoded.Height);
+                    }
+
+                    using (var padded = sprite.GetImage(new SpriteExtractionOptions { PreserveOriginalRect = true }))
+                    {
+                        Assert.NotNull(padded);
+                        Assert.Equal(expectedW, padded!.Width);
+                        Assert.Equal(expectedH, padded.Height);
+                        using var pngStream = padded.ConvertToStream(ImageFormat.Png);
+                        Assert.NotNull(pngStream);
+                        using var decoded = SKBitmap.Decode(pngStream!.ToArray());
+                        Assert.NotNull(decoded);
+                        Assert.Equal(expectedW, decoded!.Width);
+                        Assert.Equal(expectedH, decoded.Height);
+
+                        var marker = decoded.GetPixel(1, 1);
+                        Assert.True(marker.Red >= 245 && marker.Green >= 245 && marker.Blue >= 245 && marker.Alpha >= 245,
+                            $"{spriteBundleRelativePath}/{name}: expected white marker at (1,1), got RGBA({marker.Red},{marker.Green},{marker.Blue},{marker.Alpha})");
+
+                        var notch = decoded.GetPixel(expectedW - 2, expectedH - 2);
+                        Assert.Equal(0, notch.Alpha);
+                    }
+                }
+            }
+            finally
+            {
+                SpriteHelper.ClearAtlasCache();
+            }
+        }
+
+        [Fact]
+        public void Unity56_TextAssetPathName_AndD3D9ShaderDisassembly_VerifiedOnRealAndSyntheticData()
+        {
+            // 1) Real Unity 5.6 stripped-TypeTree bundle: TextAsset consumes exact bytes including m_PathName
+            using (var manager = new AssetsManager())
+            {
+                manager.LoadFiles(UnityFixtureCorpus.File("5.6/fixture/StandaloneWindows64/raw-notypetree/fixture"));
+                var sf = Assert.Single(manager.assetsFileList);
+                foreach (var info in sf.m_Objects.Where(o => o.classID == (int)ClassIDType.TextAsset))
+                {
+                    var reader = new ObjectReader(sf.reader, sf, info);
+                    reader.Reset();
+                    var ta = new TextAsset(reader);
+                    Assert.Equal(info.byteSize, reader.Position - info.byteStart);
+                    Assert.NotNull(ta.m_PathName);
+                }
+
+                // 2) Real Unity 5.6 Shader contains D3D9 + D3D11 subprograms and disassembles both on Windows
+                var unlit = Assert.Single(sf.Objects.OfType<Shader>(), s => s.m_ParsedForm?.m_Name == "Fixture/Unlit");
+                var shaderText = unlit.Convert();
+                Assert.Contains("SubProgram \"d3d9 \"", shaderText, StringComparison.Ordinal);
+                Assert.Contains("SubProgram \"d3d11 \"", shaderText, StringComparison.Ordinal);
+                if (OperatingSystem.IsWindows())
+                {
+                    Assert.Contains("vs_3_0", shaderText, StringComparison.Ordinal);
+                    Assert.Contains("ps_3_0", shaderText, StringComparison.Ordinal);
+                    Assert.Contains("vs_4_0", shaderText, StringComparison.Ordinal);
+                    Assert.Contains("ps_4_0", shaderText, StringComparison.Ordinal);
+                    Assert.DoesNotContain("disassembly not supported", shaderText, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            // 3) Synthetic Unity 5.6 TextAsset with non-empty m_PathName parses both m_Script and m_PathName cleanly
+            byte[] payload;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                WriteAlignedString(bw, "legacy_note");
+                WriteAlignedString(bw, "legacy body");
+                WriteAlignedString(bw, "Assets/Text/legacy_note.txt");
+                payload = ms.ToArray();
+            }
+
+            var sfBytes = BuildSerializedFile(
+                "5.6.7f1",
+                SerializedFileFormatVersion.RefactorTypeData,
+                BuildTarget.StandaloneWindows64,
+                enableTypeTree: false,
+                new[] { new SyntheticObjectSpec(101L, (int)ClassIDType.TextAsset, payload) });
+
+            using var temp = new TempDirectory();
+            var path = Path.Combine(temp.Path, "legacy_text.assets");
+            File.WriteAllBytes(path, sfBytes);
+            using var synthManager = new AssetsManager();
+            synthManager.LoadFiles(path);
+            var synthSf = Assert.Single(synthManager.assetsFileList);
+            var synthInfo = Assert.Single(synthSf.m_Objects);
+            var synthReader = new ObjectReader(synthSf.reader, synthSf, synthInfo);
+            synthReader.Reset();
+            var synthText = new TextAsset(synthReader);
+            Assert.Equal(synthInfo.byteSize, synthReader.Position - synthInfo.byteStart);
+            Assert.Equal("legacy_note", synthText.m_Name);
+            Assert.Equal("legacy body", Encoding.UTF8.GetString(synthText.m_Script));
+            Assert.Equal("Assets/Text/legacy_note.txt", synthText.m_PathName);
+        }
+
         [Theory]
+        [InlineData("5.6/player-mono/sharedassets0.assets", "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData)]
         [InlineData("2019.4/player-mono/sharedassets0.assets", "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies)]
         [InlineData("2022.3/player-mono/sharedassets0.assets", "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport)]
         [InlineData("6000.5/player-mono/sharedassets0.assets", "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree)]

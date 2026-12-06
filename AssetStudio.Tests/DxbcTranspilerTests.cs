@@ -142,6 +142,7 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
     [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
     [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture")]
     [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]
+    [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture")]
     public void RealUnityCorpusFixtures_EveryEmbeddedDxbcSubProgram_ParsesAndTranslatesWithoutUnknownOpcodes(string relativeFixture)
     {
         using var manager = new AssetsManager { LazyLoading = true };

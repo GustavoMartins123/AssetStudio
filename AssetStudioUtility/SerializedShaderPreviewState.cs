@@ -40,7 +40,8 @@ namespace AssetStudio
                 Cull = (ShaderPreviewCull)(1 + Integer(state.culling, "Cull", 0, 2)),
                 ZTest = Depth(state.zTest, "ZTest"),
                 ZWrite = Integer(state.zWrite, "ZWrite", 0, 1) == 1,
-                ZClip = Integer(state.zClip ?? throw new InvalidDataException("The pass is missing its ZClip state."), "ZClip", 0, 1) == 1,
+                // Unity introduced SerializedShaderState.zClip in 2017.2; pre-2017.2 passes always enable depth clipping.
+                ZClip = state.zClip == null || Integer(state.zClip, "ZClip", 0, 1) == 1,
                 Blend = source != ShaderPreviewBlend.One || destination != ShaderPreviewBlend.Zero ||
                         sourceAlpha != ShaderPreviewBlend.One || destinationAlpha != ShaderPreviewBlend.Zero ||
                         operation != ShaderPreviewBlendOp.Add || alphaOperation != ShaderPreviewBlendOp.Add,

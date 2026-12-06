@@ -95,6 +95,16 @@ public sealed class ShaderEngineFidelityTests
         Assert.Throws<InvalidDataException>(() => ReadSerializedState(state, bad));
     }
 
+    [Fact]
+    public void SerializedShaderPreviewState_Pre2017_2MissingZClip_DefaultsToEnabled()
+    {
+        var state = CreateMinimalShaderState(rtSeparateBlend: false);
+        state.zClip = null;
+
+        var parsed = ReadSerializedState(state, new Dictionary<string, NVector4>(StringComparer.Ordinal));
+        Assert.True(parsed.ZClip);
+    }
+
     // -------------------------------------------------------------------------
     // 2. Tiered Keyword Scoring & Structural Surface Preservation
     // -------------------------------------------------------------------------

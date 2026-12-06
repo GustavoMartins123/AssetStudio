@@ -102,6 +102,12 @@ namespace AssetStudio
             set => readerLimits = value ?? throw new ArgumentNullException(nameof(value));
         }
 
+        /// <summary>
+        /// Optional runtime memory budget and concurrency governor applied during bundle decompression,
+        /// file I/O loading, and parallel asset reading.
+        /// </summary>
+        public MemoryBudgetTracker? MemoryBudget { get; set; }
+
         private readonly object diagnosticsLock = new object();
         private readonly List<AssetDiagnostic> diagnostics = new List<AssetDiagnostic>();
         private long sessionGeneration;
@@ -1337,7 +1343,12 @@ namespace AssetStudio
                 return;
             }
 
-            int threadCount = Math.Min(highPriority && LazyLoading ? 1 : configuredThreadCount, Math.Max(1, context.Queue.Count));
+            var budget = MemoryBudget;
+            var workPriority = highPriority ? WorkPriority.Interactive : WorkPriority.Batch;
+            int effectiveThreads = budget != null
+                ? Math.Min(configuredThreadCount, budget.Policy.MaxIoConcurrency)
+                : configuredThreadCount;
+            int threadCount = Math.Min(highPriority && LazyLoading ? 1 : effectiveThreads, Math.Max(1, context.Queue.Count));
             if (threadCount < 1) threadCount = 1;
             var lazyLoadGateForOperation = LazyLoading && !highPriority ? GetLazyLoadGate(configuredThreadCount) : null;
 
@@ -1384,6 +1395,9 @@ namespace AssetStudio
                                     try
                                     {
                                         ThrowIfCanceledOrSuperseded(context);
+                                        using var ioSlot = budget != null
+                                            ? await budget.AcquireIoSlotAsync(workPriority, context.CancellationToken)
+                                            : null;
                                         LoadFile(file, context);
                                     }
                                     finally
@@ -2132,7 +2146,8 @@ namespace AssetStudio
                         lowMemoryThresholdOverride: null,
                         serializedFilesOnly: serializedFilesOnly,
                         lazyBlockDecompression: false,
-                        limits: bundleLimits);
+                        limits: bundleLimits,
+                        memoryBudget: MemoryBudget);
                 }
                 catch (InvalidDataException limitEx) when (tightenedForNestedVolume
                     && AssetLimitViolation.TryExtract(limitEx, out var code, out _, out _, out var offset)
@@ -4678,12 +4693,18 @@ namespace AssetStudio
             int errorCount = 0;
             Progress.Reset();
 
+            var budget = MemoryBudget;
+            var workPriority = highPriority ? WorkPriority.Interactive : WorkPriority.Batch;
+
             if (LazyLoading)
             {
                 List<SerializedFile> unprocessedFiles;
                 unprocessedFiles = ClaimUnprocessedFiles(filesForRead);
                 var configuredReadThreads = GetConfiguredThreadCountOrDefault("ASSETSTUDIO_LAZY_READ_THREADS", DefaultLazyReadThreadCount);
-                var maxDegreeOfParallelism = highPriority ? 1 : configuredReadThreads;
+                var effectiveReadThreads = budget != null
+                    ? Math.Min(configuredReadThreads, budget.Policy.MaxCpuConcurrency)
+                    : configuredReadThreads;
+                var maxDegreeOfParallelism = highPriority ? 1 : effectiveReadThreads;
                 var lazyReadGateForOperation = highPriority ? null : GetLazyReadGate(configuredReadThreads);
                 var deferredExternalContainers = new ConcurrentBag<(SerializedFile File, AssetHandleOrigin Origin, List<(PPtr<Object> PPtr, string Container)> Containers)>();
                 using (var semaphore = new SemaphoreSlim(maxDegreeOfParallelism))
@@ -4704,6 +4725,9 @@ namespace AssetStudio
 
                             try
                             {
+                            using var cpuSlot = budget != null
+                                ? await budget.AcquireCpuSlotAsync(workPriority, context.CancellationToken)
+                                : null;
                             await YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
                             if (IsCanceledOrSuperseded(context))
                             {
@@ -4826,9 +4850,12 @@ namespace AssetStudio
                 return;
             }
 
+            var configuredEagerReadThreads = GetConfiguredThreadCount("ASSETSTUDIO_READ_THREADS", DefaultReadThreadRatio);
             var parallelOptions = new System.Threading.Tasks.ParallelOptions
             {
-                MaxDegreeOfParallelism = GetConfiguredThreadCount("ASSETSTUDIO_READ_THREADS", DefaultReadThreadRatio),
+                MaxDegreeOfParallelism = budget != null
+                    ? Math.Max(1, Math.Min(configuredEagerReadThreads, budget.Policy.MaxCpuConcurrency))
+                    : configuredEagerReadThreads,
                 CancellationToken = context.CancellationToken
             };
 

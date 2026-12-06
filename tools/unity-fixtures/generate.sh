@@ -17,6 +17,7 @@ V20=2020.3.48f1
 V19=2019.4.41f2
 V18=2018.4.36f1
 V17=2017.4.40f1
+V56=5.6.7f1
 WIN=StandaloneWindows64
 MANIFEST_ROWS=()
 
@@ -88,7 +89,7 @@ fixture_project() {
         cp -r "$HERE/Platforms"/. "$project/Assets/"
     fi
     if [ ! -f "$project/Truth/pattern64.png" ]; then
-        if [ "$ver" = "$V17" ]; then
+        if [ "$ver" = "$V17" ] || [ "$ver" = "$V56" ]; then
             run_method_gfx "$ver" "$project" "$WIN" MakeAllFixture.Build "$ver-prepare"
         else
             run_method "$ver" "$project" "$WIN" MakeAllFixture.Build "$ver-prepare"
@@ -100,7 +101,11 @@ sprite_project() {
     local ver=$1 project="$WORK/asfix-sprites-$1"
     ensure_project "$ver" "$project" "$HERE/Sprites"
     if [ ! -d "$project/SourcePng" ]; then
-        run_method "$ver" "$project" "$WIN" MakeSpriteFixture.Build "$ver-sprites-prepare"
+        if [ "$ver" = "$V56" ]; then
+            run_method_gfx "$ver" "$project" "$WIN" MakeSpriteFixture.Build "$ver-sprites-prepare"
+        else
+            run_method "$ver" "$project" "$WIN" MakeSpriteFixture.Build "$ver-sprites-prepare"
+        fi
     fi
 }
 
@@ -197,11 +202,13 @@ P20="$WORK/asfix-$V20"
 P19="$WORK/asfix-$V19"
 P18="$WORK/asfix-$V18"
 P17="$WORK/asfix-$V17"
+P56="$WORK/asfix-$V56"
 PS5="$WORK/asfix-sprites-$V5"
 PS60="$WORK/asfix-sprites-$V60"
 PS22="$WORK/asfix-sprites-$V22"
 PS21="$WORK/asfix-sprites-$V21"
 PS19="$WORK/asfix-sprites-$V19"
+PS56="$WORK/asfix-sprites-$V56"
 PH60="$WORK/asfix-hdrterrain-$V60"
 PH22="$WORK/asfix-hdrterrain-$V22"
 PH21="$WORK/asfix-hdrterrain-$V21"
@@ -226,7 +233,8 @@ rm -rf "$P7/Out/$WIN/lz4" "$P7/Out/$WIN/lzma" "$P7/Out/$WIN/raw-notypetree" \
     "$P19/Out/$WIN/lz4" "$P19/Out/$WIN/lzma" "$P19/Out/$WIN/raw-notypetree" "$P19/Out/Player-Mono" \
     "$P18/Out/$WIN/lz4" "$P18/Out/$WIN/lzma" "$P18/Out/$WIN/raw-notypetree" \
     "$P17/Out/$WIN/lz4" "$P17/Out/$WIN/lzma" "$P17/Out/$WIN/raw-notypetree" \
-    "$PS5/Out" "$PS60/Out" "$PS22/Out" "$PS21/Out" "$PS19/Out" \
+    "$P56/Out/$WIN/lz4" "$P56/Out/$WIN/lzma" "$P56/Out/$WIN/raw-notypetree" "$P56/Out/Player-Mono" \
+    "$PS5/Out" "$PS60/Out" "$PS22/Out" "$PS21/Out" "$PS19/Out" "$PS56/Out" \
     "$PH60/Out" "$PH22/Out" "$PH21/Out" "$PH19/Out" \
     "$PV60/Out" "$PV22/Out"
 
@@ -271,6 +279,10 @@ run_method "$V18" "$P18" "$WIN" MakeAllFixture.BuildBundles "$V18-$WIN-bundles"
 fixture_project "$V17"
 run_method "$V17" "$P17" "$WIN" MakeAllFixture.BuildBundles "$V17-$WIN-bundles"
 
+fixture_project "$V56"
+run_method "$V56" "$P56" "$WIN" MakeAllFixture.BuildBundles "$V56-$WIN-bundles"
+run_method_gfx "$V56" "$P56" "$WIN" MakePlayerFixture.BuildMono "$V56-player-mono"
+
 sprite_project "$V5"
 run_method "$V5" "$PS5" "$WIN" MakeSpriteFixture.BuildBundles "$V5-sprites-$WIN"
 run_method "$V5" "$PS5" Android MakeSpriteFixture.BuildBundles "$V5-sprites-Android"
@@ -287,6 +299,9 @@ run_method "$V21" "$PS21" "$WIN" MakeSpriteFixture.BuildBundles "$V21-sprites-$W
 
 sprite_project "$V19"
 run_method "$V19" "$PS19" "$WIN" MakeSpriteFixture.BuildBundles "$V19-sprites-$WIN"
+
+sprite_project "$V56"
+run_method_gfx "$V56" "$PS56" "$WIN" MakeSpriteFixture.BuildBundles "$V56-sprites-$WIN"
 
 hdr_terrain_project "$V60"
 run_method "$V60" "$PH60" "$WIN" MakeHdrTerrainFixture.BuildBundles "$V60-hdrterrain-$WIN"
@@ -356,6 +371,13 @@ put "$PS19/Out/$WIN/sprites" 2019.4/$WIN/sprites "$V19" "$WIN" "ChunkBasedCompre
 put "$PH19/Out/$WIN/hdr-terrain" 2019.4/$WIN/hdr-terrain "$V19" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
 put "$P18/Out/$WIN/lz4/fixture" 2018.4/fixture/$WIN/lz4/fixture "$V18" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$P17/Out/$WIN/lz4/fixture" 2017.4/fixture/$WIN/lz4/fixture "$V17" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P56/Out/$WIN/lz4/fixture" 5.6/fixture/$WIN/lz4/fixture "$V56" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P56/Out/$WIN/lzma/fixture" 5.6/fixture/$WIN/lzma/fixture "$V56" "$WIN" "None (LZMA)"
+put "$P56/Out/$WIN/raw-notypetree/fixture" 5.6/fixture/$WIN/raw-notypetree/fixture "$V56" "$WIN" "UncompressedAssetBundle, DisableWriteTypeTree"
+for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
+    put "$P56/Out/Player-Mono/FixtureGame_Data/$name" 5.6/player-mono/$name "$V56" "$WIN" "Player, Mono"
+done
+put "$PS56/Out/$WIN/sprites" 5.6/$WIN/sprites "$V56" "$WIN" "ChunkBasedCompression (LZ4), Tight Sprites and SpriteRenderer"
 put "$WORK/asfix-roundtrip-export/scene-package.json" editor-roundtrip/scene-package.json "$V3" "$WIN" "UnityProjectExporterService scene package contents imported by Unity"
 put "$WORK/asfix-roundtrip-export/prefab-package.json" editor-roundtrip/prefab-package.json "$V3" "$WIN" "UnityProjectExporterService prefab package contents imported by Unity"
 put "$WORK/asfix-roundtrip-$V3/roundtrip_report.json" editor-roundtrip/roundtrip_report.json "$V3" "$WIN" "UnityRoundtripVerifier report after importing both packages"

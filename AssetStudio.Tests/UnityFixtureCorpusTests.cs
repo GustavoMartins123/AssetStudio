@@ -210,6 +210,9 @@ namespace AssetStudio.Tests
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("2018.4/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("5.6/fixture/StandaloneWindows64/lzma/fixture", null)]
+        [InlineData("5.6/fixture/StandaloneWindows64/raw-notypetree/fixture", null)]
         public void EmbeddedFont_IsTheFreelyLicensedFiraCode(string bundle, string? typeTreeArchive)
         {
             var files = typeTreeArchive == null
