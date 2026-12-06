@@ -36,7 +36,8 @@ namespace AssetStudio.Avalonia
         Scene3DEffectiveLighting? EffectiveLighting = null,
         MaterialLivePreviewOverride? LiveMaterialOverride = null,
         IReadOnlyDictionary<Scene3DEditKey, MaterialLivePreviewOverride>? SessionMaterialOverrides = null,
-        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? SessionTextureOverrides = null);
+        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? SessionTextureOverrides = null,
+        bool Uses2DRenderer = false);
 
     public partial class MeshPreviewControl
     {
@@ -943,7 +944,8 @@ void main()
                 EffectiveLighting: effectiveLighting,
                 LiveMaterialOverride: liveMaterial,
                 SessionMaterialOverrides: sessionMaterialOverrides,
-                SessionTextureOverrides: sessionTextureOverrides);
+                SessionTextureOverrides: sessionTextureOverrides,
+                Uses2DRenderer: vm.Uses2DRenderer);
         }
 
         private static bool PassesShadowCasterFilterWithOverride(

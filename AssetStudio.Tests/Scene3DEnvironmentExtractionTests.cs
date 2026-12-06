@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using AssetStudio;
+using AssetStudio.Analysis;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.ViewModels;
@@ -20,12 +21,14 @@ namespace AssetStudio.Tests;
 public sealed class Scene3DEnvironmentExtractionTests
 {
     [Theory]
-    [InlineData(69L, 69L)]
-    [InlineData(0L, 74L)]
-    public void Unity2020PlayerPipeline_UsesTheSelectedQualityLevel(long overrideId, long expected)
+    [InlineData(2020, 69L, 69L)]
+    [InlineData(2020, 0L, 74L)]
+    [InlineData(2021, 69L, 69L)]
+    [InlineData(2021, 0L, 74L)]
+    public void PlayerPipeline_UsesTheSelectedQualityLevel(int year, long overrideId, long expected)
     {
         using var manager = new AssetsManager();
-        var file = CreateSyntheticSerializedFile(manager, "globalgamemanagers", [2020, 3, 25, 1]);
+        var file = CreateSyntheticSerializedFile(manager, "globalgamemanagers", [year, 3, 25, 1]);
         using var bytes = new MemoryStream();
         using var w = new BinaryWriter(bytes, Encoding.UTF8, true);
         w.Write(1); // selected level
@@ -40,13 +43,14 @@ public sealed class Scene3DEnvironmentExtractionTests
         WritePPtr(w, 1, 9);
         w.Write(1);
         WritePPtr(w, 1, 10);
+        if (year == 2021) w.Write(19); // preload time limit
         WritePPtr(w, 1, 11); // sprite material
         WritePPtr(w, 1, 74);
         file.reader = new FileReader(file.fileName, new MemoryStream(bytes.ToArray())) { Endian = EndianType.LittleEndian };
-        file.m_Objects.Add(Info(ClassIDType.QualitySettings, "6AF9DB8F2E101CAC5AD39A8981D8FBC6", 0, graphicsStart));
-        file.m_Objects.Add(Info(ClassIDType.GraphicsSettings, "C6012F70E1F99F05270B166223CC9230", graphicsStart, bytes.Length));
+        file.m_Objects.Add(Info(ClassIDType.QualitySettings, year == 2020 ? "6AF9DB8F2E101CAC5AD39A8981D8FBC6" : "8241E914E4354F2B3A08F23C4E6B7C9B", 0, graphicsStart));
+        file.m_Objects.Add(Info(ClassIDType.GraphicsSettings, year == 2020 ? "C6012F70E1F99F05270B166223CC9230" : "9B60E765E21D199E3EAEF5540018E8DA", graphicsStart, bytes.Length));
 
-        var pipeline = UrpPipelineSettings.ReadActivePipeline(file, manager.TypeTreeStore);
+        var pipeline = PlayerRenderPipelineSettings.ReadActivePipeline(file, manager.TypeTreeStore);
         Assert.NotNull(pipeline);
         Assert.Equal(1, pipeline.m_FileID);
         Assert.Equal(expected, pipeline.m_PathID);
@@ -54,7 +58,7 @@ public sealed class Scene3DEnvironmentExtractionTests
         void WriteLevel(string name, long id)
         {
             WriteAlignedString(w, name);
-            w.Write(new byte[120]); // aligned fixed fields preceding customRenderPipeline
+            w.Write(new byte[year == 2020 ? 120 : 124]); // aligned fixed fields preceding customRenderPipeline
             WritePPtr(w, 1, id);
         }
 
@@ -63,6 +67,64 @@ public sealed class Scene3DEnvironmentExtractionTests
             classID = (int)kind, byteStart = start, byteSize = (uint)(end - start),
             serializedType = new() { classID = (int)kind, m_OldTypeHash = Convert.FromHexString(hash) }
         };
+    }
+
+    [Fact]
+    public void ViewProjectionAndCameraRendererCanChangeIndependently()
+    {
+        var camera = new Scene3DCameraInfo(new("level", 7, "level#7"), "Main", new(2, 3, -8),
+            System.Numerics.Vector3.UnitZ, System.Numerics.Vector3.UnitY, 0.2f, 150, 60, 4,
+            uint.MaxValue, true, true, false, null, null) { Renderer = "2D Renderer" };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            Environment = new() { DefaultRenderer = "Universal Renderer", Cameras = [camera] }
+        };
+        var bytes = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(snapshot, out _);
+        var cached = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(bytes, "level")!);
+        var vm = new Scene3DPreviewViewModel(() => true);
+        vm.LoadSnapshot(cached);
+        Assert.Equal(camera, vm.SelectedCamera.Camera);
+        Assert.Contains("Orthographic", vm.SelectedCamera.Label);
+        Assert.Contains("2D Renderer", vm.CameraRendererOverrideText);
+        Assert.True(vm.Uses2DRenderer);
+        Assert.False(vm.UsesPlanarNavigation);
+        Assert.Equal(1f, camera.Projection(2, vm.ForcePerspective).M44);
+        vm.SelectedViewModeIndex = 2;
+        Assert.Equal(0f, camera.Projection(2, vm.ForcePerspective).M44);
+        Assert.True(vm.Uses2DRenderer);
+        vm.SelectedViewModeIndex = 1;
+        vm.SelectedCamera = Scene3DCameraChoice.Studio;
+        Assert.Empty(vm.CameraRendererOverrideText);
+        Assert.False(vm.Uses2DRenderer);
+        Assert.True(vm.UsesPlanarNavigation);
+        Assert.False(vm.CanUseFreeCamera);
+
+        var planar = new ScenePlanarCamera();
+        var min = new System.Numerics.Vector3(-3, -2, 0);
+        var max = new System.Numerics.Vector3(3, 2, 2);
+        planar.Frame(min, max, min, max, 2f, camera);
+        var before = planar.Eye;
+        planar.Pan(-10, 5, 100);
+        Assert.Equal(before.X + 0.8f, planar.Eye.X, 4);
+        Assert.Equal(before.Y - 0.4f, planar.Eye.Y, 4);
+        Assert.Equal(before.Z, planar.Eye.Z);
+        var projection = planar.Projection(2);
+        planar.Zoom(1);
+        Assert.True(planar.Projection(2).M22 > projection.M22);
+        Assert.Equal(1f, projection.M44);
+        vm.SelectedViewModeIndex = 0;
+        Assert.True(vm.CanUseFreeCamera);
+    }
+
+    [Fact]
+    public void Renderer2D_SelectsItsColorPassWhenTheShaderAlsoHasAForwardPass()
+    {
+        var forward = new ShaderPreviewPassDefinition(PassType.Normal, "Forward", "UniversalForward", "", [0], [0]);
+        var twoDimensional = forward with { Name = "Sprite", LightMode = "Universal2D" };
+        var unlit = forward with { Name = "Unlit", LightMode = "SRPDefaultUnlit" };
+        Assert.Same(twoDimensional, UrpRenderPipelineProvider.Select2DPass([forward, unlit, twoDimensional]));
+        Assert.Same(unlit, UrpRenderPipelineProvider.Select2DPass([forward, unlit]));
+        Assert.Null(UrpRenderPipelineProvider.Select2DPass([forward]));
     }
 
     [Fact]

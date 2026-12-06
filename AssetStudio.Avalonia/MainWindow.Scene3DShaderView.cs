@@ -68,6 +68,7 @@ public partial class MainWindow
     private readonly record struct Scene3DRealMaterialVariantKey(
         Scene3DEditKey BaseKey,
         string TerrainDataId,
+        bool Uses2DRenderer,
         bool IsLightmapped,
         bool HasDirLightmap,
         bool HasShadowMask);
@@ -1452,7 +1453,7 @@ public partial class MainWindow
                     continue;
                 }
             }
-            else if (TryGetScene3DShaderRealMaterialKey(item, drawState.DeclaredLightmaps, out int realMatKey, out _, out _, out _)
+            else if (TryGetScene3DShaderRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out int realMatKey, out _, out _, out _)
                 && drawState.MaterialStates.TryGetValue(realMatKey, out var state)
                 && state == Scene3DShaderAssetState.Ready)
             {
@@ -2244,6 +2245,7 @@ public partial class MainWindow
             materialsRequiringFullMesh,
             meshTiersSnapshot,
             _scene3DShaderLightmaps,
+            request.Uses2DRenderer,
             effectiveFogMode,
             generation,
             prepToken);
@@ -2322,6 +2324,7 @@ public partial class MainWindow
         HashSet<int> materialsRequiringFullMesh,
         Dictionary<int, Scene3DShaderMeshTier> meshTiersSnapshot,
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
+        bool uses2DRenderer,
         int effectiveFogMode,
         int generation,
         CancellationToken prepToken)
@@ -2368,6 +2371,7 @@ public partial class MainWindow
                     bool hasRealMaterialKey = TryGetScene3DShaderRealMaterialKey(
                             item,
                             declaredLightmaps,
+                            uses2DRenderer,
                             out materialKey,
                             out isLightmapped,
                             out hasDirLightmap,
@@ -2389,7 +2393,7 @@ public partial class MainWindow
                                 EnableLightmap: isLightmapped,
                                 EnableDirLightmap: hasDirLightmap,
                                 EnableShadowmask: hasShadowMask,
-                                FogMode: effectiveFogMode);
+                                FogMode: effectiveFogMode) { Use2DRenderer = uses2DRenderer };
                             waveMaterials.Add(new Scene3DShaderMaterialPrepWork(materialKey, item, prepareOptions));
                         }
                         else
@@ -3089,6 +3093,7 @@ public partial class MainWindow
     private bool TryGetScene3DShaderRealMaterialKey(
         Scene3DRenderItem item,
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
+        bool uses2DRenderer,
         out int key,
         out bool isLightmapped,
         out bool hasDirLightmap,
@@ -3114,7 +3119,7 @@ public partial class MainWindow
         hasDirLightmap = lightmap?.DirLightmap.IsValid == true;
         hasShadowMask = lightmap?.ShadowMask.IsValid == true;
 
-        var variantKey = new Scene3DRealMaterialVariantKey(baseKey, item.TerrainDataId, isLightmapped, hasDirLightmap, hasShadowMask);
+        var variantKey = new Scene3DRealMaterialVariantKey(baseKey, item.TerrainDataId, uses2DRenderer, isLightmapped, hasDirLightmap, hasShadowMask);
         key = _scene3DShaderMaterialKeys.GetOrAdd(
             variantKey,
             _ => Interlocked.Increment(ref _scene3DShaderNextMaterialKey));

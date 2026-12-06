@@ -1362,6 +1362,7 @@ public static class Scene3DSceneBuilder
         environment = new Scene3DEnvironmentInfo
         {
             Cameras = cameraData.Cameras,
+            DefaultRenderer = cameraData.DefaultRenderer,
             CameraVolumes = cameraData.Volumes,
             OriginalShaderError = cameraData.ShaderError,
             GroupSelectors = cameraData.Selectors,

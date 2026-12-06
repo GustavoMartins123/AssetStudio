@@ -30,12 +30,14 @@ public sealed record Scene3DShaderPrepareOptions(
 {
     public static Scene3DShaderPrepareOptions Default { get; } = new();
     public bool UseUniversalPipeline { get; init; }
+    internal bool? Use2DRenderer { get; init; }
     internal IReadOnlyDictionary<string, NumericsVector4>? ShaderVectors { get; init; }
     internal Scene3DUniqueMesh? TerrainMesh { get; init; }
     internal Scene3DTerrainLayerBindings? TerrainLayers { get; init; }
 
     internal Scene3DShaderPrepareOptions WithUniversalEnvironment(Scene3DEnvironmentInfo environment) =>
-        this with { UseUniversalPipeline = true, ShaderVectors = environment.ShaderVectors };
+        this with { UseUniversalPipeline = true, ShaderVectors = environment.ShaderVectors,
+            Use2DRenderer = Use2DRenderer ?? (environment.DefaultRenderer == PlayerRenderPipelineSettings.Renderer2D) };
 }
 
 internal abstract record ShaderPreviewOperation;
@@ -478,6 +480,10 @@ internal static partial class ShaderPreviewService
                 : item.Pass))
             .ToArray();
         var allPassDefinitions = passes.Select(item => item.Pass).ToArray();
+        bool rendering2D = sceneOptions is { UseUniversalPipeline: true, Use2DRenderer: true }
+            && geometry != ShaderPreviewGeometry.Skybox;
+        var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(allPassDefinitions
+            .Where(p => !IsShaderPassDisabled(material, p.Name) && !IsShaderPassDisabled(material, p.LightMode))) : null;
         var materialKeywords = new HashSet<string>(material?.m_ValidKeywords ?? [], StringComparer.Ordinal);
         var enabled = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
         if (material == null)
@@ -542,7 +548,7 @@ internal static partial class ShaderPreviewService
                 operations.Add(new ShaderPreviewGrab(definition.Name, definition.CaptureOnce));
                 continue;
             }
-            bool isColorPass = WithReaderLock(owner, () =>
+            bool isColorPass = rendering2D ? ReferenceEquals(definition, renderer2DPass) : WithReaderLock(owner, () =>
                 pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count));
             if (!isColorPass
                 || IsShaderPassDisabled(material, definition.Name)

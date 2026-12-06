@@ -133,6 +133,19 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     public bool CanHandle(ShaderPreviewReader reader, ShaderPreviewSubShader subShader) =>
         RenderPipelineDetector.Detect(subShader, reader.Name) == RenderPipelineKind.Urp;
 
+    internal static ShaderPreviewPassDefinition? Select2DPass(IEnumerable<ShaderPreviewPassDefinition> passes)
+    {
+        ShaderPreviewPassDefinition? unlit = null;
+        foreach (var pass in passes)
+        {
+            if (pass.Type != PassType.Normal || !pass.HasDirect3D11) continue;
+            if (IsMode(pass, "Universal2D")) return pass;
+            if (IsMode(pass, "SRPDefaultUnlit") || IsMode(pass, "Always") || pass.LightMode.Length == 0)
+                unlit ??= pass;
+        }
+        return unlit;
+    }
+
     public ShaderPreviewSubShader? SelectSubShader(ShaderPreviewReader reader, string? shadowFilter) =>
         reader.SubShaders.FirstOrDefault(sub =>
             CanHandle(reader, sub) &&

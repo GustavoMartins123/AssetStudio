@@ -37,6 +37,7 @@ public sealed class ProjectAnalysisReport
     public ProjectAnalysisStatus Status { get; set; } = ProjectAnalysisStatus.Pending;
     public DateTime? AnalyzedAtUtc { get; set; }
     public string UnityVersion { get; set; } = string.Empty;
+    public string RenderPipeline { get; set; } = string.Empty;
     public UnityScriptingBackend ScriptingBackend { get; set; } = UnityScriptingBackend.Unknown;
     public bool HasGameAssembly { get; set; }
     public string GameAssemblyPath { get; set; } = string.Empty;
@@ -87,6 +88,9 @@ public sealed class ProjectAnalysisReport
         {
             parts.Add($"Unity {UnityVersion}");
         }
+
+        if (!string.IsNullOrWhiteSpace(RenderPipeline))
+            parts.Add($"Renderer: {RenderPipeline}");
 
         if (HasAddressables)
         {
@@ -144,6 +148,7 @@ public sealed class ProjectAnalysisReport
             Status = Status,
             AnalyzedAtUtc = AnalyzedAtUtc,
             UnityVersion = UnityVersion,
+            RenderPipeline = RenderPipeline,
             ScriptingBackend = ScriptingBackend,
             HasGameAssembly = HasGameAssembly,
             GameAssemblyPath = GameAssemblyPath,
@@ -353,6 +358,7 @@ public sealed class ProjectRuntimeDetectionResult
     public string ProjectHash { get; set; } = string.Empty;
     public string Signature { get; set; } = string.Empty;
     public string UnityVersion { get; set; } = string.Empty;
+    public string RenderPipeline { get; set; } = string.Empty;
     public UnityScriptingBackend ScriptingBackend { get; set; } = UnityScriptingBackend.Unknown;
     public bool HasGameAssembly { get; set; }
     public string GameAssemblyPath { get; set; } = string.Empty;

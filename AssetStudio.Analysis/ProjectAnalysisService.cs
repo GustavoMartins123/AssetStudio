@@ -386,6 +386,7 @@ public sealed class ProjectAnalysisService
             Signature = detection.Signature,
             Status = status,
             UnityVersion = detection.UnityVersion,
+            RenderPipeline = detection.RenderPipeline,
             ScriptingBackend = detection.ScriptingBackend,
             HasGameAssembly = detection.HasGameAssembly,
             GameAssemblyPath = detection.GameAssemblyPath,

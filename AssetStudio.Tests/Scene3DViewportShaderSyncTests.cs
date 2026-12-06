@@ -379,6 +379,33 @@ public sealed class Scene3DViewportShaderSyncTests
     }
 
     [Fact]
+    public void SwitchingSceneViewModesUpdatesTheCapturedCameraAndRestoresTheAuthoredView()
+    {
+        var control = CreateScene3DControl(out _, out var vm);
+        vm.CameraChanged += control.ApplySelectedSceneCamera;
+        var tilted = NVector3.Normalize(new NVector3(0, -0.5f, 1));
+        var source = new Scene3DCameraInfo(new("scene", 5, "scene#5"), "Camera", new(0, 3, -6), tilted,
+            NVector3.UnitY, 0.1f, 100, 60, 4, uint.MaxValue, true, true, false, null, null);
+        vm.SelectedCamera = new("Camera", source, true);
+        var native = Assert.IsType<Scene3DShaderViewRequest>(control.CaptureScene3DShaderViewRequest());
+        Assert.Equal(source.View, native.ViewRightHanded);
+        Assert.Equal(1f, native.ProjectionOpenGl.M44);
+        vm.SelectedViewModeIndex = 1;
+        var planar = Assert.IsType<Scene3DShaderViewRequest>(control.CaptureScene3DShaderViewRequest());
+        Assert.NotEqual(native.ViewRightHanded, planar.ViewRightHanded);
+        Assert.Equal(1f, planar.ProjectionOpenGl.M44);
+        vm.SelectedViewModeIndex = 2;
+        Assert.True(control.IsFreeCameraActive);
+        var perspective = Assert.IsType<Scene3DShaderViewRequest>(control.CaptureScene3DShaderViewRequest());
+        Assert.Equal(0f, perspective.ProjectionOpenGl.M44);
+        Assert.Equal(source.PositionRH, perspective.EyeRightHanded);
+        vm.SelectedViewModeIndex = 0;
+        var restored = Assert.IsType<Scene3DShaderViewRequest>(control.CaptureScene3DShaderViewRequest());
+        Assert.Equal(native.ViewRightHanded, restored.ViewRightHanded);
+        Assert.Equal(native.ProjectionOpenGl, restored.ProjectionOpenGl);
+    }
+
+    [Fact]
     public void CaptureScene3DShaderViewRequest_PopulatesExactClipPlanesAndEffectiveLighting()
     {
         var sunLight = new Scene3DLightInfo(

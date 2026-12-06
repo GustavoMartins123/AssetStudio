@@ -16,7 +16,7 @@ public sealed class ProjectRuntimeDetector
     public const uint Il2CppMetadataSanity = 0xFAB11BAF;
     public const int MinExpectedMetadataVersion = 16;
     public const int MaxExpectedMetadataVersion = 100;
-    private const string SignatureSchemaVersion = "project-analysis-sig-v1";
+    private const string SignatureSchemaVersion = "project-analysis-sig-v2";
     private const int MaxDirectoryVisits = 512;
     private const int MaxSearchDepth = 4;
 
@@ -201,6 +201,12 @@ public sealed class ProjectRuntimeDetector
         {
             signatureFiles.Add(versionSourceFile);
         }
+
+        var playerDirectories = dataDirectories.Where(dir => File.Exists(Path.Combine(dir, "globalgamemanagers"))
+            || File.Exists(Path.Combine(dir, "data.unity3d"))).ToArray();
+        result.RenderPipeline = playerDirectories.Length == 1
+            ? PlayerRenderPipelineProbe.Read(playerDirectories[0], signatureFiles, result.Warnings)
+            : "Unknown";
 
         cancellationToken.ThrowIfCancellationRequested();
 

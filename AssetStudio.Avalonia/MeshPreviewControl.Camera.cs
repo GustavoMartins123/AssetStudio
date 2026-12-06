@@ -299,7 +299,7 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
-            if (isLeft || isRight)
+            if (isLeft || isRight || (IsPlanarCameraActive && prop.IsMiddleButtonPressed))
             {
                 var curPos = e.GetPosition(this);
                 float dx = (float)(mpos.X - curPos.X);
@@ -308,13 +308,23 @@ namespace AssetStudio.Avalonia
 
                 if (IsUnifiedSceneRendererActive)
                 {
-                    if (IsFreeCameraActive)
+                    if (IsPlanarCameraActive)
+                    {
+                        if (dx != 0f || dy != 0f)
+                        {
+                            scenePlanarCamera.Pan(dx, dy, (float)Math.Max(1, Bounds.Height));
+                            activeSceneViewModel?.UpdateCameraReadout(scenePlanarCamera.Eye);
+                            NotifySceneCameraMoved(pointerDrag: true);
+                            RequestNextFrameRendering();
+                        }
+                    }
+                    else if (IsFreeCameraActive)
                     {
                         if (isLeft || isRight)
                         {
-                            float sens = sceneFreeCamera.LookSensitivity;
-                            sceneFreeCamera.RotateLook(dx * sens, dy * sens);
-                            activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                            float sens = NavigationCamera.LookSensitivity;
+                            NavigationCamera.RotateLook(dx * sens, dy * sens);
+                            activeSceneViewModel?.UpdateCameraReadout(NavigationCamera.Position);
                             if (dx != 0f || dy != 0f)
                             {
                                 NotifySceneCameraMoved(pointerDrag: true);
@@ -322,21 +332,21 @@ namespace AssetStudio.Avalonia
                             RequestNextFrameRendering();
                         }
                     }
-                    else if (SelectedSceneCamera == null)
+                    else if (SelectedSceneCamera == null || IsInspectingIn3D)
                     {
                         if (isLeft)
                         {
-                            sceneOrbitYaw += dx * 0.008f;
-                            sceneOrbitPitch = Math.Clamp(sceneOrbitPitch + dy * 0.008f, -1.5f, 1.5f);
+                            NavigationOrbit.Yaw += dx * 0.008f;
+                            NavigationOrbit.Pitch = Math.Clamp(NavigationOrbit.Pitch + dy * 0.008f, -1.5f, 1.5f);
                         }
                         else if (isRight)
                         {
                             float panScale = isUnifiedAssetPreviewMode
-                                ? MathF.Max(unifiedOrbitBaseRadius * 0.001f, sceneOrbitDistance * 0.002f)
-                                : Math.Max(0.05f, sceneOrbitDistance * 0.002f);
-                            var fwd = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(MathF.Sin(sceneOrbitYaw), 0f, MathF.Cos(sceneOrbitYaw)));
+                                ? MathF.Max(unifiedOrbitBaseRadius * 0.001f, NavigationOrbit.Distance * 0.002f)
+                                : Math.Max(0.05f, NavigationOrbit.Distance * 0.002f);
+                            var fwd = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(MathF.Sin(NavigationOrbit.Yaw), 0f, MathF.Cos(NavigationOrbit.Yaw)));
                             var right = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(System.Numerics.Vector3.UnitY, fwd));
-                            sceneOrbitTarget += right * (dx * panScale) + System.Numerics.Vector3.UnitY * (-dy * panScale);
+                            NavigationOrbit.Target += right * (dx * panScale) + System.Numerics.Vector3.UnitY * (-dy * panScale);
                         }
                         if (dx != 0f || dy != 0f)
                         {
@@ -382,21 +392,26 @@ namespace AssetStudio.Avalonia
             float delta = (float)e.Delta.Y;
             if (IsUnifiedSceneRendererActive)
             {
-                if (IsFreeCameraActive)
+                if (IsPlanarCameraActive)
+                {
+                    scenePlanarCamera.Zoom(delta);
+                    NotifySceneCameraMoved();
+                }
+                else if (IsFreeCameraActive)
                 {
                     float factor = delta > 0 ? 1.15f : 0.87f;
-                    sceneFreeCamera.MoveSpeed = Math.Clamp(sceneFreeCamera.MoveSpeed * factor, 0.5f, 200f);
+                    NavigationCamera.MoveSpeed = Math.Clamp(NavigationCamera.MoveSpeed * factor, 0.5f, 200f);
                     if (activeSceneViewModel != null)
                     {
-                        activeSceneViewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
+                        activeSceneViewModel.CameraMoveSpeed = NavigationCamera.MoveSpeed;
                     }
                 }
-                else if (SelectedSceneCamera == null)
+                else if (SelectedSceneCamera == null || IsInspectingIn3D)
                 {
                     float factor = delta > 0 ? 0.86f : 1.16f;
-                    sceneOrbitDistance = isUnifiedAssetPreviewMode
-                        ? Math.Clamp(sceneOrbitDistance * factor, MathF.Max(0.05f, unifiedOrbitBaseRadius * 0.25f), MathF.Max(500f, unifiedOrbitBaseRadius * 80f))
-                        : Math.Clamp(sceneOrbitDistance * factor, 0.5f, 5000f);
+                    NavigationOrbit.Distance = isUnifiedAssetPreviewMode
+                        ? Math.Clamp(NavigationOrbit.Distance * factor, MathF.Max(0.05f, unifiedOrbitBaseRadius * 0.25f), MathF.Max(500f, unifiedOrbitBaseRadius * 80f))
+                        : Math.Clamp(NavigationOrbit.Distance * factor, 0.5f, 5000f);
                     if (delta != 0f)
                     {
                         NotifySceneCameraMoved();
@@ -473,8 +488,8 @@ namespace AssetStudio.Avalonia
             }
 
             float mult = flyShiftHeld ? 3.5f : (flyAltHeld ? 0.25f : 1.0f);
-            sceneFreeCamera.Move(fwd, right, up, dt, mult);
-            activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+            NavigationCamera.Move(fwd, right, up, dt, mult);
+            activeSceneViewModel?.UpdateCameraReadout(NavigationCamera.Position);
             NotifySceneCameraMoved();
             RequestNextFrameRendering();
         }
@@ -551,8 +566,8 @@ namespace AssetStudio.Avalonia
                             float fwd = (e.Key is Key.W or Key.Up) ? 1f : ((e.Key is Key.S or Key.Down) ? -1f : 0f);
                             float right = (e.Key is Key.D or Key.Right) ? 1f : ((e.Key is Key.A or Key.Left) ? -1f : 0f);
                             float up = (e.Key is Key.E or Key.Space) ? 1f : ((e.Key is Key.Q or Key.C) ? -1f : 0f);
-                            sceneFreeCamera.Move(fwd, right, up, 0.025f, mult);
-                            activeSceneViewModel?.UpdateCameraReadout(sceneFreeCamera.Position);
+                            NavigationCamera.Move(fwd, right, up, 0.025f, mult);
+                            activeSceneViewModel?.UpdateCameraReadout(NavigationCamera.Position);
                             NotifySceneCameraMoved();
                             RequestNextFrameRendering();
                         }

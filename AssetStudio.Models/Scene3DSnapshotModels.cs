@@ -199,6 +199,7 @@ public sealed class Scene3DEnvironmentInfo
 {
     // A URP camera with post-processing disabled has an empty stack.
     public bool UsesUniversalPipeline => CameraVolumes != null;
+    public string DefaultRenderer { get; init; } = string.Empty;
     public Scene3DCameraInfo[] Cameras { get; init; } = [];
     public string? OriginalShaderError { get; init; }
     public Scene3DCameraVolumeStack? CameraVolumes { get; init; }

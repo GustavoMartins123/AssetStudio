@@ -13,14 +13,23 @@ public sealed record Scene3DCameraInfo(Scene3DAssetRef Source, string Name, Vec3
     Vec3 ForwardRH, Vec3 UpRH, float NearClip, float FarClip, float FieldOfView, float? OrthographicSize,
     uint CullingMask, bool IsActive, bool IsMain, bool IsOverlay, Scene3DPhysicalLens? Lens, Scene3DCameraGrading? Grading)
 {
+    public string Renderer { get; init; } = string.Empty;
     public Matrix View => Matrix.CreateLookTo(PositionRH, ForwardRH, UpRH);
 
-    public Matrix Projection(float aspect)
+    public static Matrix OrthographicProjection(float aspect, float size, float near, float far)
+    {
+        float depth = near - far;
+        return new Matrix(1f / (size * aspect), 0, 0, 0, 0, 1f / size, 0, 0,
+            0, 0, 2f / depth, 0, 0, 0, (near + far) / depth, 1);
+    }
+
+    public Matrix Projection(float aspect) => Projection(aspect, forcePerspective: false);
+
+    public Matrix Projection(float aspect, bool forcePerspective)
     {
         float depth = NearClip - FarClip;
-        if (OrthographicSize is { } size)
-            return new Matrix(1f / (size * aspect), 0, 0, 0, 0, 1f / size, 0, 0,
-                0, 0, 2f / depth, 0, 0, 0, (NearClip + FarClip) / depth, 1);
+        if (!forcePerspective && OrthographicSize is { } size)
+            return OrthographicProjection(aspect, size, NearClip, FarClip);
 
         float halfHeight = MathF.Tan(FieldOfView * (MathF.PI / 360f));
         float halfWidth = halfHeight * aspect;

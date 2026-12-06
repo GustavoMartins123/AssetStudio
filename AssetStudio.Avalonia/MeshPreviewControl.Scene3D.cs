@@ -645,23 +645,35 @@ void main()
         private Scene3DPreviewSnapshot? activeSceneSnapshot;
         private Scene3DPreviewViewModel? activeSceneViewModel;
         private readonly FreeFlyCameraState sceneFreeCamera = new();
+        private readonly ScenePlanarCamera scenePlanarCamera = new();
+        private readonly FreeFlyCameraState cameraInspection = new();
+        private Scene3DCameraInfo? inspectionSource;
+        private bool IsInspectingIn3D => !isUnifiedAssetPreviewMode && activeSceneViewModel is { ForcePerspective: true, IsStudioCamera: false };
+        private FreeFlyCameraState NavigationCamera => IsInspectingIn3D ? cameraInspection : sceneFreeCamera;
         private int lastReportedVisible = -1;
         private int lastReportedFrustumCulled = -1;
         private int lastReportedOcclusionCulled = -1;
         private int lastReportedFilterCulled = -1;
         private int scene3DLoadCounter;
 
-        // Orbit-mode angles when Free Cam checkbox is unchecked
-        private float sceneOrbitYaw = 0.65f;
-        private float sceneOrbitPitch = 0.42f;
-        private float sceneOrbitDistance = 25f;
-        private System.Numerics.Vector3 sceneOrbitTarget = System.Numerics.Vector3.Zero;
+        private sealed class Orbit
+        {
+            public float Yaw = 0.65f;
+            public float Pitch = 0.42f;
+            public float Distance = 25f;
+            public System.Numerics.Vector3 Target;
+        }
+        private readonly Orbit studioOrbit = new();
+        private readonly Orbit cameraOrbit = new();
+        private Orbit NavigationOrbit => IsInspectingIn3D ? cameraOrbit : studioOrbit;
 
         internal bool IsUnifiedSceneRendererActive => isScene3DMode || isUnifiedAssetPreviewMode;
         internal bool IsScene3DStreamingLoadActive => isScene3DMode && isScene3DStreamingLoad;
         public bool IsUnifiedAssetPreviewActive => isUnifiedAssetPreviewMode;
         private Scene3DCameraInfo? SelectedSceneCamera => isScene3DMode && !isUnifiedAssetPreviewMode ? activeSceneViewModel?.SelectedCamera.Camera : null;
-        internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && SelectedSceneCamera == null && (activeSceneViewModel?.IsFreeCameraEnabled ?? true);
+        private bool IsPlanarCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel?.UsesPlanarNavigation == true;
+        internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel is { CanUseFreeCamera: true, IsFreeCameraEnabled: true };
+        private float SceneAspect => Bounds.Width > 0 && Bounds.Height > 0 ? (float)(Bounds.Width / Bounds.Height) : 1f;
         internal bool IsScene3DSuspendedByHiddenTab => scene3DSuspendedByHiddenTab;
 
         internal bool ShouldRenderUnifiedScene3DPass() =>
@@ -1030,9 +1042,9 @@ void main()
 
             if (isUnifiedAssetPreviewMode)
             {
-                sceneOrbitTarget = (itemMin + itemMax) * 0.5f;
+                NavigationOrbit.Target = (itemMin + itemMax) * 0.5f;
                 float radius = MathF.Max(0.01f, (itemMax - itemMin).Length() * 0.5f);
-                sceneOrbitDistance = Math.Clamp(
+                NavigationOrbit.Distance = Math.Clamp(
                     radius * 2.55f,
                     MathF.Max(0.05f, unifiedOrbitBaseRadius * 0.25f),
                     MathF.Max(500f, unifiedOrbitBaseRadius * 80f));
@@ -1043,14 +1055,15 @@ void main()
             sceneFreeCamera.FocusBounds(itemMin, itemMax, fullMin, fullMax);
             if (activeSceneViewModel is { IsStudioCamera: false } vm)
                 vm.SelectedCamera = Scene3DCameraChoice.Studio;
-            sceneOrbitTarget = (itemMin + itemMax) * 0.5f;
+            scenePlanarCamera.Frame(itemMin, itemMax, fullMin, fullMax, SceneAspect, null);
+            NavigationOrbit.Target = (itemMin + itemMax) * 0.5f;
             float sceneRadius = MathF.Max(0.5f, (itemMax - itemMin).Length() * 0.5f);
-            sceneOrbitDistance = Math.Clamp(sceneRadius * 2.4f, 1.5f, 250f);
+            NavigationOrbit.Distance = Math.Clamp(sceneRadius * 2.4f, 1.5f, 250f);
 
             if (activeSceneViewModel != null)
             {
                 activeSceneViewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
-                activeSceneViewModel.UpdateCameraReadout(sceneFreeCamera.Position);
+                activeSceneViewModel.UpdateCameraReadout(IsPlanarCameraActive ? scenePlanarCamera.Eye : sceneFreeCamera.Position);
             }
 
             RefreshScene3DShaderCameraNow();
@@ -1217,12 +1230,12 @@ void main()
             out System.Numerics.Matrix4x4 sysProj,
             out System.Numerics.Vector3 activeCamPos)
         {
-            float cosP = MathF.Cos(sceneOrbitPitch);
-            var eye = sceneOrbitTarget + new System.Numerics.Vector3(
-                MathF.Sin(sceneOrbitYaw) * cosP * sceneOrbitDistance,
-                MathF.Sin(sceneOrbitPitch) * sceneOrbitDistance,
-                MathF.Cos(sceneOrbitYaw) * cosP * sceneOrbitDistance);
-            sysView = System.Numerics.Matrix4x4.CreateLookAt(eye, sceneOrbitTarget, System.Numerics.Vector3.UnitY);
+            float cosP = MathF.Cos(NavigationOrbit.Pitch);
+            var eye = NavigationOrbit.Target + new System.Numerics.Vector3(
+                MathF.Sin(NavigationOrbit.Yaw) * cosP * NavigationOrbit.Distance,
+                MathF.Sin(NavigationOrbit.Pitch) * NavigationOrbit.Distance,
+                MathF.Cos(NavigationOrbit.Yaw) * cosP * NavigationOrbit.Distance);
+            sysView = System.Numerics.Matrix4x4.CreateLookAt(eye, NavigationOrbit.Target, System.Numerics.Vector3.UnitY);
             sysProj = ComputeOpenGlPerspectiveMatrix(aspect, fovDegrees: 50f, unifiedOrbitNear, unifiedOrbitFar);
             activeCamPos = eye;
         }
@@ -1256,7 +1269,13 @@ void main()
             out System.Numerics.Matrix4x4 sysProj,
             out System.Numerics.Vector3 activeCamPos)
         {
-            if (vm.SelectedCamera.Camera is { } camera)
+            if (vm.UsesPlanarNavigation)
+            {
+                sysView = scenePlanarCamera.View;
+                sysProj = scenePlanarCamera.Projection(aspect);
+                activeCamPos = scenePlanarCamera.Eye;
+            }
+            else if (!vm.ForcePerspective && vm.SelectedCamera.Camera is { } camera)
             {
                 sysView = camera.View;
                 sysProj = camera.Projection(aspect);
@@ -1264,34 +1283,44 @@ void main()
             }
             else if (vm.IsFreeCameraEnabled)
             {
-                sceneFreeCamera.MoveSpeed = (float)vm.CameraMoveSpeed;
-                sysView = sceneFreeCamera.ComputeViewMatrix();
-                sysProj = sceneFreeCamera.ComputeProjectionMatrix(aspect);
-                activeCamPos = sceneFreeCamera.Position;
+                NavigationCamera.MoveSpeed = (float)vm.CameraMoveSpeed;
+                sysView = NavigationCamera.ComputeViewMatrix();
+                sysProj = InspectionProjection(aspect);
+                activeCamPos = NavigationCamera.Position;
             }
             else
             {
-                float cosP = MathF.Cos(sceneOrbitPitch);
-                var eye = sceneOrbitTarget + new System.Numerics.Vector3(
-                    MathF.Sin(sceneOrbitYaw) * cosP * sceneOrbitDistance,
-                    MathF.Sin(sceneOrbitPitch) * sceneOrbitDistance,
-                    MathF.Cos(sceneOrbitYaw) * cosP * sceneOrbitDistance);
-                sysView = System.Numerics.Matrix4x4.CreateLookAt(eye, sceneOrbitTarget, System.Numerics.Vector3.UnitY);
-                sysProj = sceneFreeCamera.ComputeProjectionMatrix(aspect);
+                float cosP = MathF.Cos(NavigationOrbit.Pitch);
+                var eye = NavigationOrbit.Target + new System.Numerics.Vector3(
+                    MathF.Sin(NavigationOrbit.Yaw) * cosP * NavigationOrbit.Distance,
+                    MathF.Sin(NavigationOrbit.Pitch) * NavigationOrbit.Distance,
+                    MathF.Cos(NavigationOrbit.Yaw) * cosP * NavigationOrbit.Distance);
+                sysView = System.Numerics.Matrix4x4.CreateLookAt(eye, NavigationOrbit.Target, System.Numerics.Vector3.UnitY);
+                sysProj = InspectionProjection(aspect);
                 activeCamPos = eye;
             }
         }
 
+        private System.Numerics.Matrix4x4 InspectionProjection(float aspect) =>
+            IsInspectingIn3D && inspectionSource is { NearClip: > 0 } source
+                ? source.Projection(aspect, forcePerspective: true) : NavigationCamera.ComputeProjectionMatrix(aspect);
+
         internal void GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane)
         {
-            if (SelectedSceneCamera is { } camera)
+            if (IsPlanarCameraActive)
+            {
+                nearPlane = ScenePlanarCamera.Near;
+                farPlane = scenePlanarCamera.Far;
+                return;
+            }
+            if (SelectedSceneCamera is { } camera && (!IsInspectingIn3D || camera.NearClip > 0))
             {
                 nearPlane = camera.NearClip;
                 farPlane = camera.FarClip;
                 return;
             }
-            nearPlane = Math.Max(0.02f, sceneFreeCamera.NearPlane);
-            farPlane = Math.Max(nearPlane + 10f, sceneFreeCamera.FarPlane);
+            nearPlane = Math.Max(0.02f, NavigationCamera.NearPlane);
+            farPlane = Math.Max(nearPlane + 10f, NavigationCamera.FarPlane);
         }
 
         public void LoadFullScene3D(Scene3DPreviewSnapshot snapshot, Scene3DPreviewViewModel viewModel)
@@ -1627,8 +1656,8 @@ void main()
 
             if (!preserveCamera)
             {
-                sceneOrbitTarget = center;
-                sceneOrbitDistance = radius * 2.55f;
+                NavigationOrbit.Target = center;
+                NavigationOrbit.Distance = radius * 2.55f;
                 ApplyUnifiedOrbitPresetAngles(viewPreset);
             }
         }
@@ -1638,28 +1667,28 @@ void main()
             switch (preset)
             {
                 case MeshPreviewViewPreset.Front:
-                    sceneOrbitYaw = 0f;
-                    sceneOrbitPitch = 0f;
+                    NavigationOrbit.Yaw = 0f;
+                    NavigationOrbit.Pitch = 0f;
                     break;
                 case MeshPreviewViewPreset.Back:
-                    sceneOrbitYaw = MathF.PI;
-                    sceneOrbitPitch = 0f;
+                    NavigationOrbit.Yaw = MathF.PI;
+                    NavigationOrbit.Pitch = 0f;
                     break;
                 case MeshPreviewViewPreset.Left:
-                    sceneOrbitYaw = -MathF.PI * 0.5f;
-                    sceneOrbitPitch = 0f;
+                    NavigationOrbit.Yaw = -MathF.PI * 0.5f;
+                    NavigationOrbit.Pitch = 0f;
                     break;
                 case MeshPreviewViewPreset.Right:
-                    sceneOrbitYaw = MathF.PI * 0.5f;
-                    sceneOrbitPitch = 0f;
+                    NavigationOrbit.Yaw = MathF.PI * 0.5f;
+                    NavigationOrbit.Pitch = 0f;
                     break;
                 case MeshPreviewViewPreset.Top:
-                    sceneOrbitYaw = 0f;
-                    sceneOrbitPitch = 1.52f;
+                    NavigationOrbit.Yaw = 0f;
+                    NavigationOrbit.Pitch = 1.52f;
                     break;
                 default:
-                    sceneOrbitYaw = 0.65f;
-                    sceneOrbitPitch = 0.35f;
+                    NavigationOrbit.Yaw = 0.65f;
+                    NavigationOrbit.Pitch = 0.35f;
                     break;
             }
         }
@@ -1685,8 +1714,8 @@ void main()
 
         internal void RotateUnifiedOrbit(float deltaYawRadians, float deltaPitchRadians)
         {
-            sceneOrbitYaw += deltaYawRadians;
-            sceneOrbitPitch = Math.Clamp(sceneOrbitPitch + deltaPitchRadians, -1.52f, 1.52f);
+            NavigationOrbit.Yaw += deltaYawRadians;
+            NavigationOrbit.Pitch = Math.Clamp(NavigationOrbit.Pitch + deltaPitchRadians, -1.52f, 1.52f);
             RequestNextFrameRendering();
         }
 
@@ -1894,14 +1923,36 @@ void main()
             }
 
             sceneFreeCamera.FocusBounds(fMin, fMax, snapshot.BoundsMin, snapshot.BoundsMax);
-            sceneOrbitTarget = (fMin + fMax) * 0.5f;
+            scenePlanarCamera.Frame(fMin, fMax, snapshot.BoundsMin, snapshot.BoundsMax, SceneAspect, viewModel.SelectedCamera.Camera);
+            studioOrbit.Target = (fMin + fMax) * 0.5f;
             float radius = MathF.Max(1f, (fMax - fMin).Length() * 0.5f);
-            sceneOrbitDistance = Math.Clamp(radius * 1.5f, 3f, 400f);
-            sceneOrbitYaw = 0.65f;
-            sceneOrbitPitch = 0.42f;
+            studioOrbit.Distance = Math.Clamp(radius * 1.5f, 3f, 400f);
+            studioOrbit.Yaw = 0.65f;
+            studioOrbit.Pitch = 0.42f;
+            inspectionSource = null;
+            AlignInspectionCamera(snapshot, viewModel);
 
             viewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
-            viewModel.UpdateCameraReadout(sceneFreeCamera.Position);
+            viewModel.UpdateCameraReadout(viewModel.UsesPlanarNavigation ? scenePlanarCamera.Eye : viewModel.SelectedCamera.Camera?.PositionRH ?? sceneFreeCamera.Position);
+        }
+
+        private void AlignInspectionCamera(Scene3DPreviewSnapshot snapshot, Scene3DPreviewViewModel vm)
+        {
+            if (!vm.ForcePerspective || vm.SelectedCamera.Camera is not { } source || ReferenceEquals(source, inspectionSource)) return;
+            inspectionSource = source;
+            var forward = source.ForwardRH;
+            cameraInspection.Position = source.PositionRH;
+            cameraInspection.YawRadians = MathF.Atan2(forward.X, forward.Z);
+            cameraInspection.PitchRadians = Math.Clamp(MathF.Asin(Math.Clamp(forward.Y, -1, 1)),
+                -FreeFlyCameraState.MaxPitchRadians, FreeFlyCameraState.MaxPitchRadians);
+            cameraInspection.NearPlane = sceneFreeCamera.NearPlane;
+            cameraInspection.FarPlane = sceneFreeCamera.FarPlane;
+            cameraInspection.FovDegrees = source.FieldOfView;
+            var center = (snapshot.FocusBoundsMin + snapshot.FocusBoundsMax) * 0.5f;
+            cameraOrbit.Distance = MathF.Max(0.1f, System.Numerics.Vector3.Distance(center, source.PositionRH));
+            cameraOrbit.Target = source.PositionRH + forward * cameraOrbit.Distance;
+            cameraOrbit.Yaw = MathF.Atan2(-forward.X, -forward.Z);
+            cameraOrbit.Pitch = -cameraInspection.PitchRadians;
         }
 
         public void ResetSceneFreeCamera()
@@ -1920,6 +1971,9 @@ void main()
         internal void ApplySelectedSceneCamera()
         {
             if (!isScene3DMode || activeSceneViewModel == null || isUnifiedAssetPreviewMode) return;
+            if (activeSceneSnapshot != null) AlignInspectionCamera(activeSceneSnapshot, activeSceneViewModel);
+            if (activeSceneSnapshot is { } snapshot && !ReferenceEquals(SelectedSceneCamera, scenePlanarCamera.Source))
+                scenePlanarCamera.Frame(snapshot.FocusBoundsMin, snapshot.FocusBoundsMax, snapshot.BoundsMin, snapshot.BoundsMax, SceneAspect, SelectedSceneCamera);
             StopSceneFlyTimer();
             InvalidateSceneOcclusionCuller();
             lock (scene3DUploadLock) ClearPendingScene3DShaderFrameLocked();
@@ -1932,16 +1986,17 @@ void main()
         public void SyncScene3DSettingsFromViewModel()
         {
             if (!isScene3DMode || activeSceneViewModel == null) return;
-            sceneFreeCamera.MoveSpeed = (float)activeSceneViewModel.CameraMoveSpeed;
+            NavigationCamera.MoveSpeed = (float)activeSceneViewModel.CameraMoveSpeed;
             int modeIndex = Math.Clamp(activeSceneViewModel.SelectedDisplayModeIndex, 0, (int)Scene3DDisplayMode.ShadingHeatmap);
             lastSyncedVmDisplayModeIndex = modeIndex;
             _scene3DDisplayMode = (Scene3DDisplayMode)modeIndex;
             lastSyncedVmUseSceneLights = activeSceneViewModel.UseSceneLights;
             _scene3DUseSceneLights = activeSceneViewModel.UseSceneLights;
+            ComputeActiveScene3DMatrices(activeSceneViewModel, SceneAspect, out _, out _, out var eye);
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
                 activeSceneSnapshot?.SceneLights,
                 _scene3DUseSceneLights,
-                activeSceneSnapshot?.Environment, SelectedSceneCamera?.PositionRH ?? sceneFreeCamera.Position);
+                activeSceneSnapshot?.Environment, eye);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
             if (!activeSceneViewModel.UseOriginalShaders || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
             {

@@ -69,6 +69,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private readonly Dictionary<string, Scene3DCameraChoice> _projectCameras = new(StringComparer.Ordinal);
     private string? _cameraProjectRoot;
     private Scene3DCameraChoice _selectedCamera = Scene3DCameraChoice.Studio;
+    private int _selectedViewModeIndex;
     private bool _enableFrustumCulling = true;
     private bool _enableOcclusionCulling = true;
     private bool _showRenderers = true;
@@ -592,7 +593,11 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public bool IsSceneModeActive
     {
         get => _isSceneModeActive;
-        set => SetProperty(ref _isSceneModeActive, value);
+        set
+        {
+            if (SetProperty(ref _isSceneModeActive, value))
+                OnPropertyChanged(nameof(CameraRendererOverrideText));
+        }
     }
 
     public bool IsLoading
@@ -680,6 +685,26 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     }
 
     public BulkObservableCollection<Scene3DCameraChoice> CameraChoices { get; } = new();
+    public int SelectedViewModeIndex
+    {
+        get => _selectedViewModeIndex;
+        set
+        {
+            if (value is < 0 or > 2 || !SetProperty(ref _selectedViewModeIndex, value)) return;
+            NotifyViewChanged();
+        }
+    }
+
+    // Auto keeps the scene camera's native projection and transform, including isometric cameras.
+    internal bool UsesPlanarNavigation => SelectedViewModeIndex == 1 || (SelectedViewModeIndex == 0 &&
+        IsStudioCamera && _currentSnapshot?.Environment?.DefaultRenderer == PlayerRenderPipelineSettings.Renderer2D);
+    internal bool ForcePerspective => SelectedViewModeIndex == 2;
+    internal bool Uses2DRenderer => (SelectedCamera.Camera?.Renderer is { Length: > 0 } renderer
+        ? renderer : _currentSnapshot?.Environment?.DefaultRenderer) == PlayerRenderPipelineSettings.Renderer2D;
+    public string CameraRendererOverrideText => IsSceneModeActive && SelectedCamera.Camera?.Renderer is { Length: > 0 } name &&
+        name != _currentSnapshot?.Environment?.DefaultRenderer ? $"  • Camera renderer: {name}" : string.Empty;
+    public bool CanUseFreeCamera => (IsStudioCamera || ForcePerspective) && !UsesPlanarNavigation;
+
     public Scene3DCameraChoice SelectedCamera
     {
         get => _selectedCamera;
@@ -687,13 +712,21 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         {
             if (value == null || !SetProperty(ref _selectedCamera, value)) return;
             OnPropertyChanged(nameof(IsStudioCamera));
-            OnPropertyChanged(nameof(CameraModeBadgeText));
-            CameraChanged?.Invoke();
+            NotifyViewChanged();
         }
     }
 
+    private void NotifyViewChanged()
+    {
+        OnPropertyChanged(nameof(CanUseFreeCamera));
+        OnPropertyChanged(nameof(CameraRendererOverrideText));
+        OnPropertyChanged(nameof(CameraModeBadgeText));
+        CameraChanged?.Invoke();
+    }
+
     public bool IsStudioCamera => SelectedCamera.Camera == null;
-    public string CameraModeBadgeText => SelectedCamera.Camera?.Name ?? (_isFreeCameraEnabled ? "Free Cam (WASD+QE)" : "Orbit Cam");
+    public string CameraModeBadgeText => UsesPlanarNavigation ? "2D · Pan / Zoom" :
+        SelectedCamera.Camera?.Name ?? (_isFreeCameraEnabled ? "Free Cam (WASD+QE)" : "Orbit Cam");
 
     public bool EnableFrustumCulling
     {
@@ -1143,7 +1176,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         foreach (var camera in snapshot.Environment?.Cameras ?? [])
         {
             string id = camera.Source.EffectiveUniqueId;
-            string label = $"{camera.Name} ({camera.Source.SourceFileName} #{camera.Source.PathId})";
+            string projection = camera.OrthographicSize.HasValue ? "Orthographic" : "Perspective";
+            string renderer = camera.Renderer.Length > 0 ? $" · {camera.Renderer}" : string.Empty;
+            string label = $"{camera.Name} · {projection}{renderer} ({camera.Source.SourceFileName} #{camera.Source.PathId})";
             if (!camera.IsActive) label += " [inactive]";
             if (camera.IsOverlay) label += " [overlay]";
             localIds.Add(id);
@@ -1152,9 +1187,13 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
         foreach (var (id, choice) in _projectCameras)
             if (!localIds.Contains(id)) choices.Add(choice);
+        var active = choices.Where(c => c.FromCurrentScene && c.Camera is { IsActive: true, IsOverlay: false }).ToArray();
+        var tagged = active.Where(c => c.Camera!.IsMain).ToArray();
         CameraChoices.ReplaceAll(choices);
-        SelectedCamera = Scene3DCameraChoice.Studio;
+        SelectedCamera = tagged.Length == 1 ? tagged[0] : active.Length == 1 ? active[0] : Scene3DCameraChoice.Studio;
         OnPropertyChanged(nameof(SelectedCamera));
+        OnPropertyChanged(nameof(CanUseFreeCamera));
+        OnPropertyChanged(nameof(CameraRendererOverrideText));
         SceneTitle = snapshot.SceneTitle;
         ShadingSummaryText = BuildShadingSummaryText(snapshot);
         TotalItemCount = snapshot.Items.Count;

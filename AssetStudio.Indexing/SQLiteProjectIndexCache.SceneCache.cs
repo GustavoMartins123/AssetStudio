@@ -119,7 +119,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 17;
+        internal const int Scene3DLayoutCacheFormatVersion = 18;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -949,6 +949,7 @@ namespace AssetStudio.Indexing
                 {
                     bw.Write((byte)1);
                     bw.Write(env.HasRenderSettings);
+                    bw.Write(env.DefaultRenderer);
                     WriteCameras(bw, env.Cameras);
                     WriteGroupSelectors(bw, env.GroupSelectors);
                     WriteCameraVolumes(bw, env.CameraVolumes);
@@ -1370,6 +1371,7 @@ namespace AssetStudio.Indexing
             if (hasEnv != 0)
             {
                 bool hasRenderSettings = br.ReadBoolean();
+                string defaultRenderer = br.ReadString();
                 var cameras = ReadCameras(br);
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
@@ -1418,6 +1420,7 @@ namespace AssetStudio.Indexing
                 environment = new Scene3DEnvironmentInfo
                 {
                     HasRenderSettings = hasRenderSettings,
+                    DefaultRenderer = defaultRenderer,
                     Cameras = cameras,
                     GroupSelectors = groupSelectors,
                     CameraVolumes = cameraVolumes,
@@ -1598,6 +1601,7 @@ namespace AssetStudio.Indexing
                 bw.Write(camera.Source.PathId);
                 bw.Write(camera.Source.AssetUniqueId);
                 bw.Write(camera.Name);
+                bw.Write(camera.Renderer);
                 WriteVec3(bw, camera.PositionRH);
                 WriteVec3(bw, camera.ForwardRH);
                 WriteVec3(bw, camera.UpRH);
@@ -1634,6 +1638,7 @@ namespace AssetStudio.Indexing
             {
                 var source = new Scene3DAssetRef(br.ReadString(), br.ReadInt64(), br.ReadString());
                 string name = br.ReadString();
+                string renderer = br.ReadString();
                 var position = ReadVec3(br);
                 var forward = ReadVec3(br);
                 var up = ReadVec3(br);
@@ -1643,7 +1648,7 @@ namespace AssetStudio.Indexing
                 bool active = br.ReadBoolean(), main = br.ReadBoolean(), overlay = br.ReadBoolean();
                 var lens = br.ReadBoolean() ? new Scene3DPhysicalLens(br.ReadSingle(), new(br.ReadSingle(), br.ReadSingle()),
                     new(br.ReadSingle(), br.ReadSingle()), br.ReadInt32()) : null;
-                cameras[i] = new(source, name, position, forward, up, near, far, fov, size, mask, active, main, overlay, lens, ReadGrading(br));
+                cameras[i] = new(source, name, position, forward, up, near, far, fov, size, mask, active, main, overlay, lens, ReadGrading(br)) { Renderer = renderer };
             }
             return cameras;
         }

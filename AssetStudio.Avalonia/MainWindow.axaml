@@ -435,11 +435,12 @@
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                 <TextBlock x:Name="ProjectAnalysisBannerText"
                            Grid.Column="0"
-                           Text="{Binding ProjectSession.RuntimeBannerText}"
                            FontSize="12"
                            Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
                            TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" />
+                           VerticalAlignment="Center">
+                    <Run Text="{Binding ProjectSession.RuntimeBannerText}"/><Run Text="{Binding Scene3DPreview.CameraRendererOverrideText}"/>
+                </TextBlock>
                 <Button x:Name="SetDecryptionKeyButton"
                         Grid.Column="1"
                         Content="Set Decryption Key..."
@@ -1195,10 +1196,23 @@
                             <StackPanel Spacing="4">
                                 <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock Text="{Binding Scene3DPreview.SceneTitle}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource AppOverlayTextBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                                    <ComboBox Width="202" Height="22" MinHeight="22" Padding="6,1" FontSize="11" Margin="0,0,8,0"
+                                    <ComboBox Width="235" MinHeight="24" Padding="6,1" FontSize="11" Margin="0,0,8,0"
                                               ItemsSource="{Binding Scene3DPreview.CameraChoices}" SelectedItem="{Binding Scene3DPreview.SelectedCamera, Mode=TwoWay}"
-                                              ToolTip.Tip="Choose the AssetStudio camera, a scene camera, or a viewpoint from another scene opened in this project." />
-                                    <CheckBox Content="Free Cam (WASD+QE)" IsEnabled="{Binding Scene3DPreview.IsStudioCamera}" IsChecked="{Binding Scene3DPreview.IsFreeCameraEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
+                                              ToolTip.Tip="{Binding Scene3DPreview.SelectedCamera.Label}">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:Scene3DCameraChoice">
+                                                <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                    <ComboBox SelectedIndex="{Binding Scene3DPreview.SelectedViewModeIndex, Mode=TwoWay}"
+                                              MinHeight="24" Padding="6,1" Margin="0,0,8,0" FontSize="11"
+                                              ToolTip.Tip="Auto uses the camera projection. In 2D, drag to pan and scroll to zoom.">
+                                        <ComboBoxItem Content="Auto" />
+                                        <ComboBoxItem Content="2D" />
+                                        <ComboBoxItem Content="3D" />
+                                    </ComboBox>
+                                    <CheckBox Content="Free Cam (WASD+QE)" IsEnabled="{Binding Scene3DPreview.CanUseFreeCamera}" IsChecked="{Binding Scene3DPreview.IsFreeCameraEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
                                     <CheckBox Content="Frustum Cull" IsChecked="{Binding Scene3DPreview.EnableFrustumCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
                                     <CheckBox Content="Occlusion Cull" IsChecked="{Binding Scene3DPreview.EnableOcclusionCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="Software Hi-Z occlusion culling and distant small-feature culling" />
                                     <CheckBox Content="Renderers" IsChecked="{Binding Scene3DPreview.ShowRenderers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />

@@ -1094,6 +1094,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _hasLastFrameTime;
         private GpuTextureHandle _target, _depthTexture, _transparentDepthTexture;
         private ShaderPreviewRenderer.GpuTexture _opaqueCopy, _depthCopy;
+        private readonly HashSet<DynamicTextureKind> _decalInputs = new();
+        private readonly Dictionary<DynamicTextureKind, GpuTextureHandle> _decalTargets = new();
         private GpuGraphicsPipelineHandle _skyPipeline;
         private GpuBufferHandle _skyVertexBuffer, _skyIndexBuffer, _skyConstantBuffer;
         private bool _skyInitialized;
@@ -1227,7 +1229,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LightmapDir = 7,
             ShadowMask = 8,
             GlossyEnvironmentCube = 9,
-            ReflectionProbeAtlas = 10
+            ReflectionProbeAtlas = 10,
+            DecalColor,
+            DecalNormal
         }
 
         private enum DynamicStructuredKind : byte
@@ -4224,6 +4228,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return _opaqueCopy;
                 case DynamicTextureKind.CameraDepth:
                     return _depthCopy;
+                case DynamicTextureKind.DecalColor:
+                case DynamicTextureKind.DecalNormal:
+                    return new(_decalTargets[tex.DynamicKind], _depthCopy.Sampler);
                 case DynamicTextureKind.MainLightShadowMap:
                     return frameCtx.ShadowActive && _shadowMap.IsValid
                         ? ShadowMapTextureWithComparisonSampler
@@ -4946,6 +4953,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         binding.SamplerSlot,
                         ShaderPreviewService.IsCameraDepthInput(name) ? DynamicTextureKind.CameraDepth : DynamicTextureKind.CameraOpaque,
                         StaticTexture: default);
+                }
+                else if (scene.UniversalPipeline && binding.Dimension == ShaderPreviewTextureDimension.Texture2D
+                    && name is "_DBufferTexture0" or "_DBufferTexture1" or "_DBufferTexture2")
+                {
+                    var kind = name == "_DBufferTexture1" ? DynamicTextureKind.DecalNormal : DynamicTextureKind.DecalColor;
+                    _decalInputs.Add(kind);
+                    compiledTextures[i] = new(binding.Slot, binding.SamplerSlot, kind, default);
                 }
                 else
                 {
@@ -6083,6 +6097,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (width == _targetWidth && height == _targetHeight && _linearTargets == effectiveLinear
                 && _targetsUnified == unifiedMode && _target.IsValid)
             {
+                EnsureDecalTargets();
                 return;
             }
 
@@ -6096,6 +6111,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             _targetTextures.Clear();
+            _decalTargets.Clear();
             _targetSamplers.Clear();
             _targetWidth = width;
             _targetHeight = height;
@@ -6151,6 +6167,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
                 IncludeStencil: isD3D11)));
             _depthCopy = new ShaderPreviewRenderer.GpuTexture(depthCopy, TrackSampler(_device.CreateSampler(new PreviewSamplerDesc(0, 1, 1, 0))));
+            EnsureDecalTargets();
 
             GpuTextureHandle TrackTexture(GpuTextureHandle handle)
             {
@@ -6162,6 +6179,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 _targetSamplers.Add(handle);
                 return handle;
+            }
+        }
+
+        private void EnsureDecalTargets()
+        {
+            // URP loads its DBuffer at integer screen coordinates. Untouched pixels retain
+            // the render pass clear values, even when the frame contains no decal draws.
+            foreach (var kind in _decalInputs)
+            {
+                if (_decalTargets.ContainsKey(kind)) continue;
+                var image = _device.CreateTexture(new PreviewTextureDesc(_targetWidth, _targetHeight,
+                    PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource | PreviewTextureUsage.RenderTarget));
+                _targetTextures.Add(image);
+                _device.ClearColor(image, kind == DynamicTextureKind.DecalNormal
+                    ? new NumericsVector4(0.5f, 0.5f, 0.5f, 1) : NumericsVector4.UnitW);
+                _decalTargets.Add(kind, image);
             }
         }
 
