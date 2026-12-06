@@ -526,6 +526,15 @@ public sealed class Scene3DPreviewSnapshot
     public int UniqueTextureCount => UniqueTextures.Count;
     public int SkippedLodRendererCount { get; init; }
     public int SkippedAuxiliaryRendererCount { get; init; }
+    public int UnassignedMeshRendererCount { get; init; }
+
+    public bool CanPreview(bool entireScene, int reportedRendererCount)
+    {
+        if (Items.Count > 0) return true;
+        if (!entireScene) return false;
+        if (reportedRendererCount >= 0) return reportedRendererCount == UnassignedMeshRendererCount;
+        return UnassignedMeshRendererCount > 0 || Environment is { HasRenderSettings: true } or { Cameras.Length: > 0 };
+    }
 
     public int PbrItemCount
     {

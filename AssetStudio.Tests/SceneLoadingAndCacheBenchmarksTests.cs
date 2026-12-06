@@ -1179,6 +1179,10 @@ public sealed class SceneLoadingAndCacheBenchmarksTests
         Assert.False(culler.IsOccluded(touchingNear));
         Assert.True(culler.IsOccluded(behindControl));
 
+        culler.BeginFrame(vp, cam.Position, cam.NearPlane, 1280f, 720f);
+        culler.RasterizeOccluders([wall], occluderMeshes, drawnItems: new HashSet<int> { behindControl.Index });
+        Assert.False(culler.IsOccluded(behindControl, enableSmallFeatureCulling: false));
+
         // Also verify an angled close wall whose own triangles cross the near plane still clips and occludes objects behind it
         var angledWorld = System.Numerics.Matrix4x4.CreateScale(new System.Numerics.Vector3(30f, 20f, 0.2f))
             * System.Numerics.Matrix4x4.CreateRotationY(0.45f)

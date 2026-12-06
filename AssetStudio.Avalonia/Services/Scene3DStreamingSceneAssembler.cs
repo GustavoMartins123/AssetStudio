@@ -188,6 +188,7 @@ public static class Scene3DStreamingSceneAssembler
         var lightmaps = new List<Scene3DLightmapEntry>();
         int skippedLodCount = 0;
         int skippedAuxCount = 0;
+        int unassignedMeshRenderers = 0;
 
         Scene3DAssetRef ResolveSceneAssetRef(SerializedFile? ownerSf, int fileId, long pathId)
         {
@@ -253,6 +254,7 @@ public static class Scene3DStreamingSceneAssembler
                 loadedSceneFiles,
                 ref skippedLodCount,
                 ref skippedAuxCount,
+                ref unassignedMeshRenderers,
                 cancellationToken);
 
             Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
@@ -345,6 +347,7 @@ public static class Scene3DStreamingSceneAssembler
                     materializedFiles,
                     ref skippedLodCount,
                     ref skippedAuxCount,
+                    ref unassignedMeshRenderers,
                     cancellationToken);
             }
 
@@ -366,6 +369,7 @@ public static class Scene3DStreamingSceneAssembler
             return new Scene3DPreviewSnapshot
             {
                 SceneTitle = sceneTitle,
+                UnassignedMeshRendererCount = unassignedMeshRenderers,
                 SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, Scene3DSceneBuilder.MaxSceneLights, environment?.SunLight),
                 Environment = environment,
                 Lightmaps = lightmaps,
@@ -456,6 +460,7 @@ public static class Scene3DStreamingSceneAssembler
             meshColliderGeomByKey,
             skippedLodCount,
             skippedAuxCount,
+            unassignedMeshRenderers,
             cancellationToken);
     }
 
@@ -736,6 +741,7 @@ public static class Scene3DStreamingSceneAssembler
         HashSet<SerializedFile> discoveredSceneFiles,
         ref int skippedLodCount,
         ref int skippedAuxCount,
+        ref int unassignedMeshRenderers,
         CancellationToken cancellationToken)
     {
         var collected = new List<GameObject>(Math.Max(roots.Count * 8, 64));
@@ -902,7 +908,11 @@ public static class Scene3DStreamingSceneAssembler
 
             if (renderer != null)
             {
-                if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
+                if (Scene3DSceneBuilder.HasUnassignedMesh(go, renderer))
+                {
+                    unassignedMeshRenderers++;
+                }
+                else if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
                 {
                     skippedLodCount++;
                 }
@@ -2307,6 +2317,7 @@ public static class Scene3DStreamingSceneAssembler
         Dictionary<AssetRefKey, ColliderMeshGeometry> meshColliderGeomByKey,
         int skippedLodCount,
         int skippedAuxCount,
+        int unassignedMeshRenderers,
         CancellationToken cancellationToken)
     {
         var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
@@ -2739,6 +2750,7 @@ public static class Scene3DStreamingSceneAssembler
             RendererItemCount = rendererCount,
             ColliderItemCount = colliderCount,
             SkippedLodRendererCount = skippedLodCount,
+            UnassignedMeshRendererCount = unassignedMeshRenderers,
             SkippedAuxiliaryRendererCount = skippedAuxCount
         };
     }

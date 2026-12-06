@@ -128,6 +128,34 @@ public sealed class Scene3DEnvironmentExtractionTests
     }
 
     [Fact]
+    public void EmptyMeshSlotAllowsFullScenePreviewButAnUnresolvedMeshDoesNot()
+    {
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "levelA");
+        var mesh = CreateUnitCubeMesh(file, 100, "Cube");
+        long id = 1;
+        var go = CreateRenderedGo(file, ref id, "Navigation", mesh, default, out _);
+        go.m_IsActive = false;
+        foreach (long meshPathId in new long[] { 0, 200 })
+        {
+            go.m_MeshFilter!.m_Mesh = new(0, meshPathId, file);
+            var eager = Scene3DSceneBuilder.BuildFromRootGameObjects([go], "Scene");
+            var streamed = Scene3DStreamingSceneAssembler.BuildLazySceneMetadataSnapshot(
+                manager, null, [go], "Scene", true, 0, _ => null, (_, _) => false)!;
+            var bytes = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(streamed, out _);
+            var cached = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(
+                SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(bytes, "levelA")!);
+            foreach (var scene in new[] { eager, streamed, cached })
+            {
+                Assert.Empty(scene.Items);
+                Assert.Equal(meshPathId == 0, scene.CanPreview(entireScene: true, reportedRendererCount: 1));
+                Assert.False(scene.CanPreview(entireScene: false, reportedRendererCount: 1));
+                Assert.False(scene.CanPreview(entireScene: true, reportedRendererCount: 2));
+            }
+        }
+    }
+
+    [Fact]
     public void SceneCameraChoices_WorkWithoutUrpAndSurviveTheLayoutCache()
     {
         using var manager = new AssetsManager();

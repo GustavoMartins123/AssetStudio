@@ -1859,6 +1859,7 @@ public static class Scene3DSceneBuilder
             RendererItemCount = rendererCount,
             ColliderItemCount = colliderCount,
             SkippedLodRendererCount = layout.SkippedLodRendererCount,
+            UnassignedMeshRendererCount = layout.UnassignedMeshRendererCount,
             SkippedAuxiliaryRendererCount = layout.SkippedAuxiliaryRendererCount
         };
     }
@@ -2130,9 +2131,17 @@ public static class Scene3DSceneBuilder
             RendererItemCount = rendererCount,
             ColliderItemCount = colliderCount,
             SkippedLodRendererCount = layout.SkippedLodRendererCount,
+            UnassignedMeshRendererCount = layout.UnassignedMeshRendererCount,
             SkippedAuxiliaryRendererCount = layout.SkippedAuxiliaryRendererCount
         };
     }
+
+    internal static bool HasUnassignedMesh(GameObject go, Renderer renderer) => renderer switch
+    {
+        SkinnedMeshRenderer skinned => skinned.m_Mesh is { m_FileID: 0, m_PathID: 0 },
+        MeshRenderer => go.m_MeshFilter?.m_Mesh is { m_FileID: 0, m_PathID: 0 },
+        _ => false
+    };
 
     private static Scene3DPreviewSnapshot BuildFromGameObjectsCore(
         IReadOnlyList<GameObject> gameObjects,
@@ -2215,6 +2224,7 @@ public static class Scene3DSceneBuilder
         int colliderCount = 0;
         int skippedLodCount = 0;
         int skippedAuxCount = 0;
+        int unassignedMeshRenderers = 0;
         int totalGoCount = gameObjects.Count;
 
         for (int goIdx = 0; goIdx < totalGoCount; goIdx++)
@@ -2337,6 +2347,11 @@ public static class Scene3DSceneBuilder
 
             if (renderer != null)
             {
+                if (HasUnassignedMesh(go, renderer))
+                {
+                    unassignedMeshRenderers++;
+                    goto CollectColliders;
+                }
                 // Skip non-LOD0 renderers (same LODGroup filter as SceneGlbExporter)
                 if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
                 {
@@ -2644,6 +2659,7 @@ public static class Scene3DSceneBuilder
             RendererItemCount = rendererCount,
             ColliderItemCount = colliderCount,
             SkippedLodRendererCount = skippedLodCount,
+            UnassignedMeshRendererCount = unassignedMeshRenderers,
             SkippedAuxiliaryRendererCount = skippedAuxCount
         };
     }

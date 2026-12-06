@@ -233,6 +233,9 @@ public sealed class Scene3DShaderCompositeTests
         Assert.True(vis.Matches(snapshotA, vp1, 1280.4f, 719.6f, meshVersion: 7));
         Assert.False(vis.Matches(snapshotB, vp1, 1280f, 720f, meshVersion: 7));
         Assert.False(vis.Matches(snapshotA, vp2, 1280f, 720f, meshVersion: 7));
+        var slightlyMoved = vp1;
+        slightlyMoved.M41 += 0.000001f;
+        Assert.False(vis.Matches(snapshotA, slightlyMoved, 1280f, 720f, meshVersion: 7));
         Assert.False(vis.Matches(snapshotA, vp1, 1282f, 720f, meshVersion: 7));
         Assert.False(vis.Matches(snapshotA, vp1, 1280f, 720f, meshVersion: 8));
     }
@@ -276,14 +279,19 @@ public sealed class Scene3DShaderCompositeTests
             occluded.Add(i);
         }
 
-        control.PublishSceneOcclusionVisibilitySnapshot(
-            MeshPreviewControl.SceneOcclusionVisibilitySnapshot.Create(
-                snapshot,
-                vp,
-                viewportWidth: 1280f,
-                viewportHeight: 720f,
-                meshVersion: 0,
-                occludedItemIndices: occluded));
+        var published = MeshPreviewControl.SceneOcclusionVisibilitySnapshot.Create(
+            snapshot,
+            vp,
+            viewportWidth: 1280f,
+            viewportHeight: 720f,
+            meshVersion: 0,
+            occludedItemIndices: occluded);
+        var beforePublication = control.SceneShaderDirtyVersion;
+        control.PublishSceneOcclusionVisibilitySnapshot(published);
+        Assert.True(control.SceneShaderDirtyVersion > beforePublication);
+        var afterPublication = control.SceneShaderDirtyVersion;
+        control.PublishSceneOcclusionVisibilitySnapshot(published);
+        Assert.Equal(afterPublication, control.SceneShaderDirtyVersion);
 
         // Add a live transform override on item 0: overridden items bypass static occlusion culling.
         control.ApplyScene3DLiveTransformOverride(new Scene3DLiveTransformOverride(
@@ -300,7 +308,14 @@ public sealed class Scene3DShaderCompositeTests
         Assert.Contains(withOcclusionReq.Items, static x => x.Item.Index == 2 && x.IsShadowOnlyCapture && x.ViewDepth >= 1_000_000f);
         Assert.Contains(withOcclusionReq.Items, static x => x.Item.Index == 1 && !x.IsShadowOnlyCapture);
         vm.EnableShadows = false;
-        Assert.Equal(33, control.CaptureScene3DShaderViewRequest()!.Items.Count);
+        var culled = control.CaptureScene3DShaderViewRequest()!;
+        Assert.Equal(33, culled.Items.Count);
+        var preparationOrder = MainWindow.BuildSceneShaderPreparationOrder(snapshot, culled.Items);
+        Assert.Equal(snapshot.Items.Count, preparationOrder.Count);
+        Assert.Equal(culled.Items.Select(entry => entry.Item.Index).Order(),
+            preparationOrder.Take(33).Select(item => item.Index).Order());
+        Assert.Equal(snapshot.Items.Select(item => item.Index).Order(), preparationOrder.Select(item => item.Index).Order());
+        Assert.Equal(snapshot.Items, MainWindow.BuildSceneShaderPreparationOrder(snapshot, []));
         vm.EnableShadows = true;
         Assert.Equal(0, culler.RasterizedTriangleCount);
 

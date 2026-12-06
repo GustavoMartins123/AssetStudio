@@ -107,6 +107,7 @@ namespace AssetStudio.Indexing
         public System.Numerics.Vector3 FocusBoundsMax { get; init; }
         public int SkippedLodRendererCount { get; init; }
         public int SkippedAuxiliaryRendererCount { get; init; }
+        public int UnassignedMeshRendererCount { get; init; }
         public IReadOnlyList<CachedScene3DUniqueMeshEntry> UniqueMeshes { get; init; } = Array.Empty<CachedScene3DUniqueMeshEntry>();
         public IReadOnlyList<CachedScene3DTextureEntry> UniqueTextures { get; init; } = Array.Empty<CachedScene3DTextureEntry>();
         public IReadOnlyList<CachedScene3DInstanceEntry> Items { get; init; } = Array.Empty<CachedScene3DInstanceEntry>();
@@ -119,7 +120,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 18;
+        internal const int Scene3DLayoutCacheFormatVersion = 19;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -752,6 +753,7 @@ namespace AssetStudio.Indexing
                 WriteVec3(bw, snapshot.FocusBoundsMax);
                 bw.Write(snapshot.SkippedLodRendererCount);
                 bw.Write(snapshot.SkippedAuxiliaryRendererCount);
+                bw.Write(snapshot.UnassignedMeshRendererCount);
 
                 bw.Write(fileNames.Count);
                 for (int i = 0; i < fileNames.Count; i++)
@@ -1057,6 +1059,7 @@ namespace AssetStudio.Indexing
             var focusMax = ReadVec3(br);
             int skippedLod = br.ReadInt32();
             int skippedAux = br.ReadInt32();
+            int unassignedMeshRenderers = br.ReadInt32();
 
             int fileNameCount = br.ReadInt32();
             var fileNames = fileNameCount > 0 ? new string[fileNameCount] : Array.Empty<string>();
@@ -1509,6 +1512,7 @@ namespace AssetStudio.Indexing
                 FocusBoundsMax = focusMax,
                 SkippedLodRendererCount = skippedLod,
                 SkippedAuxiliaryRendererCount = skippedAux,
+                UnassignedMeshRendererCount = unassignedMeshRenderers,
                 UniqueMeshes = uniqueMeshes,
                 UniqueTextures = uniqueTextures,
                 Items = items,

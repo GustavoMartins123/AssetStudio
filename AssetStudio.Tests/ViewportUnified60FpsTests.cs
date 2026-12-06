@@ -939,15 +939,17 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
-    public void UrpScene_ShaderToggleControlsFramesAndInspectionAssets()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShaderToggleControlsFramesAndInspectionAssetsAcrossPipelines(bool universal)
     {
         var control = CreateScene3DControl(out _, out var vm);
         var snapshot = new Scene3DPreviewSnapshot
         {
             UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0 }],
             UniqueTextures = [new(0, "baseMap", false)],
-            Environment = new Scene3DEnvironmentInfo { CameraVolumes = new(false, null, []) }
+            Environment = new Scene3DEnvironmentInfo { CameraVolumes = universal ? new(false, null, []) : null }
         };
         vm.LoadSnapshot(snapshot);
         SetPrivateField(control, "activeSceneSnapshot", snapshot);
@@ -1603,8 +1605,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         Assert.Empty(pendingFastMeshes);
         Assert.Equal(0L, (long)typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshBytes", PrivateInstance)!.GetValue(window)!);
-        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderHadStreamedMeshesForSnapshot", PrivateInstance)!.GetValue(window)!);
-        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderNeedsPostStreamMeshResync", PrivateInstance)!.GetValue(window)!);
+        Assert.Equal(snapshot.Items, MainWindow.BuildSceneShaderPreparationOrder(snapshot, []));
     }
 
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()

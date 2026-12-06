@@ -739,7 +739,7 @@ void main()
             {
                 if (!ReferenceEquals(activeSceneSnapshot, snapshot) || !ShouldDeferOpenGlStreamingUploads())
                     return default;
-                bool meshes = streamMeshes && snapshot.UniqueMeshCount > 0 && snapshot.Environment?.UsesUniversalPipeline == true;
+                bool meshes = streamMeshes && snapshot.UniqueMeshCount > 0;
                 bool textures = snapshot.UniqueTextureCount > 0;
                 scene3DGlMeshesDeferred |= meshes;
                 scene3DGlTexturesDeferred |= textures;
@@ -2063,7 +2063,7 @@ void main()
 
         private void InvalidateSceneOcclusionCuller()
         {
-            System.Threading.Volatile.Write(ref latestSceneOcclusionSnapshot, null);
+            PublishSceneOcclusionVisibilitySnapshot(null);
         }
 
         private void TryCleanupPendingScene3DGpuResources()
@@ -2868,7 +2868,8 @@ void main()
                 var occludersSnapshot = sceneOccluderMeshes;
                 if (occludersSnapshot != null)
                 {
-                    sceneOcclusionCuller.RasterizeOccluders(sceneFrustumVisibleScratch, occludersSnapshot, gpuTexAlpha);
+                    sceneOcclusionCuller.RasterizeOccluders(sceneFrustumVisibleScratch, occludersSnapshot, gpuTexAlpha,
+                        drawnItems: unifiedPresented ? sceneShaderFrame!.RenderedItemIndices : null);
                 }
 
                 sceneOccludedIndicesScratch.Clear();

@@ -251,9 +251,7 @@ public partial class MainWindow
             && !string.IsNullOrWhiteSpace(cacheSignature)
             && !string.IsNullOrWhiteSpace(sceneCacheKey);
 
-        bool CanPreview(Scene3DPreviewSnapshot scene) => scene.Items.Count > 0 ||
-            (entireScene && descriptor is not { RendererCount: > 0 } &&
-             (descriptor is { RendererCount: 0 } || scene.Environment is { HasRenderSettings: true } or { Cameras.Length: > 0 }));
+        int reportedRenderers = descriptor?.RendererCount ?? -1;
 
         try
         {
@@ -276,7 +274,7 @@ public partial class MainWindow
 
                     ReportPreviewLoading(50, $"Loaded cached 3D layout: {cachedLayout.Items.Count:N0} instances, {cachedLayout.UniqueMeshes.Count:N0} unique meshes...");
                     var metadataSnapshot = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(cachedLayout, token);
-                    if (CanPreview(metadataSnapshot))
+                    if (metadataSnapshot.CanPreview(entireScene, reportedRenderers))
                     {
                         loadedFromScene3DCache = true;
                         useStreamingGpuUpload = true;
@@ -296,7 +294,7 @@ public partial class MainWindow
                 {
                     token.ThrowIfCancellationRequested();
                     List<GameObject>? alreadyLoadedRoots = null;
-                    if (!entireScene && previewTargetNode != null)
+                    if (previewTargetNode != null && (!entireScene || descriptor == null))
                     {
                         var collected = CollectRootGameObjectsForPreview(previewTargetNode);
                         if (collected.Count > 0)
@@ -304,6 +302,8 @@ public partial class MainWindow
                             alreadyLoadedRoots = collected;
                         }
                     }
+
+                    if (descriptor == null && alreadyLoadedRoots == null) return null;
 
                     long targetSubtreePathId = !entireScene && previewTargetNode != null
                         ? (previewTargetNode.GameObject?.m_PathID ?? previewTargetNode.CachedGameObjectPathId)
@@ -324,17 +324,12 @@ public partial class MainWindow
                         cancellationToken: token,
                         progressCallback: (pct, _, msg) => ReportPreviewLoading(pct, msg));
 
-                    if (lazyBuilt != null && CanPreview(lazyBuilt))
-                    {
-                        useStreamingGpuUpload = true;
-                        return lazyBuilt;
-                    }
-
-                    return null;
+                    useStreamingGpuUpload = true;
+                    return lazyBuilt ?? throw new InvalidDataException($"Could not read the scene graph for '{title}'.");
                 }, token);
             }
 
-            // 3. Eager / in-memory fallback path (used when LazyLoading is disabled or files exist only in memory)
+            // Assemble from loaded objects when the project is eager or the selection exists only in memory.
             if (snapshot == null)
             {
                 if (!assetsManager.LazyLoading && sceneRoot != null && sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
@@ -1005,13 +1000,13 @@ public partial class MainWindow
                 return;
             }
 
-            if (!CanPreview(snapshot))
+            if (!snapshot.CanPreview(entireScene, reportedRenderers))
             {
                 ViewModel.Scene3DPreview.EndLoading();
                 GLPreviewControl.IsVisible = false;
                 PreviewLabel.IsVisible = true;
-                string detail = descriptor is { RendererCount: > 0 }
-                    ? $"No renderable mesh geometry could be materialized for '{title}' (scene reports {descriptor.RendererCount:N0} renderer(s) — referenced mesh bundles may be encrypted or missing)."
+                string detail = entireScene && reportedRenderers > snapshot.UnassignedMeshRendererCount
+                    ? $"Could not load renderable geometry for '{title}'. The scene reports {reportedRenderers:N0} renderer(s), {snapshot.UnassignedMeshRendererCount:N0} with no mesh assigned."
                     : $"No renderable meshes or colliders were found in '{title}'.";
                 StatusStripUpdate(detail);
                 await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", detail);
@@ -1031,7 +1026,7 @@ public partial class MainWindow
             Volatile.Write(ref previewFinishedLoading, true);
             ResetScene3DSessionEdits();
             ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
-            useStreamingGpuUpload |= snapshot.Environment?.UsesUniversalPipeline == true;
+            useStreamingGpuUpload |= ViewModel.Scene3DPreview.UseOriginalShaders;
             if (useStreamingGpuUpload)
             {
                 GLPreviewControl.LoadFullScene3DStreaming(snapshot, ViewModel.Scene3DPreview);
@@ -1043,7 +1038,7 @@ public partial class MainWindow
             GLPreviewControl.Focus();
 
             var cacheSuffix = loadedFromScene3DCache ? " [cached layout]" : string.Empty;
-            var streamPart = snapshot.Environment?.UsesUniversalPipeline == true
+            var streamPart = ViewModel.Scene3DPreview.UseOriginalShaders
                 ? $", {snapshot.UniqueMeshCount:N0} unique mesh(es)"
                 : useStreamingGpuUpload
                 ? $", streaming {snapshot.UniqueMeshCount:N0} mesh(es)"
@@ -1051,11 +1046,13 @@ public partial class MainWindow
             var texPart = snapshot.UniqueTextureCount > 0
                 ? $", {snapshot.UniqueTextureCount:N0} texture(s)..."
                 : (useStreamingGpuUpload ? "..." : ")");
-            StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s){streamPart}{texPart} {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
+            StatusStripUpdate(snapshot.Items.Count == 0 && snapshot.UnassignedMeshRendererCount > 0
+                ? $"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.UnassignedMeshRendererCount:N0} renderer(s) with no mesh assigned, {snapshot.Environment?.Cameras.Length ?? 0:N0} camera(s)."
+                : $"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s){streamPart}{texPart} {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
 
             // Stream GPU meshes and/or textures asynchronously 1 bundle at a time via ephemeral UnityFsBlockStream
             // (zero whole-bundle retention in assetsManager, bounded staging RAM, scene already interactive!).
-            if (useStreamingGpuUpload || snapshot.UniqueTextureCount > 0)
+            if ((useStreamingGpuUpload && snapshot.UniqueMeshCount > 0) || snapshot.UniqueTextureCount > 0)
             {
                 _ = StreamScene3DPreviewAssetsAsync(snapshot, title, cacheSuffix, streamMeshes: useStreamingGpuUpload, token, cts);
                 // Transfer CTS ownership to the streaming task so closing/cancelling aborts mesh & texture streaming too.

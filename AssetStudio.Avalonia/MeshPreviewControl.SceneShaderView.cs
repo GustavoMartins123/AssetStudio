@@ -237,8 +237,15 @@ void main()
                     && MeshVersion == meshVersion
                     && MathF.Abs(ViewportWidth - viewportWidth) <= 0.5f
                     && MathF.Abs(ViewportHeight - viewportHeight) <= 0.5f
-                    && AreViewProjectionsApproximatelyEqual(ViewProj, viewProj);
+                    && ViewProj == viewProj;
             }
+
+            public bool HasSameVisibility(SceneOcclusionVisibilitySnapshot other) =>
+                Matches(other.Snapshot, other.ViewProj, other.ViewportWidth, other.ViewportHeight, other.MeshVersion)
+                && OccludedCount == other.OccludedCount
+                && _occludedBits.AsSpan().SequenceEqual(other._occludedBits)
+                && (_overflowOccludedIndices == null ? other._overflowOccludedIndices == null :
+                    other._overflowOccludedIndices != null && _overflowOccludedIndices.SetEquals(other._overflowOccludedIndices));
 
             public bool IsOccluded(int itemIndex)
             {
@@ -389,7 +396,10 @@ void main()
 
         internal void PublishSceneOcclusionVisibilitySnapshot(SceneOcclusionVisibilitySnapshot? snapshot)
         {
-            Volatile.Write(ref latestSceneOcclusionSnapshot, snapshot);
+            var previous = Interlocked.Exchange(ref latestSceneOcclusionSnapshot, snapshot);
+            if ((previous is { OccludedCount: > 0 } || snapshot is { OccludedCount: > 0 })
+                && (previous == null || snapshot == null || !previous.HasSameVisibility(snapshot)))
+                MarkSceneShaderDirty();
         }
 
         private void ResetScene3DShaderCameraTracking()

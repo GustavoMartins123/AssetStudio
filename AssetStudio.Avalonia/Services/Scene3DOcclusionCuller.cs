@@ -107,6 +107,7 @@ public sealed class Scene3DOcclusionCuller
             || item.AlphaMode != 0
             || item.PreserveAlpha
             || item.IsCollider
+            || item.IsShadowsOnly
             || !item.IsActive
             || item.Tint.W < 0.99f)
         {
@@ -168,7 +169,8 @@ public sealed class Scene3DOcclusionCuller
         bool[]? textureHasAlpha = null,
         int triangleBudget = DefaultTriangleBudget,
         int maxOccluders = DefaultMaxOccluders,
-        int maxTrianglesPerOccluder = DefaultMaxTrianglesPerOccluder)
+        int maxTrianglesPerOccluder = DefaultMaxTrianglesPerOccluder,
+        IReadOnlySet<int>? drawnItems = null)
     {
         if (candidates == null || candidates.Count == 0 || occluderMeshes == null || occluderMeshes.Count == 0)
         {
@@ -192,7 +194,7 @@ public sealed class Scene3DOcclusionCuller
         for (int i = 0; i < candidates.Count; i++)
         {
             var item = candidates[i];
-            if (!IsEligibleOccluder(item, textureHasAlpha))
+            if (!IsEligibleOccluder(item, textureHasAlpha) || (drawnItems != null && !drawnItems.Contains(item.Index)))
             {
                 continue;
             }
