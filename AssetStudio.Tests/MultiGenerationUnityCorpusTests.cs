@@ -187,9 +187,19 @@ namespace AssetStudio.Tests
 
         [Theory]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
+        [InlineData("2019.4/player-mono/sharedassets0.assets", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
+        [InlineData("2019.4/StandaloneWindows64/sprites", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
+        [InlineData("2019.4/StandaloneWindows64/hdr-terrain", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null, "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2021.3/StandaloneWindows64/sprites", null, "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2021.3/StandaloneWindows64/hdr-terrain", null, "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2022.3/player-mono/sharedassets0.assets", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2022.3/StandaloneWindows64/sprites", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2022.3/StandaloneWindows64/hdr-terrain", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("6000.0/StandaloneWindows64/sprites", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("6000.0/StandaloneWindows64/hdr-terrain", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null, "6000.3.18f1", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lzma/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
@@ -235,7 +245,10 @@ namespace AssetStudio.Tests
                 ClassIDType.Material,
                 ClassIDType.AnimationClip,
                 ClassIDType.AnimatorController,
-                ClassIDType.Sprite
+                ClassIDType.Sprite,
+                ClassIDType.Terrain,
+                ClassIDType.TerrainData,
+                ClassIDType.TerrainLayer
             };
 
             foreach (var info in sf.m_Objects)
@@ -260,6 +273,18 @@ namespace AssetStudio.Tests
             {
                 Assert.False(smr.IsTruncated, $"{fixtureRelativePath}: SkinnedMeshRenderer {smr.m_PathID} truncated");
                 Assert.False(smr.UsedTypeTreeFallback, $"{fixtureRelativePath}: SkinnedMeshRenderer {smr.m_PathID} used TypeTree fallback");
+            }
+            foreach (var terrain in sf.Objects.OfType<Terrain>())
+            {
+                Assert.False(terrain.IsTruncated, $"{fixtureRelativePath}: Terrain {terrain.m_PathID} truncated");
+            }
+            foreach (var terrainData in sf.Objects.OfType<TerrainData>())
+            {
+                Assert.False(terrainData.IsTruncated, $"{fixtureRelativePath}: TerrainData {terrainData.m_PathID} truncated");
+            }
+            foreach (var terrainLayer in sf.Objects.OfType<TerrainLayer>())
+            {
+                Assert.False(terrainLayer.IsTruncated, $"{fixtureRelativePath}: TerrainLayer {terrainLayer.m_PathID} truncated");
             }
         }
 
@@ -1495,6 +1520,548 @@ namespace AssetStudio.Tests
                     SpriteHelper.ClearAtlasCache();
                 }
             }
+        }
+
+        [Theory]
+        [InlineData("2019.4/StandaloneWindows64/sprites", false)]
+        [InlineData("2021.3/StandaloneWindows64/sprites", false)]
+        [InlineData("2022.3/StandaloneWindows64/sprites", false)]
+        [InlineData("6000.0/StandaloneWindows64/sprites", false)]
+        [InlineData("6000.5/StandaloneWindows64/sprites", false)]
+        [InlineData("6000.5/Android/sprites", true)]
+        public void RealUnitySpritesAndAtlasFixtures_ExtractAllSpritesWithValidPngDimensionsAndPixels(
+            string spriteBundleRelativePath,
+            bool isLossyAndroidAtlas)
+        {
+            var expectedShapes = new Dictionary<string, (int Width, int Height)>(StringComparer.Ordinal)
+            {
+                ["wide_a"] = (96, 20),
+                ["tall_b"] = (20, 96),
+                ["wide_c"] = (72, 18),
+                ["tall_d"] = (18, 72),
+                ["box_e"] = (40, 28),
+                ["box_f"] = (28, 40),
+                ["wide_g"] = (120, 14),
+                ["tall_h"] = (14, 120),
+                ["ring_i"] = (48, 48),
+                ["ell_j"] = (50, 34),
+                ["ell_k"] = (34, 50),
+                ["bar_l"] = (88, 24)
+            };
+
+            SpriteHelper.ClearAtlasCache();
+            try
+            {
+                using var manager = new AssetsManager();
+                manager.LoadFiles(UnityFixtureCorpus.File(spriteBundleRelativePath));
+                var sf = Assert.Single(manager.assetsFileList);
+
+                // Verify exact-byte object read and exact TypeTree match on every object in the bundle.
+                foreach (var info in sf.m_Objects)
+                {
+                    var reader = new ObjectReader(sf.reader, sf, info);
+                    reader.Reset();
+                    AssetsManager.CreateObjectFromReader(reader);
+                    long consumed = reader.Position - info.byteStart;
+                    Assert.True(consumed <= info.byteSize, $"{spriteBundleRelativePath}: {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                    if (reader.type is ClassIDType.Sprite or ClassIDType.Texture2D)
+                    {
+                        Assert.Equal(info.byteSize, consumed);
+                    }
+                    if (info.serializedType?.m_Type != null)
+                    {
+                        reader.Reset();
+                        TypeTreeHelper.ReadType(info.serializedType.m_Type, reader);
+                        Assert.Equal(info.byteSize, reader.Position - info.byteStart);
+                    }
+                }
+
+                var atlas = Assert.Single(sf.Objects.OfType<SpriteAtlas>());
+                Assert.Equal("FixtureAtlas", atlas.m_Name);
+                Assert.Equal(12, atlas.m_PackedSprites.Length);
+
+                var sprites = sf.Objects.OfType<Sprite>().ToDictionary(s => s.m_Name, s => s, StringComparer.Ordinal);
+                Assert.Equal(12, sprites.Count);
+
+                foreach (var (name, (expectedW, expectedH)) in expectedShapes)
+                {
+                    Assert.True(sprites.TryGetValue(name, out var sprite), $"{spriteBundleRelativePath}: missing sprite '{name}'.");
+
+                    // 1) Default extraction via SpriteHelper
+                    using (var img = sprite!.GetImage())
+                    {
+                        Assert.NotNull(img);
+                        Assert.InRange(img!.Width, 1, expectedW);
+                        Assert.InRange(img.Height, 1, expectedH);
+                        using var pngStream = img.ConvertToStream(ImageFormat.Png);
+                        Assert.NotNull(pngStream);
+                        var pngBytes = pngStream!.ToArray();
+                        Assert.True(pngBytes.Length > 8 && pngBytes.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }));
+                        using var decoded = SKBitmap.Decode(pngBytes);
+                        Assert.NotNull(decoded);
+                        Assert.Equal(img.Width, decoded!.Width);
+                        Assert.Equal(img.Height, decoded.Height);
+
+                        bool hasOpaque = false;
+                        bool hasTransparent = false;
+                        for (int y = 0; y < decoded.Height && (!hasOpaque || !hasTransparent); y++)
+                        {
+                            for (int x = 0; x < decoded.Width; x++)
+                            {
+                                byte a = decoded.GetPixel(x, y).Alpha;
+                                if (a >= 200) hasOpaque = true;
+                                if (a <= (isLossyAndroidAtlas ? 20 : 0)) hasTransparent = true;
+                            }
+                        }
+                        Assert.True(hasOpaque, $"{spriteBundleRelativePath}/{name}: expected opaque sprite pixels.");
+                        Assert.True(hasTransparent, $"{spriteBundleRelativePath}/{name}: expected transparent notch pixels.");
+                    }
+
+                    // 2) Full original rect extraction verifies exact source dimensions and known marker/notch pixels
+                    using (var padded = sprite.GetImage(new SpriteExtractionOptions { PreserveOriginalRect = true }))
+                    {
+                        Assert.NotNull(padded);
+                        Assert.Equal(expectedW, padded!.Width);
+                        Assert.Equal(expectedH, padded.Height);
+                        using var pngStream = padded.ConvertToStream(ImageFormat.Png);
+                        Assert.NotNull(pngStream);
+                        using var decoded = SKBitmap.Decode(pngStream!.ToArray());
+                        Assert.NotNull(decoded);
+                        Assert.Equal(expectedW, decoded!.Width);
+                        Assert.Equal(expectedH, decoded.Height);
+
+                        // White opaque 4x4 marker at Unity (x < 4, y > h - 5) -> top-left (1, 1) after vertical flip
+                        var marker = decoded.GetPixel(1, 1);
+                        int minChannel = isLossyAndroidAtlas ? 215 : 245;
+                        Assert.True(marker.Red >= minChannel && marker.Green >= minChannel && marker.Blue >= minChannel && marker.Alpha >= minChannel,
+                            $"{spriteBundleRelativePath}/{name}: expected white marker at (1,1), got RGBA({marker.Red},{marker.Green},{marker.Blue},{marker.Alpha})");
+
+                        // Transparent notch at Unity (x > 2w/3, y < h/3) -> bottom-right (w - 2, h - 2) after flip
+                        var notch = decoded.GetPixel(expectedW - 2, expectedH - 2);
+                        Assert.True(notch.Alpha <= (isLossyAndroidAtlas ? 20 : 0),
+                            $"{spriteBundleRelativePath}/{name}: expected transparent notch at ({expectedW - 2},{expectedH - 2}), got alpha={notch.Alpha}");
+                    }
+                }
+
+                // 3) SpriteAtlas batch export produces 12 PNGs and valid metadata manifest
+                using var temp = new TempDirectory();
+                var batchResult = SpriteAtlasMetadataExporter.ExportSpriteAtlasBatch(
+                    atlas,
+                    temp.Path,
+                    new SpriteAtlasExportOptions
+                    {
+                        ImageFormat = ImageFormat.Png,
+                        PreserveOriginalRect = true
+                    });
+                Assert.Equal(12, batchResult.TotalSprites);
+                Assert.Equal(12, batchResult.ExportedImages);
+                Assert.Equal(0, batchResult.FailedImages);
+                Assert.NotNull(batchResult.ManifestPath);
+                Assert.True(File.Exists(batchResult.ManifestPath));
+                using var manifestDoc = JsonDocument.Parse(File.ReadAllText(batchResult.ManifestPath!, Encoding.UTF8));
+                Assert.Equal("FixtureAtlas", manifestDoc.RootElement.GetProperty("atlasName").GetString());
+                Assert.Equal(12, manifestDoc.RootElement.GetProperty("sprites").GetArrayLength());
+            }
+            finally
+            {
+                SpriteHelper.ClearAtlasCache();
+            }
+        }
+
+        [Theory]
+        [InlineData("2019.4/player-mono/sharedassets0.assets", "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies)]
+        [InlineData("2022.3/player-mono/sharedassets0.assets", "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport)]
+        [InlineData("6000.5/player-mono/sharedassets0.assets", "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree)]
+        public void RealUnityMonoPlayerFixtures_StreamedResSAndResourceExportVerification(
+            string playerAssetsRelativePath,
+            string expectedUnityVersion,
+            SerializedFileFormatVersion expectedFormat)
+        {
+            using var manager = new AssetsManager();
+            manager.LoadFiles(UnityFixtureCorpus.File(playerAssetsRelativePath));
+            var sf = Assert.Single(manager.assetsFileList);
+
+            Assert.Equal(expectedFormat, sf.header.m_Version);
+            Assert.StartsWith(expectedUnityVersion, sf.unityVersion, StringComparison.Ordinal);
+            Assert.Equal(BuildTarget.StandaloneWindows64, sf.m_TargetPlatform);
+
+            var exactClasses = new HashSet<ClassIDType>
+            {
+                ClassIDType.Texture2D,
+                ClassIDType.AudioClip,
+                ClassIDType.TextAsset,
+                ClassIDType.Mesh,
+                ClassIDType.Material,
+                ClassIDType.AnimationClip,
+                ClassIDType.AnimatorController
+            };
+            foreach (var info in sf.m_Objects)
+            {
+                var reader = new ObjectReader(sf.reader, sf, info);
+                reader.Reset();
+                AssetsManager.CreateObjectFromReader(reader);
+                long consumed = reader.Position - info.byteStart;
+                Assert.True(consumed <= info.byteSize, $"{playerAssetsRelativePath}: {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                if (exactClasses.Contains(reader.type))
+                {
+                    Assert.Equal(info.byteSize, consumed);
+                }
+            }
+
+            // 1) Streamed Texture2D assets backed by sibling .resS file decode to valid PNGs
+            var streamedTextures = sf.Objects.OfType<Texture2D>()
+                .Where(t => t.m_StreamData is { size: > 0 } && !string.IsNullOrEmpty(t.m_StreamData.path))
+                .ToList();
+            Assert.NotEmpty(streamedTextures);
+            Assert.All(streamedTextures, t => Assert.EndsWith(".resS", t.m_StreamData!.path, StringComparison.OrdinalIgnoreCase));
+
+            foreach (var tex in streamedTextures)
+            {
+                using var pngStream = tex.ConvertToStream(ImageFormat.Png, flip: true, unpackNormalMap: false);
+                Assert.NotNull(pngStream);
+                var pngBytes = pngStream!.ToArray();
+                Assert.True(pngBytes.Length > 8 && pngBytes.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }));
+                using var bmp = SKBitmap.Decode(pngBytes);
+                Assert.NotNull(bmp);
+                Assert.Equal(tex.m_Width, bmp!.Width);
+                Assert.Equal(tex.m_Height, bmp.Height);
+            }
+
+            var rgbaTex = Assert.Single(streamedTextures, t => t.m_Name == "tex_rgba32");
+            AssertTextureMatchesTruthPng(rgbaTex, UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern64.png"));
+
+            // 2) Streamed PCM AudioClip backed by sibling .resource file converts to valid RIFF/WAVE WAV matching Truth
+            var streamedPcmClips = sf.Objects.OfType<AudioClip>()
+                .Where(a => !string.IsNullOrEmpty(a.m_Source) && a.m_CompressionFormat == AudioCompressionFormat.PCM)
+                .ToList();
+            Assert.NotEmpty(streamedPcmClips);
+            Assert.All(streamedPcmClips, a => Assert.EndsWith(".resource", a.m_Source, StringComparison.OrdinalIgnoreCase));
+
+            foreach (var clip in streamedPcmClips)
+            {
+                var wav = new AudioClipConverter(clip).ConvertToWav();
+                Assert.NotNull(wav);
+                Assert.Equal("RIFF", Encoding.ASCII.GetString(wav!, 0, 4));
+                Assert.Equal("WAVE", Encoding.ASCII.GetString(wav, 8, 4));
+                Assert.True(wav.Length > 44);
+            }
+
+            var sinePcm = Assert.Single(streamedPcmClips, a => a.m_Name == "sine_pcm");
+            var sineWav = new AudioClipConverter(sinePcm).ConvertToWav();
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_mono.wav")), sineWav);
+        }
+
+        [Theory]
+        [InlineData("2019.4/StandaloneWindows64/hdr-terrain", "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies)]
+        [InlineData("2021.3/StandaloneWindows64/hdr-terrain", "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport)]
+        [InlineData("2022.3/StandaloneWindows64/hdr-terrain", "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport)]
+        [InlineData("6000.0/StandaloneWindows64/hdr-terrain", "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport)]
+        public void RealUnityHdrAndTerrainFixtures_ReadExportAndGeometryVerification(
+            string fixtureRelativePath,
+            string expectedUnityVersion,
+            SerializedFileFormatVersion expectedFormat)
+        {
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+            using var manager = new AssetsManager();
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+
+            Assert.Equal(expectedFormat, sf.header.m_Version);
+            Assert.StartsWith(expectedUnityVersion, sf.unityVersion, StringComparison.Ordinal);
+            Assert.Equal(BuildTarget.StandaloneWindows64, sf.m_TargetPlatform);
+
+            // 1) Exact-byte read and TypeTree match for Texture2D, Terrain, TerrainData, TerrainLayer
+            var checkedClasses = new HashSet<ClassIDType>
+            {
+                ClassIDType.Texture2D,
+                ClassIDType.Terrain,
+                ClassIDType.TerrainData,
+                ClassIDType.TerrainLayer
+            };
+            foreach (var info in sf.m_Objects)
+            {
+                var reader = new ObjectReader(sf.reader, sf, info);
+                reader.Reset();
+                AssetsManager.CreateObjectFromReader(reader);
+                long consumed = reader.Position - info.byteStart;
+                Assert.True(consumed <= info.byteSize, $"{fixtureRelativePath}: {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                if (checkedClasses.Contains(reader.type))
+                {
+                    Assert.Equal(info.byteSize, consumed);
+                }
+
+                if (info.serializedType?.m_Type != null)
+                {
+                    reader.Reset();
+                    TypeTreeHelper.ReadType(info.serializedType.m_Type, reader);
+                    Assert.Equal(info.byteSize, reader.Position - info.byteStart);
+                }
+            }
+
+            // 2) Real HDR Texture2D verification: RGBAHalf (tex_hdr_half) and RGBAFloat (tex_hdr_float)
+            var textures = sf.Objects.OfType<Texture2D>().ToDictionary(t => t.m_Name, t => t, StringComparer.Ordinal);
+            var hdrHalf = textures["tex_hdr_half"];
+            var hdrFloat = textures["tex_hdr_float"];
+
+            Assert.Equal(TextureFormat.RGBAHalf, hdrHalf.m_TextureFormat);
+            Assert.Equal(16, hdrHalf.m_Width);
+            Assert.Equal(16, hdrHalf.m_Height);
+            Assert.True(HdrTextureExporter.IsHdrFormat(hdrHalf.m_TextureFormat));
+
+            Assert.Equal(TextureFormat.RGBAFloat, hdrFloat.m_TextureFormat);
+            Assert.Equal(16, hdrFloat.m_Width);
+            Assert.Equal(16, hdrFloat.m_Height);
+            Assert.True(HdrTextureExporter.IsHdrFormat(hdrFloat.m_TextureFormat));
+
+            static void AssertHdrHalfPixels(float[] rgba, string context)
+            {
+                Assert.Equal(16 * 16 * 4, rgba.Length);
+                for (int outY = 0; outY < 16; outY++)
+                {
+                    int unityY = 15 - outY;
+                    for (int x = 0; x < 16; x++)
+                    {
+                        int idx = (outY * 16 + x) * 4;
+                        float expectedR = x * 0.25f;
+                        float expectedG = unityY * 0.125f;
+                        float expectedB = (x < 4 && unityY > 11) ? 2.5f : 0.5f;
+                        Assert.True(MathF.Abs(rgba[idx + 0] - expectedR) <= 1e-3f, $"{context} ({x},{outY}) R={rgba[idx + 0]} != {expectedR}");
+                        Assert.True(MathF.Abs(rgba[idx + 1] - expectedG) <= 1e-3f, $"{context} ({x},{outY}) G={rgba[idx + 1]} != {expectedG}");
+                        Assert.True(MathF.Abs(rgba[idx + 2] - expectedB) <= 1e-3f, $"{context} ({x},{outY}) B={rgba[idx + 2]} != {expectedB}");
+                        Assert.True(MathF.Abs(rgba[idx + 3] - 1.0f) <= 1e-3f, $"{context} ({x},{outY}) A={rgba[idx + 3]} != 1.0");
+                    }
+                }
+            }
+
+            static void AssertHdrFloatPixels(float[] rgba, string context)
+            {
+                Assert.Equal(16 * 16 * 4, rgba.Length);
+                for (int outY = 0; outY < 16; outY++)
+                {
+                    int unityY = 15 - outY;
+                    for (int x = 0; x < 16; x++)
+                    {
+                        int idx = (outY * 16 + x) * 4;
+                        bool hotCorner = x < 4 && unityY > 11;
+                        float expectedR = hotCorner ? 4.0f : x * 0.125f;
+                        float expectedG = hotCorner ? 2.25f : unityY * 0.0625f;
+                        float expectedB = hotCorner ? 1.5f : 0.25f + (x + unityY) * 0.0625f;
+                        Assert.True(MathF.Abs(rgba[idx + 0] - expectedR) <= 1e-3f, $"{context} ({x},{outY}) R={rgba[idx + 0]} != {expectedR}");
+                        Assert.True(MathF.Abs(rgba[idx + 1] - expectedG) <= 1e-3f, $"{context} ({x},{outY}) G={rgba[idx + 1]} != {expectedG}");
+                        Assert.True(MathF.Abs(rgba[idx + 2] - expectedB) <= 1e-3f, $"{context} ({x},{outY}) B={rgba[idx + 2]} != {expectedB}");
+                        Assert.True(MathF.Abs(rgba[idx + 3] - 1.0f) <= 1e-3f, $"{context} ({x},{outY}) A={rgba[idx + 3]} != 1.0");
+                    }
+                }
+            }
+
+            Assert.True(HdrTextureExporter.TryDecodeLinearRgbaFloat(hdrHalf, out var decodedHalf, out int hw, out int hh, out var halfMeta, flipVertical: true));
+            Assert.Equal((16, 16), (hw, hh));
+            Assert.NotNull(halfMeta);
+            Assert.True(halfMeta!.PreservedTrueFloatRange);
+            Assert.Equal(3.75f, halfMeta.MaxValue, precision: 3);
+            AssertHdrHalfPixels(decodedHalf, $"{fixtureRelativePath}/tex_hdr_half decode");
+
+            Assert.True(HdrTextureExporter.TryDecodeLinearRgbaFloat(hdrFloat, out var decodedFloat, out int fw, out int fh, out var floatMeta, flipVertical: true));
+            Assert.Equal((16, 16), (fw, fh));
+            Assert.NotNull(floatMeta);
+            Assert.True(floatMeta!.PreservedTrueFloatRange);
+            Assert.Equal(4.0f, floatMeta.MaxValue, precision: 3);
+            AssertHdrFloatPixels(decodedFloat, $"{fixtureRelativePath}/tex_hdr_float decode");
+
+            using var temp = new TempDirectory();
+
+            foreach (var (tex, assertPixels) in new (Texture2D Tex, Action<float[], string> AssertPixels)[]
+            {
+                (hdrHalf, AssertHdrHalfPixels),
+                (hdrFloat, AssertHdrFloatPixels)
+            })
+            {
+                foreach (var exrFmt in new[] { ExrPixelFormat.HalfFloat, ExrPixelFormat.Float32 })
+                {
+                    var exrPath = Path.Combine(temp.Path, $"{tex.m_Name}_{exrFmt}.exr");
+                    var exrRes = HdrTextureExporter.ExportTextureToExr(tex, exrPath, exrFmt, flipVertical: true);
+                    Assert.True(exrRes.Success, $"{fixtureRelativePath}/{tex.m_Name} EXR ({exrFmt}) failed: {exrRes.ErrorMessage}");
+                    Assert.NotNull(exrRes.Metadata);
+                    Assert.True(exrRes.Metadata!.PreservedTrueFloatRange);
+                    Assert.True(exrRes.Metadata.MaxValue > 1.0f);
+
+                    var exrBytes = File.ReadAllBytes(exrPath);
+                    Assert.Equal(HdrTextureExporter.ExrMagicNumber, BinaryPrimitives.ReadUInt32LittleEndian(exrBytes.AsSpan(0, 4)));
+                    Assert.Equal(HdrTextureExporter.ExrVersion2SinglePartScanline, BinaryPrimitives.ReadUInt32LittleEndian(exrBytes.AsSpan(4, 4)));
+                    using var exrMs = new MemoryStream(exrBytes);
+                    Assert.True(HdrTextureExporter.TryReadExrForValidation(exrMs, out int exrW, out int exrH, out var exrFloats));
+                    Assert.Equal((16, 16), (exrW, exrH));
+                    assertPixels(exrFloats, $"{fixtureRelativePath}/{tex.m_Name} EXR-{exrFmt}");
+                }
+
+                var tiffPath = Path.Combine(temp.Path, $"{tex.m_Name}.tif");
+                var tiffRes = HdrTextureExporter.ExportTextureToFloat32Tiff(tex, tiffPath, flipVertical: true);
+                Assert.True(tiffRes.Success, $"{fixtureRelativePath}/{tex.m_Name} TIFF failed: {tiffRes.ErrorMessage}");
+                Assert.NotNull(tiffRes.Metadata);
+                Assert.True(tiffRes.Metadata!.PreservedTrueFloatRange);
+                Assert.True(tiffRes.Metadata.MaxValue > 1.0f);
+
+                var tiffFloats = ValidateAndReadFloat32Tiff(File.ReadAllBytes(tiffPath), 16, 16, $"{fixtureRelativePath}/{tex.m_Name} TIFF");
+                assertPixels(tiffFloats, $"{fixtureRelativePath}/{tex.m_Name} TIFF");
+            }
+
+            // 3) Real Terrain, TerrainData, TerrainLayer parsing + heightmap + splatmap baking + GLB/FBX export
+            var terrainGo = Assert.Single(sf.Objects.OfType<GameObject>(), g => g.m_Name == "FixtureTerrain");
+            var terrain = Assert.Single(sf.Objects.OfType<Terrain>());
+            Assert.False(terrain.IsTruncated);
+            Assert.True(terrain.Enabled);
+            Assert.True(terrain.m_TerrainData.TryGet(out var terrainData));
+            Assert.NotNull(terrainData);
+            Assert.False(terrainData!.IsTruncated);
+            Assert.Equal("fixture_terrain_data", terrainData.m_Name);
+            Assert.True(terrainData.HasValidHeightmap);
+            Assert.Equal(33, terrainData.m_Heightmap.m_Resolution);
+            Assert.Equal(33, terrainData.m_Heightmap.EffectiveWidth);
+            Assert.Equal(33, terrainData.m_Heightmap.EffectiveHeight);
+            Assert.Equal(33 * 33, terrainData.m_Heightmap.m_Heights.Length);
+            Assert.Equal(new Vector3(32f, 10f, 32f), terrainData.m_Heightmap.TerrainSize);
+
+            // Verify all 33x33 heightmap samples match the generator hill formula (non-flat: edge ~0.1, center ~0.7)
+            for (int y = 0; y < 33; y++)
+            {
+                for (int x = 0; x < 33; x++)
+                {
+                    float expectedNorm = 0.1f + 0.6f * MathF.Sin(MathF.PI * x / 32f) * MathF.Cos(MathF.PI * (y - 16) / 32f);
+                    float actualNorm = terrainData.m_Heightmap.m_Heights[y * 33 + x] / 32766f;
+                    Assert.True(MathF.Abs(actualNorm - expectedNorm) <= 0.002f,
+                        $"{fixtureRelativePath}: height({x},{y})={actualNorm:F5}, expected {expectedNorm:F5}");
+                }
+            }
+
+            // Verify 2 TerrainLayer references and their diffuse textures
+            Assert.Equal(2, terrainData.m_SplatDatabase.m_TerrainLayers.Count);
+            Assert.True(terrainData.m_SplatDatabase.m_TerrainLayers[0].TryGet(out var grassLayer));
+            Assert.True(terrainData.m_SplatDatabase.m_TerrainLayers[1].TryGet(out var rockLayer));
+            Assert.False(grassLayer!.IsTruncated);
+            Assert.False(rockLayer!.IsTruncated);
+            Assert.Equal("layer_grass", grassLayer.m_Name);
+            Assert.Equal("layer_rock", rockLayer.m_Name);
+            Assert.Equal(new Vector2(4f, 4f), grassLayer.m_TileSize);
+            Assert.Equal(new Vector2(0f, 0f), grassLayer.m_TileOffset);
+            Assert.Equal(0.2f, grassLayer.m_Smoothness, precision: 3);
+            Assert.Equal(new Vector2(8f, 8f), rockLayer.m_TileSize);
+            Assert.Equal(new Vector2(1f, 0.5f), rockLayer.m_TileOffset);
+            Assert.Equal(0.4f, rockLayer.m_Smoothness, precision: 3);
+            Assert.True(grassLayer.m_DiffuseTexture.TryGet(out var grassTex));
+            Assert.True(rockLayer.m_DiffuseTexture.TryGet(out var rockTex));
+            Assert.Equal("tex_terrain_grass", grassTex!.m_Name);
+            Assert.Equal((16, 16), (grassTex.m_Width, grassTex.m_Height));
+            Assert.Equal("tex_terrain_rock", rockTex!.m_Name);
+            Assert.Equal((16, 16), (rockTex.m_Width, rockTex.m_Height));
+
+            Assert.Equal(16, terrainData.m_SplatDatabase.m_AlphamapResolution);
+            var alphaPtr = Assert.Single(terrainData.m_SplatDatabase.m_AlphaTextures);
+            Assert.True(alphaPtr.TryGet(out var alphaTex));
+            Assert.Equal((16, 16), (alphaTex!.m_Width, alphaTex.m_Height));
+
+            // Verify splatmap/alphamap baking and terrain mesh generation
+            var meshData = TerrainMeshConverter.BuildTerrainMeshData(
+                terrainData,
+                new TerrainConversionOptions { MaxGridResolution = 33, MaxBakedTextureSize = 64, CompositeSplatmap = true });
+            Assert.NotNull(meshData);
+            Assert.Equal(33, meshData!.GridWidth);
+            Assert.Equal(33, meshData.GridHeight);
+            Assert.Equal(33 * 33, meshData.Positions.Length);
+            Assert.Equal(32 * 32 * 6, meshData.Indices.Length);
+            Assert.Equal(1.0f, meshData.Positions[0].Y, precision: 2);
+            Assert.Equal(7.0f, meshData.Positions[16 * 33 + 16].Y, precision: 2);
+            Assert.Equal(2, meshData.CompositedLayerCount);
+            Assert.NotNull(meshData.BakedAlbedoBytes);
+            Assert.Equal(16, meshData.BakedAlbedoWidth);
+            Assert.Equal(16, meshData.BakedAlbedoHeight);
+
+            using (var bakedPng = SKBitmap.Decode(meshData.BakedAlbedoBytes!))
+            {
+                Assert.NotNull(bakedPng);
+                Assert.Equal((16, 16), (bakedPng!.Width, bakedPng.Height));
+                // Bottom-left in PNG (0, 15) corresponds to Unity (0, 0) -> 100% grass (strongly green)
+                var grassCorner = bakedPng.GetPixel(0, 15);
+                Assert.True(grassCorner.Green > grassCorner.Red + 60 && grassCorner.Green > grassCorner.Blue + 60,
+                    $"{fixtureRelativePath}: expected green grass corner at (0,15), got RGBA({grassCorner.Red},{grassCorner.Green},{grassCorner.Blue},{grassCorner.Alpha})");
+                // Top-right in PNG (15, 0) corresponds to Unity (15, 15) -> 100% rock (warm gray, R > G)
+                var rockCorner = bakedPng.GetPixel(15, 0);
+                Assert.True(rockCorner.Red > rockCorner.Green && rockCorner.Red >= 100,
+                    $"{fixtureRelativePath}: expected rocky corner at (15,0), got RGBA({rockCorner.Red},{rockCorner.Green},{rockCorner.Blue},{rockCorner.Alpha})");
+            }
+
+            // Export Terrain scene to both .glb (validated by Gltf2StructuralValidator) and binary .fbx
+            var terrainConverter = ModelConverter.CreateForScene(
+                "FixtureTerrainScene",
+                new[] { terrainGo },
+                imageFormat: ImageFormat.Png,
+                sceneOptions: new SceneConversionOptions { MaxTerrainGridResolution = 33 });
+            Assert.Equal(1, terrainConverter.ExportedTerrainCount);
+            Assert.Single(terrainConverter.MeshList);
+            Assert.Single(terrainConverter.TextureList);
+
+            var glbPath = Path.Combine(temp.Path, "FixtureTerrain.glb");
+            ModelExporter.ExportGltf(glbPath, terrainConverter, binary: true);
+            var glbValidation = Gltf2StructuralValidator.ValidateGlbFile(glbPath);
+            Assert.True(glbValidation.IsValid, $"{fixtureRelativePath} Terrain GLB invalid: {string.Join(Environment.NewLine, glbValidation.Errors)}");
+            Assert.Equal(1, glbValidation.MeshCount);
+            Assert.Equal(1, glbValidation.TextureCount);
+            Assert.True(glbValidation.MaterialCount >= 1);
+
+            var fbxPath = Path.Combine(temp.Path, "FixtureTerrain.fbx");
+            ModelExporter.ExportFbx(
+                fbxPath,
+                terrainConverter,
+                skins: false,
+                animation: false,
+                blendShape: false,
+                castToBone: false,
+                boneSize: 10f,
+                scaleFactor: 1f,
+                versionIndex: 4,
+                isAscii: false);
+            var fbxInfo = ParseBinaryFbxStrict(fbxPath, fixtureRelativePath + " Terrain FBX");
+            Assert.Equal(7400, fbxInfo.Version);
+            Assert.Equal(0, fbxInfo.ObjectsWithDoubleColonCount);
+            Assert.True(fbxInfo.DefinitionCounts.GetValueOrDefault("Geometry") >= 1);
+            Assert.True(fbxInfo.DefinitionCounts.GetValueOrDefault("Material") >= 1);
+
+            // 4) Also verify stripped-TypeTree binary readers for Terrain, TerrainData, and TerrainLayer
+            using var strippedManager = new AssetsManager();
+            strippedManager.LoadFiles(bundlePath);
+            var strippedSf = Assert.Single(strippedManager.assetsFileList);
+            foreach (var st in strippedSf.m_Types)
+            {
+                st.m_Type = null;
+            }
+
+            Terrain? strippedTerrain = null;
+            TerrainData? strippedTerrainData = null;
+            var strippedLayers = new List<TerrainLayer>();
+            foreach (var info in strippedSf.m_Objects)
+            {
+                var reader = new ObjectReader(strippedSf.reader, strippedSf, info);
+                reader.Reset();
+                var obj = AssetsManager.CreateObjectFromReader(reader);
+                long consumed = reader.Position - info.byteStart;
+                Assert.True(consumed <= info.byteSize, $"{fixtureRelativePath} (stripped): {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                if (obj is Terrain stTerrain) strippedTerrain = stTerrain;
+                else if (obj is TerrainData stTd) strippedTerrainData = stTd;
+                else if (obj is TerrainLayer stLayer) strippedLayers.Add(stLayer);
+            }
+
+            Assert.NotNull(strippedTerrain);
+            Assert.False(strippedTerrain!.IsTruncated, $"{fixtureRelativePath}: stripped Terrain truncated.");
+            Assert.True(strippedTerrain.Enabled);
+            Assert.NotNull(strippedTerrainData);
+            Assert.False(strippedTerrainData!.IsTruncated, $"{fixtureRelativePath}: stripped TerrainData truncated.");
+            Assert.True(strippedTerrainData.HasValidHeightmap, $"{fixtureRelativePath}: stripped TerrainData missing valid heightmap.");
+            Assert.Equal(33, strippedTerrainData.m_Heightmap.m_Resolution);
+            Assert.Equal(new Vector3(32f, 10f, 32f), strippedTerrainData.m_Heightmap.TerrainSize);
+            Assert.Equal(0.7f, strippedTerrainData.m_Heightmap.m_Heights[16 * 33 + 16] / 32766f, precision: 2);
+            Assert.Equal(2, strippedTerrainData.m_SplatDatabase.m_TerrainLayers.Count);
+            Assert.Single(strippedTerrainData.m_SplatDatabase.m_AlphaTextures);
+            Assert.Equal(2, strippedLayers.Count);
+            Assert.All(strippedLayers, l => Assert.False(l.IsTruncated, $"{fixtureRelativePath}: stripped TerrainLayer '{l.m_Name}' truncated."));
         }
 
         // =========================================================================

@@ -138,13 +138,24 @@ namespace AssetStudio.Tests
         [InlineData("6000.5/fixture/Android/lz4/fixture", null)]
         [InlineData("6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", null)]
         [InlineData("6000.5/fixture/StandaloneWindows64/extracted/fixture", "6000.5/fixture/StandaloneWindows64/extracted/typetrees.bin")]
+        [InlineData("6000.5/player-mono/sharedassets0.assets", null)]
         [InlineData("6000.5/StandaloneWindows64/sprites", null)]
         [InlineData("6000.5/Android/sprites", null)]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("6000.0/StandaloneWindows64/sprites", null)]
+        [InlineData("6000.0/StandaloneWindows64/hdr-terrain", null)]
         [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2022.3/player-mono/sharedassets0.assets", null)]
+        [InlineData("2022.3/StandaloneWindows64/sprites", null)]
+        [InlineData("2022.3/StandaloneWindows64/hdr-terrain", null)]
         [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2021.3/StandaloneWindows64/sprites", null)]
+        [InlineData("2021.3/StandaloneWindows64/hdr-terrain", null)]
         [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2019.4/player-mono/sharedassets0.assets", null)]
+        [InlineData("2019.4/StandaloneWindows64/sprites", null)]
+        [InlineData("2019.4/StandaloneWindows64/hdr-terrain", null)]
         public void RealUnityFixture_EveryObjectReadsWithinItsSizeAndTypeTreesMatchExactly(string bundle, string? typeTreeArchive)
         {
             var bundlePath = UnityFixtureCorpus.File(bundle);
@@ -155,7 +166,7 @@ namespace AssetStudio.Tests
             Assert.Equal(0, sf.ExternalTypeTreeCount);
             Assert.NotEmpty(sf.Objects);
 
-            var exactTypes = new HashSet<ClassIDType> { ClassIDType.Sprite, ClassIDType.SpriteAtlas, ClassIDType.AnimationClip, ClassIDType.AnimatorController, ClassIDType.Mesh, ClassIDType.Texture2D, ClassIDType.Texture2DArray, ClassIDType.AudioClip, ClassIDType.TextAsset, ClassIDType.Material };
+            var exactTypes = new HashSet<ClassIDType> { ClassIDType.Sprite, ClassIDType.SpriteAtlas, ClassIDType.AnimationClip, ClassIDType.AnimatorController, ClassIDType.Mesh, ClassIDType.Texture2D, ClassIDType.Texture2DArray, ClassIDType.AudioClip, ClassIDType.TextAsset, ClassIDType.Material, ClassIDType.Terrain, ClassIDType.TerrainData, ClassIDType.TerrainLayer };
             foreach (var info in sf.m_Objects)
             {
                 var reader = new ObjectReader(sf.reader, sf, info);

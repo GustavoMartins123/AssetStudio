@@ -68,7 +68,17 @@ public static class MakeSpriteFixture
         }
 
         var atlas = new SpriteAtlas();
-        atlas.SetPackingSettings(new SpriteAtlasPackingSettings { blockOffset = 1, padding = 2, enableRotation = true, enableTightPacking = true, enableAlphaDilation = false });
+        var packing = new SpriteAtlasPackingSettings
+        {
+            blockOffset = 1,
+            padding = 2,
+            enableRotation = true,
+            enableTightPacking = true,
+#if UNITY_2021_2_OR_NEWER
+            enableAlphaDilation = false,
+#endif
+        };
+        atlas.SetPackingSettings(packing);
         atlas.SetTextureSettings(new SpriteAtlasTextureSettings { readable = true, generateMipMaps = false, sRGB = true, filterMode = FilterMode.Point });
         var def = atlas.GetPlatformSettings("DefaultTexturePlatform");
         def.format = TextureImporterFormat.RGBA32;

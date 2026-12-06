@@ -24,9 +24,15 @@ namespace AssetStudio.Tests
     {
         public const string ExportDirectoryVariable = "ASSETSTUDIO_ROUNDTRIP_EXPORT_DIR";
 
-        [Fact]
-        public void UnityEditor_RealImportRoundtrip_ScenePrefabCollidersLodTerrainAndSkinnedMesh_VerifyExactFidelity()
+        [Theory]
+        [InlineData("6000.3.18f1", "editor-roundtrip")]
+        [InlineData("6000.0.85f2", "editor-roundtrip/6000.0")]
+        [InlineData("2022.3.62f3", "editor-roundtrip/2022.3")]
+        public void UnityEditor_RealImportRoundtrip_ScenePrefabCollidersLodTerrainAndSkinnedMesh_VerifyExactFidelity(
+            string editorVersion,
+            string baselineDirectory)
         {
+            Assert.False(string.IsNullOrWhiteSpace(editorVersion));
             var tempRoot = Path.Combine(Path.GetTempPath(), $"AssetStudio_UnityRoundtrip_{Guid.NewGuid():N}");
             Directory.CreateDirectory(tempRoot);
             try
@@ -345,10 +351,10 @@ namespace AssetStudio.Tests
                     WritePackageContents(Path.Combine(exportDirectory, "prefab-package.json"), prefabContents);
                 }
 
-                Assert.Equal(LoadPackageContents("editor-roundtrip/scene-package.json"), sceneContents);
-                Assert.Equal(LoadPackageContents("editor-roundtrip/prefab-package.json"), prefabContents);
+                Assert.Equal(LoadPackageContents($"{baselineDirectory}/scene-package.json"), sceneContents);
+                Assert.Equal(LoadPackageContents($"{baselineDirectory}/prefab-package.json"), prefabContents);
 
-                using var doc = JsonDocument.Parse(File.ReadAllText(UnityFixtureCorpus.File("editor-roundtrip/roundtrip_report.json")));
+                using var doc = JsonDocument.Parse(File.ReadAllText(UnityFixtureCorpus.File($"{baselineDirectory}/roundtrip_report.json")));
                 var r = doc.RootElement;
 
                 // 1) GUIDs & Assets

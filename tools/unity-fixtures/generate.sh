@@ -78,9 +78,17 @@ sprite_project() {
     fi
 }
 
-editor_roundtrip() {
-    local ver=$1 stage="$WORK/asfix-roundtrip-export" project="$WORK/asfix-roundtrip-$1"
-    rm -rf "$stage" "$project"
+hdr_terrain_project() {
+    local ver=$1 project="$WORK/asfix-hdrterrain-$1"
+    ensure_project "$ver" "$project" "$HERE/HdrTerrain"
+    if [ ! -f "$project/Assets/HdrTerrain/FixtureTerrain.prefab" ]; then
+        run_method "$ver" "$project" "$WIN" MakeHdrTerrainFixture.Build "$ver-hdrterrain-prepare"
+    fi
+}
+
+export_roundtrip_packages() {
+    local stage="$WORK/asfix-roundtrip-export"
+    rm -rf "$stage"
     mkdir -p "$stage"
     echo "== roundtrip export"
     ASSETSTUDIO_ROUNDTRIP_EXPORT_DIR="$(native_path "$stage")" dotnet test "$(native_path "$REPO/AssetStudio.Tests/AssetStudio.Tests.csproj")" \
@@ -92,18 +100,23 @@ editor_roundtrip() {
             exit 1
         fi
     done
+}
+
+editor_roundtrip() {
+    local ver=$1 stage="$WORK/asfix-roundtrip-export" project="$WORK/asfix-roundtrip-$1"
+    rm -rf "$project"
     echo "== $ver roundtrip import and verify"
-    unity "$ver" roundtrip-import-scene -createProject "$(native_path "$project")" -importPackage "$(native_path "$stage/Roundtrip_Scene.unitypackage")"
-    unity "$ver" roundtrip-import-prefab -projectPath "$(native_path "$project")" -importPackage "$(native_path "$stage/Roundtrip_KnightPrefab.unitypackage")"
+    unity "$ver" "roundtrip-$ver-import-scene" -createProject "$(native_path "$project")" -importPackage "$(native_path "$stage/Roundtrip_Scene.unitypackage")"
+    unity "$ver" "roundtrip-$ver-import-prefab" -projectPath "$(native_path "$project")" -importPackage "$(native_path "$stage/Roundtrip_KnightPrefab.unitypackage")"
     mkdir -p "$project/Assets/Editor"
     cp "$HERE/EditorRoundtrip/Editor/UnityRoundtripVerifier.cs" "$project/Assets/Editor/"
-    unity "$ver" roundtrip-verify -projectPath "$(native_path "$project")" -executeMethod UnityRoundtripVerifier.Run
-    if grep -l -e "ImportFBX Errors" -e "File is corrupted" -e "error CS" "$LOGS"/roundtrip-import-scene.log "$LOGS"/roundtrip-import-prefab.log "$LOGS"/roundtrip-verify.log; then
+    unity "$ver" "roundtrip-$ver-verify" -projectPath "$(native_path "$project")" -executeMethod UnityRoundtripVerifier.Run
+    if grep -l -e "ImportFBX Errors" -e "File is corrupted" -e "error CS" "$LOGS/roundtrip-$ver-import-scene.log" "$LOGS/roundtrip-$ver-import-prefab.log" "$LOGS/roundtrip-$ver-verify.log"; then
         echo "Unity reported import or compile errors in the roundtrip logs above" >&2
         exit 1
     fi
     if [ ! -f "$project/roundtrip_report.json" ]; then
-        echo "Unity verifier did not write roundtrip_report.json; see $LOGS/roundtrip-verify.log" >&2
+        echo "Unity verifier did not write roundtrip_report.json; see $LOGS/roundtrip-$ver-verify.log" >&2
         exit 1
     fi
 }
@@ -144,16 +157,26 @@ P60="$WORK/asfix-$V60"
 P22="$WORK/asfix-$V22"
 P21="$WORK/asfix-$V21"
 P19="$WORK/asfix-$V19"
-PS="$WORK/asfix-sprites-$V5"
+PS5="$WORK/asfix-sprites-$V5"
+PS60="$WORK/asfix-sprites-$V60"
+PS22="$WORK/asfix-sprites-$V22"
+PS21="$WORK/asfix-sprites-$V21"
+PS19="$WORK/asfix-sprites-$V19"
+PH60="$WORK/asfix-hdrterrain-$V60"
+PH22="$WORK/asfix-hdrterrain-$V22"
+PH21="$WORK/asfix-hdrterrain-$V21"
+PH19="$WORK/asfix-hdrterrain-$V19"
 
 rm -rf "$P7/Out/$WIN/lz4" "$P7/Out/$WIN/lzma" "$P7/Out/$WIN/raw-notypetree" \
     "$P5/Out/$WIN/lz4" "$P5/Out/$WIN/lzma" "$P5/Out/$WIN/raw-notypetree" "$P5/Out/$WIN/extracted" \
     "$P5/Out/Android/lz4" "$P5/Out/Android/lzma" "$P5/Out/Android/raw-notypetree" "$P5/Out/Player-Mono" \
     "$P3/Out/$WIN/lz4" "$P3/Out/$WIN/lzma" "$P3/Out/$WIN/raw-notypetree" \
     "$P60/Out/$WIN/lz4" "$P60/Out/$WIN/lzma" "$P60/Out/$WIN/raw-notypetree" \
-    "$P22/Out/$WIN/lz4" "$P22/Out/$WIN/lzma" "$P22/Out/$WIN/raw-notypetree" \
+    "$P22/Out/$WIN/lz4" "$P22/Out/$WIN/lzma" "$P22/Out/$WIN/raw-notypetree" "$P22/Out/Player-Mono" \
     "$P21/Out/$WIN/lz4" "$P21/Out/$WIN/lzma" "$P21/Out/$WIN/raw-notypetree" \
-    "$P19/Out/$WIN/lz4" "$P19/Out/$WIN/lzma" "$P19/Out/$WIN/raw-notypetree" "$PS/Out"
+    "$P19/Out/$WIN/lz4" "$P19/Out/$WIN/lzma" "$P19/Out/$WIN/raw-notypetree" "$P19/Out/Player-Mono" \
+    "$PS5/Out" "$PS60/Out" "$PS22/Out" "$PS21/Out" "$PS19/Out" \
+    "$PH60/Out" "$PH22/Out" "$PH21/Out" "$PH19/Out"
 
 fixture_project "$V7"
 run_method "$V7" "$P7" "$WIN" MakeAllFixture.BuildBundles "$V7-$WIN-bundles"
@@ -172,18 +195,47 @@ run_method "$V60" "$P60" "$WIN" MakeAllFixture.BuildBundles "$V60-$WIN-bundles"
 
 fixture_project "$V22"
 run_method "$V22" "$P22" "$WIN" MakeAllFixture.BuildBundles "$V22-$WIN-bundles"
+run_method "$V22" "$P22" "$WIN" MakePlayerFixture.BuildMono "$V22-player-mono"
 
 fixture_project "$V21"
 run_method "$V21" "$P21" "$WIN" MakeAllFixture.BuildBundles "$V21-$WIN-bundles"
 
 fixture_project "$V19"
 run_method "$V19" "$P19" "$WIN" MakeAllFixture.BuildBundles "$V19-$WIN-bundles"
+run_method "$V19" "$P19" "$WIN" MakePlayerFixture.BuildMono "$V19-player-mono"
 
 sprite_project "$V5"
-run_method "$V5" "$PS" "$WIN" MakeSpriteFixture.BuildBundles "$V5-sprites-$WIN"
-run_method "$V5" "$PS" Android MakeSpriteFixture.BuildBundles "$V5-sprites-Android"
+run_method "$V5" "$PS5" "$WIN" MakeSpriteFixture.BuildBundles "$V5-sprites-$WIN"
+run_method "$V5" "$PS5" Android MakeSpriteFixture.BuildBundles "$V5-sprites-Android"
 
+sprite_project "$V60"
+run_method "$V60" "$PS60" "$WIN" MakeSpriteFixture.BuildBundles "$V60-sprites-$WIN"
+
+sprite_project "$V22"
+run_method "$V22" "$PS22" "$WIN" MakeSpriteFixture.BuildBundles "$V22-sprites-$WIN"
+
+sprite_project "$V21"
+run_method "$V21" "$PS21" "$WIN" MakeSpriteFixture.BuildBundles "$V21-sprites-$WIN"
+
+sprite_project "$V19"
+run_method "$V19" "$PS19" "$WIN" MakeSpriteFixture.BuildBundles "$V19-sprites-$WIN"
+
+hdr_terrain_project "$V60"
+run_method "$V60" "$PH60" "$WIN" MakeHdrTerrainFixture.BuildBundles "$V60-hdrterrain-$WIN"
+
+hdr_terrain_project "$V22"
+run_method "$V22" "$PH22" "$WIN" MakeHdrTerrainFixture.BuildBundles "$V22-hdrterrain-$WIN"
+
+hdr_terrain_project "$V21"
+run_method "$V21" "$PH21" "$WIN" MakeHdrTerrainFixture.BuildBundles "$V21-hdrterrain-$WIN"
+
+hdr_terrain_project "$V19"
+run_method "$V19" "$PH19" "$WIN" MakeHdrTerrainFixture.BuildBundles "$V19-hdrterrain-$WIN"
+
+export_roundtrip_packages
 editor_roundtrip "$V3"
+editor_roundtrip "$V60"
+editor_roundtrip "$V22"
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -197,16 +249,36 @@ put "$P5/Out/Android/lz4/fixture" 6000.5/fixture/Android/lz4/fixture "$V5" Andro
 for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
     put "$P5/Out/Player-Mono/FixtureGame_Data/$name" 6000.5/player-mono/$name "$V5" "$WIN" "Player, Mono"
 done
-put "$PS/Out/$WIN/sprites" 6000.5/$WIN/sprites "$V5" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
-put "$PS/Out/Android/sprites" 6000.5/Android/sprites "$V5" Android "ChunkBasedCompression (LZ4), SpriteAtlas"
+put "$PS5/Out/$WIN/sprites" 6000.5/$WIN/sprites "$V5" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
+put "$PS5/Out/Android/sprites" 6000.5/Android/sprites "$V5" Android "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$P3/Out/$WIN/lz4/fixture" 6000.3/fixture/$WIN/lz4/fixture "$V3" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$P60/Out/$WIN/lz4/fixture" 6000.0/fixture/$WIN/lz4/fixture "$V60" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$PS60/Out/$WIN/sprites" 6000.0/$WIN/sprites "$V60" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
+put "$PH60/Out/$WIN/hdr-terrain" 6000.0/$WIN/hdr-terrain "$V60" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
 put "$P22/Out/$WIN/lz4/fixture" 2022.3/fixture/$WIN/lz4/fixture "$V22" "$WIN" "ChunkBasedCompression (LZ4)"
+for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
+    put "$P22/Out/Player-Mono/FixtureGame_Data/$name" 2022.3/player-mono/$name "$V22" "$WIN" "Player, Mono"
+done
+put "$PS22/Out/$WIN/sprites" 2022.3/$WIN/sprites "$V22" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
+put "$PH22/Out/$WIN/hdr-terrain" 2022.3/$WIN/hdr-terrain "$V22" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
 put "$P21/Out/$WIN/lz4/fixture" 2021.3/fixture/$WIN/lz4/fixture "$V21" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$PS21/Out/$WIN/sprites" 2021.3/$WIN/sprites "$V21" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
+put "$PH21/Out/$WIN/hdr-terrain" 2021.3/$WIN/hdr-terrain "$V21" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
 put "$P19/Out/$WIN/lz4/fixture" 2019.4/fixture/$WIN/lz4/fixture "$V19" "$WIN" "ChunkBasedCompression (LZ4)"
+for name in sharedassets0.assets sharedassets0.assets.resS sharedassets0.resource; do
+    put "$P19/Out/Player-Mono/FixtureGame_Data/$name" 2019.4/player-mono/$name "$V19" "$WIN" "Player, Mono"
+done
+put "$PS19/Out/$WIN/sprites" 2019.4/$WIN/sprites "$V19" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
+put "$PH19/Out/$WIN/hdr-terrain" 2019.4/$WIN/hdr-terrain "$V19" "$WIN" "ChunkBasedCompression (LZ4), HDR Textures and Terrain"
 put "$WORK/asfix-roundtrip-export/scene-package.json" editor-roundtrip/scene-package.json "$V3" "$WIN" "UnityProjectExporterService scene package contents imported by Unity"
 put "$WORK/asfix-roundtrip-export/prefab-package.json" editor-roundtrip/prefab-package.json "$V3" "$WIN" "UnityProjectExporterService prefab package contents imported by Unity"
 put "$WORK/asfix-roundtrip-$V3/roundtrip_report.json" editor-roundtrip/roundtrip_report.json "$V3" "$WIN" "UnityRoundtripVerifier report after importing both packages"
+put "$WORK/asfix-roundtrip-export/scene-package.json" editor-roundtrip/6000.0/scene-package.json "$V60" "$WIN" "UnityProjectExporterService scene package contents imported by Unity"
+put "$WORK/asfix-roundtrip-export/prefab-package.json" editor-roundtrip/6000.0/prefab-package.json "$V60" "$WIN" "UnityProjectExporterService prefab package contents imported by Unity"
+put "$WORK/asfix-roundtrip-$V60/roundtrip_report.json" editor-roundtrip/6000.0/roundtrip_report.json "$V60" "$WIN" "UnityRoundtripVerifier report after importing both packages"
+put "$WORK/asfix-roundtrip-export/scene-package.json" editor-roundtrip/2022.3/scene-package.json "$V22" "$WIN" "UnityProjectExporterService scene package contents imported by Unity"
+put "$WORK/asfix-roundtrip-export/prefab-package.json" editor-roundtrip/2022.3/prefab-package.json "$V22" "$WIN" "UnityProjectExporterService prefab package contents imported by Unity"
+put "$WORK/asfix-roundtrip-$V22/roundtrip_report.json" editor-roundtrip/2022.3/roundtrip_report.json "$V22" "$WIN" "UnityRoundtripVerifier report after importing both packages"
 for truth in "$P5"/Truth/*; do
     put "$truth" "6000.5/fixture/Truth/$(basename "$truth")" "$V5" source "source data written by MakeAllFixture.Build"
 done
