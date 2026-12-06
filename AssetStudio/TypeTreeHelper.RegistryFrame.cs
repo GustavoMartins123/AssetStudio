@@ -30,14 +30,22 @@ namespace AssetStudio
             int typeCount = ReadCount(frame, 12);
             var types = new (string Class, string Namespace, string Assembly)[typeCount];
             for (int i = 0; i < types.Length; i++)
-                types[i] = (frame.ReadAlignedString(), frame.ReadAlignedString(), frame.ReadAlignedString());
+            {
+                CheckObjectBytesAvailable(frame, 12);
+                string cls = frame.ReadAlignedString();
+                CheckObjectBytesAvailable(frame, 4);
+                string ns = frame.ReadAlignedString();
+                CheckObjectBytesAvailable(frame, 4);
+                string asm = frame.ReadAlignedString();
+                types[i] = (cls, ns, asm);
+            }
 
             int count = ReadCount(frame, 16);
             var entries = new (long Rid, int Type, uint Size)[count];
             for (int i = 0; i < entries.Length; i++)
                 entries[i] = (frame.ReadInt64(), frame.ReadInt32(), frame.ReadUInt32());
 
-            var objects = new List<object>(count);
+            var objects = new List<object>(Math.Min(count, MaxInitialCollectionCapacity));
             dump?.Append('\t', level).Append("ManagedReferencesRegistry references (version 3)\r\n");
             foreach (var entry in entries)
             {
@@ -51,7 +59,8 @@ namespace AssetStudio
                         throw new InvalidDataException($"Invalid registry type index {entry.Type}.");
                     type = types[entry.Type];
                     var tree = ResolveReferencedType(reader.assetsFile, type.Class, type.Namespace, type.Assembly)?.m_Type;
-                    if (tree == null) throw new InvalidDataException($"Missing registry TypeTree for {type.Class}.");
+                    if (tree == null || tree.m_Nodes == null || tree.m_Nodes.Count == 0)
+                        throw new InvalidDataException($"Missing or empty registry TypeTree for {type.Class}.");
                     var payload = BoundedReader(frame, objectEnd);
                     var siblings = GetNextSiblingTable(tree.m_Nodes);
                     dump?.Append('\t', level + 1).Append("rid ").Append(entry.Rid).Append(' ').Append(type.Class).Append("\r\n");
@@ -86,8 +95,7 @@ namespace AssetStudio
             {
                 CheckObjectBytesAvailable(input, 4);
                 int count = input.ReadInt32();
-                input.CheckArrayLength(count);
-                CheckObjectBytesAvailable(input, (long)count * entrySize);
+                ValidateCollectionCount(input, count, entrySize, "registry");
                 return count;
             }
 

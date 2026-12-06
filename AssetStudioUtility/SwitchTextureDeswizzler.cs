@@ -135,12 +135,13 @@ namespace AssetStudio
             int mipHeight,
             int mipGobsPerBlock)
         {
-            int blocksX = DivideRoundUp(Math.Max(1, mipWidth), formatInfo.BlockWidth);
-            int blocksY = DivideRoundUp(Math.Max(1, mipHeight), formatInfo.BlockHeight);
-            int rowBytes = checked(blocksX * formatInfo.BytesPerBlock);
-            int alignedRowBytes = AlignUp(rowBytes, GobWidthBytes);
-            int alignedRows = AlignUp(blocksY, mipGobsPerBlock * GobHeightRows);
-            return (long)alignedRowBytes * alignedRows;
+            long blocksX = DivideRoundUpLong(Math.Max(1, mipWidth), formatInfo.BlockWidth);
+            long blocksY = DivideRoundUpLong(Math.Max(1, mipHeight), formatInfo.BlockHeight);
+            long rowBytes = MultiplySaturating(blocksX, formatInfo.BytesPerBlock);
+            long alignedRowBytes = AlignUpLong(rowBytes, GobWidthBytes);
+            long blockRows = Math.Max(1L, (long)mipGobsPerBlock * GobHeightRows);
+            long alignedRows = AlignUpLong(blocksY, blockRows);
+            return MultiplySaturating(alignedRowBytes, alignedRows);
         }
 
         public static long ComputeLinearMipByteSize(
@@ -148,9 +149,9 @@ namespace AssetStudio
             int mipWidth,
             int mipHeight)
         {
-            int blocksX = DivideRoundUp(Math.Max(1, mipWidth), formatInfo.BlockWidth);
-            int blocksY = DivideRoundUp(Math.Max(1, mipHeight), formatInfo.BlockHeight);
-            return (long)blocksX * blocksY * formatInfo.BytesPerBlock;
+            long blocksX = DivideRoundUpLong(Math.Max(1, mipWidth), formatInfo.BlockWidth);
+            long blocksY = DivideRoundUpLong(Math.Max(1, mipHeight), formatInfo.BlockHeight);
+            return MultiplySaturating(MultiplySaturating(blocksX, blocksY), formatInfo.BytesPerBlock);
         }
 
         public static SwitchDeswizzleResult ValidateLayout(
@@ -192,7 +193,7 @@ namespace AssetStudio
                     $"Nintendo Switch block-linear deswizzling does not support TextureFormat.{format}.");
             }
 
-            int baseHeightInBlocks = DivideRoundUp(baseHeight, formatInfo.BlockHeight);
+            int baseHeightInBlocks = (int)Math.Min(int.MaxValue, DivideRoundUpLong(baseHeight, formatInfo.BlockHeight));
             if (!TryParseBaseGobsPerBlock(platformBlob, unityVersion, baseHeightInBlocks, out int baseGobsPerBlock, out var blobError))
             {
                 return new SwitchDeswizzleResult(
@@ -205,12 +206,13 @@ namespace AssetStudio
                     blobError);
             }
 
-            int mipWidth = Math.Max(1, baseWidth >> mipLevel);
-            int mipHeight = Math.Max(1, baseHeight >> mipLevel);
-            int mipBlocksY = DivideRoundUp(mipHeight, formatInfo.BlockHeight);
+            int mipWidth = mipLevel >= 31 ? 1 : Math.Max(1, baseWidth >> mipLevel);
+            int mipHeight = mipLevel >= 31 ? 1 : Math.Max(1, baseHeight >> mipLevel);
+            int mipBlocksY = (int)Math.Min(int.MaxValue, DivideRoundUpLong(mipHeight, formatInfo.BlockHeight));
             int mipGobsPerBlock = ComputeMipGobsPerBlock(baseGobsPerBlock, mipBlocksY);
             long requiredBytes = ComputeSwizzledMipByteSize(formatInfo, mipWidth, mipHeight, mipGobsPerBlock);
-            if (requiredBytes <= 0 || requiredBytes > int.MaxValue || availableBytes < requiredBytes)
+            long linearBytes = ComputeLinearMipByteSize(formatInfo, mipWidth, mipHeight);
+            if (requiredBytes <= 0 || requiredBytes > int.MaxValue || linearBytes <= 0 || linearBytes > int.MaxValue || availableBytes < requiredBytes)
             {
                 return new SwitchDeswizzleResult(
                     SwitchDeswizzleStatus.TruncatedData,
@@ -282,7 +284,7 @@ namespace AssetStudio
             }
 
             TryGetFormatInfo(texture.m_TextureFormat, out var formatInfo);
-            int baseHeightInBlocks = DivideRoundUp(texture.m_Height, formatInfo.BlockHeight);
+            int baseHeightInBlocks = (int)Math.Min(int.MaxValue, DivideRoundUpLong(texture.m_Height, formatInfo.BlockHeight));
             TryParseBaseGobsPerBlock(texture.m_PlatformBlob, texture.version, baseHeightInBlocks, out int baseGobsPerBlock, out _);
 
             int maxPossibleMips = ComputeMaxMipLevels(texture.m_Width, texture.m_Height);
@@ -294,9 +296,9 @@ namespace AssetStudio
             long offset = 0;
             for (int level = 0; level < targetMipCount; level++)
             {
-                int mipW = Math.Max(1, texture.m_Width >> level);
-                int mipH = Math.Max(1, texture.m_Height >> level);
-                int mipBlocksY = DivideRoundUp(mipH, formatInfo.BlockHeight);
+                int mipW = level >= 31 ? 1 : Math.Max(1, texture.m_Width >> level);
+                int mipH = level >= 31 ? 1 : Math.Max(1, texture.m_Height >> level);
+                int mipBlocksY = (int)Math.Min(int.MaxValue, DivideRoundUpLong(mipH, formatInfo.BlockHeight));
                 int mipGobs = ComputeMipGobsPerBlock(baseGobsPerBlock, mipBlocksY);
                 long swizzledSize = ComputeSwizzledMipByteSize(formatInfo, mipW, mipH, mipGobs);
 
@@ -444,8 +446,20 @@ namespace AssetStudio
             return linear;
         }
 
-        private static int DivideRoundUp(int value, int divisor) => (value + divisor - 1) / divisor;
-        private static int AlignUp(int value, int alignment) => ((value + alignment - 1) / alignment) * alignment;
+        private static int DivideRoundUp(int value, int divisor) => (int)DivideRoundUpLong(value, divisor);
+        private static long DivideRoundUpLong(long value, long divisor) => (value + divisor - 1) / divisor;
+        private static long AlignUpLong(long value, long alignment)
+        {
+            if (value <= 0) return 0;
+            if (value > long.MaxValue - alignment) return long.MaxValue;
+            long units = (value + alignment - 1) / alignment;
+            return MultiplySaturating(units, alignment);
+        }
+        private static long MultiplySaturating(long a, long b)
+        {
+            if (a <= 0 || b <= 0) return 0;
+            return a > long.MaxValue / b ? long.MaxValue : a * b;
+        }
 
         private static int ComputeMaxMipLevels(int width, int height)
         {

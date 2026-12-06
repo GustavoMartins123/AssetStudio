@@ -24,9 +24,11 @@ namespace AssetStudio
             if (count < 0 || (long)count * 20 > 48L + header.m_MetadataSize - reader.Position)
                 throw new InvalidDataException($"Invalid shared TypeTree count {count} in {fileName}.");
             var definitions = new Dictionary<Guid, TypeTree>(count);
+            Span<byte> hashBytes = stackalloc byte[16];
             for (int i = 0; i < count; i++)
             {
-                var hash = new Guid(reader.ReadBytes(16));
+                reader.ReadExactly(hashBytes);
+                var hash = new Guid(hashBytes);
                 var tree = new TypeTree();
                 ReadSharedTreeBlock(reader.ReadUInt32(), tree);
                 if (tree.m_Nodes.Count == 0 || tree.m_Nodes[0].m_Level != 0 ||
@@ -53,7 +55,9 @@ namespace AssetStudio
                     {
                         if (!stringOffsets.TryGetValue(source, out uint bufferOffset))
                         {
-                            bufferOffset = checked((uint)strings.Length);
+                            if (strings.Length > uint.MaxValue)
+                                throw new InvalidDataException($"Expanded TypeTree string buffer overflow in {fileName}.");
+                            bufferOffset = (uint)strings.Length;
                             strings.Write(source.m_StringBuffer);
                             stringOffsets.Add(source, bufferOffset);
                         }
@@ -66,7 +70,10 @@ namespace AssetStudio
                             node.m_Level += levelOffset;
                             if (node.m_Level > MaxTypeTreeDepth)
                                 throw new InvalidDataException($"Shared TypeTree exceeds the maximum depth in {fileName}.");
-                            node.m_Index = checked(node.m_Index + indexOffset);
+                            long expandedIndex = (long)node.m_Index + indexOffset;
+                            if (expandedIndex < int.MinValue || expandedIndex > int.MaxValue)
+                                throw new InvalidDataException($"Expanded TypeTree node index overflow in {fileName}.");
+                            node.m_Index = (int)expandedIndex;
                             if ((node.m_TypeStrOffset & 0x80000000) == 0) node.m_TypeStrOffset += bufferOffset;
                             if ((node.m_NameStrOffset & 0x80000000) == 0) node.m_NameStrOffset += bufferOffset;
                             nodes.Add(node);

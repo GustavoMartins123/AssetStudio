@@ -35,6 +35,10 @@ namespace AssetStudio
 
         public void Reset()
         {
+            if (byteStart < 0 || (BaseStream.CanSeek && byteStart > BaseStream.Length))
+            {
+                throw new EndOfStreamException($"Object {m_PathID} byteStart {byteStart} is outside stream bounds.");
+            }
             Position = byteStart;
         }
 

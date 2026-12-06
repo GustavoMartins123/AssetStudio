@@ -14,13 +14,26 @@ namespace AssetStudio
         /// </summary>
         public const uint MaxDictionarySize = 128u * 1024u * 1024u;
 
-        private static void ValidateDecoderProperties(byte[] properties)
+        private static byte[] PrepareEffectiveProperties(byte[] properties, long decompressedSize)
         {
             var dictionarySize = BitConverter.ToUInt32(properties, 1);
             if (dictionarySize > MaxDictionarySize)
             {
                 throw new InvalidDataException($"LZMA dictionary size {dictionarySize} exceeds the safety limit of {MaxDictionarySize} bytes.");
             }
+
+            if (decompressedSize >= 0)
+            {
+                uint cappedDict = (uint)Math.Min(dictionarySize, Math.Max(decompressedSize, 4096L));
+                if (cappedDict < dictionarySize)
+                {
+                    var effective = (byte[])properties.Clone();
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(effective.AsSpan(1, 4), cappedDict);
+                    return effective;
+                }
+            }
+
+            return properties;
         }
 
         public static MemoryStream StreamDecompress(MemoryStream inStream)
@@ -31,27 +44,42 @@ namespace AssetStudio
             
             var properties = new byte[5];
             if (inStream.Read(properties, 0, 5) != 5)
-                throw new Exception("input .lzma is too short");
+                throw new EndOfStreamException("Input LZMA stream is too short for properties header.");
             long outSize = 0;
             for (var i = 0; i < 8; i++)
             {
                 var v = inStream.ReadByte();
                 if (v < 0)
-                    throw new Exception("Can't Read 1");
+                    throw new EndOfStreamException("Input LZMA stream is too short for uncompressed length header.");
                 outSize |= ((long)(byte)v) << (8 * i);
             }
             if (outSize < 0 || outSize > int.MaxValue)
             {
                 throw new InvalidDataException($"Invalid LZMA uncompressed size {outSize}.");
             }
-            ValidateDecoderProperties(properties);
-            decoder.SetDecoderProperties(properties);
+            var effectiveProperties = PrepareEffectiveProperties(properties, outSize);
+            try
+            {
+                decoder.SetDecoderProperties(effectiveProperties);
+            }
+            catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
+            {
+                throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
+            }
 
             var compressedSize = inStream.Length - inStream.Position;
             // Do not trust the header blindly for the up-front allocation; the stream grows if needed.
             var initialCapacity = (int)Math.Min(outSize, Math.Max(compressedSize * 8, 1L << 20));
             var newOutStream = new MemoryStream(initialCapacity);
-            decoder.Code(inStream, newOutStream, compressedSize, outSize, null);
+            try
+            {
+                decoder.Code(inStream, newOutStream, compressedSize, outSize, null);
+            }
+            catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
+            {
+                newOutStream.Dispose();
+                throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
+            }
 
             newOutStream.Position = 0;
             return newOutStream;
@@ -76,12 +104,26 @@ namespace AssetStudio
             var properties = new byte[5];
             if (compressedStream.Read(properties, 0, 5) != 5)
                 throw new EndOfStreamException("input .lzma is too short");
-            ValidateDecoderProperties(properties);
-            decoder.SetDecoderProperties(properties);
+            var effectiveProperties = PrepareEffectiveProperties(properties, decompressedSize);
+            try
+            {
+                decoder.SetDecoderProperties(effectiveProperties);
+            }
+            catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
+            {
+                throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
+            }
             long outStart = decompressedStream.CanSeek ? decompressedStream.Position : 0;
             using (var boundedInput = new BoundedReadStream(compressedStream, compressedSize - 5))
             {
-                decoder.Code(boundedInput, decompressedStream, compressedSize - 5, decompressedSize, null);
+                try
+                {
+                    decoder.Code(boundedInput, decompressedStream, compressedSize - 5, decompressedSize, null);
+                }
+                catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
+                {
+                    throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
+                }
             }
             if (decompressedStream.CanSeek && decompressedStream.Position - outStart != decompressedSize)
             {

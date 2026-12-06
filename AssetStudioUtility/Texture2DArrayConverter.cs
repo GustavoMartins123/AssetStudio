@@ -46,8 +46,9 @@ namespace AssetStudio
             Format = image.m_TextureFormat;
             IsFormatSupported = Texture2DConverter.IsSupportedFormat(Format);
             long faceBytes = ComputeMipChainSize(Format, Width, Height, Math.Max(1, MipCount));
-            dataSize = checked(faceBytes * SliceCount);
-            IsTruncated = image.m_ImageCount != SliceCount || Width != Height || data.Size != dataSize;
+            bool overflow = faceBytes <= 0 || faceBytes > long.MaxValue / SliceCount;
+            dataSize = overflow ? 0 : faceBytes * SliceCount;
+            IsTruncated = overflow || image.m_ImageCount != SliceCount || Width != Height || data.Size != dataSize;
         }
 
         public static Texture2DArrayConverter FromCubemap(Cubemap cubemap) => new(cubemap);
@@ -92,9 +93,17 @@ namespace AssetStudio
 
             try
             {
+                int maxAvailableSlices = sliceStride > 0
+                    ? (int)Math.Min(SliceCount, totalBytes / sliceStride)
+                    : 0;
+                if (maxAvailableSlices <= 0)
+                {
+                    return results;
+                }
+
                 using var session = data.OpenReadSession();
-                results.EnsureCapacity(SliceCount);
-                for (int slice = 0; slice < SliceCount; slice++)
+                results.EnsureCapacity(Math.Min(maxAvailableSlices, 4096));
+                for (int slice = 0; slice < maxAvailableSlices; slice++)
                 {
                     var bitmap = DecodeSingleSlice(session, slice, totalBytes, sliceStride, mip0Bytes, outputSize, flip);
                     if (bitmap != null)
@@ -292,7 +301,7 @@ namespace AssetStudio
             for (int mip = 0; mip < mipCount; mip++)
             {
                 long levelSize = Texture2DConverter.GetMinimumDataSize(format, w, h);
-                if (levelSize <= 0)
+                if (levelSize <= 0 || total > long.MaxValue - levelSize)
                 {
                     return 0;
                 }

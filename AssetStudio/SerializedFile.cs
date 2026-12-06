@@ -94,7 +94,12 @@ namespace AssetStudio
             }
             else
             {
-                reader.Position = header.m_FileSize - header.m_MetadataSize;
+                long metadataPos = header.m_FileSize - header.m_MetadataSize;
+                if (metadataPos < 0 || (reader.BaseStream.CanSeek && metadataPos > reader.BaseStream.Length))
+                {
+                    throw new InvalidDataException($"SerializedFile legacy metadata offset {metadataPos} is outside stream bounds.");
+                }
+                reader.Position = metadataPos;
                 m_FileEndianess = reader.ReadByte();
             }
 
@@ -250,6 +255,7 @@ namespace AssetStudio
             int externalsCount = reader.ReadInt32();
             ValidateCount(externalsCount, 1, "external");
             m_Externals = new List<FileIdentifier>(externalsCount);
+            Span<byte> guidBytes = stackalloc byte[16];
             for (int i = 0; i < externalsCount; i++)
             {
                 var m_External = new FileIdentifier();
@@ -259,7 +265,8 @@ namespace AssetStudio
                 }
                 if (header.m_Version >= SerializedFileFormatVersion.Unknown_5)
                 {
-                    m_External.guid = new Guid(reader.ReadBytes(16));
+                    reader.ReadExactly(guidBytes);
+                    m_External.guid = new Guid(guidBytes);
                     m_External.type = reader.ReadInt32();
                 }
                 m_External.pathName = reader.ReadStringToNull();
@@ -384,7 +391,9 @@ namespace AssetStudio
                     }
                     else
                     {
-                        type.m_TypeDependencies = reader.ReadInt32Array();
+                        int depCount = reader.ReadInt32();
+                        ValidateCount(depCount, 4, "type dependency");
+                        type.m_TypeDependencies = reader.ReadInt32Array(depCount);
                     }
                 }
             }
@@ -493,8 +502,12 @@ namespace AssetStudio
                 if (count != (tailSize - 4) / 16)
                     throw new InvalidDataException($"Invalid shared TypeTree hash count in {sourceName}.");
                 hashes = new Guid[count];
+                Span<byte> hashBytes = stackalloc byte[16];
                 for (int i = 0; i < count; i++)
-                    hashes[i] = new Guid(reader.ReadBytes(16));
+                {
+                    reader.ReadExactly(hashBytes);
+                    hashes[i] = new Guid(hashBytes);
+                }
             }
             if (reader.Position != blockStart + blockSize)
             {
@@ -512,8 +525,14 @@ namespace AssetStudio
 
         private static void ReadTypeTreeBlobNodes(EndianBinaryReader reader, TypeTree m_Type, int numberOfNodes, int stringBufferSize, bool hasRefTypeHash, string sourceName)
         {
-            ValidateCount(reader, numberOfNodes, 24, "TypeTree node", sourceName);
+            int nodeSize = hasRefTypeHash ? 32 : 24;
+            ValidateCount(reader, numberOfNodes, nodeSize, "TypeTree node", sourceName);
             ValidateCount(reader, stringBufferSize, 1, "TypeTree string buffer byte", sourceName);
+            long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
+            if ((long)numberOfNodes * nodeSize + stringBufferSize > remaining)
+            {
+                throw new InvalidDataException($"Invalid TypeTree blob in {sourceName}: {numberOfNodes} nodes and {stringBufferSize} string bytes exceed remaining {remaining} bytes.");
+            }
             m_Type.m_Nodes.EnsureCapacity(m_Type.m_Nodes.Count + numberOfNodes);
             for (int i = 0; i < numberOfNodes; i++)
             {
@@ -532,7 +551,8 @@ namespace AssetStudio
                     typeTreeNode.m_RefTypeHash = reader.ReadUInt64();
                 }
             }
-            m_Type.m_StringBuffer = reader.ReadBytes(stringBufferSize);
+            m_Type.m_StringBuffer = new byte[stringBufferSize];
+            reader.ReadExactly(m_Type.m_StringBuffer);
 
             var stringBufferReader = new EndianSpanReader(m_Type.m_StringBuffer, reader.Endian);
             for (int i = 0; i < numberOfNodes; i++)

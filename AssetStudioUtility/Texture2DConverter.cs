@@ -1490,9 +1490,11 @@ namespace AssetStudio
 
         private bool UnpackCrunch(ReadOnlySpan<byte> image_data, [NotNullWhen(true)] out byte[]? result)
         {
-            if (version[0] > 2017 || (version[0] == 2017 && version[1] >= 3) //2017.3 and up
+            bool isUnityCrunch = (version.Length > 0 && version[0] > 2017)
+                || (version.Length >= 2 && version[0] == 2017 && version[1] >= 3) //2017.3 and up
                 || m_TextureFormat == TextureFormat.ETC_RGB4Crunched
-                || m_TextureFormat == TextureFormat.ETC2_RGBA8Crunched)
+                || m_TextureFormat == TextureFormat.ETC2_RGBA8Crunched;
+            if (isUnityCrunch)
             {
                 result = TextureDecoder.UnpackUnityCrunch(image_data);
             }
@@ -1506,16 +1508,25 @@ namespace AssetStudio
             }
             return false;
         }
+        private static long MultiplySaturating(long a, long b)
+        {
+            if (a <= 0 || b <= 0)
+            {
+                return 0;
+            }
+            return a > long.MaxValue / b ? long.MaxValue : a * b;
+        }
+
         internal static long GetMinimumDataSize(TextureFormat format, int width, int height)
         {
             if (width <= 0 || height <= 0)
             {
                 return 0;
             }
-            long pixels = (long)width * height;
+            long pixels = MultiplySaturating(width, height);
             long bw = ((long)width + 3) / 4;
             long bh = ((long)height + 3) / 4;
-            long blocks = bw * bh;
+            long blocks = MultiplySaturating(bw, bh);
             switch (format)
             {
                 case TextureFormat.Alpha8:
@@ -1526,93 +1537,93 @@ namespace AssetStudio
                 case TextureFormat.RGB565:
                 case TextureFormat.R16:
                 case TextureFormat.RG16:
-                    return pixels * 2;
+                    return MultiplySaturating(pixels, 2);
                 case TextureFormat.RGB24:
                 case TextureFormat.BGR24:
-                    return pixels * 3;
+                    return MultiplySaturating(pixels, 3);
                 case TextureFormat.RGBA32:
                 case TextureFormat.ARGB32:
                 case TextureFormat.BGRA32:
                 case TextureFormat.RGB9e5Float:
                 case TextureFormat.RG32:
-                    return pixels * 4;
+                    return MultiplySaturating(pixels, 4);
                 case TextureFormat.RGB48:
-                    return pixels * 6;
+                    return MultiplySaturating(pixels, 6);
                 case TextureFormat.RGBAHalf:
                 case TextureFormat.RGBA64:
-                    return pixels * 8;
+                    return MultiplySaturating(pixels, 8);
                 case TextureFormat.RHalf:
-                    return pixels * 2;
+                    return MultiplySaturating(pixels, 2);
                 case TextureFormat.RGHalf:
-                    return pixels * 4;
+                    return MultiplySaturating(pixels, 4);
                 case TextureFormat.RFloat:
-                    return pixels * 4;
+                    return MultiplySaturating(pixels, 4);
                 case TextureFormat.RGFloat:
-                    return pixels * 8;
+                    return MultiplySaturating(pixels, 8);
                 case TextureFormat.RGBFloat:
-                    return pixels * 12;
+                    return MultiplySaturating(pixels, 12);
                 case TextureFormat.RGBAFloat:
                 case TextureFormat.ARGBFloat:
-                    return pixels * 16;
+                    return MultiplySaturating(pixels, 16);
                 case TextureFormat.YUY2:
-                    return pixels * 2;
+                    return MultiplySaturating(pixels, 2);
                 case TextureFormat.DXT1:
-                    return blocks * 8;
+                    return MultiplySaturating(blocks, 8);
                 case TextureFormat.DXT3:
                 case TextureFormat.DXT5:
-                    return blocks * 16;
+                    return MultiplySaturating(blocks, 16);
                 case TextureFormat.BC4:
-                    return blocks * 8;
+                    return MultiplySaturating(blocks, 8);
                 case TextureFormat.BC5:
                 case TextureFormat.BC6H:
                 case TextureFormat.BC7:
-                    return blocks * 16;
+                    return MultiplySaturating(blocks, 16);
                 case TextureFormat.ETC_RGB4:
                 case TextureFormat.ETC_RGB4_3DS:
                 case TextureFormat.ETC2_RGB:
                 case TextureFormat.ETC2_RGBA1:
                 case TextureFormat.EAC_R:
                 case TextureFormat.EAC_R_SIGNED:
-                    return blocks * 8;
+                    return MultiplySaturating(blocks, 8);
                 case TextureFormat.ETC2_RGBA8:
                 case TextureFormat.ETC_RGBA8_3DS:
                 case TextureFormat.EAC_RG:
                 case TextureFormat.EAC_RG_SIGNED:
-                    return blocks * 16;
+                    return MultiplySaturating(blocks, 16);
                 case TextureFormat.ASTC_RGB_4x4:
                 case TextureFormat.ASTC_RGBA_4x4:
                 case TextureFormat.ASTC_HDR_4x4:
-                    return (((long)width + 3) / 4) * (((long)height + 3) / 4) * 16;
+                    return MultiplySaturating(MultiplySaturating(((long)width + 3) / 4, ((long)height + 3) / 4), 16);
                 case TextureFormat.ASTC_RGB_5x5:
                 case TextureFormat.ASTC_RGBA_5x5:
                 case TextureFormat.ASTC_HDR_5x5:
-                    return (((long)width + 4) / 5) * (((long)height + 4) / 5) * 16;
+                    return MultiplySaturating(MultiplySaturating(((long)width + 4) / 5, ((long)height + 4) / 5), 16);
                 case TextureFormat.ASTC_RGB_6x6:
                 case TextureFormat.ASTC_RGBA_6x6:
                 case TextureFormat.ASTC_HDR_6x6:
-                    return (((long)width + 5) / 6) * (((long)height + 5) / 6) * 16;
+                    return MultiplySaturating(MultiplySaturating(((long)width + 5) / 6, ((long)height + 5) / 6), 16);
                 case TextureFormat.ASTC_RGB_8x8:
                 case TextureFormat.ASTC_RGBA_8x8:
                 case TextureFormat.ASTC_HDR_8x8:
-                    return (((long)width + 7) / 8) * (((long)height + 7) / 8) * 16;
+                    return MultiplySaturating(MultiplySaturating(((long)width + 7) / 8, ((long)height + 7) / 8), 16);
                 case TextureFormat.ASTC_RGB_10x10:
                 case TextureFormat.ASTC_RGBA_10x10:
                 case TextureFormat.ASTC_HDR_10x10:
-                    return (((long)width + 9) / 10) * (((long)height + 9) / 10) * 16;
+                    return MultiplySaturating(MultiplySaturating(((long)width + 9) / 10, ((long)height + 9) / 10), 16);
                 case TextureFormat.ASTC_RGB_12x12:
                 case TextureFormat.ASTC_RGBA_12x12:
                 case TextureFormat.ASTC_HDR_12x12:
-                    return (((long)width + 11) / 12) * (((long)height + 11) / 12) * 16;
+                    return MultiplySaturating(MultiplySaturating(((long)width + 11) / 12, ((long)height + 11) / 12), 16);
                 case TextureFormat.PVRTC_RGB2:
                 case TextureFormat.PVRTC_RGBA2:
-                    return (((long)width + 7) / 8) * (((long)height + 3) / 4) * 8;
+                    return MultiplySaturating(MultiplySaturating(((long)width + 7) / 8, ((long)height + 3) / 4), 8);
                 case TextureFormat.PVRTC_RGB4:
                 case TextureFormat.PVRTC_RGBA4:
-                    return blocks * 8;
+                    return MultiplySaturating(blocks, 8);
                 case TextureFormat.ATC_RGB4:
-                    return blocks * 8;
+                    return MultiplySaturating(blocks, 8);
                 case TextureFormat.ATC_RGBA8:
-                    return blocks * 16;
+                    return MultiplySaturating(blocks, 16);
                 case TextureFormat.DXT1Crunched:
                 case TextureFormat.DXT5Crunched:
                 case TextureFormat.ETC_RGB4Crunched:

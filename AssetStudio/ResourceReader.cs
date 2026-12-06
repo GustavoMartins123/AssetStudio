@@ -449,6 +449,18 @@ namespace AssetStudio
             }
         }
 
+        private static void ValidateStreamRange(Stream stream, long targetOffset, long byteCount, string resourcePath)
+        {
+            if (targetOffset < 0 || byteCount < 0)
+            {
+                throw new EndOfStreamException($"Invalid resource range (offset {targetOffset}, size {byteCount}) for {resourcePath}.");
+            }
+            if (stream.CanSeek && (targetOffset > stream.Length || byteCount > stream.Length - targetOffset))
+            {
+                throw new EndOfStreamException($"Unable to read {byteCount} bytes from resource {resourcePath} at offset {targetOffset} (stream length {stream.Length}).");
+            }
+        }
+
         private static int ReadExact(BinaryReader binaryReader, byte[] buffer, int bufferOffset, int count)
         {
             int totalRead = 0;
@@ -494,8 +506,16 @@ namespace AssetStudio
 
         public byte[] GetData()
         {
+            if (offset < 0 || size < 0 || size > int.MaxValue)
+            {
+                throw new InvalidDataException($"Invalid resource range (offset {offset}, size {size}) for {path}.");
+            }
             if (rawData != null)
             {
+                if (size > rawData.Length)
+                {
+                    throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} (length {rawData.Length}).");
+                }
                 var copy = new byte[size];
                 Buffer.BlockCopy(rawData, 0, copy, 0, (int)size);
                 return copy;
@@ -507,6 +527,7 @@ namespace AssetStudio
                 byte[] data;
                 if (shouldDispose)
                 {
+                    ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
                     binaryReader.BaseStream.Position = offset;
                     data = binaryReader.ReadBytes((int)size);
                 }
@@ -514,6 +535,7 @@ namespace AssetStudio
                 {
                     lock (SyncRoot)
                     {
+                        ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
                         binaryReader.BaseStream.Position = offset;
                         data = binaryReader.ReadBytes((int)size);
                     }
@@ -545,7 +567,11 @@ namespace AssetStudio
             {
                 throw new ArgumentNullException(nameof(buff));
             }
-            if (size < 0 || size > buff.Length)
+            if (offset < 0 || size < 0 || size > int.MaxValue)
+            {
+                throw new InvalidDataException($"Invalid resource range (offset {offset}, size {size}) for {path}.");
+            }
+            if (size > buff.Length)
             {
                 throw new ArgumentOutOfRangeException(nameof(buff), $"Destination buffer ({buff.Length} bytes) is smaller than resource size ({size} bytes).");
             }
@@ -553,6 +579,10 @@ namespace AssetStudio
             int toRead = (int)size;
             if (rawData != null)
             {
+                if (toRead > rawData.Length)
+                {
+                    throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} (length {rawData.Length}).");
+                }
                 Buffer.BlockCopy(rawData, 0, buff, 0, toRead);
                 return;
             }
@@ -563,6 +593,7 @@ namespace AssetStudio
                 int read;
                 if (shouldDispose)
                 {
+                    ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
                     binaryReader.BaseStream.Position = offset;
                     read = ReadExact(binaryReader, buff, 0, toRead);
                 }
@@ -570,6 +601,7 @@ namespace AssetStudio
                 {
                     lock (SyncRoot)
                     {
+                        ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
                         binaryReader.BaseStream.Position = offset;
                         read = ReadExact(binaryReader, buff, 0, toRead);
                     }
@@ -672,8 +704,13 @@ namespace AssetStudio
                 }
 
                 var reader = binaryReader ?? throw new ObjectDisposedException(nameof(ReadSession));
+                if (baseOffset < 0 || segmentOffset > long.MaxValue - baseOffset)
+                {
+                    throw new EndOfStreamException($"Invalid resource offset ({baseOffset} + {segmentOffset}) for {resourcePath}.");
+                }
                 var targetPosition = baseOffset + segmentOffset;
                 var stream = reader.BaseStream;
+                ValidateStreamRange(stream, targetPosition, count, resourcePath);
                 if (stream.Position != targetPosition)
                 {
                     stream.Position = targetPosition;

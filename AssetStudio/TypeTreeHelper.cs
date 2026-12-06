@@ -13,6 +13,8 @@ namespace AssetStudio
     public static partial class TypeTreeHelper
     {
         private const int MaxRecursionDepth = 64;
+        private const int MaxInitialCollectionCapacity = 4096;
+        private const int MaxZeroByteCollectionElements = 1024;
 
         private sealed class SkipTableEntry
         {
@@ -485,6 +487,10 @@ namespace AssetStudio
             ValidateDepth(depth);
             var m_Node = m_Nodes[i];
             var level = m_Node.m_Level + levelOffset;
+            if (level < 0)
+            {
+                throw new InvalidDataException($"Invalid TypeTree node level: {level}.");
+            }
             if (HasRegistryFrame(reader, m_Node))
                 ReadRegistryFrame(reader, depth, sb, level);
             var varTypeStr = m_Node.m_Type;
@@ -567,17 +573,25 @@ namespace AssetStudio
                         sb.Append('\t', level + 1).Append("Array Array\r\n");
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
-                        reader.CheckArrayLength(size);
-                        sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                         int firstIndex = i + 4;
                         int secondIndex = firstIndex < mapEnd ? nextSibling[firstIndex] : mapEnd;
+                        if (size < 0)
+                        {
+                            throw new InvalidDataException($"Invalid map size: {size}.");
+                        }
                         if (size > 0 && (firstIndex >= mapEnd || secondIndex >= mapEnd))
                         {
                             throw new InvalidDataException("Invalid map TypeTree node layout.");
                         }
+                        long minPairBytes = size > 0
+                            ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, firstIndex) + GetMinimumSubtreeByteSize(m_Nodes, nextSibling, secondIndex)
+                            : 0;
+                        ValidateCollectionCount(reader, size, minPairBytes, "map");
+                        sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                         i = mapEnd - 1;
                         for (int j = 0; j < size; j++)
                         {
+                            long posBefore = reader.Position;
                             sb.Append('\t', level + 2).Append('[').Append(j.ToString(CultureInfo.InvariantCulture)).Append("]\r\n");
                             sb.Append('\t', level + 2).Append("pair data\r\n");
                             int tmp1 = firstIndex;
@@ -588,6 +602,10 @@ namespace AssetStudio
                             {
                                 reader.AlignStream();
                             }
+                            if (j == 0 && reader.Position == posBefore && size > MaxZeroByteCollectionElements)
+                            {
+                                throw new InvalidDataException($"Zero-byte map element count {size} exceeds safety limit ({MaxZeroByteCollectionElements}).");
+                            }
                         }
                         break;
                     }
@@ -596,7 +614,7 @@ namespace AssetStudio
                         append = false;
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
-                        reader.CheckArrayLength(size);
+                        ValidateCollectionCount(reader, size, 1, "TypelessData");
                         AdvanceObjectBytes(reader, size);
                         i = nextSibling[i] - 1;
                         sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
@@ -653,13 +671,16 @@ namespace AssetStudio
                             var childNode = m_Nodes[j];
                             if (childNode.m_Type == "ReferencedManagedType")
                             {
+                                CheckObjectBytesAvailable(reader, 12);
                                 bool typeAlign = (childNode.m_MetaFlag & 0x4000) != 0;
                                 int typeLevel = childNode.m_Level + levelOffset;
                                 sb.Append('\t', typeLevel).Append(childNode.m_Type).Append(' ').Append(childNode.m_Name).Append("\r\n");
                                 className = reader.ReadAlignedString();
                                 sb.Append('\t', typeLevel + 1).Append("string class = \"").Append(className).Append("\"\r\n");
+                                CheckObjectBytesAvailable(reader, 4);
                                 nsName = reader.ReadAlignedString();
                                 sb.Append('\t', typeLevel + 1).Append("string ns = \"").Append(nsName).Append("\"\r\n");
+                                CheckObjectBytesAvailable(reader, 4);
                                 asmName = reader.ReadAlignedString();
                                 sb.Append('\t', typeLevel + 1).Append("string asm = \"").Append(asmName).Append("\"\r\n");
                                 if (typeAlign)
@@ -702,6 +723,7 @@ namespace AssetStudio
                             }
                             else if (childNode.m_Name == "rid" && (childNode.m_Type == "SInt64" || childNode.m_Type == "long long"))
                             {
+                                CheckObjectBytesAvailable(reader, 8);
                                 rid = reader.ReadInt64();
                                 sb.Append('\t', childNode.m_Level + levelOffset).Append(childNode.m_Type).Append(" rid = ").Append(rid.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                                 if ((childNode.m_MetaFlag & 0x4000) != 0)
@@ -728,19 +750,29 @@ namespace AssetStudio
                             sb.Append('\t', level + 1).Append("Array Array\r\n");
                             CheckObjectBytesAvailable(reader, 4);
                             var size = reader.ReadInt32();
-                            reader.CheckArrayLength(size);
-                            sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                             int elemIndex = i + 3;
+                            if (size < 0)
+                            {
+                                throw new InvalidDataException($"Invalid Array size: {size}.");
+                            }
                             if (size > 0 && elemIndex >= arrayEnd)
                             {
                                 throw new InvalidDataException("Invalid Array TypeTree node layout.");
                             }
+                            long minElemBytes = size > 0 ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, elemIndex) : 0;
+                            ValidateCollectionCount(reader, size, minElemBytes, "Array");
+                            sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                             i = arrayEnd - 1;
                             for (int j = 0; j < size; j++)
                             {
+                                long posBefore = reader.Position;
                                 sb.Append('\t', level + 2).Append('[').Append(j.ToString(CultureInfo.InvariantCulture)).Append("]\r\n");
                                 int tmp = elemIndex;
                                 ReadStringValue(sb, m_Nodes, nextSibling, reader, ref tmp, depth + 1, levelOffset);
+                                if (j == 0 && reader.Position == posBefore && size > MaxZeroByteCollectionElements)
+                                {
+                                    throw new InvalidDataException($"Zero-byte Array element count {size} exceeds safety limit ({MaxZeroByteCollectionElements}).");
+                                }
                             }
                             break;
                         }
@@ -890,14 +922,22 @@ namespace AssetStudio
                         i = mapEnd - 1;
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
-                        reader.CheckArrayLength(size);
+                        if (size < 0)
+                        {
+                            throw new InvalidDataException($"Invalid map size: {size}.");
+                        }
                         if (size > 0 && (firstIndex >= mapEnd || secondIndex >= mapEnd))
                         {
                             throw new InvalidDataException("Invalid map TypeTree node layout.");
                         }
-                        var dic = new List<KeyValuePair<object, object>>(size);
+                        long minPairBytes = size > 0
+                            ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, firstIndex) + GetMinimumSubtreeByteSize(m_Nodes, nextSibling, secondIndex)
+                            : 0;
+                        ValidateCollectionCount(reader, size, minPairBytes, "map");
+                        var dic = new List<KeyValuePair<object, object>>(Math.Min(size, MaxInitialCollectionCapacity));
                         for (int j = 0; j < size; j++)
                         {
+                            long posBefore = reader.Position;
                             int tmp1 = firstIndex;
                             int tmp2 = secondIndex;
                             dic.Add(new KeyValuePair<object, object>(
@@ -907,6 +947,10 @@ namespace AssetStudio
                             {
                                 reader.AlignStream();
                             }
+                            if (j == 0 && reader.Position == posBefore && size > MaxZeroByteCollectionElements)
+                            {
+                                throw new InvalidDataException($"Zero-byte map element count {size} exceeds safety limit ({MaxZeroByteCollectionElements}).");
+                            }
                         }
                         value = dic;
                         break;
@@ -915,7 +959,7 @@ namespace AssetStudio
                     {
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
-                        reader.CheckArrayLength(size);
+                        ValidateCollectionCount(reader, size, 1, "TypelessData");
                         value = reader.ReadBytes(size);
                         i = nextSibling[i] - 1;
                         break;
@@ -966,9 +1010,12 @@ namespace AssetStudio
                             var childNode = m_Nodes[j];
                             if (childNode.m_Type == "ReferencedManagedType")
                             {
+                                CheckObjectBytesAvailable(reader, 12);
                                 bool typeAlign = (childNode.m_MetaFlag & 0x4000) != 0;
                                 className = reader.ReadAlignedString();
+                                CheckObjectBytesAvailable(reader, 4);
                                 nsName = reader.ReadAlignedString();
+                                CheckObjectBytesAvailable(reader, 4);
                                 asmName = reader.ReadAlignedString();
                                 if (typeAlign)
                                 {
@@ -1018,6 +1065,7 @@ namespace AssetStudio
                             }
                             else if (childNode.m_Name == "rid" && (childNode.m_Type == "SInt64" || childNode.m_Type == "long long"))
                             {
+                                CheckObjectBytesAvailable(reader, 8);
                                 rid = reader.ReadInt64();
                                 if ((childNode.m_MetaFlag & 0x4000) != 0)
                                 {
@@ -1044,16 +1092,26 @@ namespace AssetStudio
                             i = arrayEnd - 1;
                             CheckObjectBytesAvailable(reader, 4);
                             var size = reader.ReadInt32();
-                            reader.CheckArrayLength(size);
+                            if (size < 0)
+                            {
+                                throw new InvalidDataException($"Invalid Array size: {size}.");
+                            }
                             if (size > 0 && elemIndex >= arrayEnd)
                             {
                                 throw new InvalidDataException("Invalid Array TypeTree node layout.");
                             }
-                            var list = new List<object>(size);
+                            long minElemBytes = size > 0 ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, elemIndex) : 0;
+                            ValidateCollectionCount(reader, size, minElemBytes, "Array");
+                            var list = new List<object>(Math.Min(size, MaxInitialCollectionCapacity));
                             for (int j = 0; j < size; j++)
                             {
+                                long posBefore = reader.Position;
                                 int tmp = elemIndex;
                                 list.Add(ReadValue(m_Nodes, nextSibling, reader, ref tmp, depth + 1));
+                                if (j == 0 && reader.Position == posBefore && size > MaxZeroByteCollectionElements)
+                                {
+                                    throw new InvalidDataException($"Zero-byte Array element count {size} exceeds safety limit ({MaxZeroByteCollectionElements}).");
+                                }
                             }
                             value = list;
                             break;
@@ -1098,7 +1156,7 @@ namespace AssetStudio
         {
             if (count < 0)
             {
-                throw new OverflowException($"Invalid byte length: {count}");
+                throw new InvalidDataException($"Invalid byte length: {count}");
             }
 
             long remainingStream = reader.BaseStream.Length - reader.BaseStream.Position;
@@ -1112,6 +1170,87 @@ namespace AssetStudio
             {
                 throw new EndOfStreamException($"Trying to read/skip {count} bytes, but only {remainingObj} bytes remain in object.");
             }
+        }
+
+        private static void ValidateCollectionCount(ObjectReader reader, int size, long minBytesPerElement, string kind)
+        {
+            if (size < 0 || size > Array.MaxLength)
+            {
+                throw new InvalidDataException($"Invalid {kind} count: {size}.");
+            }
+            if (size == 0)
+            {
+                return;
+            }
+            if (minBytesPerElement > 0)
+            {
+                if (size > long.MaxValue / minBytesPerElement)
+                {
+                    throw new InvalidDataException($"Invalid {kind} count: {size}.");
+                }
+                CheckObjectBytesAvailable(reader, (long)size * minBytesPerElement);
+            }
+            else if (size > MaxZeroByteCollectionElements)
+            {
+                throw new InvalidDataException($"Zero-byte {kind} element count {size} exceeds safety limit ({MaxZeroByteCollectionElements}).");
+            }
+        }
+
+        private static long GetMinimumSubtreeByteSize(List<TypeTreeNode> nodes, int[] nextSibling, int index)
+        {
+            if (index < 0 || index >= nodes.Count)
+            {
+                return 0;
+            }
+
+            int end = nextSibling[index];
+            long total = 0;
+            int cursor = index;
+            while (cursor < end)
+            {
+                var node = nodes[cursor];
+                if (TryGetFixedPrimitiveByteSize(node, out int primBytes))
+                {
+                    total += primBytes;
+                    cursor = nextSibling[cursor];
+                    continue;
+                }
+                switch (node.m_Type)
+                {
+                    case "string":
+                    case "map":
+                    case "TypelessData":
+                        total += 4;
+                        cursor = nextSibling[cursor];
+                        continue;
+                    case "ManagedReferencesRegistry":
+                        total += 4;
+                        cursor = nextSibling[cursor];
+                        continue;
+                    case "ReferencedManagedType":
+                        total += 12;
+                        cursor = nextSibling[cursor];
+                        continue;
+                    case "ReferencedObjectData":
+                        cursor = nextSibling[cursor];
+                        continue;
+                    default:
+                        if (cursor < nodes.Count - 1 && nodes[cursor + 1].m_Type == "Array")
+                        {
+                            total += 4;
+                            cursor = nextSibling[cursor];
+                            continue;
+                        }
+                        cursor++;
+                        break;
+                }
+                if (total >= 1024)
+                {
+                    break;
+                }
+            }
+
+            return total;
         }
 
         private static void AdvanceObjectBytes(ObjectReader reader, long count)
@@ -1233,14 +1372,23 @@ namespace AssetStudio
                             int firstIndex = index + 4;
                             int secondIndex = firstIndex < mapEnd ? nextSibling[firstIndex] : mapEnd;
                             index = mapEnd - 1;
+                            CheckObjectBytesAvailable(reader, 4);
                             int size = reader.ReadInt32();
-                            reader.CheckArrayLength(size);
+                            if (size < 0)
+                            {
+                                throw new InvalidDataException($"Invalid map size: {size}.");
+                            }
                             if (size > 0 && (firstIndex >= mapEnd || secondIndex >= mapEnd))
                             {
                                 throw new InvalidDataException("Invalid map TypeTree node layout.");
                             }
+                            long minPairBytes = size > 0
+                                ? GetMinimumSubtreeByteSize(nodes, nextSibling, firstIndex) + GetMinimumSubtreeByteSize(nodes, nextSibling, secondIndex)
+                                : 0;
+                            ValidateCollectionCount(reader, size, minPairBytes, "map");
                             for (int j = 0; j < size; j++)
                             {
+                                long posBefore = reader.Position;
                                 int tmp1 = firstIndex;
                                 int tmp2 = secondIndex;
                                 SkipNode(nodes, nextSibling, reader, ref tmp1, depth + 1);
@@ -1249,16 +1397,18 @@ namespace AssetStudio
                                 {
                                     reader.AlignStream();
                                 }
+                                if (j == 0 && reader.Position == posBefore && size > MaxZeroByteCollectionElements)
+                                {
+                                    throw new InvalidDataException($"Zero-byte map element count {size} exceeds safety limit ({MaxZeroByteCollectionElements}).");
+                                }
                             }
                             break;
                         }
                     case "TypelessData":
                         {
+                            CheckObjectBytesAvailable(reader, 4);
                             int size = reader.ReadInt32();
-                            if (size < 0)
-                            {
-                                throw new OverflowException($"Invalid TypelessData size: {size}");
-                            }
+                            ValidateCollectionCount(reader, size, 1, "TypelessData");
                             AdvanceObjectBytes(reader, size);
                             index = nextSibling[index] - 1;
                             break;
@@ -1305,9 +1455,12 @@ namespace AssetStudio
                                 var childNode = nodes[j];
                                 if (childNode.m_Type == "ReferencedManagedType")
                                 {
+                                    CheckObjectBytesAvailable(reader, 12);
                                     bool typeAlign = (childNode.m_MetaFlag & 0x4000) != 0;
                                     className = reader.ReadAlignedString();
+                                    CheckObjectBytesAvailable(reader, 4);
                                     nsName = reader.ReadAlignedString();
+                                    CheckObjectBytesAvailable(reader, 4);
                                     asmName = reader.ReadAlignedString();
                                     if (typeAlign)
                                     {
@@ -1347,6 +1500,7 @@ namespace AssetStudio
                                 }
                                 else if (childNode.m_Name == "rid" && (childNode.m_Type == "SInt64" || childNode.m_Type == "long long"))
                                 {
+                                    CheckObjectBytesAvailable(reader, 8);
                                     rid = reader.ReadInt64();
                                     if ((childNode.m_MetaFlag & 0x4000) != 0)
                                     {
@@ -1369,8 +1523,12 @@ namespace AssetStudio
                                     align = true;
                                 int elemIndex = index + 3;
                                 index = arrayEnd - 1;
+                                CheckObjectBytesAvailable(reader, 4);
                                 int size = reader.ReadInt32();
-                                reader.CheckArrayLength(size);
+                                if (size < 0)
+                                {
+                                    throw new InvalidDataException($"Invalid Array size: {size}.");
+                                }
                                 if (size > 0 && elemIndex >= arrayEnd)
                                 {
                                     throw new InvalidDataException("Invalid Array TypeTree node layout.");
@@ -1379,14 +1537,22 @@ namespace AssetStudio
                                     && (nodes[elemIndex].m_MetaFlag & 0x4000) == 0
                                     && TryGetFixedPrimitiveByteSize(nodes[elemIndex], out int elemBytes))
                                 {
+                                    ValidateCollectionCount(reader, size, elemBytes, "Array");
                                     AdvanceObjectBytes(reader, (long)size * elemBytes);
                                 }
                                 else
                                 {
+                                    long minElemBytes = size > 0 ? GetMinimumSubtreeByteSize(nodes, nextSibling, elemIndex) : 0;
+                                    ValidateCollectionCount(reader, size, minElemBytes, "Array");
                                     for (int j = 0; j < size; j++)
                                     {
+                                        long posBefore = reader.Position;
                                         int tmp = elemIndex;
                                         SkipNode(nodes, nextSibling, reader, ref tmp, depth + 1);
+                                        if (j == 0 && reader.Position == posBefore && size > MaxZeroByteCollectionElements)
+                                        {
+                                            throw new InvalidDataException($"Zero-byte Array element count {size} exceeds safety limit ({MaxZeroByteCollectionElements}).");
+                                        }
                                     }
                                 }
                             }
@@ -1411,6 +1577,7 @@ namespace AssetStudio
 
         private static void SkipAlignedString(ObjectReader reader)
         {
+            CheckObjectBytesAvailable(reader, 4);
             int length = reader.ReadInt32();
             if (length > 0 && length <= reader.BaseStream.Length - reader.BaseStream.Position)
             {
@@ -1438,10 +1605,11 @@ namespace AssetStudio
 
             if (typeName == "TypelessData")
             {
+                CheckObjectBytesAvailable(reader, 4);
                 int blobSize = reader.ReadInt32();
                 if (blobSize < 0)
                 {
-                    throw new OverflowException($"Invalid TypelessData size: {blobSize}");
+                    throw new InvalidDataException($"Invalid TypelessData size: {blobSize}");
                 }
                 CheckObjectBytesAvailable(reader, blobSize);
                 offset = reader.Position;
@@ -1466,10 +1634,11 @@ namespace AssetStudio
                 {
                     if ((nodes[index + 1].m_MetaFlag & 0x4000) != 0)
                         align = true;
+                    CheckObjectBytesAvailable(reader, 4);
                     int blobSize = reader.ReadInt32();
                     if (blobSize < 0)
                     {
-                        throw new OverflowException($"Invalid byte array size: {blobSize}");
+                        throw new InvalidDataException($"Invalid byte array size: {blobSize}");
                     }
                     CheckObjectBytesAvailable(reader, blobSize);
                     offset = reader.Position;

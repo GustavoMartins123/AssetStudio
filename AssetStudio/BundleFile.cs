@@ -182,7 +182,7 @@ namespace AssetStudio
                             ReadFilesFromDiskPath(cacheEntry.BlocksFilePath, cacheEntry.UncompressedSize);
                             break;
                         }
-                        var blocksStream = CreateBlocksStream(reader.FullPath, out var isCached, out var tempCachePath, out var targetCachePath);
+                        var blocksStream = CreateBlocksStream(reader, out var isCached, out var tempCachePath, out var targetCachePath);
                         try
                         {
                             if (!isCached)
@@ -328,7 +328,7 @@ namespace AssetStudio
                             ReadFilesFromDiskPath(cacheEntry.BlocksFilePath, cacheEntry.UncompressedSize);
                             break;
                         }
-                        var blocksStream = CreateBlocksStream(reader.FullPath, out var isCached, out var tempCachePath, out var targetCachePath);
+                        var blocksStream = CreateBlocksStream(reader, out var isCached, out var tempCachePath, out var targetCachePath);
                         try
                         {
                             if (!isCached)
@@ -500,11 +500,16 @@ namespace AssetStudio
             {
                 var fileInfoHeaderSize = reader.ReadUInt32();
             }
+            if (m_Header.size < 0 || (reader.BaseStream.CanSeek && m_Header.size > reader.BaseStream.Length))
+            {
+                throw new InvalidDataException($"Invalid legacy bundle header size {m_Header.size}.");
+            }
             reader.Position = m_Header.size;
         }
 
-        private Stream CreateBlocksStream(string path, out bool isCached, out string? tempCachePath, out string? targetCachePath)
+        private Stream CreateBlocksStream(FileReader reader, out bool isCached, out string? tempCachePath, out string? targetCachePath)
         {
+            var path = reader.FullPath;
             isCached = false;
             tempCachePath = null;
             targetCachePath = null;
@@ -560,7 +565,14 @@ namespace AssetStudio
             }
             else
             {
-                blocksStream = new MemoryStream((int)uncompressedSizeSum);
+                long compressedSizeSum = m_BlocksInfo.Sum(x => (long)x.compressedSize);
+                long availableSource = reader.BaseStream.CanSeek
+                    ? Math.Max(0L, reader.BaseStream.Length - reader.Position)
+                    : compressedSizeSum;
+                long effectiveCompressed = Math.Min(compressedSizeSum, availableSource);
+                long boundedInitial = Math.Max(Math.Min(effectiveCompressed, int.MaxValue / 4) * 4L, 64L * 1024L);
+                int initialCapacity = (int)Math.Min(Math.Max(0L, uncompressedSizeSum), boundedInitial);
+                blocksStream = new MemoryStream(initialCapacity);
             }
             return blocksStream;
         }
@@ -743,6 +755,11 @@ namespace AssetStudio
                     throw new InvalidDataException($"Bundle block compressed size {blockInfo.compressedSize} exceeds maximum buffer size.");
                 }
                 var compressedSize = (int)blockInfo.compressedSize;
+                if (reader.BaseStream.CanSeek && compressedSize > reader.BaseStream.Length - reader.Position)
+                {
+                    long available = Math.Max(0L, reader.BaseStream.Length - reader.Position);
+                    throw new EndOfStreamException($"Unexpected end of bundle stream: expected {compressedSize} bytes, only {available} bytes remain.");
+                }
                 if (isCompressed)
                 {
                     var compressedBytes = BigArrayPool<byte>.Shared.Rent(compressedSize);
@@ -939,7 +956,8 @@ namespace AssetStudio
                     }
                 case CompressionType.Lzma:
                     {
-                        blocksInfoUncompresseddStream = new MemoryStream((int)(uncompressedSize));
+                        int initialCapacity = (int)Math.Min(uncompressedSize, Math.Max((long)compressedBlocksInfoSize * 8L, 64L * 1024L));
+                        blocksInfoUncompresseddStream = new MemoryStream(initialCapacity);
                         using (var blocksInfoCompressedStream = new MemoryStream(blocksInfoBytes))
                         {
                             SevenZipHelper.StreamDecompress(blocksInfoCompressedStream, blocksInfoUncompresseddStream, m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
@@ -950,6 +968,7 @@ namespace AssetStudio
                 case CompressionType.Lz4:
                 case CompressionType.Lz4HC:
                     {
+                        ValidateLz4BlockBounds(m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
                         var uncompressedBytes = new byte[uncompressedSize];
                         var numWrite = LZ4Codec.Decode(blocksInfoBytes, uncompressedBytes);
                         if (numWrite != uncompressedSize)
@@ -966,6 +985,7 @@ namespace AssetStudio
                             throw new IOException($"Unsupported compression type {compressionType}");
                         }
 
+                        ValidateZstdBlockBounds(blocksInfoBytes, blocksInfoBytes.Length, m_Header.uncompressedBlocksInfoSize);
                         var uncompressedBytes = new byte[uncompressedSize];
                         DecompressZstdExact(null, blocksInfoBytes, blocksInfoBytes.Length, uncompressedBytes, (int)uncompressedSize);
                         blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes);
@@ -2342,6 +2362,11 @@ namespace AssetStudio
             if (byteCount <= 0)
             {
                 return;
+            }
+            if (source.CanSeek && byteCount > source.Length - source.Position)
+            {
+                long available = Math.Max(0L, source.Length - source.Position);
+                throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {byteCount} bytes requested, {available} bytes remaining.");
             }
 
             var bufferSize = (int)Math.Min(byteCount, 1024 * 1024);
