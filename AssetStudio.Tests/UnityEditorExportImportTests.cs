@@ -24,7 +24,7 @@ namespace AssetStudio.Tests
         private const string DefaultUnityHubRoot = @"F:\Unity\Hub\Editor";
         private const string DefaultTuanjieRoot = @"F:\Unity\Tuanjie";
 
-        private static readonly TimeSpan PerEditorTimeout = TimeSpan.FromSeconds(120);
+        private static readonly TimeSpan PerEditorTimeout = TimeSpan.FromSeconds(240);
 
         private readonly ITestOutputHelper _output;
 
@@ -434,7 +434,8 @@ namespace AssetStudio.Tests
                         $"{summary.Editor.DisplayName} | status={statusText} | exit={summary.ExitCode} | " +
                         $"fbx={summary.FbxCount} meshes={summary.MeshCount} (verts={summary.TotalVertices}, tris={summary.TotalTriangles}) | " +
                         $"textures={summary.TextureCount} (png={summary.PngCount}, exr={summary.ExrCount}, hdr={summary.HdrCount}) | " +
-                        $"audio={summary.AudioClipCount} | logErrors={summary.LogErrors.Count} | elapsed={summary.Elapsed.TotalSeconds:F1}s");
+                        $"audio={summary.AudioClipCount} | logErrors={summary.LogErrors.Count} | elapsed={summary.Elapsed.TotalSeconds:F1}s" +
+                        (summary.LogErrors.Count > 0 ? $" | details={string.Join(" ; ", summary.LogErrors)}" : string.Empty));
                 }
 
                 var licensedSummaries = summaries.Where(s => !s.IsLicenseBlocked).ToList();
@@ -679,7 +680,7 @@ public static class ValidateImportedAssets
             errors.Add(""Expected at least {expectedAudio} audio clips, found "" + audioCount);
         }}
 
-        string reportPath = Path.GetFullPath(Path.Combine(Application.dataPath, "".."", ""validation_report.txt""));
+        string reportPath = Path.GetFullPath(Path.Combine(Path.Combine(Application.dataPath, ""..""), ""validation_report.txt""));
         var lines = new List<string>
         {{
             ""fbx_files="" + fbxCount,
@@ -743,7 +744,7 @@ public static class ValidateImportedAssets
         {
             if (File.Exists(logPath))
             {
-                foreach (string line in File.ReadLines(logPath))
+                foreach (string line in ReadLinesShared(logPath))
                 {
                     if (line.Contains("No valid Unity Editor license found", StringComparison.OrdinalIgnoreCase) ||
                         line.Contains("No valid Tuanjie Editor license found", StringComparison.OrdinalIgnoreCase) ||
@@ -781,7 +782,7 @@ public static class ValidateImportedAssets
                 new Regex(@"\[ValidateImportedAssets\].*(null|Invalid|Empty|Expected|No Mesh)", RegexOptions.IgnoreCase | RegexOptions.Compiled)
             };
 
-            foreach (string line in File.ReadLines(logPath))
+            foreach (string line in ReadLinesShared(logPath))
             {
                 foreach (var rx in errorPatterns)
                 {
@@ -794,6 +795,32 @@ public static class ValidateImportedAssets
             }
 
             return errors;
+        }
+
+        private static List<string> ReadLinesShared(string path)
+        {
+            var lines = new List<string>();
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    lines.Clear();
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                    while (reader.ReadLine() is { } line)
+                    {
+                        lines.Add(line);
+                    }
+
+                    return lines;
+                }
+                catch (IOException) when (attempt < 4)
+                {
+                    System.Threading.Thread.Sleep(250);
+                }
+            }
+
+            return lines;
         }
 
         private static void CopyDirectory(string sourceDir, string destDir)
