@@ -15,7 +15,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public class Phase1InspectorTests
+    public class AssetInspectorAndNavigationTests
     {
         private static readonly Regex AvaloniaUsingRegex = new(
             @"^\s*using\s+(?:global::)?Avalonia(?:\.[A-Za-z0-9_]+)?\s*;",
@@ -509,10 +509,10 @@ namespace AssetStudio.Tests
 
         #endregion
 
-        #region PreviewSessionViewModel & MainWindowViewModel Phase 1 Tests
+        #region Inspector view models and navigation history
 
         [Fact]
-        public async Task PreviewSessionAndMainWindowViewModel_Phase1TransitionsAndDoubleResetInvariants()
+        public async Task PreviewSessionAndMainWindowViewModel_HandleInspectorTransitionsAndRepeatedReset()
         {
             using var mainVm = new MainWindowViewModel();
             var session = mainVm.PreviewSession;
@@ -679,7 +679,7 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void Phase1Services_HaveZeroAvaloniaImports_AndMainWindowAxamlHasPureMvvmPhase1Panels()
+        public void InspectorServices_HaveNoAvaloniaImports_AndMainWindowBindsInspectorPanels()
         {
             var repoRoot = LocateRepositoryRoot();
             var pureServiceFiles = new[]

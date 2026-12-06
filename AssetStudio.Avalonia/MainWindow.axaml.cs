@@ -197,7 +197,7 @@ public partial class MainWindow : Window
         Thread.CurrentThread.CurrentCulture = new CultureInfo("en-US");
         InitializeComponent();
         AssetListDataGrid.ItemsSource = visibleAssetItems;
-        AssetListDataGrid.SelectionChanged += OnAssetListSelectionChangedForPhase1;
+        AssetListDataGrid.SelectionChanged += OnAssetListInspectorSelectionChanged;
         AssetClassesDataGrid.ItemsSource = visibleAssetClassItems;
         GLPreviewControl.LoadMeshPreviewGeometryCache = LoadMeshPreviewGeometryCache;
         GLPreviewControl.SaveMeshPreviewGeometryCache = SaveMeshPreviewGeometryCache;
@@ -552,7 +552,7 @@ public partial class MainWindow : Window
         ViewModel.Options.ThemeChanged += OnThemeOptionChanged;
     }
 
-    private void OnAssetListSelectionChangedForPhase1(object? sender, SelectionChangedEventArgs e)
+    private void OnAssetListInspectorSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (isRefreshingFilterList || IsWindowClosingOrClosed)
         {
@@ -2713,7 +2713,7 @@ public partial class MainWindow : Window
         sceneTreeNodes.Clear();
         treeSearchResults.Clear();
         SceneTreeView.ItemsSource = null;
-        AssetListDataGrid.SelectionChanged -= OnAssetListSelectionChangedForPhase1;
+        AssetListDataGrid.SelectionChanged -= OnAssetListInspectorSelectionChanged;
         AssetListDataGrid.ItemsSource = null;
         AssetClassesDataGrid.ItemsSource = null;
         assetContextItem = null;

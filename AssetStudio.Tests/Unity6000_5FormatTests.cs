@@ -141,6 +141,10 @@ namespace AssetStudio.Tests
         [InlineData("6000.5/StandaloneWindows64/sprites", null)]
         [InlineData("6000.5/Android/sprites", null)]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null)]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null)]
         public void RealUnityFixture_EveryObjectReadsWithinItsSizeAndTypeTreesMatchExactly(string bundle, string? typeTreeArchive)
         {
             var bundlePath = UnityFixtureCorpus.File(bundle);

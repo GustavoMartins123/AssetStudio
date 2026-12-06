@@ -1,6 +1,8 @@
 using System.IO;
 using UnityEditor;
+#if UNITY_2021_2_OR_NEWER
 using UnityEditor.Build;
+#endif
 using UnityEditor.SceneManagement;
 using UnityEngine;
 
@@ -32,7 +34,11 @@ public static class MakePlayerFixture
     static void Build(ScriptingImplementation backend, string folder)
     {
         PrepareScene();
+#if UNITY_2021_2_OR_NEWER
         PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, backend);
+#else
+        PlayerSettings.SetScriptingBackend(BuildTargetGroup.Standalone, backend);
+#endif
         var options = new BuildPlayerOptions
         {
             scenes = new[] { ScenePath },

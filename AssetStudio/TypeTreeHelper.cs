@@ -138,6 +138,314 @@ namespace AssetStudio
                 : new SerializedType { classID = -1, m_Type = resolved, m_KlassName = className, m_NameSpace = nsName, m_AsmName = asmName };
         }
 
+        private static bool IsManagedReferenceTerminus(string className, string nsName, string asmName) =>
+            className == "Terminus" && nsName == "UnityEngine.DMAT" && asmName == "FAKE_ASM";
+
+        // Unity 2019.3-2021.1 serialize ManagedReferencesRegistry v1 with a single ReferencedObject ("00000000")
+        // prototype node in the TypeTree, while the binary stream repeats (ReferencedManagedType, ReferencedObjectData)
+        // entries until the Terminus / UnityEngine.DMAT / FAKE_ASM sentinel.
+        private static bool TryGetManagedReferencesRegistryV1Layout(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int registryIndex,
+            out int versionChildIndex,
+            out int prototypeRefObjIndex)
+        {
+            versionChildIndex = -1;
+            prototypeRefObjIndex = -1;
+            int firstChild = registryIndex + 1;
+            int childEnd = nextSibling[registryIndex];
+            if (firstChild >= childEnd
+                || nodes[firstChild].m_Name != "version"
+                || (nodes[firstChild].m_Type != "int" && nodes[firstChild].m_Type != "SInt32"))
+            {
+                return false;
+            }
+
+            int secondChild = nextSibling[firstChild];
+            if (secondChild >= childEnd || nodes[secondChild].m_Type != "ReferencedObject")
+            {
+                return false;
+            }
+
+            versionChildIndex = firstChild;
+            prototypeRefObjIndex = secondChild;
+            return true;
+        }
+
+        private static void GetManagedReferencesRegistryV1PrototypeInfo(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int protoRefIdx,
+            out bool refObjAlign,
+            out bool typeAlign,
+            out bool dataAlign,
+            out string typeFieldName,
+            out string dataFieldName,
+            out int refLevel,
+            out int typeLevel,
+            out int dataLevel)
+        {
+            var protoNode = nodes[protoRefIdx];
+            refObjAlign = (protoNode.m_MetaFlag & 0x4000) != 0;
+            refLevel = protoNode.m_Level;
+            typeAlign = false;
+            dataAlign = false;
+            typeFieldName = "type";
+            dataFieldName = "data";
+            typeLevel = refLevel + 1;
+            dataLevel = refLevel + 1;
+
+            int childStart = protoRefIdx + 1;
+            int childEnd = nextSibling[protoRefIdx];
+            for (int j = childStart; j < childEnd; j++)
+            {
+                var child = nodes[j];
+                if (child.m_Type == "ReferencedManagedType")
+                {
+                    typeAlign = (child.m_MetaFlag & 0x4000) != 0;
+                    typeFieldName = child.m_Name;
+                    typeLevel = child.m_Level;
+                    j = nextSibling[j] - 1;
+                }
+                else if (child.m_Type == "ReferencedObjectData")
+                {
+                    dataAlign = (child.m_MetaFlag & 0x4000) != 0;
+                    dataFieldName = child.m_Name;
+                    dataLevel = child.m_Level;
+                    j = nextSibling[j] - 1;
+                }
+            }
+        }
+
+        private static void ReadManagedReferencesRegistryV1String(
+            StringBuilder sb,
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int protoRefIdx,
+            ObjectReader reader,
+            int depth,
+            int levelOffset)
+        {
+            ValidateDepth(depth + 1);
+            GetManagedReferencesRegistryV1PrototypeInfo(
+                nodes, nextSibling, protoRefIdx,
+                out bool refObjAlign, out bool typeAlign, out bool dataAlign,
+                out string typeFieldName, out string dataFieldName,
+                out int refLevel, out int typeLevel, out int dataLevel);
+
+            int entryIndex = 0;
+            while (true)
+            {
+                CheckObjectBytesAvailable(reader, 12);
+                string className = reader.ReadAlignedString();
+                string nsName = reader.ReadAlignedString();
+                string asmName = reader.ReadAlignedString();
+                if (typeAlign)
+                {
+                    reader.AlignStream();
+                }
+
+                if (IsManagedReferenceTerminus(className, nsName, asmName))
+                {
+                    if (refObjAlign)
+                    {
+                        reader.AlignStream();
+                    }
+                    break;
+                }
+
+                sb.Append('\t', refLevel + levelOffset).Append("ReferencedObject ")
+                    .Append(entryIndex.ToString("D8", CultureInfo.InvariantCulture)).Append("\r\n");
+                sb.Append('\t', typeLevel + levelOffset).Append("ReferencedManagedType ").Append(typeFieldName).Append("\r\n");
+                sb.Append('\t', typeLevel + levelOffset + 1).Append("string class = \"").Append(className).Append("\"\r\n");
+                sb.Append('\t', typeLevel + levelOffset + 1).Append("string ns = \"").Append(nsName).Append("\"\r\n");
+                sb.Append('\t', typeLevel + levelOffset + 1).Append("string asm = \"").Append(asmName).Append("\"\r\n");
+
+                int dumpDataLevel = dataLevel + levelOffset;
+                sb.Append('\t', dumpDataLevel).Append("ReferencedObjectData ").Append(dataFieldName).Append("\r\n");
+                if (!string.IsNullOrEmpty(className))
+                {
+                    var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
+                    if (refType?.m_Type?.m_Nodes is { Count: > 1 } refNodes)
+                    {
+                        var refNextSibling = GetNextSiblingTable(refNodes);
+                        for (int r = 1; r < refNodes.Count; r++)
+                        {
+                            if (refNodes[r].m_Type == "ManagedReferencesRegistry")
+                            {
+                                r = refNextSibling[r] - 1;
+                                continue;
+                            }
+                            ReadStringValue(sb, refNodes, refNextSibling, reader, ref r, depth + 2, dumpDataLevel);
+                        }
+                        if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
+                        {
+                            reader.AlignStream();
+                        }
+                    }
+                }
+                if (dataAlign)
+                {
+                    reader.AlignStream();
+                }
+                if (refObjAlign)
+                {
+                    reader.AlignStream();
+                }
+
+                entryIndex++;
+            }
+        }
+
+        private static void ReadManagedReferencesRegistryV1Value(
+            OrderedDictionary regObj,
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int protoRefIdx,
+            ObjectReader reader,
+            int depth)
+        {
+            ValidateDepth(depth + 1);
+            GetManagedReferencesRegistryV1PrototypeInfo(
+                nodes, nextSibling, protoRefIdx,
+                out bool refObjAlign, out bool typeAlign, out bool dataAlign,
+                out string typeFieldName, out string dataFieldName,
+                out _, out _, out _);
+
+            int entryIndex = 0;
+            while (true)
+            {
+                CheckObjectBytesAvailable(reader, 12);
+                string className = reader.ReadAlignedString();
+                string nsName = reader.ReadAlignedString();
+                string asmName = reader.ReadAlignedString();
+                if (typeAlign)
+                {
+                    reader.AlignStream();
+                }
+
+                if (IsManagedReferenceTerminus(className, nsName, asmName))
+                {
+                    if (refObjAlign)
+                    {
+                        reader.AlignStream();
+                    }
+                    break;
+                }
+
+                var dataDict = new OrderedDictionary();
+                if (!string.IsNullOrEmpty(className))
+                {
+                    var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
+                    if (refType?.m_Type?.m_Nodes is { Count: > 1 } refNodes)
+                    {
+                        var refNextSibling = GetNextSiblingTable(refNodes);
+                        for (int r = 1; r < refNodes.Count; r++)
+                        {
+                            var refMember = refNodes[r];
+                            if (refMember.m_Type == "ManagedReferencesRegistry")
+                            {
+                                r = refNextSibling[r] - 1;
+                                continue;
+                            }
+                            dataDict[refMember.m_Name] = ReadValue(refNodes, refNextSibling, reader, ref r, depth + 2);
+                        }
+                        if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
+                        {
+                            reader.AlignStream();
+                        }
+                    }
+                }
+                if (dataAlign)
+                {
+                    reader.AlignStream();
+                }
+                if (refObjAlign)
+                {
+                    reader.AlignStream();
+                }
+
+                var entryDict = new OrderedDictionary
+                {
+                    [typeFieldName] = new OrderedDictionary
+                    {
+                        ["class"] = className,
+                        ["ns"] = nsName,
+                        ["asm"] = asmName
+                    },
+                    [dataFieldName] = dataDict
+                };
+                regObj[entryIndex.ToString("D8", CultureInfo.InvariantCulture)] = entryDict;
+                entryIndex++;
+            }
+        }
+
+        private static void SkipManagedReferencesRegistryV1(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int protoRefIdx,
+            ObjectReader reader,
+            int depth)
+        {
+            ValidateDepth(depth + 1);
+            GetManagedReferencesRegistryV1PrototypeInfo(
+                nodes, nextSibling, protoRefIdx,
+                out bool refObjAlign, out bool typeAlign, out bool dataAlign,
+                out _, out _, out _, out _, out _);
+
+            while (true)
+            {
+                CheckObjectBytesAvailable(reader, 12);
+                string className = reader.ReadAlignedString();
+                string nsName = reader.ReadAlignedString();
+                string asmName = reader.ReadAlignedString();
+                if (typeAlign)
+                {
+                    reader.AlignStream();
+                }
+
+                if (IsManagedReferenceTerminus(className, nsName, asmName))
+                {
+                    if (refObjAlign)
+                    {
+                        reader.AlignStream();
+                    }
+                    break;
+                }
+
+                if (!string.IsNullOrEmpty(className))
+                {
+                    var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
+                    if (refType?.m_Type?.m_Nodes is { Count: > 1 } refNodes)
+                    {
+                        var refNextSibling = GetNextSiblingTable(refNodes);
+                        for (int r = 1; r < refNodes.Count; r++)
+                        {
+                            if (refNodes[r].m_Type == "ManagedReferencesRegistry")
+                            {
+                                r = refNextSibling[r] - 1;
+                                continue;
+                            }
+                            SkipNode(refNodes, refNextSibling, reader, ref r, depth + 2);
+                        }
+                        if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
+                        {
+                            reader.AlignStream();
+                        }
+                    }
+                }
+                if (dataAlign)
+                {
+                    reader.AlignStream();
+                }
+                if (refObjAlign)
+                {
+                    reader.AlignStream();
+                }
+            }
+        }
+
         private readonly struct ReferencedTypeResolverScope : IDisposable
         {
             private readonly Func<string, string, string, TypeTree?>? previous;
@@ -294,6 +602,38 @@ namespace AssetStudio
                         sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
                         sb.Append('\t', level).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                         break;
+                    }
+                case "ManagedReferencesRegistry":
+                    {
+                        if (TryGetManagedReferencesRegistryV1Layout(m_Nodes, nextSibling, i, out int versionIdx, out int protoRefIdx))
+                        {
+                            append = false;
+                            sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
+                            int regEnd = nextSibling[i];
+                            i = regEnd - 1;
+                            CheckObjectBytesAvailable(reader, 4);
+                            int regVersion = reader.ReadInt32();
+                            sb.Append('\t', m_Nodes[versionIdx].m_Level + levelOffset)
+                                .Append(m_Nodes[versionIdx].m_Type).Append(' ').Append(m_Nodes[versionIdx].m_Name)
+                                .Append(" = ").Append(regVersion.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+                            if ((m_Nodes[versionIdx].m_MetaFlag & 0x4000) != 0)
+                            {
+                                reader.AlignStream();
+                            }
+                            if (regVersion == 1)
+                            {
+                                ReadManagedReferencesRegistryV1String(sb, m_Nodes, nextSibling, protoRefIdx, reader, depth, levelOffset);
+                            }
+                            else
+                            {
+                                for (int j = nextSibling[versionIdx]; j < regEnd; j++)
+                                {
+                                    ReadStringValue(sb, m_Nodes, nextSibling, reader, ref j, depth + 1, levelOffset);
+                                }
+                            }
+                            break;
+                        }
+                        goto default;
                     }
                 case "ReferencedObject":
                     {
@@ -579,6 +919,36 @@ namespace AssetStudio
                         value = reader.ReadBytes(size);
                         i = nextSibling[i] - 1;
                         break;
+                    }
+                case "ManagedReferencesRegistry":
+                    {
+                        if (TryGetManagedReferencesRegistryV1Layout(m_Nodes, nextSibling, i, out int versionIdx, out int protoRefIdx))
+                        {
+                            int regEnd = nextSibling[i];
+                            i = regEnd - 1;
+                            var regObj = new OrderedDictionary();
+                            CheckObjectBytesAvailable(reader, 4);
+                            int regVersion = reader.ReadInt32();
+                            if ((m_Nodes[versionIdx].m_MetaFlag & 0x4000) != 0)
+                            {
+                                reader.AlignStream();
+                            }
+                            regObj[m_Nodes[versionIdx].m_Name] = regVersion;
+                            if (regVersion == 1)
+                            {
+                                ReadManagedReferencesRegistryV1Value(regObj, m_Nodes, nextSibling, protoRefIdx, reader, depth);
+                            }
+                            else
+                            {
+                                for (int j = nextSibling[versionIdx]; j < regEnd; j++)
+                                {
+                                    regObj[m_Nodes[j].m_Name] = ReadValue(m_Nodes, nextSibling, reader, ref j, depth + 1);
+                                }
+                            }
+                            value = regObj;
+                            break;
+                        }
+                        goto default;
                     }
                 case "ReferencedObject":
                     {
@@ -892,6 +1262,33 @@ namespace AssetStudio
                             AdvanceObjectBytes(reader, size);
                             index = nextSibling[index] - 1;
                             break;
+                        }
+                    case "ManagedReferencesRegistry":
+                        {
+                            if (TryGetManagedReferencesRegistryV1Layout(nodes, nextSibling, index, out int versionIdx, out int protoRefIdx))
+                            {
+                                int regEnd = nextSibling[index];
+                                index = regEnd - 1;
+                                CheckObjectBytesAvailable(reader, 4);
+                                int regVersion = reader.ReadInt32();
+                                if ((nodes[versionIdx].m_MetaFlag & 0x4000) != 0)
+                                {
+                                    reader.AlignStream();
+                                }
+                                if (regVersion == 1)
+                                {
+                                    SkipManagedReferencesRegistryV1(nodes, nextSibling, protoRefIdx, reader, depth);
+                                }
+                                else
+                                {
+                                    for (int j = nextSibling[versionIdx]; j < regEnd; j++)
+                                    {
+                                        SkipNode(nodes, nextSibling, reader, ref j, depth + 1);
+                                    }
+                                }
+                                break;
+                            }
+                            goto default;
                         }
                     case "ReferencedObject":
                         {

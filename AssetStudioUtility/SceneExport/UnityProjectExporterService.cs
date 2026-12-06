@@ -1871,9 +1871,9 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        // Follow ModelConverter.FlushPendingTextures's proven two-phase pattern in bounded chunks:
-        // Phase A (sequential, thread-safe on shared asset/.resS readers) decodes Texture2D into SKBitmap;
-        // Phase B (parallel across CPU cores) encodes PNG + writes .meta and immediately disposes bitmaps.
+        // Process bounded chunks as in ModelConverter.FlushPendingTextures:
+        // Decode textures sequentially because they share asset and .resS readers.
+        // Encode PNGs and write .meta files in parallel, then dispose each bitmap.
         const int chunkSize = 16;
         var parallelOpts = new ParallelOptions
         {
@@ -2027,7 +2027,7 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        // Phase A (sequential, thread-safe on shared SerializedFile / .resS streams): ensure mesh buffers are hydrated.
+        // Read mesh buffers sequentially because they share SerializedFile and .resS streams.
         var ready = new List<(ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName)>(state.MeshesToExport.Count);
         for (int i = 0; i < state.MeshesToExport.Count; i++)
         {
@@ -2057,7 +2057,7 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        // Phase B (parallel across CPU cores): reuse AssetStudio's central ModelConverter + ModelExporter.ExportFbx
+        // Convert and export meshes in parallel using ModelConverter and ModelExporter.ExportFbx
         // so static meshes, multi-submesh meshes, UV0..UV7, vertex colors, BlendShapes, and SkinnedMeshRenderer
         // bindposes/boneWeights all flow through the exact same battle-tested FBX pipeline as solo export.
         static void WriteSingleMeshFbx((ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName) item)

@@ -11,7 +11,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
-public sealed class ModdingPhase23IntegrationTests
+public sealed class ModEditingIntegrationTests
 {
     [Fact]
     public void Cli_EditMaterialAudioAnimation_AndModPackApplyRestore_WorkEndToEnd()
@@ -99,9 +99,9 @@ public sealed class ModdingPhase23IntegrationTests
         File.Copy(finalEditedBundle, Path.Combine(modGameRoot, "fixture.bundle"));
         byte[] originalBytes = File.ReadAllBytes(Path.Combine(origGameRoot, "fixture.bundle"));
 
-        string packagePath = Path.Combine(temp.Path, "phase23.asmod");
+        string packagePath = Path.Combine(temp.Path, "asset-edits.asmod");
         var packRes = RunCli("mod-pack", origGameRoot, modGameRoot, packagePath,
-            "--id", "phase23-demo", "--name", "Phase 23 Demo", "--version", "1.2.0");
+            "--id", "asset-edits-demo", "--name", "Asset Edits Demo", "--version", "1.2.0");
         Assert.True(packRes.Exit == CliRunner.ExitSuccess, packRes.Stderr);
         Assert.True(File.Exists(packagePath));
 
@@ -116,7 +116,7 @@ public sealed class ModdingPhase23IntegrationTests
 
         var installed = ModPatchManager.ListInstalledRestoreManifests(backupRoot);
         var restoreEntry = Assert.Single(installed);
-        Assert.Equal("phase23-demo", restoreEntry.ModId);
+        Assert.Equal("asset-edits-demo", restoreEntry.ModId);
         string restoreManifestPath = Assert.Single(Directory.GetFiles(backupRoot, ModPatchManager.RestoreManifestFileName, SearchOption.AllDirectories));
         Assert.Contains(restoreManifestPath, applyRes.Stdout, StringComparison.Ordinal);
 
@@ -125,9 +125,9 @@ public sealed class ModdingPhase23IntegrationTests
         Assert.Equal(originalBytes, File.ReadAllBytes(Path.Combine(origGameRoot, "fixture.bundle")));
 
         // 5. CLI mod-conflicts
-        string package2Path = Path.Combine(temp.Path, "phase23_conflict.asmod");
+        string package2Path = Path.Combine(temp.Path, "conflicting-edits.asmod");
         var pack2Res = RunCli("mod-pack", origGameRoot, modGameRoot, package2Path,
-            "--id", "phase23-conflict", "--name", "Conflict Demo");
+            "--id", "conflicting-edits", "--name", "Conflict Demo");
         Assert.True(pack2Res.Exit == CliRunner.ExitSuccess, pack2Res.Stderr);
 
         var conflictRes = RunCli("mod-conflicts", packagePath, package2Path, "--format", "json");
@@ -200,7 +200,7 @@ public sealed class ModdingPhase23IntegrationTests
     }
 
     [Fact]
-    public void GuiFeatureBridge_Phase23MaterialAudioAnimationAndModPatch_WorkHeadless()
+    public void GuiFeatureBridge_EditsMaterialsAudioAndAnimationsAndAppliesModPatchesHeadlessly()
     {
         using var temp = new TempDir();
         string bundlePath = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");

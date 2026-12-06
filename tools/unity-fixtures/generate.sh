@@ -7,8 +7,13 @@ EDITORS="${UNITY_EDITORS:?Set UNITY_EDITORS to the folder that holds <version>/E
 WORK="${FIXTURE_WORK:-${TMPDIR:-/tmp}/assetstudio-unity-fixtures}"
 OUT="${FIXTURE_OUT:-$REPO/AssetStudio.Tests/Fixtures/Unity}"
 LOGS="$WORK/asfix-logs"
+V7=7000.0.0a22
 V5=6000.5.10f1
 V3=6000.3.18f1
+V60=6000.0.85f2
+V22=2022.3.62f3
+V21=2021.3.45f2
+V19=2019.4.41f2
 WIN=StandaloneWindows64
 MANIFEST_ROWS=()
 
@@ -132,13 +137,26 @@ write_manifest() {
     } > "$OUT/manifest.json"
 }
 
+P7="$WORK/asfix-$V7"
 P5="$WORK/asfix-$V5"
 P3="$WORK/asfix-$V3"
+P60="$WORK/asfix-$V60"
+P22="$WORK/asfix-$V22"
+P21="$WORK/asfix-$V21"
+P19="$WORK/asfix-$V19"
 PS="$WORK/asfix-sprites-$V5"
 
-rm -rf "$P5/Out/$WIN/lz4" "$P5/Out/$WIN/lzma" "$P5/Out/$WIN/raw-notypetree" "$P5/Out/$WIN/extracted" \
+rm -rf "$P7/Out/$WIN/lz4" "$P7/Out/$WIN/lzma" "$P7/Out/$WIN/raw-notypetree" \
+    "$P5/Out/$WIN/lz4" "$P5/Out/$WIN/lzma" "$P5/Out/$WIN/raw-notypetree" "$P5/Out/$WIN/extracted" \
     "$P5/Out/Android/lz4" "$P5/Out/Android/lzma" "$P5/Out/Android/raw-notypetree" "$P5/Out/Player-Mono" \
-    "$P3/Out/$WIN/lz4" "$P3/Out/$WIN/lzma" "$P3/Out/$WIN/raw-notypetree" "$PS/Out"
+    "$P3/Out/$WIN/lz4" "$P3/Out/$WIN/lzma" "$P3/Out/$WIN/raw-notypetree" \
+    "$P60/Out/$WIN/lz4" "$P60/Out/$WIN/lzma" "$P60/Out/$WIN/raw-notypetree" \
+    "$P22/Out/$WIN/lz4" "$P22/Out/$WIN/lzma" "$P22/Out/$WIN/raw-notypetree" \
+    "$P21/Out/$WIN/lz4" "$P21/Out/$WIN/lzma" "$P21/Out/$WIN/raw-notypetree" \
+    "$P19/Out/$WIN/lz4" "$P19/Out/$WIN/lzma" "$P19/Out/$WIN/raw-notypetree" "$PS/Out"
+
+fixture_project "$V7"
+run_method "$V7" "$P7" "$WIN" MakeAllFixture.BuildBundles "$V7-$WIN-bundles"
 
 fixture_project "$V5"
 run_method "$V5" "$P5" "$WIN" MakeAllFixture.BuildBundles "$V5-$WIN-bundles"
@@ -149,6 +167,18 @@ run_method "$V5" "$P5" Android MakeAllFixture.BuildBundles "$V5-Android-bundles"
 fixture_project "$V3"
 run_method "$V3" "$P3" "$WIN" MakeAllFixture.BuildBundles "$V3-$WIN-bundles"
 
+fixture_project "$V60"
+run_method "$V60" "$P60" "$WIN" MakeAllFixture.BuildBundles "$V60-$WIN-bundles"
+
+fixture_project "$V22"
+run_method "$V22" "$P22" "$WIN" MakeAllFixture.BuildBundles "$V22-$WIN-bundles"
+
+fixture_project "$V21"
+run_method "$V21" "$P21" "$WIN" MakeAllFixture.BuildBundles "$V21-$WIN-bundles"
+
+fixture_project "$V19"
+run_method "$V19" "$P19" "$WIN" MakeAllFixture.BuildBundles "$V19-$WIN-bundles"
+
 sprite_project "$V5"
 run_method "$V5" "$PS" "$WIN" MakeSpriteFixture.BuildBundles "$V5-sprites-$WIN"
 run_method "$V5" "$PS" Android MakeSpriteFixture.BuildBundles "$V5-sprites-Android"
@@ -157,6 +187,7 @@ editor_roundtrip "$V3"
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
+put "$P7/Out/$WIN/lz4/fixture" 7000.0.0a22/fixture/$WIN/lz4/fixture "$V7" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$P5/Out/$WIN/lz4/fixture" 6000.5/fixture/$WIN/lz4/fixture "$V5" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$P5/Out/$WIN/lzma/fixture" 6000.5/fixture/$WIN/lzma/fixture "$V5" "$WIN" "None (LZMA)"
 put "$P5/Out/$WIN/raw-notypetree/fixture" 6000.5/fixture/$WIN/raw-notypetree/fixture "$V5" "$WIN" "UncompressedAssetBundle, DisableWriteTypeTree"
@@ -169,6 +200,10 @@ done
 put "$PS/Out/$WIN/sprites" 6000.5/$WIN/sprites "$V5" "$WIN" "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$PS/Out/Android/sprites" 6000.5/Android/sprites "$V5" Android "ChunkBasedCompression (LZ4), SpriteAtlas"
 put "$P3/Out/$WIN/lz4/fixture" 6000.3/fixture/$WIN/lz4/fixture "$V3" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P60/Out/$WIN/lz4/fixture" 6000.0/fixture/$WIN/lz4/fixture "$V60" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P22/Out/$WIN/lz4/fixture" 2022.3/fixture/$WIN/lz4/fixture "$V22" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P21/Out/$WIN/lz4/fixture" 2021.3/fixture/$WIN/lz4/fixture "$V21" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P19/Out/$WIN/lz4/fixture" 2019.4/fixture/$WIN/lz4/fixture "$V19" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$WORK/asfix-roundtrip-export/scene-package.json" editor-roundtrip/scene-package.json "$V3" "$WIN" "UnityProjectExporterService scene package contents imported by Unity"
 put "$WORK/asfix-roundtrip-export/prefab-package.json" editor-roundtrip/prefab-package.json "$V3" "$WIN" "UnityProjectExporterService prefab package contents imported by Unity"
 put "$WORK/asfix-roundtrip-$V3/roundtrip_report.json" editor-roundtrip/roundtrip_report.json "$V3" "$WIN" "UnityRoundtripVerifier report after importing both packages"

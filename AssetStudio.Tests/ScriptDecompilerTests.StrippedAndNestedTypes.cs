@@ -10,7 +10,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public partial class Phase2ScriptDecompilerTests
+    public partial class ScriptDecompilerTests
     {
         [Theory]
         [InlineData(27)]

@@ -10,7 +10,7 @@ using AssetStudio.Editing;
 
 namespace AssetStudio.CLI;
 
-internal static class CliModdingPhase23
+internal static class CliModdingCommands
 {
     internal const string TypeTreeOption = "--type-tree";
 

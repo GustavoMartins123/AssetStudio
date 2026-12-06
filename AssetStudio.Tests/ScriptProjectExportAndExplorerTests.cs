@@ -957,7 +957,7 @@ namespace Game.App
 
     public class BossController : PlayerController
     {
-        public int Phase = 1;
+        public int AttackPattern = 1;
     }
 }
 """);

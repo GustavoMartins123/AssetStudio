@@ -647,7 +647,7 @@ namespace AssetStudio.Tests
                 var sig2 = cache.GetFolderSignature(scan2);
                 Assert.NotEqual(sig1, sig2);
 
-                // Phase 2 selective delta plan: only bundleC needs re-indexing; bundleA & bundleB load straight from SQLite
+                // Selective re-indexing: only bundleC needs re-indexing; bundleA & bundleB load straight from SQLite
                 var targetIndex = new ProjectIndex();
                 var filesToReindex = ProjectLoadingService.ResolveSelectiveColdIndexFiles(
                     cache,

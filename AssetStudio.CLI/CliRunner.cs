@@ -117,34 +117,34 @@ namespace AssetStudio.CLI
                 return CliAssetEditing.RunEditMesh(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "edit-material", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunEditMaterial(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunEditMaterial(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "edit-audio", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunEditAudio(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunEditAudio(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "edit-animation", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunEditAnimation(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunEditAnimation(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "edit-batch", StringComparison.OrdinalIgnoreCase))
                 return CliBatchEditing.Run(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "mod-pack", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunModPack(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunModPack(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "mod-validate", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunModValidate(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunModValidate(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "mod-apply", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunModApply(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunModApply(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "mod-restore", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunModRestore(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunModRestore(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "mod-conflicts", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunModConflicts(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunModConflicts(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "mod-history", StringComparison.OrdinalIgnoreCase))
-                return CliModdingPhase23.RunModHistory(subArgs, stdout, stderr, cancellationToken);
+                return CliModdingCommands.RunModHistory(subArgs, stdout, stderr, cancellationToken);
 
             if (string.Equals(command, "update-catalog", StringComparison.OrdinalIgnoreCase))
                 return CliAssetEditing.RunUpdateCatalog(subArgs, stdout, stderr, cancellationToken);
@@ -157,7 +157,7 @@ namespace AssetStudio.CLI
                 return ExitInvalidArguments;
             }
 
-            if (!CliModdingPhase23.TryExtractTypeTreeOptions(remaining, stderr, out remaining, out var typeTreeSchemaPaths))
+            if (!CliModdingCommands.TryExtractTypeTreeOptions(remaining, stderr, out remaining, out var typeTreeSchemaPaths))
             {
                 return ExitInvalidArguments;
             }
@@ -1425,7 +1425,7 @@ namespace AssetStudio.CLI
             var schemaPaths = AmbientTypeTreeSchemaPaths.Value;
             if (schemaPaths != null && schemaPaths.Count > 0)
             {
-                CliModdingPhase23.ApplyTypeTreeSchemas(assetsManager, schemaPaths, stderr);
+                CliModdingCommands.ApplyTypeTreeSchemas(assetsManager, schemaPaths, stderr);
             }
             return useDecompressionCache ? CliCaching.Attach(assetsManager, targetPath, stderr) : assetsManager;
         }
@@ -1597,16 +1597,16 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditTextureUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditMonoBehaviourUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.EditMeshUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.EditMaterialUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.EditAudioUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.EditAnimationUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.EditMaterialUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.EditAudioUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.EditAnimationUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliBatchEditing.Usage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModPackUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModValidateUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModApplyUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModRestoreUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModConflictsUsage}");
-            writer.WriteLine($"  AssetStudio.CLI {CliModdingPhase23.ModHistoryUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModPackUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModValidateUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModApplyUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModRestoreUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModConflictsUsage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModHistoryUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.UpdateCatalogUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
@@ -1627,7 +1627,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("Decompression cache: list/inspect/export keep decompressed bundles in the same disk cache the GUI uses;");
             writer.WriteLine($"  {CliCaching.DisableOption}  always decompress from scratch (cache folder override: {CliCaching.CacheDirectoryVariable})");
             writer.WriteLine("External TypeTree schemas: list/inspect/export/export-object can load external schemas for stripped builds;");
-            writer.WriteLine($"  {CliModdingPhase23.TypeTreeOption} <.tpk|.json|directory>  load external TypeTree schemas (repeatable)");
+            writer.WriteLine($"  {CliModdingCommands.TypeTreeOption} <.tpk|.json|directory>  load external TypeTree schemas (repeatable)");
         }
     }
 }

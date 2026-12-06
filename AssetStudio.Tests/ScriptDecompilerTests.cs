@@ -18,7 +18,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public partial class Phase2ScriptDecompilerTests
+    public partial class ScriptDecompilerTests
     {
         [Fact]
         public void MonoDecompilerService_DecompilesRealAssemblyType_WithoutLockingSourceFile()
@@ -2478,7 +2478,7 @@ namespace Demo
 
         private static string CreateTempDirectory()
         {
-            var path = Path.Combine(Path.GetTempPath(), "AssetStudio_Phase2Tests_" + Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(Path.GetTempPath(), "AssetStudio_ScriptDecompilerTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(path);
             return path;
         }

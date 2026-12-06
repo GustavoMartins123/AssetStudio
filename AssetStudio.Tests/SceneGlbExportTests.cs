@@ -17,11 +17,11 @@ using Xunit.Abstractions;
 
 namespace AssetStudio.Tests
 {
-    public class Phase3SceneGlbExportTests
+    public class SceneGlbExportTests
     {
         private readonly ITestOutputHelper _output;
 
-        public Phase3SceneGlbExportTests(ITestOutputHelper output)
+        public SceneGlbExportTests(ITestOutputHelper output)
         {
             _output = output;
         }
@@ -1087,7 +1087,7 @@ namespace AssetStudio.Tests
 
         private static string CreateTempDirectory()
         {
-            var path = Path.Combine(Path.GetTempPath(), "AssetStudio_Phase3Tests_" + Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(Path.GetTempPath(), "AssetStudio_SceneGlbExportTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(path);
             return path;
         }

@@ -869,7 +869,7 @@
                                 </Grid>
                             </Grid>
                         </Border>
-                        <!-- Phase 1: MonoBehaviour / ScriptableObject Searchable Tree + JSON Viewer -->
+                        <!-- MonoBehaviour / ScriptableObject Searchable Tree + JSON Viewer -->
                         <Border x:Name="MonoBehaviourPreviewPanel"
                                 Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}"
                                 HorizontalAlignment="Stretch"
@@ -990,7 +990,7 @@
                                 </Grid>
                             </Grid>
                         </Border>
-                        <!-- Phase 1: Scene Hierarchy GameObject Component Inspector -->
+                        <!-- Scene Hierarchy GameObject Component Inspector -->
                         <Border x:Name="GameObjectInspectorPanel"
                                 Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}"
                                 HorizontalAlignment="Stretch"

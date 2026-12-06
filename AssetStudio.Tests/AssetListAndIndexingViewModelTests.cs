@@ -15,7 +15,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public class MvvmSlice1ViewModelTests
+    public class AssetListAndIndexingViewModelTests
     {
         [Fact]
         public async Task AssetListViewModel_EagerAndArenaModes_SearchClassFilterSortAndClassCounts_HaveFullParity()

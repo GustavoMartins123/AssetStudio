@@ -182,10 +182,14 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 2. Cross-Check Real Committed Unity 6000.3 & 6000.5 Editor Fixtures
+        // 2. Cross-Check Real Committed Unity Editor Fixtures
         // =========================================================================
 
         [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, BuildTarget.StandaloneWindows64)]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null, "2021.3.45f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null, "2022.3.62f3", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null, "6000.0.85f2", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null, "6000.3.18f1", SerializedFileFormatVersion.LargeFilesSupport, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lzma/fixture", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
@@ -246,9 +250,117 @@ namespace AssetStudio.Tests
                     Assert.Equal(info.byteSize, consumed);
                 }
             }
+
+            foreach (var mr in sf.Objects.OfType<MeshRenderer>())
+            {
+                Assert.False(mr.IsTruncated, $"{fixtureRelativePath}: MeshRenderer {mr.m_PathID} truncated");
+                Assert.False(mr.UsedTypeTreeFallback, $"{fixtureRelativePath}: MeshRenderer {mr.m_PathID} used TypeTree fallback");
+            }
+            foreach (var smr in sf.Objects.OfType<SkinnedMeshRenderer>())
+            {
+                Assert.False(smr.IsTruncated, $"{fixtureRelativePath}: SkinnedMeshRenderer {smr.m_PathID} truncated");
+                Assert.False(smr.UsedTypeTreeFallback, $"{fixtureRelativePath}: SkinnedMeshRenderer {smr.m_PathID} used TypeTree fallback");
+            }
         }
 
         [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        public void RealUnityWindowsFixtures_StrippedTypeTreeBinaryReaders_ConsumeExactBytesWithoutFallback(string fixtureRelativePath)
+        {
+            using var manager = new AssetsManager();
+            manager.LoadFiles(UnityFixtureCorpus.File(fixtureRelativePath));
+            var sf = Assert.Single(manager.assetsFileList);
+
+            // Force binary class readers (no TypeTree assistance) across all objects, matching DisableWriteTypeTree player/bundle layouts.
+            foreach (var serializedType in sf.m_Types)
+            {
+                serializedType.m_Type = null;
+            }
+
+            var exactByteClasses = new HashSet<ClassIDType>
+            {
+                ClassIDType.Texture2D,
+                ClassIDType.Texture2DArray,
+                ClassIDType.AudioClip,
+                ClassIDType.TextAsset,
+                ClassIDType.Mesh,
+                ClassIDType.Material,
+                ClassIDType.AnimationClip,
+                ClassIDType.AnimatorController,
+                ClassIDType.Sprite
+            };
+
+            Texture2DArray? parsedArray = null;
+            int meshRendererCount = 0;
+            int skinnedMeshRendererCount = 0;
+
+            foreach (var info in sf.m_Objects)
+            {
+                var reader = new ObjectReader(sf.reader, sf, info);
+                reader.Reset();
+                var obj = AssetsManager.CreateObjectFromReader(reader);
+                long consumed = reader.Position - info.byteStart;
+                Assert.True(consumed <= info.byteSize, $"{fixtureRelativePath} (stripped): {reader.type} {info.m_PathID} overread {consumed}/{info.byteSize}");
+                if (exactByteClasses.Contains(reader.type))
+                {
+                    Assert.True(consumed == info.byteSize, $"{fixtureRelativePath} (stripped): {reader.type} {info.m_PathID} read {consumed}/{info.byteSize}");
+                }
+
+                switch (obj)
+                {
+                    case Texture2DArray texArray:
+                        parsedArray = texArray;
+                        Assert.False(texArray.IsTruncated, $"{fixtureRelativePath} (stripped): Texture2DArray truncated");
+                        Assert.True(texArray.IsFormatSupported, $"{fixtureRelativePath} (stripped): Texture2DArray format unsupported");
+                        Assert.Equal(32, texArray.m_Width);
+                        Assert.Equal(32, texArray.m_Height);
+                        Assert.Equal(3, texArray.m_Depth);
+                        Assert.Equal(TextureFormat.RGBA32, texArray.m_TextureFormat);
+                        Assert.Equal(32 * 32 * 4 * 3, texArray.image_data.Size);
+                        break;
+                    case MeshRenderer mr:
+                        meshRendererCount++;
+                        Assert.False(mr.IsTruncated, $"{fixtureRelativePath} (stripped): MeshRenderer truncated");
+                        Assert.False(mr.UsedTypeTreeFallback, $"{fixtureRelativePath} (stripped): MeshRenderer used TypeTree fallback");
+                        break;
+                    case SkinnedMeshRenderer smr:
+                        skinnedMeshRendererCount++;
+                        Assert.False(smr.IsTruncated, $"{fixtureRelativePath} (stripped): SkinnedMeshRenderer truncated");
+                        Assert.False(smr.UsedTypeTreeFallback, $"{fixtureRelativePath} (stripped): SkinnedMeshRenderer used TypeTree fallback");
+                        break;
+                }
+            }
+
+            Assert.NotNull(parsedArray);
+            var slices = new Texture2DArrayConverter(parsedArray!).ConvertAllSlicesToImages();
+            try
+            {
+                Assert.Equal(3, slices.Count);
+                Assert.All(slices, bmp =>
+                {
+                    Assert.Equal(32, bmp.Width);
+                    Assert.Equal(32, bmp.Height);
+                });
+            }
+            finally
+            {
+                foreach (var bmp in slices) bmp.Dispose();
+            }
+
+            Assert.Equal(1, meshRendererCount);
+            Assert.Equal(1, skinnedMeshRendererCount);
+        }
+
+        [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null, false, true)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lzma/fixture", null, false, true)]
@@ -288,10 +400,12 @@ namespace AssetStudio.Tests
             Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_mono.wav")), monoWav);
             Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")), stereoWav);
 
-            // 4) Texture2D export verification: uncompressed pixel-exact vs Truth PNGs + compressed native decode to valid PNG
+            // 4) Texture2D export verification: uncompressed pixel-exact vs Truth PNGs + mipmapped + compressed native decode to valid PNG
             var textures = sf.Objects.OfType<Texture2D>().ToDictionary(t => t.m_Name, t => t, StringComparer.Ordinal);
             AssertTextureMatchesTruthPng(textures["tex_rgba32"], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern64.png"));
             AssertTextureMatchesTruthPng(textures["tex_npot"], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern50x30.png"));
+            Assert.True(textures["tex_mips"].m_MipCount > 1, $"{fixtureRelativePath}: expected mipmaps on tex_mips.");
+            AssertTextureMatchesTruthPng(textures["tex_mips"], UnityFixtureCorpus.File("6000.5/fixture/Truth/pattern64.png"));
 
             if (isAndroidBundle)
             {
@@ -321,18 +435,176 @@ namespace AssetStudio.Tests
                     $"{fixtureRelativePath}/{compressedName}: expected near-white top-left corner, got RGBA({corner.Red},{corner.Green},{corner.Blue},{corner.Alpha})");
             }
 
-            // 5) MonoBehaviour JSON export (including resolved tthm extracted TypeTrees)
-            if (expectMonoBehaviourJson)
+            // 5) Mesh export verification: OBJ vertices & triangles exact vs Truth/fixture_grid.txt + skinned mesh + GLB structural validation
+            using var meshTemp = new TempDirectory();
+            var meshes = sf.Objects.OfType<Mesh>().ToDictionary(m => m.m_Name, m => m, StringComparer.Ordinal);
+            var gridMesh = meshes["fixture_grid"];
+            AssertGridMeshObjMatchesTruth(gridMesh, UnityFixtureCorpus.File("6000.5/fixture/Truth/fixture_grid.txt"), meshTemp.Path, fixtureRelativePath);
+
+            var skinnedMesh = meshes["fixture_skinned"];
+            skinnedMesh.EnsureProcessed();
+            Assert.Equal(9, skinnedMesh.m_VertexCount);
+            Assert.Equal(2, skinnedMesh.m_SubMeshes.Length);
+            Assert.Equal(2, skinnedMesh.m_BindPose?.Length);
+            var skinnedObjPath = Path.Combine(meshTemp.Path, "fixture_skinned.obj");
+            Assert.True(AssetExportService.ExportMeshToObj(skinnedMesh, skinnedObjPath));
+            var skinnedObjLines = File.ReadAllLines(skinnedObjPath, Encoding.UTF8);
+            Assert.Equal(9, skinnedObjLines.Count(l => l.StartsWith("v ", StringComparison.Ordinal)));
+            Assert.Equal(8, skinnedObjLines.Count(l => l.StartsWith("f ", StringComparison.Ordinal)));
+
+            var rootGo = Assert.Single(sf.Objects.OfType<GameObject>(), g => g.m_Name == "FixtureRoot");
+            var glbPath = Path.Combine(meshTemp.Path, "FixtureRoot.glb");
+            var modelConverter = new ModelConverter(rootGo, ImageFormat.Png);
+            ModelExporter.ExportGltf(glbPath, modelConverter, binary: true);
+            var glbValidation = Gltf2StructuralValidator.ValidateGlbFile(glbPath);
+            Assert.True(glbValidation.IsValid, $"{fixtureRelativePath} GLB invalid: {string.Join(Environment.NewLine, glbValidation.Errors)}");
+            Assert.Equal(2, glbValidation.MeshCount);
+            Assert.Equal(1, glbValidation.SkinCount);
+            Assert.True(glbValidation.NodeCount >= 4);
+
+            // 6) Texture2DArray, Cubemap, AnimationClip, Shader, and MonoBehaviour export checks
+            var texArray = Assert.Single(sf.Objects.OfType<Texture2DArray>());
+            Assert.Equal("tex_array", texArray.m_Name);
+            Assert.Equal(32, texArray.m_Width);
+            Assert.Equal(32, texArray.m_Height);
+            Assert.Equal(3, texArray.m_Depth);
+            Assert.Equal(TextureFormat.RGBA32, texArray.m_TextureFormat);
+            Assert.False(texArray.IsTruncated);
+
+            var cubemap = Assert.Single(sf.Objects.OfType<Cubemap>());
+            Assert.Equal("tex_cube", cubemap.m_Name);
+            Assert.Equal(32, cubemap.Image.m_Width);
+            Assert.Equal(32, cubemap.Image.m_Height);
+            Assert.Equal(6, cubemap.Image.m_ImageCount);
+
+            var animClip = Assert.Single(sf.Objects.OfType<AnimationClip>());
+            Assert.Equal("fixture_move", animClip.m_Name);
+            Assert.Equal(60f, animClip.m_SampleRate);
+            Assert.NotNull(animClip.m_MuscleClip);
+            Assert.Equal(1f, animClip.m_MuscleClip!.m_StopTime);
+
+            var shaders = sf.Objects.OfType<Shader>().ToList();
+            Assert.True(shaders.Count >= 2, $"{fixtureRelativePath}: expected at least 2 shaders, got {shaders.Count}.");
+            Assert.Contains(shaders, s => s.m_ParsedForm?.m_Name == "Fixture/Unlit");
+            Assert.Contains(shaders, s => s.m_ParsedForm?.m_Name == "Standard");
+
+            using (var assetTemp = new TempDirectory())
             {
-                using var temp = new TempDirectory();
-                var fixtureData = sf.Objects.OfType<MonoBehaviour>().Single(m => m.m_Name == "fixture_data");
                 var ctx = new ExportConversionContext(new List<SerializedFile> { sf });
-                Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(fixtureData, fixtureData.m_Name), temp.Path, ctx, new ExportOptionsState()));
-                var jsonPath = Path.Combine(temp.Path, "fixture_data.json");
-                Assert.True(File.Exists(jsonPath));
-                using var doc = JsonDocument.Parse(File.ReadAllText(jsonPath, Encoding.UTF8));
-                Assert.Equal("fixture data", doc.RootElement.GetProperty("title").GetString());
+                var options = new ExportOptionsState { ConvertTextureFormat = ImageFormat.Png };
+
+                Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(texArray, texArray.m_Name), assetTemp.Path, ctx, options));
+                Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(cubemap, cubemap.m_Name), assetTemp.Path, ctx, options));
+                var arrayAndCubePngs = Directory.GetFiles(assetTemp.Path, "*.png");
+                Assert.Equal(9, arrayAndCubePngs.Length); // 3 Texture2DArray slices + 6 Cubemap faces
+                foreach (var pngPath in arrayAndCubePngs)
+                {
+                    using var decoded = SKBitmap.Decode(File.ReadAllBytes(pngPath));
+                    Assert.NotNull(decoded);
+                    Assert.Equal(32, decoded!.Width);
+                    Assert.Equal(32, decoded.Height);
+                }
+
+                Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(animClip, animClip.m_Name), assetTemp.Path, ctx, options));
+                var animText = File.ReadAllText(Path.Combine(assetTemp.Path, "fixture_move.anim"), Encoding.UTF8);
+                Assert.Contains("m_SampleRate: 60", animText, StringComparison.Ordinal);
+                Assert.Contains("m_StopTime: 1", animText, StringComparison.Ordinal);
+                Assert.Contains("path: child", animText, StringComparison.Ordinal);
+
+                foreach (var shader in shaders)
+                {
+                    var shaderItemName = shader.m_ParsedForm?.m_Name ?? shader.m_Name;
+                    Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(shader, shaderItemName), assetTemp.Path, ctx, options));
+                }
+                var unlitShaderPath = Path.Combine(assetTemp.Path, "Fixture_Unlit.shader");
+                Assert.True(File.Exists(unlitShaderPath), $"{fixtureRelativePath}: missing exported Fixture_Unlit.shader");
+                var unlitShaderText = File.ReadAllText(unlitShaderPath, Encoding.UTF8);
+                Assert.Contains("Shader \"Fixture/Unlit\"", unlitShaderText, StringComparison.Ordinal);
+                Assert.Contains("_Tint", unlitShaderText, StringComparison.Ordinal);
+                Assert.Contains("_Strength", unlitShaderText, StringComparison.Ordinal);
+
+                var standardShaderPath = Path.Combine(assetTemp.Path, "Standard.shader");
+                Assert.True(File.Exists(standardShaderPath), $"{fixtureRelativePath}: missing exported Standard.shader");
+                Assert.Contains("Shader \"Standard\"", File.ReadAllText(standardShaderPath, Encoding.UTF8), StringComparison.Ordinal);
+
+                // 7) MonoBehaviour JSON export (including resolved tthm extracted TypeTrees and v1/v2 ManagedReferencesRegistry)
+                if (expectMonoBehaviourJson)
+                {
+                    var fixtureData = sf.Objects.OfType<MonoBehaviour>().Single(m => m.m_Name == "fixture_data");
+                    Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(fixtureData, fixtureData.m_Name), assetTemp.Path, ctx, options));
+                    var jsonPath = Path.Combine(assetTemp.Path, "fixture_data.json");
+                    Assert.True(File.Exists(jsonPath));
+                    using var doc = JsonDocument.Parse(File.ReadAllText(jsonPath, Encoding.UTF8));
+                    Assert.Equal("fixture data", doc.RootElement.GetProperty("title").GetString());
+                    var fixtureDataDump = fixtureData.Dump();
+                    Assert.NotNull(fixtureDataDump);
+                    Assert.Contains("int side = 11", fixtureDataDump!, StringComparison.Ordinal);
+
+                    var fixtureBehaviour = sf.Objects.OfType<MonoBehaviour>().Single(m => m.m_Name != "fixture_data");
+                    var behaviourDump = fixtureBehaviour.Dump();
+                    Assert.NotNull(behaviourDump);
+                    Assert.Contains("string label = \"main\"", behaviourDump!, StringComparison.Ordinal);
+                    Assert.Contains("int side = 3", behaviourDump!, StringComparison.Ordinal);
+                    Assert.Contains("string label = \"small\"", behaviourDump!, StringComparison.Ordinal);
+                }
             }
+        }
+
+        [Theory]
+        [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2021.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("2022.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        public void RealUnityWindowsFixtures_CliExportAll_MatchesTruthAndStructuralValidators(string fixtureRelativePath)
+        {
+            var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);
+            using var temp = new TempDirectory();
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+
+            int exit = CLI.CliRunner.Run(
+                ["export", bundlePath, "--type", "all", "--output", temp.Path, "--no-local-profiles", "--no-decompression-cache"],
+                stdout,
+                stderr);
+
+            Assert.True(exit == CLI.CliRunner.ExitSuccess, $"{fixtureRelativePath} CLI export failed ({exit}): {stderr}");
+            Assert.DoesNotContain("failed", stdout.ToString(), StringComparison.OrdinalIgnoreCase);
+
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt")),
+                File.ReadAllBytes(Path.Combine(temp.Path, "TextAsset", "notes.txt")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/blob.bytes")),
+                File.ReadAllBytes(Path.Combine(temp.Path, "TextAsset", "blob.bytes")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.FiraCodeFont),
+                File.ReadAllBytes(Path.Combine(temp.Path, "Font", "fixture_font.ttf")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_mono.wav")),
+                File.ReadAllBytes(Path.Combine(temp.Path, "AudioClip", "sine_pcm.wav")));
+            Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")),
+                File.ReadAllBytes(Path.Combine(temp.Path, "AudioClip", "stereo_pcm.wav")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "AudioClip", "sine_vorbis.ogg")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_rgba32.png")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_dxt1.png")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_dxt5.png")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_bc7.png")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_mips.png")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_npot.png")));
+            Assert.Equal(3, Directory.GetFiles(Path.Combine(temp.Path, "Texture2DArray"), "*.png").Length);
+            Assert.Equal(6, Directory.GetFiles(Path.Combine(temp.Path, "Cubemap"), "*.png").Length);
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Mesh", "fixture_grid.obj")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "Mesh", "fixture_skinned.obj")));
+            Assert.Contains("Shader \"Fixture/Unlit\"", File.ReadAllText(Path.Combine(temp.Path, "Shader", "Fixture_Unlit.shader"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("Material:", File.ReadAllText(Path.Combine(temp.Path, "Material", "fixture_mat.mat"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("path: child", File.ReadAllText(Path.Combine(temp.Path, "AnimationClip", "fixture_move.anim"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("AnimatorController:", File.ReadAllText(Path.Combine(temp.Path, "AnimatorController", "fixture_ctrl.controller"), Encoding.UTF8), StringComparison.Ordinal);
+            Assert.Contains("\"title\": \"fixture data\"", File.ReadAllText(Path.Combine(temp.Path, "MonoBehaviour", "fixture_data.json"), Encoding.UTF8), StringComparison.Ordinal);
+
+            var glbPath = Path.Combine(temp.Path, "Animator", "FixtureRoot.glb");
+            Assert.True(File.Exists(glbPath), $"{fixtureRelativePath}: missing exported Animator/FixtureRoot.glb");
+            var glbValidation = Gltf2StructuralValidator.ValidateGlbFile(glbPath);
+            Assert.True(glbValidation.IsValid, $"{fixtureRelativePath} CLI GLB invalid: {string.Join(Environment.NewLine, glbValidation.Errors)}");
+            Assert.Equal(2, glbValidation.MeshCount);
+            Assert.Equal(1, glbValidation.SkinCount);
         }
 
         [Fact]
@@ -2087,6 +2359,107 @@ namespace AssetStudio.Tests
                 }
             }
         }
+
+        private static void AssertGridMeshObjMatchesTruth(Mesh gridMesh, string truthGridPath, string tempDir, string contextLabel)
+        {
+            gridMesh.EnsureProcessed();
+            Assert.Equal("fixture_grid", gridMesh.m_Name);
+            Assert.Equal(25, gridMesh.m_VertexCount);
+            Assert.Equal(2, gridMesh.m_SubMeshes.Length);
+
+            var expectedVertices = new List<(float X, float Y, float Z)>();
+            var expectedSubmeshes = new List<int[]>();
+            foreach (var rawLine in File.ReadAllLines(truthGridPath, Encoding.UTF8))
+            {
+                var line = rawLine.Trim();
+                if (line.StartsWith("v ", StringComparison.Ordinal))
+                {
+                    var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    Assert.Equal(4, parts.Length);
+                    expectedVertices.Add((
+                        ParseTruthFloat(parts[1]),
+                        ParseTruthFloat(parts[2]),
+                        ParseTruthFloat(parts[3])));
+                }
+                else if (line.StartsWith("submesh ", StringComparison.Ordinal))
+                {
+                    var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    expectedSubmeshes.Add(parts.Skip(2).Select(p => int.Parse(p, CultureInfo.InvariantCulture)).ToArray());
+                }
+            }
+
+            Assert.Equal(25, expectedVertices.Count);
+            Assert.Equal(2, expectedSubmeshes.Count);
+
+            var objPath = Path.Combine(tempDir, "fixture_grid.obj");
+            Assert.True(AssetExportService.ExportMeshToObj(gridMesh, objPath), $"{contextLabel}: ExportMeshToObj failed.");
+
+            var actualVertices = new List<(float X, float Y, float Z)>();
+            var actualUvs = 0;
+            var actualNormals = 0;
+            var actualSubmeshIndices = new List<List<int>>();
+            List<int>? currentSubmesh = null;
+
+            foreach (var rawLine in File.ReadAllLines(objPath, Encoding.UTF8))
+            {
+                var line = rawLine.Trim();
+                if (line.StartsWith("v ", StringComparison.Ordinal))
+                {
+                    var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    actualVertices.Add((
+                        float.Parse(parts[1], CultureInfo.InvariantCulture),
+                        float.Parse(parts[2], CultureInfo.InvariantCulture),
+                        float.Parse(parts[3], CultureInfo.InvariantCulture)));
+                }
+                else if (line.StartsWith("vt ", StringComparison.Ordinal))
+                {
+                    actualUvs++;
+                }
+                else if (line.StartsWith("vn ", StringComparison.Ordinal))
+                {
+                    actualNormals++;
+                }
+                else if (line.StartsWith("g fixture_grid_", StringComparison.Ordinal))
+                {
+                    currentSubmesh = new List<int>();
+                    actualSubmeshIndices.Add(currentSubmesh);
+                }
+                else if (line.StartsWith("f ", StringComparison.Ordinal))
+                {
+                    Assert.NotNull(currentSubmesh);
+                    var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    Assert.Equal(4, parts.Length);
+                    // ExportMeshToObj reverses winding (i2, i1, i0) and uses 1-based vertex indices.
+                    int f0 = int.Parse(parts[1].Split('/')[0], CultureInfo.InvariantCulture) - 1;
+                    int f1 = int.Parse(parts[2].Split('/')[0], CultureInfo.InvariantCulture) - 1;
+                    int f2 = int.Parse(parts[3].Split('/')[0], CultureInfo.InvariantCulture) - 1;
+                    currentSubmesh!.Add(f2);
+                    currentSubmesh.Add(f1);
+                    currentSubmesh.Add(f0);
+                }
+            }
+
+            Assert.Equal(expectedVertices.Count, actualVertices.Count);
+            Assert.Equal(expectedVertices.Count, actualUvs);
+            Assert.Equal(expectedVertices.Count, actualNormals);
+
+            for (int i = 0; i < expectedVertices.Count; i++)
+            {
+                // ExportMeshToObj negates X when converting Unity left-handed coords to OBJ right-handed coords.
+                Assert.Equal(-expectedVertices[i].X, actualVertices[i].X, 4);
+                Assert.Equal(expectedVertices[i].Y, actualVertices[i].Y, 4);
+                Assert.Equal(expectedVertices[i].Z, actualVertices[i].Z, 4);
+            }
+
+            Assert.Equal(expectedSubmeshes.Count, actualSubmeshIndices.Count);
+            for (int s = 0; s < expectedSubmeshes.Count; s++)
+            {
+                Assert.Equal(expectedSubmeshes[s], actualSubmeshIndices[s].ToArray());
+            }
+        }
+
+        private static float ParseTruthFloat(string token) =>
+            float.Parse(token.Replace(',', '.'), CultureInfo.InvariantCulture);
 
         private static void AssertTextureMatchesTruthPng(Texture2D tex, string truthPngPath)
         {

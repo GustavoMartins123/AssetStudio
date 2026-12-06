@@ -417,7 +417,7 @@ public sealed class MajorExpansionsTests
     }
 
     // =========================================================================
-    // 2. Verified .glb / .gltf -> Mesh Reimport & Editing (Modding Phase 2)
+    // Mesh reimport and editing from glTF and GLB
     // =========================================================================
 
     [Fact]

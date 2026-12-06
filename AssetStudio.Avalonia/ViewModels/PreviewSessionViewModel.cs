@@ -139,7 +139,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _shaderPreviewModeTooltip = string.Empty;
         private bool _isShaderPreviewModeBadgeVisible;
 
-        // Phase 1: MonoBehaviour Searchable Tree / JSON Viewer
+        // MonoBehaviour Searchable Tree / JSON Viewer
         private IReadOnlyList<AssetPropertyNode> _allMonoBehaviourTreeRoots = Array.Empty<AssetPropertyNode>();
         private string _monoBehaviourFilterText = string.Empty;
         private bool _hasMonoBehaviourTree;
@@ -150,7 +150,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _monoBehaviourJsonText = string.Empty;
         private string _monoBehaviourFullJsonText = string.Empty;
 
-        // Phase 1: Scene Hierarchy GameObject Component Inspector
+        // Scene Hierarchy GameObject Component Inspector
         private bool _isGameObjectInspectorVisible;
         private bool _isGameObjectInspectorLoading;
         private GameObjectInspectorSnapshot? _inspectedGameObject;
@@ -158,13 +158,13 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _inspectorFilterText = string.Empty;
         private string _inspectorComponentsHeader = DefaultInspectorComponentsHeader;
 
-        // Phase 1: Back / Forward Navigation History
+        // Back / Forward Navigation History
         private bool _canNavigateBack;
         private bool _canNavigateForward;
         private string _navigateBackTooltip = DefaultNavigateBackTooltip;
         private string _navigateForwardTooltip = DefaultNavigateForwardTooltip;
 
-        // Phase 2: Integrated Script Decompiler & Ghidra Export
+        // Integrated Script Decompiler & Ghidra Export
         private bool _isScriptLoading;
         private bool _hasScriptSource;
         private string _scriptTitle = DefaultScriptTitle;
@@ -762,7 +762,7 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _isShaderPreviewModeBadgeVisible, value);
         }
 
-        // Phase 1: MonoBehaviour Searchable Tree / JSON Viewer properties
+        // MonoBehaviour Searchable Tree / JSON Viewer properties
 
         public string MonoBehaviourFilterText
         {
@@ -844,7 +844,7 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _monoBehaviourFullJsonText, value ?? string.Empty);
         }
 
-        // Phase 1: Scene Hierarchy GameObject Component Inspector properties
+        // Scene Hierarchy GameObject Component Inspector properties
 
         public bool IsGameObjectInspectorVisible
         {
@@ -892,7 +892,7 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _inspectorComponentsHeader, value ?? DefaultInspectorComponentsHeader);
         }
 
-        // Phase 1: Back / Forward Navigation History properties
+        // Back / Forward Navigation History properties
 
         public bool CanNavigateBack
         {
@@ -918,7 +918,7 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _navigateForwardTooltip, value ?? DefaultNavigateForwardTooltip);
         }
 
-        // Phase 2: Integrated Script Decompiler properties
+        // Integrated Script Decompiler properties
 
         public bool IsScriptLoading
         {
@@ -1657,7 +1657,7 @@ namespace AssetStudio.Avalonia.ViewModels
             });
         }
 
-        // Phase 2: Integrated Script Decompiler operations
+        // Integrated Script Decompiler operations
 
         public CancellationToken BeginScriptRequest(out long requestId, string? title = null)
         {
@@ -2212,7 +2212,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ScriptSourceCode = TruncatePreviewText(searchResult.DisplayText);
         }
 
-        // Phase 1: MonoBehaviour Tree / JSON Viewer operations
+        // MonoBehaviour Tree / JSON Viewer operations
 
         public void ShowMonoBehaviourTree(
             AssetItem? asset,
@@ -2333,7 +2333,7 @@ namespace AssetStudio.Avalonia.ViewModels
             MonoBehaviourTreeRoots.ReplaceAll(filtered);
         }
 
-        // Phase 1: Scene Hierarchy GameObject Component Inspector operations
+        // Scene Hierarchy GameObject Component Inspector operations
 
         public CancellationToken BeginGameObjectInspectorRequest(out long requestId)
         {
@@ -2450,7 +2450,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 $"Components ({filtered.Count:N0} of {_allInspectorComponents.Count:N0})");
         }
 
-        // Phase 1: Back / Forward Navigation History operations
+        // Back / Forward Navigation History operations
 
         public bool RecordNavigation(AssetNavigationEntry? entry)
         {

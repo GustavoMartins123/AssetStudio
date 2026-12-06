@@ -53,7 +53,9 @@ namespace AssetStudio
                 m_Height = reader.ReadInt32();
                 m_Depth = reader.ReadInt32();
                 m_MipCount = reader.ReadInt32();
-                bool mipmapLimitLayout = !reader.IsTuanjie && (version[0] > 2022 || (version[0] == 2022 && version[1] >= 2)); //2022.2 and up (Tuanjie 2022.3 omits mipmap limit fields on Texture2DArray)
+                // Unity added mipmap limit fields (m_MipsStripped, m_IgnoreMipmapLimit, m_MipmapLimitGroupName) to Texture2D in 2022.2,
+                // while Texture2DArray gained them in 2023.2 / Unity 6 (verified against real Unity 2022.3.62f3 and 6000.0.85f2 builds).
+                bool mipmapLimitLayout = !reader.IsTuanjie && (version[0] > 2023 || (version[0] == 2023 && version[1] >= 2));
                 if (mipmapLimitLayout)
                 {
                     var m_MipsStripped = reader.ReadInt32();
