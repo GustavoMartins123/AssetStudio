@@ -249,6 +249,7 @@ public static class ModPatchPackage
 
         foreach (string modifiedFilePath in modifiedFiles)
         {
+            SafePathValidator.ValidateNoSymlinkEscape(fullModifiedRoot, modifiedFilePath);
             string relativeRaw = Path.GetRelativePath(fullModifiedRoot, modifiedFilePath);
             string normalizedRelative = NormalizeAndValidateRelativePath(relativeRaw);
             string originalFilePath = ResolvePathUnderRoot(fullOriginalRoot, normalizedRelative);
@@ -324,107 +325,17 @@ public static class ModPatchPackage
 
     internal static bool TryNormalizeRelativePath(string? rawPath, out string normalized, out string? error)
     {
-        normalized = string.Empty;
-        error = null;
-
-        if (string.IsNullOrWhiteSpace(rawPath))
-        {
-            error = "Relative path cannot be empty.";
-            return false;
-        }
-
-        if (rawPath != rawPath.Trim())
-        {
-            error = $"Relative path '{rawPath}' cannot have leading or trailing whitespace.";
-            return false;
-        }
-
-        if (rawPath.IndexOf(':') >= 0)
-        {
-            error = $"Relative path '{rawPath}' cannot contain drive letters or colons.";
-            return false;
-        }
-
-        if (rawPath.StartsWith('/') || rawPath.StartsWith('\\') || Path.IsPathRooted(rawPath) || Path.IsPathFullyQualified(rawPath))
-        {
-            error = $"Relative path '{rawPath}' must not be rooted.";
-            return false;
-        }
-
-        string candidate = rawPath.Replace('\\', '/');
-        if (candidate.EndsWith('/'))
-        {
-            error = $"Relative path '{rawPath}' must point to a file, not a directory.";
-            return false;
-        }
-
-        string[] segments = candidate.Split('/');
-        if (segments.Length == 0)
-        {
-            error = "Relative path cannot be empty.";
-            return false;
-        }
-
-        for (int i = 0; i < segments.Length; i++)
-        {
-            string seg = segments[i];
-            if (seg.Length == 0)
-            {
-                error = $"Relative path '{rawPath}' contains an empty path segment.";
-                return false;
-            }
-
-            if (seg is "." or "..")
-            {
-                error = $"Relative path '{rawPath}' contains disallowed traversal segment '{seg}'.";
-                return false;
-            }
-
-            if (seg != seg.Trim())
-            {
-                error = $"Relative path '{rawPath}' contains a segment with leading or trailing whitespace.";
-                return false;
-            }
-
-            foreach (char ch in seg)
-            {
-                if (ch < 0x20 || ch is '<' or '>' or '"' or '|' or '?' or '*')
-                {
-                    error = $"Relative path '{rawPath}' contains invalid character '{ch}'.";
-                    return false;
-                }
-            }
-        }
-
-        normalized = string.Join('/', segments);
-        return true;
+        return SafePathValidator.TryNormalizeRelativePath(rawPath, out normalized, out error);
     }
 
     internal static string NormalizeAndValidateRelativePath(string? rawPath)
     {
-        if (!TryNormalizeRelativePath(rawPath, out string normalized, out string? error))
-        {
-            throw new InvalidDataException(error ?? $"Invalid relative path '{rawPath}'.");
-        }
-        return normalized;
+        return SafePathValidator.NormalizeRelativePath(rawPath);
     }
 
     internal static string ResolvePathUnderRoot(string rootDirectory, string relativePath)
     {
-        string normalized = NormalizeAndValidateRelativePath(relativePath);
-        string fullRoot = Path.GetFullPath(rootDirectory);
-        string rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar)
-            ? fullRoot
-            : fullRoot + Path.DirectorySeparatorChar;
-
-        string combined = Path.GetFullPath(Path.Combine(fullRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (!combined.StartsWith(rootWithSep, comparison) || string.Equals(combined, fullRoot, comparison))
-        {
-            throw new InvalidDataException($"Relative path '{relativePath}' escapes root directory '{fullRoot}'.");
-        }
-
-        return combined;
+        return SafePathValidator.ResolveSafeOutputPath(rootDirectory, relativePath, validateNoSymlinkEscape: true);
     }
 
     internal static bool IsValidLowercaseSha256(string? value)
@@ -612,7 +523,7 @@ public static class ModPatchPackage
 
     private static ModPatchManifest ReadManifestFromDirectory(string packageDir, bool allowInvalidEntryPaths)
     {
-        string manifestPath = Path.Combine(packageDir, ManifestFileName);
+        string manifestPath = SafePathValidator.ResolveSafeOutputPath(packageDir, ManifestFileName, validateNoSymlinkEscape: true);
         if (!File.Exists(manifestPath))
         {
             throw new InvalidDataException($"Unpacked mod patch directory is missing '{ManifestFileName}': '{packageDir}'.");
@@ -620,7 +531,7 @@ public static class ModPatchPackage
 
         byte[] manifestBytes = File.ReadAllBytes(manifestPath);
         ModPatchManifest manifest = DeserializeAndValidateManifest(manifestBytes, allowInvalidEntryPaths);
-        string filesRoot = Path.Combine(packageDir, FilesDirectoryName);
+        string filesRoot = SafePathValidator.ResolveSafeOutputPath(packageDir, FilesDirectoryName, validateNoSymlinkEscape: true);
 
         foreach (var entry in manifest.Entries)
         {
@@ -661,9 +572,18 @@ public static class ModPatchPackage
         {
             string entryFullName = zipEntry.FullName;
 
-            // Ignore pure directory entries (trailing slash with zero length)
+            // Ignore benign directory entries (trailing slash with zero length), while still validating path safety
             if (entryFullName.EndsWith('/') && zipEntry.Length == 0)
             {
+                if (!allowInvalidEntryPaths)
+                {
+                    string dirCandidate = entryFullName.Substring(0, entryFullName.Length - 1);
+                    if (!TryNormalizeRelativePath(dirCandidate, out string normalizedDir, out string? dirErr)
+                        || !string.Equals(dirCandidate, normalizedDir, StringComparison.Ordinal))
+                    {
+                        throw new InvalidDataException($"Archive contains unsafe directory entry path '{entryFullName}': {dirErr ?? "path is not normalized"}");
+                    }
+                }
                 continue;
             }
 

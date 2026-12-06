@@ -228,8 +228,58 @@ namespace AssetStudio
             }
         }
 
+        public static string ResolveSafeExportPath(string exportRoot, string relativePath, bool validateNoSymlinkEscape = true)
+        {
+            return SafePathValidator.ResolveSafeOutputPath(exportRoot, relativePath, validateNoSymlinkEscape);
+        }
+
+        public static bool TryResolveSafeExportPath(
+            string exportRoot,
+            string? relativePath,
+            out string fullPath,
+            out string? error,
+            bool validateNoSymlinkEscape = true)
+        {
+            return SafePathValidator.TryResolveSafeOutputPath(
+                exportRoot,
+                relativePath,
+                out fullPath,
+                out error,
+                validateNoSymlinkEscape);
+        }
+
+        public static string ReserveSafeExportPath(
+            string exportRoot,
+            string relativePath,
+            ISet<string> reservedPaths,
+            bool checkExistingOnDisk = false,
+            bool? caseSensitive = null)
+        {
+            return SafePathValidator.ReserveUniqueSafeOutputPath(
+                exportRoot,
+                relativePath,
+                reservedPaths,
+                checkExistingOnDisk,
+                caseSensitive);
+        }
+
+        private static string PrepareSafePathUnderRoot(string exportRoot, string relativePath)
+        {
+            string resolvedPath = SafePathValidator.ResolveSafeOutputPath(exportRoot, relativePath, validateNoSymlinkEscape: true);
+            string? parentDirectory = Path.GetDirectoryName(resolvedPath);
+            if (!string.IsNullOrEmpty(parentDirectory))
+            {
+                SafePathValidator.ValidateNoSymlinkEscape(exportRoot, parentDirectory, allowEqualToRoot: true);
+                Directory.CreateDirectory(parentDirectory);
+            }
+
+            SafePathValidator.ValidateNoSymlinkEscape(exportRoot, resolvedPath, allowEqualToRoot: false);
+            return resolvedPath;
+        }
+
         public static void WriteBytesExport(string filePath, byte[] data)
         {
+            SafePathValidator.ValidateWritableOutputFilePath(filePath);
             try
             {
                 using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
@@ -242,8 +292,16 @@ namespace AssetStudio
             }
         }
 
+        public static string WriteBytesExportUnderRoot(string exportRoot, string relativePath, byte[] data)
+        {
+            string targetPath = PrepareSafePathUnderRoot(exportRoot, relativePath);
+            WriteBytesExport(targetPath, data);
+            return targetPath;
+        }
+
         public static void WriteTextExport(string filePath, string text)
         {
+            SafePathValidator.ValidateWritableOutputFilePath(filePath);
             try
             {
                 using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
@@ -257,8 +315,16 @@ namespace AssetStudio
             }
         }
 
+        public static string WriteTextExportUnderRoot(string exportRoot, string relativePath, string text)
+        {
+            string targetPath = PrepareSafePathUnderRoot(exportRoot, relativePath);
+            WriteTextExport(targetPath, text);
+            return targetPath;
+        }
+
         public static bool ExportMeshToObj(Mesh mesh, string objPath)
         {
+            SafePathValidator.ValidateWritableOutputFilePath(objPath);
             mesh.EnsureProcessed();
             if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
             {
@@ -421,9 +487,16 @@ namespace AssetStudio
             return result;
         }
 
+        public static bool ExportMeshToObjUnderRoot(Mesh mesh, string exportRoot, string relativePath, out string writtenPath)
+        {
+            writtenPath = PrepareSafePathUnderRoot(exportRoot, relativePath);
+            return ExportMeshToObj(mesh, writtenPath);
+        }
+
         public static bool ExportTextureToFile(Texture2D texture, string path, ImageFormat format,
             bool isKnownNormalMap, int webpQuality = 90, bool webpLossless = false)
         {
+            SafePathValidator.ValidateWritableOutputFilePath(path);
             using var image = texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: isKnownNormalMap);
             if (image == null) return false;
             EnsureParentDirectory(path);
@@ -440,6 +513,20 @@ namespace AssetStudio
             }
         }
 
+        public static bool ExportTextureToFileUnderRoot(
+            Texture2D texture,
+            string exportRoot,
+            string relativePath,
+            ImageFormat format,
+            bool isKnownNormalMap,
+            out string writtenPath,
+            int webpQuality = 90,
+            bool webpLossless = false)
+        {
+            writtenPath = PrepareSafePathUnderRoot(exportRoot, relativePath);
+            return ExportTextureToFile(texture, writtenPath, format, isKnownNormalMap, webpQuality, webpLossless);
+        }
+
         public static int ExportTextureSlices(Texture2DArrayConverter converter, string name, ImageFormat format,
             Func<string, string?> reservePath, int webpQuality = 90, bool webpLossless = false)
         {
@@ -450,6 +537,7 @@ namespace AssetStudio
                 if (image == null) throw new InvalidDataException($"Could not decode '{name}' slice {slice}.");
                 string? path = reservePath(converter.GetSliceName(name, slice));
                 if (path == null) continue;
+                SafePathValidator.ValidateWritableOutputFilePath(path);
                 try
                 {
                     using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
@@ -466,5 +554,8 @@ namespace AssetStudio
         }
 
         public static void ExportShaderToFile(Shader shader, string path) => WriteTextExport(path, shader.Convert());
+
+        public static string ExportShaderToFileUnderRoot(Shader shader, string exportRoot, string relativePath) =>
+            WriteTextExportUnderRoot(exportRoot, relativePath, shader.Convert());
     }
 }
