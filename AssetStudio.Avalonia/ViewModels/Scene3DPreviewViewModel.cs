@@ -50,6 +50,12 @@ public sealed record Scene3DScriptChoice(string Name, string SourceFileName, lon
     public override string ToString() => Name;
 }
 
+public sealed record Scene3DCameraChoice(string Label, Scene3DCameraInfo? Camera, bool FromCurrentScene)
+{
+    internal static readonly Scene3DCameraChoice Studio = new("AssetStudio camera", null, true);
+    public override string ToString() => Label;
+}
+
 public sealed class Scene3DPreviewViewModel : ViewModelBase
 {
     private bool _isSceneModeActive;
@@ -60,6 +66,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private bool _isLoadingIndeterminate = true;
     private string _sceneTitle = string.Empty;
     private bool _isFreeCameraEnabled = true;
+    private readonly Dictionary<string, Scene3DCameraChoice> _projectCameras = new(StringComparer.Ordinal);
+    private string? _cameraProjectRoot;
+    private Scene3DCameraChoice _selectedCamera = Scene3DCameraChoice.Studio;
     private bool _enableFrustumCulling = true;
     private bool _enableOcclusionCulling = true;
     private bool _showRenderers = true;
@@ -241,6 +250,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public event Action? FiltersChanged;
     public event Action? ResetCameraRequested;
+    public event Action? CameraChanged;
     public event Action? ExitSceneModeRequested;
     public event Action? CancelLoadingRequested;
     public event Action<Scene3DRenderItem>? FocusInHierarchyRequested;
@@ -271,7 +281,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public bool IsShaderViewAvailable { get; }
     private bool IsUrpScene => _currentSnapshot?.Environment?.UsesUniversalPipeline == true;
     public bool CanToggleShaderView => IsShaderViewAvailable || UseOriginalShaders;
-    public bool IsShaderViewEnabled => UseOriginalShaders && IsShaderViewAvailable;
+    public bool IsShaderViewEnabled => UseOriginalShaders && IsShaderViewAvailable && _currentSnapshot?.Environment?.OriginalShaderError == null;
 
     public bool UseOriginalShaders
     {
@@ -349,6 +359,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             return;
         if (!UseOriginalShaders)
             ShaderViewStatusText = "Original shaders off";
+        else if (_currentSnapshot?.Environment?.OriginalShaderError is { } error)
+            ShaderViewStatusText = $"Original shaders unavailable. {error} Switch off Shaders to inspect the scene.";
         else if (!IsShaderViewAvailable)
             ShaderViewStatusText = "URP shaders unavailable: no compatible GPU backend.";
     }
@@ -667,7 +679,21 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
-    public string CameraModeBadgeText => _isFreeCameraEnabled ? "Free Cam (WASD+QE)" : "Orbit Cam";
+    public BulkObservableCollection<Scene3DCameraChoice> CameraChoices { get; } = new();
+    public Scene3DCameraChoice SelectedCamera
+    {
+        get => _selectedCamera;
+        set
+        {
+            if (value == null || !SetProperty(ref _selectedCamera, value)) return;
+            OnPropertyChanged(nameof(IsStudioCamera));
+            OnPropertyChanged(nameof(CameraModeBadgeText));
+            CameraChanged?.Invoke();
+        }
+    }
+
+    public bool IsStudioCamera => SelectedCamera.Camera == null;
+    public string CameraModeBadgeText => SelectedCamera.Camera?.Name ?? (_isFreeCameraEnabled ? "Free Cam (WASD+QE)" : "Orbit Cam");
 
     public bool EnableFrustumCulling
     {
@@ -1104,11 +1130,31 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
-    public void LoadSnapshot(Scene3DPreviewSnapshot snapshot)
+    public void LoadSnapshot(Scene3DPreviewSnapshot snapshot, string? projectRoot = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = snapshot;
+        if (!string.Equals(_cameraProjectRoot, projectRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            _projectCameras.Clear();
+        _cameraProjectRoot = projectRoot;
+        var choices = new List<Scene3DCameraChoice> { Scene3DCameraChoice.Studio };
+        var localIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var camera in snapshot.Environment?.Cameras ?? [])
+        {
+            string id = camera.Source.EffectiveUniqueId;
+            string label = $"{camera.Name} ({camera.Source.SourceFileName} #{camera.Source.PathId})";
+            if (!camera.IsActive) label += " [inactive]";
+            if (camera.IsOverlay) label += " [overlay]";
+            localIds.Add(id);
+            choices.Add(new(label, camera, true));
+            _projectCameras[id] = new($"{snapshot.SceneTitle} / {label}", camera, false);
+        }
+        foreach (var (id, choice) in _projectCameras)
+            if (!localIds.Contains(id)) choices.Add(choice);
+        CameraChoices.ReplaceAll(choices);
+        SelectedCamera = Scene3DCameraChoice.Studio;
+        OnPropertyChanged(nameof(SelectedCamera));
         SceneTitle = snapshot.SceneTitle;
         ShadingSummaryText = BuildShadingSummaryText(snapshot);
         TotalItemCount = snapshot.Items.Count;
@@ -1128,10 +1174,13 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         FiltersChanged?.Invoke();
     }
 
-    public void ClearScene()
+    public void ClearScene(bool clearProjectCameras = false)
     {
         ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = null;
+        if (clearProjectCameras) _projectCameras.Clear();
+        CameraChoices.Clear();
+        SelectedCamera = Scene3DCameraChoice.Studio;
         SceneTitle = string.Empty;
         ShadingSummaryText = string.Empty;
         LightingSummaryText = "Lighting: Studio";
@@ -1151,13 +1200,18 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public Scene3DFilterOptions CreateFilterOptions()
     {
         HashSet<int>? visibleLayers = null;
+        uint cameraMask = SelectedCamera.Camera?.CullingMask ?? uint.MaxValue;
         if (LayerFilters.Count > 0)
         {
             visibleLayers = new HashSet<int>();
             foreach (var layer in LayerFilters)
             {
-                if (layer.IsVisible) visibleLayers.Add(layer.Layer);
+                if (layer.IsVisible && (cameraMask & (1u << layer.Layer)) != 0) visibleLayers.Add(layer.Layer);
             }
+        }
+        else if (cameraMask != uint.MaxValue)
+        {
+            visibleLayers = Enumerable.Range(0, 32).Where(layer => (cameraMask & (1u << layer)) != 0).ToHashSet();
         }
 
         return new Scene3DFilterOptions(

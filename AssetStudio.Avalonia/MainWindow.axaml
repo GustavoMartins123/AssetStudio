@@ -1195,7 +1195,10 @@
                             <StackPanel Spacing="4">
                                 <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock Text="{Binding Scene3DPreview.SceneTitle}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource AppOverlayTextBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                                    <CheckBox Content="Free Cam (WASD+QE)" IsChecked="{Binding Scene3DPreview.IsFreeCameraEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
+                                    <ComboBox Width="202" Height="22" MinHeight="22" Padding="6,1" FontSize="11" Margin="0,0,8,0"
+                                              ItemsSource="{Binding Scene3DPreview.CameraChoices}" SelectedItem="{Binding Scene3DPreview.SelectedCamera, Mode=TwoWay}"
+                                              ToolTip.Tip="Choose the AssetStudio camera, a scene camera, or a viewpoint from another scene opened in this project." />
+                                    <CheckBox Content="Free Cam (WASD+QE)" IsEnabled="{Binding Scene3DPreview.IsStudioCamera}" IsChecked="{Binding Scene3DPreview.IsFreeCameraEnabled, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
                                     <CheckBox Content="Frustum Cull" IsChecked="{Binding Scene3DPreview.EnableFrustumCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
                                     <CheckBox Content="Occlusion Cull" IsChecked="{Binding Scene3DPreview.EnableOcclusionCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="Software Hi-Z occlusion culling and distant small-feature culling" />
                                     <CheckBox Content="Renderers" IsChecked="{Binding Scene3DPreview.ShowRenderers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
@@ -1203,7 +1206,7 @@
                                     <CheckBox Content="Triggers" IsChecked="{Binding Scene3DPreview.ShowTriggers, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
                                     <CheckBox Content="Inactive" IsChecked="{Binding Scene3DPreview.ShowInactiveObjects, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,10,0" />
                                     <TextBlock Text="{Binding Scene3DPreview.CameraSpeedText}" FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,4,0" />
-                                    <Slider Width="80" Minimum="0.5" Maximum="100" Value="{Binding Scene3DPreview.CameraMoveSpeed, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                    <Slider Width="80" Minimum="0.5" Maximum="100" IsEnabled="{Binding Scene3DPreview.IsStudioCamera}" Value="{Binding Scene3DPreview.CameraMoveSpeed, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,8,0" />
                                     <ComboBox Width="122" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,8,0"
                                               ItemsSource="{Binding Scene3DPreview.DisplayModeOptions}"
                                               SelectedIndex="{Binding Scene3DPreview.SelectedDisplayModeIndex, Mode=TwoWay}"

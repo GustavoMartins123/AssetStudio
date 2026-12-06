@@ -40,6 +40,7 @@ public partial class MainWindow
         InitializeScene3DShaderViewHooks();
         ViewModel.Scene3DPreview.FiltersChanged += () => GLPreviewControl.SyncScene3DSettingsFromViewModel();
         ViewModel.Scene3DPreview.ResetCameraRequested += () => GLPreviewControl.ResetSceneFreeCamera();
+        ViewModel.Scene3DPreview.CameraChanged += () => GLPreviewControl.ApplySelectedSceneCamera();
         ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
@@ -250,6 +251,10 @@ public partial class MainWindow
             && !string.IsNullOrWhiteSpace(cacheSignature)
             && !string.IsNullOrWhiteSpace(sceneCacheKey);
 
+        bool CanPreview(Scene3DPreviewSnapshot scene) => scene.Items.Count > 0 ||
+            (entireScene && descriptor is not { RendererCount: > 0 } &&
+             (descriptor is { RendererCount: 0 } || scene.Environment is { HasRenderSettings: true } or { Cameras.Length: > 0 }));
+
         try
         {
             Scene3DPreviewSnapshot? snapshot = null;
@@ -264,15 +269,14 @@ public partial class MainWindow
                 {
                     token.ThrowIfCancellationRequested();
                     if (!_sqliteCache.TryLoadCachedScene3DLayout(cacheFolder!, cacheSignature!, sceneCacheKey!, out var cachedLayout)
-                        || cachedLayout == null
-                        || cachedLayout.Items.Count == 0)
+                        || cachedLayout == null)
                     {
                         return null;
                     }
 
                     ReportPreviewLoading(50, $"Loaded cached 3D layout: {cachedLayout.Items.Count:N0} instances, {cachedLayout.UniqueMeshes.Count:N0} unique meshes...");
                     var metadataSnapshot = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(cachedLayout, token);
-                    if (metadataSnapshot.Items.Count > 0)
+                    if (CanPreview(metadataSnapshot))
                     {
                         loadedFromScene3DCache = true;
                         useStreamingGpuUpload = true;
@@ -320,7 +324,7 @@ public partial class MainWindow
                         cancellationToken: token,
                         progressCallback: (pct, _, msg) => ReportPreviewLoading(pct, msg));
 
-                    if (lazyBuilt != null && lazyBuilt.Items.Count > 0)
+                    if (lazyBuilt != null && CanPreview(lazyBuilt))
                     {
                         useStreamingGpuUpload = true;
                         return lazyBuilt;
@@ -914,6 +918,12 @@ public partial class MainWindow
                                     var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(sf, includeInactive: true);
                                     roots.AddRange(sfRoots);
                                 }
+                                if (roots.Count == 0 && entireScene)
+                                {
+                                    if (materializedFiles.Count == 0)
+                                        throw new InvalidDataException($"Could not load the scene file for '{title}'.");
+                                    return Scene3DSceneBuilder.BuildFromSerializedFiles(materializedFiles, title);
+                                }
                             }
                         }
 
@@ -995,7 +1005,7 @@ public partial class MainWindow
                 return;
             }
 
-            if (snapshot.Items.Count == 0)
+            if (!CanPreview(snapshot))
             {
                 ViewModel.Scene3DPreview.EndLoading();
                 GLPreviewControl.IsVisible = false;
@@ -1020,7 +1030,7 @@ public partial class MainWindow
 
             Volatile.Write(ref previewFinishedLoading, true);
             ResetScene3DSessionEdits();
-            ViewModel.Scene3DPreview.LoadSnapshot(snapshot);
+            ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
             useStreamingGpuUpload |= snapshot.Environment?.UsesUniversalPipeline == true;
             if (useStreamingGpuUpload)
             {

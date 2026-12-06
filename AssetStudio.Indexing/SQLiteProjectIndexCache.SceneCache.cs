@@ -119,7 +119,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 16;
+        internal const int Scene3DLayoutCacheFormatVersion = 17;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -323,8 +323,7 @@ namespace AssetStudio.Indexing
             if (string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature)
                 || string.IsNullOrWhiteSpace(sceneKey)
-                || snapshot == null
-                || snapshot.Items.Count == 0)
+                || snapshot == null || snapshot.Environment?.OriginalShaderError != null)
             {
                 return false;
             }
@@ -435,7 +434,7 @@ namespace AssetStudio.Indexing
             try
             {
                 layout = DeserializeScene3DLayoutBlob(payload, sceneKey);
-                return layout != null && layout.Items.Count > 0;
+                return layout != null;
             }
             catch (Exception ex)
             {
@@ -950,6 +949,7 @@ namespace AssetStudio.Indexing
                 {
                     bw.Write((byte)1);
                     bw.Write(env.HasRenderSettings);
+                    WriteCameras(bw, env.Cameras);
                     WriteGroupSelectors(bw, env.GroupSelectors);
                     WriteCameraVolumes(bw, env.CameraVolumes);
                     bw.Write(env.ShaderVectors.Count);
@@ -1370,6 +1370,7 @@ namespace AssetStudio.Indexing
             if (hasEnv != 0)
             {
                 bool hasRenderSettings = br.ReadBoolean();
+                var cameras = ReadCameras(br);
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
                 int vectorCount = br.ReadInt32();
@@ -1417,6 +1418,7 @@ namespace AssetStudio.Indexing
                 environment = new Scene3DEnvironmentInfo
                 {
                     HasRenderSettings = hasRenderSettings,
+                    Cameras = cameras,
                     GroupSelectors = groupSelectors,
                     CameraVolumes = cameraVolumes,
                     ShaderVectors = shaderVectors,
@@ -1587,16 +1589,90 @@ namespace AssetStudio.Indexing
             return groups;
         }
 
+        private static void WriteCameras(BinaryWriter bw, Scene3DCameraInfo[] cameras)
+        {
+            bw.Write(cameras.Length);
+            foreach (var camera in cameras)
+            {
+                bw.Write(camera.Source.SourceFileName);
+                bw.Write(camera.Source.PathId);
+                bw.Write(camera.Source.AssetUniqueId);
+                bw.Write(camera.Name);
+                WriteVec3(bw, camera.PositionRH);
+                WriteVec3(bw, camera.ForwardRH);
+                WriteVec3(bw, camera.UpRH);
+                bw.Write(camera.NearClip);
+                bw.Write(camera.FarClip);
+                bw.Write(camera.FieldOfView);
+                bw.Write(camera.OrthographicSize.HasValue);
+                if (camera.OrthographicSize is { } size) bw.Write(size);
+                bw.Write(camera.CullingMask);
+                bw.Write(camera.IsActive);
+                bw.Write(camera.IsMain);
+                bw.Write(camera.IsOverlay);
+                bw.Write(camera.Lens != null);
+                if (camera.Lens is { } lens)
+                {
+                    bw.Write(lens.FocalLength);
+                    bw.Write(lens.SensorSize.X);
+                    bw.Write(lens.SensorSize.Y);
+                    bw.Write(lens.Shift.X);
+                    bw.Write(lens.Shift.Y);
+                    bw.Write(lens.GateFit);
+                }
+                WriteGrading(bw, camera.Grading);
+            }
+        }
+
+        private static Scene3DCameraInfo[] ReadCameras(BinaryReader br)
+        {
+            int count = br.ReadInt32();
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 64)
+                throw new InvalidDataException("Invalid scene camera count.");
+            var cameras = new Scene3DCameraInfo[count];
+            for (int i = 0; i < count; i++)
+            {
+                var source = new Scene3DAssetRef(br.ReadString(), br.ReadInt64(), br.ReadString());
+                string name = br.ReadString();
+                var position = ReadVec3(br);
+                var forward = ReadVec3(br);
+                var up = ReadVec3(br);
+                float near = br.ReadSingle(), far = br.ReadSingle(), fov = br.ReadSingle();
+                float? size = br.ReadBoolean() ? br.ReadSingle() : null;
+                uint mask = br.ReadUInt32();
+                bool active = br.ReadBoolean(), main = br.ReadBoolean(), overlay = br.ReadBoolean();
+                var lens = br.ReadBoolean() ? new Scene3DPhysicalLens(br.ReadSingle(), new(br.ReadSingle(), br.ReadSingle()),
+                    new(br.ReadSingle(), br.ReadSingle()), br.ReadInt32()) : null;
+                cameras[i] = new(source, name, position, forward, up, near, far, fov, size, mask, active, main, overlay, lens, ReadGrading(br));
+            }
+            return cameras;
+        }
+
+        private static void WriteGrading(BinaryWriter bw, Scene3DCameraGrading? grading)
+        {
+            bw.Write(grading.HasValue);
+            if (grading is not { } value) return;
+            bw.Write(value.LayerMask);
+            bw.Write(value.TriggerUnity.HasValue);
+            if (value.TriggerUnity is { } trigger) WriteVec3(bw, trigger);
+        }
+
+        private static Scene3DCameraGrading? ReadGrading(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            return new(br.ReadUInt32(), br.ReadBoolean() ? ReadVec3(br) : null);
+        }
+
         private static void WriteCameraVolumes(BinaryWriter bw, Scene3DCameraVolumeStack? stack)
         {
             bw.Write(stack != null);
             if (stack == null) return;
             bw.Write(stack.HdrGrading);
-            bw.Write(stack.FixedTriggerUnity.HasValue);
-            if (stack.FixedTriggerUnity is { } trigger) WriteVec3(bw, trigger);
+            WriteGrading(bw, stack.InspectionGrading);
             bw.Write(stack.Volumes.Count);
             foreach (var volume in stack.Volumes)
             {
+                bw.Write(volume.Layer);
                 WriteGroups(bw, volume.Groups);
                 bw.Write(volume.Weight);
                 bw.Write(volume.BlendDistance);
@@ -1627,13 +1703,15 @@ namespace AssetStudio.Indexing
         {
             if (!br.ReadBoolean()) return null;
             bool hdr = br.ReadBoolean();
-            System.Numerics.Vector3? trigger = br.ReadBoolean() ? ReadVec3(br) : null;
+            var grading = ReadGrading(br);
             int count = br.ReadInt32();
             if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 23)
                 throw new InvalidDataException("Invalid scene volume count.");
             var volumes = new Scene3DColorVolume[count];
             for (int i = 0; i < count; i++)
             {
+                int layer = br.ReadInt32();
+                if ((uint)layer >= 32) throw new InvalidDataException("Invalid scene volume layer.");
                 var groups = ReadGroups(br);
                 float weight = br.ReadSingle(), blendDistance = br.ReadSingle();
                 float? exposure = ReadOverride(), contrast = ReadOverride(), saturation = ReadOverride();
@@ -1650,9 +1728,9 @@ namespace AssetStudio.Indexing
                     colliders![j] = new(center, new(q.X, q.Y, q.Z, q.W), ReadVec3(br), br.ReadSingle());
                 }
                 volumes[i] = new(weight, blendDistance, colliders, exposure, contrast, saturation,
-                    mode < 0 ? null : (Scene3DTonemapping)mode) { Groups = groups };
+                    mode < 0 ? null : (Scene3DTonemapping)mode) { Layer = layer, Groups = groups };
             }
-            return new(hdr, trigger, volumes);
+            return new(hdr, grading, volumes);
 
             float? ReadOverride() => br.ReadBoolean() ? br.ReadSingle() : null;
         }

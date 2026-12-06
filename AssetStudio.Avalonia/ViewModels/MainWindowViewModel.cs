@@ -2340,7 +2340,7 @@ namespace AssetStudio.Avalonia.ViewModels
             PreviewSession.IsPreviewEnabled = Options.EnablePreview;
             PreviewSession.IsDisplayInfoEnabled = Options.DisplayInfo;
             MeshPreview.Reset();
-            Scene3DPreview.ClearScene();
+            Scene3DPreview.ClearScene(clearProjectCameras: true);
             Live2DPreview.IsActive = false;
             Export.Reset();
             SceneHierarchy.Reset();
@@ -2377,7 +2377,7 @@ namespace AssetStudio.Avalonia.ViewModels
             AssetList.Reset();
             IndexingProgress.Reset();
             MeshPreview.Reset();
-            Scene3DPreview.ClearScene();
+            Scene3DPreview.ClearScene(clearProjectCameras: true);
             Live2DPreview.Dispose();
             SceneHierarchy.Reset();
             ProjectSession.ResetSession();

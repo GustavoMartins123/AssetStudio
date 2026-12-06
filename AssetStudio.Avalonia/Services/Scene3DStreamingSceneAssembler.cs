@@ -324,14 +324,9 @@ public static class Scene3DStreamingSceneAssembler
                 else
                 {
                     var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(sf, includeInactive: true);
-                    if (sfRoots.Count > 0)
-                    {
-                        roots.AddRange(sfRoots);
-                        if (ReferenceEquals(sf, preferredSf))
-                        {
-                            break;
-                        }
-                    }
+                    roots.AddRange(sfRoots);
+                    if (ReferenceEquals(sf, preferredSf))
+                        break;
                 }
             }
 

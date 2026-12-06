@@ -814,7 +814,8 @@ void main()
             var frustum = ViewFrustum.FromViewProjection(viewProj);
             var filters = vm.CreateFilterOptions();
             bool useSceneLights = ResolveCurrentScene3DUseSceneLights(vm);
-            var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights, snapshot.Environment, eye);
+            var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights, snapshot.Environment, eye)
+                with { Camera = vm.SelectedCamera.FromCurrentScene ? vm.SelectedCamera.Camera : null };
             vm.UpdateLightingSummary(effectiveLighting.SummaryText);
 
             // Reuse the lock-free occlusion snapshot published by the GL pass; never lock or rasterize on the UI thread.

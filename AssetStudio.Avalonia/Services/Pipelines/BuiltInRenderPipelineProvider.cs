@@ -249,7 +249,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(0.18f, 0.18f, 0.18f, 1f);
                 return true;
             case "unity_OrthoParams":
-                value = NumericsVector4.Zero;
+                value = PipelineUniformContext.OrthographicParameters(ctx.Projection);
                 return true;
             case "unity_MotionVectorsParams":
                 value = NumericsVector4.Zero;

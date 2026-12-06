@@ -686,9 +686,9 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         var environment = new Scene3DEnvironmentInfo
         {
             GroupSelectors = [new(west, [west, east])],
-            CameraVolumes = new(false, null,
+            CameraVolumes = new(false, new(uint.MaxValue, null),
                 [new(1f, 0f, null, 1f, null, null, null) { Groups = [new(0, 0)] },
-                 new(1f, 2f, [box], 2f, null, null, null) { Groups = [new(0, 1)] }])
+                 new(1f, 2f, [box], 2f, null, null, null) { Layer = 1, Groups = [new(0, 1)] }])
         };
         var westLight = new Scene3DLightInfo("West", LightType.Directional, NVector3.UnitY, NVector3.One,
             3f, 0f, true) { Groups = [new(0, 0)] };
@@ -703,6 +703,12 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
             Assert.Empty(lighting.AdditionalLights);
             Assert.Equal(exposure, environment.EvaluateCameraColor(position)!.Value.PostExposure);
         }
+        var camera = new Scene3DCameraInfo(new("scene", 1), "Base", east, NVector3.UnitZ, NVector3.UnitY,
+            0.3f, 1000f, 60f, null, uint.MaxValue, true, false, false, null, new(1u << 1, null));
+        Assert.Equal(2f, environment.EvaluateCameraColor(east, camera)!.Value.PostExposure);
+        Assert.Equal(0f, environment.EvaluateCameraColor(east, camera with { Grading = new(1, null) })!.Value.PostExposure);
+        Assert.Equal(0f, environment.EvaluateCameraColor(east, camera with { Grading = new(1u << 1, west) })!.Value.PostExposure);
+        Assert.Equal(0f, environment.EvaluateCameraColor(east, camera with { Grading = null })!.Value.PostExposure);
     }
 
     [Fact]
@@ -731,7 +737,7 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         {
             var environment = color is { } grade ? new Scene3DEnvironmentInfo
             {
-                CameraVolumes = new(grade.HdrGrading, null,
+                CameraVolumes = new(grade.HdrGrading, new(uint.MaxValue, null),
                     [new(1f, 0f, null, grade.PostExposure, grade.Contrast, grade.Saturation, grade.Tonemapping)])
             } : null;
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(null, false, environment);

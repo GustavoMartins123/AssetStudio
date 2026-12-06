@@ -2929,7 +2929,7 @@ internal static partial class ShaderPreviewService
                 "_WaveAndDistance" => new NumericsVector4(time * 0.45f, 1, 0.22f, detailDistanceSquared),
                 "_ProjectionParams" => new NumericsVector4(lighting != null ? -1 : 1, near, far, 1f / far),
                 "_ZBufferParams" => BuiltInLightingPreview.DepthParameters(scene.SerializedShader),
-                "unity_OrthoParams" when lighting != null => NumericsVector4.Zero,
+                "unity_OrthoParams" when lighting != null => PipelineUniformContext.OrthographicParameters(projection),
                 "unity_LightmapFade" or "unity_ShadowFadeCenterAndType" when lighting != null => NumericsVector4.Zero,
                 "_LightSplitsNear" when scene.SerializedShader && scene.LightingPass == BuiltInLightingPass.CollectShadows => new(near, far, far, far),
                 "_LightSplitsFar" when scene.SerializedShader && scene.LightingPass == BuiltInLightingPass.CollectShadows => new(far, 0, 0, 0),

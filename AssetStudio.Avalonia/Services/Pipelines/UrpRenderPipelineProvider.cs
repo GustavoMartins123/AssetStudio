@@ -973,7 +973,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(ctx.Time, MathF.Sin(ctx.Time), MathF.Cos(ctx.Time), 0);
                 return true;
             case "unity_OrthoParams":
-                value = NumericsVector4.Zero;
+                value = PipelineUniformContext.OrthographicParameters(ctx.Projection);
                 return true;
             case "unity_FogParams":
                 // Exact no-fog factor (1.0) across FOG_LINEAR, FOG_EXP, and FOG_EXP2.
@@ -1655,7 +1655,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
     internal static (float Near, float Far, bool ReversedZ) ResolveProjectionParameters(in NumericsMatrix4x4 projection)
     {
-        // Perspective projection matrices have M34 == -1 (or +1). Identity / orthographic matrices fall back to preview camera planes.
+        if (PipelineUniformContext.IsOrthographic(projection))
+        {
+            var planes = D3D11ShaderPreviewRenderer.ResolveProjectionNearFar(projection);
+            return (planes.Near, planes.Far, projection.M33 > 0f);
+        }
         if (MathF.Abs(MathF.Abs(projection.M34) - 1f) > 1e-3f)
         {
             return (ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, false);

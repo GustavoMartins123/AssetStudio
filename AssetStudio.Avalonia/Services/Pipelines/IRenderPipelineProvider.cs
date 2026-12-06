@@ -65,6 +65,12 @@ internal readonly struct PipelineUniformContext
     internal NumericsMatrix4x4? BillboardTransform { get; }
     internal bool ReversedZ => Scene.SerializedShader;
 
+    internal static bool IsOrthographic(in NumericsMatrix4x4 projection) =>
+        projection.M34 == 0f && projection.M44 == 1f && projection.M33 != 0f && projection != NumericsMatrix4x4.Identity;
+
+    internal static NumericsVector4 OrthographicParameters(in NumericsMatrix4x4 projection) =>
+        IsOrthographic(projection) ? new(1f / projection.M11, 1f / projection.M22, 0f, 1f) : NumericsVector4.Zero;
+
     internal static NumericsMatrix4x4 SafeInverse(NumericsMatrix4x4 matrix) =>
         NumericsMatrix4x4.Invert(matrix, out var inverted) ? inverted : NumericsMatrix4x4.Identity;
 }

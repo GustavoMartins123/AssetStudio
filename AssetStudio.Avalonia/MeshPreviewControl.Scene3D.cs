@@ -660,7 +660,8 @@ void main()
         internal bool IsUnifiedSceneRendererActive => isScene3DMode || isUnifiedAssetPreviewMode;
         internal bool IsScene3DStreamingLoadActive => isScene3DMode && isScene3DStreamingLoad;
         public bool IsUnifiedAssetPreviewActive => isUnifiedAssetPreviewMode;
-        internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && (activeSceneViewModel?.IsFreeCameraEnabled ?? true);
+        private Scene3DCameraInfo? SelectedSceneCamera => isScene3DMode && !isUnifiedAssetPreviewMode ? activeSceneViewModel?.SelectedCamera.Camera : null;
+        internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && SelectedSceneCamera == null && (activeSceneViewModel?.IsFreeCameraEnabled ?? true);
         internal bool IsScene3DSuspendedByHiddenTab => scene3DSuspendedByHiddenTab;
 
         internal bool ShouldRenderUnifiedScene3DPass() =>
@@ -1040,6 +1041,8 @@ void main()
             }
 
             sceneFreeCamera.FocusBounds(itemMin, itemMax, fullMin, fullMax);
+            if (activeSceneViewModel is { IsStudioCamera: false } vm)
+                vm.SelectedCamera = Scene3DCameraChoice.Studio;
             sceneOrbitTarget = (itemMin + itemMax) * 0.5f;
             float sceneRadius = MathF.Max(0.5f, (itemMax - itemMin).Length() * 0.5f);
             sceneOrbitDistance = Math.Clamp(sceneRadius * 2.4f, 1.5f, 250f);
@@ -1253,7 +1256,13 @@ void main()
             out System.Numerics.Matrix4x4 sysProj,
             out System.Numerics.Vector3 activeCamPos)
         {
-            if (vm.IsFreeCameraEnabled)
+            if (vm.SelectedCamera.Camera is { } camera)
+            {
+                sysView = camera.View;
+                sysProj = camera.Projection(aspect);
+                activeCamPos = camera.PositionRH;
+            }
+            else if (vm.IsFreeCameraEnabled)
             {
                 sceneFreeCamera.MoveSpeed = (float)vm.CameraMoveSpeed;
                 sysView = sceneFreeCamera.ComputeViewMatrix();
@@ -1275,6 +1284,12 @@ void main()
 
         internal void GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane)
         {
+            if (SelectedSceneCamera is { } camera)
+            {
+                nearPlane = camera.NearClip;
+                farPlane = camera.FarClip;
+                return;
+            }
             nearPlane = Math.Max(0.02f, sceneFreeCamera.NearPlane);
             farPlane = Math.Max(nearPlane + 10f, sceneFreeCamera.FarPlane);
         }
@@ -1894,11 +1909,24 @@ void main()
             if (activeSceneSnapshot != null && activeSceneViewModel != null)
             {
                 ApplySceneCameraFocus(activeSceneSnapshot, activeSceneViewModel);
+                activeSceneViewModel.SelectedCamera = Scene3DCameraChoice.Studio;
                 RefreshScene3DShaderCameraNow();
                 MarkSceneShaderDirty();
                 RequestNextFrameRendering();
                 SceneShaderLiveUpdateRequested?.Invoke();
             }
+        }
+
+        internal void ApplySelectedSceneCamera()
+        {
+            if (!isScene3DMode || activeSceneViewModel == null || isUnifiedAssetPreviewMode) return;
+            StopSceneFlyTimer();
+            InvalidateSceneOcclusionCuller();
+            lock (scene3DUploadLock) ClearPendingScene3DShaderFrameLocked();
+            ComputeActiveScene3DMatrices(activeSceneViewModel, 1f, out _, out _, out var eye);
+            activeSceneViewModel.UpdateCameraReadout(eye);
+            RefreshScene3DShaderCameraNow();
+            NotifySceneShaderOptionsChanged();
         }
 
         public void SyncScene3DSettingsFromViewModel()
@@ -1913,7 +1941,7 @@ void main()
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
                 activeSceneSnapshot?.SceneLights,
                 _scene3DUseSceneLights,
-                activeSceneSnapshot?.Environment, sceneFreeCamera.Position);
+                activeSceneSnapshot?.Environment, SelectedSceneCamera?.PositionRH ?? sceneFreeCamera.Position);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
             if (!activeSceneViewModel.UseOriginalShaders || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
             {
@@ -2780,7 +2808,8 @@ void main()
             if (runOcclusion)
             {
                 int currentMeshVersion = System.Threading.Volatile.Read(ref sceneOccluderMeshVersion);
-                sceneOcclusionCuller.BeginFrame(sysViewProj, activeCamPos, sceneFreeCamera.NearPlane, width, height);
+                GetEffectiveScene3DClipPlanes(out float occlusionNear, out _);
+                sceneOcclusionCuller.BeginFrame(sysViewProj, activeCamPos, occlusionNear, width, height);
                 var occludersSnapshot = sceneOccluderMeshes;
                 if (occludersSnapshot != null)
                 {

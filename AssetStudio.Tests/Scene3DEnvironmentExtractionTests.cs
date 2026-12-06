@@ -9,6 +9,8 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
 using Xunit;
@@ -17,6 +19,118 @@ namespace AssetStudio.Tests;
 
 public sealed class Scene3DEnvironmentExtractionTests
 {
+    [Theory]
+    [InlineData(69L, 69L)]
+    [InlineData(0L, 74L)]
+    public void Unity2020PlayerPipeline_UsesTheSelectedQualityLevel(long overrideId, long expected)
+    {
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "globalgamemanagers", [2020, 3, 25, 1]);
+        using var bytes = new MemoryStream();
+        using var w = new BinaryWriter(bytes, Encoding.UTF8, true);
+        w.Write(1); // selected level
+        w.Write(2);
+        WriteLevel("Low", 48L);
+        WriteLevel("Highest", overrideId);
+        w.Write(0); // per-platform defaults
+        long graphicsStart = bytes.Position;
+        w.Write(new byte[8 * 16 + 4]); // built-in shaders and video shader mode
+        w.Write(2);
+        WritePPtr(w, 1, 8);
+        WritePPtr(w, 1, 9);
+        w.Write(1);
+        WritePPtr(w, 1, 10);
+        WritePPtr(w, 1, 11); // sprite material
+        WritePPtr(w, 1, 74);
+        file.reader = new FileReader(file.fileName, new MemoryStream(bytes.ToArray())) { Endian = EndianType.LittleEndian };
+        file.m_Objects.Add(Info(ClassIDType.QualitySettings, "6AF9DB8F2E101CAC5AD39A8981D8FBC6", 0, graphicsStart));
+        file.m_Objects.Add(Info(ClassIDType.GraphicsSettings, "C6012F70E1F99F05270B166223CC9230", graphicsStart, bytes.Length));
+
+        var pipeline = UrpPipelineSettings.ReadActivePipeline(file, manager.TypeTreeStore);
+        Assert.NotNull(pipeline);
+        Assert.Equal(1, pipeline.m_FileID);
+        Assert.Equal(expected, pipeline.m_PathID);
+
+        void WriteLevel(string name, long id)
+        {
+            WriteAlignedString(w, name);
+            w.Write(new byte[120]); // aligned fixed fields preceding customRenderPipeline
+            WritePPtr(w, 1, id);
+        }
+
+        static ObjectInfo Info(ClassIDType kind, string hash, long start, long end) => new()
+        {
+            classID = (int)kind, byteStart = start, byteSize = (uint)(end - start),
+            serializedType = new() { classID = (int)kind, m_OldTypeHash = Convert.FromHexString(hash) }
+        };
+    }
+
+    [Fact]
+    public void SceneCameraChoices_WorkWithoutUrpAndSurviveTheLayoutCache()
+    {
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "levelA");
+        file.m_Types = [new() { classID = (int)ClassIDType.GameObject }, new() { classID = (int)ClassIDType.Camera }];
+        long id = 1;
+        var parent = CreateGoWithTransform(file, ref id, "Rig", new(3, 0, 0), new(0, 0, 0, 1), new(2, 1, 1), out var rig);
+        foreach (var (active, localX) in new[] { (true, 1f), (true, 2f), (false, 3f) })
+        {
+            var go = CreateGoWithTransform(file, ref id, "Lens", new(localX, 2, 3), new(0, 0, 0, 1), new(1, 1, 1), out var transform);
+            transform.m_Father = new(0, rig.m_PathID, file);
+            var camera = (Camera)RuntimeHelpers.GetUninitializedObject(typeof(Camera));
+            camera.assetsFile = file;
+            camera.m_PathID = id++;
+            camera.m_GameObject = new(0, go.m_PathID, file);
+            camera.m_Enabled = active ? (byte)1 : (byte)0;
+            camera.m_FieldOfView = 45;
+            camera.m_Orthographic = !active;
+            camera.m_OrthographicSize = 4;
+            camera.m_NearClipPlane = 0.25f;
+            camera.m_FarClipPlane = 100;
+            camera.m_CullingMask = active ? 2u : 4u;
+            file.AddObject(camera);
+            file.m_Objects.Add(new() { classID = (int)ClassIDType.Camera, m_PathID = camera.m_PathID });
+        }
+        var scene = Scene3DSceneBuilder.BuildFromSerializedFiles([file], parent.m_Name);
+        var bytes = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(scene, out _);
+        var cached = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(bytes, "levelA")!);
+        Assert.False(cached.Environment!.UsesUniversalPipeline);
+        Assert.Equal(scene.Environment!.Cameras, cached.Environment.Cameras);
+        var vm = new Scene3DPreviewViewModel(() => true);
+        vm.LoadSnapshot(cached, "player");
+        Assert.True(vm.IsStudioCamera);
+        Assert.Equal(4, vm.CameraChoices.Count);
+        Assert.Equal(4, vm.CameraChoices.Select(c => c.Label).Distinct().Count());
+        vm.SelectedCamera = vm.CameraChoices[1];
+        var first = vm.SelectedCamera.Camera!;
+        Assert.True(first.IsActive);
+        vm.SelectedCamera = vm.CameraChoices[2];
+        Assert.True(vm.SelectedCamera.Camera!.IsActive);
+        Assert.NotEqual(first.View, vm.SelectedCamera.Camera.View);
+        vm.SelectedCamera = vm.CameraChoices[3];
+        var selected = vm.SelectedCamera.Camera!;
+        Assert.False(selected.IsActive);
+        Assert.Equal(new System.Numerics.Vector3(-9, 2, 3), selected.PositionRH);
+        Assert.Equal(2, Assert.Single(vm.CreateFilterOptions().VisibleLayers!));
+        var projection = selected.Projection(2);
+        Assert.Equal(1f / 8, projection.M11);
+        Assert.Equal(1f / 4, projection.M22);
+        var (_, d3dProjection, _) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(selected.View, projection, selected.PositionRH);
+        Assert.Equal(new System.Numerics.Vector4(8f, 4f, 0f, 1f), PipelineUniformContext.OrthographicParameters(d3dProjection));
+        var planes = UrpRenderPipelineProvider.ResolveProjectionParameters(d3dProjection);
+        Assert.Equal(selected.NearClip, planes.Near, 4);
+        Assert.Equal(selected.FarClip, planes.Far, 4);
+
+        vm.ClearScene();
+        vm.LoadSnapshot(new() { SceneTitle = "Camera-free scene" }, "player");
+        Assert.True(vm.IsStudioCamera);
+        vm.SelectedCamera = vm.CameraChoices.Single(c => c.Camera == selected);
+        Assert.False(vm.SelectedCamera.FromCurrentScene);
+        vm.LoadSnapshot(new(), "another player");
+        Assert.Single(vm.CameraChoices);
+        Assert.True(vm.IsStudioCamera);
+    }
+
     private static SerializedFile CreateSyntheticSerializedFile(
         AssetsManager manager,
         string fileName,

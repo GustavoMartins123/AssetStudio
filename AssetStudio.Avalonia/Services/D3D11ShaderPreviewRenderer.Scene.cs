@@ -383,6 +383,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return (explicitNear.Value, explicitFar.Value);
         }
 
+        if (PipelineUniformContext.IsOrthographic(projection))
+        {
+            double atZero = (double)projection.M43 / projection.M33;
+            double atOne = ((double)projection.M43 - 1.0) / projection.M33;
+            return ((float)Math.Min(atZero, atOne), (float)Math.Max(atZero, atOne));
+        }
+
         double extractedNear;
         double extractedFar;
         if (IsReversedZProjection(in projection))
@@ -2555,7 +2562,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     height,
                     frameId,
                     options,
-                    sceneLighting?.Environment?.EvaluateCameraColor(eye),
+                    sceneLighting?.Environment?.EvaluateCameraColor(eye, sceneLighting.Camera),
                     out nint sharedHandle,
                     out int presentSlotIndex);
 
@@ -5403,6 +5410,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "_ScreenSize"
                 or "_ProjectionParams"
                 or "_ZBufferParams"
+                or "unity_OrthoParams"
                 or "_MainLightPosition"
                 or "_MainLightColor"
                 or "_MainLightLayerMask"

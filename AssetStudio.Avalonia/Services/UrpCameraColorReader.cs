@@ -6,12 +6,16 @@ using System.Linq;
 using System.Threading;
 using Mono.Cecil;
 using Matrix = System.Numerics.Matrix4x4;
+using Quat = System.Numerics.Quaternion;
 using Vec3 = System.Numerics.Vector3;
 using Vec4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
-/// <summary>Resolves the serialized camera's URP volume stack while the scene files are available.</summary>
+internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCameraVolumeStack? Volumes,
+    Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors, string? ShaderError = null);
+
+/// <summary>Reads native scene viewpoints and resolves their URP settings while the scene files are available.</summary>
 internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token) : IDisposable
 {
     private const string Universal = "UnityEngine.Rendering.Universal";
@@ -30,28 +34,86 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
     private readonly MyAssemblyResolver assemblies = new();
     private string? managedDirectory;
 
-    internal static (Scene3DCameraVolumeStack? Volumes, Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors) Read(
+    private sealed record CameraSource(GameObject Owner, Transform Transform, Scene3DCameraInfo Info);
+
+    internal static SceneCameraData Read(
         IEnumerable<SerializedFile?> sceneFiles, Func<string, string?>? resolveDiskPath,
         TypeTreeStore? projectTypeTrees, List<Scene3DLightInfo> sceneLights, CancellationToken token)
     {
         var files = sceneFiles.OfType<SerializedFile>().Distinct()
             .Where(f => f.m_Types?.Any(t => (ClassIDType)t.classID is ClassIDType.GameObject or ClassIDType.RenderSettings) == true).ToArray();
         if (files.Length == 0)
-            return (null, [], []);
+            return new([], null, [], []);
         var schemas = projectTypeTrees ?? files[0].assetsManager.TypeTreeStore;
         using var reader = new UrpCameraColorReader(resolveDiskPath, schemas, token);
+        var sources = reader.ReadCameras(files);
+        var cameras = sources.Select(s => s.Info).ToArray();
+        try
+        {
+            return reader.ReadSceneRendering(files, sources, cameras, sceneLights);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException or AssemblyResolutionException)
+        {
+            // The native viewpoints remain usable in inspection mode. Authored rendering requires all its settings.
+            return new(cameras, null, [], [], ex.Message);
+        }
+    }
+
+    private SceneCameraData ReadSceneRendering(SerializedFile[] files, List<CameraSource> sources,
+        Scene3DCameraInfo[] cameras, List<Scene3DLightInfo> sceneLights)
+    {
         // The player's active quality level selects the render pipeline even for an additive scene
         // without a camera. A camera component alone can also be left over from a different pipeline.
-        var settings = reader.FindPlayerSettings(files[0]);
+        var settings = FindPlayerSettings(files[0]);
         MonoBehaviour? pipelineAsset = null;
-        if (settings != null && UrpPipelineSettings.ReadActivePipeline(settings, schemas) is { } pipeline)
+        if (settings != null && UrpPipelineSettings.ReadActivePipeline(settings, typeTrees) is { } pipeline)
         {
-            if (pipeline.IsNull) return (null, [], []);
-            pipelineAsset = reader.Resolve(settings, pipeline);
-            if (reader.Script(pipelineAsset) is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
-                return (null, [], []);
+            if (pipeline.IsNull) return new(cameras, null, [], []);
+            pipelineAsset = Resolve(settings, pipeline);
+            if (Script(pipelineAsset) is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
+                return new(cameras, null, [], []);
         }
-        var cameras = new List<GameObject>();
+        bool hasUrpCamera = false;
+        uint layers = 0;
+        bool post = false;
+        for (int i = 0; i < sources.Count; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var source = sources[i];
+            var (overlay, grading, hasData) = ReadAdditionalCameraData(source.Owner, source.Transform);
+            hasUrpCamera |= hasData;
+            cameras[i] = source.Info with { IsOverlay = overlay, Grading = grading };
+            if (grading.HasValue)
+            {
+                layers |= grading.Value.LayerMask;
+                post = true;
+            }
+        }
+        if (!hasUrpCamera && pipelineAsset == null) return new(cameras, null, [], []);
+
+        var bases = cameras.Where(c => c.IsActive && !c.IsOverlay).ToArray();
+        var tagged = bases.Where(c => c.IsMain).ToArray();
+        var inspection = tagged.Length == 1 ? tagged[0] : bases.Length == 1 ? bases[0] : null;
+        bool hdr = post && ReadHdrGrading(pipelineAsset
+            ?? throw new InvalidDataException("Cannot determine the active URP pipeline from this player's QualitySettings and GraphicsSettings."));
+        var selectors = new List<Scene3DNearestGroupSelector>();
+        var volumes = new List<MonoBehaviour>();
+        var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
+        foreach (var file in files)
+            CollectSceneComponents(file, layers != 0, volumes, selectors, vectors);
+        var stack = new Scene3DCameraVolumeStack(hdr, inspection?.Grading, ReadVolumes(layers, volumes));
+        if (selectors.Count > 0)
+        {
+            var grouped = new List<Scene3DLightInfo>(sceneLights);
+            ApplyLightGroups(grouped, files);
+            for (int i = 0; i < grouped.Count; i++) sceneLights[i] = grouped[i];
+        }
+        return new(cameras, stack, selectors.ToArray(), vectors);
+    }
+
+    private List<CameraSource> ReadCameras(SerializedFile[] files)
+    {
+        var cameras = new List<CameraSource>();
         foreach (var file in files)
         {
             if (file.m_Types?.Any(t => t.classID == (int)ClassIDType.Camera) != true)
@@ -61,54 +123,69 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
                 if (info.classID != (int)ClassIDType.Camera)
                     continue;
                 token.ThrowIfCancellationRequested();
-                var camera = reader.ObjectAt<Camera>(file, info.m_PathID);
-                if (camera.Enabled && !camera.m_GameObject.IsNull)
-                {
-                    var owner = reader.Resolve(file, camera.m_GameObject);
-                    if (reader.IsActive(owner))
-                        cameras.Add(owner);
-                }
+                var camera = ObjectAt<Camera>(file, info.m_PathID);
+                if (camera.m_GameObject.IsNull) continue;
+                var owner = Resolve(file, camera.m_GameObject);
+                var transform = TransformOf(owner);
+                var position = World(transform).Translation;
+                var rotation = CameraRotation(transform);
+                var forward = Vec3.Transform(Vec3.UnitZ, rotation);
+                var up = Vec3.Transform(Vec3.UnitY, rotation);
+                var lens = camera.m_ProjectionMatrixMode == 2 ? new Scene3DPhysicalLens(camera.m_FocalLength,
+                    new(camera.m_SensorSize.X, camera.m_SensorSize.Y), new(camera.m_LensShift.X, camera.m_LensShift.Y), camera.m_GateFitMode) : null;
+                var viewpoint = new Scene3DCameraInfo(new(file.fileName, camera.m_PathID, AssetHandle.BuildUniqueID(file, camera.m_PathID)), owner.m_Name,
+                    MirrorX(position), MirrorX(forward), MirrorX(up), camera.m_NearClipPlane, camera.m_FarClipPlane, camera.m_FieldOfView,
+                    camera.m_Orthographic ? camera.m_OrthographicSize : null, camera.m_CullingMask, camera.Enabled && IsActive(owner),
+                    owner.m_Tag == MainCameraTag, false, lens, null);
+                cameras.Add(new(owner, transform, viewpoint));
             }
         }
-        // The free-fly view uses the gameplay camera's settings. An untagged scene with one
-        // base camera also identifies its source unambiguously. Overlay cameras own no scene view.
-        var tagged = cameras.Where(c => c.m_Tag == MainCameraTag).ToArray();
-        var sources = new List<(GameObject Owner, IDictionary Fields)>();
-        foreach (var owner in tagged.Length > 0 ? tagged : cameras.ToArray())
+        return cameras;
+
+        static Vec3 MirrorX(Vec3 v) => new(-v.X, v.Y, v.Z);
+    }
+
+    private Quat CameraRotation(Transform transform)
+    {
+        // Transform.rotation composes rotations independently of parent scale.
+        var rotation = Quat.Identity;
+        var seen = new HashSet<(SerializedFile, long)>();
+        while (seen.Add((transform.assetsFile, transform.m_PathID)))
         {
-            foreach (var ptr in owner.m_Components)
-            {
-                if (ptr.m_FileID != 0 || !owner.assetsFile.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info) ||
-                    info.classID != (int)ClassIDType.MonoBehaviour)
-                    continue;
-                var data = reader.ObjectAt<MonoBehaviour>(owner.assetsFile, info.m_PathID);
-                if (data.m_Enabled == 0 || data.m_Script.IsNull ||
-                    reader.Script(data) is not { m_Namespace: Universal, m_ClassName: "UniversalAdditionalCameraData" } script)
-                    continue;
-                var fields = reader.Fields(data, script);
-                if (fields["m_CameraType"] is not int cameraType)
-                    throw Missing(data, "m_CameraType");
-                if (cameraType == 0)
-                    sources.Add((owner, fields));
-            }
+            var q = transform.m_LocalRotation;
+            rotation = Quat.Concatenate(rotation, new(q.X, q.Y, q.Z, q.W));
+            if (transform.m_Father.IsNull) return Quat.Normalize(rotation);
+            transform = Resolve(transform.assetsFile, transform.m_Father);
         }
-        if (sources.Count == 0 && pipelineAsset == null)
-            return (null, [], []);
-        if (sources.Count > 1)
-            throw new InvalidDataException("The scene has multiple active URP base cameras. Its grading camera is ambiguous.");
-        bool post = sources.Count == 1 && Flag(sources[0].Fields, "m_RenderPostProcessing");
-        var selectors = new List<Scene3DNearestGroupSelector>();
-        var volumes = new List<MonoBehaviour>();
-        var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
-        foreach (var file in files)
-            reader.CollectSceneComponents(file, post, volumes, selectors, vectors);
-        if (selectors.Count > 0)
-            reader.ApplyLightGroups(sceneLights, files);
-        var stack = post
-            ? reader.ReadStack(sources[0].Owner, sources[0].Fields, volumes, pipelineAsset
-                ?? throw new InvalidDataException("URP camera grading requires the active pipeline from the player's QualitySettings and GraphicsSettings."))
-            : new Scene3DCameraVolumeStack(false, null, []);
-        return (stack, selectors.ToArray(), vectors);
+        throw Missing(transform, "acyclic camera hierarchy");
+    }
+
+    private (bool Overlay, Scene3DCameraGrading? Grading, bool HasData) ReadAdditionalCameraData(GameObject owner, Transform transform)
+    {
+        foreach (var ptr in owner.m_Components)
+        {
+            if (ptr.m_FileID != 0 || !owner.assetsFile.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info) ||
+                info.classID != (int)ClassIDType.MonoBehaviour) continue;
+            var data = ObjectAt<MonoBehaviour>(owner.assetsFile, info.m_PathID);
+            if (data.m_Enabled == 0 || data.m_Script.IsNull ||
+                Script(data) is not { m_Namespace: Universal, m_ClassName: "UniversalAdditionalCameraData" } script) continue;
+            var fields = Fields(data, script);
+            if (fields["m_CameraType"] is not int kind || kind is not (0 or 1)) throw Missing(data, "m_CameraType");
+            if (!Flag(fields, "m_RenderPostProcessing")) return (kind == 1, null, true);
+            var mask = EffectPreviewAssets.Fields(fields, "m_VolumeLayerMask");
+            uint layers = mask["m_Bits"] is uint bits ? bits : mask["m_Mask"] is int signed
+                ? unchecked((uint)signed) : throw Missing(data, "m_VolumeLayerMask");
+            var trigger = Pointer<Transform>(fields["m_VolumeTrigger"], owner.assetsFile);
+            Vec3? fixedTrigger = null;
+            if (!trigger.IsNull)
+            {
+                var anchor = Resolve(owner.assetsFile, trigger);
+                if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
+                    fixedTrigger = World(anchor).Translation;
+            }
+            return (kind == 1, new(layers, fixedTrigger), true);
+        }
+        return default;
     }
 
     private void CollectSceneComponents(SerializedFile file, bool post, List<MonoBehaviour> volumes,
@@ -241,21 +318,8 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         }
     }
 
-    private Scene3DCameraVolumeStack ReadStack(GameObject camera, IDictionary settings, List<MonoBehaviour> components,
-        MonoBehaviour pipelineAsset)
+    private Scene3DColorVolume[] ReadVolumes(uint layers, List<MonoBehaviour> components)
     {
-        var mask = EffectPreviewAssets.Fields(settings, "m_VolumeLayerMask");
-        // Unity serializes the native BitField as m_Bits and the managed LayerMask as m_Mask.
-        uint layers = mask["m_Bits"] is uint bits ? bits : mask["m_Mask"] is int signed
-            ? unchecked((uint)signed) : throw new InvalidDataException("Invalid URP camera volume layer mask.");
-        var trigger = Pointer<Transform>(settings["m_VolumeTrigger"], camera.assetsFile);
-        Vec3? fixedTrigger = null;
-        if (!trigger.IsNull)
-        {
-            var anchor = Resolve(camera.assetsFile, trigger);
-            if (anchor.assetsFile != camera.assetsFile || anchor.m_PathID != TransformOf(camera).m_PathID)
-                fixedTrigger = World(anchor).Translation;
-        }
         var volumes = new List<(float Priority, Scene3DColorVolume Volume)>();
         foreach (var behaviour in components)
         {
@@ -272,13 +336,14 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
             if (weight == 0 || profile.IsNull) continue;
             var volume = ReadProfile(Resolve(file, profile), weight, EffectPreviewAssets.Float(fields, "blendDistance"));
             if (volume == null) continue;
-            if (!Flag(fields, "m_IsGlobal"))
+            // Volume.isGlobal is serialized directly in older SRP packages; newer ones serialize its backing field.
+            if (!Flag(fields, fields.Contains("isGlobal") ? "isGlobal" : "m_IsGlobal"))
                 volume = volume with { Colliders = ReadLocalColliders(owner) };
-            volumes.Add((EffectPreviewAssets.Float(fields, "priority"), volume with { Groups = activation.Groups }));
+            volumes.Add((EffectPreviewAssets.Float(fields, "priority"), volume with { Layer = owner.m_Layer, Groups = activation.Groups }));
         }
 
         // OrderBy is stable. Unity applies volumes of equal priority in registration order.
-        return new(ReadHdrGrading(pipelineAsset), fixedTrigger, volumes.OrderBy(v => v.Priority).Select(v => v.Volume).ToArray());
+        return volumes.OrderBy(v => v.Priority).Select(v => v.Volume).ToArray();
     }
 
     private Scene3DColorVolume? ReadProfile(MonoBehaviour profile, float weight, float blendDistance)

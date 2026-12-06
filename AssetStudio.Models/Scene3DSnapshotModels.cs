@@ -151,18 +151,23 @@ public readonly record struct Scene3DGroupMembership(int Selector, int Group)
 public sealed record Scene3DColorVolume(float Weight, float BlendDistance, Scene3DVolumeCollider[]? Colliders,
     float? PostExposure, float? Contrast, float? Saturation, Scene3DTonemapping? Tonemapping)
 {
+    public int Layer { get; init; }
     public Scene3DGroupMembership[] Groups { get; init; } = [];
 }
 
-public sealed record Scene3DCameraVolumeStack(bool HdrGrading, System.Numerics.Vector3? FixedTriggerUnity,
+public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrading? InspectionGrading,
     IReadOnlyList<Scene3DColorVolume> Volumes)
 {
-    public Scene3DCameraColor Evaluate(System.Numerics.Vector3 cameraPositionUnity, ReadOnlySpan<int> selections = default)
+    public Scene3DCameraColor Evaluate(System.Numerics.Vector3 cameraPositionUnity, ReadOnlySpan<int> selections = default,
+        Scene3DCameraInfo? camera = null)
     {
-        var position = FixedTriggerUnity ?? cameraPositionUnity;
+        var grading = camera == null ? InspectionGrading : camera.Grading;
+        if (grading == null) return default;
+        var position = grading.Value.TriggerUnity ?? cameraPositionUnity;
         var color = new Scene3DCameraColor { HdrGrading = HdrGrading };
         foreach (var volume in Volumes)
         {
+            if ((grading.Value.LayerMask & (1u << volume.Layer)) == 0) continue;
             if (!Scene3DGroupMembership.IsActive(volume.Groups, selections)) continue;
             float weight = volume.Weight;
             if (volume.Colliders is { } colliders)
@@ -194,6 +199,8 @@ public sealed class Scene3DEnvironmentInfo
 {
     // A URP camera with post-processing disabled has an empty stack.
     public bool UsesUniversalPipeline => CameraVolumes != null;
+    public Scene3DCameraInfo[] Cameras { get; init; } = [];
+    public string? OriginalShaderError { get; init; }
     public Scene3DCameraVolumeStack? CameraVolumes { get; init; }
     public Scene3DNearestGroupSelector[] GroupSelectors { get; init; } = [];
     public IReadOnlyDictionary<string, System.Numerics.Vector4> ShaderVectors { get; init; } = new Dictionary<string, System.Numerics.Vector4>();
@@ -201,8 +208,8 @@ public sealed class Scene3DEnvironmentInfo
     public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>
         Array.ConvertAll(GroupSelectors, selector => selector.Select(cameraPositionUnity));
 
-    public Scene3DCameraColor? EvaluateCameraColor(NumericsVector3 cameraPositionUnity) =>
-        CameraVolumes?.Evaluate(cameraPositionUnity, SelectGroups(cameraPositionUnity));
+    public Scene3DCameraColor? EvaluateCameraColor(NumericsVector3 cameraPositionUnity, Scene3DCameraInfo? camera = null) =>
+        CameraVolumes?.Evaluate(cameraPositionUnity, SelectGroups(cameraPositionUnity), camera);
     public bool HasRenderSettings { get; init; }
     public Scene3DAssetRef SkyboxMaterial { get; init; }
     public Scene3DAssetRef SunLight { get; init; }
@@ -378,6 +385,7 @@ public sealed record Scene3DEffectiveLighting(
 {
     public IReadOnlyList<Scene3DLightInfo> AdditionalLights { get; init; } = Array.Empty<Scene3DLightInfo>();
     public Scene3DLightInfo? MainLightInfo { get; init; }
+    public Scene3DCameraInfo? Camera { get; init; }
     public Scene3DEnvironmentInfo? Environment { get; init; }
     public bool UseSceneLights { get; init; }
 }

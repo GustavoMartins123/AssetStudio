@@ -322,7 +322,7 @@ namespace AssetStudio.Avalonia
                             RequestNextFrameRendering();
                         }
                     }
-                    else
+                    else if (SelectedSceneCamera == null)
                     {
                         if (isLeft)
                         {
@@ -391,7 +391,7 @@ namespace AssetStudio.Avalonia
                         activeSceneViewModel.CameraMoveSpeed = sceneFreeCamera.MoveSpeed;
                     }
                 }
-                else
+                else if (SelectedSceneCamera == null)
                 {
                     float factor = delta > 0 ? 0.86f : 1.16f;
                     sceneOrbitDistance = isUnifiedAssetPreviewMode
