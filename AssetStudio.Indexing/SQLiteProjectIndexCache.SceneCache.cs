@@ -117,7 +117,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 10;
+        internal const int Scene3DLayoutCacheFormatVersion = 14;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -927,6 +927,7 @@ namespace AssetStudio.Indexing
                     bw.Write(l.MixedLightingMode);
                     bw.Write(l.OcclusionMaskChannel);
                     bw.Write(l.IsBaked);
+                    WriteGroups(bw, l.Groups);
                 }
 
                 // Environment (optional)
@@ -939,6 +940,8 @@ namespace AssetStudio.Indexing
                 {
                     bw.Write((byte)1);
                     bw.Write(env.HasRenderSettings);
+                    WriteGroupSelectors(bw, env.GroupSelectors);
+                    WriteCameraVolumes(bw, env.CameraVolumes);
                     WriteAssetRef(bw, env.SkyboxMaterial, InternFileName);
                     WriteAssetRef(bw, env.SunLight, InternFileName);
                     bw.Write(env.AmbientMode);
@@ -1336,7 +1339,7 @@ namespace AssetStudio.Indexing
                         BakingOutputLightmapType: bakingOutputLightmapType,
                         MixedLightingMode: mixedLightingMode,
                         OcclusionMaskChannel: occlusionMaskChannel,
-                        IsBaked: isBaked));
+                        IsBaked: isBaked) { Groups = ReadGroups(br) });
                 }
             }
 
@@ -1345,6 +1348,8 @@ namespace AssetStudio.Indexing
             if (hasEnv != 0)
             {
                 bool hasRenderSettings = br.ReadBoolean();
+                var groupSelectors = ReadGroupSelectors(br);
+                var cameraVolumes = ReadCameraVolumes(br);
                 var skyboxMat = ReadAssetRef(br, fileNames);
                 var sunLight = ReadAssetRef(br, fileNames);
                 int ambientMode = br.ReadInt32();
@@ -1381,6 +1386,8 @@ namespace AssetStudio.Indexing
                 environment = new Scene3DEnvironmentInfo
                 {
                     HasRenderSettings = hasRenderSettings,
+                    GroupSelectors = groupSelectors,
+                    CameraVolumes = cameraVolumes,
                     SkyboxMaterial = skyboxMat,
                     SunLight = sunLight,
                     AmbientMode = ambientMode,
@@ -1489,6 +1496,133 @@ namespace AssetStudio.Indexing
             string uniqueId = br.ReadString();
             string sfName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty;
             return new Scene3DAssetRef(sfName, pathId, uniqueId);
+        }
+
+        private static void WriteGroupSelectors(BinaryWriter bw, Scene3DNearestGroupSelector[] selectors)
+        {
+            bw.Write(selectors.Length);
+            foreach (var selector in selectors)
+            {
+                WriteVec3(bw, selector.PlayerPositionUnity);
+                bw.Write(selector.TargetsUnity.Length);
+                foreach (var target in selector.TargetsUnity)
+                {
+                    bw.Write(target.HasValue);
+                    if (target is { } position) WriteVec3(bw, position);
+                }
+            }
+        }
+
+        private static Scene3DNearestGroupSelector[] ReadGroupSelectors(BinaryReader br)
+        {
+            int count = br.ReadInt32();
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 16)
+                throw new InvalidDataException("Invalid scene group selector count.");
+            var selectors = new Scene3DNearestGroupSelector[count];
+            for (int i = 0; i < count; i++)
+            {
+                var player = ReadVec3(br);
+                int groups = br.ReadInt32();
+                if (groups < 0 || groups > br.BaseStream.Length - br.BaseStream.Position)
+                    throw new InvalidDataException("Invalid scene group count.");
+                var targets = new System.Numerics.Vector3?[groups];
+                for (int j = 0; j < groups; j++)
+                    if (br.ReadBoolean()) targets[j] = ReadVec3(br);
+                selectors[i] = new(player, targets);
+            }
+            return selectors;
+        }
+
+        private static void WriteGroups(BinaryWriter bw, Scene3DGroupMembership[] groups)
+        {
+            bw.Write(groups.Length);
+            foreach (var group in groups)
+            {
+                bw.Write(group.Selector);
+                bw.Write(group.Group);
+            }
+        }
+
+        private static Scene3DGroupMembership[] ReadGroups(BinaryReader br)
+        {
+            int count = br.ReadInt32();
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 8)
+                throw new InvalidDataException("Invalid scene group membership count.");
+            if (count == 0) return [];
+            var groups = new Scene3DGroupMembership[count];
+            for (int i = 0; i < groups.Length; i++)
+                groups[i] = new(br.ReadInt32(), br.ReadInt32());
+            return groups;
+        }
+
+        private static void WriteCameraVolumes(BinaryWriter bw, Scene3DCameraVolumeStack? stack)
+        {
+            bw.Write(stack != null);
+            if (stack == null) return;
+            bw.Write(stack.HdrGrading);
+            bw.Write(stack.FixedTriggerUnity.HasValue);
+            if (stack.FixedTriggerUnity is { } trigger) WriteVec3(bw, trigger);
+            bw.Write(stack.Volumes.Count);
+            foreach (var volume in stack.Volumes)
+            {
+                WriteGroups(bw, volume.Groups);
+                bw.Write(volume.Weight);
+                bw.Write(volume.BlendDistance);
+                WriteOverride(volume.PostExposure);
+                WriteOverride(volume.Contrast);
+                WriteOverride(volume.Saturation);
+                bw.Write(volume.Tonemapping is { } mode ? (int)mode : -1);
+                bw.Write(volume.Colliders?.Length ?? -1);
+                if (volume.Colliders == null) continue;
+                foreach (var collider in volume.Colliders)
+                {
+                    WriteVec3(bw, collider.Center);
+                    var q = collider.Rotation;
+                    WriteVec4(bw, new(q.X, q.Y, q.Z, q.W));
+                    WriteVec3(bw, collider.Extents);
+                    bw.Write(collider.Radius);
+                }
+            }
+
+            void WriteOverride(float? value)
+            {
+                bw.Write(value.HasValue);
+                if (value is { } v) bw.Write(v);
+            }
+        }
+
+        private static Scene3DCameraVolumeStack? ReadCameraVolumes(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            bool hdr = br.ReadBoolean();
+            System.Numerics.Vector3? trigger = br.ReadBoolean() ? ReadVec3(br) : null;
+            int count = br.ReadInt32();
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 23)
+                throw new InvalidDataException("Invalid scene volume count.");
+            var volumes = new Scene3DColorVolume[count];
+            for (int i = 0; i < count; i++)
+            {
+                var groups = ReadGroups(br);
+                float weight = br.ReadSingle(), blendDistance = br.ReadSingle();
+                float? exposure = ReadOverride(), contrast = ReadOverride(), saturation = ReadOverride();
+                int mode = br.ReadInt32();
+                int n = br.ReadInt32();
+                if (mode < -1 || mode > (int)Scene3DTonemapping.Aces ||
+                    n < -1 || n > (br.BaseStream.Length - br.BaseStream.Position) / 44)
+                    throw new InvalidDataException("Invalid scene color volume.");
+                var colliders = n >= 0 ? new Scene3DVolumeCollider[n] : null;
+                for (int j = 0; j < n; j++)
+                {
+                    var center = ReadVec3(br);
+                    var q = ReadVec4(br);
+                    colliders![j] = new(center, new(q.X, q.Y, q.Z, q.W), ReadVec3(br), br.ReadSingle());
+                }
+                volumes[i] = new(weight, blendDistance, colliders, exposure, contrast, saturation,
+                    mode < 0 ? null : (Scene3DTonemapping)mode) { Groups = groups };
+            }
+            return new(hdr, trigger, volumes);
+
+            float? ReadOverride() => br.ReadBoolean() ? br.ReadSingle() : null;
         }
 
         private static void WriteVec3(BinaryWriter bw, System.Numerics.Vector3 v)

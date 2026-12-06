@@ -14,7 +14,11 @@ internal sealed record PreparedScene3DShaderMaterial(
     bool IsAnimated,
     bool RequiresFullMeshAttributes = false);
 
-internal sealed record PreparedScene3DShaderMesh(ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices);
+internal sealed record PreparedScene3DShaderMesh(ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices)
+{
+    public bool HasFullVertexData { get; init; } = true;
+    public Scene3DOccluderMesh? Occluder { get; init; }
+}
 
 /// <summary>
 /// Thread-safe, session-scoped read-only asset loader for Scene 3D real shaders with a bounded
@@ -216,6 +220,9 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         ArgumentNullException.ThrowIfNull(item);
         ArgumentNullException.ThrowIfNull(cache);
         cancellationToken.ThrowIfCancellationRequested();
+
+        if (snapshot.Environment?.UsesUniversalPipeline == true)
+            options = (options ?? Scene3DShaderPrepareOptions.Default) with { UseUniversalPipeline = true };
 
         if (_disposed)
         {
@@ -707,11 +714,10 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     {
         try
         {
-            var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+            prepared = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
                 mesh,
                 firstSubMesh,
                 subMeshCount);
-            prepared = new PreparedScene3DShaderMesh(vertices, indices);
             return true;
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or ObjectDisposedException)
@@ -731,29 +737,27 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return fromSource;
         }
 
-        return ConvertInterleavedToVertices(payload.InterleavedPosNormUv, payload.Indices, payload.Uv1);
+        return ConvertInterleavedToVertices(payload.InterleavedPosNormUv, payload.Indices, payload.Uv1) with { Occluder = payload.OccluderMesh };
     }
 
     public static PreparedScene3DShaderMesh BuildAnimatedMeshVertices(Scene3DAnimatedMeshFrame frame)
     {
         if (frame.SourceMesh != null && frame.UnityPositions != null)
         {
-            var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+            return D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
                 frame.SourceMesh,
                 frame.FirstSubMesh,
                 frame.SubMeshCount,
                 frame.UnityPositions,
                 frame.UnityNormals);
-            return new PreparedScene3DShaderMesh(vertices, indices);
         }
 
         if (frame.SourceMesh != null && (frame.Vertices == null || frame.Vertices.Length == 0))
         {
-            var (vertices, indices) = D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
+            return D3D11ShaderPreviewRenderer.BuildSceneMeshVertices(
                 frame.SourceMesh,
                 frame.FirstSubMesh,
                 frame.SubMeshCount);
-            return new PreparedScene3DShaderMesh(vertices, indices);
         }
 
         return ConvertInterleavedToVertices(frame.Vertices!, frame.Indices);
@@ -872,7 +876,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 BlendWeights: NumericsVector4.UnitX);
         }
 
-        return new PreparedScene3DShaderMesh(vertices, indices);
+        return new PreparedScene3DShaderMesh(vertices, indices) { HasFullVertexData = false };
     }
 
     private PreparedScene3DShaderMaterial? TryPrepareMaterialByRef(
@@ -1533,7 +1537,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             LogWarningOnce(
                 prepared.ShaderName,
                 reason,
-                $"Real shader view: '{prepared.ShaderName}' on '{material.m_Name}' stays approximate because {reason}.");
+                $"Cannot render shader '{prepared.ShaderName}' on '{material.m_Name}': {reason}.");
             return null;
         }
 

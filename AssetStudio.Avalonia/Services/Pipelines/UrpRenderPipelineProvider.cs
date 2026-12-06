@@ -138,6 +138,14 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             CanHandle(reader, sub) &&
             sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11));
 
+    internal ShaderPreviewSubShader? SelectSceneSubShader(ShaderPreviewReader reader) =>
+        reader.SubShaders.FirstOrDefault(sub =>
+        {
+            if (sub.Tags.TryGetValue("RenderPipeline", out var tag) && !string.IsNullOrWhiteSpace(tag))
+                return CanHandle(reader, sub) && sub.Passes.Any(p => p.HasDirect3D11 || p.Type == PassType.Use);
+            return sub.Passes.Any(p => p.Type == PassType.Use || IsColorPass(reader, p, sub.Passes, BuiltInLightingPass.None, 1));
+        });
+
     public bool IsColorPass(
         ShaderPreviewReader reader,
         ShaderPreviewPassDefinition pass,
@@ -203,7 +211,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return ReferenceEquals(firstDecal, pass);
         }
 
-        return false;
+        // Unity draws a pass without a LightMode tag as SRPDefaultUnlit.
+        return string.IsNullOrEmpty(pass.LightMode);
     }
 
     public void ConfigureInitialValues(
@@ -369,7 +378,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             {
                 continue;
             }
-            if (reader.GetKeywords(pass).Contains(keyword, StringComparer.Ordinal))
+            if (reader.GetDeclaredKeywords(pass).Contains(keyword))
             {
                 return true;
             }

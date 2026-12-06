@@ -17,6 +17,39 @@ namespace AssetStudio.Tests
         private static readonly byte[] TypeHashCustom = Enumerable.Range(0x81, 16).Select(i => (byte)i).ToArray();
 
         [Fact]
+        public void GetExactTypeTree_RequiresTheSerializedLayoutForStrippedTypes()
+        {
+            var store = new TypeTreeStore();
+            var tree = BuildHeroMonoBehaviourTypeTree();
+            store.AddExternalSchemas([new ExternalTypeTreeEntry(114, tree, typeHash: TypeHashCustom)]);
+            var type = new SerializedType
+            {
+                classID = 114,
+                m_Type = BuildMarkerTypeTree("VersionMatchedSchema"),
+                m_OldTypeHash = TypeHashCustom
+            };
+
+            Assert.Same(tree, store.GetExactTypeTree(type));
+            type.m_OldTypeHash = ScriptHashBeta;
+            Assert.Null(store.GetExactTypeTree(type));
+            type.m_TypeTreeHash = TypeHashCustom;
+            Assert.Same(tree, store.GetExactTypeTree(type));
+            type.classID = 49;
+            Assert.Null(store.GetExactTypeTree(type));
+            type.HasEmbeddedTypeTree = true;
+            Assert.Same(type.m_Type, store.GetExactTypeTree(type));
+
+            var native = new SerializedType { classID = (int)ClassIDType.BoxCollider, m_OldTypeHash = ScriptHashBeta };
+            var nativeTree = BuildMarkerTypeTree("BoxCollider");
+            store.AddExternalSchemas([new ExternalTypeTreeEntry(native.classID, nativeTree,
+                unityVersion: UnityVersionKey.Parse("2022.3.1f1"), isFromTpk: true)]);
+            Assert.Same(nativeTree, store.GetExactTypeTree(native, [2022, 3, 1, 1]));
+            Assert.Null(store.GetExactTypeTree(native, [2022, 3, 2, 1]));
+            native.m_TypeTreeHash = ScriptHashBeta;
+            Assert.Null(store.GetExactTypeTree(native, [2022, 3, 1, 1]));
+        }
+
+        [Fact]
         public void JsonSchema_WriteAndLoad_RoundtripsNodesAndMetadata()
         {
             var textTree = BuildTextAssetTypeTree();

@@ -666,7 +666,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         return indices;
     }
 
-    internal static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildSceneMeshVertices(
+    internal static PreparedScene3DShaderMesh BuildSceneMeshVertices(
         Mesh mesh,
         int firstSubMesh = 0,
         int subMeshCount = 0,
@@ -817,7 +817,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SynthesizeUvSpaceTangents(vertices, indices, validAuthoredTangents);
         }
 
-        return (vertices, indices);
+        return new PreparedScene3DShaderMesh(vertices, indices) { Occluder = payload.OccluderMesh };
     }
 
     internal static void SynthesizeUvSpaceTangents(
@@ -2548,13 +2548,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DrawUnifiedList(_target, _transparentScratch, frameCtx, rendered, unifiedTransparentPass: true, token);
                 }
 
-                // 8. GPU ACES Filmic Tonemap + Linear-to-sRGB into shared BGRA8 ping-pong or RGBA8 present target
+                // Resolve the camera color after transparents into the shared or readback present target.
                 byte[] presentPixels = ExecuteGpuAcesTonemapAndPresent(
                     _target,
                     width,
                     height,
                     frameId,
                     options,
+                    sceneLighting?.Environment?.EvaluateCameraColor(eye),
                     out nint sharedHandle,
                     out int presentSlotIndex);
 

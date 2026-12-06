@@ -1,0 +1,105 @@
+using System;
+using System.Collections;
+using System.IO;
+using System.Linq;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal static class UrpPipelineSettings
+{
+    // A null PPtr is Unity's built-in pipeline. A missing schema cannot identify a pipeline.
+    internal static PPtr<MonoBehaviour>? ReadActivePipeline(SerializedFile file, TypeTreeStore typeTrees)
+    {
+        if (!file.m_Objects.Any(i => i.classID == (int)ClassIDType.QualitySettings))
+            return ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees);
+        var quality = ReadSettings(file, ClassIDType.QualitySettings, typeTrees);
+        // A null quality override selects GraphicsSettings.defaultRenderPipeline in Unity.
+        return quality is { IsNull: true } ? ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees) : quality;
+    }
+
+    private static PPtr<MonoBehaviour>? ReadSettings(SerializedFile file, ClassIDType kind, TypeTreeStore typeTrees)
+    {
+        var info = file.m_Objects.SingleOrDefault(i => i.classID == (int)kind);
+        if (info == null) return null;
+        using var stream = file.reader.Clone();
+        var reader = new ObjectReader(stream, file, info);
+        reader.Reset();
+        if (typeTrees.GetExactTypeTree(info.serializedType, reader.version, reader.buildType) is { m_Nodes.Count: > 0 } tree)
+        {
+            var fields = TypeTreeHelper.ReadType(tree, reader);
+            if (reader.Position != reader.byteStart + reader.byteSize)
+                throw new InvalidDataException($"The {kind} schema does not match the object in '{file.fileName}'.");
+            if (kind == ClassIDType.GraphicsSettings)
+                return PipelineField(fields, "m_CustomRenderPipeline");
+            if (fields["m_CurrentQuality"] is int index && fields["m_QualitySettings"] is IList levels &&
+                (uint)index < (uint)levels.Count && levels[index] is IDictionary level)
+                return PipelineField(level, "customRenderPipeline");
+            throw new InvalidDataException("Invalid current quality level in the player settings.");
+        }
+
+        // Release type hashes identify these stripped native layouts, including alignment.
+        // Reject other layouts before seeking to any field.
+        string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
+        if (kind == ClassIDType.QualitySettings && hash == "278DC3B90DDE2A3E54E7477B461107AA")
+        {
+            int selected = reader.ReadInt32();
+            int count = reader.ReadInt32();
+            if ((uint)selected >= (uint)count || count < 0)
+                throw new InvalidDataException("Invalid current quality level in the player settings.");
+            for (int i = 0; i <= selected; i++)
+            {
+                SkipArray(1); // name
+                reader.AlignStream();
+                Skip(14 * sizeof(int)); // pixelLightCount through globalTextureMipmapLimit
+                SkipArray(2 * sizeof(int)); // textureMipmapLimitSettings
+                Skip(2 * sizeof(int) + 5); // anisotropicTextures through useLegacyDetailDistribution
+                reader.AlignStream();
+                Skip(4 * sizeof(int) + 3); // vSyncCount through streamingMipmapsAddAllCameras
+                reader.AlignStream();
+                Skip(7 * sizeof(int) + 1); // streamingMipmapsMemoryBudget through asyncUploadPersistentBuffer
+                reader.AlignStream();
+                Skip(sizeof(float)); // resolutionScalingFixedDPIFactor
+                if (i == selected)
+                    return ReadPointer();
+                Skip(12 + 9 * sizeof(int)); // customRenderPipeline and terrain fields
+            }
+        }
+        if (kind == ClassIDType.GraphicsSettings && hash == "3B625F7E2F02835439539045922904A4")
+        {
+            Skip(7 * 16 + sizeof(int)); // built-in shader settings and m_VideoShadersIncludeMode
+            SkipArray(12); // m_AlwaysIncludedShaders
+            SkipArray(12); // m_PreloadedShaders
+            Skip(sizeof(int) + 12); // preloading time limit and default sprite material
+            return ReadPointer();
+        }
+        return null;
+
+        PPtr<MonoBehaviour> PipelineField(IDictionary fields, string name) =>
+            fields.Contains(name) ? UrpCameraColorReader.Pointer<MonoBehaviour>(fields[name], file) : new(0, 0, file);
+
+        PPtr<MonoBehaviour> ReadPointer()
+        {
+            Require(12);
+            return new PPtr<MonoBehaviour>(reader);
+        }
+
+        void SkipArray(int stride)
+        {
+            Require(sizeof(int));
+            int length = reader.ReadInt32();
+            Skip((long)length * stride);
+        }
+
+        void Skip(long bytes)
+        {
+            Require(bytes);
+            reader.Position += bytes;
+        }
+
+        void Require(long bytes)
+        {
+            if (bytes < 0 || bytes > reader.byteStart + reader.byteSize - reader.Position)
+                throw new InvalidDataException($"Invalid {kind} layout in '{file.fileName}'.");
+        }
+    }
+}

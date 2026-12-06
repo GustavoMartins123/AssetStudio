@@ -373,6 +373,7 @@ namespace AssetStudio
                 {
                     ReadTypeTree(type.m_Type);
                 }
+                type.HasEmbeddedTypeTree = type.m_Type?.m_Nodes.Count > 0;
                 if (header.m_Version >= SerializedFileFormatVersion.StoresTypeDependencies)
                 {
                     if (isRefType)

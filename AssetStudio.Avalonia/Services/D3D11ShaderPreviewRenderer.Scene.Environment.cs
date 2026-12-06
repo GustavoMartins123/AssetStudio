@@ -310,42 +310,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _lightmaps.Clear();
-            if (lightmaps is null or { Count: 0 })
-            {
-                return;
-            }
+            if (lightmaps == null) return;
+            foreach (var entry in lightmaps) AddLightmap(entry);
+        }
 
+        public void AddLightmap(Scene3DLightmapGpuEntry entry)
+        {
+            if (entry == null || entry.Index < 0 || entry.ColorLightmap == null) return;
             using (_device.EnterContextScope())
             {
-                for (int i = 0; i < lightmaps.Count; i++)
-                {
-                    var entry = lightmaps[i];
-                    if (entry == null || entry.Index < 0 || entry.ColorLightmap == null)
-                    {
-                        continue;
-                    }
+                var colorGpu = GetOrUploadSharedTexture(entry.ColorLightmap, $"unity_Lightmap_{entry.Index}");
+                var dirGpu = entry.DirLightmap != null
+                    ? GetOrUploadSharedTexture(entry.DirLightmap, $"unity_LightmapInd_{entry.Index}") : default;
+                var maskGpu = entry.ShadowMask != null
+                    ? GetOrUploadSharedTexture(entry.ShadowMask, $"unity_ShadowMask_{entry.Index}") : default;
 
-                    var colorGpu = GetOrUploadSharedTexture(entry.ColorLightmap, $"unity_Lightmap_{entry.Index}");
-                    var dirGpu = entry.DirLightmap != null
-                        ? GetOrUploadSharedTexture(entry.DirLightmap, $"unity_LightmapInd_{entry.Index}")
-                        : default;
-                    var maskGpu = entry.ShadowMask != null
-                        ? GetOrUploadSharedTexture(entry.ShadowMask, $"unity_ShadowMask_{entry.Index}")
-                        : default;
-
-                    var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: true);
-                    var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: false);
-                    float fallbackScale = UrpRenderPipelineProvider.IsHdrTextureFormat(entry.ColorFormat) ? 1f : 2f;
-
-                    _lightmaps[entry.Index] = new CompiledLightmap(
-                        entry.Index,
-                        colorGpu,
-                        dirGpu,
-                        maskGpu,
-                        hdrLinear,
-                        hdrGamma,
-                        fallbackScale);
-                }
+                var hdrLinear = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: true);
+                var hdrGamma = UrpRenderPipelineProvider.ComputeLightmapHdrParams(entry.ColorFormat, linearColorSpace: false);
+                float fallbackScale = UrpRenderPipelineProvider.IsHdrTextureFormat(entry.ColorFormat) ? 1f : 2f;
+                _lightmaps[entry.Index] = new CompiledLightmap(entry.Index, colorGpu, dirGpu, maskGpu, hdrLinear, hdrGamma, fallbackScale);
             }
         }
 

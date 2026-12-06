@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
@@ -11,6 +13,10 @@ namespace AssetStudio.Avalonia.Services;
 
 internal static partial class ShaderPreviewService
 {
+    // Only keyword selection is shared. Render state and compatibility depend on each material.
+    private static readonly ConditionalWeakTable<ShaderPreviewReader,
+        ConditionalWeakTable<ShaderPreviewPassDefinition, ConcurrentDictionary<(string, string?), HashSet<string>>>> UniversalFirstChoices = new();
+
     internal const string CameraOpaqueTexture = "_CameraOpaqueTexture";
     internal const string CameraColorTexture = "_CameraColorTexture";
     internal const string CameraDepthTexture = "_CameraDepthTexture";
@@ -233,51 +239,37 @@ internal static partial class ShaderPreviewService
         IReadOnlySet<string>? allowedRuntimeKeywords = null,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
     {
-        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords, allowedRuntimeKeywords);
+        var choices = UniversalFirstChoices.GetOrCreateValue(reader).GetOrCreateValue(pass);
+        var key = (string.Join('\0', materialKeywords.Order(StringComparer.Ordinal)),
+            allowedRuntimeKeywords == null ? null : string.Join('\0', allowedRuntimeKeywords.Order(StringComparer.Ordinal)));
+        choices.TryGetValue(key, out var first);
         Exception? lastError = null;
-        LegacyShaderPreviewPass? firstCompiledFallback = null;
-        foreach (var enabled in candidates)
+        if (first != null && TryPrepare(first) is { } cached)
+            return cached;
+
+        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords, allowedRuntimeKeywords);
+        if (first == null && candidates.Count > 0 && choices.Count < 64)
+            choices.TryAdd(key, candidates[0]);
+        for (int i = first == null ? 0 : 1; i < candidates.Count; i++)
+            if (TryPrepare(candidates[i]) is { } prepared)
+                return prepared;
+
+        throw new NotSupportedException($"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.", lastError);
+
+        LegacyShaderPreviewPass? TryPrepare(IReadOnlySet<string> enabled)
         {
             try
             {
                 var prepared = reader.PreparePass(subShader, pass, enabled, values);
                 if (isPassCompatible == null || isPassCompatible(prepared))
-                {
                     return prepared;
-                }
-                firstCompiledFallback ??= prepared;
             }
             catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
             {
                 lastError = ex;
             }
+            return null;
         }
-
-        try
-        {
-            var relaxed = RenderPipelineKeywordMatcher.PreparePassBestMatch(
-                reader, subShader, pass, materialKeywords, values, allowRelaxed: true, allowedRuntimeKeywords, isPassCompatible);
-            if (isPassCompatible == null || isPassCompatible(relaxed))
-            {
-                return relaxed;
-            }
-            firstCompiledFallback ??= relaxed;
-        }
-        catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
-        {
-            lastError ??= ex;
-        }
-
-        if (firstCompiledFallback != null)
-        {
-            return firstCompiledFallback;
-        }
-
-        throw new NotSupportedException(
-            lastError != null
-                ? $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant. {lastError.Message}"
-                : $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.",
-            lastError);
     }
 
     internal static IReadOnlySet<string> ChooseUniversalKeywords(
@@ -344,19 +336,17 @@ internal static partial class ShaderPreviewService
         var pairs = new List<(int Score, int Count, HashSet<string> Enabled)>();
         var seen = new HashSet<HashSet<string>>(setComparer);
 
-        // Match each ranked pixel variant against top compatible ranked vertex variants so multi-candidate retry
-        // can fall back cleanly if the best-scoring vertex variant fails compilation or scene compatibility.
+        // Stages can be paired only if they enable exactly the same shared keywords.
+        // Bucket the vertex stages once instead of scanning all of them for every pixel variant.
         const int maxVertexMatchesPerPixel = 4;
+        string SharedKey(HashSet<string> keywords) =>
+            string.Join('\0', keywords.Where(sharedKnown.Contains).Order(StringComparer.Ordinal));
+        var verticesBySharedKeywords = scoredVertex.ToLookup(v => SharedKey(v.Set), StringComparer.Ordinal);
         foreach (var p in scoredPixel)
         {
             int matchedVertexCount = 0;
-            foreach (var v in scoredVertex)
+            foreach (var v in verticesBySharedKeywords[SharedKey(p.Set)])
             {
-                if (!AreSharedKeywordsEqual(v.Set, p.Set, sharedKnown))
-                {
-                    continue;
-                }
-
                 var enabled = new HashSet<string>(p.Set, StringComparer.Ordinal);
                 enabled.UnionWith(v.Set);
                 if (seen.Add(enabled))
@@ -383,18 +373,6 @@ internal static partial class ShaderPreviewService
             result.Add(pairs[i].Enabled);
         }
         return result;
-    }
-
-    private static bool AreSharedKeywordsEqual(HashSet<string> vertex, HashSet<string> pixel, HashSet<string> shared)
-    {
-        foreach (string kw in shared)
-        {
-            if (vertex.Contains(kw) != pixel.Contains(kw))
-            {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static bool IsDisfavoredUniversalKeyword(string keyword) =>

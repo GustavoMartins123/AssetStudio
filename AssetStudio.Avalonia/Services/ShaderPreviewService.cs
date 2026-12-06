@@ -29,6 +29,7 @@ public sealed record Scene3DShaderPrepareOptions(
     int FogMode = 0)
 {
     public static Scene3DShaderPrepareOptions Default { get; } = new();
+    public bool UseUniversalPipeline { get; init; }
 }
 
 internal abstract record ShaderPreviewOperation;
@@ -383,20 +384,27 @@ internal static partial class ShaderPreviewService
         var registry = pipelineRegistry ?? RenderPipelineRegistry.Default;
         IRenderPipelineProvider pipelineProvider;
         ShaderPreviewSubShader subShader;
-        if (ReferenceEquals(registry, RenderPipelineRegistry.Default) &&
-            RenderPipelineDetector.Detect(reader) == RenderPipelineKind.Urp &&
-            UrpRenderPipelineProvider.Instance.SelectSubShader(reader, shadowFilter) is { } urpSubShader)
+        if (sceneOptions?.UseUniversalPipeline == true)
+        {
+            pipelineProvider = UrpRenderPipelineProvider.Instance;
+            subShader = UrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader)
+                ?? throw new NotSupportedException($"'{reader.Name}' has no executable Universal Render Pipeline SubShader.");
+        }
+        else if (ReferenceEquals(registry, RenderPipelineRegistry.Default) &&
+            RenderPipelineDetector.Detect(reader) == RenderPipelineKind.Urp)
         {
             // Respect Unity SubShader priority order: when the first executable SubShader is URP,
             // do not let BuiltInRenderPipelineProvider skip past it to a fallback Built-in SubShader.
             pipelineProvider = UrpRenderPipelineProvider.Instance;
-            subShader = urpSubShader;
+            subShader = pipelineProvider.SelectSubShader(reader, shadowFilter)
+                ?? throw new NotSupportedException($"'{reader.Name}' has no executable Universal Render Pipeline SubShader.");
         }
         else
         {
             pipelineProvider = registry.Resolve(reader, shadowFilter, out subShader);
         }
-        var detectedPipelineKind = RenderPipelineDetector.Detect(subShader, reader.Name);
+        var detectedPipelineKind = sceneOptions?.UseUniversalPipeline == true
+            ? RenderPipelineKind.Urp : RenderPipelineDetector.Detect(subShader, reader.Name);
         bool isBuiltInPipeline = pipelineProvider.Kind == RenderPipelineKind.BuiltIn;
         bool linearColorSpace = forceLinearSkybox || detectedPipelineKind != RenderPipelineKind.BuiltIn;
         if (linearColorSpace)
@@ -487,7 +495,7 @@ internal static partial class ShaderPreviewService
             enabled.Add("UNITY_HDR_ON");
         }
         var known = new HashSet<string>(passes.Where(item => item.Pass.Type == PassType.Normal && item.Pass.HasDirect3D11)
-            .SelectMany(item => WithReaderLock(item.Reader, () => item.Reader.GetKeywords(item.Pass).ToArray())), StringComparer.Ordinal);
+            .SelectMany(item => WithReaderLock(item.Reader, () => item.Reader.GetDeclaredKeywords(item.Pass))), StringComparer.Ordinal);
         // Unity's keyword list belongs to the material. A program observes only the keywords its shader declares.
         string[] unusedKeywords = materialKeywords.Except(known, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         string[] missingKeywords = unusedKeywords.Where(reader.PropertyKeywords.Contains).ToArray();
@@ -1114,6 +1122,9 @@ internal static partial class ShaderPreviewService
             primaryAllowed = sceneAllowed;
         }
 
+        if (pipelineProvider.Kind == RenderPipelineKind.Urp)
+            return PrepareSingleColorPass(owner, ownerSub, definition, pipelineProvider, primaryKeywords, values, primaryAllowed, isPassCompatible);
+
         LegacyShaderPreviewPass? firstCompiled = null;
         Exception? firstError = null;
         try
@@ -1257,7 +1268,7 @@ internal static partial class ShaderPreviewService
         IReadOnlyDictionary<string, NumericsVector4> values,
         Scene3DShaderPrepareOptions options)
     {
-        var passDeclared = new HashSet<string>(reader.GetKeywords(pass), StringComparer.Ordinal);
+        var passDeclared = reader.GetDeclaredKeywords(pass);
         var keywords = new HashSet<string>(baseKeywords, StringComparer.Ordinal);
         var allowed = new HashSet<string>(StringComparer.Ordinal);
 

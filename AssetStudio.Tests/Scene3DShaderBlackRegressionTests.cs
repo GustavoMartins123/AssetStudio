@@ -274,6 +274,13 @@ public sealed class Scene3DShaderBlackRegressionTests(ITestOutputHelper output)
         Assert.DoesNotContain("_LIGHT_LAYERS", draw.Pass.Keywords);
         Assert.DoesNotContain("_MAIN_LIGHT_SHADOWS_CASCADE", draw.Pass.Keywords);
         Assert.DoesNotContain("_EMISSION", draw.Pass.Keywords);
+
+        var hybrid = new SyntheticShaderPreviewReader("Hybrid", [builtInSubShader, urpSubShader]);
+        var options = new Scene3DShaderPrepareOptions { UseUniversalPipeline = true };
+        var activeUrp = ShaderPreviewService.PrepareFromReader(hybrid, material, sceneCameraTextures: true, sceneOptions: options);
+        Assert.Equal("UniversalForward", Assert.Single(activeUrp.Operations.OfType<ShaderPreviewDraw>()).Pass.LightMode);
+        Assert.Throws<NotSupportedException>(() => ShaderPreviewService.PrepareFromReader(
+            new SyntheticShaderPreviewReader("Built-in only", [builtInSubShader]), material, sceneOptions: options));
     }
 
     [Fact]

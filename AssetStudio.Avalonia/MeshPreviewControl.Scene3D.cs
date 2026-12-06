@@ -633,7 +633,6 @@ void main()
 
         public event Action<Scene3DPickHit?>? Scene3DObjectPicked;
         internal event Action<Scene3DPreviewSnapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>>? Scene3DMeshBatchReceived;
-        internal event Action<Scene3DPreviewSnapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? Scene3DTextureBatchReceived;
         internal event Action<Scene3DPreviewSnapshot, bool, bool>? Scene3DGlFallbackSyncRequested;
 
         private volatile bool scene3DGlMeshesDeferred;
@@ -680,7 +679,7 @@ void main()
             !forceGlUpload
             && isScene3DMode
             && !isUnifiedAssetPreviewMode
-            && activeSceneViewModel?.IsShaderViewEnabled == true
+            && activeSceneViewModel?.NeedsRealSceneShaders == true
             && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode());
 
         internal void RequestDeferredGlFallbackSyncIfNeeded()
@@ -719,6 +718,33 @@ void main()
             }
 
             Scene3DGlFallbackSyncRequested?.Invoke(snapshot, needMeshes, needTextures);
+        }
+
+        internal (bool Meshes, bool Textures) DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes)
+        {
+            lock (scene3DUploadLock)
+            {
+                if (!ReferenceEquals(activeSceneSnapshot, snapshot) || !ShouldDeferOpenGlStreamingUploads())
+                    return default;
+                bool meshes = streamMeshes && snapshot.UniqueMeshCount > 0 && snapshot.Environment?.UsesUniversalPipeline == true;
+                bool textures = snapshot.UniqueTextureCount > 0;
+                scene3DGlMeshesDeferred |= meshes;
+                scene3DGlTexturesDeferred |= textures;
+                return (meshes, textures);
+            }
+        }
+
+        internal void SetSceneShaderOccluder(Scene3DPreviewSnapshot snapshot, int meshIndex, Scene3DOccluderMesh occluder)
+        {
+            lock (scene3DUploadLock)
+            {
+                if (!ReferenceEquals(activeSceneSnapshot, snapshot) || (uint)meshIndex >= (uint)snapshot.UniqueMeshCount)
+                    return;
+                var occluders = EnsureOccluderArrayCapacityLocked(scene3DLoadCounter, snapshot.UniqueMeshCount);
+                occluders[meshIndex] = occluder;
+                System.Threading.Interlocked.Increment(ref sceneOccluderMeshVersion);
+                InvalidateSceneOcclusionCuller();
+            }
         }
 
         internal void NotifyDeferredGlFallbackSyncCompleted(
@@ -1830,11 +1856,6 @@ void main()
                 }
             }
 
-            if (isScene3DMode && !forceGlUpload)
-            {
-                Scene3DTextureBatchReceived?.Invoke(expectedSnapshot, batch);
-            }
-
             if (!deferGlUpload)
             {
                 Dispatcher.UIThread.Post(() =>
@@ -1892,9 +1913,9 @@ void main()
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
                 activeSceneSnapshot?.SceneLights,
                 _scene3DUseSceneLights,
-                activeSceneSnapshot?.Environment);
+                activeSceneSnapshot?.Environment, sceneFreeCamera.Position);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
-            if (!activeSceneViewModel.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
+            if (!activeSceneViewModel.NeedsRealSceneShaders || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
             {
                 RequestDeferredGlFallbackSyncIfNeeded();
             }
@@ -2616,9 +2637,6 @@ void main()
                 return;
             }
 
-            EnsureScene3DPbrShaderReady();
-            bool usePbrShader = pgmScenePbrInstancedID != 0;
-            int activeProgram = usePbrShader ? pgmScenePbrInstancedID : pgmSceneInstancedID;
             if (snapshot == null || (!isUnifiedSingle && vm == null))
             {
                 return;
@@ -2646,6 +2664,7 @@ void main()
                 : null;
             Scene3DShaderFrame? sceneShaderFrame = null;
             bool unifiedPresented = false;
+            bool waitingForShaderFrame = false;
             if (!isUnifiedSingle)
             {
                 var activeDisplayMode = ResolveCurrentScene3DDisplayMode();
@@ -2654,6 +2673,7 @@ void main()
                 if (IsSceneShaderCompositeAllowed(activeDisplayMode))
                 {
                     sceneShaderFrame = CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane, out unifiedPresented);
+                    waitingForShaderFrame = vm!.NeedsRealSceneShaders && !unifiedPresented;
                 }
                 else
                 {
@@ -2663,13 +2683,18 @@ void main()
                     TryReleasePendingSceneShaderTextures();
                 }
 
-                if ((!vm!.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(activeDisplayMode))
+                if ((!vm!.NeedsRealSceneShaders || !IsSceneShaderCompositeAllowed(activeDisplayMode))
                     && (scene3DGlMeshesDeferred || scene3DGlTexturesDeferred))
                 {
                     Dispatcher.UIThread.Post(RequestDeferredGlFallbackSyncIfNeeded, DispatcherPriority.Background);
                 }
             }
 
+            bool inspectionShading = !waitingForShaderFrame && !unifiedPresented;
+            if (inspectionShading)
+                EnsureScene3DPbrShaderReady();
+            bool usePbrShader = inspectionShading && pgmScenePbrInstancedID != 0;
+            int activeProgram = usePbrShader ? pgmScenePbrInstancedID : pgmSceneInstancedID;
             bool hasGlDrawResources = gpuMeshes != null && activeProgram != 0 && sceneInstanceVbo != 0;
             if (!unifiedPresented && !hasGlDrawResources)
             {
@@ -2712,6 +2737,8 @@ void main()
             {
                 var item = items[i];
                 int meshIdx = item.MeshIndex;
+                if (waitingForShaderFrame && !item.IsCollider)
+                    continue;
                 bool hasGlMesh = gpuMeshes != null && (uint)meshIdx < (uint)meshCount && gpuMeshes[meshIdx] != null;
                 if (!hasGlMesh && !(unifiedPresented && !item.IsCollider))
                 {
@@ -3084,7 +3111,7 @@ void main()
                 : _scene3DDisplayMode;
             if (usePbrShader)
             {
-                var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, _scene3DUseSceneLights, snapshot.Environment);
+                var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, _scene3DUseSceneLights, snapshot.Environment, activeCamPos);
                 GL.UniformMatrix4(uniformViewMatrixScenePbr, false, ref glView);
                 GL.UniformMatrix4(uniformProjMatrixScenePbr, false, ref glProj);
                 if (uniformScenePbrCameraPos >= 0)

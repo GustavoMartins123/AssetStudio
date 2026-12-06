@@ -815,7 +815,8 @@ public static class Scene3DSceneBuilder
     public static Scene3DEffectiveLighting ComputeEffectiveLighting(
         IReadOnlyList<Scene3DLightInfo>? sceneLights,
         bool useSceneLights,
-        Scene3DEnvironmentInfo? environment = null)
+        Scene3DEnvironmentInfo? environment = null,
+        System.Numerics.Vector3? cameraPositionRH = null)
     {
         if (!useSceneLights)
         {
@@ -837,13 +838,15 @@ public static class Scene3DSceneBuilder
 
         List<Scene3DLightInfo>? activeDirectionals = null;
         List<Scene3DLightInfo>? activeOthers = null;
+        var selections = environment?.SelectGroups(cameraPositionRH is { } eye ? new(-eye.X, eye.Y, eye.Z) : null) ?? [];
 
         if (sceneLights != null)
         {
             for (int i = 0; i < sceneLights.Count; i++)
             {
                 var light = sceneLights[i];
-                if (light?.IsRealtimeContributor != true || light.Intensity <= 0.01f)
+                if (light?.IsRealtimeContributor != true || light.Intensity <= 0.01f ||
+                    !Scene3DGroupMembership.IsActive(light.Groups, selections))
                 {
                     continue;
                 }
@@ -874,12 +877,21 @@ public static class Scene3DSceneBuilder
 
         if (activeDirectionals == null || activeDirectionals.Count == 0)
         {
-            IReadOnlyList<Scene3DLightInfo> fallbackAdditional = activeOthers is { Count: > 0 }
+            IReadOnlyList<Scene3DLightInfo> additional = activeOthers is { Count: > 0 }
                 ? (activeOthers.Count <= MaxAdditionalSceneLights
                     ? activeOthers.ToArray()
                     : activeOthers.GetRange(0, MaxAdditionalSceneLights).ToArray())
                 : Array.Empty<Scene3DLightInfo>();
 
+            if (environment?.UsesUniversalPipeline == true)
+            {
+                return new Scene3DEffectiveLighting(System.Numerics.Vector3.UnitY, default,
+                    System.Numerics.Vector3.UnitY, default, ComputeEnvironmentAmbientColor(environment),
+                    UsingSceneLights: true, SummaryText: $"Scene lighting ({additional.Count} punctual lights)")
+                {
+                    AdditionalLights = additional, Environment = environment, UseSceneLights = true
+                };
+            }
             return new Scene3DEffectiveLighting(
                 StudioKeyLightDirection,
                 StudioKeyLightColor,
@@ -889,7 +901,7 @@ public static class Scene3DSceneBuilder
                 UsingSceneLights: false,
                 SummaryText: "Studio Lighting (no active directional light)")
             {
-                AdditionalLights = fallbackAdditional,
+                AdditionalLights = additional,
                 MainLightInfo = null,
                 Environment = environment,
                 UseSceneLights = true
@@ -1145,7 +1157,9 @@ public static class Scene3DSceneBuilder
             return cmp != 0 ? cmp : string.CompareOrdinal(a.Name, b.Name);
         });
 
-        int count = Math.Min(collectedLights.Count, maxLights);
+        // Lights in mutually exclusive groups only compete for slots after camera selection.
+        int count = collectedLights.Exists(light => light.Groups.Length > 0)
+            ? collectedLights.Count : Math.Min(collectedLights.Count, maxLights);
         var result = new Scene3DLightInfo[count];
         for (int i = 0; i < count; i++)
         {
@@ -1258,8 +1272,12 @@ public static class Scene3DSceneBuilder
     internal static void ExtractSceneEnvironmentAndLightmaps(
         IEnumerable<SerializedFile?> sceneFiles,
         Func<SerializedFile?, int, long, Scene3DAssetRef> resolveRef,
+        List<Scene3DLightInfo> sceneLights,
         out Scene3DEnvironmentInfo? environment,
-        out List<Scene3DLightmapEntry> lightmaps)
+        out List<Scene3DLightmapEntry> lightmaps,
+        Func<string, string?>? resolveDiskPath = null,
+        TypeTreeStore? projectTypeTrees = null,
+        CancellationToken cancellationToken = default)
     {
         environment = null;
         lightmaps = new List<Scene3DLightmapEntry>();
@@ -1303,7 +1321,8 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        if (rs == null && lms == null)
+        var (cameraVolumes, groupSelectors) = UrpCameraColorReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken);
+        if (rs == null && lms == null && cameraVolumes == null)
         {
             return;
         }
@@ -1340,6 +1359,8 @@ public static class Scene3DSceneBuilder
 
         environment = new Scene3DEnvironmentInfo
         {
+            CameraVolumes = cameraVolumes,
+            GroupSelectors = groupSelectors,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
             SunLight = rs != null ? ResolveOptional(rs.assetsFile, rs.m_Sun) : Scene3DAssetRef.Empty,
@@ -1448,7 +1469,7 @@ public static class Scene3DSceneBuilder
         return new System.Numerics.Vector4(x, y, z, w);
     }
 
-    private static string NormalizeSceneFileName(string? fileName)
+    internal static string NormalizeSceneFileName(string? fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName))
         {
@@ -2566,8 +2587,10 @@ public static class Scene3DSceneBuilder
         ExtractSceneEnvironmentAndLightmaps(
             seenSceneFiles,
             ResolveDirectPPtrAssetRef,
+            collectedLights,
             out var environment,
-            out var lightmaps);
+            out var lightmaps,
+            cancellationToken: cancellationToken);
 
         return new Scene3DPreviewSnapshot
         {

@@ -1220,8 +1220,9 @@
                                                   FontSize="11"
                                                   Margin="0,0,6,0"
                                                   IsVisible="{Binding Scene3DPreview.IsShaderViewAvailable}"
+                                                  IsEnabled="{Binding Scene3DPreview.CanToggleShaderView}"
                                                   IsChecked="{Binding Scene3DPreview.IsShaderViewEnabled, Mode=TwoWay}"
-                                                  ToolTip.Tip="Real Unity shaders load by default. Toggle off for fast approximate shading; unsupported materials fall back automatically." />
+                                                  ToolTip.Tip="Draw materials with their original Unity shaders. URP scenes use this mode automatically." />
                                     <CheckBox Content="Shadows"
                                               IsChecked="{Binding Scene3DPreview.EnableShadows, Mode=TwoWay}"
                                               IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"
@@ -1244,7 +1245,6 @@
                                               Margin="0,0,6,0"
                                               ToolTip.Tip="Apply Unity scene fog (Linear, Exp, Exp2)" />
                                     <TextBlock Text="{Binding Scene3DPreview.ShaderViewStatusText}"
-                                               IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"
                                                FontSize="11"
                                                VerticalAlignment="Center"
                                                Margin="0,0,6,0"

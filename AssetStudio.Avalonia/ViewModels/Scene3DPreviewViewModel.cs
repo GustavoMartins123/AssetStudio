@@ -271,12 +271,17 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private string _shaderViewStatusText = string.Empty;
 
     public bool IsShaderViewAvailable => _isShaderViewAvailable();
+    private bool IsUrpScene => _currentSnapshot?.Environment?.UsesUniversalPipeline == true;
+    public bool CanToggleShaderView => IsShaderViewAvailable && !IsUrpScene;
+    internal bool NeedsRealSceneShaders => IsUrpScene || IsShaderViewEnabled;
 
     public bool IsShaderViewEnabled
     {
-        get => _isShaderViewEnabled;
+        get => _isShaderViewEnabled || (IsUrpScene && IsShaderViewAvailable);
         set
         {
+            if (IsUrpScene)
+                return;
             bool coerced = value && IsShaderViewAvailable;
             if (SetProperty(ref _isShaderViewEnabled, coerced))
             {
@@ -333,8 +338,12 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public void ResetShaderViewForNewScene()
     {
+        OnPropertyChanged(nameof(IsShaderViewEnabled));
+        OnPropertyChanged(nameof(CanToggleShaderView));
         ShaderViewStatusText = string.Empty;
         ShaderViewSceneResetRequested?.Invoke();
+        if (IsSceneModeActive && IsUrpScene && !IsShaderViewAvailable)
+            ShaderViewStatusText = "URP shaders unavailable: no compatible GPU backend.";
     }
     public event Action<Scene3DAnimationChoice>? AnimationChoiceSelected;
     public event Action? AnimationPauseToggled;
@@ -1063,6 +1072,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     private static string BuildShadingSummaryText(Scene3DPreviewSnapshot snapshot)
     {
+        if (snapshot.Environment?.UsesUniversalPipeline == true)
+            return "Shading: Universal Render Pipeline";
         var parts = new List<string>(4);
         if (snapshot.PbrItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.PbrItemCount:N0} PBR"));
         if (snapshot.ToonItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.ToonItemCount:N0} Toon"));

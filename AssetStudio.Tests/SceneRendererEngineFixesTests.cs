@@ -677,6 +677,78 @@ public sealed class SceneRendererEngineFixesTests(ITestOutputHelper output)
         Assert.InRange(urpPx.R, 198, 214);
     }
 
+    [Fact]
+    public void UrpCameraPosition_SelectsTheMatchingLightsAndBlendsLocalExposure()
+    {
+        var west = new NVector3(-10, 0, 0);
+        var east = new NVector3(10, 0, 0);
+        var box = new Scene3DVolumeCollider(east, System.Numerics.Quaternion.Identity, NVector3.One, 0f);
+        var environment = new Scene3DEnvironmentInfo
+        {
+            GroupSelectors = [new(west, [west, east])],
+            CameraVolumes = new(false, null,
+                [new(1f, 0f, null, 1f, null, null, null) { Groups = [new(0, 0)] },
+                 new(1f, 2f, [box], 2f, null, null, null) { Groups = [new(0, 1)] }])
+        };
+        var westLight = new Scene3DLightInfo("West", LightType.Directional, NVector3.UnitY, NVector3.One,
+            3f, 0f, true) { Groups = [new(0, 0)] };
+        var eastLight = westLight with { Name = "East", Intensity = 0.4f, Groups = [new(0, 1)] };
+        foreach (var (position, expected, exposure) in new[] {
+            (west, westLight, 1f), (east, eastLight, 2f), (east + 2f * NVector3.UnitX, eastLight, 1.5f),
+            (east + 4f * NVector3.UnitX, eastLight, 0f) })
+        {
+            var eyeRh = new NVector3(-position.X, position.Y, position.Z);
+            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([westLight, eastLight], true, environment, eyeRh);
+            Assert.Same(expected, lighting.MainLightInfo);
+            Assert.Empty(lighting.AdditionalLights);
+            Assert.Equal(exposure, environment.EvaluateCameraColor(position)!.Value.PostExposure);
+        }
+    }
+
+    [Fact]
+    public void CameraColor_UsesTheVolumeGradingOrderAndResetsBetweenPreviews()
+    {
+        if (!IsLiveD3D11Available()) return;
+
+        var (view, projection, eye) = CreateFrontCamera();
+        var (vertices, indices) = CreateFrontQuadMesh(1f);
+        var pass = new LegacyShaderPreviewPass("URP/Unlit", "Forward", "UniversalForward", [],
+            new ShaderPreviewState { Cull = ShaderPreviewCull.Off },
+            new ShaderPreviewStage(EngineTestDxbc.BuildTransformVs(), EngineTestDxbc.StandardVertexBuffers(), []),
+            new ShaderPreviewStage(EngineTestDxbc.BuildSolidColorPs(), EngineTestDxbc.SolidColorPixelBuffers(), []));
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMaterial(1, CreateUrpScene(pass, 2000, new() { ["_BaseColor"] = new(0.125f, 0.5f, 2f, 1f) }));
+        renderer.AddMesh(1, vertices, indices);
+
+        var isolated = Render(null);
+        var ldr = new Scene3DCameraColor(1f, 50f, -50f, Scene3DTonemapping.Neutral, false);
+        AssertColor(Render(ldr), 204, 255, 255);
+        AssertColor(Render(ldr with { HdrGrading = true }), 226, 242, 255);
+        AssertColor(Render(default(Scene3DCameraColor)), 99, 188, 255);
+        Assert.Equal(isolated, Render(null));
+
+        (byte R, byte G, byte B, byte A) Render(Scene3DCameraColor? color)
+        {
+            var environment = color is { } grade ? new Scene3DEnvironmentInfo
+            {
+                CameraVolumes = new(grade.HdrGrading, null,
+                    [new(1f, 0f, null, grade.PostExposure, grade.Contrast, grade.Saturation, grade.Tonemapping)])
+            } : null;
+            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(null, false, environment);
+            var frame = renderer.Render([new(0, 1, 1, NMatrix.Identity, 3.5f)], view, projection,
+                eye, 32, 32, 0, default, Scene3DShaderRenderOptions.UnifiedDefault, lighting);
+            return ReadPixel(frame.RgbaPixels, 32, 16, 16);
+        }
+
+        static void AssertColor((byte R, byte G, byte B, byte A) pixel, int r, int g, int b)
+        {
+            Assert.InRange((int)pixel.R, r - 1, r + 1);
+            Assert.InRange((int)pixel.G, g - 1, g + 1);
+            Assert.InRange((int)pixel.B, b - 1, b + 1);
+            Assert.Equal((byte)255, pixel.A);
+        }
+    }
+
     private static ShaderPreviewScene CreateUrpScene(
         LegacyShaderPreviewPass pass,
         int renderQueue,

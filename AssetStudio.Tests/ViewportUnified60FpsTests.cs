@@ -938,71 +938,37 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void FallbackPbrDirtySync_UpdatesOnlyItemsReferencingChangedTexture()
+    public void UrpScene_DefersInspectionMeshesAndTexturesUntilAnInspectionModeNeedsThem()
     {
-        var visibleItems = new List<Scene3DShaderViewItem>(50);
-        for (int i = 0; i < 50; i++)
+        var control = CreateScene3DControl(out _, out var vm);
+        vm.IsShaderViewEnabled = false;
+        var snapshot = new Scene3DPreviewSnapshot
         {
-            var item = new Scene3DRenderItem
-            {
-                Index = i,
-                MeshIndex = 0,
-                TextureIndex = i is 5 or 19 ? 7 : i + 100,
-                NormalTextureIndex = i == 31 ? 7 : -1,
-                Name = $"Prop_{i}",
-                MaterialName = $"Mat_{i}",
-                MaterialPathId = i + 1,
-                MaterialSourceFileName = "scene0.assets"
-            };
-            visibleItems.Add(new Scene3DShaderViewItem(item, NMatrix.Identity, 5f + i));
-        }
+            UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0 }],
+            UniqueTextures = [new(0, "baseMap", false)],
+            Environment = new Scene3DEnvironmentInfo { CameraVolumes = new(false, null, []) }
+        };
+        vm.LoadSnapshot(snapshot);
+        SetPrivateField(control, "activeSceneSnapshot", snapshot);
+        var requests = new List<(bool Meshes, bool Textures)>();
+        control.Scene3DGlFallbackSyncRequested += (_, meshes, textures) => requests.Add((meshes, textures));
 
-        var textureMeta = new Dictionary<int, MainWindow.Scene3DFallbackTextureMetadata>();
-        var uploadedSignatures = new Dictionary<int, MainWindow.Scene3DFallbackMaterialTextureSignature>();
+        Assert.True(vm.IsShaderViewEnabled);
+        Assert.False(vm.CanToggleShaderView);
+        Assert.Equal((true, true), control.DeferScene3DInspectionAssets(snapshot, streamMeshes: true));
+        Assert.Empty(requests);
+        control.SetScene3DDisplayMode(Scene3DDisplayMode.AlbedoOnly);
+        Assert.Equal((true, true), Assert.Single(requests));
+        Assert.Equal((false, false), control.DeferScene3DInspectionAssets(snapshot, streamMeshes: true));
+        vm.ClearScene();
+        Assert.False(vm.IsShaderViewEnabled);
 
-        // 1. Initial sync uploads all 50 materials once.
-        var initialDirty = MainWindow.CollectDirtyFallbackPbrMaterials(
-            visibleItems,
-            static item => item.Index + 1,
-            textureMeta,
-            uploadedSignatures);
-        Assert.Equal(50, initialDirty.Count);
-
-        // 2. Second pass with no new textures produces ZERO dirty rebuilds.
-        var secondDirty = MainWindow.CollectDirtyFallbackPbrMaterials(
-            visibleItems,
-            static item => item.Index + 1,
-            textureMeta,
-            uploadedSignatures);
-        Assert.Empty(secondDirty);
-
-        // 3. Single decoded texture #7 arrives -> ONLY the 3 items referencing texture #7 rebuild (zero O(N) storm).
-        textureMeta[7] = new MainWindow.Scene3DFallbackTextureMetadata(
-            Width: 256,
-            Height: 256,
-            PreserveAlpha: false,
-            HasTransparentPixels: false,
-            HasSrgbGpu: true,
-            HasLinearGpu: true,
-            Version: 1);
-
-        var dirtyAfterTex7 = MainWindow.CollectDirtyFallbackPbrMaterials(
-            visibleItems,
-            static item => item.Index + 1,
-            textureMeta,
-            uploadedSignatures);
-        Assert.Equal(3, dirtyAfterTex7.Count);
-        Assert.Contains(dirtyAfterTex7, static x => x.Item.Index == 5);
-        Assert.Contains(dirtyAfterTex7, static x => x.Item.Index == 19);
-        Assert.Contains(dirtyAfterTex7, static x => x.Item.Index == 31);
-
-        // 4. Subsequent frame without further texture changes rebuilds nothing.
-        var steadyDirty = MainWindow.CollectDirtyFallbackPbrMaterials(
-            visibleItems,
-            static item => item.Index + 1,
-            textureMeta,
-            uploadedSignatures);
-        Assert.Empty(steadyDirty);
+        var unavailable = new Scene3DPreviewViewModel(static () => false);
+        unavailable.ShaderViewSceneResetRequested += () => unavailable.ShaderViewStatusText = string.Empty;
+        unavailable.LoadSnapshot(snapshot);
+        Assert.False(unavailable.IsShaderViewEnabled);
+        Assert.True(unavailable.NeedsRealSceneShaders);
+        Assert.Contains("no compatible GPU backend", unavailable.ShaderViewStatusText);
     }
 
     [Fact]
@@ -1395,9 +1361,6 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         var window = (MainWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
         typeof(MainWindow).GetField("_scene3DStreamCacheLock", PrivateInstance)!.SetValue(window, new object());
-        typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.SetValue(
-            window,
-            Activator.CreateInstance(typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.FieldType));
         typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshes", PrivateInstance)!.SetValue(
             window,
             new Dictionary<int, Scene3DMeshGeometryPayload>());
@@ -1558,7 +1521,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void StreamedMeshAndTextureBatches_WhenShaderViewDisabled_DoNotStageBytesOrLeakBackpressure()
+    public void StreamedMeshBatches_WhenShaderViewDisabled_DoNotStageBytesOrLeakBackpressure()
     {
         var snapshot = new Scene3DPreviewSnapshot
         {
@@ -1575,9 +1538,6 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         var window = (MainWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
         typeof(MainWindow).GetField("_scene3DStreamCacheLock", PrivateInstance)!.SetValue(window, new object());
-        typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.SetValue(
-            window,
-            Activator.CreateInstance(typeof(MainWindow).GetField("_scene3DShaderStagedFallbackTextures", PrivateInstance)!.FieldType));
         var pendingFastMeshes = new Dictionary<int, Scene3DMeshGeometryPayload>();
         typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshes", PrivateInstance)!.SetValue(window, pendingFastMeshes);
         typeof(MainWindow).GetField("_scene3DShaderEnabledFlag", PrivateInstance)!.SetValue(window, false);
@@ -1594,14 +1554,10 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
             window.OnScene3DShaderStreamedMeshBatch(snapshot, [(i, largePayload)]);
         }
 
-        window.OnScene3DShaderStreamedTextureBatch(snapshot, [(0, new byte[16], 2, 2, false)]);
-
         Assert.Empty(pendingFastMeshes);
         Assert.Equal(0L, (long)typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshBytes", PrivateInstance)!.GetValue(window)!);
         Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderHadStreamedMeshesForSnapshot", PrivateInstance)!.GetValue(window)!);
         Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderNeedsPostStreamMeshResync", PrivateInstance)!.GetValue(window)!);
-        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderHadStreamedTexturesForSnapshot", PrivateInstance)!.GetValue(window)!);
-        Assert.True((bool)typeof(MainWindow).GetField("_scene3DShaderNeedsPostStreamTextureResync", PrivateInstance)!.GetValue(window)!);
     }
 
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()

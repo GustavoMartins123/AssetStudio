@@ -52,8 +52,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _fallbackResourcesInitialized;
         private SceneFrameCb _cachedFallbackFrameCb;
 
-        // Post-resolve pipelines (GPU ACES tonemap + Built-in gamma opaque & transparent merge)
+        // Camera color resolve and built-in gamma opaque and transparent merge.
         private GpuGraphicsPipelineHandle _acesTonemapResolvePipeline;
+        private GpuBufferHandle _cameraColorBuffer;
+        private NumericsVector4 _cameraColorParameters;
         private GpuGraphicsPipelineHandle _builtinGammaMergePipeline;
         private GpuGraphicsPipelineHandle _builtinGammaTransparentMergePipeline;
         private bool _postPipelinesInitialized;
@@ -252,6 +254,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 State: fullscreenState,
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
+            _cameraColorBuffer = _device.CreateBuffer<NumericsVector4>([default], PreviewBufferKind.Constant, mutable: true);
 
             _builtinGammaMergePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
@@ -696,10 +699,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int height,
             long frameId,
             Scene3DShaderRenderOptions options,
+            Scene3DCameraColor? cameraColor,
             out nint sharedHandle,
             out int presentSlotIndex)
         {
             EnsureFullscreenPostPipelines();
+            var parameters = cameraColor?.ShaderParameters ?? default;
+            if (parameters != _cameraColorParameters)
+            {
+                _device.UpdateBuffer<NumericsVector4>(_cameraColorBuffer, [parameters]);
+                _cameraColorParameters = parameters;
+            }
             bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
             EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
 
@@ -778,6 +788,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ViewportHeight: height));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, hdrSource);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _cameraColorBuffer);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
@@ -811,6 +822,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void DisposeFallbackPbrResources()
         {
             ReleaseBuffer(_fallbackFrameCb);
+            ReleaseBuffer(_cameraColorBuffer);
+            _cameraColorBuffer = default;
+            _cameraColorParameters = default;
             ReleaseBuffer(_fallbackObjectCb);
             ReleaseSampler(_fallbackLinearWrapSampler);
             ReleaseSampler(_fallbackLinearClampSampler);

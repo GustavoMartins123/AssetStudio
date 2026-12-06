@@ -256,8 +256,12 @@ public static class Scene3DStreamingSceneAssembler
             Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
                 loadedSceneFiles,
                 ResolveSceneAssetRef,
+                collectedLights,
                 out environment,
-                out lightmaps);
+                out lightmaps,
+                resolveDiskPathByFileName,
+                mainAssetsManager.TypeTreeStore,
+                cancellationToken);
         }
         else if (descriptor != null)
         {
@@ -350,8 +354,12 @@ public static class Scene3DStreamingSceneAssembler
             Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
                 materializedFiles,
                 ResolveSceneAssetRef,
+                collectedLights,
                 out environment,
-                out lightmaps);
+                out lightmaps,
+                resolveDiskPathByFileName,
+                mainAssetsManager.TypeTreeStore,
+                cancellationToken);
             // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects, Transforms & Lights BEFORE Pass 2!
         }
 

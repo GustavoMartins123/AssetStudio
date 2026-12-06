@@ -9,6 +9,7 @@ using AssetStudio;
 namespace AssetStudio.Models;
 
 using Matrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
 
 /// <summary>
 /// Compact right-handed GPU-ready vertex/index payload and position-only occluder mesh.
@@ -86,8 +87,117 @@ public readonly record struct Scene3DAssetRef(
         : (IsValid ? $"{SourceFileName}#{PathId}" : string.Empty);
 }
 
+public enum Scene3DTonemapping { None, Neutral, Aces }
+
+public readonly record struct Scene3DCameraColor(
+    float PostExposure, float Contrast, float Saturation, Scene3DTonemapping Tonemapping, bool HdrGrading)
+{
+    // Mode zero belongs to the inspection camera. The URP modes occupy 1..3 (LDR) and 4..6 (HDR).
+    public System.Numerics.Vector4 ShaderParameters => new(
+        MathF.Pow(2f, PostExposure), 1f + Contrast / 100f, 1f + Saturation / 100f,
+        1 + (int)Tonemapping + (HdrGrading ? 3 : 0));
+}
+
+public readonly record struct Scene3DVolumeCollider(System.Numerics.Vector3 Center,
+    System.Numerics.Quaternion Rotation, System.Numerics.Vector3 Extents, float Radius)
+{
+    public float DistanceSquared(System.Numerics.Vector3 position)
+    {
+        var local = System.Numerics.Vector3.Transform(position - Center, System.Numerics.Quaternion.Conjugate(Rotation));
+        // Extents describe the box, the capsule's central segment, or a point for a sphere.
+        var closest = System.Numerics.Vector3.Clamp(local, -Extents, Extents);
+        float distance = System.Numerics.Vector3.Distance(local, closest);
+        float outside = Math.Max(0f, distance - Radius);
+        return outside * outside;
+    }
+}
+
+public sealed record Scene3DNearestGroupSelector(NumericsVector3 PlayerPositionUnity, NumericsVector3?[] TargetsUnity)
+{
+    public int Select(NumericsVector3? cameraPositionUnity)
+    {
+        var position = cameraPositionUnity ?? PlayerPositionUnity;
+        int selected = -1;
+        float nearest = float.PositiveInfinity;
+        for (int i = 0; i < TargetsUnity.Length; i++)
+        {
+            if (TargetsUnity[i] is not { } target) continue;
+            float distance = NumericsVector3.DistanceSquared(position, target);
+            if (distance < nearest)
+            {
+                nearest = distance;
+                selected = i;
+            }
+        }
+        return selected;
+    }
+}
+
+public readonly record struct Scene3DGroupMembership(int Selector, int Group)
+{
+    public static bool IsActive(Scene3DGroupMembership[] memberships, ReadOnlySpan<int> selections)
+    {
+        foreach (var membership in memberships)
+            if ((uint)membership.Selector >= (uint)selections.Length || selections[membership.Selector] != membership.Group)
+                return false;
+        return true;
+    }
+}
+
+public sealed record Scene3DColorVolume(float Weight, float BlendDistance, Scene3DVolumeCollider[]? Colliders,
+    float? PostExposure, float? Contrast, float? Saturation, Scene3DTonemapping? Tonemapping)
+{
+    public Scene3DGroupMembership[] Groups { get; init; } = [];
+}
+
+public sealed record Scene3DCameraVolumeStack(bool HdrGrading, System.Numerics.Vector3? FixedTriggerUnity,
+    IReadOnlyList<Scene3DColorVolume> Volumes)
+{
+    public Scene3DCameraColor Evaluate(System.Numerics.Vector3 cameraPositionUnity, ReadOnlySpan<int> selections = default)
+    {
+        var position = FixedTriggerUnity ?? cameraPositionUnity;
+        var color = new Scene3DCameraColor { HdrGrading = HdrGrading };
+        foreach (var volume in Volumes)
+        {
+            if (!Scene3DGroupMembership.IsActive(volume.Groups, selections)) continue;
+            float weight = volume.Weight;
+            if (volume.Colliders is { } colliders)
+            {
+                float nearest = float.PositiveInfinity;
+                foreach (var collider in colliders)
+                    nearest = Math.Min(nearest, collider.DistanceSquared(position));
+                float blendSquared = volume.BlendDistance * volume.BlendDistance;
+                if (nearest > blendSquared)
+                    continue;
+                if (blendSquared > 0f)
+                    weight *= 1f - nearest / blendSquared;
+            }
+            if (weight <= 0f)
+                continue;
+            color = color with
+            {
+                PostExposure = float.Lerp(color.PostExposure, volume.PostExposure ?? color.PostExposure, weight),
+                Contrast = float.Lerp(color.Contrast, volume.Contrast ?? color.Contrast, weight),
+                Saturation = float.Lerp(color.Saturation, volume.Saturation ?? color.Saturation, weight),
+                Tonemapping = volume.Tonemapping ?? color.Tonemapping
+            };
+        }
+        return color;
+    }
+}
+
 public sealed class Scene3DEnvironmentInfo
 {
+    // A URP camera with post-processing disabled has an empty stack.
+    public bool UsesUniversalPipeline => CameraVolumes != null;
+    public Scene3DCameraVolumeStack? CameraVolumes { get; init; }
+    public Scene3DNearestGroupSelector[] GroupSelectors { get; init; } = [];
+
+    public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>
+        Array.ConvertAll(GroupSelectors, selector => selector.Select(cameraPositionUnity));
+
+    public Scene3DCameraColor? EvaluateCameraColor(NumericsVector3 cameraPositionUnity) =>
+        CameraVolumes?.Evaluate(cameraPositionUnity, SelectGroups(cameraPositionUnity));
     public bool HasRenderSettings { get; init; }
     public Scene3DAssetRef SkyboxMaterial { get; init; }
     public Scene3DAssetRef SunLight { get; init; }
@@ -182,6 +292,7 @@ public sealed record Scene3DLightInfo(
     int OcclusionMaskChannel = -1,
     bool IsBaked = false)
 {
+    public Scene3DGroupMembership[] Groups { get; init; } = [];
     public bool IsRealtimeContributor => IsEnabled && float.IsFinite(Intensity) && Intensity > 0f
         && Kind is LightType.Directional or LightType.Spot or LightType.Point
         && !(IsBaked && BakingOutputLightmapType == LightBakingOutput.Baked);

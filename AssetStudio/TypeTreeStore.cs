@@ -33,6 +33,31 @@ namespace AssetStudio
             return typeTreeHash.Length == HashLength && trees.TryGetValue(Convert.ToHexString(typeTreeHash), out tree);
         }
 
+        /// <summary>Reads the embedded schema, an exact layout hash, or a native schema declared for this Unity version.</summary>
+        public TypeTree? GetExactTypeTree(SerializedType? type, int[]? unityVersion = null, BuildType? buildType = null)
+        {
+            if (type == null || type.HasEmbeddedTypeTree)
+                return type?.m_Type;
+
+            var hash = type.m_TypeTreeHash ?? type.m_OldTypeHash;
+            bool hasHash = hash is { Length: HashLength } && !ExternalTypeTreeEntry.IsAllZeroHash(hash);
+            if (hasHash && TryGet(hash!, out var archiveTree))
+                return archiveTree;
+            if (externalEntryCount == 0)
+                return null;
+
+            lock (externalLock)
+            {
+                if (hasHash && externalByTypeHash.TryGetValue(Convert.ToHexString(hash!), out var entry) && entry.ClassId == type.classID)
+                    return entry.GetTypeTree();
+                if (type.m_TypeTreeHash != null || type.classID == (int)ClassIDType.MonoBehaviour ||
+                    unityVersion == null || !externalByClassId.TryGetValue(type.classID, out var candidates))
+                    return null;
+                var version = UnityVersionKey.FromVersionArray(unityVersion, buildType);
+                return SelectBestVersionMatch(candidates, version, false, false, hash, declaredVersionsOnly: true)?.GetTypeTree();
+            }
+        }
+
         /// <summary>
         /// Loads an external TypeTree schema file (.tpk binary package or .json schema) into this store.
         /// Format is auto-detected from file magic bytes and extension.
@@ -262,7 +287,8 @@ namespace AssetStudio
             UnityVersionKey targetVersion,
             bool allowTpkCrossMajorFallback,
             bool skipConflictingMonoTypeHash,
-            byte[]? queriedTypeHash)
+            byte[]? queriedTypeHash,
+            bool declaredVersionsOnly = false)
         {
             if (candidates.Count == 0)
             {
@@ -284,6 +310,7 @@ namespace AssetStudio
 
             foreach (var entry in candidates)
             {
+                if (declaredVersionsOnly && (targetVersion.IsZero || entry.TypeHash != null)) continue;
                 if (skipConflictingMonoTypeHash && entry.TypeHash != null && queriedTypeHash != null &&
                     !entry.TypeHash.AsSpan().SequenceEqual(queriedTypeHash))
                 {
@@ -385,6 +412,8 @@ namespace AssetStudio
                 }
             }
 
+            if (declaredVersionsOnly)
+                return bestExact ?? bestRange;
             if (targetVersion.IsZero)
             {
                 return bestUnknownVersionFallback;

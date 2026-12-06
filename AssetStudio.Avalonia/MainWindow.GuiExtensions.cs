@@ -1021,6 +1021,7 @@ public partial class MainWindow
             Volatile.Write(ref previewFinishedLoading, true);
             ResetScene3DSessionEdits();
             ViewModel.Scene3DPreview.LoadSnapshot(snapshot);
+            useStreamingGpuUpload |= snapshot.Environment?.UsesUniversalPipeline == true;
             if (useStreamingGpuUpload)
             {
                 GLPreviewControl.LoadFullScene3DStreaming(snapshot, ViewModel.Scene3DPreview);
@@ -1032,7 +1033,9 @@ public partial class MainWindow
             GLPreviewControl.Focus();
 
             var cacheSuffix = loadedFromScene3DCache ? " [cached layout]" : string.Empty;
-            var streamPart = useStreamingGpuUpload
+            var streamPart = snapshot.Environment?.UsesUniversalPipeline == true
+                ? $", {snapshot.UniqueMeshCount:N0} unique mesh(es)"
+                : useStreamingGpuUpload
                 ? $", streaming {snapshot.UniqueMeshCount:N0} mesh(es)"
                 : $" ({snapshot.UniqueMeshCount:N0} unique GPU mesh(es)";
             var texPart = snapshot.UniqueTextureCount > 0
@@ -1090,19 +1093,19 @@ public partial class MainWindow
         try
         {
             int totalMeshes = snapshot.UniqueMeshCount;
-            int streamedMeshCount = streamMeshes ? 0 : totalMeshes;
             int totalTextures = snapshot.UniqueTextures.Count;
             int loadedTexCount = 0;
+            var deferred = GLPreviewControl.DeferScene3DInspectionAssets(snapshot, streamMeshes);
 
             await Task.Run(() =>
             {
                 // Stage 1: Stream unique GPU meshes 1 bundle at a time using UnityFsBlockStream (zero bundle retention!)
-                if (streamMeshes && totalMeshes > 0)
+                if (streamMeshes && totalMeshes > 0 && !deferred.Meshes)
                 {
                     Interlocked.Increment(ref _scene3DActiveMeshStreamCount);
                     try
                     {
-                        var meshStats = Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
+                        Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
                             mainAssetsManager: assetsManager,
                             snapshot: snapshot,
                             resolveDiskPathByFileName: ResolveSceneDependencyDiskPath,
@@ -1110,7 +1113,6 @@ public partial class MainWindow
                             getPendingUploadBytes: GLPreviewControl.GetPendingScene3DMeshUploadBytes,
                             onProgress: (done, total) =>
                             {
-                                streamedMeshCount = done;
                                 Dispatcher.UIThread.Post(() =>
                                 {
                                     if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
@@ -1121,7 +1123,6 @@ public partial class MainWindow
                             },
                             cancellationToken: token);
 
-                        streamedMeshCount = meshStats.StreamedMeshCount;
                     }
                     finally
                     {
@@ -1131,7 +1132,7 @@ public partial class MainWindow
                 }
 
                 // Stage 2: Stream unique textures (shared zero-retention streamer for Scene 3D & Asset List Mesh/ModelGroup)
-                if (totalTextures == 0)
+                if (totalTextures == 0 || deferred.Textures)
                 {
                     return;
                 }
@@ -1158,7 +1159,8 @@ public partial class MainWindow
                 {
                     if (!IsWindowClosingOrClosed && !token.IsCancellationRequested && ViewModel.Scene3DPreview.IsSceneModeActive)
                     {
-                        StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s) ({snapshot.UniqueMeshCount:N0} unique GPU mesh(es), {loadedTexCount:N0}/{totalTextures:N0} texture(s)), {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
+                        string textures = deferred.Textures ? "" : $", {loadedTexCount:N0}/{totalTextures:N0} texture(s)";
+                        StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s) ({snapshot.UniqueMeshCount:N0} unique mesh(es){textures}), {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
                     }
                 });
             }
@@ -1177,7 +1179,6 @@ public partial class MainWindow
             {
                 ownedCts.Dispose();
             }
-            OnScene3DAssetStreamingCompleted(snapshot);
         }
     }
 
@@ -1288,7 +1289,8 @@ public partial class MainWindow
         Func<bool> shouldCancel,
         Action<int, int>? onProgress = null,
         bool forceGlUpload = false,
-        Func<int, bool>? textureIndexFilter = null)
+        Func<int, bool>? textureIndexFilter = null,
+        Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? onTextureBatch = null)
     {
         if (snapshot == null || snapshot.UniqueTextures.Count == 0 || GLPreviewControl == null)
         {
@@ -1362,7 +1364,10 @@ public partial class MainWindow
 
             var batchCopy = pendingBatch.ToArray();
             pendingBatch.Clear();
-            GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batchCopy, forceGlUpload);
+            if (onTextureBatch != null)
+                onTextureBatch(batchCopy);
+            else
+                GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batchCopy, forceGlUpload);
             onProgress?.Invoke(loadedTexCount, totalTextures);
         }
 

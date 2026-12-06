@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -11,6 +13,7 @@ namespace AssetStudio
     {
         protected const int MaxBlobBytes = 64 * 1024 * 1024;
         protected static readonly UTF8Encoding StrictUtf8 = new(false, true);
+        private readonly ConditionalWeakTable<ShaderPreviewPassDefinition, FrozenSet<string>> declaredKeywords = new();
 
         public abstract string Name { get; }
         public abstract IReadOnlyDictionary<string, NumericsVector4> Values { get; }
@@ -54,6 +57,9 @@ namespace AssetStudio
 
         public IEnumerable<IReadOnlyList<string>> GetVariantKeywords(ShaderPreviewPassDefinition pass, bool vertex) =>
             GetVariantKeywords(pass, vertex ? ShaderPreviewProgramKind.Vertex : ShaderPreviewProgramKind.Pixel);
+
+        public IReadOnlySet<string> GetDeclaredKeywords(ShaderPreviewPassDefinition pass) =>
+            declaredKeywords.GetValue(pass, p => GetKeywords(p).ToFrozenSet(StringComparer.Ordinal));
 
         protected abstract IEnumerable<IReadOnlyList<string>> GetVariantKeywords(ShaderPreviewPassDefinition pass, ShaderPreviewProgramKind kind);
 
