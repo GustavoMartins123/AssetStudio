@@ -179,6 +179,7 @@ public static class Scene3DStreamingSceneAssembler
         ArgumentNullException.ThrowIfNull(shouldPreserveMaterialTextureAlpha);
 
         var pendingRenderers = new List<PendingRendererRecord>(512);
+        var terrains = new List<Scene3DTerrainPlacement>();
         var pendingPrimitiveColliders = new List<PendingPrimitiveColliderRecord>(64);
         var pendingMeshColliders = new List<PendingMeshColliderRecord>(64);
         var collectedLights = new List<Scene3DLightInfo>(32);
@@ -243,6 +244,7 @@ public static class Scene3DStreamingSceneAssembler
                 alreadyLoadedRoots,
                 mainAssetsManager,
                 pendingRenderers,
+                terrains,
                 pendingPrimitiveColliders,
                 pendingMeshColliders,
                 collectedLights,
@@ -339,6 +341,7 @@ public static class Scene3DStreamingSceneAssembler
                     roots,
                     mainAssetsManager,
                     pendingRenderers,
+                    terrains,
                     pendingPrimitiveColliders,
                     pendingMeshColliders,
                     collectedLights,
@@ -363,7 +366,7 @@ public static class Scene3DStreamingSceneAssembler
             // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects, Transforms & Lights BEFORE Pass 2!
         }
 
-        if (pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
+        if (terrains.Count == 0 && pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
         {
             return new Scene3DPreviewSnapshot
             {
@@ -379,6 +382,8 @@ public static class Scene3DStreamingSceneAssembler
         // PASS 2: Referenced Materials & Shaders Only (1 bundle at a time, serializedFilesOnly: true)
         // =====================================================================
         var referencedMatKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+        foreach (var tile in terrains)
+            if (tile.Material.IsValid) referencedMatKeys.Add(tile.Material);
         for (int i = 0; i < pendingRenderers.Count; i++)
         {
             var mats = pendingRenderers[i].MaterialRefs;
@@ -443,6 +448,8 @@ public static class Scene3DStreamingSceneAssembler
             mainAssetsManager,
             sceneTitle,
             pendingRenderers,
+            terrains,
+            resolveDiskPathByFileName,
             pendingPrimitiveColliders,
             pendingMeshColliders,
             collectedLights,
@@ -629,6 +636,18 @@ public static class Scene3DStreamingSceneAssembler
             foreach (var meshKvp in byMeshKey)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var slices = meshKvp.Value;
+                if (slices[0].TerrainPatch.HasValue)
+                {
+                    var data = scope.MaterializeObject<TerrainData>(meshKvp.Key.FileName, meshKvp.Key.PathId)
+                        ?? throw new InvalidDataException($"Cannot read TerrainData '{meshKvp.Key.FileName}#{meshKvp.Key.PathId}'.");
+                    foreach (var entry in slices)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        Queue(entry, Scene3DTerrainGeometry.Build(data, entry.TerrainPatch!.Value));
+                    }
+                    continue;
+                }
                 // cacheInSerializedFile: false -> Mesh becomes GC-eligible immediately after packing its slices!
                 var mesh = scope.MaterializeObject<Mesh>(meshKvp.Key.FileName, meshKvp.Key.PathId, cacheInSerializedFile: false);
                 if (mesh == null)
@@ -636,18 +655,11 @@ public static class Scene3DStreamingSceneAssembler
                     continue;
                 }
 
-                var slices = meshKvp.Value;
                 for (int s = 0; s < slices.Count; s++)
                 {
                     var um = slices[s];
                     var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount);
-                    if (payload.IsValid)
-                    {
-                        pendingBatch.Add((um.MeshIndex, payload));
-                        pendingBatchBytes += payload.EstimatedCpuBytes;
-                        streamedCount++;
-                        FlushBatch(force: false);
-                    }
+                    Queue(um, payload);
                 }
             }
 
@@ -662,6 +674,15 @@ public static class Scene3DStreamingSceneAssembler
         {
             cancellationToken.ThrowIfCancellationRequested();
             var um = inMemoryFallback[i];
+            if (um.TerrainPatch is { } patch)
+            {
+                var data = um.SourceTerrain;
+                if (data == null && mainAssetsManager.TryFindSerializedFile(um.MeshSourceFileName, um.MeshOriginalPath, out var file)
+                    && file.TryGetObject(um.MeshPathId, out var asset)) data = asset as TerrainData;
+                if (data == null) throw new InvalidDataException($"Cannot read TerrainData '{um.MeshSourceFileName}#{um.MeshPathId}'.");
+                Queue(um, Scene3DTerrainGeometry.Build(data, patch));
+                continue;
+            }
             Mesh? mesh = um.SourceMesh;
             if (mesh == null
                 && !string.IsNullOrWhiteSpace(um.MeshSourceFileName)
@@ -686,13 +707,7 @@ public static class Scene3DStreamingSceneAssembler
             }
 
             var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount);
-            if (payload.IsValid)
-            {
-                pendingBatch.Add((um.MeshIndex, payload));
-                pendingBatchBytes += payload.EstimatedCpuBytes;
-                streamedCount++;
-                FlushBatch(force: false);
-            }
+            Queue(um, payload);
         }
 
         FlushBatch(force: true);
@@ -702,12 +717,22 @@ public static class Scene3DStreamingSceneAssembler
             lazyBlockBundleCount,
             lazyBlockReads,
             lazyDecompressedBytes);
+
+        void Queue(Scene3DUniqueMesh mesh, Scene3DMeshGeometryPayload payload)
+        {
+            if (!payload.IsValid) return;
+            pendingBatch.Add((mesh.MeshIndex, payload));
+            pendingBatchBytes += payload.EstimatedCpuBytes;
+            streamedCount++;
+            FlushBatch(force: false);
+        }
     }
 
     private static void ExtractSceneGraphFromRoots(
         IReadOnlyList<GameObject> roots,
         AssetsManager mainAssetsManager,
         List<PendingRendererRecord> pendingRenderers,
+        List<Scene3DTerrainPlacement> terrains,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
@@ -823,11 +848,13 @@ public static class Scene3DStreamingSceneAssembler
             List<Component>? colliders = null;
             List<Light>? lights = null;
             List<ReflectionProbe>? probes = null;
+            Terrain? terrain = null;
             if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
                 {
                     if (!components[c].TryGet(out var comp)) continue;
+                    if (comp is Terrain { m_DrawHeightmap: true, IsTruncated: false } tile) terrain = tile;
                     if (comp.type is ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider)
                     {
                         colliders ??= new List<Component>(2);
@@ -846,7 +873,7 @@ public static class Scene3DStreamingSceneAssembler
                 }
             }
 
-            if (renderer == null && colliders == null && lights == null && probes == null)
+            if (renderer == null && colliders == null && lights == null && probes == null && terrain == null)
             {
                 continue;
             }
@@ -859,6 +886,8 @@ public static class Scene3DStreamingSceneAssembler
             bool effectiveActive = transform != null ? Scene3DSceneBuilder.ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string sourceFile = go.assetsFile?.fileName ?? string.Empty;
+            if (terrain != null && !terrain.m_TerrainData.IsNull)
+                terrains.Add(Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, mainAssetsManager));
 
             if (lights != null)
             {
@@ -2270,6 +2299,8 @@ public static class Scene3DStreamingSceneAssembler
         AssetsManager mainAssetsManager,
         string sceneTitle,
         List<PendingRendererRecord> pendingRenderers,
+        List<Scene3DTerrainPlacement> terrains,
+        Func<string, string?> resolveDiskPathByFileName,
         List<PendingPrimitiveColliderRecord> pendingPrimitiveColliders,
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
@@ -2560,6 +2591,22 @@ public static class Scene3DStreamingSceneAssembler
                 layerCounts[rec.Layer]++;
                 rendererCount++;
                 rendererCounted = true;
+            }
+        }
+
+        if (terrains.Count > 0)
+        {
+            using var assets = new Scene3DShaderAssetSession(mainAssetsManager, resolveDiskPathByFileName);
+            var terrainGeometry = new Scene3DTerrainGeometry();
+            foreach (var tile in terrains)
+            {
+                var data = assets.ReadTerrainData(tile.Data.FileName, tile.Data.OriginalPath, tile.Data.PathId, cancellationToken);
+                var surface = tile.Material.IsValid ? resolvedSurfaces.GetValueOrDefault(tile.Material) : null;
+                int added = terrainGeometry.Append(tile, data, surface, false, uniqueMeshes, items, uniqueTextures,
+                    (id, alpha, _, secondary, normal) => InternTexture(id, alpha, secondary, normal),
+                    ref sceneMin, ref sceneMax, ref hasBounds, cancellationToken);
+                layerCounts[tile.Layer] += added;
+                rendererCount += added;
             }
         }
 

@@ -48,12 +48,14 @@ namespace AssetStudio.Tests
                 bw.Write(0.85f); // m_DetailObjectDensity
                 bw.Write(4f);    // m_HeightmapPixelError
                 bw.Write(1500f); // m_SplatMapDistance
+                bw.Write(0);     // m_HeightmapMinimumLODSimplification
                 bw.Write(1);     // m_HeightmapMaximumLOD
                 bw.Write(2);     // m_ShadowCastingMode (TwoSided)
                 bw.Write(true);  // m_DrawHeightmap
                 bw.Write(true);  // m_DrawInstanced
                 bw.Write(false); // m_DrawTreesAndFoliage
                 bw.Write(false); // m_StaticShadowCaster (2021.1+)
+                bw.Write(false); bw.Write(new byte[3]); // m_IgnoreQualitySettings + align
                 bw.Write(1);     // m_ReflectionProbeUsage
                 bw.Write(0); bw.Write(300L); // m_MaterialTemplate
                 payload2022 = ms.ToArray();
@@ -104,7 +106,6 @@ namespace AssetStudio.Tests
                 bw.Write(3);     // m_MaterialType
                 bw.Write(0f); bw.Write(0f); bw.Write(0f); bw.Write(1f); // m_LegacySpecular
                 bw.Write(0.5f);  // m_LegacyShininess
-                bw.Write(true); bw.Write(new byte[3]); // m_UseDefaultSmoothness + align
                 bw.Write(0); bw.Write(301L); // m_MaterialTemplate
                 payload2018 = ms.ToArray();
             }
@@ -244,6 +245,53 @@ namespace AssetStudio.Tests
         // =====================================================================
         // 2. TerrainMeshConverter: Heightmap, Normals, Downsampling, Holes & 4-Channel Splatmap
         // =====================================================================
+
+        [Fact]
+        public void ScenePreview_TerrainPatchesShareNormalsAndUvsAndRespectHolesAndPlacement()
+        {
+            using var am = new AssetsManager();
+            var file = CreateSyntheticSerializedFile(am, "level2", "2022.3.40f1");
+            const int width = 259;
+            var heights = Enumerable.Range(0, width * 3)
+                .Select(i => (short)Math.Max(0, (i % width - 256) * 1000)).ToArray();
+            var holes = Enumerable.Repeat((byte)1, (width - 1) * 2).ToArray();
+            holes[256] = 0;
+            var data = CreateSyntheticTerrainData(file, 1, "Hill", width, 3, new Vector3(2, 100, 3), heights, holes);
+            var parent = CreateSyntheticGameObject(file, 2, "World", true, 0);
+            var origin = CreateSyntheticTransform(file, 3, parent, null, new Vector3(20, 0, -10));
+            AttachComponents(parent, origin);
+            var go = CreateSyntheticGameObject(file, 4, "Hill", true, 7);
+            var tr = CreateSyntheticTransform(file, 5, go, origin, new Vector3(5, 1, 4));
+            var terrain = CreateSyntheticTerrain(file, 6, go, data);
+            AttachComponents(go, tr, terrain);
+            SceneHierarchyBuilderService.BuildGameObjectTreeNodes([go], null, out _, out int renderers);
+            Assert.Equal(1, renderers);
+            Assert.Equal(1, ProjectLoadingService.CountSceneObjectsInSerializedFile(file).RendererCount);
+            var scene = Scene3DSceneBuilder.BuildFromGameObjects([go]);
+            Assert.Equal(2, scene.UniqueMeshes.Count);
+            Assert.All(scene.Items, i =>
+            {
+                Assert.True(i.IsActive);
+                Assert.False(i.IsCollider);
+                Assert.Equal(7, i.Layer);
+                Assert.Equal(data.m_PathID, i.MeshPathId);
+                Assert.Equal(new System.Numerics.Vector3(-25, 1, -6), i.WorldMatrix.Translation);
+            });
+            var left = Scene3DMeshGeometryBuilder.BuildFromUniqueMesh(scene.UniqueMeshes[0]);
+            var right = Scene3DMeshGeometryBuilder.BuildFromUniqueMesh(scene.UniqueMeshes[1]);
+            Assert.Equal((256 * 2 + 2 * 2 - 1) * 6, left.Indices.Length + right.Indices.Length);
+            for (int z = 0; z < 3; z++)
+            {
+                int a = (z * 257 + 256) * Scene3DMeshGeometryPayload.VertexFloatStride;
+                int b = z * 3 * Scene3DMeshGeometryPayload.VertexFloatStride;
+                Assert.Equal(left.InterleavedPosNormUv[a..(a + 8)], right.InterleavedPosNormUv[b..(b + 8)]);
+            }
+            Assert.True(right.InterleavedPosNormUv[3] > 0);
+            Assert.Equal(-541, scene.BoundsMin.X);
+            Assert.Equal(-25, scene.BoundsMax.X);
+            terrain.m_DrawHeightmap = false;
+            Assert.Empty(Scene3DSceneBuilder.BuildFromGameObjects([go]).Items);
+        }
 
         [Fact]
         public void TerrainMeshConverter_HeightmapNormalsDownsamplingHolesAndSplatmapCompositing_AreAccurate()
@@ -1525,12 +1573,14 @@ namespace AssetStudio.Tests
             Add(1, "float", "m_DetailObjectDensity");
             Add(1, "float", "m_HeightmapPixelError");
             Add(1, "float", "m_SplatMapDistance");
+            Add(1, "int", "m_HeightmapMinimumLODSimplification");
             Add(1, "int", "m_HeightmapMaximumLOD");
             Add(1, "int", "m_ShadowCastingMode");
             Add(1, "bool", "m_DrawHeightmap");
             Add(1, "bool", "m_DrawInstanced");
             Add(1, "bool", "m_DrawTreesAndFoliage");
             Add(1, "bool", "m_StaticShadowCaster", 0x4000);
+            Add(1, "bool", "m_IgnoreQualitySettings", 0x4000);
             Add(1, "int", "m_ReflectionProbeUsage");
             AddPPtr(1, "PPtr<Material>", "m_MaterialTemplate");
             return new TypeTree { m_Nodes = nodes };

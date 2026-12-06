@@ -293,7 +293,7 @@ namespace AssetStudio.Modding
                 var meshFiltersByGameObjectId = BuildMeshFilterBindingsByGameObject(file, objectsSnapshot);
                 var skinnedMeshBindings = BuildSkinnedMeshBindings(file, objectsSnapshot);
                 var meshRendererBindings = BuildMeshRendererBindings(file, objectsSnapshot, meshFiltersByGameObjectId);
-                var animatorCount = objectsSnapshot.OfType<Animator>().Count();
+                var animationHierarchy = new AnimationHierarchyIndex(file, objectsSnapshot, skinnedMeshBindings, meshRendererBindings);
                 var seenRendererMeshRelations = new HashSet<string>(StringComparer.Ordinal);
 
                 result.SemanticRelations.SourceFiles.Add(new SemanticSourceFileEntry(
@@ -337,7 +337,7 @@ namespace AssetStudio.Modding
                             animator,
                             skinnedMeshBindings,
                             meshRendererBindings,
-                            animatorCount,
+                            animationHierarchy,
                             result.SemanticRelations);
                     }
                     else if (obj is RuntimeAnimatorController controller)
@@ -354,7 +354,7 @@ namespace AssetStudio.Modding
                             legacyAnimation,
                             skinnedMeshBindings,
                             meshRendererBindings,
-                            animatorCount,
+                            animationHierarchy,
                             result.SemanticRelations);
                     }
                     else if (obj is Avatar avatar)
@@ -2100,7 +2100,7 @@ namespace AssetStudio.Modding
             GameObject? current = child;
             var visited = new HashSet<long>();
 
-            for (var depth = 0; current != null && depth < 256; depth++)
+            for (var depth = 0; current != null && depth < MaxRendererAncestorDepth; depth++)
             {
                 if (!visited.Add(current.m_PathID))
                 {
@@ -2112,19 +2112,7 @@ namespace AssetStudio.Modding
                     return true;
                 }
 
-                var transform = ResolveTransformForGameObjectBackground(sourceFile, current);
-                if (transform?.m_Father == null || transform.m_Father.IsNull)
-                {
-                    return false;
-                }
-
-                var parentTransform = ResolveTransformBackground(sourceFile, transform.m_Father);
-                if (parentTransform == null)
-                {
-                    return false;
-                }
-
-                current = ResolveGameObjectBackground(sourceFile, parentTransform.m_GameObject);
+                current = GetRendererParent(sourceFile, current);
             }
 
             return false;
@@ -2466,9 +2454,7 @@ namespace AssetStudio.Modding
                         var entry = flattenedFiles[flatIndex];
                         try
                         {
-                            var fileRel = new SemanticAssetRelations();
-                            BuildSemanticRelationsForFilesBackground(new[] { entry.File }, fileRel, maxDegreeOfParallelism: 1);
-                            perFileRelations[flatIndex] = fileRel;
+                            perFileRelations[flatIndex] = BuildAssetReferenceIndexForFile(entry.File).SemanticRelations;
                         }
                         catch (Exception ex)
                         {
@@ -2487,13 +2473,15 @@ namespace AssetStudio.Modding
                         var rel = perFileRelations[flatIndex];
                         if (rel != null)
                         {
-                            var target = sourceRelations[entry.SourceIndex];
-                            if (target == null)
+                            if (sourceRelations[entry.SourceIndex] is { } target)
                             {
-                                target = new SemanticAssetRelations();
-                                sourceRelations[entry.SourceIndex] = target;
+                                target.Merge(rel);
                             }
-                            target.Merge(rel);
+                            else
+                            {
+                                sourceRelations[entry.SourceIndex] = rel;
+                            }
+                            perFileRelations[flatIndex] = null;
                         }
                     }
 
@@ -3010,6 +2998,7 @@ namespace AssetStudio.Modding
             private Dictionary<(int FileId, long PathId), (ResolvedSemanticPPtr Resolved, int ArenaIndex)>? _externalPPtrCache;
             private AssetHandleOrigin? _localOrigin;
             private string? _localUniqueIdPrefix;
+            private Dictionary<long, string>? _localUniqueIds;
 
             public FileSemanticLookupContext(SerializedFile sourceFile)
             {
@@ -3099,8 +3088,14 @@ namespace AssetStudio.Modding
 
             public string BuildLocalUniqueId(long pathId)
             {
-                _localUniqueIdPrefix ??= LocalOrigin.UniqueIdPrefix + "#";
-                return string.Concat(_localUniqueIdPrefix, pathId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                _localUniqueIds ??= new Dictionary<long, string>();
+                if (!_localUniqueIds.TryGetValue(pathId, out var id))
+                {
+                    _localUniqueIdPrefix ??= LocalOrigin.UniqueIdPrefix + "#";
+                    id = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{_localUniqueIdPrefix}{pathId}");
+                    _localUniqueIds.Add(pathId, id);
+                }
+                return id;
             }
 
             public SerializedFile? GetLoadedExternalFile(int fileId)

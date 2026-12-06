@@ -1316,25 +1316,7 @@ public partial class MainWindow
 
             if (loadedSf != null)
             {
-                var goCount = 0;
-                var rendererCount = 0;
-                if (loadedSf.m_Objects != null && loadedSf.m_Objects.Count > 0)
-                {
-                    for (var i = 0; i < loadedSf.m_Objects.Count; i++)
-                    {
-                        var info = loadedSf.m_Objects[i];
-                        if (info == null) continue;
-                        if (info.classID == (int)ClassIDType.GameObject) goCount++;
-                        else if (info.classID == (int)ClassIDType.MeshRenderer || info.classID == (int)ClassIDType.SkinnedMeshRenderer) rendererCount++;
-                    }
-                    return (goCount, rendererCount);
-                }
-
-                foreach (var obj in loadedSf.Objects)
-                {
-                    if (obj is GameObject) goCount++;
-                    else if (obj is MeshRenderer || obj is SkinnedMeshRenderer) rendererCount++;
-                }
+                var (goCount, rendererCount, _) = ProjectLoadingService.CountSceneObjectsInSerializedFile(loadedSf);
                 return (goCount, rendererCount);
             }
 

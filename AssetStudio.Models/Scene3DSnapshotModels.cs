@@ -45,6 +45,10 @@ public sealed class Scene3DUniqueMesh
     public int MeshIndex { get; init; }
     public string Name { get; init; } = string.Empty;
     public Mesh? SourceMesh { get; set; }
+    public TerrainPatch? TerrainPatch { get; init; }
+    public TerrainData? SourceTerrain { get; init; }
+    public string TerrainDataId => TerrainPatch.HasValue
+        ? AssetHandle.BuildUniqueID(MeshSourceFileName, MeshOriginalPath, MeshPathId) : string.Empty;
     public Scene3DMeshGeometryPayload? PreparedGeometry { get; set; }
     public ColliderMeshGeometry? ColliderGeometry { get; init; }
     public string MeshSourceFileName { get; init; } = string.Empty;
@@ -382,7 +386,8 @@ public sealed record Scene3DTextureRef(
     int TextureIndex,
     string AssetUniqueId,
     bool PreserveAlpha,
-    bool IsNormalMap = false);
+    bool IsNormalMap = false,
+    int TerrainMeshIndex = -1);
 
 public sealed record Scene3DResolvedSurface(
     System.Numerics.Vector4 BaseColor,
@@ -416,6 +421,7 @@ public sealed record Scene3DResolvedSurface(
 
 public sealed class Scene3DRenderItem
 {
+    public string TerrainDataId { get; init; } = string.Empty;
     public int Index { get; init; }
     public int MeshIndex { get; init; } = -1;
     public int TextureIndex { get; init; } = -1;

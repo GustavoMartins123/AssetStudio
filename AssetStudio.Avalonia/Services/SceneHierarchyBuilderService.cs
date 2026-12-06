@@ -46,6 +46,7 @@ namespace AssetStudio.Avalonia.Services
                 ClassIDType.MeshFilter,
                 ClassIDType.MeshRenderer,
                 ClassIDType.SkinnedMeshRenderer,
+                ClassIDType.Terrain,
                 ClassIDType.Animator,
                 ClassIDType.Animation,
                 ClassIDType.LODGroup,
@@ -69,7 +70,8 @@ namespace AssetStudio.Avalonia.Services
                 ClassIDType.RectTransform,
                 ClassIDType.MeshFilter,
                 ClassIDType.MeshRenderer,
-                ClassIDType.SkinnedMeshRenderer
+                ClassIDType.SkinnedMeshRenderer,
+                ClassIDType.Terrain
             };
         }
 
@@ -794,7 +796,10 @@ namespace AssetStudio.Avalonia.Services
                         SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
                     }
 
-                    if (go.m_MeshRenderer != null || go.m_SkinnedMeshRenderer != null)
+                    if (go.m_MeshRenderer != null || go.m_SkinnedMeshRenderer != null ||
+                        (go.m_Components is { Length: > 0 } components && Array.Exists(components, static ptr =>
+                            ptr != null && ptr.TryGetAssetsFile(out var file) &&
+                            file.ObjectInfoDic?.GetValueOrDefault(ptr.m_PathID)?.classID == (int)ClassIDType.Terrain)))
                     {
                         localRendererCount++;
                     }

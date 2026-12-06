@@ -1140,6 +1140,7 @@ public partial class MainWindow
                 loadedTexCount = StreamSnapshotTexturesToGpu(
                     snapshot,
                     shouldCancel: () => token.IsCancellationRequested,
+                    cancellationToken: token,
                     onProgress: (done, total) =>
                     {
                         loadedTexCount = done;
@@ -1256,7 +1257,7 @@ public partial class MainWindow
                         StreamSnapshotTexturesToGpu(
                             snapshot,
                             shouldCancel: () => texToken.IsCancellationRequested,
-                            forceGlUpload: true);
+                            forceGlUpload: true, cancellationToken: texToken);
                     }
                     completed = !texToken.IsCancellationRequested;
                 }
@@ -1290,7 +1291,8 @@ public partial class MainWindow
         Action<int, int>? onProgress = null,
         bool forceGlUpload = false,
         Func<int, bool>? textureIndexFilter = null,
-        Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? onTextureBatch = null)
+        Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? onTextureBatch = null,
+        CancellationToken cancellationToken = default)
     {
         if (snapshot == null || snapshot.UniqueTextures.Count == 0 || GLPreviewControl == null)
         {
@@ -1376,6 +1378,17 @@ public partial class MainWindow
         {
             if (shouldCancel()) return loadedTexCount;
             var texRef = prioritizedTextures[i];
+            if (texRef.TerrainMeshIndex >= 0)
+            {
+                using var terrainAssets = new Scene3DShaderAssetSession(assetsManager, ResolveSceneDependencyDiskPath);
+                var paint = terrainAssets.ReadTerrainAlbedo(snapshot.UniqueMeshes[texRef.TerrainMeshIndex],
+                    TerrainMeshConverter.DefaultMaxBakedTextureSize, cancellationToken);
+                ConvertBgraToPreviewRgbaInPlace(paint.Bgra, false);
+                pendingBatch.Add((texRef.TextureIndex, paint.Bgra, paint.Width, paint.Height, false));
+                loadedTexCount++;
+                FlushBatch(force: false);
+                continue;
+            }
             if (string.IsNullOrWhiteSpace(texRef.AssetUniqueId)) continue;
             bool isBaseMap = baseMapTextureIndices.Contains(texRef.TextureIndex);
             bool isMaskMap = maskTextureIndices.Contains(texRef.TextureIndex);

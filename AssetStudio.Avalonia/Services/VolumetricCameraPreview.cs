@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -47,32 +48,32 @@ internal static class VolumetricCameraPreview
         var volumeSettings = new NumericsVector4[densityVolumeSlots];
         Array.Fill(volumeSettings, new NumericsVector4(0, -1, 0, 0));
         var lightColor = new NumericsVector4(light.Color, 0);
-        ops.Add(Draw(Directional, 0) with
+        var directional = Draw(Directional, 0);
+        var lightValues = new Dictionary<string, NumericsVector4>
+        {
+            ["Density"] = new(0.613f, 8, 0, 0.01f),
+            ["SunSize"] = new(0, 1, 0, 0),
+            ["MaxRayDistance"] = new(64, 64, 0, 0),
+            ["_SpotLightParams"] = new(-light.Direction, 0),
+            ["LightColour"] = lightColor,
+            ["LightColour2"] = lightColor,
+            ["TintPercent"] = NumericsVector4.Zero,
+            ["ExtinctionEffect"] = NumericsVector4.Zero,
+            ["AmbientStrength"] = new(0.5f),
+            ["AmbientSkyColor"] = NumericsVector4.One,
+            ["hxRayOffset"] = NumericsVector4.Zero,
+            ["HxTileSize"] = new(5),
+            ["VolumeScale"] = new(name == Directional ? 1 : 0.5f),
+            ["FirstLight"] = NumericsVector4.One,
+            ["ShadowBias"] = NumericsVector4.Zero
+        };
+        BindScattering(directional.Pass, lightValues);
+        ops.Add(directional with
         {
             Output = name == Directional ? null : rays,
             Inputs = new Dictionary<string, ShaderPreviewRenderTarget> { [Depth] = depth },
             VectorArrays = new Dictionary<string, NumericsVector4[]> { ["hxVolumeSettingsOld"] = volumeSettings },
-            Values = new Dictionary<string, NumericsVector4>
-            {
-                // Camera profile values for density, samples, extinction, scattering and sun.
-                ["Density"] = new(0.613f, 8, 0, 0.01f),
-                ["Phase"] = Phase(0.277f),
-                ["Phase2"] = Phase(0.9999f),
-                ["SunSize"] = new(0, 1, 0, 0),
-                ["MaxRayDistance"] = new(64, 64, 0, 0),
-                ["_SpotLightParams"] = new(-light.Direction, 0),
-                ["LightColour"] = lightColor,
-                ["LightColour2"] = lightColor,
-                ["TintPercent"] = NumericsVector4.Zero,
-                ["ExtinctionEffect"] = NumericsVector4.Zero,
-                ["AmbientStrength"] = new(0.5f),
-                ["AmbientSkyColor"] = NumericsVector4.One,
-                ["hxRayOffset"] = NumericsVector4.Zero,
-                ["HxTileSize"] = new(5),
-                ["VolumeScale"] = new(name == Directional ? 1 : 0.5f),
-                ["FirstLight"] = NumericsVector4.One,
-                ["ShadowBias"] = NumericsVector4.Zero
-            }
+            Values = lightValues
         });
         if (name == Directional)
         {
@@ -153,8 +154,25 @@ internal static class VolumetricCameraPreview
         return shaders;
     }
 
-    private static NumericsVector4 Phase(float scattering) =>
-        new(1 / (4 * MathF.PI), 1 - scattering * scattering, 1 + scattering * scattering, 2 * scattering);
+    private static void BindScattering(LegacyShaderPreviewPass pass, Dictionary<string, NumericsVector4> values)
+    {
+        // Hx exposes one Henyey–Greenstein coefficient vector per lobe. The first has no ordinal.
+        const string uniform = "Phase";
+        ReadOnlySpan<float> anisotropies = [0.277f, 0.9999f];
+        foreach (var stage in pass.Stages)
+        foreach (var buffer in stage.Buffers)
+        foreach (var parameter in buffer.Parameters)
+        {
+            if (!parameter.Name.StartsWith(uniform, StringComparison.Ordinal)) continue;
+            var suffix = parameter.Name.AsSpan(uniform.Length);
+            int lobe = 1;
+            if (!suffix.IsEmpty && !int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out lobe)) continue;
+            if (lobe < 1 || lobe > anisotropies.Length)
+                throw new NotSupportedException($"Unknown scattering lobe '{parameter.Name}' in '{pass.ShaderName}'.");
+            float g = anisotropies[lobe - 1];
+            values[parameter.Name] = new(1 / (4 * MathF.PI), 1 - g * g, 1 + g * g, 2 * g);
+        }
+    }
 
     private static ShaderPreviewTexture CreateDitherTile()
     {

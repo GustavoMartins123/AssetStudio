@@ -67,6 +67,7 @@ public partial class MainWindow
 
     private readonly record struct Scene3DRealMaterialVariantKey(
         Scene3DEditKey BaseKey,
+        string TerrainDataId,
         bool IsLightmapped,
         bool HasDirLightmap,
         bool HasShadowMask);
@@ -963,7 +964,7 @@ public partial class MainWindow
         int generation,
         CancellationToken prepToken)
     {
-        var activeSnap = _scene3DShaderSnapshot;
+        if (_scene3DShaderSnapshot is not { } activeSnap) return;
         List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>? eligible = null;
         for (int i = 0; i < batch.Count; i++)
         {
@@ -1082,7 +1083,8 @@ public partial class MainWindow
                         int idx = capturedUploaded[i];
                         if (!_scene3DShaderMeshTiers.TryGetValue(idx, out var tier) || tier == Scene3DShaderMeshTier.None)
                         {
-                            _scene3DShaderMeshTiers[idx] = Scene3DShaderMeshTier.FastUploaded;
+                            _scene3DShaderMeshTiers[idx] = activeSnap.UniqueMeshes[idx].TerrainPatch.HasValue
+                                ? Scene3DShaderMeshTier.FullReady : Scene3DShaderMeshTier.FastUploaded;
                             anyAdded = true;
                         }
                     }
@@ -2066,7 +2068,8 @@ public partial class MainWindow
             var usage = EnsureStreamCacheBoundToSnapshot(request.Snapshot);
             _ = Task.Run(() => StreamSnapshotTexturesToGpu(request.Snapshot,
                 () => prepToken.IsCancellationRequested, textureIndexFilter: neededTextures.Contains,
-                onTextureBatch: batch => DispatchFallbackTextureGpuUploads(worker, request.Snapshot, usage, batch, generation, prepToken)), prepToken);
+                onTextureBatch: batch => DispatchFallbackTextureGpuUploads(worker, request.Snapshot, usage, batch, generation, prepToken),
+                cancellationToken: prepToken), prepToken);
         }
 
         void RequestTexture(int index)
@@ -3111,7 +3114,7 @@ public partial class MainWindow
         hasDirLightmap = lightmap?.DirLightmap.IsValid == true;
         hasShadowMask = lightmap?.ShadowMask.IsValid == true;
 
-        var variantKey = new Scene3DRealMaterialVariantKey(baseKey, isLightmapped, hasDirLightmap, hasShadowMask);
+        var variantKey = new Scene3DRealMaterialVariantKey(baseKey, item.TerrainDataId, isLightmapped, hasDirLightmap, hasShadowMask);
         key = _scene3DShaderMaterialKeys.GetOrAdd(
             variantKey,
             _ => Interlocked.Increment(ref _scene3DShaderNextMaterialKey));

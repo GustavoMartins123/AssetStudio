@@ -29,7 +29,7 @@ internal sealed record PreparedScene3DShaderMesh(ShaderPreviewRenderer.Vertex[] 
 /// Never mutates the main <see cref="AssetsManager"/> collections, never triggers UI asset-list
 /// callbacks, and never sweeps unrelated <c>m_Externals</c> bundles.
 /// </summary>
-internal sealed class Scene3DShaderAssetSession : IDisposable
+internal sealed partial class Scene3DShaderAssetSession : IDisposable
 {
     internal const int DefaultMaxOpenBundles = 24;
     private const int MaxVariantParentDepth = 8;
@@ -223,6 +223,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
         if (snapshot.Environment is { UsesUniversalPipeline: true } environment)
             options = (options ?? Scene3DShaderPrepareOptions.Default).WithUniversalEnvironment(environment);
+        if (item.TerrainDataId.Length != 0)
+            options = (options ?? Scene3DShaderPrepareOptions.Default) with { TerrainMesh = snapshot.UniqueMeshes[item.MeshIndex] };
 
         if (_disposed)
         {
@@ -257,7 +259,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                     return prepared;
                 }
             }
-            else if (item.GameObjectPathId != 0)
+            else if (item.GameObjectPathId != 0 && item.TerrainDataId.Length == 0)
             {
                 var prepared = TryPrepareMaterialFromGameObject(
                     item.SourceFileName,
@@ -275,7 +277,9 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
 
             Interlocked.Increment(ref _missingMaterialCount);
             string warnKey = BuildMaterialFailureKey(item);
-            string diagnostic = BuildMissingMaterialDiagnostic(item, slot);
+            string diagnostic = item.TerrainDataId.Length != 0 && item.MaterialPathId == 0
+                ? "the Terrain component has no material template"
+                : BuildMissingMaterialDiagnostic(item, slot);
             LogWarningOnce(
                 warnKey,
                 "missing-material",
@@ -552,6 +556,12 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             }
 
             var unique = snapshot.UniqueMeshes[meshIndex];
+            if (unique.TerrainPatch is { } patch)
+            {
+                var payload = capturedFallbackPayload ?? Scene3DTerrainGeometry.Build(unique.SourceTerrain ??
+                    ReadTerrainData(unique.MeshSourceFileName, unique.MeshOriginalPath, unique.MeshPathId, cancellationToken), patch);
+                return payload.IsValid ? ConvertPayloadToVertices(payload) with { HasFullVertexData = true } : null;
+            }
 
             // 1. Prefer the retained Unity Mesh directly when available so tangents, vertex colors,
             //    and UV1 are preserved without disk I/O.
@@ -676,6 +686,15 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 TryTrimLruToCapacity(blocking: false);
             }
         }
+    }
+
+    internal TerrainData ReadTerrainData(string fileName, string? originalPath, long pathId, CancellationToken token)
+    {
+        string? diskPath = originalPath ?? ResolveDiskPathForSerializedFileName(fileName);
+        var data = File.Exists(diskPath)
+            ? TryLoadObjectEphemerally<TerrainData>(fileName, pathId, ClassIDType.TerrainData, token, diskPath)
+            : TryGetObjectReadOnly<TerrainData>(_mainAssetsManager, fileName, pathId, ClassIDType.TerrainData, originalPath);
+        return data ?? throw new InvalidDataException($"Cannot read TerrainData '{fileName}#{pathId}'.");
     }
 
     internal static PreparedScene3DShaderMesh? PrepareMeshVertices(
@@ -1514,15 +1533,12 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
-        var prepared = ShaderPreviewService.PrepareForScene3D(
-            shader,
-            material,
-            loadExternalSources,
-            resolveAsset,
-            cancellationToken,
-            cache: cache,
-            sceneOptions: options,
-            isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
+        ShaderPreviewScene Prepare(Shader program, Material? template, Scene3DShaderPrepareOptions? settings) =>
+            ShaderPreviewService.PrepareForScene3D(program, template, loadExternalSources, resolveAsset, cancellationToken,
+                cache: cache, sceneOptions: settings, isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
+        var prepared = options?.TerrainMesh != null && cache.GetOrAddReader(shader).TextureDefaults.ContainsKey("_Control")
+            ? PrepareTerrainMaterial(shader, material, options, cache, Prepare, cancellationToken)
+            : Prepare(shader, material, options);
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
             Interlocked.Increment(ref _unsupportedShaderCount);

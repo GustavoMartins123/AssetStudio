@@ -5,6 +5,12 @@ using System.IO;
 
 namespace AssetStudio
 {
+    public readonly record struct TerrainPatch(int X, int Z, int Width, int Height);
+
+    public sealed record TerrainPaintLayer(SerializedFile File, PPtr<Texture2D> Diffuse, PPtr<Texture2D>? Normal,
+        PPtr<Texture2D>? Mask, Vector2 TileSize, Vector2 TileOffset, float Metallic, float Smoothness, float NormalScale,
+        Vector4 DiffuseMin, Vector4 DiffuseMax, Vector4 MaskMin, Vector4 MaskMax);
+
     public sealed class TerrainConversionOptions
     {
         public int MaxGridResolution { get; init; } = TerrainMeshConverter.DefaultMaxGridResolution;
@@ -49,8 +55,6 @@ namespace AssetStudio
         public const int MinGridResolution = 2;
         public const int MaxAllowedGridResolution = 513;
         public const int DefaultMaxBakedTextureSize = 1024;
-        private const int MaxSplatLayers = 16;
-        private const int MaxAlphaTextures = 4;
 
         private sealed class DecodedSplatLayer
         {
@@ -61,13 +65,6 @@ namespace AssetStudio
             public required Vector2 TileOffset { get; init; }
         }
 
-        private sealed class DecodedAlphaMap
-        {
-            public required byte[] BgraPixels { get; init; }
-            public required int Width { get; init; }
-            public required int Height { get; init; }
-        }
-
         /// <summary>
         /// Builds Unity left-handed local-space terrain geometry, analytical normals, UVs, hole-filtered
         /// triangle indices, and optional composited splatmap albedo image bytes.
@@ -76,7 +73,8 @@ namespace AssetStudio
             TerrainData data,
             TerrainConversionOptions? options = null,
             Func<PPtr<Texture2D>, Texture2D?>? textureResolver = null,
-            Func<PPtr<TerrainLayer>, TerrainLayer?>? layerResolver = null)
+            Func<PPtr<TerrainLayer>, TerrainLayer?>? layerResolver = null,
+            TerrainPatch? patch = null)
         {
             if (data == null || !data.HasValidHeightmap)
             {
@@ -91,8 +89,12 @@ namespace AssetStudio
             var scale = hm.m_Scale;
 
             int maxGridRes = Math.Clamp(opts.MaxGridResolution, MinGridResolution, MaxAllowedGridResolution);
-            int gridW = Math.Clamp(srcW, MinGridResolution, maxGridRes);
-            int gridH = Math.Clamp(srcH, MinGridResolution, maxGridRes);
+            var region = patch ?? new TerrainPatch(0, 0, srcW, srcH);
+            if (region.Width < 2 || region.Height < 2 || region.X < 0 || region.Z < 0 ||
+                region.X > srcW - region.Width || region.Z > srcH - region.Height)
+                throw new ArgumentOutOfRangeException(nameof(patch));
+            int gridW = Math.Min(region.Width, maxGridRes);
+            int gridH = Math.Min(region.Height, maxGridRes);
 
             float terrainSizeX = (srcW - 1) * scale.X;
             float terrainSizeY = scale.Y;
@@ -100,18 +102,7 @@ namespace AssetStudio
             var terrainSize = new Vector3(terrainSizeX, terrainSizeY, terrainSizeZ);
 
             // Unity stores normalized heights in [0..32766] (0x7FFE); tolerate 32767 if present.
-            int expectedSampleCount = srcW * srcH;
-            short maxRaw = 0;
-            for (int i = 0; i < expectedSampleCount; i++)
-            {
-                if (rawHeights[i] > maxRaw)
-                {
-                    maxRaw = rawHeights[i];
-                }
-            }
-
-            float heightDenom = maxRaw > 32766 ? 32767f : 32766f;
-            float invDenomTimesScaleY = terrainSizeY / heightDenom;
+            float invDenomTimesScaleY = HeightUnit(hm);
 
             int vertCount = gridW * gridH;
             var gridHeights = new float[vertCount];
@@ -121,15 +112,15 @@ namespace AssetStudio
 
             float invGridWm1 = 1f / (gridW - 1);
             float invGridHm1 = 1f / (gridH - 1);
-            float cellSizeX = terrainSizeX * invGridWm1;
-            float cellSizeZ = terrainSizeZ * invGridHm1;
-            bool exactResolution = gridW == srcW && gridH == srcH;
+            float cellSizeX = (region.Width - 1) * scale.X * invGridWm1;
+            float cellSizeZ = (region.Height - 1) * scale.Z * invGridHm1;
+            bool exactResolution = gridW == region.Width && gridH == region.Height;
 
             for (int gz = 0; gz < gridH; gz++)
             {
-                float v = gz * invGridHm1;
-                float worldZ = gz * cellSizeZ;
-                float srcZf = v * (srcH - 1);
+                float srcZf = region.Z + (exactResolution ? gz : gz * invGridHm1 * (region.Height - 1));
+                float v = srcZf / (srcH - 1);
+                float worldZ = srcZf * scale.Z;
                 int sz0 = (int)srcZf;
                 int sz1 = Math.Min(srcH - 1, sz0 + 1);
                 float tz = srcZf - sz0;
@@ -140,18 +131,18 @@ namespace AssetStudio
 
                 for (int gx = 0; gx < gridW; gx++)
                 {
-                    float u = gx * invGridWm1;
-                    float worldX = gx * cellSizeX;
+                    float srcXf = region.X + (exactResolution ? gx : gx * invGridWm1 * (region.Width - 1));
+                    float u = srcXf / (srcW - 1);
+                    float worldX = srcXf * scale.X;
                     float y;
 
                     if (exactResolution)
                     {
-                        short raw = rawHeights[gz * srcW + gx];
+                        short raw = rawHeights[srcRow0 + region.X + gx];
                         y = Math.Clamp((int)raw, 0, 32767) * invDenomTimesScaleY;
                     }
                     else
                     {
-                        float srcXf = u * (srcW - 1);
                         int sx0 = (int)srcXf;
                         int sx1 = Math.Min(srcW - 1, sx0 + 1);
                         float tx = srcXf - sx0;
@@ -194,6 +185,15 @@ namespace AssetStudio
 
                     float dhdx = (gridHeights[rowOffset + xNext] - gridHeights[rowOffset + xPrev]) * invDx;
                     float dhdz = (gridHeights[rowNext + gx] - gridHeights[rowPrev + gx]) * invDz;
+                    if (patch.HasValue && exactResolution && (gx == 0 || gz == 0 || gx == gridW - 1 || gz == gridH - 1))
+                    {
+                        // Use the adjacent patch's samples at shared edges.
+                        int x = region.X + gx, z = region.Z + gz;
+                        int left = Math.Max(0, x - 1), right = Math.Min(srcW - 1, x + 1);
+                        int back = Math.Max(0, z - 1), front = Math.Min(srcH - 1, z + 1);
+                        dhdx = (Sample(right, z) - Sample(left, z)) / ((right - left) * scale.X);
+                        dhdz = (Sample(x, front) - Sample(x, back)) / ((front - back) * scale.Z);
+                    }
 
                     float nx = -dhdx;
                     float ny = 1f;
@@ -225,7 +225,7 @@ namespace AssetStudio
             for (int cz = 0; cz < cellsZ; cz++)
             {
                 int hz = hasHoles
-                    ? Math.Clamp((int)(((cz + 0.5f) / cellsZ) * holeH), 0, holeH - 1)
+                    ? region.Z + Math.Min((int)(((cz + 0.5f) / cellsZ) * (region.Height - 1)), region.Height - 2)
                     : 0;
 
                 int row0 = cz * gridW;
@@ -235,7 +235,7 @@ namespace AssetStudio
                 {
                     if (hasHoles)
                     {
-                        int hx = Math.Clamp((int)(((cx + 0.5f) / cellsX) * holeW), 0, holeW - 1);
+                        int hx = region.X + Math.Min((int)(((cx + 0.5f) / cellsX) * (region.Width - 1)), region.Width - 2);
                         if (holes![hz * holeW + hx] == 0)
                         {
                             skippedHoles++;
@@ -268,7 +268,6 @@ namespace AssetStudio
             {
                 bakedAlbedoBytes = TryCompositeSplatmapTexture(
                     data,
-                    terrainSize,
                     Math.Clamp(opts.MaxBakedTextureSize, 2, 4096),
                     opts.ImageFormat,
                     textureResolver,
@@ -295,7 +294,12 @@ namespace AssetStudio
                 BakedAlbedoHeight = bakedH,
                 CompositedLayerCount = compositedLayers
             };
+
+            float Sample(int x, int z) => Math.Max((short)0, rawHeights[z * srcW + x]) * invDenomTimesScaleY;
         }
+
+        public static float HeightUnit(TerrainHeightmap map) => map.m_Scale.Y /
+            (map.m_Heights.AsSpan(0, checked(map.EffectiveWidth * map.EffectiveHeight)).Contains(short.MaxValue) ? 32767f : 32766f);
 
         /// <summary>
         /// Converts a Unity <see cref="Terrain"/> and its <see cref="TerrainData"/> into
@@ -430,296 +434,106 @@ namespace AssetStudio
         }
 
         private static byte[]? TryCompositeSplatmapTexture(
-            TerrainData data,
-            Vector3 terrainSize,
-            int maxTextureSize,
-            ImageFormat imageFormat,
-            Func<PPtr<Texture2D>, Texture2D?>? textureResolver,
-            Func<PPtr<TerrainLayer>, TerrainLayer?>? layerResolver,
-            out int outWidth,
-            out int outHeight,
-            out int compositedLayerCount)
+            TerrainData data, int maxTextureSize, ImageFormat imageFormat,
+            Func<PPtr<Texture2D>, Texture2D?>? textureResolver, Func<PPtr<TerrainLayer>, TerrainLayer?>? layerResolver,
+            out int outWidth, out int outHeight, out int compositedLayerCount)
         {
-            outWidth = 0;
-            outHeight = 0;
-            compositedLayerCount = 0;
-
-            var splatDb = data.m_SplatDatabase;
-            if (splatDb == null)
-            {
-                return null;
-            }
-
-            // 1. Decode diffuse layers (2018.3+ TerrainLayers first, fallback to legacy SplatPrototypes).
-            var layers = new List<DecodedSplatLayer?>();
-            int maxDiffuseW = 0;
-            int maxDiffuseH = 0;
-            int validLayerCount = 0;
-
-            if (splatDb.m_TerrainLayers is { Count: > 0 })
-            {
-                int count = Math.Min(splatDb.m_TerrainLayers.Count, MaxSplatLayers);
-                for (int i = 0; i < count; i++)
-                {
-                    var layerPtr = splatDb.m_TerrainLayers[i];
-                    var layer = ResolveTerrainLayer(data, layerPtr, layerResolver);
-                    if (layer == null)
-                    {
-                        layers.Add(null);
-                        continue;
-                    }
-
-                    var tex = ResolveTexture2D(layer, layer.m_DiffuseTexture, textureResolver);
-                    var decoded = TryDecodeTextureBgraBottomUp(tex);
-                    if (decoded == null)
-                    {
-                        layers.Add(null);
-                        continue;
-                    }
-
-                    var tileSize = new Vector2(
-                        float.IsFinite(layer.m_TileSize.X) && MathF.Abs(layer.m_TileSize.X) > 1e-4f ? layer.m_TileSize.X : 15f,
-                        float.IsFinite(layer.m_TileSize.Y) && MathF.Abs(layer.m_TileSize.Y) > 1e-4f ? layer.m_TileSize.Y : 15f);
-                    var tileOffset = new Vector2(
-                        float.IsFinite(layer.m_TileOffset.X) ? layer.m_TileOffset.X : 0f,
-                        float.IsFinite(layer.m_TileOffset.Y) ? layer.m_TileOffset.Y : 0f);
-
-                    layers.Add(new DecodedSplatLayer
-                    {
-                        BgraPixels = decoded.Value.Pixels,
-                        Width = decoded.Value.Width,
-                        Height = decoded.Value.Height,
-                        TileSize = tileSize,
-                        TileOffset = tileOffset
-                    });
-                    validLayerCount++;
-                    if (decoded.Value.Width > maxDiffuseW) maxDiffuseW = decoded.Value.Width;
-                    if (decoded.Value.Height > maxDiffuseH) maxDiffuseH = decoded.Value.Height;
-                }
-            }
-            else if (splatDb.m_Splats is { Count: > 0 })
-            {
-                int count = Math.Min(splatDb.m_Splats.Count, MaxSplatLayers);
-                for (int i = 0; i < count; i++)
-                {
-                    var proto = splatDb.m_Splats[i];
-                    if (proto?.texture == null)
-                    {
-                        layers.Add(null);
-                        continue;
-                    }
-
-                    var tex = ResolveTexture2D(data, proto.texture, textureResolver);
-                    var decoded = TryDecodeTextureBgraBottomUp(tex);
-                    if (decoded == null)
-                    {
-                        layers.Add(null);
-                        continue;
-                    }
-
-                    var tileSize = new Vector2(
-                        float.IsFinite(proto.tileSize.X) && MathF.Abs(proto.tileSize.X) > 1e-4f ? proto.tileSize.X : 15f,
-                        float.IsFinite(proto.tileSize.Y) && MathF.Abs(proto.tileSize.Y) > 1e-4f ? proto.tileSize.Y : 15f);
-                    var tileOffset = new Vector2(
-                        float.IsFinite(proto.tileOffset.X) ? proto.tileOffset.X : 0f,
-                        float.IsFinite(proto.tileOffset.Y) ? proto.tileOffset.Y : 0f);
-
-                    layers.Add(new DecodedSplatLayer
-                    {
-                        BgraPixels = decoded.Value.Pixels,
-                        Width = decoded.Value.Width,
-                        Height = decoded.Value.Height,
-                        TileSize = tileSize,
-                        TileOffset = tileOffset
-                    });
-                    validLayerCount++;
-                    if (decoded.Value.Width > maxDiffuseW) maxDiffuseW = decoded.Value.Width;
-                    if (decoded.Value.Height > maxDiffuseH) maxDiffuseH = decoded.Value.Height;
-                }
-            }
-
-            if (validLayerCount == 0)
-            {
-                return null;
-            }
-
-            // 2. Decode alphamap textures (RGBA -> 4 layers per alphamap).
-            var alphaMaps = new List<DecodedAlphaMap?>();
-            int alphaW = 0;
-            int alphaH = 0;
-            if (splatDb.m_AlphaTextures is { Count: > 0 })
-            {
-                int count = Math.Min(splatDb.m_AlphaTextures.Count, MaxAlphaTextures);
-                for (int i = 0; i < count; i++)
-                {
-                    var alphaTex = ResolveTexture2D(data, splatDb.m_AlphaTextures[i], textureResolver);
-                    var decoded = TryDecodeTextureBgraBottomUp(alphaTex);
-                    if (decoded == null)
-                    {
-                        alphaMaps.Add(null);
-                        continue;
-                    }
-
-                    alphaMaps.Add(new DecodedAlphaMap
-                    {
-                        BgraPixels = decoded.Value.Pixels,
-                        Width = decoded.Value.Width,
-                        Height = decoded.Value.Height
-                    });
-                    if (decoded.Value.Width > alphaW) alphaW = decoded.Value.Width;
-                    if (decoded.Value.Height > alphaH) alphaH = decoded.Value.Height;
-                }
-            }
-
-            int targetW = alphaW > 0
-                ? alphaW
-                : (splatDb.m_AlphamapResolution > 0 ? splatDb.m_AlphamapResolution : maxDiffuseW);
-            int targetH = alphaH > 0
-                ? alphaH
-                : (splatDb.m_AlphamapResolution > 0 ? splatDb.m_AlphamapResolution : maxDiffuseH);
-
-            outWidth = Math.Clamp(targetW, 2, maxTextureSize);
-            outHeight = Math.Clamp(targetH, 2, maxTextureSize);
-            compositedLayerCount = validLayerCount;
-
-            // Find first valid layer for fallback when no alphamap or zero-weight pixels exist.
-            DecodedSplatLayer? fallbackLayer = null;
-            for (int i = 0; i < layers.Count; i++)
-            {
-                if (layers[i] != null)
-                {
-                    fallbackLayer = layers[i];
-                    break;
-                }
-            }
-
-            bool hasUsableAlphaMap = false;
-            for (int i = 0; i < alphaMaps.Count; i++)
-            {
-                if (alphaMaps[i] != null)
-                {
-                    hasUsableAlphaMap = true;
-                    break;
-                }
-            }
-
-            var outBgra = new byte[outWidth * outHeight * 4];
-            float sizeX = terrainSize.X > 1e-4f ? terrainSize.X : 1f;
-            float sizeZ = terrainSize.Z > 1e-4f ? terrainSize.Z : 1f;
-
-            // Write top-down PNG pixel buffer: py=0 => v_unity=1 (z=max), py=outHeight-1 => v_unity=0 (z=0).
-            for (int py = 0; py < outHeight; py++)
-            {
-                float vUnity = 1f - ((py + 0.5f) / outHeight);
-                float worldZ = vUnity * sizeZ;
-                int outRow = py * outWidth * 4;
-
-                for (int px = 0; px < outWidth; px++)
-                {
-                    float uUnity = (px + 0.5f) / outWidth;
-                    float worldX = uUnity * sizeX;
-
-                    float accR = 0f, accG = 0f, accB = 0f;
-                    float totalWeight = 0f;
-
-                    if (hasUsableAlphaMap)
-                    {
-                        for (int a = 0; a < alphaMaps.Count; a++)
-                        {
-                            var alphaMap = alphaMaps[a];
-                            if (alphaMap == null)
-                            {
-                                continue;
-                            }
-
-                            int ax = Math.Clamp((int)(uUnity * alphaMap.Width), 0, alphaMap.Width - 1);
-                            int ay = Math.Clamp((int)(vUnity * alphaMap.Height), 0, alphaMap.Height - 1);
-                            int aOff = (ay * alphaMap.Width + ax) * 4;
-
-                            // SKColorType.Bgra8888 layout: [0]=B, [1]=G, [2]=R, [3]=A!
-                            // Unity alphamap channel order: R=layer 0, G=layer 1, B=layer 2, A=layer 3.
-                            float w0 = alphaMap.BgraPixels[aOff + 2] * (1f / 255f); // R
-                            float w1 = alphaMap.BgraPixels[aOff + 1] * (1f / 255f); // G
-                            float w2 = alphaMap.BgraPixels[aOff + 0] * (1f / 255f); // B
-                            float w3 = alphaMap.BgraPixels[aOff + 3] * (1f / 255f); // A
-
-                            int baseLayer = a * 4;
-                            AccumulateLayer(layers, baseLayer + 0, w0, worldX, worldZ, ref accR, ref accG, ref accB, ref totalWeight);
-                            AccumulateLayer(layers, baseLayer + 1, w1, worldX, worldZ, ref accR, ref accG, ref accB, ref totalWeight);
-                            AccumulateLayer(layers, baseLayer + 2, w2, worldX, worldZ, ref accR, ref accG, ref accB, ref totalWeight);
-                            AccumulateLayer(layers, baseLayer + 3, w3, worldX, worldZ, ref accR, ref accG, ref accB, ref totalWeight);
-                        }
-                    }
-
-                    byte finalR, finalG, finalB;
-                    if (totalWeight > 1e-5f)
-                    {
-                        float invW = 1f / totalWeight;
-                        finalR = ClampByte(accR * invW);
-                        finalG = ClampByte(accG * invW);
-                        finalB = ClampByte(accB * invW);
-                    }
-                    else if (fallbackLayer != null)
-                    {
-                        SampleLayerPixel(fallbackLayer, worldX, worldZ, out finalR, out finalG, out finalB);
-                    }
-                    else
-                    {
-                        finalR = 143;
-                        finalG = 150;
-                        finalB = 133;
-                    }
-
-                    int dstOff = outRow + px * 4;
-                    outBgra[dstOff + 0] = finalB;
-                    outBgra[dstOff + 1] = finalG;
-                    outBgra[dstOff + 2] = finalR;
-                    outBgra[dstOff + 3] = 255;
-                }
-            }
-
-            try
-            {
-                using var bitmap = ImageExtensions.CreateBgraUnpremulBitmap(outBgra, outWidth, outHeight, flipVertical: false);
-                using var encoded = bitmap.ConvertToStream(imageFormat);
-                return encoded.ToArray();
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"TerrainMeshConverter: failed to encode baked splatmap texture for '{data.m_Name}': {ex.Message}");
-                outWidth = 0;
-                outHeight = 0;
-                return null;
-            }
+            outWidth = outHeight = compositedLayerCount = 0;
+            var layers = ReadPaintLayers(data, (_, ptr) => layerResolver != null ? layerResolver(ptr) : Resolve(ptr));
+            if (!Array.Exists(layers, layer => layer != null)) return null;
+            var paint = CompositePaint(data, layers, (_, ptr) => textureResolver != null ? textureResolver(ptr) : Resolve(ptr), maxTextureSize);
+            using var bitmap = ImageExtensions.CreateBgraUnpremulBitmap(paint.Bgra, paint.Width, paint.Height, flipVertical: false);
+            using var encoded = bitmap.ConvertToStream(imageFormat);
+            outWidth = paint.Width;
+            outHeight = paint.Height;
+            compositedLayerCount = Array.FindAll(layers, layer => layer != null).Length;
+            return encoded.ToArray();
         }
 
-        private static void AccumulateLayer(
-            List<DecodedSplatLayer?> layers,
-            int layerIndex,
-            float weight,
-            float worldX,
-            float worldZ,
-            ref float accR,
-            ref float accG,
-            ref float accB,
-            ref float totalWeight)
+        private static T? Resolve<T>(PPtr<T> ptr) where T : Object
         {
-            if (weight <= 1e-5f || layerIndex >= layers.Count)
+            if (!ptr.TryGetAssetsFile(out var file)) return null;
+            if (file.TryGetObject(ptr.m_PathID, out var obj)) return obj as T;
+            var handle = file.assetsManager.ProjectIndex.GetHandle(file, ptr.m_PathID);
+            return handle == null ? null : file.assetsManager.ResolveHandle(handle) as T;
+        }
+
+        public static TerrainPaintLayer?[] ReadPaintLayers(TerrainData data, Func<SerializedFile, PPtr<TerrainLayer>, TerrainLayer?> resolve)
+        {
+            var db = data.m_SplatDatabase;
+            if (db.m_TerrainLayers.Count == 0)
+                return db.m_Splats.ConvertAll<TerrainPaintLayer?>(s => s.texture == null || s.texture.IsNull ? null :
+                    new(data.assetsFile, s.texture, s.normalMap, null, s.tileSize, s.tileOffset, s.specularMetallic.W,
+                        s.smoothness, 1, Vector4.Zero, new(1, 1, 1, 1), Vector4.Zero, new(1, 1, 1, 1))).ToArray();
+            return db.m_TerrainLayers.ConvertAll<TerrainPaintLayer?>(ptr =>
             {
-                return;
+                if (ptr.IsNull) return null;
+                var layer = resolve(data.assetsFile, ptr) ?? throw new InvalidDataException($"Cannot read terrain layer {ptr.m_PathID} of '{data.m_Name}'.");
+                return new(layer.assetsFile, layer.m_DiffuseTexture, layer.m_NormalMapTexture, layer.m_MaskMapTexture,
+                    layer.m_TileSize, layer.m_TileOffset, layer.m_Metallic, layer.m_Smoothness, layer.m_NormalScale,
+                    layer.m_DiffuseRemapMin, layer.m_DiffuseRemapMax, layer.m_MaskMapRemapMin, layer.m_MaskMapRemapMax);
+            }).ToArray();
+        }
+
+        public static (byte[] Bgra, int Width, int Height) CompositePaint(TerrainData data, TerrainPaintLayer?[] layers,
+            Func<SerializedFile, PPtr<Texture2D>, Texture2D?> resolve, int maxSize, System.Threading.CancellationToken token = default)
+        {
+            var controls = data.m_SplatDatabase.m_AlphaTextures;
+            if (layers.Length == 0 || controls.Count != (layers.Length + 3) / 4)
+                throw new InvalidDataException($"TerrainData '{data.m_Name}' has {layers.Length} layers and {controls.Count} control maps.");
+
+            (byte[] Pixels, int Width, int Height) Decode(SerializedFile owner, PPtr<Texture2D> ptr)
+            {
+                token.ThrowIfCancellationRequested();
+                var texture = resolve(owner, ptr);
+                return TryDecodeTextureBgraBottomUp(texture)
+                    ?? throw new InvalidDataException($"Cannot decode terrain texture {ptr.m_PathID} for '{data.m_Name}'.");
             }
 
-            var layer = layers[layerIndex];
-            if (layer == null)
+            var maps = controls.ConvertAll(ptr => Decode(data.assetsFile, ptr));
+            var diffuse = Array.ConvertAll(layers, layer =>
             {
-                return;
+                if (layer == null) return null;
+                var image = Decode(layer.File, layer.Diffuse);
+                return new DecodedSplatLayer
+                {
+                    BgraPixels = image.Pixels, Width = image.Width, Height = image.Height,
+                    TileSize = layer.TileSize, TileOffset = layer.TileOffset
+                };
+            });
+            int width = Math.Min(maxSize, maps[0].Width), height = Math.Min(maxSize, maps[0].Height);
+            var bgra = new byte[checked(width * height * 4)];
+            var size = data.m_Heightmap.TerrainSize;
+            ReadOnlySpan<int> channels = [2, 1, 0, 3]; // RGBA weights stored as BGRA bytes
+            for (int y = 0; y < height; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                float v = 1 - (y + 0.5f) / height;
+                for (int x = 0; x < width; x++)
+                {
+                    float u = (x + 0.5f) / width;
+                    float r = 0, g = 0, b = 0, total = 0;
+                    for (int i = 0; i < layers.Length; i++)
+                    {
+                        var map = maps[i / 4];
+                        int texel = (int)(v * map.Height) * map.Width + (int)(u * map.Width);
+                        byte weight = map.Pixels[texel * 4 + channels[i % 4]];
+                        if (weight == 0) continue;
+                        var layer = diffuse[i] ?? throw new InvalidDataException($"Terrain '{data.m_Name}' paints an empty layer at index {i}.");
+                        SampleLayerPixel(layer, u * size.X, v * size.Z, out byte lr, out byte lg, out byte lb);
+                        r += weight * lr; g += weight * lg; b += weight * lb; total += weight;
+                    }
+                    int dst = (y * width + x) * 4;
+                    if (total > 0)
+                    {
+                        bgra[dst] = ClampByte(b / total);
+                        bgra[dst + 1] = ClampByte(g / total);
+                        bgra[dst + 2] = ClampByte(r / total);
+                    }
+                    bgra[dst + 3] = 255;
+                }
             }
-
-            SampleLayerPixel(layer, worldX, worldZ, out byte r, out byte g, out byte b);
-            accR += r * weight;
-            accG += g * weight;
-            accB += b * weight;
-            totalWeight += weight;
+            return (bgra, width, height);
         }
 
         private static void SampleLayerPixel(DecodedSplatLayer layer, float worldX, float worldZ, out byte r, out byte g, out byte b)
@@ -780,92 +594,5 @@ namespace AssetStudio
             }
         }
 
-        private static TerrainLayer? ResolveTerrainLayer(
-            TerrainData owner,
-            PPtr<TerrainLayer>? ptr,
-            Func<PPtr<TerrainLayer>, TerrainLayer?>? customResolver)
-        {
-            if (ptr == null || ptr.IsNull)
-            {
-                return null;
-            }
-
-            if (customResolver != null)
-            {
-                var custom = customResolver(ptr);
-                if (custom != null)
-                {
-                    return custom;
-                }
-            }
-
-            if (ptr.TryGet(out var layer) && layer != null)
-            {
-                return layer;
-            }
-
-            var manager = owner.assetsFile?.assetsManager;
-            if (manager != null)
-            {
-                SerializedFile[] snapshot;
-                lock (manager.loadLock)
-                {
-                    snapshot = manager.assetsFileList.ToArray();
-                }
-                for (int i = 0; i < snapshot.Length; i++)
-                {
-                    if (snapshot[i].TryGetObject(ptr.m_PathID, out var obj) && obj is TerrainLayer found)
-                    {
-                        return found;
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private static Texture2D? ResolveTexture2D(
-            Object owner,
-            PPtr<Texture2D>? ptr,
-            Func<PPtr<Texture2D>, Texture2D?>? customResolver)
-        {
-            if (ptr == null || ptr.IsNull)
-            {
-                return null;
-            }
-
-            if (customResolver != null)
-            {
-                var custom = customResolver(ptr);
-                if (custom != null)
-                {
-                    return custom;
-                }
-            }
-
-            if (ptr.TryGet(out var tex) && tex != null)
-            {
-                return tex;
-            }
-
-            var manager = owner.assetsFile?.assetsManager;
-            if (manager != null)
-            {
-                SerializedFile[] snapshot;
-                lock (manager.loadLock)
-                {
-                    snapshot = manager.assetsFileList.ToArray();
-                }
-                for (int i = 0; i < snapshot.Length; i++)
-                {
-                    if (snapshot[i].TryGetObject(ptr.m_PathID, out var obj) && obj is Texture2D found)
-                    {
-                        return found;
-                    }
-                }
-            }
-
-            return null;
-        }
     }
 }

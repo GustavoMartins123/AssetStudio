@@ -215,6 +215,41 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void NestedAnimatorsKeepBonePathsFromSiblingRenderers()
+        {
+            using var manager = new AssetsManager();
+            var file = CreateSyntheticSerializedFile(manager, "nested-rig.assets");
+            var (body, bodyTransform) = CreateNode(file, 1, 2, "Body");
+            var (face, faceTransform) = CreateNode(file, 3, 4, "Face", bodyTransform);
+            var (_, eye) = CreateNode(file, 5, 6, "Eye", faceTransform);
+            var (_, jaw) = CreateNode(file, 7, 8, "Jaw", faceTransform);
+            var (skin, _) = CreateNode(file, 9, 10, "Skin", bodyTransform);
+
+            var bodyAnimator = RegisterSyntheticObject<Animator>(file, 11, ClassIDType.Animator);
+            bodyAnimator.m_GameObject = new PPtr<GameObject>(0, body.m_PathID, file);
+            var faceAnimator = RegisterSyntheticObject<Animator>(file, 12, ClassIDType.Animator);
+            faceAnimator.m_GameObject = new PPtr<GameObject>(0, face.m_PathID, file);
+            var mesh = RegisterSyntheticObject<Mesh>(file, 13, ClassIDType.Mesh, "SkinMesh");
+            var renderer = RegisterSyntheticObject<SkinnedMeshRenderer>(file, 14, ClassIDType.SkinnedMeshRenderer);
+            renderer.m_GameObject = new PPtr<GameObject>(0, skin.m_PathID, file);
+            renderer.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, file);
+            var eyeReference = new PPtr<Transform>(0, eye.m_PathID, file);
+            renderer.m_Bones = new[] { eyeReference, eyeReference };
+            renderer.m_RootBone = new PPtr<Transform>(0, jaw.m_PathID, file);
+
+            var relations = SemanticGraphService.BuildAssetReferenceIndexForFile(file).SemanticRelations;
+            AssertBonePaths(bodyAnimator, "Face", "Face/Eye", "Face/Jaw");
+            AssertBonePaths(faceAnimator, "Eye", "Jaw");
+
+            void AssertBonePaths(Animator animator, params string[] paths)
+            {
+                var records = relations.RigBoneHashes.Where(row => row.AnimatorAssetId == SemanticGraphService.GetSemanticAssetId(animator)).ToArray();
+                Assert.Equal(paths.Select(SemanticGraphService.ComputeUnityBonePathHash).Order(), records.Select(row => row.BoneHash).Order());
+                Assert.All(records, row => Assert.Equal(SemanticGraphService.GetSemanticAssetId(mesh), row.MeshAssetId));
+            }
+        }
+
+        [Fact]
         public void MeshRenderer_BinaryDeserialization_ReadsEnabledFlagAccurately()
         {
             static byte[] BuildMeshRendererPayload(bool enabled)

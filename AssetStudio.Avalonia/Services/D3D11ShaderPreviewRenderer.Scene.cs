@@ -1753,9 +1753,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool isLinear = isSrp || scene.LinearColorSpace;
-            bool transparent = !isDeferredGBuffer && (isSrp
-                ? (scene.RenderQueue > 2500 || draws.Any(static d => HasColorBlending(d.Pass.State)))
-                : (draws.Any(static d => HasColorBlending(d.Pass.State)) || grabTextures.Count > 0));
+            // Terrain paints extra layers additively over a surface that already wrote depth.
+            bool blendedSurface = draws.Any(static d => !d.IsTerrainLayerAddPass && HasColorBlending(d.Pass.State));
+            bool transparent = !isDeferredGBuffer && (blendedSurface || (isSrp ? scene.RenderQueue > 2500 : grabTextures.Count > 0));
             var frameValues = new Dictionary<string, NumericsVector4>(32 + (scene.CameraTextures.Count + grabTextures.Count) * 2, StringComparer.Ordinal);
             PopulateLegacyFrameValues(frameValues, scene, isLinear, ProbeTargetSize, ProbeTargetSize, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, sceneLighting: null, grabTextures);
             var ownedConstantBuffers = new List<GpuBufferHandle>();

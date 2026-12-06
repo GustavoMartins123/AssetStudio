@@ -17,7 +17,7 @@ namespace AssetStudio.Modding
             Animator animator,
             List<SkinnedMeshSemanticBinding> skinnedMeshBindings,
             List<RendererMeshSemanticBinding> meshRendererBindings,
-            int animatorCount,
+            AnimationHierarchyIndex hierarchy,
             SemanticAssetRelations relations)
         {
             if (animator == null)
@@ -79,7 +79,7 @@ namespace AssetStudio.Modding
                     animator.m_Controller.m_PathID);
             }
 
-            var meshMatches = FindRendererMeshesForAnimator(sourceFile, animatorGameObject, skinnedMeshBindings, meshRendererBindings, animatorCount).ToList();
+            var meshMatches = FindRendererMeshesForAnimator(sourceFile, animatorGameObject, skinnedMeshBindings, meshRendererBindings, hierarchy, hierarchy.AnimatorCount).ToList();
             var groupId = AddAnimatorModelGroupRelations(
                 sourceFile,
                 relations,
@@ -163,6 +163,7 @@ namespace AssetStudio.Modding
                     groupId,
                     primaryMeshId,
                     skinnedMeshBindings,
+                    hierarchy,
                     relations);
             }
         }
@@ -286,6 +287,7 @@ namespace AssetStudio.Modding
             GameObject? animatorGameObject,
             List<SkinnedMeshSemanticBinding> skinnedMeshBindings,
             List<RendererMeshSemanticBinding> meshRendererBindings,
+            AnimationHierarchyIndex hierarchy,
             int animatorCount)
         {
             if (skinnedMeshBindings.Count == 0 && meshRendererBindings.Count == 0)
@@ -295,13 +297,12 @@ namespace AssetStudio.Modding
 
             if (animatorGameObject != null)
             {
-                var matchedAnySkinned = false;
-                foreach (var binding in skinnedMeshBindings)
+                var matches = hierarchy.Renderers[animatorGameObject.m_PathID];
+                if (matches.Skinned.Count > 0)
                 {
-                    if (binding.GameObject != null
-                        && IsSameOrDescendantGameObject(sourceFile, binding.GameObject, animatorGameObject))
+                    foreach (var index in matches.Skinned)
                     {
-                        matchedAnySkinned = true;
+                        var binding = skinnedMeshBindings[index];
                         var isActive = IsRendererActiveInHierarchy(sourceFile, binding.Renderer, binding.GameObject, animatorGameObject);
                         yield return new RendererMeshSemanticBinding(
                             binding.Renderer,
@@ -315,20 +316,14 @@ namespace AssetStudio.Modding
                             isActive ? 100 : 40,
                             isActive ? "Animator hierarchy descendant" : "Animator hierarchy descendant (inactive)");
                     }
-                }
-
-                if (matchedAnySkinned)
-                {
                     yield break;
                 }
 
-                var matchedAnyStatic = false;
-                foreach (var binding in meshRendererBindings)
+                if (matches.Static.Count > 0)
                 {
-                    if (binding.GameObject != null
-                        && IsSameOrDescendantGameObject(sourceFile, binding.GameObject, animatorGameObject))
+                    foreach (var index in matches.Static)
                     {
-                        matchedAnyStatic = true;
+                        var binding = meshRendererBindings[index];
                         var isActive = IsRendererActiveInHierarchy(sourceFile, binding.Renderer, binding.GameObject, animatorGameObject);
                         yield return new RendererMeshSemanticBinding(
                             binding.Renderer,
@@ -342,10 +337,6 @@ namespace AssetStudio.Modding
                             isActive ? 80 : 35,
                             isActive ? "Animator MeshRenderer descendant" : "Animator MeshRenderer descendant (inactive)");
                     }
-                }
-
-                if (matchedAnyStatic)
-                {
                     yield break;
                 }
             }
@@ -458,6 +449,7 @@ namespace AssetStudio.Modding
             string animatorGroupId,
             string primaryMeshId,
             List<SkinnedMeshSemanticBinding> skinnedMeshBindings,
+            AnimationHierarchyIndex hierarchy,
             SemanticAssetRelations relations)
         {
             var animatorTransform = ResolveTransformForGameObjectBackground(sourceFile, animatorGameObject);
@@ -467,6 +459,11 @@ namespace AssetStudio.Modding
             }
 
             var animatorTransformPathId = animatorTransform.m_PathID;
+            var candidates = hierarchy.GetBoneRenderers(sourceFile, skinnedMeshBindings, animatorTransformPathId);
+            if (candidates.Count == 0)
+            {
+                return;
+            }
             var relativeHashes = new HashSet<uint>();
             var resolvedMeshId = primaryMeshId;
             var resolvedGroupId = animatorGroupId;
@@ -475,7 +472,7 @@ namespace AssetStudio.Modding
 
             // Collect exact Animator-relative Transform path hashes for every bone (and ancestor transform
             // beneath the Animator) across all SkinnedMeshRenderers whose bones descend from this Animator.
-            for (var bIdx = 0; bIdx < skinnedMeshBindings.Count; bIdx++)
+            foreach (var bIdx in candidates)
             {
                 var binding = skinnedMeshBindings[bIdx];
                 var bones = binding.Renderer?.m_Bones;
@@ -568,7 +565,7 @@ namespace AssetStudio.Modding
             Transform? current = leafTransform;
             var reachedAnimator = false;
 
-            for (var depth = 0; current != null && depth < 64; depth++)
+            for (var depth = 0; current != null && depth < MaxAnimatorBoneDepth; depth++)
             {
                 if (!visited.Add(current.m_PathID))
                 {
@@ -837,7 +834,7 @@ namespace AssetStudio.Modding
             Animation legacyAnimation,
             List<SkinnedMeshSemanticBinding> skinnedMeshBindings,
             List<RendererMeshSemanticBinding> meshRendererBindings,
-            int animatorCount,
+            AnimationHierarchyIndex hierarchy,
             SemanticAssetRelations relations)
         {
             if (legacyAnimation?.m_Animations == null || legacyAnimation.m_Animations.Length == 0)
@@ -856,7 +853,8 @@ namespace AssetStudio.Modding
                 animGameObject,
                 skinnedMeshBindings,
                 meshRendererBindings,
-                Math.Max(1, animatorCount)).ToList();
+                hierarchy,
+                Math.Max(1, hierarchy.AnimatorCount)).ToList();
             var primaryMeshId = string.Empty;
             var meshSlotIndex = 0;
             var seenMeshes = new HashSet<string>(StringComparer.Ordinal);

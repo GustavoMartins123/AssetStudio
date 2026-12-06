@@ -24,6 +24,7 @@ namespace AssetStudio.Indexing
 
     public sealed class CachedScene3DUniqueMeshEntry
     {
+        public TerrainPatch? TerrainPatch { get; init; }
         public int MeshIndex { get; init; }
         public bool IsColliderGeometry { get; init; }
         public string Name { get; init; } = string.Empty;
@@ -39,6 +40,7 @@ namespace AssetStudio.Indexing
 
     public sealed class CachedScene3DTextureEntry
     {
+        public int TerrainMeshIndex { get; init; } = -1;
         public int TextureIndex { get; init; }
         public string AssetUniqueId { get; init; } = string.Empty;
         public bool PreserveAlpha { get; init; }
@@ -116,8 +118,8 @@ namespace AssetStudio.Indexing
 
     public partial class SQLiteProjectIndexCache
     {
-        internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 15;
+        internal const int SceneHierarchyCacheFormatVersion = 2;
+        internal const int Scene3DLayoutCacheFormatVersion = 16;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -779,7 +781,7 @@ namespace AssetStudio.Indexing
                 {
                     var um = snapshot.UniqueMeshes[u];
                     bool isColliderGeom = um.ColliderGeometry != null && um.SourceMesh == null;
-                    bw.Write(isColliderGeom ? (byte)1 : (byte)0);
+                    bw.Write((byte)(isColliderGeom ? 1 : um.TerrainPatch.HasValue ? 2 : 0));
                     bw.Write(um.Name ?? string.Empty);
                     WriteVec3(bw, um.LocalMin);
                     WriteVec3(bw, um.LocalMax);
@@ -797,6 +799,13 @@ namespace AssetStudio.Indexing
                         bw.Write(meshPathId);
                         bw.Write(um.FirstSubMesh);
                         bw.Write(um.SubMeshCount);
+                        if (um.TerrainPatch is { } patch)
+                        {
+                            bw.Write(patch.X);
+                            bw.Write(patch.Z);
+                            bw.Write(patch.Width);
+                            bw.Write(patch.Height);
+                        }
                     }
                     else
                     {
@@ -832,6 +841,7 @@ namespace AssetStudio.Indexing
                     bw.Write(ut.AssetUniqueId ?? string.Empty);
                     bw.Write(ut.PreserveAlpha);
                     bw.Write(ut.IsNormalMap);
+                    bw.Write(ut.TerrainMeshIndex);
                 }
 
                 bw.Write(snapshot.Items.Count);
@@ -1089,7 +1099,8 @@ namespace AssetStudio.Indexing
                 var localMin = ReadVec3(br);
                 var localMax = ReadVec3(br);
 
-                if (kind == 0)
+                if (kind > 2) throw new InvalidDataException($"Invalid scene geometry kind {kind}.");
+                if (kind != 1)
                 {
                     short sfIdx = br.ReadInt16();
                     string meshOrigin = assetOrigins[br.ReadInt32()];
@@ -1106,6 +1117,7 @@ namespace AssetStudio.Indexing
                         MeshPathId = meshPathId,
                         FirstSubMesh = firstSub,
                         SubMeshCount = subCount,
+                        TerrainPatch = kind == 2 ? new TerrainPatch(br.ReadInt32(), br.ReadInt32(), br.ReadInt32(), br.ReadInt32()) : null,
                         LocalMin = localMin,
                         LocalMax = localMax
                     });
@@ -1165,12 +1177,16 @@ namespace AssetStudio.Indexing
                 string texAssetId = br.ReadString();
                 bool preserveAlpha = br.ReadBoolean();
                 bool isNormalMap = br.ReadBoolean();
+                int terrainMesh = br.ReadInt32();
+                if (terrainMesh != -1 && ((uint)terrainMesh >= (uint)uniqueMeshes.Count || uniqueMeshes[terrainMesh].TerrainPatch == null))
+                    throw new InvalidDataException("Invalid terrain albedo reference.");
                 uniqueTextures.Add(new CachedScene3DTextureEntry
                 {
                     TextureIndex = t,
                     AssetUniqueId = texAssetId,
                     PreserveAlpha = preserveAlpha,
-                    IsNormalMap = isNormalMap
+                    IsNormalMap = isNormalMap,
+                    TerrainMeshIndex = terrainMesh
                 });
             }
 

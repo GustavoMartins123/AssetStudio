@@ -23,6 +23,10 @@ namespace AssetStudio
         public bool m_DrawTreesAndFoliage = true;
         public int m_ReflectionProbeUsage = 1;
         public PPtr<Material> m_MaterialTemplate;
+        public ushort m_LightmapIndex = ushort.MaxValue;
+        public ushort m_LightmapIndexDynamic = ushort.MaxValue;
+        public Vector4 m_LightmapTilingOffset = new(1, 1, 0, 0);
+        public Vector4 m_LightmapTilingOffsetDynamic = new(1, 1, 0, 0);
         public bool IsTruncated { get; private set; }
 
         public bool Enabled => m_Enabled != 0;
@@ -68,6 +72,8 @@ namespace AssetStudio
                 m_DetailObjectDensity = reader.ReadSingle();
                 m_HeightmapPixelError = reader.ReadSingle();
                 m_SplatMapDistance = reader.ReadSingle();
+                if (IsVersionAtLeast(2022, 3, 31))
+                    _ = reader.ReadInt32(); // m_HeightmapMinimumLODSimplification
                 m_HeightmapMaximumLOD = reader.ReadInt32();
 
                 if (is2019_1OrUp)
@@ -99,20 +105,23 @@ namespace AssetStudio
                     }
 
                     reader.AlignStream();
+                    if (IsVersionAtLeast(2022, 2))
+                    {
+                        _ = reader.ReadBoolean(); // m_IgnoreQualitySettings
+                        reader.AlignStream();
+                    }
 
                     if (RemainingObjectBytes(reader) >= 4)
                     {
                         m_ReflectionProbeUsage = reader.ReadInt32();
                     }
 
-                    if (!is2019_2OrUp && RemainingObjectBytes(reader) >= 28)
+                    if (!is2019_2OrUp && RemainingObjectBytes(reader) >= 24)
                     {
                         // Unity 2019.1 kept legacy material settings right before m_MaterialTemplate.
                         _ = reader.ReadInt32();  // m_MaterialType
                         _ = reader.ReadColor4(); // m_LegacySpecular
                         _ = reader.ReadSingle(); // m_LegacyShininess
-                        _ = reader.ReadBoolean(); // m_UseDefaultSmoothness
-                        reader.AlignStream();
                     }
 
                     if (RemainingObjectBytes(reader) >= pptrBytes)
@@ -152,13 +161,11 @@ namespace AssetStudio
                             m_ReflectionProbeUsage = reader.ReadInt32();
                         }
 
-                        if (RemainingObjectBytes(reader) >= 28)
+                        if (RemainingObjectBytes(reader) >= 24)
                         {
                             _ = reader.ReadInt32();  // m_MaterialType
                             _ = reader.ReadColor4(); // m_LegacySpecular
                             _ = reader.ReadSingle(); // m_LegacyShininess
-                            _ = reader.ReadBoolean(); // m_UseDefaultSmoothness
-                            reader.AlignStream();
                         }
 
                         if (RemainingObjectBytes(reader) >= pptrBytes)
@@ -166,6 +173,13 @@ namespace AssetStudio
                             m_MaterialTemplate = new PPtr<Material>(reader);
                         }
                     }
+                }
+                if (is5_0OrUp && RemainingObjectBytes(reader) >= 36)
+                {
+                    m_LightmapIndex = reader.ReadUInt16();
+                    m_LightmapIndexDynamic = reader.ReadUInt16();
+                    m_LightmapTilingOffset = reader.ReadVector4();
+                    m_LightmapTilingOffsetDynamic = reader.ReadVector4();
                 }
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
@@ -313,6 +327,10 @@ namespace AssetStudio
                 {
                     m_MaterialTemplate = new PPtr<Material>(matFileId, matPathId, assetsFile);
                 }
+                if (TryReadInt(dict, "m_LightmapIndex", out int lightmap)) m_LightmapIndex = (ushort)lightmap;
+                if (TryReadInt(dict, "m_LightmapIndexDynamic", out int dynamicMap)) m_LightmapIndexDynamic = (ushort)dynamicMap;
+                if (dict["m_LightmapTilingOffset"] is IDictionary st) m_LightmapTilingOffset = ReadScaleOffset(st);
+                if (dict["m_LightmapTilingOffsetDynamic"] is IDictionary dst) m_LightmapTilingOffsetDynamic = ReadScaleOffset(dst);
 
                 return true;
             }
@@ -324,7 +342,10 @@ namespace AssetStudio
             }
         }
 
-        private bool IsVersionAtLeast(int major, int minor)
+        private static Vector4 ReadScaleOffset(IDictionary value) => new(
+            Convert.ToSingle(value["x"]), Convert.ToSingle(value["y"]), Convert.ToSingle(value["z"]), Convert.ToSingle(value["w"]));
+
+        private bool IsVersionAtLeast(int major, int minor, int patch = 0)
         {
             if (version == null || version.Length == 0)
             {
@@ -336,7 +357,9 @@ namespace AssetStudio
                 return version[0] > major;
             }
 
-            return version.Length > 1 && version[1] >= minor;
+            if (version.Length < 2 || version[1] != minor)
+                return version.Length > 1 && version[1] > minor;
+            return (version.Length > 2 ? version[2] : 0) >= patch;
         }
 
         private static bool TryReadPPtr(IDictionary dict, string key, out int fileId, out long pathId)

@@ -2700,7 +2700,7 @@ namespace AssetStudio.Modding
                             }
                         }
                     }
-                    else if (handleType == ClassIDType.MeshRenderer || handleType == ClassIDType.SkinnedMeshRenderer)
+                    else if (IsSceneGeometryRenderer(handleType))
                     {
                         runRendererCount++;
                     }
@@ -3849,7 +3849,10 @@ namespace AssetStudio.Modding
             return false;
         }
 
-        private static (int GameObjectCount, int RendererCount, bool HasRenderSettings) CountSceneObjectsInSerializedFile(SerializedFile sf)
+        private static bool IsSceneGeometryRenderer(ClassIDType type) =>
+            type is ClassIDType.MeshRenderer or ClassIDType.SkinnedMeshRenderer or ClassIDType.Terrain;
+
+        public static (int GameObjectCount, int RendererCount, bool HasRenderSettings) CountSceneObjectsInSerializedFile(SerializedFile sf)
         {
             var goCount = 0;
             var rendererCount = 0;
@@ -3870,7 +3873,7 @@ namespace AssetStudio.Modding
                     {
                         goCount++;
                     }
-                    else if (cid == (int)ClassIDType.MeshRenderer || cid == (int)ClassIDType.SkinnedMeshRenderer)
+                    else if (IsSceneGeometryRenderer((ClassIDType)cid))
                     {
                         rendererCount++;
                     }
@@ -3901,7 +3904,7 @@ namespace AssetStudio.Modding
                 {
                     goCount++;
                 }
-                else if (obj.type == ClassIDType.MeshRenderer || obj.type == ClassIDType.SkinnedMeshRenderer)
+                else if (IsSceneGeometryRenderer(obj.type))
                 {
                     rendererCount++;
                 }

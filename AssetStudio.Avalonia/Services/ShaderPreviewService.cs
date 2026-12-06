@@ -31,6 +31,8 @@ public sealed record Scene3DShaderPrepareOptions(
     public static Scene3DShaderPrepareOptions Default { get; } = new();
     public bool UseUniversalPipeline { get; init; }
     internal IReadOnlyDictionary<string, NumericsVector4>? ShaderVectors { get; init; }
+    internal Scene3DUniqueMesh? TerrainMesh { get; init; }
+    internal Scene3DTerrainLayerBindings? TerrainLayers { get; init; }
 
     internal Scene3DShaderPrepareOptions WithUniversalEnvironment(Scene3DEnvironmentInfo environment) =>
         this with { UseUniversalPipeline = true, ShaderVectors = environment.ShaderVectors };
@@ -76,6 +78,7 @@ internal abstract record ShaderPreviewProgramOperation : ShaderPreviewOperation
 internal sealed record ShaderPreviewDraw(LegacyShaderPreviewPass Pass, ShaderPreviewLight Light, int SkyboxSide = -1) : ShaderPreviewProgramOperation
 {
     internal override IEnumerable<ShaderPreviewStage> Stages => Pass.Stages;
+    internal bool IsTerrainLayerAddPass { get; init; }
     internal ShaderPreviewRenderTarget? Output { get; init; }
     internal IReadOnlyList<ShaderPreviewRenderTarget>? AdditionalOutputs { get; init; }
     internal IReadOnlyList<PreviewRenderTargetBlendDesc>? ColorTargetBlends { get; init; }
@@ -340,7 +343,7 @@ internal static partial class ShaderPreviewService
         var sceneEffect = unity2019_3 ? ScenePostProcessingPreview.Find(reader.Name) : null;
         var volumetricEffect = unity2019_3 ? VolumetricCameraPreview.Find(reader.Name) : null;
         var cameraPreview = sceneEffect ?? volumetricEffect ?? (shader != null && serialized ? SerializedCameraShaderPreview.Find(reader.Name) : null);
-        var terrainPass = shader?.version is [2019, 3, ..] ? TerrainShaderPreview.Find(reader.Name) : null;
+        var terrainPass = sceneOptions == null && shader?.version is [2019, 3, ..] ? TerrainShaderPreview.Find(reader.Name) : null;
         if (terrainPass is TerrainPreviewPass.Basemap or TerrainPreviewPass.Normalmap or TerrainPreviewPass.HeightCopy or TerrainPreviewPass.LayerChannel)
         {
             cameraPreview = new SerializedCameraShaderPreview(reader.Name, [0], false);
@@ -482,6 +485,17 @@ internal static partial class ShaderPreviewService
             enabled.UnionWith(reader.DefaultKeywords);
         }
         pipelineProvider.ConfigureKeywords(reader, subShader, material, enabled, values, textureSlots);
+        if (sceneOptions?.TerrainLayers is { } layerGroup)
+        {
+            foreach (var (name, texture) in layerGroup.Textures) textures[name] = texture;
+            foreach (var (name, value) in layerGroup.Values) values[name] = value;
+            if (layerGroup.HasNormals) enabled.Add("_NORMALMAP");
+            if (layerGroup.HasMasks) enabled.Add("_MASKMAP");
+            if (layerGroup.LayerCount > 4) enabled.Remove("_TERRAIN_BLEND_HEIGHT");
+            // These patches already carry heightmap positions and normals.
+            enabled.Remove("INSTANCING_ON");
+            enabled.Remove("_TERRAIN_INSTANCED_PERPIXEL_NORMAL");
+        }
         if (forceLinearSkybox)
         {
             enabled.Remove("UNITY_COLORSPACE_GAMMA");

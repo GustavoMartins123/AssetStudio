@@ -35,6 +35,8 @@ public static class Scene3DMeshGeometryBuilder
         {
             return BuildFromMesh(unique.SourceMesh, unique.FirstSubMesh, unique.SubMeshCount);
         }
+        if (unique.SourceTerrain is { } terrain && unique.TerrainPatch is { } patch)
+            return Scene3DTerrainGeometry.Build(terrain, patch);
 
         if (unique.ColliderGeometry != null)
         {
@@ -1773,6 +1775,7 @@ public static class Scene3DSceneBuilder
                 MeshIndex = idx,
                 Name = entry.Name,
                 SourceMesh = null,
+                TerrainPatch = entry.TerrainPatch,
                 MeshSourceFileName = entry.MeshSourceFileName,
                 MeshOriginalPath = entry.MeshOriginalPath,
                 MeshPathId = entry.MeshPathId,
@@ -1822,7 +1825,8 @@ public static class Scene3DSceneBuilder
         for (int t = 0; t < layout.UniqueTextures.Count; t++)
         {
             var ct = layout.UniqueTextures[t];
-            uniqueTextures.Add(new Scene3DTextureRef(ct.TextureIndex, ct.AssetUniqueId, ct.PreserveAlpha, ct.IsNormalMap));
+            uniqueTextures.Add(new Scene3DTextureRef(ct.TextureIndex, ct.AssetUniqueId, ct.PreserveAlpha, ct.IsNormalMap,
+                ct.TerrainMeshIndex >= 0 ? meshIndexRemap[ct.TerrainMeshIndex] : -1));
         }
 
         var layers = new List<SceneLayerSummary>();
@@ -1908,6 +1912,7 @@ public static class Scene3DSceneBuilder
         {
             Index = index,
             MeshIndex = mappedMeshIndex,
+            TerrainDataId = uMesh.TerrainDataId,
             TextureIndex = entry.TextureIndex,
             NormalTextureIndex = entry.NormalTextureIndex,
             NormalScale = float.IsFinite(entry.NormalScale) ? Math.Clamp(entry.NormalScale, 0f, 4f) : 1f,
@@ -1970,7 +1975,8 @@ public static class Scene3DSceneBuilder
         CachedScene3DLayoutData layout,
         Func<string, long, Mesh?> resolveUniqueMesh,
         CancellationToken cancellationToken = default,
-        Action<int, int, string>? progressCallback = null)
+        Action<int, int, string>? progressCallback = null,
+        Func<string, string?, long, TerrainData?>? resolveTerrain = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(resolveUniqueMesh);
@@ -1981,6 +1987,7 @@ public static class Scene3DSceneBuilder
         Array.Fill(meshIndexRemap, -1);
 
         int resolvedMeshCount = 0;
+        var terrainData = new Dictionary<(string, string?, long), TerrainData>();
         for (int u = 0; u < cachedMeshes.Count; u++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -2013,16 +2020,21 @@ public static class Scene3DSceneBuilder
                 continue;
             }
 
-            var mesh = resolveUniqueMesh(entry.MeshSourceFileName, entry.MeshPathId);
-            if (mesh == null)
+            Mesh? mesh = null;
+            TerrainData? terrain = null;
+            if (entry.TerrainPatch.HasValue)
             {
-                continue;
+                var key = (entry.MeshSourceFileName, entry.MeshOriginalPath, entry.MeshPathId);
+                if (!terrainData.TryGetValue(key, out terrain))
+                    terrainData[key] = terrain = resolveTerrain?.Invoke(key.MeshSourceFileName, key.MeshOriginalPath, key.MeshPathId)
+                        ?? throw new InvalidDataException($"Cannot hydrate TerrainData '{entry.MeshSourceFileName}#{entry.MeshPathId}'.");
             }
-
-            mesh.EnsureProcessed();
-            if (mesh.m_VertexCount <= 0 || mesh.m_Vertices is not { Length: >= 3 })
+            else
             {
-                continue;
+                mesh = resolveUniqueMesh(entry.MeshSourceFileName, entry.MeshPathId);
+                if (mesh == null) continue;
+                mesh.EnsureProcessed();
+                if (mesh.m_VertexCount <= 0 || mesh.m_Vertices is not { Length: >= 3 }) continue;
             }
 
             int idx = uniqueMeshes.Count;
@@ -2031,6 +2043,8 @@ public static class Scene3DSceneBuilder
                 MeshIndex = idx,
                 Name = entry.Name,
                 SourceMesh = mesh,
+                TerrainPatch = entry.TerrainPatch,
+                SourceTerrain = terrain,
                 MeshSourceFileName = entry.MeshSourceFileName,
                 MeshOriginalPath = entry.MeshOriginalPath,
                 MeshPathId = entry.MeshPathId,
@@ -2082,7 +2096,8 @@ public static class Scene3DSceneBuilder
         for (int t = 0; t < layout.UniqueTextures.Count; t++)
         {
             var ct = layout.UniqueTextures[t];
-            uniqueTextures.Add(new Scene3DTextureRef(ct.TextureIndex, ct.AssetUniqueId, ct.PreserveAlpha, ct.IsNormalMap));
+            uniqueTextures.Add(new Scene3DTextureRef(ct.TextureIndex, ct.AssetUniqueId, ct.PreserveAlpha, ct.IsNormalMap,
+                ct.TerrainMeshIndex >= 0 ? meshIndexRemap[ct.TerrainMeshIndex] : -1));
         }
 
         var layers = new List<SceneLayerSummary>();
@@ -2132,6 +2147,7 @@ public static class Scene3DSceneBuilder
         ArgumentNullException.ThrowIfNull(gameObjects);
         var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
         var meshKeyToIndex = new Dictionary<UniqueMeshKey, int>(256);
+        var terrainGeometry = new Scene3DTerrainGeometry();
         var uniqueTextures = new List<Scene3DTextureRef>(128);
         var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap), int>();
         var directTexturesByIndex = new Dictionary<int, Texture2D>();
@@ -2249,11 +2265,13 @@ public static class Scene3DSceneBuilder
             List<Component>? colliders = null;
             List<Light>? lights = null;
             List<ReflectionProbe>? probes = null;
+            Terrain? terrain = null;
             if (components != null && (hasMultiComponents || hasNonTransformSingleComponent))
             {
                 for (int c = 0; c < components.Length; c++)
                 {
                     if (!components[c].TryGet(out var comp)) continue;
+                    if (comp is Terrain { m_DrawHeightmap: true, IsTruncated: false } tile) terrain = tile;
                     if (comp.type is ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider)
                     {
                         colliders ??= new List<Component>(2);
@@ -2272,7 +2290,7 @@ public static class Scene3DSceneBuilder
                 }
             }
 
-            if (renderer == null && colliders == null && lights == null && probes == null)
+            if (renderer == null && colliders == null && lights == null && probes == null && terrain == null)
             {
                 continue;
             }
@@ -2286,6 +2304,17 @@ public static class Scene3DSceneBuilder
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string layerName = GetUnityLayerName(layer);
             string sourceFile = go.assetsFile?.fileName ?? string.Empty;
+            if (terrain != null && !terrain.m_TerrainData.IsNull)
+            {
+                if (!terrain.m_TerrainData.TryGet(out var data))
+                    throw new InvalidDataException($"Could not resolve TerrainData for '{path}'.");
+                var placement = Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, terrain.assetsFile.assetsManager);
+                var surface = terrain.m_MaterialTemplate.TryGet(out var material) ? BuildResolvedSurfaceFromMaterial(material) : null;
+                int added = terrainGeometry.Append(placement, data, surface, true, uniqueMeshes, items, uniqueTextures, InternTexture,
+                    ref sceneMin, ref sceneMax, ref hasBounds, cancellationToken);
+                layerCounts[layer] += added;
+                rendererCount += added;
+            }
 
             if (lights != null)
             {
