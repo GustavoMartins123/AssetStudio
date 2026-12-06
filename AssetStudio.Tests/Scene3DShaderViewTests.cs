@@ -274,7 +274,7 @@ public sealed class Scene3DShaderViewTests
         Assert.Equal(3, resetCount);
 
         // Explicit user toggle OFF persists across scene resets and scene loads.
-        availableVm.IsShaderViewEnabled = false;
+        availableVm.UseOriginalShaders = false;
         Assert.False(availableVm.IsShaderViewEnabled);
         Assert.Equal(new[] { false }, toggledHistory);
 
@@ -292,7 +292,7 @@ public sealed class Scene3DShaderViewTests
         var unavailableVm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => false);
         Assert.False(unavailableVm.IsShaderViewAvailable);
         Assert.False(unavailableVm.IsShaderViewEnabled);
-        unavailableVm.IsShaderViewEnabled = true;
+        unavailableVm.UseOriginalShaders = true;
         Assert.False(unavailableVm.IsShaderViewEnabled);
     }
 

@@ -221,8 +221,8 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         ArgumentNullException.ThrowIfNull(cache);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (snapshot.Environment?.UsesUniversalPipeline == true)
-            options = (options ?? Scene3DShaderPrepareOptions.Default) with { UseUniversalPipeline = true };
+        if (snapshot.Environment is { UsesUniversalPipeline: true } environment)
+            options = (options ?? Scene3DShaderPrepareOptions.Default).WithUniversalEnvironment(environment);
 
         if (_disposed)
         {
@@ -298,11 +298,13 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     /// custom skybox shaders, and Material Variant chains.
     /// </summary>
     public ShaderPreviewScene? TryPrepareSkyboxMaterial(
-        Scene3DAssetRef skyboxRef,
+        Scene3DEnvironmentInfo environment,
         CancellationToken cancellationToken,
         ShaderPreviewSceneCache? cache = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var skyboxRef = environment.SkyboxMaterial;
+        var options = environment.UsesUniversalPipeline ? Scene3DShaderPrepareOptions.Default.WithUniversalEnvironment(environment) : null;
         if (_disposed || !skyboxRef.IsValid)
         {
             return null;
@@ -337,7 +339,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                     loadExternalSources: static (_, _) => { },
                     resolveAsset: ResolveHandleReadOnlyFromMain,
                     effectiveCache,
-                    cancellationToken);
+                    cancellationToken, options);
             }
 
             var ephemeralMaterial = TryLoadObjectEphemerally<Material>(
@@ -347,23 +349,13 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 cancellationToken,
                 preferredDiskPath: indexedOriginalPath);
 
-            if (ephemeralMaterial != null)
+            if (ephemeralMaterial == null)
             {
-                return PrepareSkyboxMaterialInEphemeralManager(ephemeralMaterial, effectiveCache, cancellationToken);
+                LogWarningOnce(skyboxRef.EffectiveUniqueId, "skybox-unavailable",
+                    $"Real shader view: could not load skybox material #{skyboxRef.PathId} from '{effectiveFileName}'.");
+                return null;
             }
-
-            if (mainMaterial != null && TryResolveShaderInMainReadOnly(mainMaterial, out var fallbackShader) && fallbackShader != null)
-            {
-                return PrepareSkyboxMaterialCore(
-                    fallbackShader,
-                    mainMaterial,
-                    loadExternalSources: static (_, _) => { },
-                    resolveAsset: ResolveHandleReadOnlyFromMain,
-                    effectiveCache,
-                    cancellationToken);
-            }
-
-            return null;
+            return PrepareSkyboxMaterialInEphemeralManager(ephemeralMaterial, effectiveCache, cancellationToken, options);
         }
         finally
         {
@@ -1123,7 +1115,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
     private ShaderPreviewScene? PrepareSkyboxMaterialInEphemeralManager(
         Material material,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Scene3DShaderPrepareOptions? options)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (material.assetsFile == null)
@@ -1163,7 +1155,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
             loadExternalSources: static (_, _) => { },
             resolveAsset: ResolveHandleEphemerally,
             cache,
-            cancellationToken);
+            cancellationToken, options);
     }
 
     private ShaderPreviewScene? PrepareSkyboxMaterialCore(
@@ -1172,7 +1164,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
         Action<SerializedFile, CancellationToken> loadExternalSources,
         Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         ShaderPreviewSceneCache cache,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Scene3DShaderPrepareOptions? options)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!ShaderPreviewService.UsesShaderPreview(shader.version))
@@ -1188,7 +1180,7 @@ internal sealed class Scene3DShaderAssetSession : IDisposable
                 loadExternalSources,
                 resolveAsset,
                 cancellationToken,
-                cache: cache);
+                cache: cache, sceneOptions: options);
         }
         catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
         {

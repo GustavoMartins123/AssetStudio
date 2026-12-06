@@ -753,7 +753,7 @@ void main()
             var vm = activeSceneViewModel;
             var camera = Volatile.Read(ref lastScene3DShaderCamera);
             if (snapshot == null
-                || vm == null
+                || vm?.IsShaderViewEnabled != true
                 || camera == null
                 || IsScene3DRenderingPaused
                 || !IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
@@ -1077,7 +1077,7 @@ void main()
         {
             var currentViewProj = UpdateScene3DShaderCameraSnapshot(view, projection, eye, nearPlane, farPlane);
 
-            if (!IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
+            if (activeSceneViewModel?.IsShaderViewEnabled != true || !IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()))
             {
                 return null;
             }

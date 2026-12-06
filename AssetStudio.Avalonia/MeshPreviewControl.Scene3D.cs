@@ -679,7 +679,7 @@ void main()
             !forceGlUpload
             && isScene3DMode
             && !isUnifiedAssetPreviewMode
-            && activeSceneViewModel?.NeedsRealSceneShaders == true
+            && activeSceneViewModel?.UseOriginalShaders == true
             && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode());
 
         internal void RequestDeferredGlFallbackSyncIfNeeded()
@@ -1915,7 +1915,7 @@ void main()
                 _scene3DUseSceneLights,
                 activeSceneSnapshot?.Environment, sceneFreeCamera.Position);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
-            if (!activeSceneViewModel.NeedsRealSceneShaders || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
+            if (!activeSceneViewModel.UseOriginalShaders || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
             {
                 RequestDeferredGlFallbackSyncIfNeeded();
             }
@@ -2673,7 +2673,7 @@ void main()
                 if (IsSceneShaderCompositeAllowed(activeDisplayMode))
                 {
                     sceneShaderFrame = CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane, out unifiedPresented);
-                    waitingForShaderFrame = vm!.NeedsRealSceneShaders && !unifiedPresented;
+                    waitingForShaderFrame = vm!.UseOriginalShaders && !unifiedPresented;
                 }
                 else
                 {
@@ -2683,7 +2683,7 @@ void main()
                     TryReleasePendingSceneShaderTextures();
                 }
 
-                if ((!vm!.NeedsRealSceneShaders || !IsSceneShaderCompositeAllowed(activeDisplayMode))
+                if ((!vm!.UseOriginalShaders || !IsSceneShaderCompositeAllowed(activeDisplayMode))
                     && (scene3DGlMeshesDeferred || scene3DGlTexturesDeferred))
                 {
                     Dispatcher.UIThread.Post(RequestDeferredGlFallbackSyncIfNeeded, DispatcherPriority.Background);

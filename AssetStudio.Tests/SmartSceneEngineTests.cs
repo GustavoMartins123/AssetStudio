@@ -320,7 +320,7 @@ namespace AssetStudio.Tests
                 var light = Assert.IsType<Light>(
                     CreateObjectViaAssetsManager(sf, ClassIDType.Light, pathId: 700, ms.ToArray()));
 
-                Assert.False(light.IsTruncated);
+                Assert.True(light.IsTruncated); // The fixture ends inside ShadowSettings.
                 Assert.True(light.Enabled);
                 Assert.Equal(LightType.Spot, light.m_Type);
                 Assert.Equal(1f, light.m_Color.R, 4);

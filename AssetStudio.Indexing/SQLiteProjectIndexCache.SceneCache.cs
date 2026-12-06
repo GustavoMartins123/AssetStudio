@@ -117,7 +117,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 1;
-        internal const int Scene3DLayoutCacheFormatVersion = 14;
+        internal const int Scene3DLayoutCacheFormatVersion = 15;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -942,6 +942,12 @@ namespace AssetStudio.Indexing
                     bw.Write(env.HasRenderSettings);
                     WriteGroupSelectors(bw, env.GroupSelectors);
                     WriteCameraVolumes(bw, env.CameraVolumes);
+                    bw.Write(env.ShaderVectors.Count);
+                    foreach (var (name, value) in env.ShaderVectors)
+                    {
+                        bw.Write(name);
+                        WriteVec4(bw, value);
+                    }
                     WriteAssetRef(bw, env.SkyboxMaterial, InternFileName);
                     WriteAssetRef(bw, env.SunLight, InternFileName);
                     bw.Write(env.AmbientMode);
@@ -1350,6 +1356,15 @@ namespace AssetStudio.Indexing
                 bool hasRenderSettings = br.ReadBoolean();
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
+                int vectorCount = br.ReadInt32();
+                if (vectorCount < 0 || vectorCount > (br.BaseStream.Length - br.BaseStream.Position) / 17)
+                    throw new InvalidDataException("Invalid scene shader vector count.");
+                var shaderVectors = new Dictionary<string, System.Numerics.Vector4>(StringComparer.Ordinal);
+                for (int i = 0; i < vectorCount; i++)
+                {
+                    if (!shaderVectors.TryAdd(br.ReadString(), ReadVec4(br)))
+                        throw new InvalidDataException("Duplicate scene shader vector.");
+                }
                 var skyboxMat = ReadAssetRef(br, fileNames);
                 var sunLight = ReadAssetRef(br, fileNames);
                 int ambientMode = br.ReadInt32();
@@ -1388,6 +1403,7 @@ namespace AssetStudio.Indexing
                     HasRenderSettings = hasRenderSettings,
                     GroupSelectors = groupSelectors,
                     CameraVolumes = cameraVolumes,
+                    ShaderVectors = shaderVectors,
                     SkyboxMaterial = skyboxMat,
                     SunLight = sunLight,
                     AmbientMode = ambientMode,

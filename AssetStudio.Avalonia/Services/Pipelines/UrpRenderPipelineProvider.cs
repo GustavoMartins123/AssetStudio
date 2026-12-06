@@ -942,6 +942,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_ScreenParams":
                 value = new NumericsVector4(size, height, 1f + 1f / size, 1f + 1f / height);
                 return true;
+            case "_GlobalMipBias":
+                // The preview renders at native resolution: mip bias zero, exp2(bias) one.
+                value = NumericsVector4.UnitY;
+                return true;
             case "_ScreenSize":
                 value = new NumericsVector4(size, height, 1f / size, 1f / height);
                 return true;

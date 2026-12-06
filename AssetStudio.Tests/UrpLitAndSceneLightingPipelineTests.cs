@@ -919,7 +919,7 @@ public sealed class UrpLitAndSceneLightingPipelineTests
             name => string.Equals(name, skyboxFileName, StringComparison.OrdinalIgnoreCase) ? playerFixturePath : null))
         {
             var skyboxRef = new Scene3DAssetRef(skyboxFileName, skyboxMatPathId);
-            var skyScene = skySession.TryPrepareSkyboxMaterial(skyboxRef, CancellationToken.None, cache);
+            var skyScene = skySession.TryPrepareSkyboxMaterial(new Scene3DEnvironmentInfo { SkyboxMaterial = skyboxRef }, CancellationToken.None, cache);
             if (ShaderPreviewRendererFactory.Default.IsAvailable)
             {
                 Assert.NotNull(skyScene);

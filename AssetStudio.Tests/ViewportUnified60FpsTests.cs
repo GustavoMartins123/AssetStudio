@@ -76,9 +76,11 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         long v4 = control.SceneShaderDirtyVersion;
         Assert.True(v4 > v3);
 
-        // Verify MainWindow.axaml compiled TwoWay bindings for Shadows, Skybox, and Fog.
+        // Check the bindings on the scene toolbar, including the user's shader choice.
         string repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
         string axaml = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.axaml"));
+        Assert.Contains("Scene3DPreview.UseOriginalShaders, Mode=TwoWay", axaml, StringComparison.Ordinal);
+        Assert.Contains("Scene3DPreview.CanToggleShaderView", axaml, StringComparison.Ordinal);
         Assert.Contains("Scene3DPreview.EnableShadows, Mode=TwoWay", axaml, StringComparison.Ordinal);
         Assert.Contains("Scene3DPreview.EnableSkybox, Mode=TwoWay", axaml, StringComparison.Ordinal);
         Assert.Contains("Scene3DPreview.EnableSceneFog, Mode=TwoWay", axaml, StringComparison.Ordinal);
@@ -938,10 +940,9 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void UrpScene_DefersInspectionMeshesAndTexturesUntilAnInspectionModeNeedsThem()
+    public void UrpScene_ShaderToggleControlsFramesAndInspectionAssets()
     {
         var control = CreateScene3DControl(out _, out var vm);
-        vm.IsShaderViewEnabled = false;
         var snapshot = new Scene3DPreviewSnapshot
         {
             UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0 }],
@@ -952,23 +953,69 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         SetPrivateField(control, "activeSceneSnapshot", snapshot);
         var requests = new List<(bool Meshes, bool Textures)>();
         control.Scene3DGlFallbackSyncRequested += (_, meshes, textures) => requests.Add((meshes, textures));
+        var toggles = new List<bool>();
+        vm.ShaderViewToggled += toggles.Add;
 
         Assert.True(vm.IsShaderViewEnabled);
-        Assert.False(vm.CanToggleShaderView);
+        Assert.True(vm.CanToggleShaderView);
         Assert.Equal((true, true), control.DeferScene3DInspectionAssets(snapshot, streamMeshes: true));
         Assert.Empty(requests);
+        var eye = new NVector3(0, 0, 5);
+        var view = NMatrix.CreateLookAt(eye, NVector3.Zero, NVector3.UnitY);
+        var projection = new FreeFlyCameraState().ComputeProjectionMatrix(1f);
+        var frame = new Scene3DShaderFrame(1, 1, new byte[4], [], new HashSet<int>(), IsUnifiedSceneFrame: true);
+        control.SetScene3DShaderFrame(frame, view * projection);
+        Assert.Same(frame, control.TrySelectScene3DShaderFrameForComposite(view, projection, eye));
+        Assert.NotNull(control.CaptureScene3DShaderViewRequest());
+
+        vm.UseOriginalShaders = false;
+        Assert.False(vm.IsShaderViewEnabled);
+        Assert.Equal("Original shaders off", vm.ShaderViewStatusText);
+        Assert.Null(control.TrySelectScene3DShaderFrameForComposite(view, projection, eye));
+        Assert.Null(control.CaptureScene3DShaderViewRequest());
+        Assert.Equal((false, false), control.DeferScene3DInspectionAssets(snapshot, streamMeshes: true));
+        control.RequestDeferredGlFallbackSyncIfNeeded();
+        Assert.Equal((true, true), Assert.Single(requests));
+        control.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: true, syncedTextures: true, completedSuccessfully: true);
+        control.SetScene3DShaderFrame(null);
+
+        vm.LoadSnapshot(snapshot);
+        Assert.False(vm.IsShaderViewEnabled);
+        Assert.True(vm.CanToggleShaderView);
+        vm.UseOriginalShaders = true;
+        Assert.Equal(new[] { false, true }, toggles);
+        Assert.Null(control.TrySelectScene3DShaderFrameForComposite(view, projection, eye));
+        Assert.NotNull(control.CaptureScene3DShaderViewRequest());
+        var nextFrame = frame with { RgbaPixels = [24, 48, 96, 255] };
+        control.SetScene3DShaderFrame(nextFrame, view * projection);
+        Assert.Same(nextFrame, control.TrySelectScene3DShaderFrameForComposite(view, projection, eye));
+        Assert.Equal((true, true), control.DeferScene3DInspectionAssets(snapshot, streamMeshes: true));
+        requests.Clear();
         control.SetScene3DDisplayMode(Scene3DDisplayMode.AlbedoOnly);
         Assert.Equal((true, true), Assert.Single(requests));
         Assert.Equal((false, false), control.DeferScene3DInspectionAssets(snapshot, streamMeshes: true));
-        vm.ClearScene();
-        Assert.False(vm.IsShaderViewEnabled);
+    }
 
+    [Fact]
+    public void UrpScene_UnavailableOriginalShadersRequireExplicitInspectionChoice()
+    {
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            Environment = new Scene3DEnvironmentInfo { CameraVolumes = new(false, null, []) }
+        };
         var unavailable = new Scene3DPreviewViewModel(static () => false);
         unavailable.ShaderViewSceneResetRequested += () => unavailable.ShaderViewStatusText = string.Empty;
         unavailable.LoadSnapshot(snapshot);
         Assert.False(unavailable.IsShaderViewEnabled);
-        Assert.True(unavailable.NeedsRealSceneShaders);
+        Assert.True(unavailable.UseOriginalShaders);
+        Assert.True(unavailable.CanToggleShaderView);
         Assert.Contains("no compatible GPU backend", unavailable.ShaderViewStatusText);
+        unavailable.UseOriginalShaders = false;
+        Assert.False(unavailable.UseOriginalShaders);
+        Assert.False(unavailable.CanToggleShaderView);
+        Assert.Equal("Original shaders off", unavailable.ShaderViewStatusText);
+        unavailable.LoadSnapshot(snapshot);
+        Assert.False(unavailable.UseOriginalShaders);
     }
 
     [Fact]

@@ -96,8 +96,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     internal Scene3DPreviewViewModel(Func<bool>? isShaderViewAvailable)
     {
-        _isShaderViewAvailable = isShaderViewAvailable ?? (static () => ShaderPreviewRendererFactory.Default.IsAvailable);
-        _isShaderViewEnabled = IsShaderViewAvailable;
+        IsShaderViewAvailable = isShaderViewAvailable?.Invoke() ?? ShaderPreviewRendererFactory.Default.IsAvailable;
         LayerFilters = new BulkObservableCollection<SceneLayerFilterItem>();
         ResetCameraCommand = new RelayCommand(() => ResetCameraRequested?.Invoke());
         SelectAllLayersCommand = new RelayCommand(() => SetAllLayersVisible(true));
@@ -263,34 +262,32 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action? ShaderViewSceneResetRequested;
     public event Action? ShaderOptionsChanged;
 
-    private readonly Func<bool> _isShaderViewAvailable;
-    private bool _isShaderViewEnabled;
+    private bool? _useOriginalShaders;
     private bool _enableShadows = true;
     private bool _enableSkybox = true;
     private bool _enableSceneFog = true;
     private string _shaderViewStatusText = string.Empty;
 
-    public bool IsShaderViewAvailable => _isShaderViewAvailable();
+    public bool IsShaderViewAvailable { get; }
     private bool IsUrpScene => _currentSnapshot?.Environment?.UsesUniversalPipeline == true;
-    public bool CanToggleShaderView => IsShaderViewAvailable && !IsUrpScene;
-    internal bool NeedsRealSceneShaders => IsUrpScene || IsShaderViewEnabled;
+    public bool CanToggleShaderView => IsShaderViewAvailable || UseOriginalShaders;
+    public bool IsShaderViewEnabled => UseOriginalShaders && IsShaderViewAvailable;
 
-    public bool IsShaderViewEnabled
+    public bool UseOriginalShaders
     {
-        get => _isShaderViewEnabled || (IsUrpScene && IsShaderViewAvailable);
+        get => _useOriginalShaders ?? (IsShaderViewAvailable || IsUrpScene);
         set
         {
-            if (IsUrpScene)
+            if (value == UseOriginalShaders || (value && !IsShaderViewAvailable))
                 return;
-            bool coerced = value && IsShaderViewAvailable;
-            if (SetProperty(ref _isShaderViewEnabled, coerced))
-            {
-                if (!coerced)
-                {
-                    ShaderViewStatusText = string.Empty;
-                }
-                ShaderViewToggled?.Invoke(coerced);
-            }
+
+            _useOriginalShaders = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(IsShaderViewEnabled));
+            OnPropertyChanged(nameof(CanToggleShaderView));
+            ShaderViewStatusText = string.Empty;
+            ShaderViewToggled?.Invoke(IsShaderViewEnabled);
+            UpdateInactiveShaderStatus();
         }
     }
 
@@ -338,11 +335,21 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public void ResetShaderViewForNewScene()
     {
+        OnPropertyChanged(nameof(UseOriginalShaders));
         OnPropertyChanged(nameof(IsShaderViewEnabled));
         OnPropertyChanged(nameof(CanToggleShaderView));
         ShaderViewStatusText = string.Empty;
         ShaderViewSceneResetRequested?.Invoke();
-        if (IsSceneModeActive && IsUrpScene && !IsShaderViewAvailable)
+        UpdateInactiveShaderStatus();
+    }
+
+    private void UpdateInactiveShaderStatus()
+    {
+        if (!IsSceneModeActive)
+            return;
+        if (!UseOriginalShaders)
+            ShaderViewStatusText = "Original shaders off";
+        else if (!IsShaderViewAvailable)
             ShaderViewStatusText = "URP shaders unavailable: no compatible GPU backend.";
     }
     public event Action<Scene3DAnimationChoice>? AnimationChoiceSelected;
@@ -1073,7 +1080,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private static string BuildShadingSummaryText(Scene3DPreviewSnapshot snapshot)
     {
         if (snapshot.Environment?.UsesUniversalPipeline == true)
-            return "Shading: Universal Render Pipeline";
+            return "Pipeline: Universal Render Pipeline";
         var parts = new List<string>(4);
         if (snapshot.PbrItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.PbrItemCount:N0} PBR"));
         if (snapshot.ToonItemCount > 0) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{snapshot.ToonItemCount:N0} Toon"));

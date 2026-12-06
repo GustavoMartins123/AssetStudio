@@ -274,7 +274,7 @@ public sealed class Scene3DEnvironmentExtractionTests
         using var am = new AssetsManager();
         var sf = CreateSyntheticSerializedFile(am, "level0", version: [2022, 3, 20, 1]);
 
-        // 1) Binary fallback (Unity 2022.3 player build with runtime SH tail + generated skybox reflection)
+        // Unity 2022.3 player layout.
         byte[] binaryBytes;
         using (var ms = new MemoryStream())
         using (var bw = new BinaryWriter(ms))
@@ -302,11 +302,11 @@ public sealed class Scene3DEnvironmentExtractionTests
             bw.Write(2); // m_ReflectionBounces
             bw.Write(0.85f); // m_ReflectionIntensity
             WritePPtr(bw, 0, 504); // m_CustomReflectionTexture
-            WritePPtr(bw, 0, 505); // m_Sun
-            WriteColor(bw, 0.33f, 0.44f, 0.55f, 1f); // m_IndirectSpecularColor
-            bw.Write(true); WriteAligned(bw); // m_UseRadianceAmbientProbe
             for (int i = 0; i < 27; i++) bw.Write((i + 1) * 0.05f); // m_AmbientProbe
             WritePPtr(bw, 0, 506); // m_GeneratedSkyboxReflection
+            WritePPtr(bw, 0, 505); // m_Sun
+            WriteColor(bw, 0.33f, 0.44f, 0.55f, 1f); // m_IndirectSpecularColor
+            bw.Write(true); // m_UseRadianceAmbientProbe
             binaryBytes = ms.ToArray();
         }
 
@@ -577,13 +577,15 @@ public sealed class Scene3DEnvironmentExtractionTests
         Assert.Equal("CAB-cubelib#8900", resolvedCubeUid);
     }
 
-    [Fact]
-    public void Light_And_Renderer_BinaryAndTypeTree_ExtractAllExtendedLightingLightmapAndProbeFields()
+    [Theory]
+    [InlineData(2022, 3)]
+    [InlineData(6000, 4)]
+    public void Light_And_Renderer_BinaryAndTypeTree_ExtractAllExtendedLightingLightmapAndProbeFields(int major, int minor)
     {
         using var am = new AssetsManager();
         var sf = CreateSyntheticSerializedFile(am, "CAB-light-renderer", version: [2022, 3, 20, 1]);
 
-        // Extended Light binary (Unity 2022.3)
+        var lightFile = CreateSyntheticSerializedFile(am, "lights", version: [major, minor, 0, 1]);
         byte[] lightBytes;
         using (var ms = new MemoryStream())
         using (var bw = new BinaryWriter(ms))
@@ -591,13 +593,14 @@ public sealed class Scene3DEnvironmentExtractionTests
             WritePPtr(bw, 0, 100); // m_GameObject
             bw.Write((byte)1); WriteAligned(bw); // m_Enabled
             bw.Write((int)LightType.Spot); // m_Type
-            bw.Write(0); // m_Shape
+            if (major == 2022) bw.Write(0); // m_Shape
             WriteColor(bw, 1f, 0.95f, 0.85f, 1f); // m_Color
             bw.Write(3.5f); // m_Intensity
             bw.Write(25f); // m_Range
             bw.Write(48f); // m_SpotAngle
             bw.Write(22f); // m_InnerSpotAngle
             bw.Write(10f); // m_CookieSize
+            if (major == 6000) bw.Write(6f); // m_CookieSize2D.y
             // ShadowSettings
             bw.Write(2); // Soft
             bw.Write(3); // VeryHigh
@@ -622,17 +625,31 @@ public sealed class Scene3DEnvironmentExtractionTests
             bw.Write(1.75f); // m_BounceIntensity
             bw.Write(3200f); // m_ColorTemperature
             bw.Write(true); WriteAligned(bw); // m_UseColorTemperature
-            WriteVec4(bw, 0f, 0f, 0f, 0f); bw.Write(false); WriteAligned(bw); // BoundingSphereOverride
-            bw.Write(true); WriteAligned(bw); // UseViewFrustumForShadowCasterCull
-            bw.Write(0.45f); // m_ShadowRadius
-            bw.Write(1.5f); // m_ShadowAngle
+            WriteVec4(bw, 0f, 0f, 0f, 0f); bw.Write(false); // BoundingSphereOverride
+            bw.Write(true); // UseViewFrustumForShadowCasterCull
+            if (major == 6000) bw.Write(false); // m_ForceVisible
+            WriteAligned(bw);
+            if (major == 6000)
+            {
+                bw.Write(0.5f); // m_ShapeRadius
+                bw.Write(1); // m_LightUnit
+                bw.Write(1f); // m_LuxAtDistance
+                bw.Write(false); WriteAligned(bw); // m_EnableSpotReflector
+            }
             lightBytes = ms.ToArray();
         }
 
         var light = Assert.IsType<Light>(
-            AssetsManager.CreateObjectFromReader(CreateObjectReader(sf, ClassIDType.Light, 108, lightBytes)));
+            AssetsManager.CreateObjectFromReader(CreateObjectReader(lightFile, ClassIDType.Light, 108, lightBytes)));
         Assert.False(light.IsTruncated);
         Assert.Equal(LightType.Spot, light.m_Type);
+        Assert.Equal(3.5f, light.m_Intensity);
+        Assert.Equal(25f, light.m_Range);
+        if (major == 6000)
+        {
+            Assert.Equal(new AssetStudio.Vector2(10f, 6f), light.m_CookieSize2D);
+            Assert.Equal(0.5f, light.m_ShapeRadius);
+        }
         Assert.Equal(48f, light.m_SpotAngle, 4);
         Assert.Equal(22f, light.m_InnerSpotAngle, 4);
         Assert.Equal(7001L, light.m_Cookie!.m_PathID);
@@ -648,8 +665,6 @@ public sealed class Scene3DEnvironmentExtractionTests
         Assert.Equal(1.75f, light.m_BounceIntensity, 4);
         Assert.Equal(3200f, light.m_ColorTemperature, 4);
         Assert.True(light.m_UseColorTemperature);
-        Assert.Equal(0.45f, light.m_ShadowRadius, 4);
-        Assert.Equal(1.5f, light.m_ShadowAngle, 4);
 
         // Renderer TypeTree population (checking m_LightmapScaleOffset alias + probe/shadow fields)
         var ttNodes = new List<TypeTreeNode>
@@ -1031,6 +1046,10 @@ public sealed class Scene3DEnvironmentExtractionTests
             {
                 HasRenderSettings = true,
                 SkyboxMaterial = new Scene3DAssetRef("CAB-sky", 5001L, "CAB-sky#5001"),
+                ShaderVectors = new Dictionary<string, System.Numerics.Vector4>
+                {
+                    ["_Weather"] = new(0.25f, 0.75f, 0f, 1f)
+                },
                 SunLight = new Scene3DAssetRef("level2", 777L, "level2#777"),
                 AmbientMode = 1,
                 AmbientSkyColor = new System.Numerics.Vector3(0.3f, 0.5f, 0.8f),
@@ -1127,6 +1146,7 @@ public sealed class Scene3DEnvironmentExtractionTests
 
         Assert.NotNull(rehydrated.Environment);
         Assert.Equal("CAB-sky", rehydrated.Environment!.SkyboxMaterial.SourceFileName);
+        Assert.Equal(new System.Numerics.Vector4(0.25f, 0.75f, 0f, 1f), rehydrated.Environment.ShaderVectors["_Weather"]);
         Assert.Equal(5001L, rehydrated.Environment.SkyboxMaterial.PathId);
         Assert.Equal(6001L, rehydrated.Environment.CustomReflectionTexture.PathId);
         Assert.Equal(6002L, rehydrated.Environment.GeneratedSkyboxReflectionTexture.PathId);

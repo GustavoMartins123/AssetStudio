@@ -1214,15 +1214,13 @@
                                               Foreground="{DynamicResource AppOverlayTextBrush}"
                                               FontSize="11"
                                               Margin="0,0,8,0" />
-                                    <ToggleButton Content="Shaders"
-                                                  Height="22"
-                                                  Padding="7,1"
-                                                  FontSize="11"
-                                                  Margin="0,0,6,0"
-                                                  IsVisible="{Binding Scene3DPreview.IsShaderViewAvailable}"
-                                                  IsEnabled="{Binding Scene3DPreview.CanToggleShaderView}"
-                                                  IsChecked="{Binding Scene3DPreview.IsShaderViewEnabled, Mode=TwoWay}"
-                                                  ToolTip.Tip="Draw materials with their original Unity shaders. URP scenes use this mode automatically." />
+                                    <CheckBox Content="Shaders"
+                                              Foreground="{DynamicResource AppOverlayTextBrush}"
+                                              FontSize="11"
+                                              Margin="0,0,6,0"
+                                              IsEnabled="{Binding Scene3DPreview.CanToggleShaderView}"
+                                              IsChecked="{Binding Scene3DPreview.UseOriginalShaders, Mode=TwoWay}"
+                                              ToolTip.Tip="Use the game's original Unity shaders. Uncheck to view the same scene with AssetStudio's inspection shading." />
                                     <CheckBox Content="Shadows"
                                               IsChecked="{Binding Scene3DPreview.EnableShadows, Mode=TwoWay}"
                                               IsVisible="{Binding Scene3DPreview.IsShaderViewEnabled}"

@@ -7,6 +7,7 @@ using System.Threading;
 using Mono.Cecil;
 using Matrix = System.Numerics.Matrix4x4;
 using Vec3 = System.Numerics.Vector3;
+using Vec4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -21,7 +22,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
     private readonly Dictionary<SerializedFile, FileReader> readers = new();
     private readonly Dictionary<(SerializedFile, long), MonoScript> scripts = new();
     private readonly Dictionary<(MonoScript, string), TypeTree> trees = new();
-    private readonly Dictionary<MonoScript, Scene3DLightGroupLayout?> groupLayouts = new();
+    private readonly Dictionary<MonoScript, (Scene3DLightGroupLayout? Groups, Scene3DShaderVectorBinding[] Vectors)> layouts = new();
     private readonly Dictionary<Transform, bool> active = new();
     private readonly Dictionary<Transform, Matrix> matrices = new();
     private readonly HashSet<Transform> visiting = new();
@@ -29,14 +30,14 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
     private readonly MyAssemblyResolver assemblies = new();
     private string? managedDirectory;
 
-    internal static (Scene3DCameraVolumeStack? Volumes, Scene3DNearestGroupSelector[] Selectors) Read(
+    internal static (Scene3DCameraVolumeStack? Volumes, Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors) Read(
         IEnumerable<SerializedFile?> sceneFiles, Func<string, string?>? resolveDiskPath,
         TypeTreeStore? projectTypeTrees, List<Scene3DLightInfo> sceneLights, CancellationToken token)
     {
         var files = sceneFiles.OfType<SerializedFile>().Distinct()
             .Where(f => f.m_Types?.Any(t => (ClassIDType)t.classID is ClassIDType.GameObject or ClassIDType.RenderSettings) == true).ToArray();
         if (files.Length == 0)
-            return (null, []);
+            return (null, [], []);
         var schemas = projectTypeTrees ?? files[0].assetsManager.TypeTreeStore;
         using var reader = new UrpCameraColorReader(resolveDiskPath, schemas, token);
         // The player's active quality level selects the render pipeline even for an additive scene
@@ -45,10 +46,10 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         MonoBehaviour? pipelineAsset = null;
         if (settings != null && UrpPipelineSettings.ReadActivePipeline(settings, schemas) is { } pipeline)
         {
-            if (pipeline.IsNull) return (null, []);
+            if (pipeline.IsNull) return (null, [], []);
             pipelineAsset = reader.Resolve(settings, pipeline);
             if (reader.Script(pipelineAsset) is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
-                return (null, []);
+                return (null, [], []);
         }
         var cameras = new List<GameObject>();
         foreach (var file in files)
@@ -92,25 +93,26 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
             }
         }
         if (sources.Count == 0 && pipelineAsset == null)
-            return (null, []);
+            return (null, [], []);
         if (sources.Count > 1)
             throw new InvalidDataException("The scene has multiple active URP base cameras. Its grading camera is ambiguous.");
         bool post = sources.Count == 1 && Flag(sources[0].Fields, "m_RenderPostProcessing");
         var selectors = new List<Scene3DNearestGroupSelector>();
         var volumes = new List<MonoBehaviour>();
+        var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
         foreach (var file in files)
-            reader.CollectSceneComponents(file, post, volumes, selectors);
+            reader.CollectSceneComponents(file, post, volumes, selectors, vectors);
         if (selectors.Count > 0)
             reader.ApplyLightGroups(sceneLights, files);
         var stack = post
             ? reader.ReadStack(sources[0].Owner, sources[0].Fields, volumes, pipelineAsset
                 ?? throw new InvalidDataException("URP camera grading requires the active pipeline from the player's QualitySettings and GraphicsSettings."))
             : new Scene3DCameraVolumeStack(false, null, []);
-        return (stack, selectors.ToArray());
+        return (stack, selectors.ToArray(), vectors);
     }
 
     private void CollectSceneComponents(SerializedFile file, bool post, List<MonoBehaviour> volumes,
-        List<Scene3DNearestGroupSelector> selectors)
+        List<Scene3DNearestGroupSelector> selectors, Dictionary<string, Vec4> vectors)
     {
         var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
         foreach (var info in file.m_Objects)
@@ -126,29 +128,52 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
                 if (!component.m_Script.IsNull) script = Script(component);
                 if (type is { m_ScriptTypeIndex: >= 0 }) scriptsByType[type] = script;
             }
+            if (script == null) continue;
             bool isVolume = post && script is { m_Namespace: Rendering, m_ClassName: "Volume" };
-            var layout = !isVolume && script != null ? GetGroupLayout(file, script) : null;
-            if (!isVolume && layout == null) continue;
+            var (groups, bindings) = GetLayouts(file, script);
+            if (!isVolume && groups == null && bindings.Length == 0) continue;
             component ??= ObjectAt<MonoBehaviour>(file, info.m_PathID);
             if (component.m_Enabled == 0 || component.m_GameObject.IsNull) continue;
             if (isVolume)
                 volumes.Add(component);
-            else if (IsActive(Resolve(file, component.m_GameObject)))
-                ReadGroupSelector(component, script!, layout!, selectors);
+            if ((groups != null || bindings.Length > 0) && IsActive(Resolve(file, component.m_GameObject)))
+            {
+                if (groups != null) ReadGroupSelector(component, script, groups, selectors);
+                if (bindings.Length > 0) ReadShaderVectors(component, script, bindings, vectors);
+            }
         }
     }
 
-    private Scene3DLightGroupLayout? GetGroupLayout(SerializedFile file, MonoScript script)
+    private (Scene3DLightGroupLayout? Groups, Scene3DShaderVectorBinding[] Vectors) GetLayouts(SerializedFile file, MonoScript script)
     {
-        if (groupLayouts.TryGetValue(script, out var layout)) return layout;
+        if (layouts.TryGetValue(script, out var layout)) return layout;
+        layout = (null, []);
         if (OpenManagedDirectory(file))
         {
             string name = string.IsNullOrEmpty(script.m_Namespace) ? script.m_ClassName : $"{script.m_Namespace}.{script.m_ClassName}";
             var type = FindManagedType(script.m_AssemblyName, name);
-            if (type != null) layout = Scene3DLightGroupLayout.Read(type);
+            if (type != null) layout = (Scene3DLightGroupLayout.Read(type), Scene3DShaderVectorBinding.Read(type));
         }
-        groupLayouts.Add(script, layout);
+        layouts.Add(script, layout);
         return layout;
+    }
+
+    private void ReadShaderVectors(MonoBehaviour component, MonoScript script, Scene3DShaderVectorBinding[] bindings,
+        Dictionary<string, Vec4> vectors)
+    {
+        var fields = Fields(component, script);
+        foreach (var binding in bindings)
+        {
+            var value = Vec4.Zero;
+            for (int i = 0; i < binding.Fields.Length; i++)
+            {
+                if (fields[binding.Fields[i]] is not float number || !float.IsFinite(number))
+                    throw Missing(component, binding.Fields[i]);
+                value[i] = number;
+            }
+            if (!vectors.TryAdd(binding.Property, value) && vectors[binding.Property] != value)
+                throw new InvalidDataException($"Conflicting initial values for shader global '{binding.Property}' in '{component.assetsFile.fileName}'.");
+        }
     }
 
     private void ReadGroupSelector(MonoBehaviour component, MonoScript script, Scene3DLightGroupLayout layout,

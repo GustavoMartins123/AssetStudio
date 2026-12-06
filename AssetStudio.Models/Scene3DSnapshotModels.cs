@@ -192,6 +192,7 @@ public sealed class Scene3DEnvironmentInfo
     public bool UsesUniversalPipeline => CameraVolumes != null;
     public Scene3DCameraVolumeStack? CameraVolumes { get; init; }
     public Scene3DNearestGroupSelector[] GroupSelectors { get; init; } = [];
+    public IReadOnlyDictionary<string, System.Numerics.Vector4> ShaderVectors { get; init; } = new Dictionary<string, System.Numerics.Vector4>();
 
     public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>
         Array.ConvertAll(GroupSelectors, selector => selector.Select(cameraPositionUnity));

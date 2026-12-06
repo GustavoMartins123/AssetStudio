@@ -518,7 +518,7 @@ namespace AssetStudio.Tests
             Assert.Equal(string.Empty, available.ShaderViewStatusText);
             Assert.Equal(1, resetEvents);
 
-            available.IsShaderViewEnabled = false;
+            available.UseOriginalShaders = false;
             available.ShaderViewStatusText = "Off";
             available.ResetShaderViewForNewScene();
             Assert.False(available.IsShaderViewEnabled);
@@ -528,7 +528,7 @@ namespace AssetStudio.Tests
             var unavailable = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => false);
             Assert.False(unavailable.IsShaderViewAvailable);
             Assert.False(unavailable.IsShaderViewEnabled);
-            unavailable.IsShaderViewEnabled = true;
+            unavailable.UseOriginalShaders = true;
             Assert.False(unavailable.IsShaderViewEnabled);
         }
 

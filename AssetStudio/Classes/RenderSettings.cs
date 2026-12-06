@@ -46,7 +46,7 @@ namespace AssetStudio
                 return;
             }
 
-            ReadBinaryFallback(reader);
+            ReadBinary(reader);
         }
 
         private bool TryReadFromTypeTree(ObjectReader reader)
@@ -57,11 +57,11 @@ namespace AssetStudio
                 return false;
             }
 
-            var savedPosition = reader.Position;
-            if (!TypeTreeHelper.TryReadType(typeTree, reader, out OrderedDictionary? dict, out _) || dict == null)
+            if (!TypeTreeHelper.TryReadType(typeTree, reader, out OrderedDictionary? dict, out var error) || dict == null)
             {
-                reader.Position = savedPosition;
-                return false;
+                IsTruncated = true;
+                Logger.Warning($"RenderSettings (PathID {m_PathID}): TypeTree read failed ({error}).");
+                return true;
             }
 
             try
@@ -149,16 +149,14 @@ namespace AssetStudio
             }
         }
 
-        private void ReadBinaryFallback(ObjectReader reader)
+        private void ReadBinary(ObjectReader reader)
         {
             try
             {
                 int pptrSize = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
                 bool is5_0OrUp = IsVersionAtLeast(5, 0);
                 bool is5_3OrUp = IsVersionAtLeast(5, 3);
-                bool is2017_1OrUp = IsVersionAtLeast(2017, 1);
-                bool is2018_1OrUp = IsVersionAtLeast(2018, 1);
-                bool is2019_1OrUp = IsVersionAtLeast(2019, 1);
+                bool player = platform != BuildTarget.NoTarget;
 
                 EnsureRemainingBytes(reader, 1);
                 m_Fog = reader.ReadBoolean();
@@ -181,15 +179,9 @@ namespace AssetStudio
                     m_AmbientMode = reader.ReadInt32();
                     reader.AlignStream();
 
-                    // Unity 5.0-5.2 serialized m_AmbientProbe + m_AmbientProbeInGamma right after m_AmbientMode
-                    if (!is5_3OrUp && RemainingObjectBytes(reader) >= SphericalHarmonicsL2.CoefficientCount * 4 * 2)
+                    if (IsVersionAtLeast(5, 6))
                     {
-                        m_AmbientProbe = SphericalHarmonicsL2.ReadBinary(reader);
-                        _ = SphericalHarmonicsL2.ReadBinary(reader); // m_AmbientProbeInGamma
-                    }
-
-                    if (is2017_1OrUp && RemainingObjectBytes(reader) >= 16)
-                    {
+                        EnsureRemainingBytes(reader, 16);
                         m_SubtractiveShadowColor = reader.ReadColor4();
                     }
                 }
@@ -228,36 +220,32 @@ namespace AssetStudio
                         m_ReflectionIntensity = reader.ReadSingle();
                     }
 
-                    if (RemainingObjectBytes(reader) >= pptrSize)
+                    EnsureRemainingBytes(reader, pptrSize);
+                    m_CustomReflection = new PPtr<Texture>(reader);
+                    if (player)
                     {
-                        m_CustomReflection = new PPtr<Texture>(reader);
+                        int probeBytes = SphericalHarmonicsL2.CoefficientCount * sizeof(float);
+                        EnsureRemainingBytes(reader, (is5_3OrUp ? 1 : 2) * probeBytes + pptrSize);
+                        m_AmbientProbe = SphericalHarmonicsL2.ReadBinary(reader);
+                        if (!is5_3OrUp)
+                            _ = SphericalHarmonicsL2.ReadBinary(reader); // m_AmbientProbeInGamma
+                        m_GeneratedSkyboxReflection = new PPtr<Texture>(reader);
                     }
 
-                    if (RemainingObjectBytes(reader) >= pptrSize)
+                    EnsureRemainingBytes(reader, pptrSize);
+                    m_Sun = new PPtr<Light>(reader);
+                    bool hasRadianceFlag = IsVersionAtLeast(2018, 1);
+                    // The editor removed the indirect color in different patch releases on each LTS line.
+                    // When present it precedes the single final flag.
+                    if (IsVersionAtLeast(5, 4) && (player || RemainingObjectBytes(reader) == 16 + (hasRadianceFlag ? 1 : 0)))
                     {
-                        m_Sun = new PPtr<Light>(reader);
-                    }
-
-                    if (is2018_1OrUp && RemainingObjectBytes(reader) >= 16)
-                    {
+                        EnsureRemainingBytes(reader, 16);
                         m_IndirectSpecularColor = reader.ReadColor4();
                     }
-
-                    if (is2019_1OrUp && RemainingObjectBytes(reader) >= 1)
+                    if (hasRadianceFlag)
                     {
+                        EnsureRemainingBytes(reader, 1);
                         m_UseRadianceAmbientProbe = reader.ReadBoolean();
-                        reader.AlignStream();
-                    }
-
-                    // Unity 5.3+ player builds serialize m_AmbientProbe + m_GeneratedSkyboxReflection in the runtime tail
-                    if (is5_3OrUp && RemainingObjectBytes(reader) >= SphericalHarmonicsL2.CoefficientCount * sizeof(float))
-                    {
-                        m_AmbientProbe = SphericalHarmonicsL2.ReadBinary(reader);
-                    }
-
-                    if (is5_3OrUp && RemainingObjectBytes(reader) >= pptrSize)
-                    {
-                        m_GeneratedSkyboxReflection = new PPtr<Texture>(reader);
                     }
                 }
             }

@@ -327,7 +327,6 @@ public partial class MainWindow
         if (!ViewModel.Scene3DPreview.IsShaderViewAvailable || IsWindowClosingOrClosed)
         {
             _scene3DShaderEnabledFlag = false;
-            ViewModel.Scene3DPreview.IsShaderViewEnabled = false;
             return;
         }
 
@@ -381,7 +380,7 @@ public partial class MainWindow
         // Clear the GL control's pending frame synchronously BEFORE disposing the worker
         // so the GL render thread never dereferences a shared present handle from a torn-down device.
         GLPreviewControl?.SetScene3DShaderFrame(null);
-        if (ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.NeedsRealSceneShaders)
+        if (ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.UseOriginalShaders)
         {
             GLPreviewControl?.RequestDeferredGlFallbackSyncIfNeeded();
         }
@@ -1783,12 +1782,12 @@ public partial class MainWindow
                 var env = snapshot.Environment;
 
                 // 1. Real Scene Skybox material
-                if (env?.SkyboxMaterial is { IsValid: true } skyboxRef)
+                if (env?.SkyboxMaterial.IsValid == true)
                 {
                     prepToken.ThrowIfCancellationRequested();
                     try
                     {
-                        var skyboxScene = session.TryPrepareSkyboxMaterial(skyboxRef, prepToken, cache);
+                        var skyboxScene = session.TryPrepareSkyboxMaterial(env, prepToken, cache);
                         if (skyboxScene != null)
                         {
                             await worker.EnqueueUploadAsync(r => r.SetSkyboxMaterial(skyboxScene), prepToken).ConfigureAwait(false);
@@ -3492,6 +3491,9 @@ public partial class MainWindow
 
     private void UpdateScene3DShaderStatus(int renderedCount, bool force)
     {
+        if (!ViewModel.Scene3DPreview.IsShaderViewEnabled)
+            return;
+
         _scene3DShaderLastRenderedCount = renderedCount;
         long now = Stopwatch.GetTimestamp();
         if (!force && _scene3DShaderLastStatusUpdateTimestamp != 0

@@ -40,7 +40,8 @@ internal static class UrpPipelineSettings
         // Release type hashes identify these stripped native layouts, including alignment.
         // Reject other layouts before seeking to any field.
         string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
-        if (kind == ClassIDType.QualitySettings && hash == "278DC3B90DDE2A3E54E7477B461107AA")
+        bool hasAdaptiveVsync = hash == "0EC23EFA0E85E55443F83D05D29D5788";
+        if (kind == ClassIDType.QualitySettings && (hasAdaptiveVsync || hash == "278DC3B90DDE2A3E54E7477B461107AA"))
         {
             int selected = reader.ReadInt32();
             int count = reader.ReadInt32();
@@ -53,8 +54,16 @@ internal static class UrpPipelineSettings
                 Skip(14 * sizeof(int)); // pixelLightCount through globalTextureMipmapLimit
                 SkipArray(2 * sizeof(int)); // textureMipmapLimitSettings
                 Skip(2 * sizeof(int) + 5); // anisotropicTextures through useLegacyDetailDistribution
+                if (hasAdaptiveVsync)
+                    Skip(1); // adaptiveVsync
                 reader.AlignStream();
-                Skip(4 * sizeof(int) + 3); // vSyncCount through streamingMipmapsAddAllCameras
+                Skip(2 * sizeof(int)); // vSyncCount and realtimeGICPUUsage
+                if (hasAdaptiveVsync)
+                    Skip(2 * sizeof(int)); // adaptiveVsyncExtraA and adaptiveVsyncExtraB
+                Skip(sizeof(float)); // lodBias
+                if (hasAdaptiveVsync)
+                    Skip(sizeof(float)); // meshLodThreshold
+                Skip(sizeof(int) + 3); // maximumLODLevel through streamingMipmapsAddAllCameras
                 reader.AlignStream();
                 Skip(7 * sizeof(int) + 1); // streamingMipmapsMemoryBudget through asyncUploadPersistentBuffer
                 reader.AlignStream();
@@ -64,7 +73,7 @@ internal static class UrpPipelineSettings
                 Skip(12 + 9 * sizeof(int)); // customRenderPipeline and terrain fields
             }
         }
-        if (kind == ClassIDType.GraphicsSettings && hash == "3B625F7E2F02835439539045922904A4")
+        if (kind == ClassIDType.GraphicsSettings && hash is "3B625F7E2F02835439539045922904A4" or "53B5F22312B4845018C5A7FA4251DE6B")
         {
             Skip(7 * 16 + sizeof(int)); // built-in shader settings and m_VideoShadersIncludeMode
             SkipArray(12); // m_AlwaysIncludedShaders

@@ -65,6 +65,7 @@ namespace AssetStudio
         public float m_SpotAngle = 30f;
         public float m_InnerSpotAngle;
         public float m_CookieSize = 10f;
+        public Vector2 m_CookieSize2D;
         public ShadowSettings m_Shadows = new ShadowSettings();
         public PPtr<Texture>? m_Cookie;
         public bool m_DrawHalo;
@@ -80,6 +81,7 @@ namespace AssetStudio
         public bool m_UseColorTemperature;
         public float m_ShadowRadius;
         public float m_ShadowAngle;
+        public float m_ShapeRadius;
         public bool IsTruncated { get; private set; }
 
         public bool Enabled => m_Enabled != 0;
@@ -108,7 +110,7 @@ namespace AssetStudio
                 EnsureRemainingBytes(reader, 4);
                 m_Type = (LightType)reader.ReadInt32();
 
-                if (is2019_1OrUp)
+                if (is2019_3OrUp && !IsVersionAtLeast(2023, 2))
                 {
                     EnsureRemainingBytes(reader, 4);
                     m_Shape = reader.ReadInt32();
@@ -126,8 +128,15 @@ namespace AssetStudio
                     m_InnerSpotAngle = reader.ReadSingle();
                 }
 
-                if (RemainingObjectBytes(reader) >= 4)
+                if (IsVersionAtLeast(6000, 3))
                 {
+                    EnsureRemainingBytes(reader, 8);
+                    m_CookieSize2D = reader.ReadVector2();
+                    m_CookieSize = m_CookieSize2D.X;
+                }
+                else
+                {
+                    EnsureRemainingBytes(reader, 4);
                     m_CookieSize = reader.ReadSingle();
                 }
 
@@ -175,7 +184,7 @@ namespace AssetStudio
                     reader.AlignStream();
                 }
 
-                if (is2017_3OrUp)
+                if (is2017_3OrUp && platform != BuildTarget.NoTarget)
                 {
                     if (RemainingObjectBytes(reader) >= 20)
                     {
@@ -187,7 +196,7 @@ namespace AssetStudio
                         reader.AlignStream();
                     }
                 }
-                else
+                else if (!is2017_3OrUp)
                 {
                     if (!is5_6OrUp && RemainingObjectBytes(reader) >= 1)
                     {
@@ -215,7 +224,7 @@ namespace AssetStudio
                     m_CullingMask = reader.ReadUInt32();
                 }
 
-                if (is2019_3OrUp && RemainingObjectBytes(reader) >= 4)
+                if (is2019_1OrUp && RemainingObjectBytes(reader) >= 4)
                 {
                     m_RenderingLayerMask = reader.ReadUInt32();
                 }
@@ -247,33 +256,40 @@ namespace AssetStudio
                     reader.AlignStream();
                 }
 
-                if (is2019_1OrUp && RemainingObjectBytes(reader) >= 20)
+                if (is2019_1OrUp)
                 {
+                    EnsureRemainingBytes(reader, 20);
                     _ = reader.ReadVector4(); // m_BoundingSphereOverride
                     _ = reader.ReadBoolean(); // m_UseBoundingSphereOverride
+                    if (is2020_2OrUp)
+                        _ = reader.ReadBoolean(); // m_UseViewFrustumForShadowCasterCull
+                    if (is6000_0OrUp)
+                        _ = reader.ReadBoolean(); // m_ForceVisible
                     reader.AlignStream();
                 }
 
-                if (is2020_2OrUp && RemainingObjectBytes(reader) >= 1)
+                if (IsVersionAtLeast(6000, 4))
                 {
-                    _ = reader.ReadBoolean(); // m_UseViewFrustumForShadowCasterCull
-                    reader.AlignStream();
+                    EnsureRemainingBytes(reader, sizeof(float));
+                    m_ShapeRadius = reader.ReadSingle();
                 }
-
-                if (is6000_0OrUp && RemainingObjectBytes(reader) >= 1)
-                {
-                    _ = reader.ReadBoolean(); // m_ForceVisible
-                    reader.AlignStream();
-                }
-
-                if (RemainingObjectBytes(reader) >= 4)
+                else if (platform == BuildTarget.NoTarget && RemainingObjectBytes(reader) >= 4)
                 {
                     m_ShadowRadius = reader.ReadSingle();
                 }
 
-                if (RemainingObjectBytes(reader) >= 4)
+                if (platform == BuildTarget.NoTarget && RemainingObjectBytes(reader) >= 4)
                 {
                     m_ShadowAngle = reader.ReadSingle();
+                }
+
+                if (is6000_0OrUp)
+                {
+                    EnsureRemainingBytes(reader, 12);
+                    _ = reader.ReadInt32(); // m_LightUnit
+                    _ = reader.ReadSingle(); // m_LuxAtDistance
+                    _ = reader.ReadBoolean(); // m_EnableSpotReflector
+                    reader.AlignStream();
                 }
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
@@ -293,15 +309,9 @@ namespace AssetStudio
                 return false;
             }
 
-            var savedPosition = reader.Position;
             try
             {
                 var dict = TypeTreeHelper.ReadType(typeTree, reader);
-                if (dict == null)
-                {
-                    reader.Position = savedPosition;
-                    return false;
-                }
 
                 if (TryReadByte(dict, "m_Enabled", out var enabledByte))
                 {
@@ -343,7 +353,15 @@ namespace AssetStudio
                     m_InnerSpotAngle = innerSpotAngle;
                 }
 
-                if (TryReadFloat(dict, "m_CookieSize", out var cookieSize))
+                if (dict.Contains("m_CookieSize2D"))
+                {
+                    if (dict["m_CookieSize2D"] is not IDictionary size ||
+                        !TryReadFloat(size, "x", out var width) || !TryReadFloat(size, "y", out var height))
+                        throw new InvalidDataException("Invalid m_CookieSize2D vector.");
+                    m_CookieSize2D = new Vector2(width, height);
+                    m_CookieSize = width;
+                }
+                else if (TryReadFloat(dict, "m_CookieSize", out var cookieSize))
                 {
                     m_CookieSize = cookieSize;
                 }
@@ -447,6 +465,10 @@ namespace AssetStudio
                 if (TryReadFloat(dict, "m_ShadowRadius", out var shadowRadius))
                 {
                     m_ShadowRadius = shadowRadius;
+                }
+                if (TryReadFloat(dict, "m_ShapeRadius", out var shapeRadius))
+                {
+                    m_ShapeRadius = shapeRadius;
                 }
 
                 if (TryReadFloat(dict, "m_ShadowAngle", out var shadowAngle))

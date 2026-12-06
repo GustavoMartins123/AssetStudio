@@ -30,6 +30,10 @@ public sealed record Scene3DShaderPrepareOptions(
 {
     public static Scene3DShaderPrepareOptions Default { get; } = new();
     public bool UseUniversalPipeline { get; init; }
+    internal IReadOnlyDictionary<string, NumericsVector4>? ShaderVectors { get; init; }
+
+    internal Scene3DShaderPrepareOptions WithUniversalEnvironment(Scene3DEnvironmentInfo environment) =>
+        this with { UseUniversalPipeline = true, ShaderVectors = environment.ShaderVectors };
 }
 
 internal abstract record ShaderPreviewOperation;
@@ -286,7 +290,7 @@ internal static partial class ShaderPreviewService
     internal static ShaderPreviewScene PrepareSkyboxForScene3D(Shader shader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
-        RenderPipelineRegistry? pipelineRegistry = null, ShaderPreviewSceneCache? cache = null)
+        RenderPipelineRegistry? pipelineRegistry = null, ShaderPreviewSceneCache? cache = null, Scene3DShaderPrepareOptions? sceneOptions = null)
     {
         ArgumentNullException.ThrowIfNull(shader);
         cancellationToken.ThrowIfCancellationRequested();
@@ -296,7 +300,7 @@ internal static partial class ShaderPreviewService
         var reader = effectiveCache.GetOrAddReader(shader);
         return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
             lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: false, effectiveCache,
-            sceneOptions: null, forceLinearSkybox: true);
+            sceneOptions, forceLinearSkybox: true);
     }
 
     private static void ValidateMaterialShaderReference(Shader shader, Material? material)
@@ -365,6 +369,11 @@ internal static partial class ShaderPreviewService
             {
                 textureSlots[name] = slot;
             }
+        }
+        if (sceneOptions?.ShaderVectors is { } shaderVectors)
+        {
+            foreach (var (name, value) in shaderVectors)
+                values.TryAdd(name, value);
         }
         if (serialized)
         {

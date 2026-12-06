@@ -1321,7 +1321,7 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        var (cameraVolumes, groupSelectors) = UrpCameraColorReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken);
+        var (cameraVolumes, groupSelectors, shaderVectors) = UrpCameraColorReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken);
         if (rs == null && lms == null && cameraVolumes == null)
         {
             return;
@@ -1361,6 +1361,7 @@ public static class Scene3DSceneBuilder
         {
             CameraVolumes = cameraVolumes,
             GroupSelectors = groupSelectors,
+            ShaderVectors = shaderVectors,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
             SunLight = rs != null ? ResolveOptional(rs.assetsFile, rs.m_Sun) : Scene3DAssetRef.Empty,
