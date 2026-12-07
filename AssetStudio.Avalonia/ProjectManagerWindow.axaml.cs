@@ -30,7 +30,8 @@ public partial class ProjectManagerWindow : Window
         : this(
             new ProjectManagerViewModel(
                 store: ProjectManagerStore.Shared,
-                dispatchToUi: action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background)),
+                dispatchToUi: action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background),
+                updateState: (Application.Current as App)?.UpdateViewModel),
             initialSelectedProjectId,
             autoRefresh)
     {
@@ -74,6 +75,15 @@ public partial class ProjectManagerWindow : Window
     public void BeginRefreshProjects(string? selectProjectId = null)
     {
         _ = ViewModel.RefreshProjectsAsync(selectProjectId);
+    }
+
+    protected override void OnOpened(EventArgs e)
+    {
+        base.OnOpened(e);
+        if (Application.Current is App app)
+        {
+            app.EnsureStartupUpdateCheckStarted();
+        }
     }
 
     protected override void OnClosed(EventArgs e)

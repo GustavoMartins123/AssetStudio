@@ -330,6 +330,7 @@ namespace AssetStudio.Avalonia.ViewModels
     {
         private readonly ProjectManagerStore _store;
         private readonly Action<Action> _dispatchToUi;
+        private readonly bool _ownsUpdateState;
         private readonly List<ProjectEntryViewModel> _allProjects = new();
         private readonly HashSet<string> _runningAnalysisProjectIds = new(StringComparer.Ordinal);
 
@@ -363,10 +364,13 @@ namespace AssetStudio.Avalonia.ViewModels
             Func<ProjectEntryViewModel, Task<bool>>? confirmDeleteAsync = null,
             Func<Task<string?>>? pickIl2CppDumperPathAsync = null,
             Action<string, string>? showError = null,
-            Action<ProjectLaunchContext?>? launchProject = null)
+            Action<ProjectLaunchContext?>? launchProject = null,
+            AppUpdateViewModel? updateState = null)
         {
             _store = store ?? ProjectManagerStore.Shared;
             _dispatchToUi = dispatchToUi ?? (static action => action());
+            _ownsUpdateState = updateState == null;
+            UpdateState = updateState ?? new AppUpdateViewModel();
 
             EditProjectAsync = editProjectAsync;
             ConfirmDeleteAsync = confirmDeleteAsync;
@@ -393,6 +397,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action<bool>? RequestClose;
 
         public ProjectManagerStore Store => _store;
+
+        public AppUpdateViewModel UpdateState { get; }
 
         public ObservableCollection<ProjectEntryViewModel> Projects { get; }
 
@@ -911,6 +917,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _disposed = true;
             _store.AnalysisService.AnalysisUpdated -= OnProjectAnalysisUpdated;
+            if (_ownsUpdateState)
+            {
+                UpdateState.Dispose();
+            }
         }
 
         public void CancelLaunch()

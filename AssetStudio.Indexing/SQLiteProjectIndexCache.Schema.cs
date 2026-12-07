@@ -36,47 +36,156 @@ namespace AssetStudio.Indexing
               ON SourceFiles.ProjectId = Assets.ProjectId
              AND SourceFiles.Id = Assets.SourceFileId;";
 
-        private static bool TryUpgradeOrRebuildSchema(SqliteConnection conn, bool caseSensitivePaths)
+        internal static SqliteAtomicMigrationResult MigrateAndEnsureSchemaAtomically(
+            string dbPath,
+            string cacheDirectory,
+            bool caseSensitivePaths,
+            int initialPageSizeBytes,
+            int busyTimeoutSeconds)
         {
-            var existingVersion = GetExistingSchemaVersion(conn);
-            if (existingVersion == null || existingVersion == SemanticSchemaVersion)
+            var backupDir = System.IO.Path.Combine(cacheDirectory, "MigrationBackups");
+
+            var options = new SqliteAtomicMigrationOptions
             {
-                return false;
+                DatabasePath = dbPath,
+                DatabaseKind = "ProjectIndexCache",
+                TargetSchemaVersion = SemanticSchemaVersion,
+                MinCompatibleReaderVersion = SemanticSchemaVersion,
+                BackupDirectory = backupDir,
+                MaxRetainedBackups = 3,
+                BusyTimeoutSeconds = busyTimeoutSeconds,
+                InitialPageSizeBytes = initialPageSizeBytes,
+                FutureVersionPolicy = SqliteFutureSchemaPolicy.BackupAndRebuild,
+                ValidateForeignKeysAfterDisabledMigration = false,
+                ReadCurrentVersion = GetExistingSchemaVersion,
+                ReadMinCompatibleReaderVersion = ReadMinCompatibleReaderVersion,
+                InitializeFreshSchema = (conn, tx) => CreateSchema(conn, caseSensitivePaths, tx),
+                WriteVersionMetadata = WriteIndexCacheVersionMetadata,
+                CanUpgradeIncrementally = static (conn, existingVersion) =>
+                    (existingVersion is 11 or 12 or 13 or 14 or 15)
+                    && CanPreserveV11ProjectsAndPreviewCache(conn),
+                RebuildLegacyOrIncompatibleSchema = (conn, tx, _) =>
+                {
+                    RebuildSchema(conn, tx);
+                    CreateSchema(conn, caseSensitivePaths, tx);
+                },
+                Steps = new[]
+                {
+                    new SqliteAtomicMigrationStep(
+                        FromVersion: 11,
+                        ToVersion: 16,
+                        Description: "Upgrade index cache schema v11 -> v16 preserving Projects and PreviewCacheEntries",
+                        Apply: (conn, tx) =>
+                        {
+                            DropLegacyIndexTables(conn, tx);
+                            EnsureV16ProjectsColumnsAndIndex(conn, tx, caseSensitivePaths);
+                            CreateSchema(conn, caseSensitivePaths, tx);
+                        },
+                        RequiresForeignKeysDisabled: true),
+                    new SqliteAtomicMigrationStep(
+                        FromVersion: 12,
+                        ToVersion: 15,
+                        Description: "Upgrade index cache schema v12 -> v15 in place",
+                        Apply: (conn, tx) =>
+                        {
+                            if (CanPreserveV12UnifiedAssets(conn, tx))
+                            {
+                                UpgradeV12OrV13ToV15InPlace(conn, tx);
+                            }
+                            else
+                            {
+                                DropLegacyIndexTables(conn, tx);
+                            }
+                        },
+                        RequiresForeignKeysDisabled: true),
+                    new SqliteAtomicMigrationStep(
+                        FromVersion: 13,
+                        ToVersion: 15,
+                        Description: "Upgrade index cache schema v13 -> v15 in place",
+                        Apply: (conn, tx) =>
+                        {
+                            if (CanPreserveV12UnifiedAssets(conn, tx))
+                            {
+                                UpgradeV12OrV13ToV15InPlace(conn, tx);
+                            }
+                            else
+                            {
+                                DropLegacyIndexTables(conn, tx);
+                            }
+                        },
+                        RequiresForeignKeysDisabled: true),
+                    new SqliteAtomicMigrationStep(
+                        FromVersion: 14,
+                        ToVersion: 15,
+                        Description: "Upgrade index cache schema v14 -> v15 in place with derived cache backfill",
+                        Apply: (conn, tx) =>
+                        {
+                            if (CanPreserveV12UnifiedAssets(conn, tx))
+                            {
+                                UpgradeV14ToV15InPlace(conn, tx);
+                            }
+                            else
+                            {
+                                DropLegacyIndexTables(conn, tx);
+                            }
+                        },
+                        RequiresForeignKeysDisabled: true),
+                    new SqliteAtomicMigrationStep(
+                        FromVersion: 15,
+                        ToVersion: 16,
+                        Description: "Upgrade index cache schema v15 -> v16 with manifest v2 fingerprints and scene tables",
+                        Apply: (conn, tx) =>
+                        {
+                            if (CanPreserveV12UnifiedAssets(conn, tx))
+                            {
+                                UpgradeV15ToV16InPlace(conn, tx, caseSensitivePaths);
+                            }
+                            else
+                            {
+                                DropLegacyIndexTables(conn, tx);
+                                EnsureV16ProjectsColumnsAndIndex(conn, tx, caseSensitivePaths);
+                            }
+
+                            CreateSchema(conn, caseSensitivePaths, tx);
+                        },
+                        RequiresForeignKeysDisabled: true)
+                }
+            };
+
+            return SqliteAtomicMigrationRunner.MigrateIfNeeded(options);
+        }
+
+        private static int? ReadMinCompatibleReaderVersion(SqliteConnection conn)
+        {
+            using (var existsCmd = conn.CreateCommand())
+            {
+                existsCmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'CacheSchema';";
+                if (Convert.ToInt32(existsCmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+                {
+                    return null;
+                }
             }
 
-            if ((existingVersion == 11 || existingVersion == 12 || existingVersion == 13 || existingVersion == 14 || existingVersion == 15)
-                && CanPreserveV11ProjectsAndPreviewCache(conn))
-            {
-                if (existingVersion == 15 && CanPreserveV12UnifiedAssets(conn))
-                {
-                    // v15 -> v16 in-place upgrade preserves Projects/SourceFiles/Assets/PreviewCacheEntries
-                    // and all v15 semantic tables + valid indexing status, adding v16 fingerprint & scene schema.
-                    UpgradeV15ToV16InPlace(conn, caseSensitivePaths);
-                }
-                else if (existingVersion == 14 && CanPreserveV12UnifiedAssets(conn))
-                {
-                    // v14 -> v15 -> v16 in-place upgrade preserves everything including PreviewCacheEntries.
-                    UpgradeV14ToV15InPlace(conn);
-                    UpgradeV15ToV16InPlace(conn, caseSensitivePaths);
-                }
-                else if ((existingVersion == 12 || existingVersion == 13) && CanPreserveV12UnifiedAssets(conn))
-                {
-                    // v12/v13 Assets already holds every handle column (paths via SourceFiles): keep the
-                    // whole index cache and preview cache in place and add v14/v15/v16 tables & columns.
-                    UpgradeV12OrV13ToV15InPlace(conn);
-                    UpgradeV15ToV16InPlace(conn, caseSensitivePaths);
-                }
-                else
-                {
-                    DropLegacyIndexTables(conn);
-                    EnsureV16ProjectsColumnsAndIndex(conn, transaction: null, caseSensitivePaths);
-                }
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT Value FROM CacheSchema WHERE Key = 'MinCompatibleReaderVersion' LIMIT 1;";
+            var text = cmd.ExecuteScalar()?.ToString();
+            return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+        }
 
-                return true;
-            }
-
-            RebuildSchema(conn);
-            return true;
+        private static void WriteIndexCacheVersionMetadata(SqliteConnection conn, SqliteTransaction tx, int version, int minCompatibleReaderVersion)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = @"
+                CREATE TABLE IF NOT EXISTS CacheSchema (
+                    Key TEXT PRIMARY KEY,
+                    Value TEXT NOT NULL
+                );
+                INSERT OR REPLACE INTO CacheSchema (Key, Value) VALUES ('SemanticSchemaVersion', @ver);
+                INSERT OR REPLACE INTO CacheSchema (Key, Value) VALUES ('MinCompatibleReaderVersion', @minVer);";
+            cmd.Parameters.AddWithValue("@ver", version.ToString(CultureInfo.InvariantCulture));
+            cmd.Parameters.AddWithValue("@minVer", minCompatibleReaderVersion.ToString(CultureInfo.InvariantCulture));
+            cmd.ExecuteNonQuery();
         }
 
         private static int? GetExistingSchemaVersion(SqliteConnection conn)
@@ -151,11 +260,12 @@ namespace AssetStudio.Indexing
             return columns;
         }
 
-        private static bool CanPreserveV12UnifiedAssets(SqliteConnection conn)
+        private static bool CanPreserveV12UnifiedAssets(SqliteConnection conn, SqliteTransaction? transaction = null)
         {
             string assetsDdl;
             using (var ddlCmd = conn.CreateCommand())
             {
+                ddlCmd.Transaction = transaction;
                 ddlCmd.CommandText = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'Assets' LIMIT 1";
                 assetsDdl = ddlCmd.ExecuteScalar()?.ToString() ?? string.Empty;
             }
@@ -165,8 +275,8 @@ namespace AssetStudio.Indexing
                 return false;
             }
 
-            var assetColumns = GetTableColumnNames(conn, "Assets");
-            var sourceColumns = GetTableColumnNames(conn, "SourceFiles");
+            var assetColumns = GetTableColumnNames(conn, "Assets", transaction);
+            var sourceColumns = GetTableColumnNames(conn, "SourceFiles", transaction);
             var hasExpectedColumns = assetColumns.Contains("ProjectId")
                 && assetColumns.Contains("UniqueID")
                 && assetColumns.Contains("SourceFileId")
@@ -187,6 +297,7 @@ namespace AssetStudio.Indexing
             // Every asset row must resolve its origin through SourceFiles, otherwise handles would
             // hydrate without OriginalPath/SerializedFileName; fall back to a re-index in that case.
             using var orphanCmd = conn.CreateCommand();
+            orphanCmd.Transaction = transaction;
             orphanCmd.CommandText = @"
                 SELECT EXISTS (
                     SELECT 1
@@ -197,20 +308,22 @@ namespace AssetStudio.Indexing
             return Convert.ToInt64(orphanCmd.ExecuteScalar()) == 0;
         }
 
-        private static void UpgradeV12OrV13ToV15InPlace(SqliteConnection conn)
+        private static void UpgradeV12OrV13ToV15InPlace(SqliteConnection conn, SqliteTransaction? transaction = null)
         {
-            DropAssetHandlesSchemaObject(conn);
+            DropAssetHandlesSchemaObject(conn, transaction);
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
             cmd.CommandText = @"
                 DROP INDEX IF EXISTS idx_handles_lookup;
                 DROP INDEX IF EXISTS idx_projects_path;";
             cmd.ExecuteNonQuery();
 
-            EnsureMaterialTexturesV15Columns(conn, transaction: null);
+            EnsureMaterialTexturesV15Columns(conn, transaction);
 
-            if (GetTableColumnNames(conn, "ProjectIndexingState").Contains("Status"))
+            if (GetTableColumnNames(conn, "ProjectIndexingState", transaction).Contains("Status"))
             {
                 using var statusCmd = conn.CreateCommand();
+                statusCmd.Transaction = transaction;
                 statusCmd.CommandText = @"
                     UPDATE ProjectIndexingState
                     SET Status = 'completed',
@@ -220,54 +333,82 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private static void UpgradeV14ToV15InPlace(SqliteConnection conn)
+        private static void UpgradeV14ToV15InPlace(SqliteConnection conn, SqliteTransaction? externalTransaction = null)
         {
-            using var transaction = conn.BeginTransaction();
-            EnsureMaterialTexturesV15Columns(conn, transaction);
-            EnsureV15DerivedCacheTablesAndIndexes(conn, transaction);
-
-            // Clean any empty v14 AnimationClipTargets rows where Avatar, Mesh, and ModelGroupId are all empty.
-            if (GetTableColumnNames(conn, "AnimationClipTargets", transaction).Contains("ClipAssetUniqueID"))
+            var ownsTransaction = externalTransaction == null;
+            var transaction = externalTransaction ?? conn.BeginTransaction();
+            try
             {
-                using var cleanCmd = conn.CreateCommand();
-                cleanCmd.Transaction = transaction;
-                cleanCmd.CommandText = @"
-                    DELETE FROM AnimationClipTargets
-                    WHERE AvatarAssetUniqueID = ''
-                      AND MeshAssetUniqueID = ''
-                      AND ModelGroupId = '';";
-                cleanCmd.ExecuteNonQuery();
-            }
+                EnsureMaterialTexturesV15Columns(conn, transaction);
+                EnsureV15DerivedCacheTablesAndIndexes(conn, transaction);
 
-            // Fast set-based SQL backfill of MaterialCache, MeshMaterialResolvedCache, CompositeAssets, and CompositeAssetParts
-            // for every existing project without resetting valid structure_completed / connections_completed status.
-            var projectIds = new List<long>();
-            using (var projCmd = conn.CreateCommand())
-            {
-                projCmd.Transaction = transaction;
-                projCmd.CommandText = "SELECT Id FROM Projects;";
-                using var reader = projCmd.ExecuteReader();
-                while (reader.Read())
+                // Clean any empty v14 AnimationClipTargets rows where Avatar, Mesh, and ModelGroupId are all empty.
+                if (GetTableColumnNames(conn, "AnimationClipTargets", transaction).Contains("ClipAssetUniqueID"))
                 {
-                    projectIds.Add(reader.GetInt64(0));
+                    using var cleanCmd = conn.CreateCommand();
+                    cleanCmd.Transaction = transaction;
+                    cleanCmd.CommandText = @"
+                        DELETE FROM AnimationClipTargets
+                        WHERE AvatarAssetUniqueID = ''
+                          AND MeshAssetUniqueID = ''
+                          AND ModelGroupId = '';";
+                    cleanCmd.ExecuteNonQuery();
+                }
+
+                // Fast set-based SQL backfill of MaterialCache, MeshMaterialResolvedCache, CompositeAssets, and CompositeAssetParts
+                // for every existing project without resetting valid structure_completed / connections_completed status.
+                var projectIds = new List<long>();
+                using (var projCmd = conn.CreateCommand())
+                {
+                    projCmd.Transaction = transaction;
+                    projCmd.CommandText = "SELECT Id FROM Projects;";
+                    using var reader = projCmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        projectIds.Add(reader.GetInt64(0));
+                    }
+                }
+
+                foreach (var projectId in projectIds)
+                {
+                    BackfillV15DerivedCachesForProject(conn, transaction, projectId);
+                }
+
+                if (ownsTransaction)
+                {
+                    transaction.Commit();
                 }
             }
-
-            foreach (var projectId in projectIds)
+            finally
             {
-                BackfillV15DerivedCachesForProject(conn, transaction, projectId);
+                if (ownsTransaction)
+                {
+                    transaction.Dispose();
+                }
             }
-
-            transaction.Commit();
         }
 
-        private static void UpgradeV15ToV16InPlace(SqliteConnection conn, bool caseSensitivePaths)
+        private static void UpgradeV15ToV16InPlace(SqliteConnection conn, SqliteTransaction? externalTransaction, bool caseSensitivePaths)
         {
-            using var transaction = conn.BeginTransaction();
-            EnsureV16ProjectsColumnsAndIndex(conn, transaction, caseSensitivePaths);
-            EnsureV16SourceFilesColumns(conn, transaction);
-            EnsureV16SceneTablesAndIndexes(conn, transaction);
-            transaction.Commit();
+            var ownsTransaction = externalTransaction == null;
+            var transaction = externalTransaction ?? conn.BeginTransaction();
+            try
+            {
+                EnsureV16ProjectsColumnsAndIndex(conn, transaction, caseSensitivePaths);
+                EnsureV16SourceFilesColumns(conn, transaction);
+                EnsureV16SceneTablesAndIndexes(conn, transaction);
+                if (ownsTransaction)
+                {
+                    transaction.Commit();
+                }
+            }
+            finally
+            {
+                if (ownsTransaction)
+                {
+                    transaction.Dispose();
+                }
+            }
         }
 
         private static void EnsureV16ProjectsColumnsAndIndex(SqliteConnection conn, SqliteTransaction? transaction, bool caseSensitivePaths)
@@ -876,11 +1017,13 @@ namespace AssetStudio.Indexing
             }
         }
 
-        private static void DropLegacyIndexTables(SqliteConnection conn)
+        private static void DropLegacyIndexTables(SqliteConnection conn, SqliteTransaction? transaction = null)
         {
-            DropAssetHandlesSchemaObject(conn);
+            DropAssetHandlesSchemaObject(conn, transaction);
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"
+            cmd.Transaction = transaction;
+            cmd.CommandText = transaction == null
+                ? @"
                 PRAGMA foreign_keys = OFF;
                 DROP TABLE IF EXISTS IndexingReadFiles;
                 DROP TABLE IF EXISTS ProjectIndexingState;
@@ -902,16 +1045,39 @@ namespace AssetStudio.Indexing
                 DROP TABLE IF EXISTS Assets;
                 DROP TABLE IF EXISTS SourceFiles;
                 DROP INDEX IF EXISTS idx_projects_path;
-                PRAGMA foreign_keys = ON;";
+                PRAGMA foreign_keys = ON;"
+                : @"
+                DROP TABLE IF EXISTS IndexingReadFiles;
+                DROP TABLE IF EXISTS ProjectIndexingState;
+                DROP TABLE IF EXISTS Scene3DLayoutCache;
+                DROP TABLE IF EXISTS SceneHierarchyCache;
+                DROP TABLE IF EXISTS Scenes;
+                DROP TABLE IF EXISTS SourceFileExternals;
+                DROP TABLE IF EXISTS AnimationClipTargets;
+                DROP TABLE IF EXISTS CompositeAssetParts;
+                DROP TABLE IF EXISTS CompositeAssets;
+                DROP TABLE IF EXISTS MeshMaterialResolvedCache;
+                DROP TABLE IF EXISTS MaterialCache;
+                DROP TABLE IF EXISTS MaterialTextures;
+                DROP TABLE IF EXISTS MeshMaterials;
+                DROP TABLE IF EXISTS MeshRenderers;
+                DROP TABLE IF EXISTS ModelGroupMeshes;
+                DROP TABLE IF EXISTS ModelGroups;
+                DROP TABLE IF EXISTS AssetEdges;
+                DROP TABLE IF EXISTS Assets;
+                DROP TABLE IF EXISTS SourceFiles;
+                DROP INDEX IF EXISTS idx_projects_path;";
             cmd.ExecuteNonQuery();
         }
 
-        private static void RebuildSchema(SqliteConnection conn)
+        private static void RebuildSchema(SqliteConnection conn, SqliteTransaction? transaction = null)
         {
-            DropAssetHandlesSchemaObject(conn);
+            DropAssetHandlesSchemaObject(conn, transaction);
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = @"
+                cmd.Transaction = transaction;
+                cmd.CommandText = transaction == null
+                    ? @"
                     PRAGMA foreign_keys = OFF;
                     DROP TABLE IF EXISTS IndexingReadFiles;
                     DROP TABLE IF EXISTS ProjectIndexingState;
@@ -935,7 +1101,30 @@ namespace AssetStudio.Indexing
                     DROP TABLE IF EXISTS SourceFiles;
                     DROP TABLE IF EXISTS Projects;
                     DROP TABLE IF EXISTS CacheSchema;
-                    PRAGMA foreign_keys = ON;";
+                    PRAGMA foreign_keys = ON;"
+                    : @"
+                    DROP TABLE IF EXISTS IndexingReadFiles;
+                    DROP TABLE IF EXISTS ProjectIndexingState;
+                    DROP TABLE IF EXISTS Scene3DLayoutCache;
+                    DROP TABLE IF EXISTS SceneHierarchyCache;
+                    DROP TABLE IF EXISTS Scenes;
+                    DROP TABLE IF EXISTS SourceFileExternals;
+                    DROP TABLE IF EXISTS PreviewCacheEntries;
+                    DROP TABLE IF EXISTS AnimationClipTargets;
+                    DROP TABLE IF EXISTS CompositeAssetParts;
+                    DROP TABLE IF EXISTS CompositeAssets;
+                    DROP TABLE IF EXISTS MeshMaterialResolvedCache;
+                    DROP TABLE IF EXISTS MaterialCache;
+                    DROP TABLE IF EXISTS MaterialTextures;
+                    DROP TABLE IF EXISTS MeshMaterials;
+                    DROP TABLE IF EXISTS MeshRenderers;
+                    DROP TABLE IF EXISTS ModelGroupMeshes;
+                    DROP TABLE IF EXISTS ModelGroups;
+                    DROP TABLE IF EXISTS AssetEdges;
+                    DROP TABLE IF EXISTS Assets;
+                    DROP TABLE IF EXISTS SourceFiles;
+                    DROP TABLE IF EXISTS Projects;
+                    DROP TABLE IF EXISTS CacheSchema;";
                 cmd.ExecuteNonQuery();
             }
         }
@@ -945,11 +1134,12 @@ namespace AssetStudio.Indexing
         /// v13 compatibility view. SQLite rejects <c>DROP TABLE</c> on a view and vice versa, even
         /// with <c>IF EXISTS</c>, so the object type is resolved first.
         /// </summary>
-        private static void DropAssetHandlesSchemaObject(SqliteConnection conn)
+        private static void DropAssetHandlesSchemaObject(SqliteConnection conn, SqliteTransaction? transaction = null)
         {
             string? objectType;
             using (var typeCmd = conn.CreateCommand())
             {
+                typeCmd.Transaction = transaction;
                 typeCmd.CommandText = "SELECT type FROM sqlite_master WHERE name = 'AssetHandles' AND type IN ('table', 'view') LIMIT 1";
                 objectType = typeCmd.ExecuteScalar()?.ToString();
             }
@@ -960,21 +1150,25 @@ namespace AssetStudio.Indexing
             }
 
             using var dropCmd = conn.CreateCommand();
+            dropCmd.Transaction = transaction;
             dropCmd.CommandText = string.Equals(objectType, "view", StringComparison.OrdinalIgnoreCase)
                 ? "DROP VIEW IF EXISTS AssetHandles;"
-                : "PRAGMA foreign_keys = OFF; DROP INDEX IF EXISTS idx_handles_lookup; DROP TABLE IF EXISTS AssetHandles; PRAGMA foreign_keys = ON;";
+                : (transaction == null
+                    ? "PRAGMA foreign_keys = OFF; DROP INDEX IF EXISTS idx_handles_lookup; DROP TABLE IF EXISTS AssetHandles; PRAGMA foreign_keys = ON;"
+                    : "DROP INDEX IF EXISTS idx_handles_lookup; DROP TABLE IF EXISTS AssetHandles;");
             dropCmd.ExecuteNonQuery();
         }
 
         internal static void CreateSchemaForRecovery(SqliteConnection conn, bool caseSensitivePaths)
         {
-            CreateSchema(conn, caseSensitivePaths);
+            CreateSchema(conn, caseSensitivePaths, transaction: null);
         }
 
-        private static void CreateSchema(SqliteConnection conn, bool caseSensitivePaths)
+        private static void CreateSchema(SqliteConnection conn, bool caseSensitivePaths, SqliteTransaction? transaction = null)
         {
             using (var cmd = conn.CreateCommand())
             {
+                cmd.Transaction = transaction;
                 cmd.CommandText = $@"
                             CREATE TABLE IF NOT EXISTS Projects (
                                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1271,15 +1465,16 @@ namespace AssetStudio.Indexing
 
             using (var viewCmd = conn.CreateCommand())
             {
+                viewCmd.Transaction = transaction;
                 viewCmd.CommandText = AssetHandlesCompatibilityViewSql;
                 viewCmd.ExecuteNonQuery();
             }
 
-            EnsureMaterialTexturesV15Columns(conn, transaction: null);
-            EnsureV16ProjectsColumnsAndIndex(conn, transaction: null, caseSensitivePaths);
-            EnsureV16SourceFilesColumns(conn, transaction: null);
-            EnsureV16SceneTablesAndIndexes(conn, transaction: null);
-            EnsurePreviewCacheSchemaUpgrades(conn);
+            EnsureMaterialTexturesV15Columns(conn, transaction);
+            EnsureV16ProjectsColumnsAndIndex(conn, transaction, caseSensitivePaths);
+            EnsureV16SourceFilesColumns(conn, transaction);
+            EnsureV16SceneTablesAndIndexes(conn, transaction);
+            EnsurePreviewCacheSchemaUpgrades(conn, transaction);
         }
 
         /// <summary>
@@ -1875,13 +2070,14 @@ namespace AssetStudio.Indexing
             cmd.ExecuteNonQuery();
         }
 
-        private static void EnsurePreviewCacheSchemaUpgrades(SqliteConnection conn)
+        private static void EnsurePreviewCacheSchemaUpgrades(SqliteConnection conn, SqliteTransaction? transaction = null)
         {
-            var columns = GetTableColumnNames(conn, "PreviewCacheEntries");
+            var columns = GetTableColumnNames(conn, "PreviewCacheEntries", transaction);
 
             if (!columns.Contains("UpdatedUtc"))
             {
                 using var alterCmd = conn.CreateCommand();
+                alterCmd.Transaction = transaction;
                 alterCmd.CommandText = @"
                     ALTER TABLE PreviewCacheEntries ADD COLUMN UpdatedUtc TEXT NOT NULL DEFAULT '';
                     UPDATE PreviewCacheEntries
@@ -1893,6 +2089,7 @@ namespace AssetStudio.Indexing
             if (!columns.Contains("LastAccessedUtc"))
             {
                 using var alterCmd = conn.CreateCommand();
+                alterCmd.Transaction = transaction;
                 alterCmd.CommandText = @"
                     ALTER TABLE PreviewCacheEntries ADD COLUMN LastAccessedUtc TEXT NOT NULL DEFAULT '';
                     UPDATE PreviewCacheEntries
@@ -1905,6 +2102,7 @@ namespace AssetStudio.Indexing
             if (!columns.Contains("PayloadBlob"))
             {
                 using var alterCmd = conn.CreateCommand();
+                alterCmd.Transaction = transaction;
                 alterCmd.CommandText = "ALTER TABLE PreviewCacheEntries ADD COLUMN PayloadBlob BLOB;";
                 alterCmd.ExecuteNonQuery();
             }
@@ -1912,6 +2110,7 @@ namespace AssetStudio.Indexing
             if (!columns.Contains("PayloadCompression"))
             {
                 using var alterCmd = conn.CreateCommand();
+                alterCmd.Transaction = transaction;
                 alterCmd.CommandText = "ALTER TABLE PreviewCacheEntries ADD COLUMN PayloadCompression INTEGER NOT NULL DEFAULT 0;";
                 alterCmd.ExecuteNonQuery();
             }
@@ -1919,12 +2118,14 @@ namespace AssetStudio.Indexing
             if (!columns.Contains("UncompressedByteSize"))
             {
                 using var alterCmd = conn.CreateCommand();
+                alterCmd.Transaction = transaction;
                 alterCmd.CommandText = "ALTER TABLE PreviewCacheEntries ADD COLUMN UncompressedByteSize INTEGER NOT NULL DEFAULT 0;";
                 alterCmd.ExecuteNonQuery();
             }
 
             using (var indexCmd = conn.CreateCommand())
             {
+                indexCmd.Transaction = transaction;
                 indexCmd.CommandText = @"
                     CREATE INDEX IF NOT EXISTS IX_PreviewCacheEntries_LastAccessed
                     ON PreviewCacheEntries(LastAccessedUtc, UpdatedUtc, Id);";

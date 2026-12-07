@@ -404,6 +404,32 @@
                     </MenuItem.Icon>
                 </MenuItem>
             </MenuItem>
+            <MenuItem x:Name="helpMenu" Header="_Help">
+                <MenuItem x:Name="checkForUpdatesMenuItem" Header="Check for Updates..." Command="{Binding CheckForUpdatesCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <Separator />
+                <MenuItem x:Name="checkUpdatesOnStartupMenu"
+                          Header="Check for updates on startup"
+                          ToggleType="CheckBox"
+                          IsChecked="{Binding UpdateState.CheckForUpdatesOnStartup, Mode=TwoWay}" />
+                <MenuItem x:Name="autoDownloadUpdatesMenu"
+                          Header="Auto-download updates (restart to apply)"
+                          ToggleType="CheckBox"
+                          IsChecked="{Binding UpdateState.AutoDownloadUpdates, Mode=TwoWay}" />
+                <MenuItem x:Name="includePrereleaseUpdatesMenu"
+                          Header="Include pre-release updates"
+                          ToggleType="CheckBox"
+                          IsChecked="{Binding UpdateState.IncludePrereleaseUpdates, Mode=TwoWay}" />
+                <Separator />
+                <MenuItem x:Name="aboutAssetStudioMenuItem" Header="About AssetStudio" Command="{Binding ShowAboutDialogCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+            </MenuItem>
             <MenuItem x:Name="indexingMenu" Header="_Indexing" IsVisible="{Binding IsIndexingActive}">
                 <MenuItem x:Name="pauseIndexingMenu" Header="Pause Indexing" Command="{Binding PauseIndexingCommand}" />
                 <MenuItem x:Name="resumeIndexingMenu" Header="Resume Indexing" Command="{Binding ResumeIndexingCommand}" />
@@ -424,6 +450,59 @@
                 </StackPanel>
             </Button>
         </Grid>
+
+        <Border x:Name="MainWindowUpdateReadyBanner"
+                DockPanel.Dock="Top"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource AppStatusAccentBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="10,5"
+                IsVisible="{Binding UpdateState.IsRestartBannerVisible}">
+            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding UpdateState.RestartBannerText}"
+                           FontSize="12"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" />
+                <Button x:Name="MainWindowUpdateDetailsButton"
+                        Grid.Column="1"
+                        Content="Details..."
+                        Command="{Binding CheckForUpdatesCommand}"
+                        Padding="8,2"
+                        FontSize="11"
+                        VerticalAlignment="Center" />
+                <Button x:Name="MainWindowRestartUpdateButton"
+                        Grid.Column="2"
+                        Content="Restart &amp; Update"
+                        Command="{Binding UpdateState.RestartToApplyCommand}"
+                        FontWeight="SemiBold"
+                        Padding="10,2"
+                        FontSize="11"
+                        VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+
+        <Border x:Name="MainWindowUpdateNoticeBanner"
+                DockPanel.Dock="Top"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource AppWarningAccentBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="10,4"
+                IsVisible="{Binding UpdateState.HasStartupNotice}">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding UpdateState.StartupNoticeText}"
+                           FontSize="12"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" />
+                <Button Grid.Column="1"
+                        Content="Dismiss"
+                        Command="{Binding UpdateState.DismissStartupNoticeCommand}"
+                        Padding="8,2"
+                        FontSize="11"
+                        VerticalAlignment="Center" />
+            </Grid>
+        </Border>
 
         <Border x:Name="ProjectAnalysisBannerBorder"
                 DockPanel.Dock="Top"

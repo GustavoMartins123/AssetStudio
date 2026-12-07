@@ -144,6 +144,13 @@ public partial class MainWindow
             }
             else
             {
+                // Preserve global updater preferences updated independently via AppUpdateCoordinator.
+                var latestGlobal = ProjectManagerStore.Shared.LoadGlobalSettings();
+                appSettings.CheckForUpdatesOnStartup = latestGlobal.CheckForUpdatesOnStartup;
+                appSettings.AutoDownloadUpdates = latestGlobal.AutoDownloadUpdates;
+                appSettings.IncludePrereleaseUpdates = latestGlobal.IncludePrereleaseUpdates;
+                appSettings.SkippedUpdateVersion = latestGlobal.SkippedUpdateVersion;
+                appSettings.LastUpdateCheckUtc = latestGlobal.LastUpdateCheckUtc;
                 ProjectManagerStore.Shared.SaveGlobalSettings(appSettings);
             }
         }

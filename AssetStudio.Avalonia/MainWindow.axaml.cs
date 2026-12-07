@@ -180,7 +180,8 @@ public partial class MainWindow : Window
                 {
                     Dispatcher.UIThread.Post(action, DispatcherPriority.Background);
                 }
-            });
+            },
+            updateState: (global::Avalonia.Application.Current as App)?.UpdateViewModel);
         DataContext = ViewModel;
 
         this.projectContext = projectContext;
@@ -402,6 +403,8 @@ public partial class MainWindow : Window
         handlers.OpenDecryptionSettingsAsync = OpenDecryptionSettingsCommandHandlerAsync;
         handlers.ShowExportOptionsAsync = ShowExportOptionsCommandHandlerAsync;
         handlers.ClearProjectCacheAsync = ClearCurrentProjectCacheCommandHandlerAsync;
+        handlers.CheckForUpdatesAsync = CheckForUpdatesCommandHandlerAsync;
+        handlers.ShowAboutDialogAsync = ShowAboutDialogCommandHandlerAsync;
 
         handlers.ExportAllObjectsSplitAsync = ExportAllObjectsSplitCommandHandlerAsync;
         handlers.ExportSelectedObjectsSplitAsync = () => ExportSelectedObjectsSplit(false);
@@ -2765,6 +2768,39 @@ public partial class MainWindow : Window
         _projectSessionCoordinator.Dispose();
         _sqliteCache.Dispose();
         assetsManager.Dispose();
+    }
+
+    protected override void OnOpened(EventArgs e)
+    {
+        base.OnOpened(e);
+        if (global::Avalonia.Application.Current is App app)
+        {
+            app.EnsureStartupUpdateCheckStarted();
+        }
+    }
+
+    private Task CheckForUpdatesCommandHandlerAsync()
+    {
+        if (global::Avalonia.Application.Current is App app)
+        {
+            return app.ShowUpdateDialogAsync(owner: this, checkIfIdle: true);
+        }
+
+        return ViewModel.UpdateState.OpenUpdateDialogCommand.ExecuteAsync();
+    }
+
+    private Task ShowAboutDialogCommandHandlerAsync()
+    {
+        var installKind = string.IsNullOrWhiteSpace(ViewModel.UpdateState.InstallKindDisplay)
+            ? "Desktop"
+            : ViewModel.UpdateState.InstallKindDisplay;
+        var message =
+            $"AssetStudio {AppVersionInfo.PrefixedDisplayVersion}\n" +
+            $"Installation mode: {installKind}\n" +
+            $"Updates source: GitHub Releases (GustavoMartins123/AssetStudio)\n\n" +
+            "Updates are downloaded and verified (SHA-256) in the background and never overwrite a running instance.";
+        MessageBox.Show(this, message, "About AssetStudio");
+        return Task.CompletedTask;
     }
 
     protected override void OnClosing(WindowClosingEventArgs e)
