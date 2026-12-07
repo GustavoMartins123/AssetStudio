@@ -236,9 +236,11 @@ public static class AppUpdateEnvironmentDetector
         bool? isWritableOverride = null)
     {
         ArgumentNullException.ThrowIfNull(currentVersion);
-        var normalizedInstallDir = TrimTrailingSeparators(Path.GetFullPath(installDirectory));
+        var normalizedInstallDir = NormalizeTargetPath(installDirectory, isLinux);
         var normalizedUpdatesRoot = Path.GetFullPath(updatesRootDirectory);
-        var normalizedAppImage = string.IsNullOrWhiteSpace(appImagePath) ? null : Path.GetFullPath(appImagePath);
+        var normalizedAppImage = string.IsNullOrWhiteSpace(appImagePath)
+            ? null
+            : NormalizeTargetPath(appImagePath, isLinux);
 
         var isDevBuild = isDevelopmentBuildOverride ?? LooksLikeDevelopmentBuild(normalizedInstallDir);
         var installKind = ResolveInstallKind(
@@ -256,7 +258,7 @@ public static class AppUpdateEnvironmentDetector
             InstallDirectory = normalizedInstallDir,
             ExecutablePath = string.IsNullOrWhiteSpace(executablePath)
                 ? Path.Combine(normalizedInstallDir, isWindows ? "AssetStudio.Avalonia.exe" : "AssetStudio.Avalonia")
-                : Path.GetFullPath(executablePath),
+                : NormalizeTargetPath(executablePath, isLinux),
             AppImagePath = normalizedAppImage,
             UpdatesRootDirectory = normalizedUpdatesRoot,
             InstallKind = installKind,
@@ -301,7 +303,7 @@ public static class AppUpdateEnvironmentDetector
         var canSwapInstallDir = isWritableOverride ?? (CanWriteToDirectory(installDirectory) && !string.IsNullOrEmpty(parentDir) && CanWriteToDirectory(parentDir));
         if (!canSwapInstallDir)
         {
-            return isLinux ? AppUpdateInstallKind.ReadOnlyInstallation : AppUpdateInstallKind.ReadOnlyInstallation;
+            return AppUpdateInstallKind.ReadOnlyInstallation;
         }
 
         return isWindows
@@ -372,6 +374,16 @@ public static class AppUpdateEnvironmentDetector
         {
             return false;
         }
+    }
+
+    private static string NormalizeTargetPath(string path, bool targetIsLinux)
+    {
+        if (targetIsLinux && !OperatingSystem.IsLinux() && path.StartsWith('/'))
+        {
+            return TrimTrailingSeparators(path.Replace('\\', '/'));
+        }
+
+        return TrimTrailingSeparators(Path.GetFullPath(path));
     }
 
     private static string TrimTrailingSeparators(string path)
