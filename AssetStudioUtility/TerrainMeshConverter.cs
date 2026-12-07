@@ -452,22 +452,26 @@ namespace AssetStudio
 
         private static T? Resolve<T>(PPtr<T> ptr) where T : Object
         {
-            if (!ptr.TryGetAssetsFile(out var file)) return null;
+            if (ptr == null || ptr.IsNull || !ptr.TryGetAssetsFile(out var file)) return null;
             if (file.TryGetObject(ptr.m_PathID, out var obj)) return obj as T;
-            var handle = file.assetsManager.ProjectIndex.GetHandle(file, ptr.m_PathID);
-            return handle == null ? null : file.assetsManager.ResolveHandle(handle) as T;
+            var manager = file.assetsManager;
+            var handle = manager?.ProjectIndex.GetHandle(file, ptr.m_PathID);
+            return handle == null ? null : manager!.ResolveHandle(handle) as T;
         }
 
         public static TerrainPaintLayer?[] ReadPaintLayers(TerrainData data, Func<SerializedFile, PPtr<TerrainLayer>, TerrainLayer?> resolve)
         {
+            ArgumentNullException.ThrowIfNull(data);
+            ArgumentNullException.ThrowIfNull(resolve);
+
             var db = data.m_SplatDatabase;
             if (db.m_TerrainLayers.Count == 0)
-                return db.m_Splats.ConvertAll<TerrainPaintLayer?>(s => s.texture == null || s.texture.IsNull ? null :
+                return db.m_Splats.ConvertAll<TerrainPaintLayer?>(s => s == null || s.texture == null || s.texture.IsNull ? null :
                     new(data.assetsFile, s.texture, s.normalMap, null, s.tileSize, s.tileOffset, s.specularMetallic.W,
                         s.smoothness, 1, Vector4.Zero, new(1, 1, 1, 1), Vector4.Zero, new(1, 1, 1, 1))).ToArray();
             return db.m_TerrainLayers.ConvertAll<TerrainPaintLayer?>(ptr =>
             {
-                if (ptr.IsNull) return null;
+                if (ptr == null || ptr.IsNull) return null;
                 var layer = resolve(data.assetsFile, ptr) ?? throw new InvalidDataException($"Cannot read terrain layer {ptr.m_PathID} of '{data.m_Name}'.");
                 return new(layer.assetsFile, layer.m_DiffuseTexture, layer.m_NormalMapTexture, layer.m_MaskMapTexture,
                     layer.m_TileSize, layer.m_TileOffset, layer.m_Metallic, layer.m_Smoothness, layer.m_NormalScale,
@@ -475,35 +479,130 @@ namespace AssetStudio
             }).ToArray();
         }
 
+        internal static bool ValidateControlMapsAndUseImplicitSingleLayer(TerrainData data, TerrainPaintLayer?[] layers)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            ArgumentNullException.ThrowIfNull(layers);
+
+            var controls = data.m_SplatDatabase.m_AlphaTextures;
+            if (layers.Length == 0)
+            {
+                throw new InvalidDataException($"TerrainData '{data.m_Name}' has {layers.Length} layers and {controls.Count} control maps.");
+            }
+
+            if (controls.Count == 0)
+            {
+                // A terrain with a single valid layer and no alphamap unambiguously applies full weight (1, 0, 0, 0) to layer 0.
+                if (layers.Length == 1 && layers[0] != null)
+                {
+                    return true;
+                }
+
+                throw new InvalidDataException($"TerrainData '{data.m_Name}' has {layers.Length} layers and {controls.Count} control maps.");
+            }
+
+            if (controls.Count != (layers.Length + 3) / 4)
+            {
+                throw new InvalidDataException($"TerrainData '{data.m_Name}' has {layers.Length} layers and {controls.Count} control maps.");
+            }
+
+            return false;
+        }
+
+        internal static void ValidateLayerTiling(TerrainData data, TerrainPaintLayer layer, int layerIndex)
+        {
+            var tile = layer.TileSize;
+            if (!(float.IsFinite(tile.X) && tile.X > 0f && float.IsFinite(tile.Y) && tile.Y > 0f))
+            {
+                throw new InvalidDataException($"Invalid tile size on terrain '{data.m_Name}', layer {layerIndex}.");
+            }
+
+            var offset = layer.TileOffset;
+            if (!float.IsFinite(offset.X) || !float.IsFinite(offset.Y))
+            {
+                throw new InvalidDataException($"Invalid tile offset on terrain '{data.m_Name}', layer {layerIndex}.");
+            }
+        }
+
         public static (byte[] Bgra, int Width, int Height) CompositePaint(TerrainData data, TerrainPaintLayer?[] layers,
             Func<SerializedFile, PPtr<Texture2D>, Texture2D?> resolve, int maxSize, System.Threading.CancellationToken token = default)
         {
+            ArgumentNullException.ThrowIfNull(data);
+            ArgumentNullException.ThrowIfNull(layers);
+            ArgumentNullException.ThrowIfNull(resolve);
+            if (maxSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxSize), maxSize, "Maximum baked texture size must be positive.");
+            }
+
+            bool implicitSingleLayer = ValidateControlMapsAndUseImplicitSingleLayer(data, layers);
             var controls = data.m_SplatDatabase.m_AlphaTextures;
-            if (layers.Length == 0 || controls.Count != (layers.Length + 3) / 4)
-                throw new InvalidDataException($"TerrainData '{data.m_Name}' has {layers.Length} layers and {controls.Count} control maps.");
 
             (byte[] Pixels, int Width, int Height) Decode(SerializedFile owner, PPtr<Texture2D> ptr)
             {
                 token.ThrowIfCancellationRequested();
-                var texture = resolve(owner, ptr);
+                if (ptr == null || ptr.IsNull)
+                {
+                    throw new InvalidDataException($"Terrain '{data.m_Name}' has an empty texture reference.");
+                }
+
+                var texture = resolve(owner, ptr)
+                    ?? throw new InvalidDataException($"Cannot resolve terrain texture {ptr.m_PathID} for '{data.m_Name}'.");
                 return TryDecodeTextureBgraBottomUp(texture)
-                    ?? throw new InvalidDataException($"Cannot decode terrain texture {ptr.m_PathID} for '{data.m_Name}'.");
+                    ?? throw new InvalidDataException($"Cannot decode terrain texture '{texture.m_Name}' ({ptr.m_PathID}) for '{data.m_Name}'.");
             }
 
-            var maps = controls.ConvertAll(ptr => Decode(data.assetsFile, ptr));
-            var diffuse = Array.ConvertAll(layers, layer =>
+            var maps = implicitSingleLayer ? null : controls.ConvertAll(ptr => Decode(data.assetsFile, ptr));
+            var diffuse = new DecodedSplatLayer?[layers.Length];
+            for (int i = 0; i < layers.Length; i++)
             {
-                if (layer == null) return null;
+                var layer = layers[i];
+                if (layer == null)
+                {
+                    continue;
+                }
+
+                ValidateLayerTiling(data, layer, i);
                 var image = Decode(layer.File, layer.Diffuse);
-                return new DecodedSplatLayer
+                diffuse[i] = new DecodedSplatLayer
                 {
                     BgraPixels = image.Pixels, Width = image.Width, Height = image.Height,
                     TileSize = layer.TileSize, TileOffset = layer.TileOffset
                 };
-            });
-            int width = Math.Min(maxSize, maps[0].Width), height = Math.Min(maxSize, maps[0].Height);
-            var bgra = new byte[checked(width * height * 4)];
+            }
+
             var size = data.m_Heightmap.TerrainSize;
+            if (implicitSingleLayer)
+            {
+                var singleLayer = diffuse[0]!;
+                int alphaResolution = data.m_SplatDatabase.m_AlphamapResolution;
+                int sourceWidth = alphaResolution > 0 ? alphaResolution : singleLayer.Width;
+                int sourceHeight = alphaResolution > 0 ? alphaResolution : singleLayer.Height;
+                int outWidth = Math.Min(maxSize, sourceWidth);
+                int outHeight = Math.Min(maxSize, sourceHeight);
+                var singleBgra = new byte[checked(outWidth * outHeight * 4)];
+                for (int y = 0; y < outHeight; y++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    float v = 1f - (y + 0.5f) / outHeight;
+                    float worldZ = v * size.Z;
+                    int rowOffset = y * outWidth * 4;
+                    for (int x = 0; x < outWidth; x++)
+                    {
+                        float u = (x + 0.5f) / outWidth;
+                        SampleLayerPixel(singleLayer, u * size.X, worldZ, out byte lr, out byte lg, out byte lb);
+                        int dst = rowOffset + x * 4;
+                        singleBgra[dst] = lb;
+                        singleBgra[dst + 1] = lg;
+                        singleBgra[dst + 2] = lr;
+                        singleBgra[dst + 3] = 255;
+                    }
+                }
+                return (singleBgra, outWidth, outHeight);
+            }
+
+            int width = Math.Min(maxSize, maps![0].Width), height = Math.Min(maxSize, maps[0].Height);
+            var bgra = new byte[checked(width * height * 4)];
             ReadOnlySpan<int> channels = [2, 1, 0, 3]; // RGBA weights stored as BGRA bytes
             for (int y = 0; y < height; y++)
             {
@@ -516,7 +615,9 @@ namespace AssetStudio
                     for (int i = 0; i < layers.Length; i++)
                     {
                         var map = maps[i / 4];
-                        int texel = (int)(v * map.Height) * map.Width + (int)(u * map.Width);
+                        int tx = Math.Clamp((int)(u * map.Width), 0, map.Width - 1);
+                        int ty = Math.Clamp((int)(v * map.Height), 0, map.Height - 1);
+                        int texel = ty * map.Width + tx;
                         byte weight = map.Pixels[texel * 4 + channels[i % 4]];
                         if (weight == 0) continue;
                         var layer = diffuse[i] ?? throw new InvalidDataException($"Terrain '{data.m_Name}' paints an empty layer at index {i}.");

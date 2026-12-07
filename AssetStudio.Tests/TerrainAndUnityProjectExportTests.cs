@@ -12,11 +12,14 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Scripting;
 using SkiaSharp;
 using Xunit;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Tests
 {
@@ -430,6 +433,719 @@ namespace AssetStudio.Tests
             Assert.Equal(20, bottomRight.Red);
             Assert.Equal(210, bottomRight.Green);
             Assert.Equal(30, bottomRight.Blue);
+        }
+
+        [Fact]
+        public void TerrainPaint_SingleLayerWithoutAlphamap_ModernAndLegacy_PreservesTilingOffsetUvOrientationAndResolution()
+        {
+            using var am = new AssetsManager();
+            var sf = CreateSyntheticSerializedFile(am, "CAB-terrain-single-noalpha", "2022.3.40f1");
+
+            // 2x2 bottom-up Unity diffuse texture with 4 distinct quadrants:
+            // bottom-left (0,0) = Red, bottom-right (1,0) = Green, top-left (0,1) = Blue, top-right (1,1) = Yellow.
+            var patternTex = CreateCustomRgbaTexture2D(sf, 20, "T_Pattern", 2, 2, new byte[]
+            {
+                220, 20, 20, 255,    // (0,0) Red
+                20, 210, 30, 255,    // (1,0) Green
+                25, 40, 230, 255,    // (0,1) Blue
+                240, 220, 30, 255    // (1,1) Yellow
+            });
+
+            var layer = CreateSyntheticTerrainLayer(sf, 30, "TL_Pattern", patternTex);
+            layer.m_TileSize = new Vector2(20f, 20f);
+            layer.m_TileOffset = Vector2.Zero;
+
+            var flatHeights = new short[9];
+            var tdModern = CreateSyntheticTerrainData(sf, 10, "ModernSingleNoAlpha", 3, 3, new Vector3(10f, 10f, 10f), flatHeights);
+            tdModern.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer.m_PathID));
+            tdModern.m_SplatDatabase.m_AlphamapResolution = 0;
+
+            // (A) Modern single TerrainLayer without alphamap and m_AlphamapResolution = 0 -> uses diffuse size (2x2) and preserves top-down UV orientation.
+            var bakedDefault = TerrainMeshConverter.BuildTerrainMeshData(tdModern, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 64 });
+            Assert.NotNull(bakedDefault);
+            Assert.NotNull(bakedDefault!.BakedAlbedoBytes);
+            Assert.Equal(1, bakedDefault.CompositedLayerCount);
+            Assert.Equal(2, bakedDefault.BakedAlbedoWidth);
+            Assert.Equal(2, bakedDefault.BakedAlbedoHeight);
+
+            using (var png = SKBitmap.Decode(bakedDefault.BakedAlbedoBytes))
+            {
+                Assert.NotNull(png);
+                AssertPixelRgb(png!.GetPixel(0, 0), 25, 40, 230);   // top-left -> Unity (0,1) Blue
+                AssertPixelRgb(png.GetPixel(1, 0), 240, 220, 30);   // top-right -> Unity (1,1) Yellow
+                AssertPixelRgb(png.GetPixel(0, 1), 220, 20, 20);    // bottom-left -> Unity (0,0) Red
+                AssertPixelRgb(png.GetPixel(1, 1), 20, 210, 30);    // bottom-right -> Unity (1,0) Green
+            }
+
+            // (B) Non-trivial 2x2 tiling + half-tile X offset + explicit m_AlphamapResolution = 4.
+            layer.m_TileSize = new Vector2(10f, 10f);
+            layer.m_TileOffset = new Vector2(5f, 0f);
+            tdModern.m_SplatDatabase.m_AlphamapResolution = 4;
+
+            var bakedTiled = TerrainMeshConverter.BuildTerrainMeshData(tdModern, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 64 });
+            Assert.NotNull(bakedTiled);
+            Assert.NotNull(bakedTiled!.BakedAlbedoBytes);
+            Assert.Equal(4, bakedTiled.BakedAlbedoWidth);
+            Assert.Equal(4, bakedTiled.BakedAlbedoHeight);
+
+            using (var png = SKBitmap.Decode(bakedTiled.BakedAlbedoBytes))
+            {
+                Assert.NotNull(png);
+                AssertPixelRgb(png!.GetPixel(0, 0), 240, 220, 30);  // offset shifts x=0 to right half (Yellow)
+                AssertPixelRgb(png.GetPixel(1, 0), 25, 40, 230);    // x=1 wraps to left half (Blue)
+                AssertPixelRgb(png.GetPixel(0, 1), 20, 210, 30);    // Green
+                AssertPixelRgb(png.GetPixel(1, 1), 220, 20, 20);    // Red
+                AssertPixelRgb(png.GetPixel(2, 2), 240, 220, 30);   // second 2x2 tile repeats Yellow
+                AssertPixelRgb(png.GetPixel(3, 3), 220, 20, 20);    // second 2x2 tile repeats Red
+            }
+
+            // (C) MaxBakedTextureSize clamps explicit m_AlphamapResolution.
+            tdModern.m_SplatDatabase.m_AlphamapResolution = 64;
+            var bakedClamped = TerrainMeshConverter.BuildTerrainMeshData(tdModern, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 8 });
+            Assert.NotNull(bakedClamped);
+            Assert.Equal(8, bakedClamped!.BakedAlbedoWidth);
+            Assert.Equal(8, bakedClamped.BakedAlbedoHeight);
+
+            // (D) Legacy SplatPrototype single layer without alphamap matches modern TerrainLayer behavior.
+            var tdLegacy = CreateSyntheticTerrainData(sf, 11, "LegacySingleNoAlpha", 3, 3, new Vector3(10f, 10f, 10f), flatHeights);
+            tdLegacy.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype
+            {
+                texture = CreatePPtr<Texture2D>(sf, 0, patternTex.m_PathID),
+                tileSize = new Vector2(10f, 10f),
+                tileOffset = new Vector2(5f, 0f)
+            });
+            tdLegacy.m_SplatDatabase.m_AlphamapResolution = 4;
+
+            var bakedLegacy = TerrainMeshConverter.BuildTerrainMeshData(tdLegacy, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 64 });
+            Assert.NotNull(bakedLegacy);
+            Assert.NotNull(bakedLegacy!.BakedAlbedoBytes);
+            Assert.Equal(1, bakedLegacy.CompositedLayerCount);
+            Assert.Equal(4, bakedLegacy.BakedAlbedoWidth);
+            Assert.Equal(4, bakedLegacy.BakedAlbedoHeight);
+            using (var png = SKBitmap.Decode(bakedLegacy.BakedAlbedoBytes))
+            {
+                Assert.NotNull(png);
+                AssertPixelRgb(png!.GetPixel(0, 0), 240, 220, 30);
+                AssertPixelRgb(png.GetPixel(1, 0), 25, 40, 230);
+                AssertPixelRgb(png.GetPixel(0, 1), 20, 210, 30);
+                AssertPixelRgb(png.GetPixel(1, 1), 220, 20, 20);
+            }
+
+            // (E) Scene 3D CPU preview albedo path (Scene3DShaderAssetSession.ReadTerrainAlbedo) works for both modern and legacy single-layer terrains without alphamap.
+            var goModern = CreateSyntheticGameObject(sf, 100, "ModernHill", true, 0);
+            var trModern = CreateSyntheticTransform(sf, 101, goModern, null, Vector3.Zero);
+            var compModern = CreateSyntheticTerrain(sf, 102, goModern, tdModern);
+            AttachComponents(goModern, trModern, compModern);
+
+            var goLegacy = CreateSyntheticGameObject(sf, 110, "LegacyHill", true, 0);
+            var trLegacy = CreateSyntheticTransform(sf, 111, goLegacy, null, Vector3.Zero);
+            var compLegacy = CreateSyntheticTerrain(sf, 112, goLegacy, tdLegacy);
+            AttachComponents(goLegacy, trLegacy, compLegacy);
+
+            tdModern.m_SplatDatabase.m_AlphamapResolution = 4;
+            var snapshot = Scene3DSceneBuilder.BuildFromGameObjects([goModern, goLegacy]);
+            Assert.Equal(2, snapshot.UniqueTextures.Count);
+            using var session = new Scene3DShaderAssetSession(am, _ => null);
+            foreach (var texRef in snapshot.UniqueTextures)
+            {
+                Assert.True(texRef.TerrainMeshIndex >= 0);
+                var paint = session.ReadTerrainAlbedo(snapshot.UniqueMeshes[texRef.TerrainMeshIndex], 64, CancellationToken.None);
+                Assert.Equal(4, paint.Width);
+                Assert.Equal(4, paint.Height);
+                // Top-left pixel (0,0) in BGRA8888 is Yellow (R=240, G=220, B=30, A=255)
+                Assert.Equal(30, paint.Bgra[0]);
+                Assert.Equal(220, paint.Bgra[1]);
+                Assert.Equal(240, paint.Bgra[2]);
+                Assert.Equal(255, paint.Bgra[3]);
+            }
+
+            // (F) Legacy SplatPrototype with only null texture PPtr is not marked painted and skips compositing gracefully.
+            var tdEmptyLegacy = CreateSyntheticTerrainData(sf, 12, "EmptyLegacySplat", 3, 3, new Vector3(10f, 10f, 10f), flatHeights);
+            tdEmptyLegacy.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype { texture = CreatePPtr<Texture2D>(sf, 0, 0) });
+            var emptyLegacyMesh = TerrainMeshConverter.BuildTerrainMeshData(tdEmptyLegacy, new TerrainConversionOptions { CompositeSplatmap = true });
+            Assert.NotNull(emptyLegacyMesh);
+            Assert.Null(emptyLegacyMesh!.BakedAlbedoBytes);
+            var goEmptyLegacy = CreateSyntheticGameObject(sf, 120, "EmptyLegacyHill", true, 0);
+            var trEmptyLegacy = CreateSyntheticTransform(sf, 121, goEmptyLegacy, null, Vector3.Zero);
+            var compEmptyLegacy = CreateSyntheticTerrain(sf, 122, goEmptyLegacy, tdEmptyLegacy);
+            AttachComponents(goEmptyLegacy, trEmptyLegacy, compEmptyLegacy);
+            var emptyLegacyScene = Scene3DSceneBuilder.BuildFromGameObjects([goEmptyLegacy]);
+            Assert.Empty(emptyLegacyScene.UniqueTextures);
+        }
+
+        [Fact]
+        public void TerrainPaint_SingleLayerWithValidAlphamap_ModernAndLegacy_RespectsAlphamapWeightsAndResolution()
+        {
+            using var am = new AssetsManager();
+            var sf = CreateSyntheticSerializedFile(am, "CAB-terrain-single-withalpha", "2022.3.40f1");
+
+            var grassTex = CreateCustomRgbaTexture2D(sf, 20, "T_Grass4x4", 4, 4,
+                Enumerable.Repeat(new byte[] { 60, 180, 50, 255 }, 16).SelectMany(p => p).ToArray());
+            var grassLayer = CreateSyntheticTerrainLayer(sf, 30, "TL_Grass", grassTex);
+            var alphaTex = CreateCustomRgbaTexture2D(sf, 40, "SplatAlpha0", 2, 2, new byte[]
+            {
+                255, 0, 0, 0,   // (0,0) painted
+                0,   0, 0, 0,   // (1,0) unpainted
+                128, 0, 0, 0,   // (0,1) painted (single non-zero layer normalizes to grass)
+                255, 0, 0, 0    // (1,1) painted
+            });
+
+            var tdModern = CreateSyntheticTerrainData(sf, 10, "ModernSingleWithAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdModern.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, grassLayer.m_PathID));
+            tdModern.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alphaTex.m_PathID));
+
+            var modernBaked = TerrainMeshConverter.BuildTerrainMeshData(tdModern, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 64 });
+            Assert.NotNull(modernBaked);
+            Assert.NotNull(modernBaked!.BakedAlbedoBytes);
+            Assert.Equal(1, modernBaked.CompositedLayerCount);
+            Assert.Equal(2, modernBaked.BakedAlbedoWidth);
+            Assert.Equal(2, modernBaked.BakedAlbedoHeight);
+            using (var png = SKBitmap.Decode(modernBaked.BakedAlbedoBytes))
+            {
+                Assert.NotNull(png);
+                AssertPixelRgb(png!.GetPixel(0, 0), 60, 180, 50); // Unity (0,1)
+                AssertPixelRgb(png.GetPixel(1, 0), 60, 180, 50);  // Unity (1,1)
+                AssertPixelRgb(png.GetPixel(0, 1), 60, 180, 50);  // Unity (0,0)
+                AssertPixelRgb(png.GetPixel(1, 1), 0, 0, 0);      // Unity (1,0) unpainted (weight == 0)
+            }
+
+            var tdLegacy = CreateSyntheticTerrainData(sf, 11, "LegacySingleWithAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdLegacy.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype { texture = CreatePPtr<Texture2D>(sf, 0, grassTex.m_PathID) });
+            tdLegacy.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alphaTex.m_PathID));
+
+            var legacyBaked = TerrainMeshConverter.BuildTerrainMeshData(tdLegacy, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 64 });
+            Assert.NotNull(legacyBaked);
+            Assert.Equal(2, legacyBaked!.BakedAlbedoWidth);
+            Assert.Equal(2, legacyBaked.BakedAlbedoHeight);
+            using (var png = SKBitmap.Decode(legacyBaked.BakedAlbedoBytes!))
+            {
+                AssertPixelRgb(png!.GetPixel(0, 1), 60, 180, 50);
+                AssertPixelRgb(png.GetPixel(1, 1), 0, 0, 0);
+            }
+        }
+
+        [Fact]
+        public void TerrainPaint_MultiLayerWithValidAlphamaps_FiveLayersTwoControlMapsAndLegacyMultiLayer_BlendsAccurately()
+        {
+            using var am = new AssetsManager();
+            var sf = CreateSyntheticSerializedFile(am, "CAB-terrain-5layers", "2022.3.40f1");
+
+            var tex0 = CreateSolidRgbaTexture2D(sf, 20, "T_L0", 220, 20, 20, 255);
+            var tex1 = CreateSolidRgbaTexture2D(sf, 21, "T_L1", 20, 210, 30, 255);
+            var tex2 = CreateSolidRgbaTexture2D(sf, 22, "T_L2", 25, 40, 230, 255);
+            var tex3 = CreateSolidRgbaTexture2D(sf, 23, "T_L3", 240, 220, 30, 255);
+            var tex4 = CreateSolidRgbaTexture2D(sf, 24, "T_L4", 200, 30, 210, 255);
+
+            var l0 = CreateSyntheticTerrainLayer(sf, 30, "L0", tex0);
+            var l1 = CreateSyntheticTerrainLayer(sf, 31, "L1", tex1);
+            var l2 = CreateSyntheticTerrainLayer(sf, 32, "L2", tex2);
+            var l3 = CreateSyntheticTerrainLayer(sf, 33, "L3", tex3);
+            var l4 = CreateSyntheticTerrainLayer(sf, 34, "L4", tex4);
+
+            var alpha0 = CreateCustomRgbaTexture2D(sf, 40, "SplatAlpha0", 2, 2, new byte[]
+            {
+                255, 0, 0, 0,   // (0,0): 100% L0 Red
+                128, 0, 0, 0,   // (1,0): 50% L0 Red + 50% L4 Magenta
+                0, 0, 255, 0,   // (0,1): 100% L2 Blue
+                0, 0, 0, 0      // (1,1): 100% L4 Magenta (in alpha1)
+            });
+            var alpha1 = CreateCustomRgbaTexture2D(sf, 41, "SplatAlpha1", 2, 2, new byte[]
+            {
+                0, 0, 0, 0,
+                128, 0, 0, 0,   // (1,0): 50% L4 Magenta
+                0, 0, 0, 0,
+                255, 0, 0, 0    // (1,1): 100% L4 Magenta
+            });
+
+            var td = CreateSyntheticTerrainData(sf, 10, "FiveLayerTerrain", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            foreach (var layer in new[] { l0, l1, l2, l3, l4 })
+                td.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer.m_PathID));
+            td.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alpha0.m_PathID));
+            td.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alpha1.m_PathID));
+
+            var baked = TerrainMeshConverter.BuildTerrainMeshData(td, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 64 });
+            Assert.NotNull(baked);
+            Assert.NotNull(baked!.BakedAlbedoBytes);
+            Assert.Equal(5, baked.CompositedLayerCount);
+            using (var png = SKBitmap.Decode(baked.BakedAlbedoBytes))
+            {
+                Assert.NotNull(png);
+                AssertPixelRgb(png!.GetPixel(0, 0), 25, 40, 230);   // Unity (0,1) L2 Blue
+                AssertPixelRgb(png.GetPixel(1, 0), 200, 30, 210);   // Unity (1,1) L4 Magenta
+                AssertPixelRgb(png.GetPixel(0, 1), 220, 20, 20);    // Unity (0,0) L0 Red
+                AssertPixelRgb(png.GetPixel(1, 1), 210, 25, 115);   // Unity (1,0) 50/50 L0 + L4
+            }
+
+            // Legacy 2-layer SplatPrototype with 1 valid alphamap
+            var legacyAlpha = CreateCustomRgbaTexture2D(sf, 42, "LegacyAlpha0", 2, 2, new byte[]
+            {
+                255, 0, 0, 0,
+                0, 255, 0, 0,
+                255, 0, 0, 0,
+                0, 255, 0, 0
+            });
+            var tdLegacy = CreateSyntheticTerrainData(sf, 11, "LegacyTwoLayer", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdLegacy.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype { texture = CreatePPtr<Texture2D>(sf, 0, tex0.m_PathID) });
+            tdLegacy.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype { texture = CreatePPtr<Texture2D>(sf, 0, tex1.m_PathID) });
+            tdLegacy.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, legacyAlpha.m_PathID));
+
+            var legacyBaked = TerrainMeshConverter.BuildTerrainMeshData(tdLegacy, new TerrainConversionOptions { CompositeSplatmap = true, MaxBakedTextureSize = 64 });
+            Assert.NotNull(legacyBaked);
+            Assert.Equal(2, legacyBaked!.CompositedLayerCount);
+            using (var png = SKBitmap.Decode(legacyBaked.BakedAlbedoBytes!))
+            {
+                AssertPixelRgb(png!.GetPixel(0, 1), 220, 20, 20);
+                AssertPixelRgb(png.GetPixel(1, 1), 20, 210, 30);
+            }
+        }
+
+        [Fact]
+        public void TerrainPaint_MultiLayerWithMissingOrInconsistentControlMaps_ThrowsInvalidDataException()
+        {
+            using var am = new AssetsManager();
+            var sf = CreateSyntheticSerializedFile(am, "CAB-terrain-invalid-controls", "2022.3.40f1");
+
+            var tex0 = CreateSolidRgbaTexture2D(sf, 20, "T_0", 200, 10, 10, 255);
+            var tex1 = CreateSolidRgbaTexture2D(sf, 21, "T_1", 10, 200, 10, 255);
+            var alpha0 = CreateSolidRgbaTexture2D(sf, 22, "Alpha0", 255, 0, 0, 0);
+            var alpha1 = CreateSolidRgbaTexture2D(sf, 23, "Alpha1", 255, 0, 0, 0);
+
+            var l0 = CreateSyntheticTerrainLayer(sf, 30, "L0", tex0);
+            var l1 = CreateSyntheticTerrainLayer(sf, 31, "L1", tex1);
+
+            // 1) 2 valid modern layers with 0 control maps
+            var tdTwoNoAlpha = CreateSyntheticTerrainData(sf, 10, "TwoLayersNoAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdTwoNoAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, l0.m_PathID));
+            tdTwoNoAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, l1.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdTwoNoAlpha));
+
+            // 2) 2 declared layer slots [valid, null] with 0 control maps must NOT silently degrade to single-layer
+            var tdTwoWithNullSlot = CreateSyntheticTerrainData(sf, 11, "TwoSlotsOneNullNoAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdTwoWithNullSlot.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, l0.m_PathID));
+            tdTwoWithNullSlot.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, 0));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdTwoWithNullSlot));
+
+            // 3) 5 layers with only 1 control map (expected 2)
+            var tdFiveOneAlpha = CreateSyntheticTerrainData(sf, 12, "FiveLayersOneAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            for (int i = 0; i < 5; i++)
+                tdFiveOneAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, l0.m_PathID));
+            tdFiveOneAlpha.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alpha0.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdFiveOneAlpha));
+
+            // 4) 1 layer with 2 control maps (expected 1)
+            var tdOneTwoAlpha = CreateSyntheticTerrainData(sf, 13, "OneLayerTwoAlphas", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdOneTwoAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, l0.m_PathID));
+            tdOneTwoAlpha.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alpha0.m_PathID));
+            tdOneTwoAlpha.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alpha1.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdOneTwoAlpha));
+
+            // 5) 2 legacy SplatPrototypes with 0 control maps
+            var tdLegacyTwoNoAlpha = CreateSyntheticTerrainData(sf, 14, "LegacyTwoNoAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdLegacyTwoNoAlpha.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype { texture = CreatePPtr<Texture2D>(sf, 0, tex0.m_PathID) });
+            tdLegacyTwoNoAlpha.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype { texture = CreatePPtr<Texture2D>(sf, 0, tex1.m_PathID) });
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdLegacyTwoNoAlpha));
+
+            // 6) Direct CompositePaint with 0 layers or [null] layer and 0 control maps
+            var tdEmpty = CreateSyntheticTerrainData(sf, 15, "EmptyLayers", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.CompositePaint(tdEmpty, Array.Empty<TerrainPaintLayer?>(), (_, _) => null, 64));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.CompositePaint(tdEmpty, new TerrainPaintLayer?[] { null }, (_, _) => null, 64));
+        }
+
+        [Fact]
+        public void TerrainPaint_InvalidTextureLayerAndTilingReferences_ThrowInvalidDataException()
+        {
+            using var am = new AssetsManager();
+            var sf = CreateSyntheticSerializedFile(am, "CAB-terrain-invalid-refs", "2022.3.40f1");
+
+            var validTex = CreateSolidRgbaTexture2D(sf, 20, "T_Valid", 80, 140, 60, 255);
+            var corruptTex = CreateCustomRgbaTexture2D(sf, 21, "T_Corrupt", 0, 0, Array.Empty<byte>());
+
+            // 1) Single layer without alphamap but empty diffuse texture PPtr (m_PathID == 0)
+            var emptyDiffuseLayer = CreateSyntheticTerrainLayer(sf, 30, "L_EmptyDiffuse", validTex);
+            emptyDiffuseLayer.m_DiffuseTexture = CreatePPtr<Texture2D>(sf, 0, 0);
+            var tdEmptyDiff = CreateSyntheticTerrainData(sf, 10, "EmptyDiffuse", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdEmptyDiff.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, emptyDiffuseLayer.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdEmptyDiff));
+
+            // 2) Single layer without alphamap but unresolved diffuse texture PPtr
+            var unresolvedDiffuseLayer = CreateSyntheticTerrainLayer(sf, 31, "L_MissingDiffuse", validTex);
+            unresolvedDiffuseLayer.m_DiffuseTexture = CreatePPtr<Texture2D>(sf, 0, 99999);
+            var tdMissingDiff = CreateSyntheticTerrainData(sf, 11, "MissingDiffuse", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdMissingDiff.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, unresolvedDiffuseLayer.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdMissingDiff));
+
+            // 3) Single layer without alphamap but corrupted diffuse Texture2D
+            var corruptDiffuseLayer = CreateSyntheticTerrainLayer(sf, 32, "L_CorruptDiffuse", corruptTex);
+            var tdCorruptDiff = CreateSyntheticTerrainData(sf, 12, "CorruptDiffuse", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdCorruptDiff.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, corruptDiffuseLayer.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdCorruptDiff));
+
+            // 4) Single valid layer with 1 declared control map that is empty, unresolved, or corrupted must NEVER fall back to implicit single layer
+            var validLayer = CreateSyntheticTerrainLayer(sf, 33, "L_Valid", validTex);
+            foreach (long badAlphaId in new long[] { 0, 88888, corruptTex.m_PathID })
+            {
+                var tdBadAlpha = CreateSyntheticTerrainData(sf, 13 + badAlphaId, $"BadAlpha_{badAlphaId}", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+                tdBadAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, validLayer.m_PathID));
+                tdBadAlpha.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, badAlphaId));
+                Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdBadAlpha));
+            }
+
+            // 5) Unresolved TerrainLayer PPtr
+            var tdMissingLayer = CreateSyntheticTerrainData(sf, 14, "MissingLayer", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdMissingLayer.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, 77777));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdMissingLayer));
+
+            // 6) Invalid tile size / tile offset
+            var badTileLayer = CreateSyntheticTerrainLayer(sf, 34, "L_BadTile", validTex);
+            badTileLayer.m_TileSize = new Vector2(0f, 10f);
+            var tdBadTile = CreateSyntheticTerrainData(sf, 15, "BadTile", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdBadTile.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, badTileLayer.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdBadTile));
+
+            var badOffsetLayer = CreateSyntheticTerrainLayer(sf, 35, "L_BadOffset", validTex);
+            badOffsetLayer.m_TileOffset = new Vector2(float.NaN, 0f);
+            var tdBadOffset = CreateSyntheticTerrainData(sf, 16, "BadOffset", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdBadOffset.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, badOffsetLayer.m_PathID));
+            Assert.Throws<InvalidDataException>(() => TerrainMeshConverter.BuildTerrainMeshData(tdBadOffset));
+        }
+
+        [Fact]
+        public void TerrainExport_SingleLayerWithoutAlphamap_InCompleteScene_SucceedsAcrossUnityProjectAndGlbAndRejectsMultiLayerWithoutAlphamap()
+        {
+            var tempRoot = CreateTempDirectory("terrain_scene_single_noalpha");
+            try
+            {
+                using var am = new AssetsManager();
+                var sf = CreateSyntheticSerializedFile(am, "level0", "2022.3.40f1");
+
+                var shader = CreateSyntheticShader(sf, 10, "Standard");
+                var propMesh = CreateSyntheticTwoSubmeshMesh(sf, 11, "SM_Prop");
+                var propMat = CreateSyntheticMaterial(sf, 12, "Mat_Prop", shader);
+
+                var patternTex = CreateCustomRgbaTexture2D(sf, 20, "T_ScenePattern", 2, 2, new byte[]
+                {
+                    220, 20, 20, 255,
+                    20, 210, 30, 255,
+                    25, 40, 230, 255,
+                    240, 220, 30, 255
+                });
+                var modernLayer = CreateSyntheticTerrainLayer(sf, 21, "TL_SceneGrass", patternTex);
+                modernLayer.m_TileSize = new Vector2(20f, 20f);
+                modernLayer.m_TileOffset = Vector2.Zero;
+
+                var heights = new short[] { 0, 8000, 16000, 8000, 20000, 26000, 16000, 26000, 32766 };
+                var tdModern = CreateSyntheticTerrainData(sf, 30, "TD_ModernSingle", 3, 3, new Vector3(10f, 20f, 10f), heights);
+                tdModern.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, modernLayer.m_PathID));
+
+                var tdLegacy = CreateSyntheticTerrainData(sf, 31, "TD_LegacySingle", 3, 3, new Vector3(10f, 15f, 10f), heights);
+                tdLegacy.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype
+                {
+                    texture = CreatePPtr<Texture2D>(sf, 0, patternTex.m_PathID),
+                    tileSize = new Vector2(20f, 20f),
+                    tileOffset = Vector2.Zero
+                });
+
+                var rootGo = CreateSyntheticGameObject(sf, 100, "WorldRoot", true, 0);
+                var rootTr = CreateSyntheticTransform(sf, 101, rootGo, null, Vector3.Zero);
+
+                var propGo = CreateSyntheticGameObject(sf, 110, "StoneProp", true, 0);
+                var propTr = CreateSyntheticTransform(sf, 111, propGo, rootTr, new Vector3(5f, 0f, 5f));
+                var propMf = CreateSyntheticMeshFilter(sf, 112, propGo, 0, propMesh.m_PathID);
+                var propMr = CreateSyntheticMeshRenderer(sf, 113, propGo, true, new[] { CreatePPtr<Material>(sf, 0, propMat.m_PathID) });
+                AttachComponents(propGo, propTr, propMf, propMr);
+
+                var modernTerrainGo = CreateSyntheticGameObject(sf, 120, "ModernHill", true, 0);
+                var modernTerrainTr = CreateSyntheticTransform(sf, 121, modernTerrainGo, rootTr, new Vector3(0f, 0f, 0f));
+                var modernTerrainComp = CreateSyntheticTerrain(sf, 122, modernTerrainGo, tdModern);
+                AttachComponents(modernTerrainGo, modernTerrainTr, modernTerrainComp);
+
+                var legacyTerrainGo = CreateSyntheticGameObject(sf, 130, "LegacyHill", true, 0);
+                var legacyTerrainTr = CreateSyntheticTransform(sf, 131, legacyTerrainGo, rootTr, new Vector3(30f, 0f, 0f));
+                var legacyTerrainComp = CreateSyntheticTerrain(sf, 132, legacyTerrainGo, tdLegacy);
+                AttachComponents(legacyTerrainGo, legacyTerrainTr, legacyTerrainComp);
+
+                rootTr.m_Children = new[]
+                {
+                    CreatePPtr<Transform>(sf, 0, propTr.m_PathID),
+                    CreatePPtr<Transform>(sf, 0, modernTerrainTr.m_PathID),
+                    CreatePPtr<Transform>(sf, 0, legacyTerrainTr.m_PathID)
+                };
+                AttachComponents(rootGo, rootTr);
+
+                // 1) UnityProjectExporterService complete scene export
+                var projDir = Path.Combine(tempRoot, "UnityProj");
+                var exporter = new UnityProjectExporterService();
+                var projRes = exporter.ExportSceneToUnityProject(
+                    new[] { rootGo },
+                    new UnityProjectExportOptions
+                    {
+                        OutputDirectory = projDir,
+                        SceneName = "SingleLayerTerrainScene",
+                        IncludeInactive = true,
+                        WriteManifest = true
+                    });
+                Assert.True(projRes.Success, projRes.ErrorMessage);
+                Assert.False(projRes.IsPartial);
+                Assert.Equal(ExportOutcomeStatus.Completed, projRes.Status);
+                Assert.Equal(2, projRes.Manifest!.Statistics.Terrains);
+
+                foreach (var terrainPrefix in new[] { "ModernHill_Terrain", "LegacyHill_Terrain" })
+                {
+                    var fbxPath = Path.Combine(projDir, "Assets", "Meshes", terrainPrefix + ".fbx");
+                    var albedoPath = Path.Combine(projDir, "Assets", "Textures", terrainPrefix + "_Albedo.png");
+                    var matPath = Path.Combine(projDir, "Assets", "Materials", terrainPrefix + "_Mat.mat");
+                    Assert.True(File.Exists(fbxPath), $"Missing terrain FBX: {fbxPath}");
+                    Assert.True(File.Exists(albedoPath), $"Missing terrain albedo: {albedoPath}");
+                    Assert.True(File.Exists(matPath), $"Missing terrain material: {matPath}");
+
+                    using var png = SKBitmap.Decode(File.ReadAllBytes(albedoPath));
+                    Assert.NotNull(png);
+                    Assert.Equal(2, png!.Width);
+                    Assert.Equal(2, png.Height);
+                    AssertPixelRgb(png.GetPixel(0, 0), 25, 40, 230);
+                    AssertPixelRgb(png.GetPixel(1, 0), 240, 220, 30);
+                    AssertPixelRgb(png.GetPixel(0, 1), 220, 20, 20);
+                    AssertPixelRgb(png.GetPixel(1, 1), 20, 210, 30);
+                }
+
+                // 2) SceneGlbExportService complete scene export
+                var glbPath = Path.Combine(tempRoot, "SingleLayerTerrainScene.glb");
+                var glbService = new SceneGlbExportService();
+                var glbRes = glbService.ExportScene(
+                    new[] { rootGo },
+                    new SceneGlbExportOptions { OutputPath = glbPath, SceneName = "SingleLayerTerrainScene" });
+                Assert.True(glbRes.Success, glbRes.ErrorMessage);
+                var glbValidation = Gltf2StructuralValidator.ValidateGlbFile(glbPath);
+                Assert.True(glbValidation.IsValid, string.Join(Environment.NewLine, glbValidation.Errors));
+                Assert.True(glbValidation.MeshCount >= 3);
+                Assert.Equal(2, glbValidation.TextureCount);
+
+                // 3) Negative full-scene check: multi-layer terrain missing control maps fails loudly (never silently swallowed)
+                tdModern.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, modernLayer.m_PathID));
+                var badProjRes = exporter.ExportSceneToUnityProject(
+                    new[] { rootGo },
+                    new UnityProjectExportOptions
+                    {
+                        OutputDirectory = Path.Combine(tempRoot, "BadUnityProj"),
+                        SceneName = "BadMultiLayerScene"
+                    });
+                Assert.False(badProjRes.Success);
+                Assert.Contains("2 layers and 0 control maps", badProjRes.ErrorMessage ?? string.Empty);
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void TerrainNativeShaderMaterial_PrepareTerrainMaterial_SupportsImplicitSingleLayerExplicitMapsMultiPassAndValidation()
+        {
+            using var am = new AssetsManager();
+            var sf = CreateSyntheticSerializedFile(am, "CAB-terrain-native-mat", "2022.3.40f1");
+
+            var baseShader = CreateSyntheticShader(sf, 10, "Nature/Terrain/Standard");
+            var addShader = CreateSyntheticShader(sf, 11, "Hidden/TerrainEngine/Splatmap/Standard-AddPass");
+            var addDep = (SerializedShaderDependency)RuntimeHelpers.GetUninitializedObject(typeof(SerializedShaderDependency));
+            addDep.from = "AddPassShader";
+            addDep.to = "Hidden/TerrainEngine/Splatmap/Standard-AddPass";
+            baseShader.m_ParsedForm!.m_Dependencies = new[] { addDep };
+            baseShader.m_Dependencies = new[] { CreatePPtr<Shader>(sf, 0, addShader.m_PathID) };
+            addShader.m_ParsedForm!.m_Dependencies = Array.Empty<SerializedShaderDependency>();
+            addShader.m_Dependencies = Array.Empty<PPtr<Shader>>();
+
+            var mat = CreateSyntheticMaterial(sf, 12, "Mat_Terrain", baseShader);
+            var diff0 = CreateSolidRgbaTexture2D(sf, 20, "T_Diff0", 120, 180, 60, 255);
+            var norm0 = CreateSolidRgbaTexture2D(sf, 21, "T_Norm0", 128, 128, 255, 255);
+            var mask0 = CreateSolidRgbaTexture2D(sf, 22, "T_Mask0", 64, 255, 0, 128);
+            var diff1 = CreateSolidRgbaTexture2D(sf, 23, "T_Diff1", 180, 90, 60, 255);
+            var alpha4x4 = CreateCustomRgbaTexture2D(sf, 24, "T_Alpha4x4", 4, 4,
+                Enumerable.Repeat(new byte[] { 255, 0, 0, 0 }, 16).SelectMany(p => p).ToArray());
+            var alphaSecond = CreateCustomRgbaTexture2D(sf, 25, "T_AlphaSecond", 2, 2,
+                Enumerable.Repeat(new byte[] { 255, 0, 0, 0 }, 4).SelectMany(p => p).ToArray());
+
+            var layer0 = CreateSyntheticTerrainLayer(sf, 30, "TL_0", diff0);
+            layer0.m_NormalMapTexture = CreatePPtr<Texture2D>(sf, 0, norm0.m_PathID);
+            layer0.m_MaskMapTexture = CreatePPtr<Texture2D>(sf, 0, mask0.m_PathID);
+            layer0.m_TileSize = new Vector2(10f, 5f);
+            layer0.m_TileOffset = new Vector2(2.5f, -1.25f);
+            layer0.m_Metallic = 0.25f;
+            layer0.m_Smoothness = 0.7f;
+            layer0.m_NormalScale = 1.5f;
+            var layer1 = CreateSyntheticTerrainLayer(sf, 31, "TL_1", diff1);
+
+            var stubStage = new ShaderPreviewStage(Array.Empty<byte>(), Array.Empty<ShaderPreviewBuffer>(), Array.Empty<ShaderPreviewTextureBinding>());
+            var stubPass = new LegacyShaderPreviewPass("Nature/Terrain/Standard", "FORWARD", "ForwardBase", Array.Empty<string>(), new ShaderPreviewState(), stubStage, stubStage);
+            var stubLight = new ShaderPreviewLight(NumericsVector3.UnitY, NumericsVector3.One);
+
+            static Scene3DUniqueMesh CreateTerrainUniqueMesh(TerrainData td) => new()
+            {
+                MeshIndex = 0,
+                Name = td.m_Name,
+                MeshSourceFileName = td.assetsFile.fileName,
+                MeshOriginalPath = td.assetsFile.originalPath,
+                MeshPathId = td.m_PathID,
+                TerrainPatch = new TerrainPatch(0, 0, td.m_Heightmap.EffectiveWidth, td.m_Heightmap.EffectiveHeight),
+                SourceTerrain = td
+            };
+
+            ShaderPreviewScene FakePrepare(
+                List<(Shader Shader, Scene3DTerrainLayerBindings Bindings)> calls,
+                Shader sh,
+                Material? _,
+                Scene3DShaderPrepareOptions? opts)
+            {
+                var bindings = opts!.TerrainLayers!;
+                calls.Add((sh, bindings));
+                return new ShaderPreviewScene(
+                    sh.m_Name,
+                    ShaderPreviewGeometry.Terrain,
+                    false,
+                    new ShaderPreviewOperation[] { new ShaderPreviewDraw(stubPass, stubLight) },
+                    NumericsVector3.Zero,
+                    new[] { stubLight },
+                    new Dictionary<string, NumericsVector4>(bindings.Values, StringComparer.Ordinal),
+                    new Dictionary<string, ShaderPreviewTexture>(bindings.Textures, StringComparer.Ordinal),
+                    Array.Empty<string>(),
+                    BuiltInLightingPass.None,
+                    null,
+                    new HashSet<string>(StringComparer.Ordinal));
+            }
+
+            using var session = new Scene3DShaderAssetSession(am, _ => null);
+            var cache = new ShaderPreviewSceneCache();
+
+            // (A) Single modern TerrainLayer without alphamap -> binds minimal shared 1x1 control map [255,0,0,0] with tiling/offset/normal/mask intact.
+            var tdSingleNoAlpha = CreateSyntheticTerrainData(sf, 50, "NativeSingleNoAlpha", 3, 3, new Vector3(20f, 10f, 15f), new short[9]);
+            tdSingleNoAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer0.m_PathID));
+            tdSingleNoAlpha.m_SplatDatabase.m_AlphamapResolution = 512; // Must NOT allocate a 512x512 control texture!
+
+            var callsA = new List<(Shader Shader, Scene3DTerrainLayerBindings Bindings)>();
+            var sceneA = session.PrepareTerrainMaterial(
+                baseShader,
+                mat,
+                Scene3DShaderPrepareOptions.Default with { TerrainMesh = CreateTerrainUniqueMesh(tdSingleNoAlpha) },
+                cache,
+                (sh, m, o) => FakePrepare(callsA, sh, m, o),
+                CancellationToken.None);
+
+            Assert.Single(callsA);
+            var bindA = callsA[0].Bindings;
+            Assert.Equal(1, bindA.LayerCount);
+            Assert.Same(Scene3DShaderAssetSession.ImplicitSingleLayerControlMap, bindA.Textures["_Control"]);
+            Assert.Equal(1, bindA.Textures["_Control"].Width);
+            Assert.Equal(1, bindA.Textures["_Control"].Height);
+            Assert.Equal(new byte[] { 255, 0, 0, 0 }, bindA.Textures["_Control"].Pixels);
+            Assert.False(bindA.Textures["_Control"].Srgb);
+            Assert.Equal(new NumericsVector4(1f, 1f, 0f, 0f), bindA.Values["_Control_ST"]);
+            Assert.Equal(new NumericsVector4(1f, 1f, 1f, 1f), bindA.Values["_Control_TexelSize"]);
+            Assert.Equal(new NumericsVector4(1f), bindA.Values["_NumLayersCount"]);
+            // TerrainSize = (40, 10, 30), TileSize = (10, 5), TileOffset = (2.5, -1.25) -> ST = (4, 6, 0.25, -0.25)
+            Assert.Equal(new NumericsVector4(4f, 6f, 0.25f, -0.25f), bindA.Values["_Splat0_ST"]);
+            Assert.Equal(new NumericsVector4(0.25f), bindA.Values["_Metallic0"]);
+            Assert.Equal(new NumericsVector4(0.7f), bindA.Values["_Smoothness0"]);
+            Assert.Equal(new NumericsVector4(1.5f), bindA.Values["_NormalScale0"]);
+            Assert.True(bindA.HasNormals);
+            Assert.True(bindA.HasMasks);
+            Assert.True(bindA.Textures.ContainsKey("_Splat0"));
+            Assert.True(bindA.Textures.ContainsKey("_Normal0"));
+            Assert.True(bindA.Textures.ContainsKey("_Mask0"));
+            Assert.Single(sceneA.Operations);
+
+            // (B) Single legacy SplatPrototype without alphamap reuses the exact same 1x1 minimal control texture instance.
+            var tdLegacySingle = CreateSyntheticTerrainData(sf, 51, "NativeLegacySingle", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdLegacySingle.m_SplatDatabase.m_Splats.Add(new TerrainSplatPrototype
+            {
+                texture = CreatePPtr<Texture2D>(sf, 0, diff0.m_PathID),
+                tileSize = new Vector2(5f, 4f),
+                tileOffset = new Vector2(1f, 2f)
+            });
+            var callsB = new List<(Shader Shader, Scene3DTerrainLayerBindings Bindings)>();
+            session.PrepareTerrainMaterial(
+                baseShader,
+                mat,
+                Scene3DShaderPrepareOptions.Default with { TerrainMesh = CreateTerrainUniqueMesh(tdLegacySingle) },
+                cache,
+                (sh, m, o) => FakePrepare(callsB, sh, m, o),
+                CancellationToken.None);
+            Assert.Single(callsB);
+            Assert.Same(Scene3DShaderAssetSession.ImplicitSingleLayerControlMap, callsB[0].Bindings.Textures["_Control"]);
+            Assert.Equal(new NumericsVector4(4f, 5f, 0.2f, 0.5f), callsB[0].Bindings.Values["_Splat0_ST"]);
+
+            // (C) Single layer WITH explicit 4x4 control map binds the real 4x4 control texture (never replaces it with 1x1).
+            var tdSingleWithAlpha = CreateSyntheticTerrainData(sf, 52, "NativeSingleWithAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdSingleWithAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer0.m_PathID));
+            tdSingleWithAlpha.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alpha4x4.m_PathID));
+            var callsC = new List<(Shader Shader, Scene3DTerrainLayerBindings Bindings)>();
+            session.PrepareTerrainMaterial(
+                baseShader,
+                mat,
+                Scene3DShaderPrepareOptions.Default with { TerrainMesh = CreateTerrainUniqueMesh(tdSingleWithAlpha) },
+                cache,
+                (sh, m, o) => FakePrepare(callsC, sh, m, o),
+                CancellationToken.None);
+            Assert.Single(callsC);
+            Assert.NotSame(Scene3DShaderAssetSession.ImplicitSingleLayerControlMap, callsC[0].Bindings.Textures["_Control"]);
+            Assert.Equal(4, callsC[0].Bindings.Textures["_Control"].Width);
+            Assert.Equal(4, callsC[0].Bindings.Textures["_Control"].Height);
+            Assert.Equal(new NumericsVector4(0.25f, 0.25f, 4f, 4f), callsC[0].Bindings.Values["_Control_TexelSize"]);
+
+            // (D) 5 layers with 2 explicit control maps preserves multi-pass AddPassShader rendering.
+            var tdFiveLayers = CreateSyntheticTerrainData(sf, 53, "NativeFiveLayers", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            for (int i = 0; i < 4; i++)
+                tdFiveLayers.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer0.m_PathID));
+            tdFiveLayers.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer1.m_PathID));
+            tdFiveLayers.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alpha4x4.m_PathID));
+            tdFiveLayers.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, alphaSecond.m_PathID));
+
+            var callsD = new List<(Shader Shader, Scene3DTerrainLayerBindings Bindings)>();
+            var sceneD = session.PrepareTerrainMaterial(
+                baseShader,
+                mat,
+                Scene3DShaderPrepareOptions.Default with { TerrainMesh = CreateTerrainUniqueMesh(tdFiveLayers) },
+                cache,
+                (sh, m, o) => FakePrepare(callsD, sh, m, o),
+                CancellationToken.None);
+            Assert.Equal(2, callsD.Count);
+            Assert.Same(baseShader, callsD[0].Shader);
+            Assert.Same(addShader, callsD[1].Shader);
+            Assert.Equal(2, sceneD.Operations.Count);
+            var addDraw = Assert.IsType<ShaderPreviewDraw>(sceneD.Operations[1]);
+            Assert.True(addDraw.IsTerrainLayerAddPass);
+            Assert.Equal("Terrain/1/_Control", addDraw.TextureSource("_Control"));
+            Assert.Equal("Terrain/1/_Splat0", addDraw.TextureSource("_Splat0"));
+            Assert.True(sceneD.Textures.ContainsKey("Terrain/1/_Control"));
+            Assert.True(sceneD.Textures.ContainsKey("Terrain/1/_Splat0"));
+
+            // (E) Validation failures in native path: 2 layers + 0 control maps, 5 layers + 1 control map, unresolved explicit control map, and invalid diffuse reference.
+            var tdTwoNoAlpha = CreateSyntheticTerrainData(sf, 54, "NativeTwoNoAlpha", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdTwoNoAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer0.m_PathID));
+            tdTwoNoAlpha.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer1.m_PathID));
+            Assert.Throws<InvalidDataException>(() => session.PrepareTerrainMaterial(
+                baseShader, mat, Scene3DShaderPrepareOptions.Default with { TerrainMesh = CreateTerrainUniqueMesh(tdTwoNoAlpha) },
+                cache, (sh, m, o) => FakePrepare(callsD, sh, m, o), CancellationToken.None));
+
+            var tdBadExplicitControl = CreateSyntheticTerrainData(sf, 55, "NativeBadControl", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdBadExplicitControl.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, layer0.m_PathID));
+            tdBadExplicitControl.m_SplatDatabase.m_AlphaTextures.Add(CreatePPtr<Texture2D>(sf, 0, 99999));
+            Assert.Throws<InvalidDataException>(() => session.PrepareTerrainMaterial(
+                baseShader, mat, Scene3DShaderPrepareOptions.Default with { TerrainMesh = CreateTerrainUniqueMesh(tdBadExplicitControl) },
+                cache, (sh, m, o) => FakePrepare(callsD, sh, m, o), CancellationToken.None));
+
+            var badDiffuseLayer = CreateSyntheticTerrainLayer(sf, 32, "TL_BadDiff", diff0);
+            badDiffuseLayer.m_DiffuseTexture = CreatePPtr<Texture2D>(sf, 0, 0);
+            var tdBadDiffuse = CreateSyntheticTerrainData(sf, 56, "NativeBadDiffuse", 3, 3, new Vector3(10f, 10f, 10f), new short[9]);
+            tdBadDiffuse.m_SplatDatabase.m_TerrainLayers.Add(CreatePPtr<TerrainLayer>(sf, 0, badDiffuseLayer.m_PathID));
+            Assert.Throws<InvalidDataException>(() => session.PrepareTerrainMaterial(
+                baseShader, mat, Scene3DShaderPrepareOptions.Default with { TerrainMesh = CreateTerrainUniqueMesh(tdBadDiffuse) },
+                cache, (sh, m, o) => FakePrepare(callsD, sh, m, o), CancellationToken.None));
+        }
+
+        private static void AssertPixelRgb(SKColor actual, byte r, byte g, byte b)
+        {
+            Assert.Equal(r, actual.Red);
+            Assert.Equal(g, actual.Green);
+            Assert.Equal(b, actual.Blue);
         }
 
         // =====================================================================
