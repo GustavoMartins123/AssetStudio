@@ -83,6 +83,9 @@ public sealed class Scene3DEnvironmentExtractionTests
         var cached = Scene3DSceneBuilder.BuildMetadataSnapshotFromCachedLayout(SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(bytes, "level")!);
         var vm = new Scene3DPreviewViewModel(() => true);
         vm.LoadSnapshot(cached);
+        Assert.Equal(Scene3DCameraChoice.Studio, vm.SelectedCamera);
+        Assert.True(vm.IsStudioCamera);
+        vm.SelectedCamera = vm.CameraChoices.Single(choice => choice.Camera == camera);
         Assert.Equal(camera, vm.SelectedCamera.Camera);
         Assert.Contains("Orthographic", vm.SelectedCamera.Label);
         Assert.Contains("2D Renderer", vm.CameraRendererOverrideText);

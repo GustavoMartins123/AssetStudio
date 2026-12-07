@@ -783,8 +783,10 @@ namespace AssetStudio.Indexing
                 {
                     var um = snapshot.UniqueMeshes[u];
                     bool isColliderGeom = um.ColliderGeometry != null && um.SourceMesh == null;
+                    bool hasBackingMesh = um.MeshPathId != 0 || um.SourceMesh != null;
                     bool isPreparedGeometry = !isColliderGeom
                         && !um.TerrainPatch.HasValue
+                        && !hasBackingMesh
                         && um.PreparedGeometry is { IsValid: true };
                     bw.Write((byte)(isColliderGeom
                         ? 1

@@ -42,16 +42,30 @@ public static class Scene3DMeshGeometryBuilder
         float bottom = -pivotY * height;
         float top = (1f - pivotY) * height;
 
-        float texWidth = texture?.m_Width > 0 ? texture.m_Width : 1f;
-        float texHeight = texture?.m_Height > 0 ? texture.m_Height : 1f;
-        float uMin = float.IsFinite(sprite.m_RD.textureRect.x) ? sprite.m_RD.textureRect.x / texWidth : 0f;
-        float vMin = float.IsFinite(sprite.m_RD.textureRect.y) ? sprite.m_RD.textureRect.y / texHeight : 0f;
-        float uMax = float.IsFinite(sprite.m_RD.textureRect.width)
-            ? uMin + MathF.Max(0f, sprite.m_RD.textureRect.width) / texWidth
-            : 1f;
-        float vMax = float.IsFinite(sprite.m_RD.textureRect.height)
-            ? vMin + MathF.Max(0f, sprite.m_RD.textureRect.height) / texHeight
-            : 1f;
+        float uMin;
+        float vMin;
+        float uMax;
+        float vMax;
+        if (texture is { m_Width: > 0, m_Height: > 0 })
+        {
+            float texWidth = texture.m_Width;
+            float texHeight = texture.m_Height;
+            uMin = float.IsFinite(sprite.m_RD.textureRect.x) ? Math.Clamp(sprite.m_RD.textureRect.x / texWidth, 0f, 1f) : 0f;
+            vMin = float.IsFinite(sprite.m_RD.textureRect.y) ? Math.Clamp(sprite.m_RD.textureRect.y / texHeight, 0f, 1f) : 0f;
+            uMax = float.IsFinite(sprite.m_RD.textureRect.width)
+                ? Math.Clamp(uMin + MathF.Max(0f, sprite.m_RD.textureRect.width) / texWidth, 0f, 1f)
+                : 1f;
+            vMax = float.IsFinite(sprite.m_RD.textureRect.height)
+                ? Math.Clamp(vMin + MathF.Max(0f, sprite.m_RD.textureRect.height) / texHeight, 0f, 1f)
+                : 1f;
+        }
+        else
+        {
+            uMin = 0f;
+            vMin = 0f;
+            uMax = 1f;
+            vMax = 1f;
+        }
 
         float[] vertices =
         {

@@ -37,13 +37,16 @@ namespace AssetStudio.AnimationPreview
 
         private sealed class InFlightEntry
         {
+            public AnimationTargetCacheKey Key { get; }
             public long Generation { get; }
             public CancellationTokenSource SharedCts { get; } = new();
             public TaskCompletionSource<TEntry> Tcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public int ActiveWaiters;
+            public bool IsCancelling;
 
-            public InFlightEntry(long generation)
+            public InFlightEntry(AnimationTargetCacheKey key, long generation)
             {
+                Key = key;
                 Generation = generation;
             }
         }
@@ -183,14 +186,18 @@ namespace AssetStudio.AnimationPreview
 
                 _misses++;
 
-                if (_inFlight.TryGetValue(key, out var existingInFlight))
+                if (_inFlight.TryGetValue(key, out var existingInFlight)
+                    && !existingInFlight.IsCancelling
+                    && !existingInFlight.SharedCts.IsCancellationRequested
+                    && !existingInFlight.Tcs.Task.IsCanceled
+                    && !existingInFlight.Tcs.Task.IsFaulted)
                 {
                     inFlight = existingInFlight;
                     inFlight.ActiveWaiters++;
                 }
                 else
                 {
-                    inFlight = new InFlightEntry(_generation)
+                    inFlight = new InFlightEntry(key, _generation)
                     {
                         ActiveWaiters = 1
                     };
@@ -225,7 +232,12 @@ namespace AssetStudio.AnimationPreview
 
             lock (_gate)
             {
-                if (_map.ContainsKey(key) || _inFlight.ContainsKey(key))
+                if (_map.ContainsKey(key)
+                    || (_inFlight.TryGetValue(key, out var existing)
+                        && !existing.IsCancelling
+                        && !existing.SharedCts.IsCancellationRequested
+                        && !existing.Tcs.Task.IsCanceled
+                        && !existing.Tcs.Task.IsFaulted))
                 {
                     return Task.CompletedTask;
                 }
@@ -374,7 +386,7 @@ namespace AssetStudio.AnimationPreview
                         _inFlight.Remove(key);
                     }
 
-                    if (inFlight.Generation == _generation && !inFlight.SharedCts.IsCancellationRequested)
+                    if (inFlight.Generation == _generation && !inFlight.IsCancelling && !inFlight.SharedCts.IsCancellationRequested)
                     {
                         InsertOrUpdateLocked(key, created, bytes, ref evicted);
                     }
@@ -458,6 +470,12 @@ namespace AssetStudio.AnimationPreview
 
                 if (inFlight.ActiveWaiters == 0 && !inFlight.Tcs.Task.IsCompleted)
                 {
+                    inFlight.IsCancelling = true;
+                    if (_inFlight.TryGetValue(inFlight.Key, out var current) && ReferenceEquals(current, inFlight))
+                    {
+                        _inFlight.Remove(inFlight.Key);
+                    }
+
                     shouldCancelShared = true;
                 }
             }
