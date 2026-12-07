@@ -197,6 +197,10 @@ public partial class MainWindow
             case nameof(MeshPreviewViewModel.ShowFullModelGroup):
                 OnShowFullModelGroupChanged();
                 break;
+
+            case nameof(MeshPreviewViewModel.IncludeInactiveFullObjectParts):
+                OnIncludeInactiveFullObjectPartsChanged();
+                break;
         }
     }
 
@@ -251,7 +255,8 @@ public partial class MainWindow
                 currentPreviewAvatar,
                 targetCandidate?.Mesh,
                 targetCandidate?.MeshId,
-                targetCandidate);
+                targetCandidate,
+                preparedCandidates: previewCandidateItems.ToArray());
             return;
         }
 
@@ -299,6 +304,49 @@ public partial class MainWindow
             {
                 QueuePreviewCandidateSelection(target);
             }
+        }
+    }
+
+    private void OnIncludeInactiveFullObjectPartsChanged()
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        var selectedCandidate = SelectedPreviewCandidate;
+        if (selectedCandidate?.AnimationClip != null)
+        {
+            PreviewAnimationClip(
+                selectedCandidate.AnimationClip,
+                selectedCandidate.Avatar,
+                selectedCandidate.Mesh,
+                selectedCandidate.AvatarId,
+                selectedCandidate.MeshId,
+                rebuildCandidateControls: false,
+                selectedCandidate: selectedCandidate);
+            return;
+        }
+
+        if (currentPreviewAnimationClip != null)
+        {
+            PreviewAnimationClip(
+                currentPreviewAnimationClip,
+                currentPreviewAvatar,
+                currentPreviewMesh,
+                rebuildCandidateControls: false,
+                selectedCandidate: selectedCandidate);
+            return;
+        }
+
+        if (currentPreviewAvatar != null)
+        {
+            PreviewAvatar(
+                currentPreviewAvatar,
+                selectedCandidate?.Mesh,
+                selectedCandidate?.MeshId,
+                selectedCandidate,
+                preparedCandidates: previewCandidateItems.ToArray());
         }
     }
 
@@ -662,6 +710,15 @@ public partial class MainWindow
         var token = previewCandidateSelectionCts.Token;
         var version = ++previewCandidateSelectionVersion;
 
+        if (candidate.AnimationClip != null
+            && TryGetCachedAnimationTargetPreview(candidate.AnimationClip, candidate, out var cachedOutcome)
+            && cachedOutcome != null)
+        {
+            _animationPreviewCoordinator.CancelCurrent();
+            ApplyPreparedAnimationClipPreviewOnUI(candidate.AnimationClip, cachedOutcome, rebuildCandidateControls: false);
+            return;
+        }
+
         StatusStripUpdate(candidate.AnimationClip != null
             ? "Preparing animation target..."
             : candidate.Avatar != null
@@ -715,12 +772,6 @@ public partial class MainWindow
             token.ThrowIfCancellationRequested();
             var groupMeshes = ResolveModelGroupMeshesForPreview(resolvedCandidate, token);
             var mesh = resolvedCandidate.Mesh ?? groupMeshes.FirstOrDefault();
-            mesh?.EnsureProcessed();
-            foreach (var groupMesh in groupMeshes)
-            {
-                token.ThrowIfCancellationRequested();
-                groupMesh.EnsureProcessed();
-            }
 
             return new PreviewCandidateItem
             {
@@ -754,12 +805,6 @@ public partial class MainWindow
             token.ThrowIfCancellationRequested();
             var groupMeshes = ResolveModelGroupMeshesForPreview(candidate, token);
             mesh ??= groupMeshes.FirstOrDefault();
-            mesh?.EnsureProcessed();
-            foreach (var groupMesh in groupMeshes)
-            {
-                token.ThrowIfCancellationRequested();
-                groupMesh.EnsureProcessed();
-            }
 
             return new PreviewCandidateItem
             {
@@ -792,12 +837,6 @@ public partial class MainWindow
             token.ThrowIfCancellationRequested();
             var groupMeshes = ResolveModelGroupMeshesForPreview(candidate, token);
             mesh ??= groupMeshes.FirstOrDefault();
-            mesh?.EnsureProcessed();
-            foreach (var groupMesh in groupMeshes)
-            {
-                token.ThrowIfCancellationRequested();
-                groupMesh.EnsureProcessed();
-            }
 
             return new PreviewCandidateItem
             {
@@ -838,7 +877,12 @@ public partial class MainWindow
         }
         else if (candidate.Avatar != null)
         {
-            PreviewAvatar(candidate.Avatar, candidate.Mesh, candidate.MeshId, candidate);
+            PreviewAvatar(
+                candidate.Avatar,
+                candidate.Mesh,
+                candidate.MeshId,
+                candidate,
+                preparedCandidates: previewCandidateItems.ToArray());
         }
         else if (candidate.IsModelGroup)
         {

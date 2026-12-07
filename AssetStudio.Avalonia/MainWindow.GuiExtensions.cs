@@ -952,6 +952,7 @@ public partial class MainWindow
                                     var previewTypes = new HashSet<ClassIDType>
                                     {
                                         ClassIDType.Mesh,
+                                        ClassIDType.SpriteRenderer,
                                         ClassIDType.Material,
                                         ClassIDType.Shader,
                                         ClassIDType.LODGroup,

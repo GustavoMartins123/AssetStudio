@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.AnimationPreview;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using System;
@@ -369,6 +370,8 @@ internal sealed class AnimationRigPreviewCache
     private readonly LinkedList<(string Key, PreparedAnimationRigData Value)> _rigLru = new();
     private readonly Dictionary<string, LinkedListNode<(string ClipKey, string RigKey)>> _clipTargetMap;
     private readonly LinkedList<(string ClipKey, string RigKey)> _clipTargetLru = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, AvatarDefaultSkeletonData Value)>> _skeletonMap;
+    private readonly LinkedList<(string Key, AvatarDefaultSkeletonData Value)> _skeletonLru = new();
     private long _hitCount;
     private long _missCount;
 
@@ -378,6 +381,7 @@ internal sealed class AnimationRigPreviewCache
         _maxClipEntries = Math.Max(1, maxClipEntries);
         _rigMap = new Dictionary<string, LinkedListNode<(string Key, PreparedAnimationRigData Value)>>(StringComparer.Ordinal);
         _clipTargetMap = new Dictionary<string, LinkedListNode<(string ClipKey, string RigKey)>>(StringComparer.Ordinal);
+        _skeletonMap = new Dictionary<string, LinkedListNode<(string Key, AvatarDefaultSkeletonData Value)>>(StringComparer.Ordinal);
     }
 
     public long HitCount => Interlocked.Read(ref _hitCount);
@@ -416,6 +420,60 @@ internal sealed class AnimationRigPreviewCache
 
         Interlocked.Increment(ref _missCount);
         return false;
+    }
+
+    public AvatarDefaultSkeletonData? GetOrAddSkeleton(
+        string skeletonKey,
+        Func<AvatarDefaultSkeletonData?> factory,
+        out bool fromCache)
+    {
+        fromCache = false;
+        if (string.IsNullOrWhiteSpace(skeletonKey))
+        {
+            return factory();
+        }
+
+        lock (_gate)
+        {
+            if (_skeletonMap.TryGetValue(skeletonKey, out var cachedNode))
+            {
+                _skeletonLru.Remove(cachedNode);
+                _skeletonLru.AddFirst(cachedNode);
+                fromCache = true;
+                return cachedNode.Value.Value;
+            }
+        }
+
+        var built = factory();
+        if (built == null)
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            if (_skeletonMap.TryGetValue(skeletonKey, out var existingNode))
+            {
+                _skeletonLru.Remove(existingNode);
+                existingNode.Value = (skeletonKey, built);
+                _skeletonLru.AddFirst(existingNode);
+                return built;
+            }
+
+            while (_skeletonMap.Count >= _maxRigEntries && _skeletonLru.Last != null)
+            {
+                var tail = _skeletonLru.Last;
+                _skeletonLru.RemoveLast();
+                _skeletonMap.Remove(tail.Value.Key);
+            }
+
+            var node = new LinkedListNode<(string Key, AvatarDefaultSkeletonData Value)>(
+                (skeletonKey, built));
+            _skeletonLru.AddFirst(node);
+            _skeletonMap[skeletonKey] = node;
+        }
+
+        return built;
     }
 
     public PreparedAnimationRigData? GetOrAddRig(string rigKey, Func<PreparedAnimationRigData?> factory, out bool fromCache)
@@ -518,6 +576,8 @@ internal sealed class AnimationRigPreviewCache
             _rigLru.Clear();
             _clipTargetMap.Clear();
             _clipTargetLru.Clear();
+            _skeletonMap.Clear();
+            _skeletonLru.Clear();
             Interlocked.Exchange(ref _hitCount, 0);
             Interlocked.Exchange(ref _missCount, 0);
         }
@@ -528,6 +588,16 @@ public partial class MainWindow
 {
     private AnimationPreviewLoadCoordinator _animationPreviewCoordinator => PreviewSession.AnimationCoordinator;
     private AnimationRigPreviewCache _animationRigPreviewCache => MeshPreview.RigCache;
+    private readonly AnimationTargetPartFilterService _animationTargetPartFilterService = new();
+    private readonly AnimationTargetPreviewCache<PreparedAnimationClipPreviewOutcome> _animationTargetPreviewCache = new(
+        maxEntries: 24,
+        maxEstimatedBytes: 128L * 1024 * 1024,
+        sizeEstimator: EstimatePreparedAnimationOutcomeBytes);
+
+    private const int MaxPreparedCompositePreviewEntries = 2;
+    private readonly object _preparedCompositePreviewCacheGate = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, PreparedAnimationClipPreviewOutcome Value)>> _preparedCompositePreviewMap = new(StringComparer.Ordinal);
+    private readonly LinkedList<(string Key, PreparedAnimationClipPreviewOutcome Value)> _preparedCompositePreviewLru = new();
 
     private sealed class PreparedAnimationClipPreviewOutcome
     {
@@ -540,9 +610,236 @@ public partial class MainWindow
         public MeshPreviewControl.PreparedAvatarPreviewGLData? GlData { get; init; }
         public IReadOnlyList<CompositePreviewMaterialPart>? MaterialParts { get; init; }
         public int AvailableGroupPartCount { get; init; }
+        public int HiddenInactivePartCount { get; init; }
+        public int TotalInactivePartCount { get; init; }
+        public bool IncludeInactiveParts { get; init; }
         public int FrameCount { get; init; }
         public string StatusMessage { get; init; } = string.Empty;
         public string SummaryText { get; init; } = string.Empty;
+
+        public PreparedAnimationClipPreviewOutcome WithCandidates(IReadOnlyList<PreviewCandidateItem>? candidates)
+        {
+            if (candidates == null || ReferenceEquals(Candidates, candidates))
+            {
+                return this;
+            }
+
+            return new PreparedAnimationClipPreviewOutcome
+            {
+                ClipName = ClipName,
+                SampleRate = SampleRate,
+                Candidates = candidates,
+                SelectedCandidate = SelectedCandidate,
+                Avatar = Avatar,
+                Mesh = Mesh,
+                GlData = GlData,
+                MaterialParts = MaterialParts,
+                AvailableGroupPartCount = AvailableGroupPartCount,
+                HiddenInactivePartCount = HiddenInactivePartCount,
+                TotalInactivePartCount = TotalInactivePartCount,
+                IncludeInactiveParts = IncludeInactiveParts,
+                FrameCount = FrameCount,
+                StatusMessage = StatusMessage,
+                SummaryText = SummaryText
+            };
+        }
+    }
+
+    private static long EstimatePreparedAnimationOutcomeBytes(PreparedAnimationClipPreviewOutcome? outcome)
+    {
+        if (outcome?.GlData == null)
+        {
+            return 256L;
+        }
+
+        var gl = outcome.GlData;
+        long bytes = 1024L;
+        if (gl.AnimationFrames != null)
+        {
+            for (var i = 0; i < gl.AnimationFrames.Length; i++)
+            {
+                bytes += (gl.AnimationFrames[i]?.Length ?? 0) * 12L;
+            }
+        }
+
+        if (gl.BoneMatrices != null)
+        {
+            for (var i = 0; i < gl.BoneMatrices.Length; i++)
+            {
+                bytes += (gl.BoneMatrices[i]?.Length ?? 0) * 64L;
+            }
+        }
+
+        if (gl.CompositeParts != null)
+        {
+            for (var i = 0; i < gl.CompositeParts.Count; i++)
+            {
+                var part = gl.CompositeParts[i];
+                bytes += (part?.Mesh?.m_VertexCount ?? 0) * 48L;
+                bytes += (part?.Mesh?.m_Indices?.Count ?? 0) * 4L;
+            }
+        }
+        else if (outcome.Mesh != null)
+        {
+            bytes += outcome.Mesh.m_VertexCount * 48L;
+            bytes += (outcome.Mesh.m_Indices?.Count ?? 0) * 4L;
+        }
+
+        return Math.Max(1024L, bytes);
+    }
+
+    private AnimationTargetCacheKey BuildAnimationTargetCacheKey(
+        AnimationClip clip,
+        PreviewCandidateItem candidate,
+        bool showFullModelGroup,
+        bool includeInactiveParts,
+        float densityPercent,
+        float boneScale)
+    {
+        var clipKey = $"{GetPreviewObjectKey(clip)}|d={densityPercent.ToString("R", CultureInfo.InvariantCulture)}|b={boneScale.ToString("R", CultureInfo.InvariantCulture)}";
+        var avatarKey = !string.IsNullOrWhiteSpace(candidate.AvatarId)
+            ? candidate.AvatarId
+            : GetPreviewObjectKey(candidate.Avatar);
+        var meshKey = !string.IsNullOrWhiteSpace(candidate.MeshId)
+            ? candidate.MeshId
+            : GetPreviewObjectKey(candidate.Mesh);
+        var candidateKey = $"full:{(showFullModelGroup ? 1 : 0)}|{candidate.ModelGroupId}|{avatarKey}|{meshKey}";
+        var scopeMode = !showFullModelGroup
+            ? AnimationTargetScopeMode.SingleRootActiveOnly
+            : includeInactiveParts
+                ? AnimationTargetScopeMode.SingleRootAllParts
+                : (candidate.IsModelGroup
+                    && string.Equals(candidate.ModelGroupKind, "BroadModelGroup", StringComparison.OrdinalIgnoreCase))
+                    ? AnimationTargetScopeMode.BroadModelGroup
+                    : AnimationTargetScopeMode.SingleRootActiveOnly;
+
+        return new AnimationTargetCacheKey(clipKey, candidateKey, includeInactiveParts, scopeMode);
+    }
+
+    private bool TryGetCachedAnimationTargetPreview(
+        AnimationClip clip,
+        PreviewCandidateItem candidate,
+        out PreparedAnimationClipPreviewOutcome? outcome)
+    {
+        var densityPercent = GLPreviewControl?.PreviewMeshDensityPercent
+            ?? (float)Math.Clamp(appSettings.AvatarPreviewMeshDensityPercent, MinAvatarPreviewMeshDensityPercent, MaxAvatarPreviewMeshDensityPercent);
+        var boneScale = GLPreviewControl?.BoneScale
+            ?? (float)Math.Clamp(appSettings.AvatarPreviewBoneScale, MinAvatarPreviewBoneScale, MaxAvatarPreviewBoneScale);
+        var showFullModelGroup = MeshPreview.ShowFullModelGroup;
+        var includeInactiveParts = MeshPreview.IncludeInactiveFullObjectParts;
+
+        var key = BuildAnimationTargetCacheKey(
+            clip,
+            candidate,
+            showFullModelGroup,
+            includeInactiveParts,
+            densityPercent,
+            boneScale);
+        return _animationTargetPreviewCache.TryGet(key, out outcome) && outcome?.GlData != null;
+    }
+
+    private bool TryGetPreparedCompositePreview(
+        string key,
+        out PreparedAnimationClipPreviewOutcome? outcome)
+    {
+        outcome = null;
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        lock (_preparedCompositePreviewCacheGate)
+        {
+            if (!_preparedCompositePreviewMap.TryGetValue(key, out var node))
+            {
+                return false;
+            }
+
+            _preparedCompositePreviewLru.Remove(node);
+            _preparedCompositePreviewLru.AddFirst(node);
+            outcome = node.Value.Value;
+            return true;
+        }
+    }
+
+    private void RememberPreparedCompositePreview(
+        string key,
+        PreparedAnimationClipPreviewOutcome outcome)
+    {
+        if (string.IsNullOrWhiteSpace(key) || outcome.GlData == null)
+        {
+            return;
+        }
+
+        lock (_preparedCompositePreviewCacheGate)
+        {
+            if (_preparedCompositePreviewMap.TryGetValue(key, out var existingNode))
+            {
+                _preparedCompositePreviewLru.Remove(existingNode);
+                existingNode.Value = (key, outcome);
+                _preparedCompositePreviewLru.AddFirst(existingNode);
+                return;
+            }
+
+            while (_preparedCompositePreviewMap.Count >= MaxPreparedCompositePreviewEntries
+                && _preparedCompositePreviewLru.Last != null)
+            {
+                var tail = _preparedCompositePreviewLru.Last;
+                _preparedCompositePreviewLru.RemoveLast();
+                _preparedCompositePreviewMap.Remove(tail.Value.Key);
+            }
+
+            var node = new LinkedListNode<(string Key, PreparedAnimationClipPreviewOutcome Value)>(
+                (key, outcome));
+            _preparedCompositePreviewLru.AddFirst(node);
+            _preparedCompositePreviewMap[key] = node;
+        }
+    }
+
+    private void ClearPreparedCompositePreviewCache()
+    {
+        lock (_preparedCompositePreviewCacheGate)
+        {
+            _preparedCompositePreviewMap.Clear();
+            _preparedCompositePreviewLru.Clear();
+        }
+
+        _animationTargetPreviewCache.InvalidateProject();
+    }
+
+    private string BuildCompositePreviewCacheKey(
+        AnimationClip clip,
+        Avatar? avatar,
+        Mesh? primaryMesh,
+        PreviewCandidateItem activeCandidate,
+        IReadOnlyList<MeshPreviewControl.AvatarPreviewPartSpec> partSpecs,
+        float densityPercent,
+        float boneScale,
+        bool allowStaticBindPoseFallback,
+        bool includeInactiveParts)
+    {
+        var builder = new StringBuilder(256);
+        builder.Append(GetPreviewObjectKey(clip)).Append('|')
+            .Append(GetPreviewObjectKey(avatar)).Append('|')
+            .Append(GetPreviewObjectKey(primaryMesh)).Append('|')
+            .Append(activeCandidate.AvatarId).Append('|')
+            .Append(activeCandidate.MeshId).Append('|')
+            .Append(activeCandidate.ModelGroupId).Append('|')
+            .Append(densityPercent.ToString("R", CultureInfo.InvariantCulture)).Append('|')
+            .Append(boneScale.ToString("R", CultureInfo.InvariantCulture)).Append('|')
+            .Append(allowStaticBindPoseFallback ? '1' : '0').Append('|')
+            .Append(includeInactiveParts ? '1' : '0');
+
+        for (var i = 0; i < partSpecs.Count; i++)
+        {
+            var part = partSpecs[i];
+            builder.Append('|')
+                .Append(GetPreviewObjectKey(part.Mesh)).Append(':')
+                .Append(part.IsSkinned ? '1' : '0').Append(':')
+                .Append(part.RigidAttachNodeIndex);
+        }
+
+        return builder.ToString();
     }
 
     private void PreviewAnimationClip(
@@ -591,6 +888,16 @@ public partial class MainWindow
         var boneScaleSnapshot = GLPreviewControl?.BoneScale
             ?? (float)Math.Clamp(appSettings.AvatarPreviewBoneScale, MinAvatarPreviewBoneScale, MaxAvatarPreviewBoneScale);
         var showFullModelGroupSnapshot = MeshPreview.ShowFullModelGroup;
+        var includeInactivePartsSnapshot = MeshPreview.IncludeInactiveFullObjectParts;
+
+        if (!rebuildCandidateControls
+            && selectedCandidate != null
+            && TryGetCachedAnimationTargetPreview(clip, selectedCandidate, out var fastCachedOutcome)
+            && fastCachedOutcome != null)
+        {
+            ApplyPreparedAnimationClipPreviewOnUI(clip, fastCachedOutcome, rebuildCandidateControls: false);
+            return;
+        }
 
         StatusStripUpdate($"Resolving rig & loading animation '{clip.m_Name}'...");
 
@@ -620,6 +927,7 @@ public partial class MainWindow
                     densityPercentSnapshot,
                     boneScaleSnapshot,
                     showFullModelGroupSnapshot,
+                    includeInactivePartsSnapshot,
                     token);
 
                 token.ThrowIfCancellationRequested();
@@ -695,7 +1003,9 @@ public partial class MainWindow
             UpdateModelGroupToggleContext(
                 outcome.Candidates ?? previewCandidateItems,
                 outcome.SelectedCandidate,
-                outcome.AvailableGroupPartCount);
+                outcome.AvailableGroupPartCount,
+                outcome.HiddenInactivePartCount,
+                outcome.TotalInactivePartCount);
             PreviewSession.ActivateSurface(
                 PreviewSurfaceKind.Animation3D,
                 AssetListDataGrid?.SelectedItem as AssetItem,
@@ -816,6 +1126,7 @@ public partial class MainWindow
         float densityPercent,
         float boneScale,
         bool showFullModelGroup,
+        bool includeInactiveParts,
         CancellationToken token)
     {
         IReadOnlyList<PreviewCandidateItem>? candidates = null;
@@ -956,6 +1267,7 @@ public partial class MainWindow
                 densityPercent,
                 boneScale,
                 showFullModelGroup,
+                includeInactiveParts,
                 allowMeshFallbackWithoutAvatar: attemptIndex == attempts.Count - 1,
                 allowStaticBindPoseFallback: explicitUserTargetRequested && !candidateToTry.IsCurrentPreviewFallback,
                 token);
@@ -1016,13 +1328,63 @@ public partial class MainWindow
         float densityPercent,
         float boneScale,
         bool showFullModelGroup,
+        bool includeInactiveParts,
         bool allowMeshFallbackWithoutAvatar,
         bool allowStaticBindPoseFallback,
         CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+
+        var targetCacheKey = BuildAnimationTargetCacheKey(
+            clip,
+            activeCandidate,
+            showFullModelGroup,
+            includeInactiveParts,
+            densityPercent,
+            boneScale);
+        if (_animationTargetPreviewCache.TryGet(targetCacheKey, out var cachedTargetOutcome)
+            && cachedTargetOutcome?.GlData != null)
+        {
+            return candidates != null
+                ? cachedTargetOutcome.WithCandidates(candidates)
+                : cachedTargetOutcome;
+        }
+
         var resolvedCandidate = ResolveAnimationClipPreviewCandidate(activeCandidate);
         token.ThrowIfCancellationRequested();
+
+        var resolvedTargetCacheKey = resolvedCandidate != null
+            ? BuildAnimationTargetCacheKey(
+                clip,
+                resolvedCandidate,
+                showFullModelGroup,
+                includeInactiveParts,
+                densityPercent,
+                boneScale)
+            : targetCacheKey;
+        if (!resolvedTargetCacheKey.Equals(targetCacheKey)
+            && _animationTargetPreviewCache.TryGet(resolvedTargetCacheKey, out var cachedResolvedOutcome)
+            && cachedResolvedOutcome?.GlData != null)
+        {
+            _animationTargetPreviewCache.TrySet(targetCacheKey, cachedResolvedOutcome);
+            return candidates != null
+                ? cachedResolvedOutcome.WithCandidates(candidates)
+                : cachedResolvedOutcome;
+        }
+
+        PreparedAnimationClipPreviewOutcome CacheTargetOutcome(PreparedAnimationClipPreviewOutcome outcome)
+        {
+            if (outcome.GlData != null)
+            {
+                _animationTargetPreviewCache.TrySet(targetCacheKey, outcome);
+                if (!resolvedTargetCacheKey.Equals(targetCacheKey))
+                {
+                    _animationTargetPreviewCache.TrySet(resolvedTargetCacheKey, outcome);
+                }
+            }
+
+            return outcome;
+        }
 
         Avatar? avatar = resolvedCandidate?.Avatar;
         Mesh? avatarMesh = resolvedCandidate?.Mesh;
@@ -1037,13 +1399,14 @@ public partial class MainWindow
                     densityPercent,
                     boneScale,
                     showFullModelGroup,
+                    includeInactiveParts,
                     allowStaticBindPoseFallback,
                     token,
                     out var fallbackOutcome,
                     candidates,
                     resolvedCandidate ?? activeCandidate))
             {
-                return fallbackOutcome!;
+                return CacheTargetOutcome(fallbackOutcome!);
             }
 
             return new PreparedAnimationClipPreviewOutcome
@@ -1065,13 +1428,14 @@ public partial class MainWindow
                     densityPercent,
                     boneScale,
                     showFullModelGroup,
+                    includeInactiveParts,
                     allowStaticBindPoseFallback,
                     token,
                     out var fallbackOutcome,
                     candidates,
                     resolvedCandidate ?? activeCandidate))
             {
-                return fallbackOutcome!;
+                return CacheTargetOutcome(fallbackOutcome!);
             }
 
             return new PreparedAnimationClipPreviewOutcome
@@ -1115,8 +1479,17 @@ public partial class MainWindow
             || !meshHasBindPose
             || avatarMesh == null;
 
-        if (shouldUseCompositePipeline
-            && MeshPreviewSkeletonBuilder.TryBuildAvatarSkeletonFromDefaultPose(avatar, out var defaultSkeleton))
+        var avatarSkeletonKey = GetPreviewObjectKey(avatar);
+        var defaultSkeleton = _animationRigPreviewCache.GetOrAddSkeleton(
+            avatarSkeletonKey,
+            () => MeshPreviewSkeletonBuilder.TryBuildAvatarSkeletonFromDefaultPose(
+                avatar,
+                out var builtSkeleton)
+                ? builtSkeleton
+                : null,
+            out _);
+
+        if (shouldUseCompositePipeline && defaultSkeleton != null)
         {
             token.ThrowIfCancellationRequested();
             var partSpecs = BuildCompositeAvatarPartSpecsForCandidate(
@@ -1125,10 +1498,13 @@ public partial class MainWindow
                 effectiveCandidate,
                 avatarMesh,
                 includeAllGroupParts: showFullModelGroup && availableGroupPartCount > 1,
+                includeInactiveParts: includeInactiveParts,
                 token,
                 out var primaryCompositeMesh,
-                out var resolvedGroupPartCount);
-            availableGroupPartCount = Math.Max(availableGroupPartCount, resolvedGroupPartCount);
+                out var resolvedGroupPartCount,
+                out var hiddenInactivePartCount,
+                out var totalInactivePartCount);
+            availableGroupPartCount = resolvedGroupPartCount > 0 ? resolvedGroupPartCount : availableGroupPartCount;
             if (primaryCompositeMesh != null)
             {
                 avatarMesh = primaryCompositeMesh;
@@ -1136,8 +1512,24 @@ public partial class MainWindow
 
             if (partSpecs.Count > 1
                 || (partSpecs.Count == 1 && !partSpecs[0].IsSkinned)
+                || (partSpecs.Count == 1 && hiddenInactivePartCount > 0)
                 || (partSpecs.Count == 0 && defaultSkeleton.NodeCount >= 2))
             {
+                var compositeCacheKey = BuildCompositePreviewCacheKey(
+                    clip,
+                    avatar,
+                    avatarMesh,
+                    effectiveCandidate,
+                    partSpecs,
+                    densityPercent,
+                    boneScale,
+                    allowStaticBindPoseFallback,
+                    includeInactiveParts);
+                if (TryGetPreparedCompositePreview(compositeCacheKey, out var cachedCompositeOutcome))
+                {
+                    return CacheTargetOutcome(cachedCompositeOutcome!);
+                }
+
                 var compositeOutcome = PrepareCompositeAvatarAnimationOutcome(
                     clip,
                     avatar,
@@ -1147,13 +1539,17 @@ public partial class MainWindow
                     candidates,
                     effectiveCandidate,
                     availableGroupPartCount,
+                    hiddenInactivePartCount,
+                    totalInactivePartCount,
+                    includeInactiveParts,
                     densityPercent,
                     boneScale,
                     allowStaticBindPoseFallback,
                     token);
                 if (compositeOutcome != null)
                 {
-                    return compositeOutcome;
+                    RememberPreparedCompositePreview(compositeCacheKey, compositeOutcome);
+                    return CacheTargetOutcome(compositeOutcome);
                 }
             }
         }
@@ -1282,7 +1678,7 @@ public partial class MainWindow
                 rigData.SourceMeshMax,
                 referenceMesh);
 
-            return new PreparedAnimationClipPreviewOutcome
+            return CacheTargetOutcome(new PreparedAnimationClipPreviewOutcome
             {
                 Candidates = candidates,
                 SelectedCandidate = resolvedCandidate ?? activeCandidate,
@@ -1291,9 +1687,10 @@ public partial class MainWindow
                 GlData = staticGlData,
                 MaterialParts = BuildCompositeMaterialPartsFromGlData(staticGlData, avatarMesh),
                 AvailableGroupPartCount = availableGroupPartCount,
+                IncludeInactiveParts = includeInactiveParts,
                 FrameCount = 0,
                 StatusMessage = $"AnimationClip: {clip.m_Name} | No animation tracks extracted, showing bind pose | Bones: {skeleton.MeshBoneCount}"
-            };
+            });
         }
 
         var sampleRate = clip.m_SampleRate > 0 ? clip.m_SampleRate : 30f;
@@ -1372,7 +1769,7 @@ public partial class MainWindow
             ? $" | Model group: {(!string.IsNullOrWhiteSpace(resolvedCandidate.ModelGroupName) ? resolvedCandidate.ModelGroupName : resolvedCandidate.ModelGroupId)} ({resolvedCandidate.ModelGroupMeshCount:N0} parts) | Representative mesh: {avatarMesh.m_Name}"
             : $" | Mesh: {avatarMesh.m_Name}";
 
-        return new PreparedAnimationClipPreviewOutcome
+        return CacheTargetOutcome(new PreparedAnimationClipPreviewOutcome
         {
             ClipName = clip.m_Name ?? string.Empty,
             SampleRate = resolvedSampleRate,
@@ -1383,9 +1780,10 @@ public partial class MainWindow
             GlData = animatedGlData,
             MaterialParts = BuildCompositeMaterialPartsFromGlData(animatedGlData, avatarMesh),
             AvailableGroupPartCount = availableGroupPartCount,
+            IncludeInactiveParts = includeInactiveParts,
             FrameCount = allFrames.Length,
             StatusMessage = $"Animation Preview | Clip: {clip.m_Name}{targetStatus} | Frames: {allFrames.Length} | FPS: {resolvedSampleRate} | Tracks: {tracks.TotalTrackCount}"
-        };
+        });
     }
 
     private PreparedAnimationClipPreviewOutcome? PrepareCompositeAvatarAnimationOutcome(
@@ -1397,6 +1795,9 @@ public partial class MainWindow
         IReadOnlyList<PreviewCandidateItem>? candidates,
         PreviewCandidateItem activeCandidate,
         int availableGroupPartCount,
+        int hiddenInactivePartCount,
+        int totalInactivePartCount,
+        bool includeInactiveParts,
         float densityPercent,
         float boneScale,
         bool allowStaticBindPoseFallback,
@@ -1526,6 +1927,9 @@ public partial class MainWindow
                 GlData = staticGlData,
                 MaterialParts = BuildCompositeMaterialPartsFromGlData(staticGlData, primaryMesh),
                 AvailableGroupPartCount = availableGroupPartCount,
+                HiddenInactivePartCount = hiddenInactivePartCount,
+                TotalInactivePartCount = totalInactivePartCount,
+                IncludeInactiveParts = includeInactiveParts,
                 FrameCount = 0,
                 StatusMessage = $"AnimationClip: {clip.m_Name} | No animation tracks extracted, showing rest pose | Parts: {staticGlData?.PartCount ?? 0} | Bones: {defaultSkeleton.NodeCount}"
             };
@@ -1576,11 +1980,14 @@ public partial class MainWindow
         var groupLabel = !string.IsNullOrWhiteSpace(activeCandidate.ModelGroupName)
             ? activeCandidate.ModelGroupName
             : rigDisplayName;
-        var targetStatus = renderedParts > 1
-            ? $" | Full Object: {groupLabel} ({renderedParts:N0} parts)"
-            : animatedGlData.IsSkeletonOnly
-                ? $" | Skeleton only: {rigDisplayName}"
-                : $" | Mesh: {primaryMesh?.m_Name ?? rigDisplayName}";
+        var renderedPartWord = renderedParts == 1 ? "part" : "parts";
+        var targetStatus = !includeInactiveParts && hiddenInactivePartCount > 0
+            ? $" | Full Object: {groupLabel} ({renderedParts:N0} {renderedPartWord}, {hiddenInactivePartCount:N0} inactive hidden)"
+            : renderedParts > 1
+                ? $" | Full Object: {groupLabel} ({renderedParts:N0} parts)"
+                : animatedGlData.IsSkeletonOnly
+                    ? $" | Skeleton only: {rigDisplayName}"
+                    : $" | Mesh: {primaryMesh?.m_Name ?? rigDisplayName}";
 
         return new PreparedAnimationClipPreviewOutcome
         {
@@ -1593,6 +2000,9 @@ public partial class MainWindow
             GlData = animatedGlData,
             MaterialParts = BuildCompositeMaterialPartsFromGlData(animatedGlData, primaryMesh),
             AvailableGroupPartCount = availableGroupPartCount,
+            HiddenInactivePartCount = hiddenInactivePartCount,
+            TotalInactivePartCount = totalInactivePartCount,
+            IncludeInactiveParts = includeInactiveParts,
             FrameCount = allNodeFrames.Length,
             StatusMessage = $"Animation Preview | Clip: {clip.m_Name}{targetStatus} | Frames: {allNodeFrames.Length} | FPS: {resolvedSampleRate} | Tracks: {tracks.TotalTrackCount}"
         };
@@ -1606,6 +2016,7 @@ public partial class MainWindow
         float densityPercent,
         float boneScale,
         bool showFullModelGroup,
+        bool includeInactiveParts,
         bool allowStaticBindPoseFallback,
         CancellationToken token,
         out PreparedAnimationClipPreviewOutcome? outcome,
@@ -1719,29 +2130,53 @@ public partial class MainWindow
                     effectiveCandidate,
                     mesh,
                     includeAllGroupParts: showFullModelGroup && availableParts > 1,
+                    includeInactiveParts: includeInactiveParts,
                     token,
                     out var primaryCompositeMesh,
                     out var resolvedGroupPartCount,
+                    out var hiddenInactivePartCount,
+                    out var totalInactivePartCount,
                     transformPathIdToNodeIdx);
-                availableParts = Math.Max(availableParts, resolvedGroupPartCount);
+                availableParts = resolvedGroupPartCount > 0 ? resolvedGroupPartCount : availableParts;
 
                 if (partSpecs.Count > 0)
                 {
+                    var compositePrimaryMesh = primaryCompositeMesh ?? mesh;
+                    var compositeCacheKey = BuildCompositePreviewCacheKey(
+                        clip,
+                        avatar: null,
+                        compositePrimaryMesh,
+                        effectiveCandidate,
+                        partSpecs,
+                        densityPercent,
+                        boneScale,
+                        allowStaticBindPoseFallback: false,
+                        includeInactiveParts: includeInactiveParts);
+                    if (TryGetPreparedCompositePreview(compositeCacheKey, out var cachedCompositeOutcome))
+                    {
+                        outcome = cachedCompositeOutcome;
+                        return outcome?.FrameCount > 0 && outcome.GlData != null;
+                    }
+
                     var compositeOutcome = PrepareCompositeAvatarAnimationOutcome(
                         clip,
                         avatar: null,
-                        primaryCompositeMesh ?? mesh,
+                        compositePrimaryMesh,
                         transformSkeleton,
                         partSpecs,
                         candidates,
                         effectiveCandidate,
                         availableParts,
+                        hiddenInactivePartCount,
+                        totalInactivePartCount,
+                        includeInactiveParts,
                         densityPercent,
                         boneScale,
                         allowStaticBindPoseFallback: false,
                         token);
                     if (compositeOutcome != null && compositeOutcome.FrameCount > 0 && compositeOutcome.GlData != null)
                     {
+                        RememberPreparedCompositePreview(compositeCacheKey, compositeOutcome);
                         outcome = compositeOutcome;
                         return true;
                     }

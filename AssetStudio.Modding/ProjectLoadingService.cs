@@ -3850,7 +3850,9 @@ namespace AssetStudio.Modding
         }
 
         private static bool IsSceneGeometryRenderer(ClassIDType type) =>
-            type is ClassIDType.MeshRenderer or ClassIDType.SkinnedMeshRenderer or ClassIDType.Terrain;
+            type is ClassIDType.MeshRenderer or ClassIDType.SkinnedMeshRenderer
+                or ClassIDType.SpriteRenderer or ClassIDType.ParticleSystemRenderer
+                or ClassIDType.Terrain;
 
         public static (int GameObjectCount, int RendererCount, bool HasRenderSettings) CountSceneObjectsInSerializedFile(SerializedFile sf)
         {

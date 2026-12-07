@@ -37,6 +37,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _showFullModelGroup = true;
         private bool _hasMultiPartModelGroup;
         private int _modelGroupPartCount;
+        private bool _includeInactiveFullObjectParts;
+        private int _hiddenInactivePartCount;
+        private int _totalInactivePartCount;
         private MeshPreviewViewPreset _viewPreset = MeshPreviewViewPreset.Auto;
         private double _boneScale = DefaultBoneScale;
         private double _meshDensityPercent = DefaultMeshDensityPercent;
@@ -192,6 +195,36 @@ namespace AssetStudio.Avalonia.ViewModels
             set => SetProperty(ref _showFullModelGroup, value);
         }
 
+        public bool IncludeInactiveFullObjectParts
+        {
+            get => _includeInactiveFullObjectParts;
+            set
+            {
+                if (SetProperty(ref _includeInactiveFullObjectParts, value))
+                {
+                    OnPropertyChanged(nameof(FullModelGroupToggleLabel));
+                    OnPropertyChanged(nameof(ShowIncludeInactivePartsOption));
+                }
+            }
+        }
+
+        public int HiddenInactivePartCount
+        {
+            get => _hiddenInactivePartCount;
+            set
+            {
+                var safe = Math.Max(0, value);
+                if (SetProperty(ref _hiddenInactivePartCount, safe))
+                {
+                    OnPropertyChanged(nameof(FullModelGroupToggleLabel));
+                    OnPropertyChanged(nameof(ShowIncludeInactivePartsOption));
+                }
+            }
+        }
+
+        public bool ShowIncludeInactivePartsOption =>
+            _hasMultiPartModelGroup && (_hiddenInactivePartCount > 0 || _totalInactivePartCount > 0);
+
         public bool HasMultiPartModelGroup
         {
             get => _hasMultiPartModelGroup;
@@ -200,6 +233,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _hasMultiPartModelGroup, value))
                 {
                     OnPropertyChanged(nameof(FullModelGroupToggleLabel));
+                    OnPropertyChanged(nameof(ShowIncludeInactivePartsOption));
                 }
             }
         }
@@ -217,10 +251,23 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        public string FullModelGroupToggleLabel =>
-            _modelGroupPartCount > 1
-                ? string.Create(CultureInfo.InvariantCulture, $"Full Object ({_modelGroupPartCount} parts)")
-                : "Full Object";
+        public string FullModelGroupToggleLabel
+        {
+            get
+            {
+                if (!_includeInactiveFullObjectParts && _hiddenInactivePartCount > 0)
+                {
+                    var partWord = _modelGroupPartCount == 1 ? "part" : "parts";
+                    return string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Full Object ({_modelGroupPartCount} {partWord}, {_hiddenInactivePartCount} inactive hidden)");
+                }
+
+                return _modelGroupPartCount > 1
+                    ? string.Create(CultureInfo.InvariantCulture, $"Full Object ({_modelGroupPartCount} parts)")
+                    : "Full Object";
+            }
+        }
 
         public bool ToggleShowFullModelGroup()
         {
@@ -228,22 +275,34 @@ namespace AssetStudio.Avalonia.ViewModels
             return _showFullModelGroup;
         }
 
-        public void SetModelGroupContext(bool hasMultiPartGroup, int partCount)
+        public void SetModelGroupContext(
+            bool hasMultiPartGroup,
+            int partCount,
+            int hiddenInactivePartCount = 0,
+            int totalInactivePartCount = 0)
         {
             _dispatchToUi(() =>
             {
                 lock (_stateLock)
                 {
                     var safeCount = hasMultiPartGroup ? Math.Max(0, partCount) : 0;
+                    var safeHidden = hasMultiPartGroup ? Math.Max(0, hiddenInactivePartCount) : 0;
+                    var safeTotalInactive = hasMultiPartGroup ? Math.Max(safeHidden, Math.Max(0, totalInactivePartCount)) : 0;
+                    var totalParts = safeCount + safeHidden;
+
                     ModelGroupPartCount = safeCount;
-                    HasMultiPartModelGroup = hasMultiPartGroup && safeCount > 1;
+                    HiddenInactivePartCount = safeHidden;
+                    _totalInactivePartCount = safeTotalInactive;
+                    HasMultiPartModelGroup = hasMultiPartGroup && (safeCount > 1 || totalParts > 1);
+                    OnPropertyChanged(nameof(ShowIncludeInactivePartsOption));
+                    OnPropertyChanged(nameof(FullModelGroupToggleLabel));
                 }
             });
         }
 
         public void ClearModelGroupContext()
         {
-            SetModelGroupContext(hasMultiPartGroup: false, partCount: 0);
+            SetModelGroupContext(hasMultiPartGroup: false, partCount: 0, hiddenInactivePartCount: 0, totalInactivePartCount: 0);
         }
 
         public MeshPreviewViewPreset ViewPreset

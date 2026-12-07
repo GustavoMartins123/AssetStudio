@@ -259,7 +259,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     return prepared;
                 }
             }
-            else if (item.GameObjectPathId != 0 && item.TerrainDataId.Length == 0)
+            else if (item.GameObjectPathId != 0)
             {
                 var prepared = TryPrepareMaterialFromGameObject(
                     item.SourceFileName,
@@ -1750,7 +1750,20 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     continue;
                 }
 
-                if (info.classID != (int)ClassIDType.MeshRenderer && info.classID != (int)ClassIDType.SkinnedMeshRenderer)
+                if (info.classID == (int)ClassIDType.Terrain)
+                {
+                    var terrain = TryMaterializeFromSerializedFileReadOnly<Terrain>(
+                        compFile,
+                        compPtr.m_PathID);
+                    if (TrySelectTerrainMaterial(terrain, out rendererFile, out materialRef))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+
+                if (info.classID != (int)ClassIDType.MeshRenderer
+                    && info.classID != (int)ClassIDType.SkinnedMeshRenderer)
                 {
                     continue;
                 }
@@ -1820,7 +1833,21 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     continue;
                 }
 
-                if (info.classID != (int)ClassIDType.MeshRenderer && info.classID != (int)ClassIDType.SkinnedMeshRenderer)
+                if (info.classID == (int)ClassIDType.Terrain)
+                {
+                    var terrain = MaterializeFromEphemeralFile<Terrain>(
+                        compFile,
+                        compPtr.m_PathID,
+                        cacheInFile: false);
+                    if (TrySelectTerrainMaterial(terrain, out rendererFile, out materialRef))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+
+                if (info.classID != (int)ClassIDType.MeshRenderer
+                    && info.classID != (int)ClassIDType.SkinnedMeshRenderer)
                 {
                     continue;
                 }
@@ -1878,6 +1905,25 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
         rendererFile = renderer.assetsFile;
         materialRef = selected;
+        return true;
+    }
+
+    private static bool TrySelectTerrainMaterial(
+        Terrain? terrain,
+        out SerializedFile rendererFile,
+        out PPtr<Material> materialRef)
+    {
+        rendererFile = null!;
+        materialRef = null!;
+        if (terrain?.assetsFile == null
+            || terrain.m_MaterialTemplate == null
+            || terrain.m_MaterialTemplate.IsNull)
+        {
+            return false;
+        }
+
+        rendererFile = terrain.assetsFile;
+        materialRef = terrain.m_MaterialTemplate;
         return true;
     }
 

@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.AnimationPreview;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -1196,7 +1197,9 @@ public partial class MainWindow
     private void UpdateModelGroupToggleContext(
         IReadOnlyList<PreviewCandidateItem>? candidates,
         PreviewCandidateItem? activeCandidate,
-        int explicitAvailablePartCount = 0)
+        int explicitAvailablePartCount = 0,
+        int hiddenInactivePartCount = 0,
+        int totalInactivePartCount = 0)
     {
         static int GetPartCount(PreviewCandidateItem? item)
         {
@@ -1227,8 +1230,15 @@ public partial class MainWindow
             }
         }
 
-        var displayParts = activeGroupParts > 1 ? activeGroupParts : bestGroupParts;
-        MeshPreview.SetModelGroupContext(hasMultiPartGroup: displayParts > 1, partCount: displayParts);
+        var displayParts = explicitAvailablePartCount > 0
+            ? explicitAvailablePartCount
+            : (activeGroupParts > 1 ? activeGroupParts : bestGroupParts);
+        var effectiveTotalParts = displayParts + Math.Max(0, hiddenInactivePartCount);
+        MeshPreview.SetModelGroupContext(
+            hasMultiPartGroup: displayParts > 1 || effectiveTotalParts > 1,
+            partCount: displayParts,
+            hiddenInactivePartCount: hiddenInactivePartCount,
+            totalInactivePartCount: totalInactivePartCount);
     }
 
     private static List<ModelGroupMeshInfo> DeduplicateModelGroupMeshInfos(IReadOnlyList<ModelGroupMeshInfo> infos)
@@ -1271,6 +1281,100 @@ public partial class MainWindow
         return result;
     }
 
+    private List<ModelGroupMeshInfo> FilterModelGroupPartsWithPartFilterService(
+        IReadOnlyList<ModelGroupMeshInfo> infos,
+        string? selectedMeshId,
+        bool includeInactiveParts,
+        out int hiddenInactivePartCount,
+        out int totalInactivePartCount)
+    {
+        hiddenInactivePartCount = 0;
+        totalInactivePartCount = 0;
+
+        if (infos == null || infos.Count == 0)
+        {
+            return new List<ModelGroupMeshInfo>();
+        }
+
+        var hasHighConfidenceActive = false;
+        for (var i = 0; i < infos.Count; i++)
+        {
+            var info = infos[i];
+            if ((string.IsNullOrEmpty(info.ConfidenceReason)
+                    || !info.ConfidenceReason.Contains("(inactive)", StringComparison.OrdinalIgnoreCase))
+                && info.Confidence >= 80)
+            {
+                hasHighConfidenceActive = true;
+                break;
+            }
+        }
+
+        bool IsPartInactiveOrDisabled(ModelGroupMeshInfo info)
+        {
+            // 1. Live Unity hierarchy / renderer check via AnimationTargetPartFilterService when loaded in memory.
+            if (!string.IsNullOrWhiteSpace(info.RendererAssetId)
+                && assetsManager.ProjectIndex?.GetHandle(info.RendererAssetId)?.RealObject is Renderer liveRenderer)
+            {
+                return !_animationTargetPartFilterService.IsRendererEligible(
+                    liveRenderer,
+                    rootTransform: null,
+                    options: AnimationTargetPartFilterOptions.Default,
+                    out _,
+                    out _);
+            }
+
+            if (!string.IsNullOrWhiteSpace(info.GameObjectAssetId)
+                && assetsManager.ProjectIndex?.GetHandle(info.GameObjectAssetId)?.RealObject is GameObject liveGo)
+            {
+                return !_animationTargetPartFilterService.IsGameObjectActiveInHierarchy(liveGo, stopAtRoot: null);
+            }
+
+            // 2. Indexed metadata fallback for lazy unloaded parts.
+            if (!string.IsNullOrEmpty(info.ConfidenceReason)
+                && info.ConfidenceReason.Contains("(inactive)", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return string.IsNullOrEmpty(info.ConfidenceReason)
+                && hasHighConfidenceActive
+                && info.Confidence > 0
+                && info.Confidence <= 40;
+        }
+
+        var activeParts = new List<ModelGroupMeshInfo>(infos.Count);
+        for (var i = 0; i < infos.Count; i++)
+        {
+            var info = infos[i];
+            var isInactive = IsPartInactiveOrDisabled(info);
+            if (isInactive)
+            {
+                totalInactivePartCount++;
+            }
+
+            var isExplicitSelected = !string.IsNullOrWhiteSpace(selectedMeshId)
+                && string.Equals(info.MeshAssetId, selectedMeshId, StringComparison.Ordinal);
+
+            if (!isInactive || includeInactiveParts || (isExplicitSelected && infos.Count == 1))
+            {
+                activeParts.Add(info);
+            }
+        }
+
+        // Safe fallback: if filtering excluded 100% of parts (e.g. a prefab whose root itself is saved inactive),
+        // automatically include all parts so the user never gets an empty preview.
+        if (activeParts.Count == 0 && infos.Count > 0)
+        {
+            hiddenInactivePartCount = 0;
+            return infos.ToList();
+        }
+
+        hiddenInactivePartCount = includeInactiveParts
+            ? 0
+            : Math.Max(0, infos.Count - activeParts.Count);
+        return activeParts;
+    }
+
     private List<MeshPreviewControl.AvatarPreviewPartSpec> BuildCompositeAvatarPartSpecsForCandidate(
         Avatar? avatar,
         Services.AvatarDefaultSkeletonData defaultSkeleton,
@@ -1282,8 +1386,39 @@ public partial class MainWindow
         out int availableGroupPartCount,
         IReadOnlyDictionary<long, int>? transformPathIdToNodeIdx = null)
     {
+        return BuildCompositeAvatarPartSpecsForCandidate(
+            avatar,
+            defaultSkeleton,
+            candidate,
+            fallbackMesh,
+            includeAllGroupParts,
+            includeInactiveParts: false,
+            token,
+            out primaryMesh,
+            out availableGroupPartCount,
+            out _,
+            out _,
+            transformPathIdToNodeIdx);
+    }
+
+    private List<MeshPreviewControl.AvatarPreviewPartSpec> BuildCompositeAvatarPartSpecsForCandidate(
+        Avatar? avatar,
+        Services.AvatarDefaultSkeletonData defaultSkeleton,
+        PreviewCandidateItem? candidate,
+        Mesh? fallbackMesh,
+        bool includeAllGroupParts,
+        bool includeInactiveParts,
+        CancellationToken token,
+        out Mesh? primaryMesh,
+        out int availableGroupPartCount,
+        out int hiddenInactivePartCount,
+        out int totalInactivePartCount,
+        IReadOnlyDictionary<long, int>? transformPathIdToNodeIdx = null)
+    {
         primaryMesh = fallbackMesh;
         availableGroupPartCount = 0;
+        hiddenInactivePartCount = 0;
+        totalInactivePartCount = 0;
         var specs = new List<MeshPreviewControl.AvatarPreviewPartSpec>();
 
         var rawInfos = candidate?.ModelGroupMeshInfos is { Count: > 0 } candidateInfos
@@ -1293,11 +1428,17 @@ public partial class MainWindow
                 : (IReadOnlyList<ModelGroupMeshInfo>)Array.Empty<ModelGroupMeshInfo>());
 
         var fallbackMeshKey = fallbackMesh != null ? GetPreviewObjectKey(fallbackMesh) : candidate?.MeshId;
-        var dedupInfos = FilterActivePreviewModelGroupParts(DeduplicateModelGroupMeshInfos(rawInfos), fallbackMeshKey);
+        var dedupRawInfos = DeduplicateModelGroupMeshInfos(rawInfos);
+        var dedupInfos = FilterModelGroupPartsWithPartFilterService(
+            dedupRawInfos,
+            fallbackMeshKey,
+            includeInactiveParts,
+            out hiddenInactivePartCount,
+            out totalInactivePartCount);
         var preResolvedMeshes = candidate?.ModelGroupMeshes ?? Array.Empty<Mesh>();
-        availableGroupPartCount = Math.Max(
-            dedupInfos.Count,
-            Math.Max(preResolvedMeshes.Count, candidate?.ModelGroupMeshIds.Count ?? 0));
+        availableGroupPartCount = dedupInfos.Count > 0
+            ? dedupInfos.Count
+            : Math.Max(preResolvedMeshes.Count, candidate?.ModelGroupMeshIds.Count ?? 0);
 
         var resolvedPairs = new List<(Mesh Mesh, ModelGroupMeshInfo? Info)>();
         if (includeAllGroupParts && dedupInfos.Count > 0)

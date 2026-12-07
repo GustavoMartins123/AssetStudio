@@ -46,6 +46,8 @@ namespace AssetStudio.Avalonia.Services
                 ClassIDType.MeshFilter,
                 ClassIDType.MeshRenderer,
                 ClassIDType.SkinnedMeshRenderer,
+                ClassIDType.SpriteRenderer,
+                ClassIDType.Sprite,
                 ClassIDType.Terrain,
                 ClassIDType.Animator,
                 ClassIDType.Animation,
@@ -71,6 +73,8 @@ namespace AssetStudio.Avalonia.Services
                 ClassIDType.MeshFilter,
                 ClassIDType.MeshRenderer,
                 ClassIDType.SkinnedMeshRenderer,
+                ClassIDType.SpriteRenderer,
+                ClassIDType.Sprite,
                 ClassIDType.Terrain
             };
         }
@@ -791,12 +795,12 @@ namespace AssetStudio.Avalonia.Services
                 while (stack.Count > 0)
                 {
                     var (go, node) = stack.Pop();
-                    if (go.m_Transform == null || (go.m_MeshRenderer == null && go.m_SkinnedMeshRenderer == null && go.m_Components is { Length: > 1 }))
+                    if (go.m_Transform == null || (go.m_MeshRenderer == null && go.m_SkinnedMeshRenderer == null && go.m_SpriteRenderer == null && go.m_Components is { Length: > 1 }))
                     {
                         SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
                     }
 
-                    if (go.m_MeshRenderer != null || go.m_SkinnedMeshRenderer != null ||
+                    if (go.m_MeshRenderer != null || go.m_SkinnedMeshRenderer != null || go.m_SpriteRenderer != null ||
                         (go.m_Components is { Length: > 0 } components && Array.Exists(components, static ptr =>
                             ptr != null && ptr.TryGetAssetsFile(out var file) &&
                             file.ObjectInfoDic?.GetValueOrDefault(ptr.m_PathID)?.classID == (int)ClassIDType.Terrain)))

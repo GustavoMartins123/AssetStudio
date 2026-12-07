@@ -22,6 +22,7 @@ public partial class MainWindow
         _referencesRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
         _animationRigPreviewCache.Clear();
+        ClearPreparedCompositePreviewCache();
         treeSearchSession.Invalidate();
         appliedTreeSearchMatches = null;
         ClearPreview();

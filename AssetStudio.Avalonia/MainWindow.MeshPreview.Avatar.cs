@@ -194,7 +194,8 @@ public partial class MainWindow
         Avatar avatar,
         Mesh? preferredMesh,
         string? preferredMeshId,
-        PreviewCandidateItem? selectedCandidateOverride)
+        PreviewCandidateItem? selectedCandidateOverride,
+        IReadOnlyList<PreviewCandidateItem>? preparedCandidates = null)
     {
         var token = _animationPreviewCoordinator.BeginNewRequest(out var requestId);
         var previewId = texturePreviewIdCounter;
@@ -212,7 +213,35 @@ public partial class MainWindow
             try
             {
                 token.ThrowIfCancellationRequested();
-                var candidates = BuildAvatarPreviewCandidates(avatar, preferredMesh, preferredMeshId);
+                List<PreviewCandidateItem> candidates;
+                if (preparedCandidates != null)
+                {
+                    candidates = preparedCandidates.ToList();
+                    if (selectedCandidateOverride != null)
+                    {
+                        var replacementIndex = candidates.FindIndex(x =>
+                            (!string.IsNullOrWhiteSpace(selectedCandidateOverride.ModelGroupId)
+                                && string.Equals(x.ModelGroupId, selectedCandidateOverride.ModelGroupId, StringComparison.Ordinal))
+                            || (!selectedCandidateOverride.IsModelGroup
+                                && !x.IsModelGroup
+                                && string.Equals(x.MeshId, selectedCandidateOverride.MeshId, StringComparison.Ordinal))
+                            || (!selectedCandidateOverride.IsModelGroup
+                                && !x.IsModelGroup
+                                && AreSamePreviewObject(x.Mesh, selectedCandidateOverride.Mesh)));
+                        if (replacementIndex >= 0)
+                        {
+                            candidates[replacementIndex] = selectedCandidateOverride;
+                        }
+                        else
+                        {
+                            candidates.Insert(0, selectedCandidateOverride);
+                        }
+                    }
+                }
+                else
+                {
+                    candidates = BuildAvatarPreviewCandidates(avatar, preferredMesh, preferredMeshId);
+                }
                 token.ThrowIfCancellationRequested();
 
                 var activeCandidate = selectedCandidateOverride != null
@@ -246,7 +275,16 @@ public partial class MainWindow
                 var boneJointCount = 0;
                 var availableGroupPartCount = 0;
 
-                if (MeshPreviewSkeletonBuilder.TryBuildAvatarSkeletonFromDefaultPose(avatar, out var defaultSkeleton))
+                var avatarSkeletonKey = GetPreviewObjectKey(avatar);
+                var defaultSkeleton = _animationRigPreviewCache.GetOrAddSkeleton(
+                    avatarSkeletonKey,
+                    () => MeshPreviewSkeletonBuilder.TryBuildAvatarSkeletonFromDefaultPose(
+                        avatar,
+                        out var builtSkeleton)
+                        ? builtSkeleton
+                        : null,
+                    out _);
+                if (defaultSkeleton != null)
                 {
                     token.ThrowIfCancellationRequested();
                     var includeAllParts = showFullModelGroup && !explicitSingleMeshRequested;
@@ -419,7 +457,12 @@ public partial class MainWindow
         bool rebuildCandidateControls = true,
         IReadOnlyList<PreviewCandidateItem>? preparedCandidates = null)
     {
-        QueueAvatarPreviewCandidateBuild(avatar, preferredMesh, preferredMeshId, selectedCandidateOverride);
+        QueueAvatarPreviewCandidateBuild(
+            avatar,
+            preferredMesh,
+            preferredMeshId,
+            selectedCandidateOverride,
+            preparedCandidates);
     }
 
     private void ApplyPreparedAvatarPreviewOnUI(

@@ -1954,6 +1954,16 @@
                                                       IsVisible="{Binding MeshPreview.HasMultiPartModelGroup}"
                                                       IsChecked="{Binding MeshPreview.ShowFullModelGroup, Mode=TwoWay}"
                                                       ToolTip.Tip="Toggle between full multi-part object and single mesh" />
+                                            <CheckBox x:Name="IncludeInactiveFullObjectPartsCheckBox"
+                                                      Content="Include inactive parts"
+                                                      Foreground="White"
+                                                      FontSize="10"
+                                                      MinHeight="24"
+                                                      Margin="14,0,0,0"
+                                                      IsVisible="{Binding MeshPreview.ShowIncludeInactivePartsOption}"
+                                                      IsEnabled="{Binding MeshPreview.ShowFullModelGroup}"
+                                                      IsChecked="{Binding MeshPreview.IncludeInactiveFullObjectParts, Mode=TwoWay}"
+                                                      ToolTip.Tip="Include inactive GameObjects and disabled Renderers in Full Object preview" />
                                         </StackPanel>
 
                                         <StackPanel x:Name="PreviewCandidateControlsContainer" Spacing="6" IsVisible="{Binding PreviewSession.HasCandidates}">

@@ -54,6 +54,7 @@ public partial class MainWindow : Window
                 materialTextureSlotsCache = null;
             }
             _animationRigPreviewCache.Clear();
+            ClearPreparedCompositePreviewCache();
             ShaderPreviewSceneCache.Shared.Clear();
 
             StatusStripUpdate($"Cleared project cache for: {folderPath} ({CacheObservabilityService.FormatBytes(clearResult.ReclaimedBytes)} freed)");

@@ -1026,6 +1026,7 @@ public class SceneGlbExporter
         if (go.m_Transform != null
             && ((go.m_MeshRenderer != null && go.m_MeshFilter != null)
                 || go.m_SkinnedMeshRenderer != null
+                || go.m_SpriteRenderer != null
                 || go.m_Components.Length <= 1))
         {
             return;
@@ -1051,6 +1052,9 @@ public class SceneGlbExporter
                     break;
                 case SkinnedMeshRenderer smr when go.m_SkinnedMeshRenderer == null:
                     go.m_SkinnedMeshRenderer = smr;
+                    break;
+                case SpriteRenderer sr when go.m_SpriteRenderer == null:
+                    go.m_SpriteRenderer = sr;
                     break;
                 case Animator animator when go.m_Animator == null:
                     go.m_Animator = animator;

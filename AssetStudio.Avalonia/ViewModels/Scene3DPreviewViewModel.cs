@@ -1187,10 +1187,11 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
         foreach (var (id, choice) in _projectCameras)
             if (!localIds.Contains(id)) choices.Add(choice);
-        var active = choices.Where(c => c.FromCurrentScene && c.Camera is { IsActive: true, IsOverlay: false }).ToArray();
-        var tagged = active.Where(c => c.Camera!.IsMain).ToArray();
         CameraChoices.ReplaceAll(choices);
-        SelectedCamera = tagged.Length == 1 ? tagged[0] : active.Length == 1 ? active[0] : Scene3DCameraChoice.Studio;
+        // Keep scene loading in the navigable AssetStudio camera. A scene
+        // camera is still available in the picker, but selecting it becomes
+        // an explicit action instead of silently disabling free navigation.
+        SelectedCamera = Scene3DCameraChoice.Studio;
         OnPropertyChanged(nameof(SelectedCamera));
         OnPropertyChanged(nameof(CanUseFreeCamera));
         OnPropertyChanged(nameof(CameraRendererOverrideText));

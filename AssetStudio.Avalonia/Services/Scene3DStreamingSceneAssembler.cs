@@ -75,6 +75,10 @@ public static class Scene3DStreamingSceneAssembler
         public int StaticBatchFirstSubMesh;
         public int StaticBatchSubMeshCount;
         public uint[]? SubsetIndices;
+        public bool IsSprite;
+        public Scene3DMeshGeometryPayload? SpriteGeometry;
+        public string SpriteTextureAssetId = string.Empty;
+        public System.Numerics.Vector4 SpriteTint = System.Numerics.Vector4.One;
         public AssetRefKey MeshRef;
         public AssetRefKey[] MaterialRefs = Array.Empty<AssetRefKey>();
         public byte CastShadows = Renderer.ShadowCastingModeOn;
@@ -252,6 +256,7 @@ public static class Scene3DStreamingSceneAssembler
                 collectedProbes,
                 ResolveSceneAssetRef,
                 loadedSceneFiles,
+                resolveDiskPathByFileName,
                 ref skippedLodCount,
                 ref skippedAuxCount,
                 ref unassignedMeshRenderers,
@@ -327,8 +332,9 @@ public static class Scene3DStreamingSceneAssembler
                 {
                     var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(sf, includeInactive: true);
                     roots.AddRange(sfRoots);
-                    if (ReferenceEquals(sf, preferredSf))
-                        break;
+                    // A scene bundle can split its hierarchy across sibling
+                    // serialized files. Keep collecting roots from every file
+                    // so metadata-only and secondary scene files are included.
                 }
             }
 
@@ -345,6 +351,7 @@ public static class Scene3DStreamingSceneAssembler
                     collectedProbes,
                     ResolveSceneAssetRef,
                     materializedFiles,
+                    resolveDiskPathByFileName,
                     ref skippedLodCount,
                     ref skippedAuxCount,
                     ref unassignedMeshRenderers,
@@ -472,6 +479,7 @@ public static class Scene3DStreamingSceneAssembler
         sceneGraphTypes.Add(ClassIDType.RenderSettings);
         sceneGraphTypes.Add(ClassIDType.LightmapSettings);
         sceneGraphTypes.Add(ClassIDType.ReflectionProbe);
+        sceneGraphTypes.Add(ClassIDType.Sprite);
         sceneGraphTypes.Add(ClassIDType.BoxCollider);
         sceneGraphTypes.Add(ClassIDType.SphereCollider);
         sceneGraphTypes.Add(ClassIDType.CapsuleCollider);
@@ -739,6 +747,7 @@ public static class Scene3DStreamingSceneAssembler
         List<Scene3DReflectionProbeInfo> collectedProbes,
         Func<SerializedFile?, int, long, Scene3DAssetRef> resolveAssetRef,
         HashSet<SerializedFile> discoveredSceneFiles,
+        Func<string, string?> resolveDiskPathByFileName,
         ref int skippedLodCount,
         ref int skippedAuxCount,
         ref int unassignedMeshRenderers,
@@ -805,6 +814,37 @@ public static class Scene3DStreamingSceneAssembler
             }
         }
 
+        var spriteRefs = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+        for (int i = 0; i < collected.Count; i++)
+        {
+            var spriteRenderer = collected[i]?.m_SpriteRenderer;
+            if (spriteRenderer?.m_Sprite == null || spriteRenderer.m_Sprite.IsNull)
+            {
+                continue;
+            }
+
+            if (!spriteRenderer.m_Sprite.TryGet(out var loadedSprite)
+                || loadedSprite == null)
+            {
+                var spriteRef = ResolvePPtrRef(
+                    spriteRenderer.assetsFile,
+                    spriteRenderer.m_Sprite.m_FileID,
+                    spriteRenderer.m_Sprite.m_PathID,
+                    mainAssetsManager,
+                    ClassIDType.Sprite);
+                if (spriteRef.IsValid)
+                {
+                    spriteRefs.Add(spriteRef);
+                }
+            }
+        }
+
+        var spritesByRef = ResolveSpritesEphemerally(
+            mainAssetsManager,
+            spriteRefs,
+            resolveDiskPathByFileName,
+            cancellationToken);
+
         var lodExclusions = hasAnyLodGroup
             ? ModelConverter.ComputeLodGroupExclusions(roots, targetLodLevel: 0, includeInactive: true)
             : null;
@@ -824,7 +864,9 @@ public static class Scene3DStreamingSceneAssembler
             var go = collected[idx];
             if (go == null) continue;
 
-            Renderer? renderer = go.m_MeshRenderer as Renderer ?? go.m_SkinnedMeshRenderer;
+            Renderer? renderer = go.m_MeshRenderer as Renderer
+                ?? (Renderer?)go.m_SkinnedMeshRenderer
+                ?? go.m_SpriteRenderer;
             var components = go.m_Components;
             bool hasMultiComponents = components is { Length: > 1 };
             bool hasNonTransformSingleComponent = components is { Length: 1 }
@@ -906,7 +948,93 @@ public static class Scene3DStreamingSceneAssembler
                 }
             }
 
-            if (renderer != null)
+            if (renderer is SpriteRenderer spriteRenderer)
+            {
+                if (Scene3DSceneBuilder.HasUnassignedMesh(go, renderer))
+                {
+                    unassignedMeshRenderers++;
+                }
+                else if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
+                {
+                    skippedLodCount++;
+                }
+                else
+                {
+                    Sprite? sprite = null;
+                    if (!spriteRenderer.m_Sprite.TryGet(out sprite) || sprite == null)
+                    {
+                        var spriteRef = ResolvePPtrRef(
+                            spriteRenderer.assetsFile,
+                            spriteRenderer.m_Sprite.m_FileID,
+                            spriteRenderer.m_Sprite.m_PathID,
+                            mainAssetsManager,
+                            ClassIDType.Sprite);
+                        spritesByRef.TryGetValue(spriteRef, out sprite);
+                    }
+
+                    if (sprite == null)
+                    {
+                        continue;
+                    }
+
+                    Texture2D? spriteTexture = null;
+                    string spriteTextureId = string.Empty;
+                    var texturePtr = sprite.m_RD.texture;
+                    if (texturePtr != null && !texturePtr.IsNull)
+                    {
+                        if (texturePtr.TryGet(out var resolvedTexture) && resolvedTexture != null)
+                        {
+                            spriteTexture = resolvedTexture;
+                            spriteTextureId = AssetHandle.BuildUniqueID(resolvedTexture.assetsFile, resolvedTexture.m_PathID);
+                        }
+                        else
+                        {
+                            spriteTextureId = Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(
+                                sprite.assetsFile,
+                                texturePtr.m_FileID,
+                                texturePtr.m_PathID).AssetUniqueId;
+                        }
+                    }
+
+                    var spriteGeometry = Scene3DMeshGeometryBuilder.BuildFromSprite(
+                        sprite,
+                        spriteTexture,
+                        spriteRenderer.m_FlipX,
+                        spriteRenderer.m_FlipY);
+                    if (spriteGeometry.IsValid)
+                    {
+                        pendingRenderers.Add(new PendingRendererRecord
+                        {
+                            Name = go.m_Name ?? string.Empty,
+                            HierarchyPath = path,
+                            Layer = layer,
+                            EffectiveActive = effectiveActive,
+                            RendererEnabled = spriteRenderer.m_Enabled,
+                            WorldMatrix = world,
+                            IsSprite = true,
+                            SpriteGeometry = spriteGeometry,
+                            SpriteTextureAssetId = spriteTextureId,
+                            SpriteTint = new System.Numerics.Vector4(
+                                float.IsFinite(spriteRenderer.m_Color.R) ? Math.Clamp(spriteRenderer.m_Color.R, 0f, 1f) : 1f,
+                                float.IsFinite(spriteRenderer.m_Color.G) ? Math.Clamp(spriteRenderer.m_Color.G, 0f, 1f) : 1f,
+                                float.IsFinite(spriteRenderer.m_Color.B) ? Math.Clamp(spriteRenderer.m_Color.B, 0f, 1f) : 1f,
+                                float.IsFinite(spriteRenderer.m_Color.A) ? Math.Clamp(spriteRenderer.m_Color.A, 0f, 1f) : 1f),
+                            CastShadows = spriteRenderer.m_CastShadows,
+                            ReceiveShadows = spriteRenderer.m_ReceiveShadows,
+                            LightmapIndex = spriteRenderer.m_LightmapIndex == 0xFFFF ? -1 : spriteRenderer.m_LightmapIndex,
+                            LightmapScaleOffset = Scene3DSceneBuilder.SanitizeLightmapScaleOffset(spriteRenderer.m_LightmapTilingOffset),
+                            DynamicLightmapIndex = spriteRenderer.m_LightmapIndexDynamic == 0xFFFF ? -1 : spriteRenderer.m_LightmapIndexDynamic,
+                            DynamicLightmapScaleOffset = Scene3DSceneBuilder.SanitizeLightmapScaleOffset(spriteRenderer.m_LightmapTilingOffsetDynamic),
+                            ReflectionProbeUsage = spriteRenderer.m_ReflectionProbeUsage,
+                            LightProbeUsage = spriteRenderer.m_LightProbeUsage,
+                            RenderingLayerMask = spriteRenderer.m_RenderingLayerMask,
+                            GameObjectPathId = go.m_PathID,
+                            SourceFileName = sourceFile
+                        });
+                    }
+                }
+            }
+            else if (renderer != null)
             {
                 if (Scene3DSceneBuilder.HasUnassignedMesh(go, renderer))
                 {
@@ -2217,6 +2345,106 @@ public static class Scene3DStreamingSceneAssembler
         }
     }
 
+    private static Dictionary<AssetRefKey, Sprite> ResolveSpritesEphemerally(
+        AssetsManager mainAssetsManager,
+        HashSet<AssetRefKey> spriteKeys,
+        Func<string, string?> resolveDiskPathByFileName,
+        CancellationToken cancellationToken)
+    {
+        var resolved = new Dictionary<AssetRefKey, Sprite>(
+            spriteKeys.Count,
+            AssetRefKeyComparer.Instance);
+        if (spriteKeys.Count == 0)
+        {
+            return resolved;
+        }
+
+        var byDiskPath = new Dictionary<string, List<AssetRefKey>>(StringComparer.OrdinalIgnoreCase);
+        var noDiskKeys = new List<AssetRefKey>();
+        foreach (var key in spriteKeys)
+        {
+            var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
+            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+            {
+                if (!byDiskPath.TryGetValue(diskPath, out var keys))
+                {
+                    keys = new List<AssetRefKey>(4);
+                    byDiskPath[diskPath] = keys;
+                }
+                keys.Add(key);
+            }
+            else
+            {
+                noDiskKeys.Add(key);
+            }
+        }
+
+        foreach (var group in byDiskPath)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var scope = Scene3DEphemeralBundleReader.Open(
+                group.Key,
+                projectRoot: mainAssetsManager.ProjectRoot,
+                specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
+                externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
+                serializedFilesOnly: true,
+                lazyBlockDecompression: false);
+            if (scope == null)
+            {
+                continue;
+            }
+
+            foreach (var key in group.Value)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var sprite = scope.MaterializeObject<Sprite>(
+                    key.FileName,
+                    key.PathId,
+                    cacheInSerializedFile: false);
+                if (sprite != null)
+                {
+                    resolved[key] = sprite;
+                }
+            }
+        }
+
+        foreach (var key in noDiskKeys)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!mainAssetsManager.TryFindSerializedFile(
+                    key.FileName,
+                    key.OriginalPath,
+                    out var serializedFile)
+                || serializedFile == null)
+            {
+                continue;
+            }
+
+            Sprite? sprite = null;
+            if (serializedFile.TryGetObject(key.PathId, out var existing)
+                && existing is Sprite existingSprite)
+            {
+                sprite = existingSprite;
+            }
+            else if (serializedFile.reader != null
+                && serializedFile.ObjectInfoDic != null
+                && serializedFile.ObjectInfoDic.TryGetValue(key.PathId, out var info)
+                && (ClassIDType)info.classID == ClassIDType.Sprite)
+            {
+                using var localReader = serializedFile.reader.Clone();
+                sprite = AssetsManager.CreateObjectFromReader(
+                    new ObjectReader(localReader, serializedFile, info)) as Sprite;
+            }
+
+            if (sprite != null)
+            {
+                resolved[key] = sprite;
+            }
+        }
+
+        return resolved;
+    }
+
     private static MeshMetaRecord? ExtractMeshMetaFromHeader(Mesh mesh, bool allowVertexFallback)
     {
         int subCount = mesh.m_SubMeshes is { Length: > 0 } ? mesh.m_SubMeshes.Length : 1;
@@ -2413,6 +2641,74 @@ public static class Scene3DStreamingSceneAssembler
         {
             if ((i & 511) == 0) cancellationToken.ThrowIfCancellationRequested();
             var rec = pendingRenderers[i];
+            if (rec.IsSprite && rec.SpriteGeometry is { IsValid: true } spriteGeometry)
+            {
+                var vertices = spriteGeometry.InterleavedPosNormUv;
+                var localMin = new System.Numerics.Vector3(vertices[0], vertices[1], vertices[2]);
+                var localMax = localMin;
+                for (int v = Scene3DMeshGeometryPayload.VertexFloatStride; v < vertices.Length; v += Scene3DMeshGeometryPayload.VertexFloatStride)
+                {
+                    var point = new System.Numerics.Vector3(vertices[v], vertices[v + 1], vertices[v + 2]);
+                    localMin = System.Numerics.Vector3.Min(localMin, point);
+                    localMax = System.Numerics.Vector3.Max(localMax, point);
+                }
+
+                int uniqueIdx = uniqueMeshes.Count;
+                uniqueMeshes.Add(new Scene3DUniqueMesh
+                {
+                    MeshIndex = uniqueIdx,
+                    Name = string.IsNullOrWhiteSpace(rec.Name) ? $"Sprite_{uniqueIdx}" : rec.Name,
+                    PreparedGeometry = spriteGeometry,
+                    LocalMin = localMin,
+                    LocalMax = localMax
+                });
+                Scene3DSceneBuilder.TransformAabb(localMin, localMax, rec.WorldMatrix, out var spriteMin, out var spriteMax);
+                bool isAuxiliary = !rec.RendererEnabled;
+                if (isAuxiliary) skippedAuxCount++;
+                bool itemActive = rec.EffectiveActive && !isAuxiliary;
+                int texIdx = InternTexture(rec.SpriteTextureAssetId, preserveAlpha: true);
+                items.Add(new Scene3DRenderItem
+                {
+                    Index = items.Count,
+                    MeshIndex = uniqueIdx,
+                    TextureIndex = texIdx,
+                    Name = string.IsNullOrWhiteSpace(rec.Name) ? "Sprite" : rec.Name,
+                    HierarchyPath = rec.HierarchyPath,
+                    Layer = rec.Layer,
+                    LayerName = Scene3DSceneBuilder.GetUnityLayerName(rec.Layer),
+                    IsActive = itemActive,
+                    IsCollider = false,
+                    PreserveAlpha = true,
+                    AlphaMode = 2,
+                    IsUnlit = true,
+                    IsDoubleSided = true,
+                    ShadingMode = Scene3DShadingMode.Unlit,
+                    MaterialName = "Sprite",
+                    WorldMatrix = rec.WorldMatrix,
+                    WorldMin = spriteMin,
+                    WorldMax = spriteMax,
+                    Tint = itemActive ? rec.SpriteTint : new System.Numerics.Vector4(0.55f, 0.62f, 0.78f, 0.40f),
+                    UvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                    CastShadows = rec.CastShadows,
+                    ReceiveShadows = rec.ReceiveShadows,
+                    LightmapIndex = rec.LightmapIndex,
+                    LightmapScaleOffset = rec.LightmapScaleOffset,
+                    DynamicLightmapIndex = rec.DynamicLightmapIndex,
+                    DynamicLightmapScaleOffset = rec.DynamicLightmapScaleOffset,
+                    ReflectionProbeUsage = rec.ReflectionProbeUsage,
+                    LightProbeUsage = rec.LightProbeUsage,
+                    RenderingLayerMask = rec.RenderingLayerMask,
+                    GameObjectPathId = rec.GameObjectPathId,
+                    SourceFileName = rec.SourceFileName
+                });
+                if (rec.CastShadows != Renderer.ShadowCastingModeShadowsOnly)
+                {
+                    Scene3DSceneBuilder.ExpandSceneBounds(spriteMin, spriteMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                }
+                layerCounts[rec.Layer]++;
+                rendererCount++;
+                continue;
+            }
             if (!meshMetaByKey.TryGetValue(rec.MeshRef, out var meta) || !meta.HasValidFullBounds)
             {
                 continue;

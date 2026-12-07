@@ -967,8 +967,22 @@ public partial class MainWindow
             c.Avatar != null || !string.IsNullOrWhiteSpace(c.AvatarId);
         static bool HasMesh(PreviewCandidateItem c) =>
             c.Mesh != null || !string.IsNullOrWhiteSpace(c.MeshId);
+        static bool IsBroadMultiVariantGroup(PreviewCandidateItem c) =>
+            c.IsModelGroup
+            && ((!string.IsNullOrWhiteSpace(c.ModelGroupKind)
+                    && (c.ModelGroupKind.Contains("Broad", StringComparison.OrdinalIgnoreCase)
+                        || c.ModelGroupKind.Contains("Container", StringComparison.OrdinalIgnoreCase)
+                        || c.ModelGroupKind.Contains("Scene", StringComparison.OrdinalIgnoreCase)))
+                || (c.ModelGroupConfidence > 0 && c.ModelGroupConfidence < 70 && c.ModelGroupMeshCount > 24));
 
-        // 2. Clip-linked ModelGroup with Avatar + Mesh (lazy IDs or loaded objects)
+        // 2. Clip-linked single-root ModelGroup with Avatar + Mesh (preferring single-root active targets over broad multi-variant piles)
+        var linkedSingleRootGroupWithAvatar = candidates.FirstOrDefault(c =>
+            !c.IsCurrentPreviewFallback && c.IsModelGroup && !IsBroadMultiVariantGroup(c) && HasAvatar(c) && HasMesh(c));
+        if (linkedSingleRootGroupWithAvatar != null)
+        {
+            return linkedSingleRootGroupWithAvatar;
+        }
+
         var linkedModelGroupWithAvatar = candidates.FirstOrDefault(c =>
             !c.IsCurrentPreviewFallback && c.IsModelGroup && HasAvatar(c) && HasMesh(c));
         if (linkedModelGroupWithAvatar != null)
@@ -984,7 +998,14 @@ public partial class MainWindow
             return linkedAvatarAndMesh;
         }
 
-        // 4. Clip-linked ModelGroup with Mesh
+        // 4. Clip-linked ModelGroup with Mesh (preferring single-root active targets over broad multi-variant piles)
+        var linkedSingleRootGroup = candidates.FirstOrDefault(c =>
+            !c.IsCurrentPreviewFallback && c.IsModelGroup && !IsBroadMultiVariantGroup(c) && HasMesh(c));
+        if (linkedSingleRootGroup != null)
+        {
+            return linkedSingleRootGroup;
+        }
+
         var linkedModelGroup = candidates.FirstOrDefault(c =>
             !c.IsCurrentPreviewFallback && c.IsModelGroup && HasMesh(c));
         if (linkedModelGroup != null)

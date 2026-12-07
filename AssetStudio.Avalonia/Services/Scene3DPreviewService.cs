@@ -19,6 +19,73 @@ public static class Scene3DMeshGeometryBuilder
 {
     public const int VertexFloatStride = Scene3DMeshGeometryPayload.VertexFloatStride;
 
+    public static Scene3DMeshGeometryPayload BuildFromSprite(Sprite sprite, Texture2D? texture, bool flipX, bool flipY)
+    {
+        if (sprite?.m_Rect == null)
+        {
+            return Scene3DMeshGeometryPayload.Empty;
+        }
+
+        float pixelsPerUnit = float.IsFinite(sprite.m_PixelsToUnits) && sprite.m_PixelsToUnits > 1e-5f
+            ? sprite.m_PixelsToUnits
+            : 100f;
+        float width = float.IsFinite(sprite.m_Rect.width) && sprite.m_Rect.width > 0f
+            ? sprite.m_Rect.width / pixelsPerUnit
+            : 1f / pixelsPerUnit;
+        float height = float.IsFinite(sprite.m_Rect.height) && sprite.m_Rect.height > 0f
+            ? sprite.m_Rect.height / pixelsPerUnit
+            : 1f / pixelsPerUnit;
+        float pivotX = float.IsFinite(sprite.m_Pivot.X) ? Math.Clamp(sprite.m_Pivot.X, 0f, 1f) : 0.5f;
+        float pivotY = float.IsFinite(sprite.m_Pivot.Y) ? Math.Clamp(sprite.m_Pivot.Y, 0f, 1f) : 0.5f;
+        float left = -pivotX * width;
+        float right = (1f - pivotX) * width;
+        float bottom = -pivotY * height;
+        float top = (1f - pivotY) * height;
+
+        float texWidth = texture?.m_Width > 0 ? texture.m_Width : 1f;
+        float texHeight = texture?.m_Height > 0 ? texture.m_Height : 1f;
+        float uMin = float.IsFinite(sprite.m_RD.textureRect.x) ? sprite.m_RD.textureRect.x / texWidth : 0f;
+        float vMin = float.IsFinite(sprite.m_RD.textureRect.y) ? sprite.m_RD.textureRect.y / texHeight : 0f;
+        float uMax = float.IsFinite(sprite.m_RD.textureRect.width)
+            ? uMin + MathF.Max(0f, sprite.m_RD.textureRect.width) / texWidth
+            : 1f;
+        float vMax = float.IsFinite(sprite.m_RD.textureRect.height)
+            ? vMin + MathF.Max(0f, sprite.m_RD.textureRect.height) / texHeight
+            : 1f;
+
+        float[] vertices =
+        {
+            -left, bottom, 0f, 0f, 0f, -1f, uMin, vMin,
+            -right, bottom, 0f, 0f, 0f, -1f, uMax, vMin,
+            -right, top, 0f, 0f, 0f, -1f, uMax, vMax,
+            -left, top, 0f, 0f, 0f, -1f, uMin, vMax
+        };
+
+        if (flipX)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int offset = i * VertexFloatStride + 6;
+                vertices[offset] = uMin + uMax - vertices[offset];
+            }
+        }
+        if (flipY)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int offset = i * VertexFloatStride + 7;
+                vertices[offset] = vMin + vMax - vertices[offset];
+            }
+        }
+
+        return new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv = vertices,
+            Indices = new[] { 0, 1, 2, 0, 2, 3 },
+            OccluderMesh = null
+        };
+    }
+
     public static Scene3DMeshGeometryPayload BuildFromUniqueMesh(Scene3DUniqueMesh unique)
     {
         if (unique == null)
@@ -1586,6 +1653,7 @@ public static class Scene3DSceneBuilder
     ];
 
     private sealed record UniqueMeshKey(Mesh Mesh, int FirstSubMesh, int SubMeshCount);
+    private sealed record SpriteMeshKey(Sprite Sprite, bool FlipX, bool FlipY);
 
     public static string GetUnityLayerName(int layer) => layer switch
     {
@@ -1760,6 +1828,21 @@ public static class Scene3DSceneBuilder
                     MeshIndex = newIdx,
                     Name = entry.Name,
                     ColliderGeometry = entry.ColliderGeometry,
+                    LocalMin = entry.LocalMin,
+                    LocalMax = entry.LocalMax
+                });
+                meshIndexRemap[u] = newIdx;
+                continue;
+            }
+
+            if (entry.PreparedGeometry is { IsValid: true } preparedGeometry)
+            {
+                int newIdx = uniqueMeshes.Count;
+                uniqueMeshes.Add(new Scene3DUniqueMesh
+                {
+                    MeshIndex = newIdx,
+                    Name = entry.Name,
+                    PreparedGeometry = preparedGeometry,
                     LocalMin = entry.LocalMin,
                     LocalMax = entry.LocalMax
                 });
@@ -2019,6 +2102,21 @@ public static class Scene3DSceneBuilder
                 continue;
             }
 
+            if (entry.PreparedGeometry is { IsValid: true } preparedGeometry)
+            {
+                int newIdx = uniqueMeshes.Count;
+                uniqueMeshes.Add(new Scene3DUniqueMesh
+                {
+                    MeshIndex = newIdx,
+                    Name = entry.Name,
+                    PreparedGeometry = preparedGeometry,
+                    LocalMin = entry.LocalMin,
+                    LocalMax = entry.LocalMax
+                });
+                meshIndexRemap[u] = newIdx;
+                continue;
+            }
+
             if (entry.MeshPathId == 0)
             {
                 continue;
@@ -2159,6 +2257,7 @@ public static class Scene3DSceneBuilder
         ArgumentNullException.ThrowIfNull(gameObjects);
         var uniqueMeshes = new List<Scene3DUniqueMesh>(256);
         var meshKeyToIndex = new Dictionary<UniqueMeshKey, int>(256);
+        var spriteMeshKeyToIndex = new Dictionary<SpriteMeshKey, int>(128);
         var terrainGeometry = new Scene3DTerrainGeometry();
         var uniqueTextures = new List<Scene3DTextureRef>(128);
         var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap), int>();
@@ -2252,7 +2351,9 @@ public static class Scene3DSceneBuilder
 
             // Fast pre-check: skip empty transform-only GameObjects (often 70%+ of a 50k-object scene!)
             // WITHOUT computing WorldMatrix, HierarchyPath, or EffectiveActive!
-            Renderer? renderer = go.m_MeshRenderer as Renderer ?? go.m_SkinnedMeshRenderer;
+            Renderer? renderer = go.m_MeshRenderer as Renderer
+                ?? (Renderer?)go.m_SkinnedMeshRenderer
+                ?? go.m_SpriteRenderer;
             var components = go.m_Components;
             bool hasMultiComponents = components is { Length: > 1 };
             bool hasNonTransformSingleComponent = components is { Length: 1 }
@@ -2345,7 +2446,128 @@ public static class Scene3DSceneBuilder
                 }
             }
 
-            if (renderer != null)
+            if (renderer is SpriteRenderer spriteRenderer)
+            {
+                if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
+                {
+                    skippedLodCount++;
+                }
+                else if (spriteRenderer.m_Sprite.TryGet(out var sprite) && sprite != null)
+                {
+                    Texture2D? spriteTexture = null;
+                    string textureId = string.Empty;
+                    var spriteTexturePtr = sprite.m_RD.texture;
+                    if (spriteTexturePtr != null && !spriteTexturePtr.IsNull)
+                    {
+                        if (spriteTexturePtr.TryGet(out var resolvedTexture) && resolvedTexture != null)
+                        {
+                            spriteTexture = resolvedTexture;
+                            textureId = AssetHandle.BuildUniqueID(resolvedTexture.assetsFile, resolvedTexture.m_PathID);
+                        }
+                        else
+                        {
+                            textureId = ResolveDirectPPtrAssetRef(
+                                sprite.assetsFile,
+                                spriteTexturePtr.m_FileID,
+                                spriteTexturePtr.m_PathID).AssetUniqueId;
+                        }
+                    }
+
+                    var spritePayload = Scene3DMeshGeometryBuilder.BuildFromSprite(
+                        sprite,
+                        spriteTexture,
+                        spriteRenderer.m_FlipX,
+                        spriteRenderer.m_FlipY);
+                    if (spritePayload.IsValid)
+                    {
+                        var spriteKey = new SpriteMeshKey(sprite, spriteRenderer.m_FlipX, spriteRenderer.m_FlipY);
+                        if (!spriteMeshKeyToIndex.TryGetValue(spriteKey, out int uniqueIdx))
+                        {
+                            var vertices = spritePayload.InterleavedPosNormUv;
+                            var localMin = new System.Numerics.Vector3(vertices[0], vertices[1], vertices[2]);
+                            var localMax = localMin;
+                            for (int v = Scene3DMeshGeometryPayload.VertexFloatStride; v < vertices.Length; v += Scene3DMeshGeometryPayload.VertexFloatStride)
+                            {
+                                var point = new System.Numerics.Vector3(vertices[v], vertices[v + 1], vertices[v + 2]);
+                                localMin = System.Numerics.Vector3.Min(localMin, point);
+                                localMax = System.Numerics.Vector3.Max(localMax, point);
+                            }
+
+                            uniqueIdx = uniqueMeshes.Count;
+                            uniqueMeshes.Add(new Scene3DUniqueMesh
+                            {
+                                MeshIndex = uniqueIdx,
+                                Name = string.IsNullOrWhiteSpace(sprite.m_Name) ? $"Sprite_{uniqueIdx}" : sprite.m_Name,
+                                PreparedGeometry = spritePayload,
+                                MeshSourceFileName = sprite.assetsFile?.fileName ?? string.Empty,
+                                MeshOriginalPath = sprite.assetsFile?.originalPath,
+                                LocalMin = localMin,
+                                LocalMax = localMax
+                            });
+                            spriteMeshKeyToIndex[spriteKey] = uniqueIdx;
+                        }
+
+                        var uMesh = uniqueMeshes[uniqueIdx];
+                        TransformAabb(uMesh.LocalMin, uMesh.LocalMax, world, out var wMin, out var wMax);
+                        bool isAuxiliary = !spriteRenderer.m_Enabled;
+                        if (isAuxiliary)
+                        {
+                            skippedAuxCount++;
+                        }
+
+                        bool itemActive = effectiveActive && !isAuxiliary;
+                        var color = new System.Numerics.Vector4(
+                            float.IsFinite(spriteRenderer.m_Color.R) ? Math.Clamp(spriteRenderer.m_Color.R, 0f, 1f) : 1f,
+                            float.IsFinite(spriteRenderer.m_Color.G) ? Math.Clamp(spriteRenderer.m_Color.G, 0f, 1f) : 1f,
+                            float.IsFinite(spriteRenderer.m_Color.B) ? Math.Clamp(spriteRenderer.m_Color.B, 0f, 1f) : 1f,
+                            float.IsFinite(spriteRenderer.m_Color.A) ? Math.Clamp(spriteRenderer.m_Color.A, 0f, 1f) : 1f);
+                        int texIdx = InternTexture(textureId, preserveAlpha: true, spriteTexture);
+                        items.Add(new Scene3DRenderItem
+                        {
+                            Index = items.Count,
+                            MeshIndex = uniqueIdx,
+                            TextureIndex = texIdx,
+                            Name = string.IsNullOrWhiteSpace(go.m_Name) ? sprite.m_Name ?? "Sprite" : go.m_Name,
+                            HierarchyPath = path,
+                            Layer = layer,
+                            LayerName = layerName,
+                            IsActive = itemActive,
+                            IsCollider = false,
+                            PreserveAlpha = true,
+                            AlphaMode = 2,
+                            IsUnlit = true,
+                            IsDoubleSided = true,
+                            ShadingMode = Scene3DShadingMode.Unlit,
+                            MaterialName = "Sprite",
+                            MeshSourceFileName = uMesh.MeshSourceFileName,
+                            MeshPathId = 0,
+                            WorldMatrix = world,
+                            WorldMin = wMin,
+                            WorldMax = wMax,
+                            Tint = itemActive ? color : new System.Numerics.Vector4(0.55f, 0.62f, 0.78f, 0.40f),
+                            UvScaleOffset = new System.Numerics.Vector4(1f, 1f, 0f, 0f),
+                            CastShadows = spriteRenderer.m_CastShadows,
+                            ReceiveShadows = spriteRenderer.m_ReceiveShadows,
+                            LightmapIndex = spriteRenderer.m_LightmapIndex == 0xFFFF ? -1 : spriteRenderer.m_LightmapIndex,
+                            LightmapScaleOffset = SanitizeLightmapScaleOffset(spriteRenderer.m_LightmapTilingOffset),
+                            DynamicLightmapIndex = spriteRenderer.m_LightmapIndexDynamic == 0xFFFF ? -1 : spriteRenderer.m_LightmapIndexDynamic,
+                            DynamicLightmapScaleOffset = SanitizeLightmapScaleOffset(spriteRenderer.m_LightmapTilingOffsetDynamic),
+                            ReflectionProbeUsage = spriteRenderer.m_ReflectionProbeUsage,
+                            LightProbeUsage = spriteRenderer.m_LightProbeUsage,
+                            RenderingLayerMask = spriteRenderer.m_RenderingLayerMask,
+                            GameObjectPathId = go.m_PathID,
+                            SourceFileName = sourceFile
+                        });
+                        if (spriteRenderer.m_CastShadows != Renderer.ShadowCastingModeShadowsOnly)
+                        {
+                            ExpandSceneBounds(wMin, wMax, ref sceneMin, ref sceneMax, ref hasBounds);
+                        }
+                        layerCounts[layer]++;
+                        rendererCount++;
+                    }
+                }
+            }
+            else if (renderer != null)
             {
                 if (HasUnassignedMesh(go, renderer))
                 {

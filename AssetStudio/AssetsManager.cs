@@ -4448,6 +4448,8 @@ namespace AssetStudio
                     return new Shader(objectReader);
                 case ClassIDType.SkinnedMeshRenderer:
                     return new SkinnedMeshRenderer(objectReader);
+                case ClassIDType.SpriteRenderer:
+                    return new SpriteRenderer(objectReader);
                 case ClassIDType.Sprite:
                     return new Sprite(objectReader);
                 case ClassIDType.SpriteAtlas:
@@ -5335,6 +5337,9 @@ namespace AssetStudio
                                 break;
                             case SkinnedMeshRenderer m_SkinnedMeshRenderer:
                                 m_GameObject.m_SkinnedMeshRenderer = m_SkinnedMeshRenderer;
+                                break;
+                            case SpriteRenderer m_SpriteRenderer:
+                                m_GameObject.m_SpriteRenderer = m_SpriteRenderer;
                                 break;
                             case Animator m_Animator:
                                 m_GameObject.m_Animator = m_Animator;

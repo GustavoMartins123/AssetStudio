@@ -2620,6 +2620,7 @@ public partial class MainWindow : Window
         _scriptRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
         _animationRigPreviewCache.Clear();
+        ClearPreparedCompositePreviewCache();
         treeSearchSession.Invalidate();
         appliedTreeSearchMatches = null;
         FlushAvatarPreviewSettingsSave();

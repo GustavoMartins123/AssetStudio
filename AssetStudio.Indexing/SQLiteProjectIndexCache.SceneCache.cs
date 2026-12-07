@@ -25,6 +25,7 @@ namespace AssetStudio.Indexing
     public sealed class CachedScene3DUniqueMeshEntry
     {
         public TerrainPatch? TerrainPatch { get; init; }
+        public Scene3DMeshGeometryPayload? PreparedGeometry { get; init; }
         public int MeshIndex { get; init; }
         public bool IsColliderGeometry { get; init; }
         public string Name { get; init; } = string.Empty;
@@ -120,7 +121,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 19;
+        internal const int Scene3DLayoutCacheFormatVersion = 20;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -782,12 +783,23 @@ namespace AssetStudio.Indexing
                 {
                     var um = snapshot.UniqueMeshes[u];
                     bool isColliderGeom = um.ColliderGeometry != null && um.SourceMesh == null;
-                    bw.Write((byte)(isColliderGeom ? 1 : um.TerrainPatch.HasValue ? 2 : 0));
+                    bool isPreparedGeometry = !isColliderGeom
+                        && !um.TerrainPatch.HasValue
+                        && um.PreparedGeometry is { IsValid: true };
+                    bw.Write((byte)(isColliderGeom
+                        ? 1
+                        : isPreparedGeometry
+                            ? 3
+                            : um.TerrainPatch.HasValue ? 2 : 0));
                     bw.Write(um.Name ?? string.Empty);
                     WriteVec3(bw, um.LocalMin);
                     WriteVec3(bw, um.LocalMax);
 
-                    if (!isColliderGeom)
+                    if (isPreparedGeometry)
+                    {
+                        WritePreparedGeometry(bw, um.PreparedGeometry!);
+                    }
+                    else if (!isColliderGeom)
                     {
                         var mfName = !string.IsNullOrEmpty(um.MeshSourceFileName)
                             ? um.MeshSourceFileName
@@ -1103,8 +1115,20 @@ namespace AssetStudio.Indexing
                 var localMin = ReadVec3(br);
                 var localMax = ReadVec3(br);
 
-                if (kind > 2) throw new InvalidDataException($"Invalid scene geometry kind {kind}.");
-                if (kind != 1)
+                if (kind > 3) throw new InvalidDataException($"Invalid scene geometry kind {kind}.");
+                if (kind == 3)
+                {
+                    uniqueMeshes.Add(new CachedScene3DUniqueMeshEntry
+                    {
+                        MeshIndex = u,
+                        IsColliderGeometry = false,
+                        Name = name,
+                        PreparedGeometry = ReadPreparedGeometry(br),
+                        LocalMin = localMin,
+                        LocalMax = localMax
+                    });
+                }
+                else if (kind != 1)
                 {
                     short sfIdx = br.ReadInt16();
                     string meshOrigin = assetOrigins[br.ReadInt32()];
@@ -1520,6 +1544,135 @@ namespace AssetStudio.Indexing
                 Environment = environment,
                 Lightmaps = lightmaps,
                 ReflectionProbes = reflectionProbes
+            };
+        }
+
+        private static void WritePreparedGeometry(
+            BinaryWriter bw,
+            Scene3DMeshGeometryPayload geometry)
+        {
+            bw.Write(geometry.InterleavedPosNormUv.Length);
+            for (int i = 0; i < geometry.InterleavedPosNormUv.Length; i++)
+            {
+                bw.Write(geometry.InterleavedPosNormUv[i]);
+            }
+
+            var uv1 = geometry.Uv1;
+            bw.Write(uv1?.Length ?? 0);
+            if (uv1 != null)
+            {
+                for (int i = 0; i < uv1.Length; i++)
+                {
+                    bw.Write(uv1[i]);
+                }
+            }
+
+            bw.Write(geometry.Indices.Length);
+            for (int i = 0; i < geometry.Indices.Length; i++)
+            {
+                bw.Write(geometry.Indices[i]);
+            }
+
+            var occluder = geometry.OccluderMesh;
+            bw.Write(occluder is { IsValid: true });
+            if (occluder is not { IsValid: true })
+            {
+                return;
+            }
+
+            bw.Write(occluder.Positions.Length);
+            for (int i = 0; i < occluder.Positions.Length; i++)
+            {
+                bw.Write(occluder.Positions[i]);
+            }
+
+            bw.Write(occluder.Indices.Length);
+            for (int i = 0; i < occluder.Indices.Length; i++)
+            {
+                bw.Write(occluder.Indices[i]);
+            }
+        }
+
+        private static Scene3DMeshGeometryPayload ReadPreparedGeometry(BinaryReader br)
+        {
+            int vertexValueCount = br.ReadInt32();
+            if (vertexValueCount < Scene3DMeshGeometryPayload.VertexFloatStride
+                || vertexValueCount > 100_000_000
+                || vertexValueCount % Scene3DMeshGeometryPayload.VertexFloatStride != 0)
+            {
+                throw new InvalidDataException("Invalid cached prepared geometry vertex data.");
+            }
+
+            var vertices = new float[vertexValueCount];
+            for (int i = 0; i < vertices.Length; i++)
+            {
+                vertices[i] = br.ReadSingle();
+            }
+
+            int uv1Count = br.ReadInt32();
+            if (uv1Count < 0 || uv1Count > 100_000_000 || (uv1Count != 0 && uv1Count % 2 != 0))
+            {
+                throw new InvalidDataException("Invalid cached prepared geometry UV data.");
+            }
+
+            float[]? uv1 = null;
+            if (uv1Count > 0)
+            {
+                uv1 = new float[uv1Count];
+                for (int i = 0; i < uv1.Length; i++)
+                {
+                    uv1[i] = br.ReadSingle();
+                }
+            }
+
+            int indexCount = br.ReadInt32();
+            if (indexCount < 3 || indexCount > 100_000_000 || indexCount % 3 != 0)
+            {
+                throw new InvalidDataException("Invalid cached prepared geometry index data.");
+            }
+
+            var indices = new int[indexCount];
+            for (int i = 0; i < indices.Length; i++)
+            {
+                indices[i] = br.ReadInt32();
+            }
+
+            Scene3DOccluderMesh? occluder = null;
+            if (br.ReadBoolean())
+            {
+                int positionCount = br.ReadInt32();
+                if (positionCount < 9 || positionCount > 100_000_000 || positionCount % 3 != 0)
+                {
+                    throw new InvalidDataException("Invalid cached occluder vertex data.");
+                }
+
+                var positions = new float[positionCount];
+                for (int i = 0; i < positions.Length; i++)
+                {
+                    positions[i] = br.ReadSingle();
+                }
+
+                int occluderIndexCount = br.ReadInt32();
+                if (occluderIndexCount < 3 || occluderIndexCount > 100_000_000 || occluderIndexCount % 3 != 0)
+                {
+                    throw new InvalidDataException("Invalid cached occluder index data.");
+                }
+
+                var occluderIndices = new int[occluderIndexCount];
+                for (int i = 0; i < occluderIndices.Length; i++)
+                {
+                    occluderIndices[i] = br.ReadInt32();
+                }
+
+                occluder = new Scene3DOccluderMesh(positions, occluderIndices);
+            }
+
+            return new Scene3DMeshGeometryPayload
+            {
+                InterleavedPosNormUv = vertices,
+                Uv1 = uv1,
+                Indices = indices,
+                OccluderMesh = occluder
             };
         }
 
