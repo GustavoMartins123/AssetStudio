@@ -10,7 +10,7 @@ using NumericsVector4 = System.Numerics.Vector4;
 namespace AssetStudio.Avalonia.Services.Pipelines;
 
 /// <summary>
-/// Declarative JSON-serializable profile describing a Custom SRP or HDRP render pipeline's
+/// Declarative JSON-serializable profile describing a custom render pipeline's
 /// pass priority, global uniform defaults/aliases, and default texture hints.
 /// </summary>
 public sealed class SrpPipelineProfile
@@ -62,45 +62,14 @@ public sealed class SrpPipelineProfile
         return JsonSerializer.Deserialize<SrpPipelineProfile>(json, JsonOptions)
             ?? throw new InvalidOperationException("Failed to deserialize SrpPipelineProfile JSON.");
     }
-
-    public static SrpPipelineProfile CreateHdrpDefault() => new()
-    {
-        Name = "HDRP (Best-Effort)",
-        RenderPipelineTag = "HDRenderPipeline",
-        ShaderNamePrefixes = ["HDRP/", "High Definition Render Pipeline/"],
-        PreferredLightModes = ["Forward", "ForwardOnly", "SRPDefaultUnlit", "TransparentBackface", "Always", "GBuffer"],
-        IgnoredLightModes = ["ShadowCaster", "DepthOnly", "DepthForwardOnly", "Meta", "MotionVectors", "SceneSelectionPass", "ScenePickingPass", "FullScreenDebug"],
-        VectorUniformDefaults = new Dictionary<string, float[]>(StringComparer.Ordinal)
-        {
-            ["_ExposureMultiplier"] = [1f, 1f, 1f, 1f],
-            ["_RTHandleScale"] = [1f, 1f, 1f, 1f],
-            ["_RTHandleScaleHistory"] = [1f, 1f, 1f, 1f],
-            ["_ColorPyramidUvScaleAndLimitPrevFrame"] = [1f, 1f, 1f, 1f],
-            ["_GlobalMipBias"] = [0f, 0f, 0f, 0f],
-            ["_DirectionalLightCount"] = [1f, 0f, 0f, 0f]
-        },
-        TextureHints = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["_ExposureTexture"] = "exposure",
-            ["_PrevExposureTexture"] = "exposure",
-            ["_CameraDepthTexture"] = "depth",
-            ["_ColorPyramidTexture"] = "opaque",
-            ["_NormalBufferTexture"] = "worldnormal",
-            ["_AmbientOcclusionTexture"] = "white"
-        }
-    };
 }
 
 /// <summary>
-/// Reflection-driven best-effort render pipeline provider for Custom SRPs and early HDRP shaders.
-/// Evaluates declarative <see cref="SrpPipelineProfile"/> rules, supplies camera-relative HDRP
-/// safety defaults (such as <c>_ExposureTexture = (1, 1)</c>), and gracefully resolves unknown
-/// uniforms and textures via <see cref="SoftUniformDefaults"/> so preview never crashes.
+/// Applies the configured pass and resource conventions of a custom scriptable render pipeline.
 /// </summary>
 internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
 {
     private readonly SrpPipelineProfile _profile;
-    private readonly SrpPipelineProfile _hdrpProfile = SrpPipelineProfile.CreateHdrpDefault();
     private readonly bool _isCatchAll;
 
     internal static CustomSrpFallbackProvider Default { get; } = new(new SrpPipelineProfile(), priority: 1000, isCatchAll: true);
@@ -112,11 +81,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         _isCatchAll = isCatchAll;
     }
 
-    public RenderPipelineKind Kind =>
-        string.Equals(_profile.RenderPipelineTag, "HDRenderPipeline", StringComparison.OrdinalIgnoreCase)
-            ? RenderPipelineKind.Hdrp
-            : RenderPipelineKind.CustomSrp;
-
+    public RenderPipelineKind Kind => RenderPipelineKind.CustomSrp;
     public string DisplayName => _profile.Name;
     public int Priority { get; }
     public bool AllowRelaxedKeywordMatching => true;
@@ -124,6 +89,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
 
     public bool CanHandle(ShaderPreviewReader reader, ShaderPreviewSubShader subShader)
     {
+        if (RenderPipelineDetector.Detect(subShader, reader.Name) == RenderPipelineKind.Hdrp) return false;
         if (!_isCatchAll)
         {
             bool tagMatch = !string.IsNullOrWhiteSpace(_profile.RenderPipelineTag) &&
@@ -154,14 +120,13 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
             return false;
         }
 
-        var activeProfile = GetEffectiveProfile(reader, allPasses);
-        if (activeProfile.IgnoredLightModes.Any(mode => pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase)))
+        if (_profile.IgnoredLightModes.Any(mode => pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }
 
         // Select the highest-priority preferred LightMode that exists among executable passes.
-        foreach (string preferred in activeProfile.PreferredLightModes)
+        foreach (string preferred in _profile.PreferredLightModes)
         {
             if (allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 &&
                 p.LightMode.Equals(preferred, StringComparison.OrdinalIgnoreCase)))
@@ -173,7 +138,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         // Fallback: accept the first non-ignored executable pass.
         var firstExecutable = allPasses.FirstOrDefault(p =>
             p.Type == PassType.Normal && p.HasDirect3D11 &&
-            !activeProfile.IgnoredLightModes.Any(mode => p.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase)));
+            !_profile.IgnoredLightModes.Any(mode => p.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase)));
         return ReferenceEquals(pass, firstExecutable);
     }
 
@@ -183,8 +148,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         Material? material,
         Dictionary<string, NumericsVector4> values)
     {
-        var activeProfile = SelectProfileForSubShader(reader, subShader);
-        foreach (var (name, raw) in activeProfile.VectorUniformDefaults)
+        foreach (var (name, raw) in _profile.VectorUniformDefaults)
         {
             values.TryAdd(name, ToVector4(raw));
         }
@@ -202,8 +166,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         IReadOnlyDictionary<string, NumericsVector4> values,
         IReadOnlyDictionary<string, UnityTexEnv> textureSlots)
     {
-        var activeProfile = SelectProfileForSubShader(reader, subShader);
-        foreach (string kw in activeProfile.DefaultKeywords)
+        foreach (string kw in _profile.DefaultKeywords)
         {
             enabledKeywords.Add(kw);
         }
@@ -218,11 +181,6 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         if (_profile.TextureHints.TryGetValue(name, out string? customHint))
         {
             return SoftUniformDefaults.CreateDefaultTexture(name, dimension, ambientLinear, reversedZ, customHint);
-        }
-
-        if (_hdrpProfile.TextureHints.TryGetValue(name, out string? hdrpHint))
-        {
-            return SoftUniformDefaults.CreateDefaultTexture(name, dimension, ambientLinear, reversedZ, hdrpHint);
         }
 
         if (dimension == ShaderPreviewTextureDimension.Texture2D &&
@@ -255,7 +213,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
 
         if (arraySize == 1)
         {
-            // HDRP ShaderVariablesGlobal & common Custom SRP camera-relative matrix names.
+            // Custom SRP camera matrices use the absolute world-space view.
             switch (targetName)
             {
                 case "_ViewMatrix":
@@ -359,23 +317,6 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         Dictionary<string, NumericsVector4> values,
         Dictionary<string, ShaderPreviewTexture> textures,
         int renderSize) => operations;
-
-    private SrpPipelineProfile SelectProfileForSubShader(ShaderPreviewReader reader, ShaderPreviewSubShader subShader) =>
-        _isCatchAll && RenderPipelineDetector.Detect(subShader, reader.Name) == RenderPipelineKind.Hdrp
-            ? _hdrpProfile
-            : _profile;
-
-    private SrpPipelineProfile GetEffectiveProfile(ShaderPreviewReader reader, IReadOnlyList<ShaderPreviewPassDefinition> allPasses)
-    {
-        if (!_isCatchAll)
-        {
-            return _profile;
-        }
-        bool isHdrp = ShaderConversionClassifier.IsHdrpShader(reader.Name) ||
-            allPasses.Any(p => p.LightMode.Equals("ForwardOnly", StringComparison.OrdinalIgnoreCase) ||
-                p.LightMode.Equals("DepthForwardOnly", StringComparison.OrdinalIgnoreCase));
-        return isHdrp ? _hdrpProfile : _profile;
-    }
 
     private static NumericsVector4 ToVector4(float[] values)
     {

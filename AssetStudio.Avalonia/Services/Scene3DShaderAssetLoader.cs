@@ -221,8 +221,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         ArgumentNullException.ThrowIfNull(cache);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (snapshot.Environment is { UsesUniversalPipeline: true } environment)
-            options = (options ?? Scene3DShaderPrepareOptions.Default).WithUniversalEnvironment(environment);
+        options = Scene3DShaderPrepareOptions.ForEnvironment(options, snapshot.Environment);
         if (item.TerrainDataId.Length != 0)
             options = (options ?? Scene3DShaderPrepareOptions.Default) with { TerrainMesh = snapshot.UniqueMeshes[item.MeshIndex] };
 
@@ -308,7 +307,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         var skyboxRef = environment.SkyboxMaterial;
-        var options = environment.UsesUniversalPipeline ? Scene3DShaderPrepareOptions.Default.WithUniversalEnvironment(environment) : null;
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, environment);
         if (_disposed || !skyboxRef.IsValid)
         {
             return null;

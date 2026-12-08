@@ -121,7 +121,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 22;
+        internal const int Scene3DLayoutCacheFormatVersion = 23;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -981,6 +981,7 @@ namespace AssetStudio.Indexing
                 {
                     bw.Write((byte)1);
                     bw.Write(env.HasRenderSettings);
+                    bw.Write(env.ActiveRenderPipeline ?? string.Empty);
                     bw.Write(env.DefaultRenderer);
                     WriteCameras(bw, env.Cameras);
                     WriteGroupSelectors(bw, env.GroupSelectors);
@@ -1416,6 +1417,7 @@ namespace AssetStudio.Indexing
             if (hasEnv != 0)
             {
                 bool hasRenderSettings = br.ReadBoolean();
+                string activePipeline = br.ReadString();
                 string defaultRenderer = br.ReadString();
                 var cameras = ReadCameras(br);
                 var groupSelectors = ReadGroupSelectors(br);
@@ -1465,6 +1467,7 @@ namespace AssetStudio.Indexing
                 environment = new Scene3DEnvironmentInfo
                 {
                     HasRenderSettings = hasRenderSettings,
+                    ActiveRenderPipeline = activePipeline.Length == 0 ? null : activePipeline,
                     DefaultRenderer = defaultRenderer,
                     Cameras = cameras,
                     GroupSelectors = groupSelectors,

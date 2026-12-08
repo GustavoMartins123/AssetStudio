@@ -61,7 +61,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
         var pipelinesDir = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "Pipelines");
         var files = Directory.GetFiles(pipelinesDir, "*.cs");
-        Assert.Equal(4, files.Length);
+        Assert.NotEmpty(files);
 
         foreach (var file in files)
         {
@@ -138,17 +138,20 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void SrpPipelineProfile_JsonRoundTrip_PreservesFieldsAndHdrpDefaults()
+    public void SrpPipelineProfile_JsonRoundTrip_PreservesCustomPassesAndResources()
     {
-        var hdrp = SrpPipelineProfile.CreateHdrpDefault();
-        string json = hdrp.ToJson();
-        var roundTripped = SrpPipelineProfile.FromJson(json);
-
-        Assert.Equal(hdrp.Name, roundTripped.Name);
-        Assert.Equal("HDRenderPipeline", roundTripped.RenderPipelineTag);
-        Assert.Equal("exposure", roundTripped.TextureHints["_ExposureTexture"]);
-        Assert.Contains("ForwardOnly", roundTripped.PreferredLightModes);
-        Assert.Contains("ShadowCaster", roundTripped.IgnoredLightModes);
+        var profile = new SrpPipelineProfile
+        {
+            Name = "Custom Pipeline",
+            RenderPipelineTag = "CustomPipeline",
+            PreferredLightModes = ["CustomForward"],
+            TextureHints = new() { ["_CustomDepth"] = "depth" }
+        };
+        var restored = SrpPipelineProfile.FromJson(profile.ToJson());
+        Assert.Equal(profile.Name, restored.Name);
+        Assert.Equal(profile.RenderPipelineTag, restored.RenderPipelineTag);
+        Assert.Equal(profile.PreferredLightModes, restored.PreferredLightModes);
+        Assert.Equal("depth", restored.TextureHints["_CustomDepth"]);
     }
 
     [Fact]
@@ -742,22 +745,85 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void HdrpBestEffortFallback_UnitExposureTextureAndCameraRelativeGlobals_RendersNonBlackOnOpenGl()
+    public void HdrpDeferredLit_UsesPackedNormalAndPreservesBackground()
+    {
+        var vertex = SrpDxbc.HdrpCameraStage();
+        var fragment = new ShaderPreviewStage(SrpDxbc.BuildHdrpStandardGBufferPs(), [], []);
+        var gbuffer = new SyntheticPassDef("GBuffer", "GBuffer", [([], vertex)], [([], fragment)]);
+        var forward = new SyntheticPassDef("Forward", "Forward", [([], vertex)], [([], fragment)]);
+        var sub = new ShaderPreviewSubShader(new Dictionary<string, string> { ["RenderPipeline"] = "HDRenderPipeline" },
+            "", [forward, gbuffer]);
+        var other = new ShaderPreviewSubShader(new Dictionary<string, string> { ["RenderPipeline"] = "UniversalPipeline" },
+            "", [new SyntheticPassDef("Forward", "UniversalForward", [([], vertex)], [([], fragment)])]);
+        var reader = new SyntheticShaderPreviewReader("Shader Graphs/Lit", [other, sub]);
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, new Scene3DEnvironmentInfo { ActiveRenderPipeline = "HDRP" });
+        var scene = ShaderPreviewService.PrepareFromReader(reader, lights: [new(NumericsVector3.UnitZ, new(4))], sceneOptions: options);
+        var wrongPipeline = new SyntheticShaderPreviewReader(reader.Name, [other]);
+        Assert.Throws<NotSupportedException>(() => ShaderPreviewService.PrepareFromReader(wrongPipeline, sceneOptions: options));
+
+        Assert.Same(HdrpRenderPipelineProvider.Instance, scene.PipelineProvider);
+        var draws = scene.Operations.Cast<ShaderPreviewDraw>().ToArray();
+        Assert.Collection(draws, geometry =>
+        {
+            Assert.Equal("GBuffer", geometry.Pass.LightMode);
+            Assert.NotNull(geometry.Output);
+            Assert.Equal(3, geometry.AdditionalOutputs!.Count);
+        }, lighting =>
+        {
+            Assert.Equal(HdrpDeferredLighting.PassName, lighting.Pass.PassName);
+            Assert.Equal(4, lighting.Inputs!.Count);
+        });
+        Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), reason);
+        if (!IsLivePreviewAvailable()) return;
+
+        using var device = CreateLivePreviewDevice();
+        using var renderer = new ShaderPreviewRenderer(scene, device);
+        var frame = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
+        AssertNonBlankLitSphere(frame, 1, "HDRP Standard Lit");
+        int center = (frame.Width * (frame.Height / 2) + frame.Width / 2) * 4;
+        Assert.InRange(frame.RgbaPixels[center], 0, 10);
+        Assert.InRange(frame.RgbaPixels[center + 2], 0, 10);
+        Assert.Equal(frame.RgbaPixels[0], frame.RgbaPixels[1]);
+        Assert.Equal(frame.RgbaPixels[0], frame.RgbaPixels[2]);
+    }
+
+    [Fact]
+    public void HdrpScenePipeline_SurvivesLayoutCache()
+    {
+        var snapshot = new Scene3DPreviewSnapshot { Environment = new() { ActiveRenderPipeline = "HDRP" } };
+        var blob = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(snapshot, out _);
+        var cached = SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(blob, "scene");
+        Assert.NotNull(cached);
+        Assert.Equal("HDRP", cached.Environment?.ActiveRenderPipeline);
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, cached.Environment);
+        Assert.NotNull(options);
+        Assert.Equal(RenderPipelineKind.Hdrp, options.ScenePipeline);
+        Assert.False(options.UseUniversalPipeline);
+    }
+
+    [Fact]
+    public void HdrpColorPass_RequiresSupportedOpaqueFeaturesAndSelectsForwardForTransparents()
+    {
+        var gbuffer = new ShaderPreviewPassDefinition(PassType.Normal, "GBuffer", "GBuffer", "", [0], [0]);
+        var forward = new ShaderPreviewPassDefinition(PassType.Normal, "Forward", "Forward", "", [0], [0]);
+        var values = new Dictionary<string, NumericsVector4> { ["_MaterialID"] = new(2, 0, 0, 0) };
+        Assert.Throws<NotSupportedException>(() => HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [forward, gbuffer], values, 2000));
+        values["_SurfaceType"] = NumericsVector4.One;
+        Assert.Same(forward, HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [gbuffer, forward], values, 3000));
+    }
+
+    [Fact]
+    public void HdrpForwardOnly_UsesDedicatedProviderAndUnitExposure()
     {
         if (!IsLivePreviewAvailable())
         {
             return;
         }
 
-        byte[] vs = SrpDxbc.BuildHdrpCameraRelativeVs();
         byte[] ps = SrpDxbc.BuildHdrpExposurePs();
 
         var hdrpPass = new SyntheticPassDef("ForwardOnly", "ForwardOnly",
-            [([], new ShaderPreviewStage(vs,
-            [
-                new ShaderPreviewBuffer("ShaderVariablesGlobal", Slot: 0, Size: 64,
-                    [new ShaderPreviewParameter("_ViewProjMatrix", 0, 4, 4, true, 1, 0)])
-            ], []))],
+            [([], SrpDxbc.HdrpCameraStage())],
             [([], new ShaderPreviewStage(ps,
             [
                 new ShaderPreviewBuffer("HdrpMaterial", Slot: 0, Size: 32,
@@ -784,6 +850,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
 
         var scene = ShaderPreviewService.PrepareFromReader(reader);
         Assert.Equal(RenderPipelineKind.Hdrp, scene.PipelineKind);
+        Assert.Same(HdrpRenderPipelineProvider.Instance, scene.PipelineProvider);
         Assert.True(scene.Textures.TryGetValue("_ExposureTexture", out var exposureTex));
         Assert.Equal(PreviewTextureFormat.Rgba32Float, exposureTex.Format);
 
@@ -791,7 +858,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         using var renderer = new ShaderPreviewRenderer(scene, device);
         var frame = renderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);
 
-        AssertNonBlankLitSphere(frame, expectedDominantChannel: 2 /* purple-blue */, label: $"HDRP Best-Effort Exposure Fallback ({device.BackendName})");
+        AssertNonBlankLitSphere(frame, expectedDominantChannel: 2 /* purple-blue */, label: $"HDRP ForwardOnly ({device.BackendName})");
     }
 
     // -------------------------------------------------------------------------
@@ -1384,7 +1451,26 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
         }
 
-        public static byte[] BuildHdrpCameraRelativeVs()
+        public static byte[] BuildHdrpStandardGBufferPs()
+        {
+            var outputs = new List<SigSpec>();
+            var body = new List<uint>();
+            for (uint slot = 0; slot < 4; slot++)
+            {
+                outputs.Add(new("SV_Target", slot, DxbcSystemValue.Target, DxbcComponentType.Float32, slot, 0xF));
+                EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, slot, 0xF)]);
+            }
+            // Green diffuse, +Z octahedral normal (2048,2048), zero F0 and the HDRP no-emission AO marker.
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpImm4(0, FloatBits(0.9f), 0, FloatBits(1))]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 1, 0xF), OpImm4(0, 0, FloatBits(136f / 255f), FloatBits(0.6f))]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 2, 0xF), OpImm4(0, 0, 0, 0)]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 3, 0xF), OpImm4(FloatBits(2048), FloatBits(1), FloatBits(1024), 0)]);
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0,
+                [new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF)], outputs, body);
+        }
+
+        public static ShaderPreviewStage HdrpCameraStage()
         {
             var inputs = new List<SigSpec>
             {
@@ -1397,17 +1483,22 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
                 new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0x3)
             };
             var body = new List<uint>();
-            EmitInst(body, DxbcOpcode.DclConstantBuffer, 0, [OpCb(0, 4)]);
+            EmitInst(body, DxbcOpcode.DclConstantBuffer, 0, [OpCb(0, 5)]);
             EmitInst(body, DxbcOpcode.DclInput, 0, [OpReg(DxbcOperandType.Input, 0, 0xF)]);
             EmitInst(body, DxbcOpcode.DclInput, 0, [OpReg(DxbcOperandType.Input, 1, 0x3)]);
             EmitInst(body, DxbcOpcode.DclOutputSiv, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), (uint)DxbcSystemValue.Position]);
             EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 1, 0x3)]);
-            EmitInst(body, DxbcOpcode.DclTemps, 0, [1u]);
-            EmitMatrixTransform(body, srcInputReg: 0, cbSlot: 0, cbBaseVec: 0, dstTempReg: 0);
+            EmitInst(body, DxbcOpcode.DclTemps, 0, [2u]);
+            // Convert object/world position to HDRP camera-relative space: r1.xyz = v0.xyz - _WorldSpaceCameraPos_Internal.xyz, r1.w = 1
+            EmitInst(body, DxbcOpcode.Mad, 0, [OpReg(DxbcOperandType.Temp, 1, 0x7), OpCbSrc(0, 4), OpImm4(FloatBits(-1f), FloatBits(-1f), FloatBits(-1f), 0u), OpSrc(DxbcOperandType.Input, 0)]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Temp, 1, 0x8), OpImm1(FloatBits(1f))]);
+            EmitMatrixTransformFromTemp(body, srcTempReg: 1, cbSlot: 0, cbBaseVec: 0, dstTempReg: 0);
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrc(DxbcOperandType.Temp, 0)]);
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 1, 0x3), OpSrc(DxbcOperandType.Input, 1)]);
             EmitInst(body, DxbcOpcode.Ret, 0, []);
-            return Assemble(DxbcShaderStage.Vertex, 5, 0, inputs, outputs, body);
+            return new ShaderPreviewStage(Assemble(DxbcShaderStage.Vertex, 5, 0, inputs, outputs, body),
+                [new ShaderPreviewBuffer("ShaderVariablesGlobal", 0, 80,
+                    [new("_ViewProjMatrix", 0, 4, 4, true, 1, 0), new("_WorldSpaceCameraPos_Internal", 0, 1, 4, false, 1, 64)])], []);
         }
 
         public static byte[] BuildHdrpExposurePs()

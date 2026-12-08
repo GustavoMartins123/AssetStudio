@@ -223,6 +223,7 @@ internal sealed class RenderPipelineRegistry
     private readonly IReadOnlyList<IRenderPipelineProvider> _providers;
 
     internal static RenderPipelineRegistry Default { get; } = new([
+        HdrpRenderPipelineProvider.Instance,
         BuiltInRenderPipelineProvider.Instance,
         UrpRenderPipelineProvider.Instance,
         CustomSrpFallbackProvider.Default
@@ -239,6 +240,7 @@ internal sealed class RenderPipelineRegistry
         ArgumentNullException.ThrowIfNull(profile);
         var custom = new CustomSrpFallbackProvider(profile, priority: 50);
         return new RenderPipelineRegistry([
+            HdrpRenderPipelineProvider.Instance,
             custom,
             BuiltInRenderPipelineProvider.Instance,
             UrpRenderPipelineProvider.Instance,

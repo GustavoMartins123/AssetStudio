@@ -14,7 +14,7 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCameraVolumeStack? Volumes,
     Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors, string? ShaderError = null,
-    string DefaultRenderer = "");
+    string DefaultRenderer = "", string? ActiveRenderPipeline = null);
 
 /// <summary>Reads native scene viewpoints and resolves their URP settings while the scene files are available.</summary>
 internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token) : IDisposable
@@ -70,11 +70,11 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         var rendererNames = new Dictionary<int, string>();
         if (settings != null && PlayerRenderPipelineSettings.ReadActivePipeline(settings, typeTrees) is { } pipeline)
         {
-            if (pipeline.IsNull) return new(cameras, null, [], []);
+            if (pipeline.IsNull) return new(cameras, null, [], [], ActiveRenderPipeline: "Built-in");
             pipelineAsset = Resolve(settings, pipeline);
             var pipelineScript = Script(pipelineAsset);
             if (pipelineScript is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
-                return new(cameras, null, [], []);
+                return new(cameras, null, [], [], ActiveRenderPipeline: PlayerRenderPipelineSettings.PipelineName(pipelineScript));
             (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, Fields(pipelineAsset, pipelineScript));
         }
         string RendererAt(int index)
@@ -127,7 +127,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
             ApplyLightGroups(grouped, files);
             for (int i = 0; i < grouped.Count; i++) sceneLights[i] = grouped[i];
         }
-        return new(cameras, stack, selectors.ToArray(), vectors, DefaultRenderer: defaultRenderer);
+        return new(cameras, stack, selectors.ToArray(), vectors, DefaultRenderer: defaultRenderer, ActiveRenderPipeline: "URP");
     }
 
     private List<CameraSource> ReadCameras(SerializedFile[] files)

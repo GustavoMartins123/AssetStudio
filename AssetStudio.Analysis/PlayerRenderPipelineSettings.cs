@@ -9,11 +9,12 @@ internal static class PlayerRenderPipelineSettings
 {
     internal const string UniversalNamespace = "UnityEngine.Rendering.Universal";
     internal const string Renderer2D = "2D Renderer";
+    internal const string HighDefinition = "HDRP";
 
     internal static string PipelineName(MonoScript script) => (script.m_Namespace, script.m_ClassName) switch
     {
         (UniversalNamespace, "UniversalRenderPipelineAsset") => "URP",
-        ("UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline", "HDRenderPipelineAsset") => "HDRP",
+        ("UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline", "HDRenderPipelineAsset") => HighDefinition,
         ("UnityEngine.Rendering.LWRP", "LightweightRenderPipelineAsset") => "LWRP",
         _ => $"Custom SRP ({script.m_ClassName})"
     };

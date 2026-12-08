@@ -29,15 +29,25 @@ public sealed record Scene3DShaderPrepareOptions(
     int FogMode = 0)
 {
     public static Scene3DShaderPrepareOptions Default { get; } = new();
-    public bool UseUniversalPipeline { get; init; }
+    internal RenderPipelineKind? ScenePipeline { get; init; }
+    public bool UseUniversalPipeline
+    {
+        get => ScenePipeline == RenderPipelineKind.Urp;
+        init => ScenePipeline = value ? RenderPipelineKind.Urp : null;
+    }
     internal bool? Use2DRenderer { get; init; }
     internal IReadOnlyDictionary<string, NumericsVector4>? ShaderVectors { get; init; }
     internal Scene3DUniqueMesh? TerrainMesh { get; init; }
     internal Scene3DTerrainLayerBindings? TerrainLayers { get; init; }
 
-    internal Scene3DShaderPrepareOptions WithUniversalEnvironment(Scene3DEnvironmentInfo environment) =>
-        this with { UseUniversalPipeline = true, ShaderVectors = environment.ShaderVectors,
-            Use2DRenderer = Use2DRenderer ?? (environment.DefaultRenderer == PlayerRenderPipelineSettings.Renderer2D) };
+    internal static Scene3DShaderPrepareOptions? ForEnvironment(Scene3DShaderPrepareOptions? options, Scene3DEnvironmentInfo? environment)
+    {
+        if (environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+            return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Hdrp };
+        if (environment?.UsesUniversalPipeline != true) return options;
+        return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Urp, ShaderVectors = environment.ShaderVectors,
+            Use2DRenderer = options?.Use2DRenderer ?? (environment.DefaultRenderer == PlayerRenderPipelineSettings.Renderer2D) };
+    }
 }
 
 internal abstract record ShaderPreviewOperation;
@@ -398,7 +408,13 @@ internal static partial class ShaderPreviewService
         var registry = pipelineRegistry ?? RenderPipelineRegistry.Default;
         IRenderPipelineProvider pipelineProvider;
         ShaderPreviewSubShader subShader;
-        if (sceneOptions?.UseUniversalPipeline == true)
+        if (sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp)
+        {
+            pipelineProvider = HdrpRenderPipelineProvider.Instance;
+            subShader = HdrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader)
+                ?? throw new NotSupportedException($"'{reader.Name}' has no executable High Definition Render Pipeline SubShader.");
+        }
+        else if (sceneOptions?.UseUniversalPipeline == true)
         {
             pipelineProvider = UrpRenderPipelineProvider.Instance;
             subShader = UrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader)
@@ -417,8 +433,7 @@ internal static partial class ShaderPreviewService
         {
             pipelineProvider = registry.Resolve(reader, shadowFilter, out subShader);
         }
-        var detectedPipelineKind = sceneOptions?.UseUniversalPipeline == true
-            ? RenderPipelineKind.Urp : RenderPipelineDetector.Detect(subShader, reader.Name);
+        var detectedPipelineKind = sceneOptions?.ScenePipeline ?? RenderPipelineDetector.Detect(subShader, reader.Name);
         bool isBuiltInPipeline = pipelineProvider.Kind == RenderPipelineKind.BuiltIn;
         bool linearColorSpace = forceLinearSkybox || detectedPipelineKind != RenderPipelineKind.BuiltIn;
         if (linearColorSpace)
@@ -480,8 +495,9 @@ internal static partial class ShaderPreviewService
                 : item.Pass))
             .ToArray();
         var allPassDefinitions = passes.Select(item => item.Pass).ToArray();
-        string? hdrpColorMode = pipelineProvider.Kind == RenderPipelineKind.Hdrp
-            ? HdrpRenderPipelineProvider.SelectColorMode(reader, subShader, values) : null;
+        int renderQueue = ResolveRenderQueue(material, subShader);
+        var hdrpColorPass = pipelineProvider.Kind == RenderPipelineKind.Hdrp
+            ? HdrpRenderPipelineProvider.SelectColorPass(reader.Name, allPassDefinitions, values, renderQueue) : null;
         bool rendering2D = sceneOptions is { UseUniversalPipeline: true, Use2DRenderer: true }
             && geometry != ShaderPreviewGeometry.Skybox;
         var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(allPassDefinitions
@@ -551,9 +567,10 @@ internal static partial class ShaderPreviewService
                 operations.Add(new ShaderPreviewGrab(definition.Name, definition.CaptureOnce));
                 continue;
             }
-            bool isColorPass = rendering2D ? ReferenceEquals(definition, renderer2DPass) : WithReaderLock(owner, () =>
+            bool isColorPass = hdrpColorPass != null ? ReferenceEquals(definition, hdrpColorPass)
+                : rendering2D ? ReferenceEquals(definition, renderer2DPass) : WithReaderLock(owner, () =>
                 pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count));
-            if (!isColorPass || (hdrpColorMode != null && !HdrpRenderPipelineProvider.IsMode(definition, hdrpColorMode))
+            if (!isColorPass
                 || IsShaderPassDisabled(material, definition.Name)
                 || IsShaderPassDisabled(material, definition.LightMode))
             {
@@ -565,13 +582,13 @@ internal static partial class ShaderPreviewService
                 IReadOnlySet<string> basePassKeywords = serialized && isBuiltInPipeline
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
-                var pass = hdrpColorMode != null
+                var pass = hdrpColorPass != null
                     ? WithReaderLock(owner, () => HdrpRenderPipelineProvider.PrepareColorPass(
                         owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate))
                     : PrepareColorPassWithFallback(
-                    owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
-                    forceLinearSkybox ? null : sceneOptions,
-                    forceLinearSkybox ? null : effectivePassPredicate);
+                        owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
+                        forceLinearSkybox ? null : sceneOptions,
+                        forceLinearSkybox ? null : effectivePassPredicate);
                 if (additive)
                 {
                     for (int i = 1; i < lights.Count; i++)
@@ -919,7 +936,7 @@ internal static partial class ShaderPreviewService
         if (sceneOptions != null && !forceLinearSkybox
             && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles)
         {
-            if (!IsShaderPassDisabled(material, "ShadowCaster"))
+            if (pipelineProvider.Kind != RenderPipelineKind.Hdrp && !IsShaderPassDisabled(material, "ShadowCaster"))
             {
                 shadowCasterDraw = TryPrepareShadowCasterDraw(passes, pipelineProvider, enabled, values, lights[0], effectivePassPredicate, cancellationToken);
             }
@@ -965,7 +982,7 @@ internal static partial class ShaderPreviewService
             StereoLayout = cameraTextures.Contains(ImageEffectPreview.MainTexture) ? cameraPreview?.StereoLayout : null,
             TerrainMesh = terrainMesh, SampleFontName = sampleFontName,
             UniversalPipeline = detectedPipelineKind == RenderPipelineKind.Urp,
-            RenderQueue = ResolveRenderQueue(material, subShader),
+            RenderQueue = renderQueue,
             PipelineKind = detectedPipelineKind, PipelineProvider = pipelineProvider,
             StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
             LinearColorSpace = linearColorSpace,
@@ -1833,6 +1850,8 @@ internal static partial class ShaderPreviewService
             {
                 return pipelineDefault;
             }
+            if (pipelineProvider?.Kind == RenderPipelineKind.Hdrp)
+                throw new NotSupportedException($"Unknown HDRP texture default '{declared}' for '{name}'.");
             // Unity's official ShaderLab fallback for unrecognized default texture names:
             // neutral gray (0.5, 0.5, 0.5, 1) for 2D/3D/2DArray and neutral black for Cube.
             value = cube ? [0, 0, 0, 255] : [128, 128, 128, 255];

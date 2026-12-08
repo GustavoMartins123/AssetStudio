@@ -1405,7 +1405,8 @@ public static class Scene3DSceneBuilder
         }
 
         var cameraData = UrpCameraColorReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken);
-        if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.ShaderError == null)
+        if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.ShaderError == null
+            && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
         {
             return;
         }
@@ -1443,6 +1444,7 @@ public static class Scene3DSceneBuilder
         environment = new Scene3DEnvironmentInfo
         {
             Cameras = cameraData.Cameras,
+            ActiveRenderPipeline = cameraData.ActiveRenderPipeline,
             DefaultRenderer = cameraData.DefaultRenderer,
             CameraVolumes = cameraData.Volumes,
             OriginalShaderError = cameraData.ShaderError,

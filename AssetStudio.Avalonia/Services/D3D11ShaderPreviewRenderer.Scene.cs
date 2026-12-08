@@ -2444,7 +2444,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             continue;
                         }
 
-                        if (d.CastShadows != 0 && (!mat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
+                        if (mat.Scene.PipelineKind != RenderPipelineKind.Hdrp
+                            && d.CastShadows != 0 && (!mat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                         {
                             _shadowCastersScratch.Add(d);
                         }
@@ -2504,9 +2505,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     skyRendered = DrawRealSkybox(_target, frameCtx, token);
                 }
-                if (!skyRendered)
+                if (!skyRendered && sceneLighting?.Environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
                 {
                     DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true);
+                }
+                else if (!skyRendered)
+                {
+                    _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
                 }
 
                 if (anyOpaqueSamplesCamera)
@@ -3128,20 +3133,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.ClearBindings();
                 _device.ClearDepth(_depthTexture, 0f, clearStencil: true);
 
-                bool drawSkyBackdrop = anyTransparentSamplesCamera || anyOpaqueSamplesCamera;
+                bool drawSkyBackdrop = (anyTransparentSamplesCamera || anyOpaqueSamplesCamera)
+                    && sceneLighting?.Environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition;
                 if (drawSkyBackdrop)
                 {
                     DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, _linearTargets);
-                    if (anyOpaqueSamplesCamera)
-                    {
-                        _device.ClearBindings();
-                        _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-                        _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
-                    }
                 }
                 else
                 {
                     _device.ClearColor(_target, new NumericsVector4(0.20f, 0.22f, 0.26f, 0f));
+                }
+                if (anyOpaqueSamplesCamera)
+                {
+                    _device.ClearBindings();
+                    _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+                    _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
                 }
 
                 var rendered = new HashSet<int>(_visibleScratch.Count);
@@ -5906,15 +5912,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DrawDeferredOpaques(SceneFrameContext frame, HashSet<int> rendered, CancellationToken token)
         {
-            DrawGroup(_opaqueDeferredScratch, false);
-            DrawGroup(_hdrpDeferredScratch, true);
-
-            void DrawGroup(List<Scene3DShaderDraw> items, bool hdrp)
+            if (_opaqueDeferredScratch.Count > 0)
             {
-                if (items.Count == 0) return;
-                if (items.Count > 1) items.Sort(_opaqueSortComparison);
-                DrawDeferredGBufferList(items, frame, rendered, token);
-                ExecuteSceneDeferredResolvePass(_target, frame, hdrp);
+                DrawDeferredGBufferList(_opaqueDeferredScratch, frame, rendered, token);
+                ResolveUrpGBuffer(frame);
+            }
+            if (_hdrpDeferredScratch.Count > 0)
+            {
+                DrawDeferredGBufferList(_hdrpDeferredScratch, frame, rendered, token);
+                ResolveHdrpGBuffer(frame);
             }
         }
 
@@ -5924,11 +5930,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             HashSet<int> rendered,
             CancellationToken token)
         {
+            if (deferredOpaques.Count > 1) deferredOpaques.Sort(_opaqueSortComparison);
             EnsureGBufferTargets(frameCtx.Width, frameCtx.Height);
             _device.ClearBindings();
             _device.ClearColor(_gbuffer0, NumericsVector4.Zero);
             _device.ClearColor(_gbuffer1, NumericsVector4.Zero);
-            // Clear RT2 normal target to (-2, -2, -2, -2) sentinel so ExecuteSceneDeferredResolvePass discards untouched pixels.
+            // Both lighting passes discard untouched pixels marked in the floating-point RT2.
             _device.ClearColor(_gbuffer2, new NumericsVector4(-2f, -2f, -2f, -2f));
             _device.ClearColor(_gbuffer3, NumericsVector4.Zero);
 
@@ -5991,52 +5998,55 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private void ExecuteSceneDeferredResolvePass(GpuTextureHandle colorTarget, SceneFrameContext frameCtx, bool hdrp)
+        private void ResolveUrpGBuffer(SceneFrameContext frame)
+        {
+            EnsureSceneDeferredResolveResources();
+            ReadOnlySpan<NumericsVector4> cb =
+                [new(frame.MainLightDirLH, 0), new(frame.MainLightColorLinear, 1), new(frame.AmbientEquatorLinear, 1)];
+            _device.UpdateBuffer<NumericsVector4>(_gbufferResolveCb, cb);
+            DrawDeferredResolve(frame, _gbufferResolvePipeline, _gbufferResolveCb,
+                [_gbuffer0, _gbuffer2, _gbuffer3], _gbufferResolveSampler);
+        }
+
+        private void ResolveHdrpGBuffer(SceneFrameContext frame)
+        {
+            var lightColor = frame.MainLightColorLinear;
+            if (frame.SceneLighting is { UseSceneLights: true } lighting)
+            {
+                lightColor = lighting.MainLightInfo is { Kind: LightType.Directional, IsRealtimeContributor: true } sun
+                    ? SrgbVectorToLinear(sun.EffectiveColorRgb) * sun.Intensity : NumericsVector3.Zero;
+            }
+            Span<NumericsVector4> cb = stackalloc NumericsVector4[HdrpDeferredLighting.ConstantVectorCount];
+            cb[0] = new(frame.MainLightDirLH, 0);
+            cb[1] = new(lightColor, 1);
+            HdrpDeferredLighting.WriteCamera(cb, frame.View, frame.RenderProjection, frame.Width, frame.Height);
+            if (!_hdrpResolvePipeline.IsValid)
+                _hdrpResolvePipeline = CreateDeferredResolvePipeline(HdrpDeferredLighting.Fragment);
+            if (!_hdrpResolveCb.IsValid)
+                _hdrpResolveCb = _device.CreateBuffer<NumericsVector4>(cb, PreviewBufferKind.Constant, mutable: true);
+            else
+                _device.UpdateBuffer<NumericsVector4>(_hdrpResolveCb, cb);
+            DrawDeferredResolve(frame, _hdrpResolvePipeline, _hdrpResolveCb, [_gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3]);
+        }
+
+        private void DrawDeferredResolve(SceneFrameContext frame, GpuGraphicsPipelineHandle pipeline, GpuBufferHandle constants,
+            ReadOnlySpan<GpuTextureHandle> inputs, GpuSamplerHandle sampler = default)
         {
             _device.ClearBindings();
-            Span<NumericsVector4> cb = stackalloc NumericsVector4[HdrpDeferredLighting.ConstantVectorCount];
-            cb[0] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
-            cb[1] = new NumericsVector4(frameCtx.MainLightColorLinear, 1f);
-            if (hdrp)
-            {
-                HdrpDeferredLighting.WriteCamera(cb, frameCtx.View, frameCtx.RenderProjection, frameCtx.Width, frameCtx.Height);
-                if (!_hdrpResolvePipeline.IsValid)
-                    _hdrpResolvePipeline = CreateDeferredResolvePipeline(HdrpDeferredLighting.Fragment);
-                if (!_hdrpResolveCb.IsValid)
-                    _hdrpResolveCb = _device.CreateBuffer<NumericsVector4>(cb, PreviewBufferKind.Constant, mutable: true);
-                else
-                    _device.UpdateBuffer<NumericsVector4>(_hdrpResolveCb, cb);
-            }
-            else
-            {
-                EnsureSceneDeferredResolveResources();
-                cb[2] = new NumericsVector4(frameCtx.AmbientEquatorLinear, 1f);
-                _device.UpdateBuffer<NumericsVector4>(_gbufferResolveCb, cb[..3]);
-            }
-
             _device.SetRenderPass(new PreviewRenderPassDesc(
-                ColorTarget: colorTarget,
+                ColorTarget: _target,
                 DepthTarget: default,
-                Pipeline: hdrp ? _hdrpResolvePipeline : _gbufferResolvePipeline,
+                Pipeline: pipeline,
                 ViewportX: 0,
                 ViewportY: 0,
-                ViewportWidth: frameCtx.Width,
-                ViewportHeight: frameCtx.Height));
+                ViewportWidth: frame.Width,
+                ViewportHeight: frame.Height));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
-            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, hdrp ? _hdrpResolveCb : _gbufferResolveCb);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _gbuffer0);
-            if (hdrp)
-            {
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _gbuffer1);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _gbuffer2);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, _gbuffer3);
-            }
-            else
-            {
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _gbuffer2);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _gbuffer3);
-                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _gbufferResolveSampler);
-            }
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, constants);
+            for (int slot = 0; slot < inputs.Length; slot++)
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, slot, inputs[slot]);
+            if (sampler.IsValid)
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
         }
