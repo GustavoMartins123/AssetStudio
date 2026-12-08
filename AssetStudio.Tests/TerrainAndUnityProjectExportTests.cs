@@ -1461,12 +1461,11 @@ namespace AssetStudio.Tests
             bw.Write(64); // m_AlphamapResolution
             bw.Write(64); // m_BaseMapResolution
 
-            // Empty DetailDatabase
+            // Empty DetailDatabase (Unity 2020.2+ removed m_RandomRotations)
             bw.Write(0); // m_Patches
             bw.Write(0); // m_DetailPrototypes
             bw.Write(0); // m_PatchCount
             bw.Write(0); // m_PatchSamples
-            bw.Write(0); // m_RandomRotations
             bw.Write(0.7f); bw.Write(0.7f); bw.Write(0.7f); bw.Write(1f); // WavingGrassTint
             bw.Write(0.5f); bw.Write(0.5f); bw.Write(0.5f); // Strength/Amount/Speed
             bw.Write(0); // m_TreeInstances
@@ -1659,7 +1658,6 @@ namespace AssetStudio.Tests
             Add(2, "vector", "m_DetailPrototypes"); Add(3, "Array", "Array"); Add(4, "int", "size"); Add(4, "int", "data");
             Add(2, "int", "m_PatchCount");
             Add(2, "int", "m_PatchSamples");
-            Add(2, "vector", "m_RandomRotations"); Add(3, "Array", "Array"); Add(4, "int", "size"); Add(4, "Vector3f", "data"); Add(5, "float", "x"); Add(5, "float", "y"); Add(5, "float", "z");
             Add(2, "ColorRGBA", "WavingGrassTint"); Add(3, "float", "r"); Add(3, "float", "g"); Add(3, "float", "b"); Add(3, "float", "a");
             Add(2, "float", "m_WavingGrassStrength");
             Add(2, "float", "m_WavingGrassAmount");

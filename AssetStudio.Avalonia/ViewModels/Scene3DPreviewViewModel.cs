@@ -1207,6 +1207,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             .Select(l => new SceneLayerFilterItem(l.Layer, l.Name, l.ItemCount, () => FiltersChanged?.Invoke()))
             .ToList();
         LayerFilters.ReplaceAll(layerItems);
+        if (snapshot.Items.Count > 0 && !ShowInactiveObjects && snapshot.Items.All(static it => !it.IsActive))
+        {
+            ShowInactiveObjects = true;
+        }
         IsLoading = false;
         LoadingStatusText = string.Empty;
         IsSceneModeActive = true;

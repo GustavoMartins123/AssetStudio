@@ -121,7 +121,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 20;
+        internal const int Scene3DLayoutCacheFormatVersion = 22;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -141,17 +141,33 @@ namespace AssetStudio.Indexing
         public static string BuildSceneCacheKey(LazySceneDescriptor descriptor)
         {
             ArgumentNullException.ThrowIfNull(descriptor);
+            string baseKey;
             if (!string.IsNullOrWhiteSpace(descriptor.ScenePath))
             {
-                return $"path:{descriptor.ScenePath.Trim().Replace('\\', '/')}";
+                baseKey = $"path:{descriptor.ScenePath.Trim().Replace('\\', '/')}";
             }
-
-            if (!string.IsNullOrWhiteSpace(descriptor.SerializedFileName))
+            else if (!string.IsNullOrWhiteSpace(descriptor.SerializedFileName))
             {
-                return $"file:{descriptor.SerializedFileName.Trim()}";
+                baseKey = $"file:{descriptor.SerializedFileName.Trim()}";
+            }
+            else
+            {
+                baseKey = $"name:{descriptor.Name.Trim()}";
             }
 
-            return $"name:{descriptor.Name.Trim()}";
+            if (!string.IsNullOrWhiteSpace(descriptor.OriginalPath))
+            {
+                string normPath = descriptor.OriginalPath.Trim().Replace('\\', '/').ToLowerInvariant();
+                ulong hash = 14695981039346656037UL;
+                for (int i = 0; i < normPath.Length; i++)
+                {
+                    hash ^= normPath[i];
+                    hash *= 1099511628211UL;
+                }
+                return $"{baseKey}|orig:{hash:x16}";
+            }
+
+            return baseKey;
         }
 
         public bool SaveCachedSceneHierarchy(

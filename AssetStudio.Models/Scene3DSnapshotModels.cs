@@ -534,8 +534,8 @@ public sealed class Scene3DPreviewSnapshot
         if (!entireScene) return false;
         if (reportedRendererCount > 0)
         {
-            return reportedRendererCount == UnassignedMeshRendererCount
-                && UnassignedMeshRendererCount > 0;
+            int accounted = UnassignedMeshRendererCount + SkippedAuxiliaryRendererCount + SkippedLodRendererCount;
+            return accounted >= reportedRendererCount && accounted > 0;
         }
         if (reportedRendererCount == 0) return true;
         return UnassignedMeshRendererCount > 0 || Environment is { HasRenderSettings: true } or { Cameras.Length: > 0 };

@@ -1417,7 +1417,8 @@ public partial class MainWindow
                 && request.LiveEditedItemIndices != null
                 && request.LiveEditedItemIndices.Contains(item.Index);
 
-            if (isLiveEdited)
+            bool isSpriteFallback = !isShadowOnly && IsSpriteFallbackRenderItem(item);
+            if (isLiveEdited || isSpriteFallback)
             {
                 int liveKey = LiveOverrideFallbackMaterialKey(item.Index);
                 if (drawState.ReadyLiveOverrideMaterials.Contains(liveKey))
@@ -1900,7 +1901,21 @@ public partial class MainWindow
         CancellationToken prepToken)
     {
         var liveIndices = request.LiveEditedItemIndices;
-        if (liveIndices == null || liveIndices.Count == 0)
+        var items = request.Items;
+        bool hasAnyFallbackTarget = liveIndices != null && liveIndices.Count > 0;
+        if (!hasAnyFallbackTarget)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (IsSpriteFallbackRenderItem(items[i].Item))
+                {
+                    hasAnyFallbackTarget = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasAnyFallbackTarget)
         {
             if (_scene3DShaderDispatchedLiveOverrideVersions.Count > 0)
             {
@@ -1921,14 +1936,15 @@ public partial class MainWindow
         }
 
         List<(int LiveKey, Scene3DRenderItem Item, MaterialLivePreviewOverride? MaterialOverride)>? updates = null;
-        var activeKeys = new HashSet<int>(liveIndices.Count);
+        var activeKeys = new HashSet<int>(liveIndices?.Count ?? 16);
         var neededTextures = new HashSet<int>();
 
-        var items = request.Items;
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i].Item;
-            if (!liveIndices.Contains(item.Index))
+            bool isLiveItem = liveIndices != null && liveIndices.Contains(item.Index);
+            bool isSpriteItem = IsSpriteFallbackRenderItem(item);
+            if (!isLiveItem && !isSpriteItem)
             {
                 continue;
             }
@@ -1940,15 +1956,17 @@ public partial class MainWindow
             int liveKey = LiveOverrideFallbackMaterialKey(item.Index);
             activeKeys.Add(liveKey);
             var texSig = ComputeFallbackMaterialTextureSignature(item, _scene3DShaderFallbackTextureMeta);
-            int combinedVersion = HashCode.Combine(request.OverrideVersion, texSig);
+            int combinedVersion = HashCode.Combine(isLiveItem ? request.OverrideVersion : 0, texSig);
             if (_scene3DShaderDispatchedLiveOverrideVersions.TryGetValue(liveKey, out int prevVer) && prevVer == combinedVersion)
             {
                 continue;
             }
 
             _scene3DShaderDispatchedLiveOverrideVersions[liveKey] = combinedVersion;
-            var matOverride = ResolveLiveMaterialOverrideForItem(item, request.LiveMaterialOverride, request.SessionMaterialOverrides);
-            updates ??= new List<(int, Scene3DRenderItem, MaterialLivePreviewOverride?)>(liveIndices.Count);
+            var matOverride = isLiveItem
+                ? ResolveLiveMaterialOverrideForItem(item, request.LiveMaterialOverride, request.SessionMaterialOverrides)
+                : null;
+            updates ??= new List<(int, Scene3DRenderItem, MaterialLivePreviewOverride?)>(liveIndices?.Count ?? 16);
             updates.Add((liveKey, item, matOverride));
         }
 
@@ -2947,6 +2965,14 @@ public partial class MainWindow
         return updates;
     }
 
+    internal static bool IsSpriteFallbackRenderItem(Scene3DRenderItem item) =>
+        item != null
+        && item.MaterialPathId == 0
+        && string.IsNullOrEmpty(item.MaterialSourceFileName)
+        && string.Equals(item.MaterialName, "Sprite", StringComparison.Ordinal)
+        && item.IsUnlit
+        && item.IsDoubleSided;
+
     private bool TryGetScene3DShaderRealMaterialKey(
         Scene3DRenderItem item,
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
@@ -2960,6 +2986,11 @@ public partial class MainWindow
         isLightmapped = false;
         hasDirLightmap = false;
         hasShadowMask = false;
+        if (IsSpriteFallbackRenderItem(item))
+        {
+            return false;
+        }
+
         if (item.MaterialPathId == 0 && item.GameObjectPathId == 0)
         {
             return false;

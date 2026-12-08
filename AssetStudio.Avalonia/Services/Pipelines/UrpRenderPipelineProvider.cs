@@ -780,6 +780,28 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_MainLightShadowOffset1":
             case "_MainLightShadowOffset2":
             case "_MainLightShadowOffset3":
+            case "_MainLightShadowFadeParams":
+            case "_AdditionalShadowOffset0":
+            case "_AdditionalShadowOffset1":
+            case "_AdditionalShadowOffset2":
+            case "_AdditionalShadowOffset3":
+            case "_AdditionalShadowFadeParams":
+            case "_AdditionalLightsShadowOffset0":
+            case "_AdditionalLightsShadowOffset1":
+            case "_AdditionalLightsShadowFadeParams":
+                value = NumericsVector4.Zero;
+                return true;
+            case "_AdditionalShadowmapSize":
+            case "_AdditionalLightsShadowmapSize":
+                value = new NumericsVector4(1f / 1024f, 1f / 1024f, 1024f, 1024f);
+                return true;
+            case "_RenderingLayerMaxInt":
+                value = new NumericsVector4(255f, 0f, 0f, 0f);
+                return true;
+            case "_RenderingLayerRcpMaxInt":
+                value = new NumericsVector4(1f / 255f, 0f, 0f, 0f);
+                return true;
+            case "_AlphaToMaskAvailable":
                 value = NumericsVector4.Zero;
                 return true;
 

@@ -651,6 +651,9 @@ namespace AssetStudio
 
         private void SkipDetailDatabaseBinary(ObjectReader reader, int pptrBytes)
         {
+            bool is2020_2OrUp = IsVersionAtLeast(2020, 2);
+            bool is2022_2OrUp = IsVersionAtLeast(2022, 2);
+
             // m_Patches
             EnsureRemainingBytes(reader, 4);
             int patchCount = reader.ReadInt32();
@@ -661,9 +664,13 @@ namespace AssetStudio
 
             for (int i = 0; i < patchCount; i++)
             {
-                // AABB bounds (24 bytes) + layerIndices + numberOfObjects
-                EnsureRemainingBytes(reader, 24);
-                reader.Position += 24;
+                // Unity < 2020.2 serialized a 24-byte AABB bounds prefix before layerIndices & numberOfObjects.
+                // Unity 2020.2+ removed DetailPatch.bounds, leaving only layerIndices + numberOfObjects.
+                if (!is2020_2OrUp)
+                {
+                    EnsureRemainingBytes(reader, 24);
+                    reader.Position += 24;
+                }
 
                 EnsureRemainingBytes(reader, 4);
                 int layerIdxCount = reader.ReadInt32();
@@ -696,8 +703,18 @@ namespace AssetStudio
 
             if (detailProtoCount > 0)
             {
-                // DetailPrototype layout varies significantly across Unity versions when non-empty without TypeTree.
-                throw new InvalidDataException($"DetailDatabase contains {detailProtoCount} detail prototype(s) without TypeTree.");
+                if (is2022_2OrUp && !IsVersionAtLeast(6000, 0))
+                {
+                    // Unity 2022.2–2022.3 DetailPrototype is fixed-size (2 PPtrs + 92 bytes = 116 bytes for 12-byte PPtrs).
+                    long detailProtoBytes = (long)detailProtoCount * (2L * pptrBytes + 92L);
+                    EnsureRemainingBytes(reader, detailProtoBytes);
+                    reader.Position += detailProtoBytes;
+                }
+                else
+                {
+                    // DetailPrototype layout varies significantly across other Unity versions when non-empty without TypeTree.
+                    throw new InvalidDataException($"DetailDatabase contains {detailProtoCount} detail prototype(s) without TypeTree.");
+                }
             }
 
             // m_PatchCount (4) + m_PatchSamples (4)
@@ -705,19 +722,29 @@ namespace AssetStudio
             _ = reader.ReadInt32();
             _ = reader.ReadInt32();
 
-            // m_RandomRotations (vector<Vector3f>)
-            EnsureRemainingBytes(reader, 4);
-            int randRotCount = reader.ReadInt32();
-            if (randRotCount < 0 || randRotCount > 1_000_000)
+            // m_RandomRotations (vector<Vector3f>) existed on Unity < 2020.2 and was removed in Unity 2020.2+.
+            if (!is2020_2OrUp)
             {
-                throw new OverflowException($"Invalid DetailDatabase.m_RandomRotations count: {randRotCount}.");
+                EnsureRemainingBytes(reader, 4);
+                int randRotCount = reader.ReadInt32();
+                if (randRotCount < 0 || randRotCount > 1_000_000)
+                {
+                    throw new OverflowException($"Invalid DetailDatabase.m_RandomRotations count: {randRotCount}.");
+                }
+                EnsureRemainingBytes(reader, (long)randRotCount * 12L);
+                reader.Position += (long)randRotCount * 12L;
             }
-            EnsureRemainingBytes(reader, (long)randRotCount * 12L);
-            reader.Position += (long)randRotCount * 12L;
 
             // WavingGrassTint (16) + Strength (4) + Amount (4) + Speed (4) = 28 bytes
             EnsureRemainingBytes(reader, 28);
             reader.Position += 28;
+
+            // Unity 2022.2+: m_DetailScatterMode (int32) is serialized right after WavingGrass and before m_TreeInstances.
+            if (is2022_2OrUp)
+            {
+                EnsureRemainingBytes(reader, 4);
+                _ = reader.ReadInt32();
+            }
 
             // m_TreeInstances
             EnsureRemainingBytes(reader, 4);
@@ -737,7 +764,7 @@ namespace AssetStudio
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_TreePrototypes count: {treeProtoCount}.");
             }
-            int treeProtoSize = pptrBytes + 4 + (IsVersionAtLeast(2020, 2) ? 4 : 0);
+            int treeProtoSize = pptrBytes + 4 + (is2020_2OrUp ? 4 : 0);
             EnsureRemainingBytes(reader, (long)treeProtoCount * treeProtoSize);
             reader.Position += (long)treeProtoCount * treeProtoSize;
 
@@ -751,11 +778,42 @@ namespace AssetStudio
             EnsureRemainingBytes(reader, (long)atlasCount * pptrBytes);
             reader.Position += (long)atlasCount * pptrBytes;
 
-            // Unity 2022.2+: m_DetailScatterMode (int32)
-            if (IsVersionAtLeast(2022, 2))
+            // Unity 2020.2+: m_DetailBillboardShader, m_DetailMeshLitShader, m_DetailMeshGrassShader (3 PPtr<Shader>).
+            // Guard against minimal synthetic payloads that omit the 3 trailing shader PPtrs before m_Heightmap.m_Heights.
+            long shaderTripletBytes = 3L * pptrBytes;
+            if (is2020_2OrUp && RemainingObjectBytes(reader) >= shaderTripletBytes + 4)
             {
-                EnsureRemainingBytes(reader, 4);
-                _ = reader.ReadInt32();
+                long beforeShaders = reader.Position;
+                bool looksLikeThreeShaderPPtrs = true;
+                for (int s = 0; s < 3; s++)
+                {
+                    int fileId = reader.ReadInt32();
+                    _ = pptrBytes >= 12 ? reader.ReadInt64() : reader.ReadInt32();
+                    if (fileId < 0 || fileId > 1024)
+                    {
+                        looksLikeThreeShaderPPtrs = false;
+                        break;
+                    }
+                }
+
+                if (looksLikeThreeShaderPPtrs)
+                {
+                    int nextHeightsCount = reader.ReadInt32();
+                    bool validAfterShaders = nextHeightsCount >= 4 && nextHeightsCount <= MaxReasonableHeightsCount
+                        && RemainingObjectBytes(reader) >= (long)nextHeightsCount * 2L;
+                    if (validAfterShaders)
+                    {
+                        reader.Position = beforeShaders + shaderTripletBytes;
+                    }
+                    else
+                    {
+                        reader.Position = beforeShaders;
+                    }
+                }
+                else
+                {
+                    reader.Position = beforeShaders;
+                }
             }
         }
 

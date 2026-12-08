@@ -480,6 +480,8 @@ internal static partial class ShaderPreviewService
                 : item.Pass))
             .ToArray();
         var allPassDefinitions = passes.Select(item => item.Pass).ToArray();
+        string? hdrpColorMode = pipelineProvider.Kind == RenderPipelineKind.Hdrp
+            ? HdrpRenderPipelineProvider.SelectColorMode(reader, subShader, values) : null;
         bool rendering2D = sceneOptions is { UseUniversalPipeline: true, Use2DRenderer: true }
             && geometry != ShaderPreviewGeometry.Skybox;
         var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(allPassDefinitions
@@ -535,6 +537,7 @@ internal static partial class ShaderPreviewService
 
         var operations = new List<ShaderPreviewOperation>();
         List<string>? srpPassErrors = null;
+        bool primaryUniversalForwardFailed = false;
         for (int passIndex = 0; passIndex < passes.Length; passIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -550,7 +553,7 @@ internal static partial class ShaderPreviewService
             }
             bool isColorPass = rendering2D ? ReferenceEquals(definition, renderer2DPass) : WithReaderLock(owner, () =>
                 pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count));
-            if (!isColorPass
+            if (!isColorPass || (hdrpColorMode != null && !HdrpRenderPipelineProvider.IsMode(definition, hdrpColorMode))
                 || IsShaderPassDisabled(material, definition.Name)
                 || IsShaderPassDisabled(material, definition.LightMode))
             {
@@ -562,7 +565,10 @@ internal static partial class ShaderPreviewService
                 IReadOnlySet<string> basePassKeywords = serialized && isBuiltInPipeline
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
-                var pass = PrepareColorPassWithFallback(
+                var pass = hdrpColorMode != null
+                    ? WithReaderLock(owner, () => HdrpRenderPipelineProvider.PrepareColorPass(
+                        owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate))
+                    : PrepareColorPassWithFallback(
                     owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
                     forceLinearSkybox ? null : sceneOptions,
                     forceLinearSkybox ? null : effectivePassPredicate);
@@ -589,12 +595,18 @@ internal static partial class ShaderPreviewService
                 {
                     srpPassErrors ??= [];
                     srpPassErrors.Add($"{owner.Name} · {definition.DisplayName}. {error.Message}");
+                    if (IsPrimaryUniversalForwardMode(definition.LightMode))
+                    {
+                        primaryUniversalForwardFailed = true;
+                    }
                     continue;
                 }
                 throw new NotSupportedException($"{owner.Name} · {definition.DisplayName}. {error.Message}", error);
             }
         }
-        if (!operations.OfType<ShaderPreviewDraw>().Any())
+        var preparedDraws = operations.OfType<ShaderPreviewDraw>().ToArray();
+        if (preparedDraws.Length == 0
+            || (primaryUniversalForwardFailed && srpPassErrors is { Count: > 0 } && preparedDraws.All(IsSecondarySrpDefaultUnlit)))
         {
             string message = srpPassErrors is { Count: > 0 }
                 ? $"'{reader.Name}' has no usable {pipelineProvider.DisplayName} pass. {string.Join(" ", srpPassErrors)}"
@@ -1064,7 +1076,8 @@ internal static partial class ShaderPreviewService
                     throw new Scene3DMaterialTextureException(
                         $"Material '{material.m_Name}', texture '{name}' (FileID {slot.m_Texture.m_FileID}, PathID {slot.m_Texture.m_PathID}): {ex.Message}", ex);
                 }
-                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException
+                catch (Exception ex) when (pipelineProvider.Kind != RenderPipelineKind.Hdrp
+                    && ex is NotSupportedException or InvalidDataException
                     && (pipelineProvider.AllowSoftUniformFallbacks || !IsPrimaryColorTexture(name)))
                 {
                     Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
@@ -1097,9 +1110,9 @@ internal static partial class ShaderPreviewService
                     ? ReadTexture(Resolve(material.assetsFile, aperture.m_Texture), dimension, linearColorSpace: false, cache: cache)
                     : ImageEffectPreview.CreateBokehAperture();
             }
-            else if (pipelineProvider.AllowSoftUniformFallbacks
+            else if (pipelineProvider.Kind != RenderPipelineKind.Hdrp && (pipelineProvider.AllowSoftUniformFallbacks
                 || sceneCameraTextures
-                || (hasBoundMaterialTexture && !IsPrimaryColorTexture(name)))
+                || (hasBoundMaterialTexture && !IsPrimaryColorTexture(name))))
             {
                 texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults);
             }
@@ -1245,6 +1258,13 @@ internal static partial class ShaderPreviewService
 
     private static bool IsMode(ShaderPreviewPassDefinition pass, string mode) =>
         pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPrimaryUniversalForwardMode(string lightMode) =>
+        lightMode.Equals("UniversalForward", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("UniversalForwardOnly", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsSecondarySrpDefaultUnlit(ShaderPreviewDraw draw) =>
+        draw.Pass.LightMode.Equals("SRPDefaultUnlit", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsShaderPassDisabled(Material? material, string passName)
     {

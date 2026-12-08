@@ -212,7 +212,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         isDeferredGBuffer = false;
         errorReason = string.Empty;
 
-        // Detect deferred-only URP shaders post-processed into UniversalGBuffer MRT + URP Deferred Resolve.
+        // Material previews resolve each GBuffer separately. A scene resolves all its opaque materials together.
+        bool hdrp = scene.PipelineKind == RenderPipelineKind.Hdrp;
+        string resolveName = hdrp ? HdrpDeferredLighting.PassName : "URP Deferred Resolve";
+        string gbufferMode = hdrp ? "GBuffer" : "UniversalGBuffer";
         var allDraws = scene.Operations.OfType<ShaderPreviewDraw>().ToArray();
         bool hasOnlyDrawsAndGrabs = scene.Operations.All(static op => op is ShaderPreviewDraw or ShaderPreviewGrab);
         if (!hasOnlyDrawsAndGrabs)
@@ -222,12 +225,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         bool deferredWithResolve = allDraws.Length >= 2
-            && allDraws[^1].Pass.PassName.Equals("URP Deferred Resolve", StringComparison.Ordinal)
+            && allDraws[^1].Pass.PassName.Equals(resolveName, StringComparison.Ordinal)
             && allDraws[^1].Geometry == ShaderPreviewGeometry.ScreenQuad
-            && allDraws[..^1].All(static d => d.Pass.LightMode.Equals("UniversalGBuffer", StringComparison.OrdinalIgnoreCase));
+            && allDraws[..^1].All(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase));
         bool bareDeferred = !deferredWithResolve
             && allDraws.Length >= 1
-            && allDraws.All(static d => d.Pass.LightMode.Equals("UniversalGBuffer", StringComparison.OrdinalIgnoreCase));
+            && allDraws.All(d => d.Pass.LightMode.Equals(gbufferMode, StringComparison.OrdinalIgnoreCase));
 
         if (deferredWithResolve || bareDeferred)
         {
@@ -1075,6 +1078,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly List<Scene3DShaderDraw> _opaqueScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueLinearScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueDeferredScratch = new();
+        private readonly List<Scene3DShaderDraw> _hdrpDeferredScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueGammaScratch = new();
         private readonly List<Scene3DShaderDraw> _transparentScratch = new();
         private readonly List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> _drawnTransparentsScratch = new();
@@ -1100,11 +1104,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuBufferHandle _skyVertexBuffer, _skyIndexBuffer, _skyConstantBuffer;
         private bool _skyInitialized;
 
-        // Deferred UniversalGBuffer MRT targets & discard-guarded resolve pass (lazily allocated)
+        // Reuse the geometry attachments between pipeline-specific lighting passes.
         private GpuTextureHandle _gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3;
         private int _gbufferWidth, _gbufferHeight;
         private GpuGraphicsPipelineHandle _gbufferResolvePipeline;
         private GpuBufferHandle _gbufferResolveCb;
+        private GpuGraphicsPipelineHandle _hdrpResolvePipeline;
+        private GpuBufferHandle _hdrpResolveCb;
         private GpuSamplerHandle _gbufferResolveSampler;
         private bool _gbufferResolveInitialized;
 
@@ -2384,6 +2390,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _shadowCastersScratch.Clear();
                 _opaqueLinearScratch.Clear();
                 _opaqueDeferredScratch.Clear();
+                _hdrpDeferredScratch.Clear();
                 _opaqueGammaScratch.Clear();
                 _transparentScratch.Clear();
 
@@ -2457,7 +2464,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                         else if (mat.IsDeferredGBuffer)
                         {
-                            _opaqueDeferredScratch.Add(d);
+                            (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp ? _hdrpDeferredScratch : _opaqueDeferredScratch).Add(d);
                             if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
                         }
                         else if (mat.IsLinear)
@@ -2475,7 +2482,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 if (_opaqueLinearScratch.Count > 1) _opaqueLinearScratch.Sort(_opaqueSortComparison);
-                if (_opaqueDeferredScratch.Count > 1) _opaqueDeferredScratch.Sort(_opaqueSortComparison);
                 if (_opaqueGammaScratch.Count > 1) _opaqueGammaScratch.Sort(_opaqueSortComparison);
                 if (_transparentScratch.Count > 1) _transparentScratch.Sort(_transparentSortComparison);
 
@@ -2522,12 +2528,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token);
                 }
 
-                // 4b. Deferred-only URP UniversalGBuffer MRT Pass + discard-guarded Resolve into _hdrTarget (shares _depthTexture)
-                if (_opaqueDeferredScratch.Count > 0)
-                {
-                    DrawDeferredGBufferList(_opaqueDeferredScratch, frameCtx, rendered, token);
-                    ExecuteSceneDeferredResolvePass(_target, frameCtx);
-                }
+                // Deferred opaque materials share scene depth with forward opaque materials.
+                DrawDeferredOpaques(frameCtx, rendered, token);
 
                 // 5. Built-in Gamma Opaque Pass (+ optional Screen-Space Shadow Collector + ForwardAdd + GPU Merge into _hdrTarget)
                 if (_opaqueGammaScratch.Count > 0)
@@ -3052,6 +3054,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _opaqueScratch.Clear();
                 _opaqueLinearScratch.Clear();
                 _opaqueDeferredScratch.Clear();
+                _hdrpDeferredScratch.Clear();
                 _opaqueGammaScratch.Clear();
                 _transparentScratch.Clear();
                 _drawnTransparentsScratch.Clear();
@@ -3075,7 +3078,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                         else if (mat.IsDeferredGBuffer)
                         {
-                            _opaqueDeferredScratch.Add(d);
+                            (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp ? _hdrpDeferredScratch : _opaqueDeferredScratch).Add(d);
                             if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
                         }
                         else
@@ -3088,7 +3091,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 if (_opaqueScratch.Count > 1) _opaqueScratch.Sort(_opaqueSortComparison);
-                if (_opaqueDeferredScratch.Count > 1) _opaqueDeferredScratch.Sort(_opaqueSortComparison);
                 if (_transparentScratch.Count > 1) _transparentScratch.Sort(_transparentSortComparison);
 
                 float deltaTime = ComputeFrameDeltaTime(time);
@@ -3156,11 +3158,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
 
                     DrawLegacyList(_opaqueLinearScratch, transparentPass: false);
-                    if (_opaqueDeferredScratch.Count > 0)
-                    {
-                        DrawDeferredGBufferList(_opaqueDeferredScratch, frameCtx, rendered, token);
-                        ExecuteSceneDeferredResolvePass(_target, frameCtx);
-                    }
+                    DrawDeferredOpaques(frameCtx, rendered, token);
                     _device.ClearBindings();
 
                     int pixelCount = checked(width * height);
@@ -3213,11 +3211,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else
                 {
                     DrawLegacyList(_opaqueScratch, transparentPass: false);
-                    if (_opaqueDeferredScratch.Count > 0)
-                    {
-                        DrawDeferredGBufferList(_opaqueDeferredScratch, frameCtx, rendered, token);
-                        ExecuteSceneDeferredResolvePass(_target, frameCtx);
-                    }
+                    DrawDeferredOpaques(frameCtx, rendered, token);
                     _device.ClearBindings();
 
                     if (_transparentScratch.Count == 0)
@@ -3640,7 +3634,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var mainInfo = frameCtx.SceneLighting?.MainLightInfo;
             values["_MainLightPosition"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
             values["_MainLightColor"] = new NumericsVector4(mainColor, mainInfo?.IsSubtractive == true ? 0f : 1f);
-            var mainOcc = mainInfo?.OcclusionProbeChannels ?? NumericsVector4.Zero;
+            var mainOcc = mainInfo != null && mainInfo.OcclusionMaskChannel >= 0 && mainInfo.OcclusionProbeChannels != NumericsVector4.Zero
+                ? mainInfo.OcclusionProbeChannels
+                : UrpRenderPipelineProvider.DefaultOcclusionProbeChannel;
             values["_MainLightOcclusionProbes"] = mainOcc;
             values["_MainLightOcclusionProbesChannel"] = mainOcc;
             values["_WorldSpaceLightPos0"] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
@@ -5888,9 +5884,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            _gbufferResolvePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            _gbufferResolvePipeline = CreateDeferredResolvePipeline(SceneRendererBuiltinShaders.CreateStage(SceneDeferredResolvePsBytecode.Value));
+            _gbufferResolveCb = _device.CreateBuffer<NumericsVector4>([default, default, default], PreviewBufferKind.Constant, mutable: true);
+            _gbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
+            _gbufferResolveInitialized = true;
+        }
+
+        private GpuGraphicsPipelineHandle CreateDeferredResolvePipeline(ShaderPreviewStage fragment) =>
+            _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
-                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneDeferredResolvePsBytecode.Value),
+                Fragment: fragment,
                 State: new ShaderPreviewState
                 {
                     Cull = ShaderPreviewCull.Off,
@@ -5900,9 +5903,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 },
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
-            _gbufferResolveCb = _device.CreateBuffer<NumericsVector4>([default, default, default], PreviewBufferKind.Constant, mutable: true);
-            _gbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
-            _gbufferResolveInitialized = true;
+
+        private void DrawDeferredOpaques(SceneFrameContext frame, HashSet<int> rendered, CancellationToken token)
+        {
+            DrawGroup(_opaqueDeferredScratch, false);
+            DrawGroup(_hdrpDeferredScratch, true);
+
+            void DrawGroup(List<Scene3DShaderDraw> items, bool hdrp)
+            {
+                if (items.Count == 0) return;
+                if (items.Count > 1) items.Sort(_opaqueSortComparison);
+                DrawDeferredGBufferList(items, frame, rendered, token);
+                ExecuteSceneDeferredResolvePass(_target, frame, hdrp);
+            }
         }
 
         private void DrawDeferredGBufferList(
@@ -5978,30 +5991,52 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private void ExecuteSceneDeferredResolvePass(GpuTextureHandle colorTarget, SceneFrameContext frameCtx)
+        private void ExecuteSceneDeferredResolvePass(GpuTextureHandle colorTarget, SceneFrameContext frameCtx, bool hdrp)
         {
-            EnsureSceneDeferredResolveResources();
             _device.ClearBindings();
-            Span<NumericsVector4> cb = stackalloc NumericsVector4[3];
+            Span<NumericsVector4> cb = stackalloc NumericsVector4[HdrpDeferredLighting.ConstantVectorCount];
             cb[0] = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
             cb[1] = new NumericsVector4(frameCtx.MainLightColorLinear, 1f);
-            cb[2] = new NumericsVector4(frameCtx.AmbientEquatorLinear, 1f);
-            _device.UpdateBuffer<NumericsVector4>(_gbufferResolveCb, cb);
+            if (hdrp)
+            {
+                HdrpDeferredLighting.WriteCamera(cb, frameCtx.View, frameCtx.RenderProjection, frameCtx.Width, frameCtx.Height);
+                if (!_hdrpResolvePipeline.IsValid)
+                    _hdrpResolvePipeline = CreateDeferredResolvePipeline(HdrpDeferredLighting.Fragment);
+                if (!_hdrpResolveCb.IsValid)
+                    _hdrpResolveCb = _device.CreateBuffer<NumericsVector4>(cb, PreviewBufferKind.Constant, mutable: true);
+                else
+                    _device.UpdateBuffer<NumericsVector4>(_hdrpResolveCb, cb);
+            }
+            else
+            {
+                EnsureSceneDeferredResolveResources();
+                cb[2] = new NumericsVector4(frameCtx.AmbientEquatorLinear, 1f);
+                _device.UpdateBuffer<NumericsVector4>(_gbufferResolveCb, cb[..3]);
+            }
 
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: colorTarget,
                 DepthTarget: default,
-                Pipeline: _gbufferResolvePipeline,
+                Pipeline: hdrp ? _hdrpResolvePipeline : _gbufferResolvePipeline,
                 ViewportX: 0,
                 ViewportY: 0,
                 ViewportWidth: frameCtx.Width,
                 ViewportHeight: frameCtx.Height));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
-            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _gbufferResolveCb);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, hdrp ? _hdrpResolveCb : _gbufferResolveCb);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _gbuffer0);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _gbuffer2);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _gbuffer3);
-            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _gbufferResolveSampler);
+            if (hdrp)
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _gbuffer1);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _gbuffer2);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, _gbuffer3);
+            }
+            else
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _gbuffer2);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _gbuffer3);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _gbufferResolveSampler);
+            }
             _device.DrawVertices(3);
             _device.ClearBindings();
         }
@@ -6461,6 +6496,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DisposeFallbackPbrResources();
                     ReleaseGBufferTargets();
                     ReleaseBuffer(_gbufferResolveCb);
+                    ReleaseBuffer(_hdrpResolveCb);
                     ReleaseSampler(_gbufferResolveSampler);
 
                     foreach (var entry in _dynamicAdditionalLightsByStride.Values)
@@ -6535,6 +6571,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _opaqueScratch.Clear();
                 _opaqueLinearScratch.Clear();
                 _opaqueDeferredScratch.Clear();
+                _hdrpDeferredScratch.Clear();
                 _opaqueGammaScratch.Clear();
                 _dynamicAdditionalLightsByStride.Clear();
                 _gbufferResolveCb = default;

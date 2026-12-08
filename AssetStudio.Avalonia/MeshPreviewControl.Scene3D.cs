@@ -1463,7 +1463,6 @@ void main()
                     initialInlineMeshes ??= new List<PendingScene3DMeshUpload>(16);
                     initialInlineMeshes.Add(new PendingScene3DMeshUpload(loadId, um.MeshIndex, prebuilt));
                     initialBytes += prebuilt.EstimatedCpuBytes;
-                    um.PreparedGeometry = null;
                 }
                 else if (um.ColliderGeometry != null)
                 {

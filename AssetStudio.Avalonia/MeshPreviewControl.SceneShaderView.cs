@@ -869,7 +869,7 @@ void main()
                     bool passesShadow = hasTransformOverride
                         ? PassesShadowCasterFilterWithOverride(item, filters, active)
                         : Scene3DSceneBuilder.PassesShadowCasterFilter(item, filters);
-                    if (!passesShadow || !active)
+                    if (!passesShadow)
                     {
                         continue;
                     }
@@ -893,7 +893,7 @@ void main()
                 bool passes = hasTransformOverride
                     ? PassesFilterWithOverride(item, filters, active)
                     : Scene3DSceneBuilder.PassesFilter(item, filters);
-                if (!passes || !active)
+                if (!passes)
                 {
                     continue;
                 }

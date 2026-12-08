@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Modding;
 
 namespace AssetStudio.Avalonia.Services
 {
@@ -370,6 +371,7 @@ namespace AssetStudio.Avalonia.Services
         {
             var descriptors = new List<LazySceneDescriptor>();
             var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenBareKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             void TryAddRecord(IndexedSceneRecord? rec, int index, string idPrefix)
             {
@@ -380,27 +382,46 @@ namespace AssetStudio.Avalonia.Services
 
                 var scenePath = rec.ScenePath?.Trim() ?? string.Empty;
                 var sfName = rec.EntrySerializedFileName?.Trim() ?? string.Empty;
+                var origPath = rec.EntryOriginalPath?.Trim() ?? string.Empty;
+                var normOrig = ProjectLoadingService.NormalizeSceneStatsPath(origPath);
+
                 var dedupKey = !string.IsNullOrWhiteSpace(scenePath)
-                    ? $"path:{scenePath}"
+                    ? (!string.IsNullOrEmpty(normOrig) ? $"path:{scenePath}\u001f{normOrig}" : $"path:{scenePath}")
                     : (!string.IsNullOrWhiteSpace(sfName)
-                        ? $"file:{sfName}"
+                        ? (!string.IsNullOrEmpty(normOrig) ? $"file:{sfName}\u001f{normOrig}" : $"file:{sfName}")
                         : $"id:{idPrefix}:{index}:{rec.Name}");
+
+                if (string.IsNullOrEmpty(normOrig) && seenBareKeys.Contains(dedupKey))
+                {
+                    return;
+                }
 
                 if (!seenKeys.Add(dedupKey))
                 {
                     return;
                 }
 
+                if (!string.IsNullOrWhiteSpace(scenePath))
+                {
+                    seenBareKeys.Add($"path:{scenePath}");
+                }
+
                 if (!string.IsNullOrWhiteSpace(sfName))
                 {
-                    seenKeys.Add($"file:{sfName}");
+                    seenBareKeys.Add($"file:{sfName}");
+                    if (!string.IsNullOrEmpty(normOrig))
+                    {
+                        seenKeys.Add($"file:{sfName}\u001f{normOrig}");
+                    }
+                    else
+                    {
+                        seenKeys.Add($"file:{sfName}");
+                    }
                 }
 
                 var goCount = -1;
                 var rendererCount = -1;
-                if (!string.IsNullOrWhiteSpace(sfName)
-                    && sceneFileStats != null
-                    && sceneFileStats.TryGetValue(sfName, out var stats))
+                if (ProjectLoadingService.TryGetSceneFileStats(sceneFileStats, sfName, origPath, out var stats))
                 {
                     goCount = stats.GameObjectCount;
                     rendererCount = stats.RendererCount;

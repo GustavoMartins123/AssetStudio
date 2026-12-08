@@ -295,20 +295,8 @@ public static class Scene3DStreamingSceneAssembler
 
             var sceneGraphTypes = CreateWaveASceneGraphTypes();
 
-            var targetFiles = new List<SerializedFile>(sceneScope.SerializedFiles.Count);
             var preferredSf = sceneScope.FindSerializedFile(descriptor.SerializedFileName);
-            if (preferredSf != null)
-            {
-                targetFiles.Add(preferredSf);
-            }
-            for (int i = 0; i < sceneScope.SerializedFiles.Count; i++)
-            {
-                var candidate = sceneScope.SerializedFiles[i];
-                if (!ReferenceEquals(candidate, preferredSf))
-                {
-                    targetFiles.Add(candidate);
-                }
-            }
+            var targetFiles = SelectTargetSceneFiles(sceneScope.SerializedFiles, preferredSf);
 
             var roots = new List<GameObject>(128);
             var materializedFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
@@ -332,9 +320,6 @@ public static class Scene3DStreamingSceneAssembler
                 {
                     var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(sf, includeInactive: true);
                     roots.AddRange(sfRoots);
-                    // A scene bundle can split its hierarchy across sibling
-                    // serialized files. Keep collecting roots from every file
-                    // so metadata-only and secondary scene files are included.
                 }
             }
 
@@ -376,6 +361,8 @@ public static class Scene3DStreamingSceneAssembler
             return new Scene3DPreviewSnapshot
             {
                 SceneTitle = sceneTitle,
+                SkippedLodRendererCount = skippedLodCount,
+                SkippedAuxiliaryRendererCount = skippedAuxCount,
                 UnassignedMeshRendererCount = unassignedMeshRenderers,
                 SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, Scene3DSceneBuilder.MaxSceneLights, environment?.SunLight),
                 Environment = environment,
@@ -878,12 +865,23 @@ public static class Scene3DStreamingSceneAssembler
 
             if (renderer == null && components != null)
             {
+                var goFile = go.assetsFile;
                 for (int c = 0; c < components.Length; c++)
                 {
-                    if (components[c].TryGet(out var comp) && comp is Renderer r)
+                    var compPtr = components[c];
+                    if (compPtr.TryGet(out var comp) && comp is Renderer r)
                     {
                         renderer = r;
                         break;
+                    }
+
+                    if (compPtr.m_FileID == 0
+                        && goFile?.ObjectInfoDic != null
+                        && goFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                        && compInfo != null
+                        && compInfo.classID == (int)ClassIDType.ParticleSystemRenderer)
+                    {
+                        skippedAuxCount++;
                     }
                 }
             }
@@ -3177,6 +3175,244 @@ public static class Scene3DStreamingSceneAssembler
         }
 
         return $"{effectiveFileName}#{texRef.PathId}";
+    }
+
+    internal static List<SerializedFile> SelectTargetSceneFiles(
+        IReadOnlyList<SerializedFile> scopeFiles,
+        SerializedFile? preferredSf)
+    {
+        if (scopeFiles == null || scopeFiles.Count == 0)
+        {
+            return preferredSf != null ? new List<SerializedFile> { preferredSf } : new List<SerializedFile>();
+        }
+
+        if (preferredSf != null)
+        {
+            bool preferredIsSharedCompanion = ProjectLoadingService.IsSharedAssetsCompanionName(preferredSf.fileName);
+            bool preferredHasGameObjects = SerializedFileContainsGameObjects(preferredSf);
+
+            if (!preferredIsSharedCompanion && preferredHasGameObjects)
+            {
+                return new List<SerializedFile> { preferredSf };
+            }
+
+            var eligibleSiblings = new List<SerializedFile>();
+            for (int i = 0; i < scopeFiles.Count; i++)
+            {
+                var candidate = scopeFiles[i];
+                if (candidate == null
+                    || ReferenceEquals(candidate, preferredSf)
+                    || IsNonSceneLibraryOrSharedFileName(candidate.fileName)
+                    || IsLevelSceneFileName(candidate.fileName))
+                {
+                    continue;
+                }
+
+                eligibleSiblings.Add(candidate);
+            }
+
+            var rsGoSiblings = new List<SerializedFile>();
+            var rsSiblings = new List<SerializedFile>();
+            var goSiblings = new List<SerializedFile>();
+            for (int i = 0; i < eligibleSiblings.Count; i++)
+            {
+                var sibling = eligibleSiblings[i];
+                bool hasRs = SerializedFileContainsRenderSettings(sibling);
+                bool hasGo = SerializedFileContainsGameObjects(sibling);
+                if (hasRs && hasGo)
+                {
+                    rsGoSiblings.Add(sibling);
+                }
+
+                if (hasRs)
+                {
+                    rsSiblings.Add(sibling);
+                }
+
+                if (hasGo)
+                {
+                    goSiblings.Add(sibling);
+                }
+            }
+
+            List<SerializedFile> companions;
+            if (rsGoSiblings.Count > 0)
+            {
+                companions = rsGoSiblings;
+            }
+            else if (goSiblings.Count > 0)
+            {
+                companions = new List<SerializedFile>(rsSiblings.Count + goSiblings.Count);
+                for (int i = 0; i < rsSiblings.Count; i++)
+                {
+                    companions.Add(rsSiblings[i]);
+                }
+
+                for (int i = 0; i < goSiblings.Count; i++)
+                {
+                    if (!companions.Contains(goSiblings[i]))
+                    {
+                        companions.Add(goSiblings[i]);
+                    }
+                }
+            }
+            else
+            {
+                companions = rsSiblings;
+            }
+
+            if (companions.Count > 0)
+            {
+                if (preferredIsSharedCompanion)
+                {
+                    return companions;
+                }
+
+                var combined = new List<SerializedFile>(1 + companions.Count) { preferredSf };
+                for (int i = 0; i < companions.Count; i++)
+                {
+                    combined.Add(companions[i]);
+                }
+
+                return combined;
+            }
+
+            return new List<SerializedFile> { preferredSf };
+        }
+
+        var nonLibrary = new List<SerializedFile>(scopeFiles.Count);
+        for (int i = 0; i < scopeFiles.Count; i++)
+        {
+            var sf = scopeFiles[i];
+            if (sf != null && !IsNonSceneLibraryOrSharedFileName(sf.fileName))
+            {
+                nonLibrary.Add(sf);
+            }
+        }
+
+        var withRs = new List<SerializedFile>();
+        var withGo = new List<SerializedFile>();
+        for (int i = 0; i < nonLibrary.Count; i++)
+        {
+            var sf = nonLibrary[i];
+            if (SerializedFileContainsRenderSettings(sf))
+            {
+                withRs.Add(sf);
+            }
+
+            if (SerializedFileContainsGameObjects(sf))
+            {
+                withGo.Add(sf);
+            }
+        }
+
+        if (withRs.Count > 0)
+        {
+            return withRs;
+        }
+
+        if (withGo.Count > 0)
+        {
+            return withGo;
+        }
+
+        var fallback = new List<SerializedFile>(scopeFiles.Count);
+        for (int i = 0; i < scopeFiles.Count; i++)
+        {
+            if (scopeFiles[i] != null)
+            {
+                fallback.Add(scopeFiles[i]);
+            }
+        }
+
+        return fallback;
+    }
+
+    internal static bool IsNonSceneLibraryOrSharedFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        var name = fileName.Trim();
+        if (ProjectLoadingService.IsSharedAssetsCompanionName(name))
+        {
+            return true;
+        }
+
+        return string.Equals(name, "resources.assets", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("globalgamemanagers", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "unity default resources", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsLevelSceneFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        var name = fileName.Trim();
+        if (!name.StartsWith("level", StringComparison.OrdinalIgnoreCase) || name.Length <= 5)
+        {
+            return false;
+        }
+
+        for (int i = 5; i < name.Length; i++)
+        {
+            if (!char.IsAsciiDigit(name[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool SerializedFileContainsGameObjects(SerializedFile? sf)
+    {
+        if (sf == null)
+        {
+            return false;
+        }
+
+        if (sf.m_Objects != null)
+        {
+            for (int i = 0; i < sf.m_Objects.Count; i++)
+            {
+                var info = sf.m_Objects[i];
+                if (info != null && info.classID == (int)ClassIDType.GameObject)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return sf.Objects != null && sf.Objects.Any(static o => o is GameObject);
+    }
+
+    private static bool SerializedFileContainsRenderSettings(SerializedFile? sf)
+    {
+        if (sf == null)
+        {
+            return false;
+        }
+
+        if (sf.m_Objects != null)
+        {
+            for (int i = 0; i < sf.m_Objects.Count; i++)
+            {
+                var info = sf.m_Objects[i];
+                if (info != null && info.classID == (int)ClassIDType.RenderSettings)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return sf.Objects != null && sf.Objects.Any(static o => o is RenderSettings);
     }
 
     private static string? ResolveExistingDiskPath(string? path)

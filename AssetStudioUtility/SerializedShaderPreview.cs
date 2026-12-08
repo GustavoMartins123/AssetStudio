@@ -250,6 +250,12 @@ namespace AssetStudio
                 }
                 if (eligible.Length > 1)
                 {
+                    eligible = eligible
+                        .DistinctBy(variant => (variant.BlobIndex, variant.ParameterIndex, variant.ProgramType))
+                        .ToArray();
+                }
+                if (eligible.Length > 1)
+                {
                     throw AmbiguousVariant(pass, kind, matches[0].Keywords);
                 }
                 return eligible[0];

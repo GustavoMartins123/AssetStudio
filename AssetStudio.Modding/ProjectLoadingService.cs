@@ -2084,6 +2084,53 @@ namespace AssetStudio.Modding
             public Dictionary<string, List<(string SerializedFileName, string OriginalPath)>> CompanionStageFilesBySceneSf { get; } = new(StringComparer.OrdinalIgnoreCase);
         }
 
+        public static string BuildSceneFileStatsKey(string? serializedFileName, string? originalPath)
+        {
+            var sf = serializedFileName?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(sf))
+            {
+                return string.Empty;
+            }
+
+            if (string.IsNullOrWhiteSpace(originalPath))
+            {
+                return sf;
+            }
+
+            var normalizedOrig = SafeNormalizePath(originalPath);
+            return string.IsNullOrEmpty(normalizedOrig) ? sf : $"{sf}\u001f{normalizedOrig}";
+        }
+
+        public static bool TryGetSceneFileStats(
+            IReadOnlyDictionary<string, (int GameObjectCount, int RendererCount)>? sceneFileStats,
+            string? serializedFileName,
+            string? originalPath,
+            out (int GameObjectCount, int RendererCount) stats)
+        {
+            stats = default;
+            if (sceneFileStats == null || string.IsNullOrWhiteSpace(serializedFileName))
+            {
+                return false;
+            }
+
+            var sf = serializedFileName.Trim();
+            if (!string.IsNullOrWhiteSpace(originalPath))
+            {
+                var compositeKey = BuildSceneFileStatsKey(sf, originalPath);
+                if (sceneFileStats.TryGetValue(compositeKey, out stats))
+                {
+                    return true;
+                }
+            }
+
+            return sceneFileStats.TryGetValue(sf, out stats);
+        }
+
+        public static string NormalizeSceneStatsPath(string? path)
+        {
+            return string.IsNullOrWhiteSpace(path) ? string.Empty : SafeNormalizePath(path);
+        }
+
         public sealed class SceneIndexingMetadataCollector
         {
             private static readonly StringComparer PathComparer =
@@ -2456,7 +2503,8 @@ namespace AssetStudio.Modding
             collector?.CopyTo(externalsRaw, bundleScenesRaw, heuristicScenesRaw, buildSettingsMappings);
 
             // 2. Harvest any currently loaded SerializedFiles in AssetsManager (Eager mode or loaded files).
-            var loadedFileStats = new Dictionary<string, (int GameObjectCount, int RendererCount, bool HasRenderSettings, string OriginalPath)>(StringComparer.OrdinalIgnoreCase);
+            var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var loadedFileStats = new Dictionary<string, (string SerializedFileName, int GameObjectCount, int RendererCount, bool HasRenderSettings, string OriginalPath)>(StringComparer.OrdinalIgnoreCase);
             var mbNamesBySfName = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
             static void RecordCandidatePresetMonoBehaviourName(Dictionary<string, HashSet<string>> targetMap, string? sfName, string? mbName)
@@ -2504,7 +2552,8 @@ namespace AssetStudio.Modding
                     {
                         var (goCount, rendererCount, hasRs) = CountSceneObjectsInSerializedFile(sf);
                         var orig = !string.IsNullOrWhiteSpace(sf.originalPath) ? sf.originalPath : (sf.fullName ?? string.Empty);
-                        loadedFileStats[sf.fileName] = (goCount, rendererCount, hasRs, orig);
+                        var statsKey = BuildSceneFileStatsKey(sf.fileName, orig);
+                        loadedFileStats[statsKey] = (sf.fileName, goCount, rendererCount, hasRs, orig);
 
                         if (!hasRs && rendererCount > 0 && sf.Objects != null)
                         {
@@ -2527,16 +2576,51 @@ namespace AssetStudio.Modding
             }
 
             // 3. Inspect handles (BuildSettings handles not yet parsed, .unity containers, RenderSettings streamed scenes, and fallback level*/mainData/*scene*).
-            var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
             var sourceByFileName = new Dictionary<string, (string SerializedFileName, string OriginalPath)>(StringComparer.OrdinalIgnoreCase);
             var sourceFilesWithGameObjects = new Dictionary<string, (string SerializedFileName, string OriginalPath)>(StringComparer.OrdinalIgnoreCase);
             var sourceFilesWithRenderSettings = new Dictionary<string, (string SerializedFileName, string OriginalPath)>(StringComparer.OrdinalIgnoreCase);
             var buildSettingsFilesToProbe = new HashSet<string>(pathComparer);
             var bundleContainerFilesByPath = new Dictionary<string, (string SerializedFileName, string OriginalPath)>(StringComparer.OrdinalIgnoreCase);
-            var sourceByOrigPath = new Dictionary<string, string>(pathComparer);
+            var sourceByOrigPath = new Dictionary<string, (string SerializedFileName, string OriginalPath)>(pathComparer);
             var scenePrimaryFileByOrigPath = new Dictionary<string, (string SerializedFileName, int Priority)>(pathComparer);
-            var fileStatsBySfName = new Dictionary<string, (int GameObjectCount, int RendererCount, bool HasRenderSettings, string OriginalPath, string BestGoName, int BestGoScore)>(StringComparer.OrdinalIgnoreCase);
+            var fileStatsByKey = new Dictionary<string, (string SerializedFileName, int GameObjectCount, int RendererCount, bool HasRenderSettings, string OriginalPath, string BestGoName, int BestGoScore)>(StringComparer.OrdinalIgnoreCase);
+            var uniqueStatsKeyBySfName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var seenRawOrigPaths = new HashSet<string>(pathComparer);
+
+            bool TryGetFileStats(
+                string? sfName,
+                string? origPath,
+                out (string SerializedFileName, int GameObjectCount, int RendererCount, bool HasRenderSettings, string OriginalPath, string BestGoName, int BestGoScore) stats)
+            {
+                stats = default;
+                if (string.IsNullOrWhiteSpace(sfName))
+                {
+                    return false;
+                }
+
+                var trimmedSf = sfName.Trim();
+                if (!string.IsNullOrWhiteSpace(origPath))
+                {
+                    var compositeKey = BuildSceneFileStatsKey(trimmedSf, origPath);
+                    if (fileStatsByKey.TryGetValue(compositeKey, out stats))
+                    {
+                        return true;
+                    }
+                }
+
+                if (fileStatsByKey.TryGetValue(trimmedSf, out stats))
+                {
+                    return true;
+                }
+
+                if (uniqueStatsKeyBySfName.TryGetValue(trimmedSf, out var uniqueKey)
+                    && fileStatsByKey.TryGetValue(uniqueKey, out stats))
+                {
+                    return true;
+                }
+
+                return false;
+            }
 
             void UpdateScenePrimaryForOrigPath(string origPath, string sfName, int goCount, bool hasRenderSettings)
             {
@@ -2560,11 +2644,27 @@ namespace AssetStudio.Modding
 
             foreach (var kvp in loadedFileStats)
             {
-                fileStatsBySfName[kvp.Key] = (kvp.Value.GameObjectCount, kvp.Value.RendererCount, kvp.Value.HasRenderSettings, kvp.Value.OriginalPath, string.Empty, 0);
-                UpdateScenePrimaryForOrigPath(kvp.Value.OriginalPath, kvp.Key, kvp.Value.GameObjectCount, kvp.Value.HasRenderSettings);
-                if (kvp.Value.HasRenderSettings && !IsSharedAssetsCompanionName(kvp.Key))
+                var sfName = kvp.Value.SerializedFileName;
+                var origPath = kvp.Value.OriginalPath;
+                fileStatsByKey[kvp.Key] = (sfName, kvp.Value.GameObjectCount, kvp.Value.RendererCount, kvp.Value.HasRenderSettings, origPath, string.Empty, 0);
+                if (sfName.Length > 0 && sourceByFileName.TryAdd(sfName, (sfName, origPath)) && origPath.Length > 0)
                 {
-                    sourceFilesWithRenderSettings.TryAdd(kvp.Key, (kvp.Key, kvp.Value.OriginalPath));
+                    var origLeaf = Path.GetFileName(origPath);
+                    if (!string.IsNullOrEmpty(origLeaf))
+                    {
+                        sourceByFileName.TryAdd(origLeaf, (sfName, origPath));
+                    }
+                }
+
+                if (sfName.Length > 0 && origPath.Length > 0 && seenRawOrigPaths.Add(origPath))
+                {
+                    sourceByOrigPath.TryAdd(SafeNormalizePath(origPath), (sfName, origPath));
+                }
+
+                UpdateScenePrimaryForOrigPath(origPath, sfName, kvp.Value.GameObjectCount, kvp.Value.HasRenderSettings);
+                if (kvp.Value.HasRenderSettings && !IsSharedAssetsCompanionName(sfName))
+                {
+                    sourceFilesWithRenderSettings.TryAdd(kvp.Key, (sfName, origPath));
                 }
             }
 
@@ -2601,7 +2701,8 @@ namespace AssetStudio.Modding
                     }
 
                     var orig = lastOrigPath ?? string.Empty;
-                    if (fileStatsBySfName.TryGetValue(lastSfName, out var prev))
+                    var statsKey = BuildSceneFileStatsKey(lastSfName, orig);
+                    if (fileStatsByKey.TryGetValue(statsKey, out var prev))
                     {
                         var totalGo = prev.GameObjectCount + runGoCount;
                         var totalRend = prev.RendererCount + runRendererCount;
@@ -2609,28 +2710,28 @@ namespace AssetStudio.Modding
                         var bestName = runBestGoScore > prev.BestGoScore ? (runBestGoName ?? string.Empty) : prev.BestGoName;
                         var bestScore = Math.Max(prev.BestGoScore, runBestGoScore);
                         var bestOrig = !string.IsNullOrEmpty(prev.OriginalPath) ? prev.OriginalPath : orig;
-                        fileStatsBySfName[lastSfName] = (totalGo, totalRend, totalRs, bestOrig, bestName, bestScore);
+                        fileStatsByKey[statsKey] = (lastSfName, totalGo, totalRend, totalRs, bestOrig, bestName, bestScore);
                         UpdateScenePrimaryForOrigPath(bestOrig, lastSfName, totalGo, totalRs);
                         if (totalRs && !IsSharedAssetsCompanionName(lastSfName))
                         {
-                            sourceFilesWithRenderSettings.TryAdd(lastSfName, (lastSfName, bestOrig));
+                            sourceFilesWithRenderSettings.TryAdd(statsKey, (lastSfName, bestOrig));
                         }
                         if (totalGo > 0 || runHasSceneAsset)
                         {
-                            sourceFilesWithGameObjects.TryAdd(lastSfName, (lastSfName, bestOrig));
+                            sourceFilesWithGameObjects.TryAdd(statsKey, (lastSfName, bestOrig));
                         }
                     }
                     else
                     {
-                        fileStatsBySfName[lastSfName] = (runGoCount, runRendererCount, runHasRenderSettings, orig, runBestGoName ?? string.Empty, runBestGoScore);
+                        fileStatsByKey[statsKey] = (lastSfName, runGoCount, runRendererCount, runHasRenderSettings, orig, runBestGoName ?? string.Empty, runBestGoScore);
                         UpdateScenePrimaryForOrigPath(orig, lastSfName, runGoCount, runHasRenderSettings);
                         if (runHasRenderSettings && !IsSharedAssetsCompanionName(lastSfName))
                         {
-                            sourceFilesWithRenderSettings.TryAdd(lastSfName, (lastSfName, orig));
+                            sourceFilesWithRenderSettings.TryAdd(statsKey, (lastSfName, orig));
                         }
                         if (runGoCount > 0 || runHasSceneAsset)
                         {
-                            sourceFilesWithGameObjects.TryAdd(lastSfName, (lastSfName, orig));
+                            sourceFilesWithGameObjects.TryAdd(statsKey, (lastSfName, orig));
                         }
                     }
 
@@ -2655,7 +2756,8 @@ namespace AssetStudio.Modding
                     var origPath = h.OriginalPath ?? string.Empty;
                     if (!ReferenceEquals(sfName, lastSfName) || !ReferenceEquals(origPath, lastOrigPath))
                     {
-                        if (!string.Equals(sfName, lastSfName, StringComparison.OrdinalIgnoreCase))
+                        if (!string.Equals(sfName, lastSfName, StringComparison.OrdinalIgnoreCase)
+                            || !pathComparer.Equals(origPath, lastOrigPath))
                         {
                             FlushCurrentSfRun();
                         }
@@ -2673,7 +2775,7 @@ namespace AssetStudio.Modding
 
                         if (sfName.Length > 0 && origPath.Length > 0 && seenRawOrigPaths.Add(origPath))
                         {
-                            sourceByOrigPath.TryAdd(SafeNormalizePath(origPath), sfName);
+                            sourceByOrigPath.TryAdd(SafeNormalizePath(origPath), (sfName, origPath));
                         }
                     }
 
@@ -2735,9 +2837,27 @@ namespace AssetStudio.Modding
                 FlushCurrentSfRun();
             }
 
-            foreach (var kvp in fileStatsBySfName)
+            var statsCountBySfName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kvp in fileStatsByKey)
             {
-                result.SceneFileStats[kvp.Key] = (kvp.Value.GameObjectCount, kvp.Value.RendererCount);
+                statsCountBySfName.TryGetValue(kvp.Value.SerializedFileName, out var cnt);
+                statsCountBySfName[kvp.Value.SerializedFileName] = cnt + 1;
+            }
+
+            foreach (var kvp in fileStatsByKey)
+            {
+                var stats = (kvp.Value.GameObjectCount, kvp.Value.RendererCount);
+                result.SceneFileStats[kvp.Key] = stats;
+
+                // Keep bare SerializedFileName lookup only when there is a single unique entry for that filename
+                // (or when OriginalPath is empty, in which case kvp.Key is already the bare filename).
+                if (statsCountBySfName.TryGetValue(kvp.Value.SerializedFileName, out var count)
+                    && count == 1
+                    && !string.Equals(kvp.Key, kvp.Value.SerializedFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    result.SceneFileStats[kvp.Value.SerializedFileName] = stats;
+                    uniqueStatsKeyBySfName[kvp.Value.SerializedFileName] = kvp.Key;
+                }
             }
 
             // If BuildSettings wasn't captured yet (e.g. direct SaveIndexCache or warm cache without collector), probe just that tiny file!
@@ -2872,7 +2992,7 @@ namespace AssetStudio.Modding
                 // to the sibling scene SerializedFile in the same bundle (e.g. CAB-<hash> instead of CAB-<hash>.sharedAssets).
                 var shouldRetarget = string.IsNullOrWhiteSpace(current)
                     || IsSharedAssetsCompanionName(current)
-                    || (fileStatsBySfName.TryGetValue(current, out var curStats)
+                    || (TryGetFileStats(current, originalPath, out var curStats)
                         && curStats.GameObjectCount == 0
                         && !curStats.HasRenderSettings);
 
@@ -2900,10 +3020,19 @@ namespace AssetStudio.Modding
             }
 
             // (a) BuildSettings scenes
-            var seenBuildIndices = new HashSet<int>();
-            foreach (var mapping in buildSettingsMappings.OrderBy(static m => m.BuildIndex))
+            var seenBuildIndices = new HashSet<string>(pathComparer);
+            foreach (var mapping in buildSettingsMappings
+                .OrderBy(static m => m.BuildIndex)
+                .ThenBy(static m => m.SourceOriginalPath, pathComparer))
             {
-                if (string.IsNullOrWhiteSpace(mapping.ScenePath) || !seenBuildIndices.Add(mapping.BuildIndex))
+                var siblingDir = !string.IsNullOrWhiteSpace(mapping.SourceOriginalPath)
+                    ? Path.GetDirectoryName(mapping.SourceOriginalPath)
+                    : null;
+                var normSiblingDir = !string.IsNullOrWhiteSpace(siblingDir)
+                    ? SafeNormalizePath(siblingDir)
+                    : string.Empty;
+                var buildIndexKey = $"{normSiblingDir}\u001f{mapping.BuildIndex.ToString(CultureInfo.InvariantCulture)}";
+                if (string.IsNullOrWhiteSpace(mapping.ScenePath) || !seenBuildIndices.Add(buildIndexKey))
                 {
                     continue;
                 }
@@ -2917,22 +3046,26 @@ namespace AssetStudio.Modding
 
                 var entrySfName = mapping.LevelFileName;
                 var entryOrigPath = string.Empty;
-                if (sourceByFileName.TryGetValue(mapping.LevelFileName, out var matchedSource))
+                if (!string.IsNullOrEmpty(siblingDir))
+                {
+                    var candidate = Path.Combine(siblingDir, mapping.LevelFileName);
+                    var normCandidate = SafeNormalizePath(candidate);
+                    if (sourceByOrigPath.TryGetValue(normCandidate, out var matchedSibling))
+                    {
+                        entrySfName = matchedSibling.SerializedFileName;
+                        entryOrigPath = matchedSibling.OriginalPath;
+                    }
+                    else if (File.Exists(candidate))
+                    {
+                        entryOrigPath = candidate;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(entryOrigPath)
+                    && sourceByFileName.TryGetValue(mapping.LevelFileName, out var matchedSource))
                 {
                     entrySfName = matchedSource.SerializedFileName;
                     entryOrigPath = matchedSource.OriginalPath;
-                }
-                else if (!string.IsNullOrWhiteSpace(mapping.SourceOriginalPath))
-                {
-                    var siblingDir = Path.GetDirectoryName(mapping.SourceOriginalPath);
-                    if (!string.IsNullOrEmpty(siblingDir))
-                    {
-                        var candidate = Path.Combine(siblingDir, mapping.LevelFileName);
-                        if (File.Exists(candidate))
-                        {
-                            entryOrigPath = candidate;
-                        }
-                    }
                 }
 
                 mergedScenes.Add(new IndexedSceneRecord
@@ -3023,7 +3156,7 @@ namespace AssetStudio.Modding
                         }
                         else if (sourceByOrigPath.TryGetValue(normBundlePath, out var mappedSf))
                         {
-                            entrySfName = mappedSf;
+                            entrySfName = mappedSf.SerializedFileName;
                         }
                     }
 
@@ -3086,7 +3219,7 @@ namespace AssetStudio.Modding
                     continue;
                 }
 
-                var bestGoName = fileStatsBySfName.TryGetValue(sfName, out var stats) ? stats.BestGoName : string.Empty;
+                var bestGoName = TryGetFileStats(sfName, origPath, out var stats) ? stats.BestGoName : string.Empty;
                 var buildIdx = TryParseLevelBuildIndex(sfName);
                 var isLevelFile = buildIdx >= 0 || string.Equals(sfName, "mainData", StringComparison.OrdinalIgnoreCase);
                 var displayName = isLevelFile
@@ -3142,7 +3275,7 @@ namespace AssetStudio.Modding
                 if (string.Equals(heuristic.SourceKind, "SceneBundle", StringComparison.OrdinalIgnoreCase)
                     && !string.IsNullOrEmpty(sfName)
                     && string.Equals(heuristic.Name, sfName, StringComparison.OrdinalIgnoreCase)
-                    && fileStatsBySfName.TryGetValue(sfName, out var hStats)
+                    && TryGetFileStats(sfName, heuristic.EntryOriginalPath, out var hStats)
                     && !string.IsNullOrWhiteSpace(hStats.BestGoName))
                 {
                     finalRecord = new IndexedSceneRecord
@@ -3202,6 +3335,7 @@ namespace AssetStudio.Modding
                 .ThenBy(static s => s.BuildIndex)
                 .ThenBy(static s => s.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(static s => s.ScenePath, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(static s => s.EntryOriginalPath, pathComparer)
                 .ToList();
 
             for (var i = 0; i < orderedScenes.Count; i++)
@@ -3225,7 +3359,7 @@ namespace AssetStudio.Modding
             // named "<StageStem>_*" and 3D renderers) in O(N) so modular scenes report complete geometry counts and bind their stage prefabs.
             if (result.Scenes.Count > 0 && mbNamesBySfName.Count > 0)
             {
-                var scenesByStageStem = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var scenesByStageStem = new Dictionary<string, List<(string SerializedFileName, string OriginalPath)>>(StringComparer.OrdinalIgnoreCase);
                 for (var i = 0; i < result.Scenes.Count; i++)
                 {
                     var scene = result.Scenes[i];
@@ -3234,7 +3368,7 @@ namespace AssetStudio.Modding
                         continue;
                     }
 
-                    var bestGo = fileStatsBySfName.TryGetValue(scene.EntrySerializedFileName, out var st) ? st.BestGoName : null;
+                    var bestGo = TryGetFileStats(scene.EntrySerializedFileName, scene.EntryOriginalPath, out var st) ? st.BestGoName : null;
                     var stem = ExtractSceneStageStem(scene.Name, bestGo);
                     if (stem.Length < 6)
                     {
@@ -3243,13 +3377,15 @@ namespace AssetStudio.Modding
 
                     if (!scenesByStageStem.TryGetValue(stem, out var sfList))
                     {
-                        sfList = new List<string>(1);
+                        sfList = new List<(string, string)>(1);
                         scenesByStageStem[stem] = sfList;
                     }
 
-                    if (!sfList.Contains(scene.EntrySerializedFileName, StringComparer.OrdinalIgnoreCase))
+                    var sceneEntryOrig = scene.EntryOriginalPath ?? string.Empty;
+                    if (!sfList.Any(x => string.Equals(x.SerializedFileName, scene.EntrySerializedFileName, StringComparison.OrdinalIgnoreCase)
+                        && pathComparer.Equals(x.OriginalPath, sceneEntryOrig)))
                     {
-                        sfList.Add(scene.EntrySerializedFileName);
+                        sfList.Add((scene.EntrySerializedFileName, sceneEntryOrig));
                     }
                 }
 
@@ -3260,7 +3396,7 @@ namespace AssetStudio.Modding
                     {
                         if (IsSharedAssetsCompanionName(compSfName)
                             || coveredFileNames.Contains(compSfName)
-                            || !fileStatsBySfName.TryGetValue(compSfName, out var compStats)
+                            || !TryGetFileStats(compSfName, null, out var compStats)
                             || compStats.HasRenderSettings
                             || compStats.RendererCount <= 0)
                         {
@@ -3291,7 +3427,7 @@ namespace AssetStudio.Modding
                             var estGo = Math.Max(1, compStats.GameObjectCount / Math.Max(1, presetCount));
                             var estRend = Math.Max(1, compStats.RendererCount / Math.Max(1, presetCount));
 
-                            foreach (var sceneSfName in scenesByStageStem[matchedStem])
+                            foreach (var (sceneSfName, sceneOrigPath) in scenesByStageStem[matchedStem])
                             {
                                 if (string.Equals(sceneSfName, compSfName, StringComparison.OrdinalIgnoreCase))
                                 {
@@ -3307,13 +3443,26 @@ namespace AssetStudio.Modding
                                 if (!compList.Any(x => string.Equals(x.SerializedFileName, compSfName, StringComparison.OrdinalIgnoreCase)))
                                 {
                                     compList.Add((compSfName, compStats.OriginalPath));
+                                    var compositeSceneKey = BuildSceneFileStatsKey(sceneSfName, sceneOrigPath);
+                                    if (!string.IsNullOrEmpty(compositeSceneKey)
+                                        && result.SceneFileStats.TryGetValue(compositeSceneKey, out var curCompositeStats))
+                                    {
+                                        result.SceneFileStats[compositeSceneKey] = (
+                                            Math.Max(0, curCompositeStats.GameObjectCount) + estGo,
+                                            Math.Max(0, curCompositeStats.RendererCount) + estRend);
+                                    }
+
                                     if (result.SceneFileStats.TryGetValue(sceneSfName, out var curSceneStats))
                                     {
-                                        result.SceneFileStats[sceneSfName] = (
-                                            Math.Max(0, curSceneStats.GameObjectCount) + estGo,
-                                            Math.Max(0, curSceneStats.RendererCount) + estRend);
+                                        if (!string.Equals(compositeSceneKey, sceneSfName, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            result.SceneFileStats[sceneSfName] = (
+                                                Math.Max(0, curSceneStats.GameObjectCount) + estGo,
+                                                Math.Max(0, curSceneStats.RendererCount) + estRend);
+                                        }
                                     }
-                                    else
+                                    else if (string.IsNullOrEmpty(compositeSceneKey)
+                                        || !result.SceneFileStats.ContainsKey(compositeSceneKey))
                                     {
                                         result.SceneFileStats[sceneSfName] = (estGo, estRend);
                                     }

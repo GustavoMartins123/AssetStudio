@@ -1307,9 +1307,9 @@ public partial class MainWindow
             }
         }
 
-        (int GoCount, int RendererCount) LookupSceneStats(string? sfName, SerializedFile? loadedSf = null)
+        (int GoCount, int RendererCount) LookupSceneStats(string? sfName, string? originalPath = null, SerializedFile? loadedSf = null)
         {
-            if (!string.IsNullOrWhiteSpace(sfName) && discovered.SceneFileStats.TryGetValue(sfName, out var stats))
+            if (ProjectLoadingService.TryGetSceneFileStats(discovered.SceneFileStats, sfName, originalPath ?? loadedSf?.originalPath, out var stats))
             {
                 return stats;
             }
@@ -1398,7 +1398,8 @@ public partial class MainWindow
 
             var displayName = rich != null && !string.IsNullOrWhiteSpace(rich.Name) ? rich.Name : rawName;
             var isPreselected = ReferenceEquals(rootNode, activeSceneRoot);
-            var (goCount, rendererCount) = LookupSceneStats(sfName, sf);
+            var resolvedOrigPath = sf?.originalPath ?? rich?.EntryOriginalPath ?? string.Empty;
+            var (goCount, rendererCount) = LookupSceneStats(sfName, resolvedOrigPath, sf);
 
             AddCandidate(new SceneExportCandidate
             {
@@ -1408,7 +1409,7 @@ public partial class MainWindow
                 BuildIndex = rich?.BuildIndex ?? -1,
                 SourceKind = rich != null && !string.IsNullOrWhiteSpace(rich.SourceKind) ? rich.SourceKind : "Loaded",
                 SerializedFileName = sfName,
-                OriginalPath = sf?.originalPath ?? rich?.EntryOriginalPath ?? string.Empty,
+                OriginalPath = resolvedOrigPath,
                 ContainerKey = rich?.ContainerKey ?? string.Empty,
                 IsPreselected = isPreselected,
                 GameObjectCount = goCount,
@@ -1425,7 +1426,7 @@ public partial class MainWindow
                 continue;
             }
 
-            var (goCount, rendererCount) = LookupSceneStats(rec.EntrySerializedFileName);
+            var (goCount, rendererCount) = LookupSceneStats(rec.EntrySerializedFileName, rec.EntryOriginalPath);
 
             AddCandidate(new SceneExportCandidate
             {
@@ -1460,7 +1461,7 @@ public partial class MainWindow
                     continue;
                 }
 
-                var (goCount, rendererCount) = LookupSceneStats(sf.fileName, sf);
+                var (goCount, rendererCount) = LookupSceneStats(sf.fileName, existingPath ?? sf.originalPath, sf);
                 if (goCount <= 0)
                 {
                     continue;

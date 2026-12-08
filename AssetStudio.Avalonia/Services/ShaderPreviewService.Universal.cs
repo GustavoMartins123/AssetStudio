@@ -130,6 +130,7 @@ internal static partial class ShaderPreviewService
         var light = PreviewLights[0];
         var operations = new List<ShaderPreviewOperation>();
         var errors = new List<string>();
+        bool primaryUniversalForwardFailed = false;
         foreach (var mode in UniversalColorModes)
         {
             foreach (var definition in subShader.Passes.Where(pass =>
@@ -146,11 +147,17 @@ internal static partial class ShaderPreviewService
                 catch (Exception error) when (error is NotSupportedException or System.IO.InvalidDataException)
                 {
                     errors.Add($"{definition.DisplayName}: {error.Message}");
+                    if (IsPrimaryUniversalForwardMode(definition.LightMode))
+                    {
+                        primaryUniversalForwardFailed = true;
+                    }
                 }
             }
         }
 
-        if (operations.Count == 0)
+        var draws = operations.OfType<ShaderPreviewDraw>().ToArray();
+        if (draws.Length == 0
+            || (primaryUniversalForwardFailed && errors.Count > 0 && draws.All(IsSecondarySrpDefaultUnlit)))
         {
             throw new NotSupportedException(errors.Count == 0
                 ? $"'{reader.Name}' has no Universal Render Pipeline color pass."
