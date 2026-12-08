@@ -78,6 +78,17 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
     }
 
+    public bool IsRenderBusy
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _pendingRender != null || _activeRenderCts != null;
+            }
+        }
+    }
+
     internal Task Completion => _exitCompletion.Task;
 
     public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work) =>

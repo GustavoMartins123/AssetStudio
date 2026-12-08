@@ -275,6 +275,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             }
 
             Interlocked.Increment(ref _missingMaterialCount);
+            if (item.MaterialPathId == 0 && item.TerrainDataId.Length == 0)
+            {
+                return null;
+            }
             string warnKey = BuildMaterialFailureKey(item);
             string diagnostic = item.TerrainDataId.Length != 0 && item.MaterialPathId == 0
                 ? "the Terrain component has no material template"
@@ -3383,7 +3387,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         }
     }
 
-    private string BuildMissingMaterialDiagnostic(Scene3DRenderItem item, int slot)
+    internal string BuildMissingMaterialDiagnostic(Scene3DRenderItem item, int slot)
     {
         string targetFile = !string.IsNullOrWhiteSpace(item.MaterialSourceFileName)
             ? item.MaterialSourceFileName
@@ -3398,6 +3402,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         else if (string.IsNullOrWhiteSpace(targetFile) && item.MaterialPathId == 0 && item.GameObjectPathId == 0)
         {
             hint = "no material or renderer reference";
+        }
+        else if (item.MaterialPathId == 0)
+        {
+            hint = "renderer has no material assigned (PathID=0)";
         }
         else
         {

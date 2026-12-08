@@ -913,23 +913,115 @@ namespace AssetStudio.Interchange
                 result.Errors.Add($"ASCII FBX has unbalanced braces (net balance {braceBalance}).");
             }
 
-            result.ModelCount = CountOccurrences(text, "\tModel: ") + CountOccurrences(text, "    Model: ");
-            result.GeometryCount = CountOccurrences(text, "\"Mesh\" {");
-            result.MaterialCount = CountOccurrences(text, "Material::");
-            result.SkinCount = CountOccurrences(text, "\"Skin\" {");
-            result.ClusterCount = CountOccurrences(text, "\"Cluster\" {");
-            result.BlendShapeCount = CountOccurrences(text, "\"BlendShape\" {");
-            result.BlendShapeChannelCount = CountOccurrences(text, "\"BlendShapeChannel\" {");
-            result.AnimStackCount = CountOccurrences(text, "AnimStack::");
-            result.AnimLayerCount = CountOccurrences(text, "AnimLayer::");
-            result.AnimCurveNodeCount = CountOccurrences(text, "AnimCurveNode::");
-            result.AnimCurveCount = CountOccurrences(text, "AnimCurve::");
-            result.UvLayerCount = CountOccurrences(text, "LayerElementUV:");
-            result.NormalLayerCount = CountOccurrences(text, "LayerElementNormal:");
-            result.TangentLayerCount = CountOccurrences(text, "LayerElementTangent:");
-            result.BinormalLayerCount = CountOccurrences(text, "LayerElementBinormal:");
-            result.ColorLayerCount = CountOccurrences(text, "LayerElementColor:");
-            result.ConnectionCount = CountOccurrences(text, "C: \"");
+            int modelCount = 0;
+            int geometryCount = 0;
+            int materialCount = 0;
+            int skinCount = 0;
+            int clusterCount = 0;
+            int blendShapeCount = 0;
+            int blendShapeChannelCount = 0;
+            int animStackCount = 0;
+            int animLayerCount = 0;
+            int animCurveNodeCount = 0;
+            int animCurveCount = 0;
+            int uvLayerCount = 0;
+            int normalLayerCount = 0;
+            int tangentLayerCount = 0;
+            int binormalLayerCount = 0;
+            int colorLayerCount = 0;
+            int connectionCount = 0;
+
+            using (var reader = new StringReader(text))
+            {
+                string? rawLine;
+                while ((rawLine = reader.ReadLine()) != null)
+                {
+                    var line = rawLine.AsSpan().TrimStart();
+                    if (line.IsEmpty || line[0] == ';')
+                    {
+                        continue;
+                    }
+
+                    if (line.StartsWith("Model:", StringComparison.Ordinal))
+                    {
+                        modelCount++;
+                    }
+                    else if (line.StartsWith("Geometry:", StringComparison.Ordinal)
+                        && line.Contains("\"Mesh\" {", StringComparison.Ordinal))
+                    {
+                        geometryCount++;
+                    }
+                    else if (line.StartsWith("Material:", StringComparison.Ordinal))
+                    {
+                        materialCount++;
+                    }
+                    else if (line.StartsWith("Deformer:", StringComparison.Ordinal))
+                    {
+                        if (line.Contains("\"Skin\" {", StringComparison.Ordinal)) skinCount++;
+                        else if (line.Contains("\"Cluster\" {", StringComparison.Ordinal)) clusterCount++;
+                        else if (line.Contains("\"BlendShape\" {", StringComparison.Ordinal)) blendShapeCount++;
+                        else if (line.Contains("\"BlendShapeChannel\" {", StringComparison.Ordinal)) blendShapeChannelCount++;
+                    }
+                    else if (line.StartsWith("AnimationStack:", StringComparison.Ordinal))
+                    {
+                        animStackCount++;
+                    }
+                    else if (line.StartsWith("AnimationLayer:", StringComparison.Ordinal))
+                    {
+                        animLayerCount++;
+                    }
+                    else if (line.StartsWith("AnimationCurveNode:", StringComparison.Ordinal))
+                    {
+                        animCurveNodeCount++;
+                    }
+                    else if (line.StartsWith("AnimationCurve:", StringComparison.Ordinal))
+                    {
+                        animCurveCount++;
+                    }
+                    else if (line.StartsWith("LayerElementUV:", StringComparison.Ordinal))
+                    {
+                        uvLayerCount++;
+                    }
+                    else if (line.StartsWith("LayerElementNormal:", StringComparison.Ordinal))
+                    {
+                        normalLayerCount++;
+                    }
+                    else if (line.StartsWith("LayerElementTangent:", StringComparison.Ordinal))
+                    {
+                        tangentLayerCount++;
+                    }
+                    else if (line.StartsWith("LayerElementBinormal:", StringComparison.Ordinal))
+                    {
+                        binormalLayerCount++;
+                    }
+                    else if (line.StartsWith("LayerElementColor:", StringComparison.Ordinal))
+                    {
+                        colorLayerCount++;
+                    }
+                    else if (line.StartsWith("C: \"", StringComparison.Ordinal))
+                    {
+                        connectionCount++;
+                    }
+                }
+            }
+
+            result.ModelCount = modelCount;
+            result.GeometryCount = geometryCount;
+            result.MaterialCount = materialCount;
+            result.SkinCount = skinCount;
+            result.ClusterCount = clusterCount;
+            result.BlendShapeCount = blendShapeCount;
+            result.BlendShapeChannelCount = blendShapeChannelCount;
+            result.AnimStackCount = animStackCount;
+            result.AnimLayerCount = animLayerCount;
+            result.AnimCurveNodeCount = animCurveNodeCount;
+            result.AnimCurveCount = animCurveCount;
+            result.UvLayerCount = uvLayerCount;
+            result.NormalLayerCount = normalLayerCount;
+            result.TangentLayerCount = tangentLayerCount;
+            result.BinormalLayerCount = binormalLayerCount;
+            result.ColorLayerCount = colorLayerCount;
+            result.ConnectionCount = connectionCount;
 
             if (text.Contains("FBXVersion: 7500", StringComparison.Ordinal))
             {
@@ -939,18 +1031,6 @@ namespace AssetStudio.Interchange
             {
                 result.Version = 7400;
             }
-        }
-
-        private static int CountOccurrences(string haystack, string needle)
-        {
-            int count = 0;
-            int idx = 0;
-            while ((idx = haystack.IndexOf(needle, idx, StringComparison.Ordinal)) >= 0)
-            {
-                count++;
-                idx += needle.Length;
-            }
-            return count;
         }
     }
 }

@@ -276,11 +276,13 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         {
             throw new InvalidDataException("Structured buffer requires a positive stride dividing the initial data length.");
         }
+        bool dynamicConstant = mutable && kind == PreviewBufferKind.Constant;
         var desc = new BufferDesc
         {
             ByteWidth = checked((uint)initialData.Length),
-            Usage = mutable ? 0u : 1u,
+            Usage = dynamicConstant ? 2u : (mutable ? 0u : 1u),
             BindFlags = bindFlags,
+            CpuAccess = dynamicConstant ? 0x10000u : 0u,
             StructureStride = structured ? (uint)structureStride : 0u,
             MiscFlags = structured ? 0x40u : 0u
         };
@@ -292,13 +294,50 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         }
         nint shaderView = structured ? CreateStructuredView(buffer, (uint)(initialData.Length / structureStride)) : 0;
         int id = _nextHandleId++;
-        _buffers.Add(id, new BufferResource(buffer, shaderView));
+        _buffers.Add(id, new BufferResource(buffer, shaderView, initialData.Length, dynamicConstant));
         return new GpuBufferHandle(id);
     }
+
+    internal bool IsBufferDynamic(GpuBufferHandle handle) =>
+        _buffers.TryGetValue(handle.Id, out var resource) && resource.IsDynamic;
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
     {
         var resource = GetBuffer(buffer);
+        if (resource.IsDynamic)
+        {
+            if (data.Length > resource.ByteWidth)
+            {
+                throw new ArgumentException("Update data exceeds the constant buffer size.", nameof(data));
+            }
+            MappedResource mapped = default;
+            int hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, MappedResource*, int>)Slot(_context, 14))(
+                _context, resource.Buffer, 0, 4u /* D3D11_MAP_WRITE_DISCARD */, 0, &mapped);
+            Check(hr, "map a dynamic constant buffer");
+            try
+            {
+                if (mapped.Data == null)
+                {
+                    throw new InvalidOperationException("Direct3D 11 returned a null pointer while mapping a dynamic constant buffer.");
+                }
+                if (!data.IsEmpty)
+                {
+                    fixed (byte* bytes = data)
+                    {
+                        Buffer.MemoryCopy(bytes, mapped.Data, resource.ByteWidth, data.Length);
+                    }
+                }
+                if (data.Length < resource.ByteWidth)
+                {
+                    new Span<byte>((byte*)mapped.Data + data.Length, resource.ByteWidth - data.Length).Clear();
+                }
+            }
+            finally
+            {
+                ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, resource.Buffer, 0);
+            }
+            return;
+        }
         fixed (byte* bytes = data)
         {
             UpdateResource(resource.Buffer, bytes, 0);
@@ -1648,7 +1687,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         public void Dispose() { }
     }
 
-    private readonly record struct BufferResource(nint Buffer, nint ShaderView);
+    private readonly record struct BufferResource(nint Buffer, nint ShaderView, int ByteWidth, bool IsDynamic);
     private readonly record struct ComputeBufferResource(nint Buffer, nint ShaderView, nint UnorderedView);
     private readonly record struct AppendBufferResource(nint Buffer, nint ShaderView, nint AppendView, nint DrawArguments);
     private sealed class TextureResource(nint image, nint shaderView, nint renderView, nint depthView,

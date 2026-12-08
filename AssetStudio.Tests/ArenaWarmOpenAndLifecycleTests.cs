@@ -552,7 +552,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void LifecycleCleanup_KeyOriginIdPool_SqliteReadPool_AndVirtualAssetList_ReleaseAllResources()
         {
-            // 1) AssetHandle.ClearSourceHashCache() clears AssetHandleOrigin.KeyOriginIdPool
+            // 1) AssetHandle.ClearSourceHashCache() clears OriginPool while keeping KeyOriginIdPool monotonic and stable
             var keyOriginField = typeof(AssetHandleOrigin).GetField("KeyOriginIdPool", BindingFlags.NonPublic | BindingFlags.Static);
             Assert.NotNull(keyOriginField);
             var keyOriginPool = Assert.IsType<ConcurrentDictionary<string, int>>(keyOriginField!.GetValue(null));
@@ -564,12 +564,13 @@ namespace AssetStudio.Tests
             Assert.True(keyOriginPool.ContainsKey(originBefore.UniqueIdPrefix));
 
             AssetHandle.ClearSourceHashCache();
-            Assert.False(keyOriginPool.ContainsKey(originBefore.UniqueIdPrefix));
+            Assert.True(keyOriginPool.ContainsKey(originBefore.UniqueIdPrefix));
 
-            // Re-interning works cleanly after clear with deterministic hash & fresh origin ID
+            // Re-interning works cleanly after clear with deterministic hash & identical KeyOriginId
             var originAfter = AssetHandleOrigin.Intern(probeFile, probePath);
             Assert.Equal(originBefore.SourceHash, originAfter.SourceHash);
             Assert.Equal(originBefore.UniqueIdPrefix, originAfter.UniqueIdPrefix);
+            Assert.Equal(originBefore.KeyOriginId, originAfter.KeyOriginId);
             Assert.True(keyOriginPool.ContainsKey(originAfter.UniqueIdPrefix));
 
             // 2) SQLiteProjectIndexCache.ReleaseReadConnections() drops all idle read pools across switched projects

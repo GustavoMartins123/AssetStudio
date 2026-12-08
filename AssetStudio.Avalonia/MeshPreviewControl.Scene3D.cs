@@ -749,14 +749,42 @@ void main()
 
         internal void SetSceneShaderOccluder(Scene3DPreviewSnapshot snapshot, int meshIndex, Scene3DOccluderMesh occluder)
         {
+            SetSceneShaderOccluders(snapshot, [(meshIndex, occluder)]);
+        }
+
+        internal void SetSceneShaderOccluders(
+            Scene3DPreviewSnapshot snapshot,
+            IReadOnlyList<(int MeshIndex, Scene3DOccluderMesh Occluder)> batch)
+        {
+            if (batch == null || batch.Count == 0)
+            {
+                return;
+            }
+
             lock (scene3DUploadLock)
             {
-                if (!ReferenceEquals(activeSceneSnapshot, snapshot) || (uint)meshIndex >= (uint)snapshot.UniqueMeshCount)
+                if (!ReferenceEquals(activeSceneSnapshot, snapshot) || snapshot.UniqueMeshCount <= 0)
+                {
                     return;
+                }
+
                 var occluders = EnsureOccluderArrayCapacityLocked(scene3DLoadCounter, snapshot.UniqueMeshCount);
-                occluders[meshIndex] = occluder;
-                System.Threading.Interlocked.Increment(ref sceneOccluderMeshVersion);
-                InvalidateSceneOcclusionCuller();
+                bool anyUpdated = false;
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var (meshIndex, occluder) = batch[i];
+                    if ((uint)meshIndex < (uint)snapshot.UniqueMeshCount && occluder is { IsValid: true })
+                    {
+                        occluders[meshIndex] = occluder;
+                        anyUpdated = true;
+                    }
+                }
+
+                if (anyUpdated)
+                {
+                    System.Threading.Interlocked.Increment(ref sceneOccluderMeshVersion);
+                    InvalidateSceneOcclusionCuller();
+                }
             }
         }
 
