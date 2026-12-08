@@ -409,13 +409,12 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         nint shaderView = 0;
         if ((desc.Usage & PreviewTextureUsage.ShaderResource) != 0)
         {
-            if (depth32Stencil8)
+            if (desc.Format == PreviewTextureFormat.Depth32Float)
             {
-                shaderView = CreateDepth32Stencil8ShaderView(image, checked((uint)desc.SampleCount));
-            }
-            else if (desc.Format == PreviewTextureFormat.Depth32Float)
-            {
-                shaderView = CreateDepth32ShaderView(image, checked((uint)desc.SampleCount));
+                int viewFormat = depth32Stencil8 ? DxgiR32FloatX8X24Typeless : DxgiR32Float;
+                shaderView = desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray && desc.SampleCount == 1
+                    ? CreateTexture2DArrayView(image, viewFormat, effectiveDesc.MipLevels, desc.ArraySize)
+                    : CreateDepthShaderView(image, viewFormat, desc.SampleCount);
             }
             else if (cube)
             {
@@ -1369,26 +1368,15 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         return CreateView(10, texture, "create the 32-bit depth-stencil view", &desc);
     }
 
-    private nint CreateDepth32ShaderView(nint texture, uint samples)
+    private nint CreateDepthShaderView(nint texture, int format, int samples)
     {
         var desc = new ShaderViewDesc
         {
-            Format = DxgiR32Float,
+            Format = format,
             Dimension = samples == 1 ? 4 : 6,
             MipLevels = samples == 1 ? 1u : 0u
         }; // TEXTURE2D or TEXTURE2DMS
         return CreateView(7, texture, "create the depth shader resource view", &desc);
-    }
-
-    private nint CreateDepth32Stencil8ShaderView(nint texture, uint samples)
-    {
-        var desc = new ShaderViewDesc
-        {
-            Format = DxgiR32FloatX8X24Typeless,
-            Dimension = samples == 1 ? 4 : 6,
-            MipLevels = samples == 1 ? 1u : 0u
-        }; // TEXTURE2D or TEXTURE2DMS
-        return CreateView(7, texture, "create the depth-stencil shader resource view", &desc);
     }
 
     private nint CreateView(int slot, nint texture, string operation, void* desc = null)

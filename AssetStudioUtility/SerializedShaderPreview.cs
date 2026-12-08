@@ -140,7 +140,7 @@ namespace AssetStudio
             return new Pass(source.m_State.m_Name, tags.GetValueOrDefault("LightMode", "Always"), source, names,
                 Variants(source.progVertex, ShaderPreviewProgramKind.Vertex), Variants(source.progFragment, ShaderPreviewProgramKind.Pixel),
                 Variants(source.progGeometry, ShaderPreviewProgramKind.Geometry), Variants(source.progHull, ShaderPreviewProgramKind.Hull),
-                Variants(source.progDomain, ShaderPreviewProgramKind.Domain));
+                Variants(source.progDomain, ShaderPreviewProgramKind.Domain)) { HasLightModeTag = tags.ContainsKey("LightMode") };
 
             string ResolveKeyword(ushort index)
             {

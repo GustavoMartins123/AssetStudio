@@ -262,7 +262,7 @@ namespace AssetStudio
                 }
             }
             return new ShaderPreviewPassDefinition(PassType.Normal, name, tags.GetValueOrDefault("LightMode", "Always"),
-                state.ToString(), vertex, fragment) { GeometryIndices = geometry };
+                state.ToString(), vertex, fragment) { GeometryIndices = geometry, HasLightModeTag = tags.ContainsKey("LightMode") };
         }
 
         private void CollectState(string field, StringBuilder state)

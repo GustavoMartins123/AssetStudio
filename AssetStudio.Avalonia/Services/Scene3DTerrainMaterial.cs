@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
 using Vec4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
@@ -41,6 +42,10 @@ internal sealed partial class Scene3DShaderAssetSession
         ShaderPreviewSceneCache cache, Func<Shader, Material?, Scene3DShaderPrepareOptions?, ShaderPreviewScene> prepare,
         CancellationToken token)
     {
+        var reader = cache.GetOrAddReader(shader);
+        bool hdrp = reader.Name == HdrpTerrainLit.ShaderName;
+        if (!hdrp && (options.ScenePipeline == RenderPipelineKind.Hdrp || !reader.TextureDefaults.ContainsKey("_Control")))
+            return prepare(shader, material, options);
         var mesh = options.TerrainMesh!;
         var data = mesh.SourceTerrain ?? ReadTerrainData(mesh.MeshSourceFileName, mesh.MeshOriginalPath, mesh.MeshPathId, token);
         var layers = TerrainMeshConverter.ReadPaintLayers(data, (file, ptr) => ReadTerrainReference(file, ptr, ClassIDType.TerrainLayer, token));
@@ -48,8 +53,10 @@ internal sealed partial class Scene3DShaderAssetSession
         if (controls.Count == 0 || controls.Count != (layers.Length + 3) / 4)
             throw new InvalidDataException($"Terrain '{data.m_Name}' declares {layers.Length} layers and {controls.Count} control maps.");
 
+        if (hdrp && layers.Length > 8)
+            throw new NotSupportedException($"HDRP Terrain Lit supports at most eight layers. Terrain '{data.m_Name}' declares {layers.Length}.");
         var scene = prepare(shader, material, options with { TerrainLayers = BindGroup(0) });
-        if (controls.Count == 1) return scene;
+        if (hdrp || controls.Count == 1) return scene;
         string? addName = shader.m_ParsedForm?.m_Dependencies.FirstOrDefault(d => d.from == "AddPassShader")?.to;
         if (string.IsNullOrEmpty(addName))
             throw new NotSupportedException($"Terrain shader '{scene.ShaderName}' does not declare an additional layer pass.");
@@ -92,19 +99,31 @@ internal sealed partial class Scene3DShaderAssetSession
         {
             var bindings = new Scene3DTerrainLayerBindings(layers.Length);
             var values = bindings.Values;
-            var map = ReadTexture(data.assetsFile, controls[group], false);
-            bindings.Textures.Add("_Control", map);
-            values["_Control_ST"] = new(1, 1, 0, 0);
-            values["_Control_TexelSize"] = new(1f / map.Width, 1f / map.Height, map.Width, map.Height);
-            values["_NumLayersCount"] = new(layers.Length);
-            var size = data.m_Heightmap.TerrainSize;
-            for (int slot = 0; slot < 4 && group * 4 + slot < layers.Length; slot++)
+            int groupCount = hdrp ? controls.Count : 1;
+            for (int i = 0; i < groupCount; i++)
             {
-                if (layers[group * 4 + slot] is not { } layer) continue;
+                string name = hdrp ? $"_Control{i}" : "_Control";
+                var map = ReadTexture(data.assetsFile, controls[group + i], false);
+                bindings.Textures.Add(name, map);
+                values[name + "_TexelSize"] = new(1f / map.Width, 1f / map.Height, map.Width, map.Height);
+            }
+            if (!hdrp)
+            {
+                values["_Control_ST"] = new(1, 1, 0, 0);
+                values["_NumLayersCount"] = new(layers.Length);
+            }
+            var size = data.m_Heightmap.TerrainSize;
+            for (int slot = 0; slot < groupCount * 4 && group * 4 + slot < layers.Length; slot++)
+            {
+                if (layers[group * 4 + slot] is not { } layer)
+                {
+                    if (hdrp) throw new InvalidDataException($"Terrain '{data.m_Name}' has no TerrainLayer in slot {slot}.");
+                    continue;
+                }
                 var tile = layer.TileSize;
                 if (!(tile.X > 0 && tile.Y > 0))
                     throw new InvalidDataException($"Invalid tile size on terrain '{data.m_Name}', layer {group * 4 + slot}.");
-                bindings.Textures[$"_Splat{slot}"] = ReadTexture(layer.File, layer.Diffuse, options.UseUniversalPipeline);
+                bindings.Textures[$"_Splat{slot}"] = ReadTexture(layer.File, layer.Diffuse, hdrp || options.UseUniversalPipeline);
                 values[$"_Splat{slot}_ST"] = new(size.X / tile.X, size.Z / tile.Y, layer.TileOffset.X / tile.X, layer.TileOffset.Y / tile.Y);
                 values[$"_Metallic{slot}"] = new(layer.Metallic);
                 values[$"_Smoothness{slot}"] = new(layer.Smoothness);
@@ -124,6 +143,7 @@ internal sealed partial class Scene3DShaderAssetSession
                     values[$"_LayerHasMask{slot}"] = Vec4.One;
                 }
             }
+            if (hdrp) HdrpTerrainLit.BindUnusedChannels(bindings);
             return bindings;
         }
 

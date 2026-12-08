@@ -1708,12 +1708,25 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         ResetWriteMasksForClear();
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _blitReadFbo);
         _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, _blitDrawFbo);
-        Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, src, 0, 0);
-        Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, dst, 0, 0);
-        _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-        _gl.DrawBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
+        bool depth = src.Desc.Format == PreviewTextureFormat.Depth32Float && dst.Desc.Format == src.Desc.Format;
+        uint attachment = depth ? GlDispatchTable.GL_DEPTH_ATTACHMENT : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        uint colorBuffer = depth ? GlDispatchTable.GL_NONE : GlDispatchTable.GL_COLOR_ATTACHMENT0;
+        if (depth)
+        {
+            _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
+            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, 0, 0);
+        }
+        Attach2DOrMsaa(_blitReadFbo, GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, src, 0, 0);
+        Attach2DOrMsaa(_blitDrawFbo, GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, dst, 0, 0);
+        _gl.ReadBuffer(colorBuffer);
+        _gl.DrawBuffer(colorBuffer);
         _gl.BlitFramebuffer(0, 0, src.Desc.Width, src.Desc.Height, 0, 0, dst.Desc.Width, dst.Desc.Height,
-            GlDispatchTable.GL_COLOR_BUFFER_BIT, GlDispatchTable.GL_NEAREST);
+            depth ? GlDispatchTable.GL_DEPTH_BUFFER_BIT : GlDispatchTable.GL_COLOR_BUFFER_BIT, GlDispatchTable.GL_NEAREST);
+        if (depth)
+        {
+            _gl.FramebufferTexture(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, 0, 0);
+            _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, 0, 0);
+        }
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
         _gl.BindFramebuffer(GlDispatchTable.GL_DRAW_FRAMEBUFFER, 0);
         dst.ShadowDepthMirrorDirty = true;

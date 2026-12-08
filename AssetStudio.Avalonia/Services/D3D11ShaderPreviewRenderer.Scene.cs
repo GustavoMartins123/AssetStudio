@@ -1098,6 +1098,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _hasLastFrameTime;
         private GpuTextureHandle _target, _depthTexture, _transparentDepthTexture;
         private ShaderPreviewRenderer.GpuTexture _opaqueCopy, _depthCopy;
+        private GpuTextureHandle _depthArrayCopy;
         private readonly HashSet<DynamicTextureKind> _decalInputs = new();
         private readonly Dictionary<DynamicTextureKind, GpuTextureHandle> _decalTargets = new();
         private GpuGraphicsPipelineHandle _skyPipeline;
@@ -1237,8 +1238,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GlossyEnvironmentCube = 9,
             ReflectionProbeAtlas = 10,
             DecalColor,
-            DecalNormal
+            DecalNormal,
+            CameraDepthArray
         }
+
+        [Flags]
+        private enum CameraDepthViews : byte { None = 0, Texture2D = 1, Texture2DArray = 2 }
 
         private enum DynamicStructuredKind : byte
         {
@@ -1639,6 +1644,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 FrameValues = frameValues;
                 OwnedConstantBuffers = ownedConstantBuffers;
                 HasCameraTextures = scene.CameraTextures.Count > 0 || grabTextures.Count > 0;
+                if (scene.CameraTextures.Count > 0)
+                {
+                    if (passes.Any(p => p.AnyTextureHasKind(DynamicTextureKind.CameraDepth))) DepthViews |= CameraDepthViews.Texture2D;
+                    if (passes.Any(p => p.AnyTextureHasKind(DynamicTextureKind.CameraDepthArray))) DepthViews |= CameraDepthViews.Texture2DArray;
+                }
                 UsesDynamicPerDrawTextures = passes.Any(static p => p.UsesDynamicPerDrawTextures);
                 UsesForwardPlusBuffers = passes.Any(static p => p.UsesForwardPlusBuffers);
                 UsesProbeRotation = passes.Any(static p => p.Operation.Pass.Keywords.Contains("REFLECTION_PROBE_ROTATION", StringComparer.Ordinal));
@@ -1654,6 +1664,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool IsLinear { get; }
             public bool IsDeferredGBuffer { get; }
             public bool HasCameraTextures { get; }
+            public CameraDepthViews DepthViews { get; }
             public bool UsesScreenSpaceShadow { get; }
             public bool UsesProbeAtlas { get; }
             public bool UsesProbeRotation { get; }
@@ -2397,6 +2408,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool anyOpaqueSamplesCamera = false;
                 bool anyTransparentSamplesCamera = false;
                 bool anyBuiltInScreenSpaceShadow = false;
+                var depthViews = CameraDepthViews.None;
                 bool anyForwardPlusMaterial = false;
                 bool needsProbeAtlas = false;
                 bool anyFallbackDraw = false;
@@ -2457,6 +2469,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                         _visibleScratch.Add(d);
                         anyForwardPlusMaterial |= mat.UsesForwardPlusBuffers;
+                        depthViews |= mat.DepthViews;
                         needsProbeAtlas |= mat.UsesProbeAtlas;
                         if (mat.Transparent)
                         {
@@ -2518,7 +2531,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     _device.ClearBindings();
                     _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-                    _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                    CopyCameraDepth(depthViews);
                 }
 
                 // 3. Prepare Fallback PBR Frame CB once if any fallback draw exists
@@ -2557,7 +2570,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     _device.ClearBindings();
                     _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-                    _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                    CopyCameraDepth(depthViews);
                 }
 
                 // 7. Unified Transparent Pass (ALL real transparents + Fallback PBR transparents sorted back-to-front directly into _hdrTarget)
@@ -3069,6 +3082,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool anyOpaqueSamplesCamera = false;
                 bool anyTransparentSamplesCamera = false;
                 bool anyBuiltinOpaque = false;
+                var depthViews = CameraDepthViews.None;
 
                 for (int i = 0; i < draws.Count; i++)
                 {
@@ -3076,6 +3090,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (!d.IsFallbackPbr && _materials.TryGetValue(d.MaterialKey, out var mat) && _meshes.ContainsKey(d.MeshKey))
                     {
                         _visibleScratch.Add(d);
+                        depthViews |= mat.DepthViews;
                         if (mat.Transparent)
                         {
                             _transparentScratch.Add(d);
@@ -3147,7 +3162,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     _device.ClearBindings();
                     _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-                    _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                    CopyCameraDepth(depthViews);
                 }
 
                 var rendered = new HashSet<int>(_visibleScratch.Count);
@@ -3206,7 +3221,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (anyTransparentSamplesCamera)
                     {
                         _device.UpdateTexture2D(_opaqueCopy.Image, MemoryMarshal.AsBytes(srpHdr.AsSpan()), checked(width * 8));
-                        _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                        CopyCameraDepth(depthViews);
                     }
 
                     if (_transparentScratch.Count == 0)
@@ -3232,7 +3247,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (anyTransparentSamplesCamera)
                     {
                         _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
-                        _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+                        CopyCameraDepth(depthViews);
                     }
 
                     opaqueColors = useHdrTarget
@@ -4230,6 +4245,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return _opaqueCopy;
                 case DynamicTextureKind.CameraDepth:
                     return _depthCopy;
+                case DynamicTextureKind.CameraDepthArray:
+                    return new(_depthArrayCopy, _depthCopy.Sampler);
                 case DynamicTextureKind.DecalColor:
                 case DynamicTextureKind.DecalNormal:
                     return new(_decalTargets[tex.DynamicKind], _depthCopy.Sampler);
@@ -4950,11 +4967,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     {
                         throw new NotSupportedException($"texture '{binding.Name}' is provided by the camera");
                     }
-                    compiledTextures[i] = new CompiledTextureBinding(
-                        binding.Slot,
-                        binding.SamplerSlot,
-                        ShaderPreviewService.IsCameraDepthInput(name) ? DynamicTextureKind.CameraDepth : DynamicTextureKind.CameraOpaque,
-                        StaticTexture: default);
+                    var kind = !ShaderPreviewService.IsCameraDepthInput(name) ? DynamicTextureKind.CameraOpaque
+                        : binding.Dimension == ShaderPreviewTextureDimension.Texture2DArray ? DynamicTextureKind.CameraDepthArray
+                        : DynamicTextureKind.CameraDepth;
+                    compiledTextures[i] = new(binding.Slot, binding.SamplerSlot, kind, default);
                 }
                 else if (scene.UniversalPipeline && binding.Dimension == ShaderPreviewTextureDimension.Texture2D
                     && name is "_DBufferTexture0" or "_DBufferTexture1" or "_DBufferTexture2")
@@ -5542,6 +5558,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return true;
             }
+
+            if (scene.PipelineKind == RenderPipelineKind.Hdrp && name == "_ViewForward")
+                return true;
 
             if (name.EndsWith("_TexelSize", StringComparison.Ordinal))
             {
@@ -6136,6 +6155,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void CopyCameraDepth(CameraDepthViews views)
+        {
+            if ((views & CameraDepthViews.Texture2D) != 0)
+                _device.CopyColor(_depthTexture, _depthCopy.Image, resolveMultisample: false);
+            if ((views & CameraDepthViews.Texture2DArray) == 0) return;
+
+            if (!_depthArrayCopy.IsValid)
+            {
+                _depthArrayCopy = _device.CreateTexture(new PreviewTextureDesc(_targetWidth, _targetHeight,
+                    PreviewTextureFormat.Depth32Float, PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
+                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, IncludeStencil: _device.BackendKind == ShaderPreviewBackendKind.Direct3D11));
+                _targetTextures.Add(_depthArrayCopy);
+            }
+            _device.CopyColor(_depthTexture, _depthArrayCopy, resolveMultisample: false);
+        }
+
         private void EnsureTargets(int width, int height, bool unifiedMode)
         {
             bool effectiveLinear = unifiedMode || _linearMaterials;
@@ -6156,6 +6191,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             _targetTextures.Clear();
+            _depthArrayCopy = default;
             _decalTargets.Clear();
             _targetSamplers.Clear();
             _targetWidth = width;

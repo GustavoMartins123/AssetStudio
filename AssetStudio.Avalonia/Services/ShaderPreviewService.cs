@@ -513,12 +513,19 @@ internal static partial class ShaderPreviewService
         {
             foreach (var (name, texture) in layerGroup.Textures) textures[name] = texture;
             foreach (var (name, value) in layerGroup.Values) values[name] = value;
-            if (layerGroup.HasNormals) enabled.Add("_NORMALMAP");
-            if (layerGroup.HasMasks) enabled.Add("_MASKMAP");
-            if (layerGroup.LayerCount > 4) enabled.Remove("_TERRAIN_BLEND_HEIGHT");
-            // These patches already carry heightmap positions and normals.
+            if (pipelineProvider.Kind == RenderPipelineKind.Hdrp)
+            {
+                HdrpTerrainLit.ConfigureKeywords(layerGroup, enabled);
+            }
+            else
+            {
+                if (layerGroup.HasNormals) enabled.Add("_NORMALMAP");
+                if (layerGroup.HasMasks) enabled.Add("_MASKMAP");
+                if (layerGroup.LayerCount > 4) enabled.Remove("_TERRAIN_BLEND_HEIGHT");
+                enabled.Remove("_TERRAIN_INSTANCED_PERPIXEL_NORMAL");
+            }
+            // The uploaded patches already contain heightmap positions and normals.
             enabled.Remove("INSTANCING_ON");
-            enabled.Remove("_TERRAIN_INSTANCED_PERPIXEL_NORMAL");
         }
         if (forceLinearSkybox)
         {
@@ -699,7 +706,7 @@ internal static partial class ShaderPreviewService
         {
             TreeBillboardPreview.Prepare(shader, values, textures, Resolve<Shader>, Resolve<Texture>, cancellationToken);
         }
-        else if (geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane &&
+        else if (pipelineProvider.Kind != RenderPipelineKind.Hdrp && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane &&
             operations.All(operation => operation is ShaderPreviewDraw draw && draw.Pass.LightMode.Equals("Always", StringComparison.OrdinalIgnoreCase)))
         {
             // An image effect chooses a pass for its blit. Its passes are not successive draws on the material sphere.
@@ -767,7 +774,7 @@ internal static partial class ShaderPreviewService
                 cameraTextures.Add(ImageEffectPreview.MainTexture);
             }
         }
-        if (sceneCameraTextures && !isBuiltInPipeline)
+        if (sceneCameraTextures && !isBuiltInPipeline && pipelineProvider.Kind != RenderPipelineKind.Hdrp)
         {
             foreach (var draw in operations.OfType<ShaderPreviewDraw>())
             {
@@ -1035,6 +1042,14 @@ internal static partial class ShaderPreviewService
             cancellationToken.ThrowIfCancellationRequested();
             bool cube = dimension == ShaderPreviewTextureDimension.Cube;
             bool image = dimension == ShaderPreviewTextureDimension.Texture2D;
+            if (sceneCameraTextures && pipelineProvider.Kind == RenderPipelineKind.Hdrp && name == CameraDepthTexture)
+            {
+                // TEXTURE2D_X can be a single-slice texture array even in a mono player.
+                if (!image && dimension != ShaderPreviewTextureDimension.Texture2DArray)
+                    throw new NotSupportedException($"HDRP camera depth cannot bind to a {dimension} texture.");
+                cameraTextures.Add(name);
+                return;
+            }
             if (cameraTextures.Contains(name) || ImageEffectPreview.ProvidesTexture(imageEffect, name) ||
                 imageEffect == ImageEffectPass.TemporalAntialiasing && name == TemporalAntialiasingPreview.HistoryTexture)
             {
@@ -1063,7 +1078,7 @@ internal static partial class ShaderPreviewService
                 return;
             }
             bool hasBoundMaterialTexture = material != null && textureSlots.TryGetValue(name, out var boundSlot) && !boundSlot.m_Texture.IsNull;
-            if (sceneCameraTextures && !isBuiltInPipeline && image && !hasBoundMaterialTexture &&
+            if (sceneCameraTextures && !isBuiltInPipeline && pipelineProvider.Kind != RenderPipelineKind.Hdrp && image && !hasBoundMaterialTexture &&
                 (IsCameraDepthInput(name) || IsCameraColorInput(name, textureSlots, reader) || name == "_ColorPyramidTexture"))
             {
                 cameraTextures.Add(name);

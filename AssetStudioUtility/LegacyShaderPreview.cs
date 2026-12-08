@@ -83,6 +83,7 @@ namespace AssetStudio
     public record ShaderPreviewPassDefinition(PassType Type, string Name, string LightMode,
         string RenderState, IReadOnlyList<int> VertexIndices, IReadOnlyList<int> FragmentIndices, bool CaptureOnce = false)
     {
+        public bool HasLightModeTag { get; init; } = true;
         public IReadOnlyList<int> GeometryIndices { get; init; } = [];
         public virtual bool HasDirect3D11 => VertexIndices.Count != 0 && FragmentIndices.Count != 0;
         public string DisplayName => Name.Length == 0 ? LightMode : $"{Name} ({LightMode})";

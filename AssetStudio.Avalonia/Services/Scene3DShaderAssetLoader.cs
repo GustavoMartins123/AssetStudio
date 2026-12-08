@@ -1535,7 +1535,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         ShaderPreviewScene Prepare(Shader program, Material? template, Scene3DShaderPrepareOptions? settings) =>
             ShaderPreviewService.PrepareForScene3D(program, template, loadExternalSources, resolveAsset, cancellationToken,
                 cache: cache, sceneOptions: settings, isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
-        var prepared = options?.TerrainMesh != null && cache.GetOrAddReader(shader).TextureDefaults.ContainsKey("_Control")
+        var prepared = options?.TerrainMesh != null
             ? PrepareTerrainMaterial(shader, material, options, cache, Prepare, cancellationToken)
             : Prepare(shader, material, options);
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))

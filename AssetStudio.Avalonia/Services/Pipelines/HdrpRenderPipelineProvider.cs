@@ -28,7 +28,12 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     }
 
     internal ShaderPreviewSubShader? SelectSceneSubShader(ShaderPreviewReader reader) =>
-        reader.SubShaders.FirstOrDefault(sub => CanHandle(reader, sub) && HasExecutablePass(sub));
+        reader.SubShaders.FirstOrDefault(sub => RenderPipelineDetector.Detect(sub, reader.Name) switch
+        {
+            RenderPipelineKind.Hdrp => HasExecutablePass(sub),
+            RenderPipelineKind.BuiltIn => sub.Passes.Any(IsDefaultUnlit),
+            _ => false
+        });
 
     private static bool HasExecutablePass(ShaderPreviewSubShader sub) =>
         sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11);
@@ -48,15 +53,20 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         }
         return passes.FirstOrDefault(pass => IsMode(pass, "ForwardOnly"))
             ?? passes.FirstOrDefault(pass => IsMode(pass, "Forward"))
+            ?? passes.FirstOrDefault(IsDefaultUnlit)
             ?? throw new NotSupportedException($"'{shaderName}' has no executable HDRP forward color pass.");
     }
 
     private static bool IsMode(ShaderPreviewPassDefinition pass, string mode) =>
         pass.Type == PassType.Normal && pass.HasDirect3D11 && pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsDefaultUnlit(ShaderPreviewPassDefinition pass) =>
+        pass.Type == PassType.Normal && pass.HasDirect3D11 &&
+        (!pass.HasLightModeTag || pass.LightMode.Equals("SRPDefaultUnlit", StringComparison.OrdinalIgnoreCase));
+
     public bool IsColorPass(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass,
         IReadOnlyList<ShaderPreviewPassDefinition> allPasses, BuiltInLightingPass lightingPass, int lightCount) =>
-        IsMode(pass, "GBuffer") || IsMode(pass, "Forward") || IsMode(pass, "ForwardOnly");
+        IsMode(pass, "GBuffer") || IsMode(pass, "Forward") || IsMode(pass, "ForwardOnly") || IsDefaultUnlit(pass);
 
     internal static LegacyShaderPreviewPass PrepareColorPass(ShaderPreviewReader reader, ShaderPreviewSubShader sub,
         ShaderPreviewPassDefinition pass, IReadOnlySet<string> materialKeywords, IReadOnlyDictionary<string, NumericsVector4> values,
@@ -138,13 +148,19 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "unity_RenderingLayer": value = new(BitConverter.UInt32BitsToSingle(1), 0, 0, 0); return true;
             case "_WorldSpaceCameraPos_Internal": value = new(ctx.Eye, 1); return true;
             case "_ViewForward": value = HdrpDeferredLighting.ViewForward(ctx.View, ctx.Projection); return true;
+            case "unity_OrthoParams": value = PipelineUniformContext.OrthographicParameters(ctx.Projection); return true;
             case "_ScreenSize": value = new(ctx.Width, ctx.Height, 1f / ctx.Width, 1f / ctx.Height); return true;
             case "_RTHandleScale":
             case "_RTHandleScaleHistory": value = NumericsVector4.One; return true;
+            case "_GlobalMipBiasPow2":
+            case "_DeExposureMultiplier":
+            case "_OffScreenDownsampleFactor": value = NumericsVector4.One; return true;
+            case "_TimeParameters": value = new(ctx.Time, MathF.Sin(ctx.Time), MathF.Cos(ctx.Time), 0); return true;
             case "_IndirectDiffuseLightingLayers": value = new(255, 0, 0, 0); return true;
             case "_EnableRecursiveRayTracing":
             case "_IndirectDiffuseMode":
             case "_GlobalMipBias":
+            case "_OffScreenRendering":
             case "_ReflectionsMode":
             case "_EnableLightLayers":
             case "_ReplaceDiffuseForIndirect":

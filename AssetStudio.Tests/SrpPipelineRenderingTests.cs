@@ -768,6 +768,8 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             Assert.Equal("GBuffer", geometry.Pass.LightMode);
             Assert.NotNull(geometry.Output);
             Assert.Equal(3, geometry.AdditionalOutputs!.Count);
+            Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.IsFrameDependentParameter(
+                new ShaderPreviewParameter("_ViewForward", 0, 1, 4, false, 1, 0), scene, geometry));
         }, lighting =>
         {
             Assert.Equal(HdrpDeferredLighting.PassName, lighting.Pass.PassName);
@@ -810,6 +812,92 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.Throws<NotSupportedException>(() => HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [forward, gbuffer], values, 2000));
         values["_SurfaceType"] = NumericsVector4.One;
         Assert.Same(forward, HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [gbuffer, forward], values, 3000));
+    }
+
+    [Theory]
+    [InlineData("SRPDefaultUnlit", true)]
+    [InlineData("Always", false)]
+    public void HdrpScene_SelectsTheDefaultUnlitPassWithoutAnImageEffect(string mode, bool hasLightModeTag)
+    {
+        var vertex = SrpDxbc.HdrpCameraStage();
+        var fragment = new ShaderPreviewStage(SrpDxbc.BuildHdrpExposurePs(), [], []);
+        var pass = new SyntheticPassDef("Unlit", mode, [([], vertex)], [([], fragment)]) { HasLightModeTag = hasLightModeTag };
+        var tags = new Dictionary<string, string>();
+        var sub = new ShaderPreviewSubShader(tags, "", [pass]);
+        var options = new Scene3DShaderPrepareOptions { ScenePipeline = RenderPipelineKind.Hdrp };
+        var reader = new SyntheticShaderPreviewReader("Effects/Unlit", [sub]);
+        var scene = ShaderPreviewService.PrepareFromReader(reader, sceneOptions: options);
+
+        Assert.Equal(RenderPipelineKind.Hdrp, scene.PipelineKind);
+        Assert.Equal(ShaderPreviewGeometry.Sphere, scene.Geometry);
+        Assert.Null(scene.ImageEffect);
+        var draw = Assert.IsType<ShaderPreviewDraw>(Assert.Single(scene.Operations));
+        Assert.Equal("Unlit", draw.Pass.PassName);
+
+        var explicitAlways = new ShaderPreviewSubShader(tags, "", [pass with { LightMode = "Always", HasLightModeTag = true }]);
+        Assert.Throws<NotSupportedException>(() => ShaderPreviewService.PrepareFromReader(
+            new SyntheticShaderPreviewReader(reader.Name, [explicitAlways]), sceneOptions: options));
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(4, true)]
+    [InlineData(6, true)]
+    [InlineData(8, false)]
+    public void HdrpTerrainLit_UsesPaintedLayerCountAndPreservesLayerMaps(int count, bool hasMaps)
+    {
+        var layers = new Scene3DTerrainLayerBindings(count) { HasNormals = hasMaps, HasMasks = hasMaps };
+        var painted = SoftUniformDefaults.CreateSolid2D([93, 85, 70, 255]);
+        for (int i = 0; i < count; i++)
+            layers.Textures.Add($"_Splat{i}", painted);
+        if (hasMaps)
+        {
+            layers.Textures.Add("_Mask0", painted);
+            layers.Values.Add("_LayerHasMask0", NumericsVector4.One);
+        }
+        var keywords = new HashSet<string> { "_NORMALMAP", "_MASKMAP", "_TERRAIN_8_LAYERS", "_TERRAIN_BLEND_HEIGHT" };
+        HdrpTerrainLit.ConfigureKeywords(layers, keywords);
+        HdrpTerrainLit.BindUnusedChannels(layers);
+
+        Assert.Equal(count > 4, keywords.Contains("_TERRAIN_8_LAYERS"));
+        Assert.Equal(hasMaps, keywords.Contains("_NORMALMAP"));
+        Assert.Equal(hasMaps, keywords.Contains("_MASKMAP"));
+        Assert.Contains("_TERRAIN_BLEND_HEIGHT", keywords);
+        int slots = count > 4 ? 8 : 4;
+        for (int i = 0; i < slots; i++)
+        {
+            Assert.Equal(i < count, ReferenceEquals(painted, layers.Textures[$"_Splat{i}"]));
+            Assert.Equal(hasMaps, layers.Textures.ContainsKey($"_Normal{i}"));
+            if (hasMaps)
+                Assert.Equal(i == 0 ? NumericsVector4.One : NumericsVector4.Zero, layers.Values[$"_LayerHasMask{i}"]);
+        }
+        Assert.False(layers.Textures.ContainsKey($"_Splat{slots}"));
+    }
+
+    [Fact]
+    public void HdrpCameraDepth_CopiesRealDepthToASingleArraySlice()
+    {
+        if (!IsLivePreviewAvailable()) return;
+        using var device = CreateLivePreviewDevice();
+        using var scope = device.EnterContextScope();
+        const int width = 16, height = 8;
+        var desc = new PreviewTextureDesc(width, height, PreviewTextureFormat.Depth32Float,
+            PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource,
+            IncludeStencil: device.BackendKind == ShaderPreviewBackendKind.Direct3D11);
+        var depth = device.CreateTexture(desc);
+        var copy = device.CreateTexture(desc with
+        {
+            Dimension = ShaderPreviewTextureDimension.Texture2DArray,
+            Usage = PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination | PreviewTextureUsage.CopySource
+        });
+        var readback = device.CreateTexture(desc with { Usage = desc.Usage | PreviewTextureUsage.CopyDestination });
+        device.ClearDepth(depth, 0.375f);
+        device.CopyColor(depth, copy, resolveMultisample: false);
+        device.CopyColor(copy, readback, resolveMultisample: false);
+        byte[] bytes = device.ReadPixels(readback, width, height, desc.Format);
+        Assert.Equal(width * height * sizeof(float), bytes.Length);
+        for (int offset = 0; offset < bytes.Length; offset += sizeof(float))
+            Assert.Equal(0.375f, BitConverter.ToSingle(bytes, offset));
     }
 
     [Fact]
