@@ -8,6 +8,9 @@ namespace AssetStudio.Avalonia.Services;
 
 internal static class TextMeshProShaderPreview
 {
+    // Unity's official CanvasRenderer / TMP_SDF unclipped rect default.
+    internal static readonly NumericsVector4 DefaultUnclippedRect = new(-32767f, -32767f, 32767f, 32767f);
+
     internal static bool IsTextShader(string shaderName) =>
         shaderName.StartsWith("TextMeshPro/", StringComparison.Ordinal) ||
         shaderName.StartsWith("Soft Mask/TextMeshPro/", StringComparison.Ordinal);
@@ -22,6 +25,13 @@ internal static class TextMeshProShaderPreview
         values.TryAdd("_FaceUVSpeedY", NumericsVector4.Zero);
         values.TryAdd("_OutlineUVSpeedX", NumericsVector4.Zero);
         values.TryAdd("_OutlineUVSpeedY", NumericsVector4.Zero);
+        // Unity 2020+ UI/TMP RectMask2D and CanvasRenderer unclipped defaults when absent.
+        values.TryAdd("_UIMaskSoftnessX", NumericsVector4.Zero);
+        values.TryAdd("_UIMaskSoftnessY", NumericsVector4.Zero);
+        values.TryAdd("_UIVertexColorAlwaysGammaSpace", NumericsVector4.Zero);
+        values.TryAdd("_MaskSoftnessX", NumericsVector4.Zero);
+        values.TryAdd("_MaskSoftnessY", NumericsVector4.Zero);
+        values.TryAdd("_ClipRect", DefaultUnclippedRect);
     }
 
     internal static ShaderPreviewTexture CreateGlyphAtlas(IReadOnlyDictionary<string, NumericsVector4> values)

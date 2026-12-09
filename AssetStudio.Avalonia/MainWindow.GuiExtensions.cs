@@ -1027,7 +1027,7 @@ public partial class MainWindow
             Volatile.Write(ref previewFinishedLoading, true);
             ResetScene3DSessionEdits();
             ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
-            useStreamingGpuUpload |= ViewModel.Scene3DPreview.UseOriginalShaders;
+            useStreamingGpuUpload |= ViewModel.Scene3DPreview.IsShaderViewEnabled;
             if (useStreamingGpuUpload)
             {
                 GLPreviewControl.LoadFullScene3DStreaming(snapshot, ViewModel.Scene3DPreview);
@@ -1039,7 +1039,7 @@ public partial class MainWindow
             GLPreviewControl.Focus();
 
             var cacheSuffix = loadedFromScene3DCache ? " [cached layout]" : string.Empty;
-            var streamPart = ViewModel.Scene3DPreview.UseOriginalShaders
+            var streamPart = ViewModel.Scene3DPreview.IsShaderViewEnabled
                 ? $", {snapshot.UniqueMeshCount:N0} unique mesh(es)"
                 : useStreamingGpuUpload
                 ? $", streaming {snapshot.UniqueMeshCount:N0} mesh(es)"

@@ -1,8 +1,10 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -143,6 +145,80 @@ internal interface IRenderPipelineProvider
 
 internal static class RenderPipelineDetector
 {
+    private static readonly ConditionalWeakTable<ShaderPreviewReader, ConcurrentDictionary<ShaderPreviewSubShader, RenderPipelineKind>> BufferDetectionCache = new();
+
+    private static readonly HashSet<string> AuxiliaryProbeLightModes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ShadowCaster",
+        "DepthOnly",
+        "DepthNormals",
+        "DepthNormalsOnly",
+        "Meta",
+        "MotionVectors",
+        "XRMotionVectors",
+        "SceneSelectionPass",
+        "ScenePickingPass",
+        "Picking",
+        "Selection",
+        "FullScreenDebug"
+    };
+
+    internal static bool HasExplicitRenderPipelineTag(ShaderPreviewSubShader subShader) =>
+        subShader != null &&
+        subShader.Tags.TryGetValue("RenderPipeline", out string? tag) &&
+        !string.IsNullOrWhiteSpace(tag);
+
+    internal static bool TryParseProjectPipelineHint(string? pipelineLabel, out RenderPipelineKind kind)
+    {
+        if (string.IsNullOrWhiteSpace(pipelineLabel))
+        {
+            kind = default;
+            return false;
+        }
+
+        string trimmed = pipelineLabel.Trim();
+        if (trimmed.Equals("URP", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("URP ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("URP\u00B7", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("Universal", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("UniversalPipeline", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("LWRP", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("LWRP ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("LWRP\u00B7", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("LightweightPipeline", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = RenderPipelineKind.Urp;
+            return true;
+        }
+
+        if (trimmed.Equals("HDRP", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("HDRP ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("HDRP\u00B7", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("HDRenderPipeline", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = RenderPipelineKind.Hdrp;
+            return true;
+        }
+
+        if (trimmed.Equals("Built-in", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("BuiltIn", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("BuiltInPipeline", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("BuiltInRenderPipeline", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = RenderPipelineKind.BuiltIn;
+            return true;
+        }
+
+        if (trimmed.StartsWith("Custom SRP", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = RenderPipelineKind.CustomSrp;
+            return true;
+        }
+
+        kind = default;
+        return false;
+    }
+
     internal static RenderPipelineKind Detect(ShaderPreviewSubShader subShader, string? shaderName = null)
     {
         ArgumentNullException.ThrowIfNull(subShader);
@@ -158,6 +234,12 @@ internal static class RenderPipelineDetector
             if (trimmed.Equals("HDRenderPipeline", StringComparison.OrdinalIgnoreCase))
             {
                 return RenderPipelineKind.Hdrp;
+            }
+            if (trimmed.Equals("BuiltIn", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("BuiltInPipeline", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("BuiltInRenderPipeline", StringComparison.OrdinalIgnoreCase))
+            {
+                return RenderPipelineKind.BuiltIn;
             }
             return RenderPipelineKind.CustomSrp;
         }
@@ -187,11 +269,15 @@ internal static class RenderPipelineDetector
 
         if (!string.IsNullOrWhiteSpace(shaderName))
         {
-            if (ShaderConversionClassifier.IsUrpShader(shaderName))
+            if (ShaderConversionClassifier.IsUrpShader(shaderName) ||
+                shaderName.StartsWith("Hidden/Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase) ||
+                shaderName.StartsWith("Hidden/Lightweight Render Pipeline/", StringComparison.OrdinalIgnoreCase))
             {
                 return RenderPipelineKind.Urp;
             }
-            if (ShaderConversionClassifier.IsHdrpShader(shaderName))
+            if (ShaderConversionClassifier.IsHdrpShader(shaderName) ||
+                shaderName.StartsWith("Hidden/HDRP/", StringComparison.OrdinalIgnoreCase) ||
+                shaderName.StartsWith("Hidden/High Definition Render Pipeline/", StringComparison.OrdinalIgnoreCase))
             {
                 return RenderPipelineKind.Hdrp;
             }
@@ -200,22 +286,258 @@ internal static class RenderPipelineDetector
         return RenderPipelineKind.BuiltIn;
     }
 
-    internal static RenderPipelineKind Detect(ShaderPreviewReader reader)
+    internal static RenderPipelineKind DetectFromBuffers(IEnumerable<ShaderPreviewBuffer> buffers)
+    {
+        ArgumentNullException.ThrowIfNull(buffers);
+
+        bool hasUnityPerMaterial = false;
+        bool hasGlobalMipBias = false;
+        bool hasExclusiveUrpSignature = false;
+        bool hasHdrpSignature = false;
+
+        foreach (var buffer in buffers)
+        {
+            if (buffer == null)
+            {
+                continue;
+            }
+
+            if (IsHdrpBufferName(buffer.Name))
+            {
+                hasHdrpSignature = true;
+                break;
+            }
+
+            if (buffer.Name.Equals("UnityPerMaterial", StringComparison.Ordinal))
+            {
+                hasUnityPerMaterial = true;
+            }
+            else if (IsExclusiveUrpBufferName(buffer.Name))
+            {
+                hasExclusiveUrpSignature = true;
+            }
+
+            foreach (var parameter in buffer.Parameters)
+            {
+                if (IsHdrpParameterName(parameter.Name))
+                {
+                    hasHdrpSignature = true;
+                    break;
+                }
+
+                if (parameter.Name.Equals("_GlobalMipBias", StringComparison.Ordinal))
+                {
+                    hasGlobalMipBias = true;
+                }
+                else if (IsExclusiveUrpParameterName(parameter.Name))
+                {
+                    hasExclusiveUrpSignature = true;
+                }
+            }
+
+            if (hasHdrpSignature)
+            {
+                break;
+            }
+        }
+
+        if (hasHdrpSignature)
+        {
+            return RenderPipelineKind.Hdrp;
+        }
+
+        if (hasExclusiveUrpSignature || (hasUnityPerMaterial && hasGlobalMipBias))
+        {
+            return RenderPipelineKind.Urp;
+        }
+
+        return RenderPipelineKind.BuiltIn;
+    }
+
+    internal static RenderPipelineKind Detect(ShaderPreviewReader reader, RenderPipelineKind? fallbackPipelineHint = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
 
+        ShaderPreviewSubShader? subShader = null;
         foreach (var sub in reader.SubShaders)
         {
             if (sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11))
             {
-                return Detect(sub, reader.Name);
+                subShader = sub;
+                break;
+            }
+        }
+        subShader ??= reader.SubShaders.Count > 0 ? reader.SubShaders[0] : null;
+        if (subShader == null)
+        {
+            return RenderPipelineKind.BuiltIn;
+        }
+
+        var direct = Detect(subShader, reader.Name);
+        if (direct != RenderPipelineKind.BuiltIn)
+        {
+            return direct;
+        }
+
+        if (HasExplicitRenderPipelineTag(subShader) || reader is LegacyShaderPreview || HasBuiltInLightingLightMode(subShader))
+        {
+            return RenderPipelineKind.BuiltIn;
+        }
+
+        var fromBuffers = DetectFromReaderBuffers(reader, subShader);
+        if (fromBuffers != RenderPipelineKind.BuiltIn)
+        {
+            return fromBuffers;
+        }
+
+        return fallbackPipelineHint == RenderPipelineKind.Urp
+            ? RenderPipelineKind.Urp
+            : RenderPipelineKind.BuiltIn;
+    }
+
+    private static RenderPipelineKind DetectFromReaderBuffers(ShaderPreviewReader reader, ShaderPreviewSubShader subShader)
+    {
+        var perReader = BufferDetectionCache.GetValue(reader, static _ =>
+            new ConcurrentDictionary<ShaderPreviewSubShader, RenderPipelineKind>(ReferenceEqualityComparer.Instance));
+        return perReader.GetOrAdd(subShader, sub => ProbeSubShaderBuffers(reader, sub));
+    }
+
+    private static RenderPipelineKind ProbeSubShaderBuffers(ShaderPreviewReader reader, ShaderPreviewSubShader subShader)
+    {
+        var probeKeywords = new HashSet<string>(reader.DefaultKeywords, StringComparer.Ordinal);
+        var probeValues = new Dictionary<string, NumericsVector4>(reader.Values, StringComparer.Ordinal);
+        probeValues.TryAdd("unity_GUIZTestMode", new NumericsVector4(8f, 0f, 0f, 0f));
+        probeValues.TryAdd("_Cull", new NumericsVector4(2f, 0f, 0f, 0f));
+        probeValues.TryAdd("_CullMode", NumericsVector4.Zero);
+        probeValues.TryAdd("_ZWrite", new NumericsVector4(1f, 0f, 0f, 0f));
+        probeValues.TryAdd("_ZTest", new NumericsVector4(4f, 0f, 0f, 0f));
+        probeValues.TryAdd("_SrcBlend", new NumericsVector4(1f, 0f, 0f, 0f));
+        probeValues.TryAdd("_DstBlend", NumericsVector4.Zero);
+        probeValues.TryAdd("_SrcBlendAlpha", new NumericsVector4(1f, 0f, 0f, 0f));
+        probeValues.TryAdd("_DstBlendAlpha", NumericsVector4.Zero);
+        probeValues.TryAdd("_AlphaToMask", NumericsVector4.Zero);
+        probeValues.TryAdd("_Stencil", NumericsVector4.Zero);
+        probeValues.TryAdd("_StencilComp", new NumericsVector4(8f, 0f, 0f, 0f));
+        probeValues.TryAdd("_StencilOp", NumericsVector4.Zero);
+        probeValues.TryAdd("_StencilReadMask", new NumericsVector4(255f, 0f, 0f, 0f));
+        probeValues.TryAdd("_StencilWriteMask", new NumericsVector4(255f, 0f, 0f, 0f));
+        probeValues.TryAdd("_ColorMask", new NumericsVector4(15f, 0f, 0f, 0f));
+
+        int probed = 0;
+        foreach (var pass in OrderProbePasses(subShader.Passes))
+        {
+            if (probed >= 2)
+            {
+                break;
+            }
+            probed++;
+            try
+            {
+                var prepared = RenderPipelineKeywordMatcher.PreparePassBestMatch(
+                    reader, subShader, pass, probeKeywords, probeValues, allowRelaxed: true);
+                var kind = DetectFromBuffers(prepared.Stages.SelectMany(stage => stage.Buffers));
+                if (kind != RenderPipelineKind.BuiltIn)
+                {
+                    return kind;
+                }
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or IOException)
+            {
             }
         }
 
-        return reader.SubShaders.Count > 0
-            ? Detect(reader.SubShaders[0], reader.Name)
-            : RenderPipelineKind.BuiltIn;
+        return RenderPipelineKind.BuiltIn;
     }
+
+    private static IEnumerable<ShaderPreviewPassDefinition> OrderProbePasses(IReadOnlyList<ShaderPreviewPassDefinition> passes)
+    {
+        for (int i = 0; i < passes.Count; i++)
+        {
+            var pass = passes[i];
+            if (pass.Type == PassType.Normal && pass.HasDirect3D11 && !AuxiliaryProbeLightModes.Contains(pass.LightMode))
+            {
+                yield return pass;
+            }
+        }
+
+        for (int i = 0; i < passes.Count; i++)
+        {
+            var pass = passes[i];
+            if (pass.Type == PassType.Normal && pass.HasDirect3D11 && AuxiliaryProbeLightModes.Contains(pass.LightMode))
+            {
+                yield return pass;
+            }
+        }
+    }
+
+    private static bool HasBuiltInLightingLightMode(ShaderPreviewSubShader subShader)
+    {
+        foreach (var pass in subShader.Passes)
+        {
+            if (pass.Type != PassType.Normal || !pass.HasLightModeTag)
+            {
+                continue;
+            }
+            if (pass.LightMode.Equals("ForwardBase", StringComparison.OrdinalIgnoreCase) ||
+                pass.LightMode.Equals("ForwardAdd", StringComparison.OrdinalIgnoreCase) ||
+                pass.LightMode.Equals("Deferred", StringComparison.OrdinalIgnoreCase) ||
+                pass.LightMode.Equals("PrepassBase", StringComparison.OrdinalIgnoreCase) ||
+                pass.LightMode.Equals("PrepassFinal", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsHdrpBufferName(string name) => name is
+        "ShaderVariablesGlobal" or
+        "ShaderVariablesXR" or
+        "ShaderVariablesLightList" or
+        "ShaderVariablesDebugDisplay" or
+        "ShaderVariablesMatrixDefsHDCamera" or
+        "ShaderVariablesAtmosphericScattering";
+
+    private static bool IsHdrpParameterName(string name) => name is
+        "_WorldSpaceCameraPos_Internal" or
+        "_DeExposureMultiplier" or
+        "_IndirectDiffuseMode" or
+        "_EnableRecursiveRayTracing" or
+        "_DirectionalLightCount" or
+        "_PunctualLightCount" or
+        "_EnvLightCount";
+
+    private static bool IsExclusiveUrpBufferName(string name) => name is
+        "MainLightShadows" or
+        "LightShadows" or
+        "AdditionalLights" or
+        "ForwardPlus";
+
+    private static bool IsExclusiveUrpParameterName(string name) => name is
+        "_MainLightPosition" or
+        "_MainLightColor" or
+        "_MainLightShadowParams" or
+        "_MainLightShadowmapSize" or
+        "_MainLightWorldToShadow" or
+        "_MainLightOcclusionProbes" or
+        "_MainLightOcclusionProbesChannel" or
+        "_MainLightLayerMask" or
+        "_AdditionalLightsCount" or
+        "_AdditionalLightsPosition" or
+        "_AdditionalLightsColor" or
+        "_AdditionalLightsAttenuation" or
+        "_AdditionalLightsSpotDir" or
+        "_AdditionalLightsOcclusionProbes" or
+        "_AdditionalLightsLayerMasks" or
+        "_AdditionalShadowParams" or
+        "_ScaledScreenParams" or
+        "_FPParams0" or
+        "_FPParams1" or
+        "_FPParams2" or
+        "urp_ZBins" or
+        "URP_ZBins" or
+        "urp_Tiles" or
+        "LightShadows";
 }
 
 internal sealed class RenderPipelineRegistry

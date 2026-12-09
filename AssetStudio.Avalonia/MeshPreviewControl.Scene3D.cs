@@ -692,8 +692,11 @@ void main()
             !forceGlUpload
             && isScene3DMode
             && !isUnifiedAssetPreviewMode
-            && activeSceneViewModel?.UseOriginalShaders == true
+            && activeSceneViewModel?.IsShaderViewEnabled == true
             && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode());
+
+        internal static bool ShouldWaitForSceneShaderFrame(Scene3DPreviewViewModel vm, bool unifiedPresented) =>
+            vm.IsShaderViewEnabled && !unifiedPresented;
 
         internal void RequestDeferredGlFallbackSyncIfNeeded()
         {
@@ -2025,7 +2028,7 @@ void main()
                 _scene3DUseSceneLights,
                 activeSceneSnapshot?.Environment, eye);
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
-            if (!activeSceneViewModel.UseOriginalShaders || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
+            if (!activeSceneViewModel.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
             {
                 RequestDeferredGlFallbackSyncIfNeeded();
             }
@@ -2783,7 +2786,7 @@ void main()
                 if (IsSceneShaderCompositeAllowed(activeDisplayMode))
                 {
                     sceneShaderFrame = CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane, out unifiedPresented);
-                    waitingForShaderFrame = vm!.UseOriginalShaders && !unifiedPresented;
+                    waitingForShaderFrame = ShouldWaitForSceneShaderFrame(vm!, unifiedPresented);
                 }
                 else
                 {
@@ -2793,7 +2796,7 @@ void main()
                     TryReleasePendingSceneShaderTextures();
                 }
 
-                if ((!vm!.UseOriginalShaders || !IsSceneShaderCompositeAllowed(activeDisplayMode))
+                if ((!vm!.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(activeDisplayMode))
                     && (scene3DGlMeshesDeferred || scene3DGlTexturesDeferred))
                 {
                     Dispatcher.UIThread.Post(RequestDeferredGlFallbackSyncIfNeeded, DispatcherPriority.Background);

@@ -95,6 +95,11 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
     {
         // Screen-space preview geometry is independent from the game's depth ordering.
         values.TryAdd("unity_GUIZTestMode", new NumericsVector4(8, 0, 0, 0));
+        // Unity 2020+ UI/TMP RectMask2D and CanvasRenderer unclipped defaults when absent.
+        values.TryAdd("_UIMaskSoftnessX", NumericsVector4.Zero);
+        values.TryAdd("_UIMaskSoftnessY", NumericsVector4.Zero);
+        values.TryAdd("_UIVertexColorAlwaysGammaSpace", NumericsVector4.Zero);
+        values.TryAdd("_ClipRect", TextMeshProShaderPreview.DefaultUnclippedRect);
     }
 
     public void ConfigureKeywords(
@@ -296,6 +301,14 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             case "unity_Lightmap_HDR":
             case "unity_DynamicLightmap_HDR":
                 value = new NumericsVector4(1f, 1f, 0f, 0f);
+                return true;
+            case "_UIMaskSoftnessX":
+            case "_UIMaskSoftnessY":
+            case "_UIVertexColorAlwaysGammaSpace":
+                value = NumericsVector4.Zero;
+                return true;
+            case "_ClipRect":
+                value = TextMeshProShaderPreview.DefaultUnclippedRect;
                 return true;
             default:
                 value = default;
