@@ -83,7 +83,11 @@ namespace AssetStudio
 
                 bool hasExplicitBaseColor = false;
                 bool alphaClipEnabled = false;
+                Color? rawEmissionColor = null;
+                Color? rawHdrpEmissiveColor = null;
+                float? standardMode = null;
                 float? urpSurface = null;
+                float? hdrpSurfaceType = null;
                 float? urpBlend = null;
                 float? srcBlend = null;
                 float? dstBlend = null;
@@ -104,8 +108,10 @@ namespace AssetStudio
                             iMat.Ambient = col.Value;
                             break;
                         case "_EmissionColor":
+                            rawEmissionColor = col.Value;
+                            break;
                         case "_EmissiveColor":
-                            iMat.Emissive = col.Value;
+                            rawHdrpEmissiveColor = col.Value;
                             break;
                         case "_SpecularColor":
                         case "_SpecColor":
@@ -144,10 +150,13 @@ namespace AssetStudio
                             iMat.AlphaCutoff = flt.Value;
                             break;
                         case "_Mode":
-                            iMat.SurfaceMode = flt.Value;
+                            standardMode = flt.Value;
                             break;
                         case "_Surface":
                             urpSurface = flt.Value;
+                            break;
+                        case "_SurfaceType":
+                            hdrpSurfaceType = flt.Value;
                             break;
                         case "_Blend":
                             urpBlend = flt.Value;
@@ -162,7 +171,11 @@ namespace AssetStudio
                             zWrite = flt.Value;
                             break;
                         case "_AlphaClip":
-                            alphaClipEnabled = flt.Value >= 0.5f;
+                        case "_AlphaCutoffEnable":
+                            if (flt.Value >= 0.5f)
+                            {
+                                alphaClipEnabled = true;
+                            }
                             break;
                         case "_Cull":
                             if (flt.Value <= 0.5f)
@@ -307,6 +320,21 @@ namespace AssetStudio
                     }
                 }
 
+                bool hasEmissiveTexture = iMat.Textures.Any(static t => t.Dest == 4);
+                bool emissionEnabled = ShouldApplyMaterialEmission(
+                    shaderName,
+                    effectiveKeywords,
+                    effectiveFloats,
+                    effectiveTags,
+                    hasEmissiveTexture);
+                Color? rawEmissiveColor = ShaderConversionClassifier.IsHdrpShader(shaderName)
+                    ? (rawHdrpEmissiveColor ?? rawEmissionColor)
+                    : (rawEmissionColor ?? rawHdrpEmissiveColor);
+                if (emissionEnabled && rawEmissiveColor.HasValue)
+                {
+                    iMat.Emissive = rawEmissiveColor.Value;
+                }
+
                 bool hasExplicitDiffuseTexture = iMat.Textures.Any(static t => t.Dest == 0);
                 bool hasWaterSpecificProperties = HasWaterSpecificMaterialProperties(effectiveColors, effectiveFloats, effectiveTexEnvs);
                 bool hasRefractionSpecificProperties = HasRefractionSpecificMaterialProperties(effectiveFloats, effectiveColors);
@@ -383,39 +411,90 @@ namespace AssetStudio
                         || isAdditiveBlend
                         || (isEffectShader && !IsExplicitlyLitShaderName(shaderName)));
 
+                bool isBuiltInStandardShader =
+                    ShaderConversionClassifier.IsStandardBuiltInPbrShader(shaderName)
+                    || ShaderConversionClassifier.IsStandardSpecularShader(shaderName);
+                bool isNonStandardModeShader =
+                    ShaderConversionClassifier.IsUrpShader(shaderName)
+                    || ShaderConversionClassifier.IsHdrpShader(shaderName)
+                    || IsRealToonShaderName(shaderName)
+                    || ShaderConversionClassifier.IsBuiltInUnlitShader(shaderName)
+                    || ShaderConversionClassifier.IsShaderGraphShader(shaderName)
+                    || isUnlitShader;
+
+                bool isExplicitCutout =
+                    alphaClipEnabled
+                    || effectiveKeywords.Contains("_ALPHATEST_ON")
+                    || IsTransparentCutoutRenderType(renderTypeTag)
+                    || ContainsShaderToken(shaderName, "cutout")
+                    || ContainsShaderToken(shaderName, "alphatest");
+
+                bool hasModernTransparentOrCutoutIndicator =
+                    isExplicitCutout
+                    || (urpSurface.HasValue && urpSurface.Value >= 0.5f)
+                    || (hdrpSurfaceType.HasValue && hdrpSurfaceType.Value >= 0.5f)
+                    || effectiveKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")
+                    || effectiveKeywords.Contains("_ALPHABLEND_ON")
+                    || effectiveKeywords.Contains("_ALPHAPREMULTIPLY_ON")
+                    || isAdditiveBlend
+                    || isAlphaBlendFromFloats
+                    || shaderInspection.ForwardPassIsAlphaBlend
+                    || IsTransparentRenderType(renderTypeTag)
+                    || (effectiveQueue.HasValue && effectiveQueue.Value >= 2450)
+                    || IsTransparentShaderName(shaderName);
+
+                bool honorStandardMode = standardMode.HasValue
+                    && (isBuiltInStandardShader
+                        || (!isNonStandardModeShader
+                            && !(standardMode.Value < 0.5f && hasModernTransparentOrCutoutIndicator)));
+
+                if (honorStandardMode)
+                {
+                    iMat.SurfaceMode = standardMode!.Value;
+                }
+
                 bool explicitlyOpaqueOverride =
-                    (iMat.SurfaceMode.HasValue && iMat.SurfaceMode.Value < 0.5f && (!effectiveQueue.HasValue || effectiveQueue.Value < 2900))
-                    || (urpSurface.HasValue && urpSurface.Value < 0.5f && !alphaClipEnabled && (!effectiveQueue.HasValue || effectiveQueue.Value < 2900));
+                    (honorStandardMode && standardMode!.Value < 0.5f && (!effectiveQueue.HasValue || effectiveQueue.Value < 2450))
+                    || (urpSurface.HasValue && urpSurface.Value < 0.5f && !isExplicitCutout && !IsTransparentRenderType(renderTypeTag) && (!effectiveQueue.HasValue || effectiveQueue.Value < 2450))
+                    || (hdrpSurfaceType.HasValue && hdrpSurfaceType.Value < 0.5f && !isExplicitCutout && !IsTransparentRenderType(renderTypeTag) && (!effectiveQueue.HasValue || effectiveQueue.Value < 2450));
 
                 if (!iMat.SurfaceMode.HasValue)
                 {
-                    if (alphaClipEnabled || effectiveKeywords.Contains("_ALPHATEST_ON"))
-                    {
-                        iMat.SurfaceMode = 1f;
-                    }
-                    else if ((urpSurface.HasValue && urpSurface.Value >= 0.5f)
+                    bool isTransparentSurface =
+                        (urpSurface.HasValue && urpSurface.Value >= 0.5f)
+                        || (hdrpSurfaceType.HasValue && hdrpSurfaceType.Value >= 0.5f)
                         || effectiveKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")
                         || effectiveKeywords.Contains("_ALPHABLEND_ON")
                         || effectiveKeywords.Contains("_ALPHAPREMULTIPLY_ON")
                         || isAdditiveBlend
-                        || isAlphaBlendFromFloats
-                        || shaderInspection.ForwardPassIsAlphaBlend)
-                    {
-                        iMat.SurfaceMode = 3f;
-                    }
-                    else if (IsTransparentCutoutRenderType(renderTypeTag)
-                        || (effectiveQueue.HasValue && effectiveQueue.Value >= 2450 && effectiveQueue.Value < 2900)
-                        || ContainsShaderToken(shaderName, "cutout")
-                        || ContainsShaderToken(shaderName, "alphatest"))
+                        || (!explicitlyOpaqueOverride && isAlphaBlendFromFloats)
+                        || shaderInspection.ForwardPassIsAlphaBlend
+                        || IsTransparentRenderType(renderTypeTag)
+                        || (!explicitlyOpaqueOverride && !isExplicitCutout && IsTransparentShaderName(shaderName));
+
+                    if (isExplicitCutout && (IsTransparentCutoutRenderType(renderTypeTag) || !isTransparentSurface))
                     {
                         iMat.SurfaceMode = 1f;
                     }
-                    else if (IsTransparentRenderType(renderTypeTag)
-                        || (effectiveQueue.HasValue && effectiveQueue.Value >= 2900)
-                        || (!explicitlyOpaqueOverride && (isEffectShader || IsTransparentShaderName(shaderName)))
+                    else if (isTransparentSurface)
+                    {
+                        iMat.SurfaceMode = 3f;
+                    }
+                    else if (effectiveQueue.HasValue && effectiveQueue.Value >= 2450 && effectiveQueue.Value < 2900)
+                    {
+                        iMat.SurfaceMode = 1f;
+                    }
+                    else if ((effectiveQueue.HasValue && effectiveQueue.Value >= 2900)
+                        || (!explicitlyOpaqueOverride && isEffectShader)
                         || ((zWrite.HasValue && zWrite.Value <= 0.5f || shaderInspection.ForwardPassZWriteOff) && (isEffectShader || isAdditiveBlend)))
                     {
                         iMat.SurfaceMode = 3f;
+                    }
+                    else if (explicitlyOpaqueOverride
+                        || (string.Equals(renderTypeTag, "Opaque", StringComparison.OrdinalIgnoreCase)
+                            && (!effectiveQueue.HasValue || effectiveQueue.Value < 2450)))
+                    {
+                        iMat.SurfaceMode = 0f;
                     }
                 }
 
@@ -571,7 +650,8 @@ namespace AssetStudio
                     effectiveFloats,
                     effectiveColors,
                     recordedTextureProperties,
-                    effectiveTags);
+                    effectiveTags,
+                    emissionEnabled);
 
                 MaterialList.Add(iMat);
             }
@@ -1277,6 +1357,86 @@ namespace AssetStudio
             return false;
         }
 
+        private static bool IsRealToonShaderName(string? shaderName)
+            => !string.IsNullOrWhiteSpace(shaderName)
+                && shaderName.IndexOf("RealToon", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        private static bool UsesKeywordGatedEmissionShader(
+            string? shaderName,
+            Dictionary<string, float> floats,
+            Dictionary<string, string> tags)
+        {
+            if (ShaderConversionClassifier.IsStandardBuiltInPbrShader(shaderName)
+                || ShaderConversionClassifier.IsStandardSpecularShader(shaderName)
+                || ShaderConversionClassifier.IsUrpShader(shaderName)
+                || ShaderConversionClassifier.IsHdrpShader(shaderName)
+                || IsRealToonShaderName(shaderName))
+            {
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                if (tags.TryGetValue("RenderPipeline", out var pipeline)
+                    && !string.IsNullOrWhiteSpace(pipeline)
+                    && (pipeline.IndexOf("UniversalPipeline", StringComparison.OrdinalIgnoreCase) >= 0
+                        || pipeline.IndexOf("HDRenderPipeline", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    return true;
+                }
+
+                if (floats.ContainsKey("_Surface")
+                    || floats.ContainsKey("_SurfaceType")
+                    || floats.ContainsKey("_WorkflowMode")
+                    || floats.ContainsKey("_N_F_SL")
+                    || floats.ContainsKey("_Mode"))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool HasEmissionEnableKeyword(HashSet<string> keywords)
+        {
+            foreach (var kw in keywords)
+            {
+                if (kw.Equals("_EMISSION", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("EMISSION", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("_EMISSION_ON", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("EMISSION_ON", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("_EMISSIVE_COLOR_MAP", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ShouldApplyMaterialEmission(
+            string? shaderName,
+            HashSet<string> keywords,
+            Dictionary<string, float> floats,
+            Dictionary<string, string> tags,
+            bool hasEmissiveTexture)
+        {
+            if (hasEmissiveTexture || HasEmissionEnableKeyword(keywords))
+            {
+                return true;
+            }
+
+            return !UsesKeywordGatedEmissionShader(shaderName, floats, tags);
+        }
+
+        private static bool IsEmissionColorProperty(string propName)
+        {
+            return propName.Equals("_EmissionColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissiveColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static ImportedUnityShaderMetadata BuildUnityShaderMetadata(
             string shaderName,
             string classification,
@@ -1286,7 +1446,8 @@ namespace AssetStudio
             Dictionary<string, float> floats,
             Dictionary<string, Color> colors,
             Dictionary<string, string> textures,
-            Dictionary<string, string> tags)
+            Dictionary<string, string> tags,
+            bool emissionEnabled = true)
         {
             var meta = new ImportedUnityShaderMetadata
             {
@@ -1317,6 +1478,11 @@ namespace AssetStudio
             foreach (var kv in colors.OrderBy(static p => p.Key, StringComparer.Ordinal))
             {
                 if (!IsKeyUnityShaderColorProperty(kv.Key))
+                {
+                    continue;
+                }
+
+                if (!emissionEnabled && IsEmissionColorProperty(kv.Key))
                 {
                     continue;
                 }

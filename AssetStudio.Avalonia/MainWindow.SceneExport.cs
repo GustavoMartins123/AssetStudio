@@ -19,7 +19,7 @@ public partial class MainWindow
     private readonly UnityProjectExporterService _unityProjectExporterService = new();
     private SceneExportOptions _lastSceneExportOptions = new();
 
-    private sealed class PreparedSceneExportData
+    internal sealed class PreparedSceneExportData
     {
         public required List<GameObject> RootGameObjects { get; init; }
         public required List<SerializedFile> ClosureSeeds { get; init; }
@@ -36,7 +36,7 @@ public partial class MainWindow
         public Dictionary<Renderer, List<Material?>> RendererMaterialsCache { get; } = new();
     }
 
-    private sealed class SceneCandidateBinding
+    internal sealed class SceneCandidateBinding
     {
         public required SceneExportCandidate Candidate { get; init; }
         public GameObjectNode? LoadedSceneRootNode { get; init; }
@@ -817,12 +817,27 @@ public partial class MainWindow
                 return null;
             }
 
+            if (targetNode.IsFromPersistentCache)
+            {
+                SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
+                    assetsManager,
+                    targetNode,
+                    resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                    beforeLoadFile: RemovePendingFileFromProgressiveQueue);
+            }
+
             if (targetNode.GameObject != null)
             {
                 return targetNode.GameObject;
             }
 
-            return SceneGlbExportService.CollectRootGameObjectsFromSceneNode(targetNode).FirstOrDefault();
+            var roots = SceneGlbExportService.CollectRootGameObjectsFromSceneNode(targetNode);
+            if (roots.Count == 0 && SceneRootHasUnhydratedCachedNodes(targetNode))
+            {
+                roots = HydrateSceneNodeForExport(targetNode);
+            }
+
+            return roots.FirstOrDefault();
         }
 
         GameObject? TryFromAssetList()
@@ -921,7 +936,312 @@ public partial class MainWindow
         }
     }
 
-    private PreparedSceneExportData PrepareSelectedScenesForExport(
+    internal static bool SceneRootHasUnhydratedCachedNodes(GameObjectNode? rootNode)
+    {
+        if (rootNode == null)
+        {
+            return false;
+        }
+
+        if (rootNode.IsFromPersistentCache || (rootNode.IsLazySceneRoot && !rootNode.IsSceneLoaded))
+        {
+            return true;
+        }
+
+        var children = rootNode.Children;
+        for (var i = 0; i < children.Count; i++)
+        {
+            var child = children[i];
+            if (child != null && !child.IsPlaceholder && child.IsFromPersistentCache)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool NodeSubtreeHasUnhydratedCachedNodes(GameObjectNode? node)
+    {
+        if (node == null)
+        {
+            return false;
+        }
+
+        if (node.IsFromPersistentCache || (node.IsLazySceneRoot && !node.IsSceneLoaded))
+        {
+            return true;
+        }
+
+        var stack = new Stack<GameObjectNode>();
+        var rootChildren = node.Children;
+        for (var i = rootChildren.Count - 1; i >= 0; i--)
+        {
+            var child = rootChildren[i];
+            if (child != null && !child.IsPlaceholder)
+            {
+                stack.Push(child);
+            }
+        }
+
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            if (current.IsFromPersistentCache)
+            {
+                return true;
+            }
+
+            var children = current.Children;
+            for (var i = children.Count - 1; i >= 0; i--)
+            {
+                var child = children[i];
+                if (child != null && !child.IsPlaceholder)
+                {
+                    stack.Push(child);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    internal List<GameObject> HydrateSceneNodeForExport(
+        GameObjectNode? targetNode,
+        CancellationToken cancellationToken = default)
+    {
+        while (targetNode != null && targetNode.IsPlaceholder)
+        {
+            targetNode = targetNode.Parent;
+        }
+
+        if (targetNode == null)
+        {
+            return new List<GameObject>();
+        }
+
+        var sceneRoot = SceneGlbExportService.FindSceneRootNode(targetNode);
+
+        List<SerializedFile> LoadAndMaterializeSceneFilesForNode(GameObjectNode node, GameObjectNode root)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (root.LazyScene != null)
+            {
+                return SceneHierarchyBuilderService.EnsureSceneFilesMaterializedFor3D(
+                    assetsManager,
+                    root.LazyScene,
+                    resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                    beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                    cancellationToken: cancellationToken);
+            }
+
+            var cachedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(node.CachedSerializedFileName))
+            {
+                cachedFileNames.Add(node.CachedSerializedFileName);
+            }
+
+            var children = node.Children;
+            for (var i = 0; i < children.Count; i++)
+            {
+                var child = children[i];
+                if (child != null && !child.IsPlaceholder && !string.IsNullOrWhiteSpace(child.CachedSerializedFileName))
+                {
+                    cachedFileNames.Add(child.CachedSerializedFileName);
+                }
+            }
+
+            var loadedFiles = new List<SerializedFile>();
+            var seenFiles = new HashSet<SerializedFile>();
+            var types = SceneHierarchyBuilderService.GetFastSceneHierarchyObjectTypes();
+            types.Add(ClassIDType.LODGroup);
+            types.Add(ClassIDType.Light);
+
+            foreach (var sfName in cachedFileNames)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!assetsManager.TryFindSerializedFile(sfName, null, out var sf) || sf?.reader == null)
+                {
+                    var diskPath = ResolveSceneDependencyDiskPath(sfName);
+                    if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                    {
+                        RemovePendingFileFromProgressiveQueue(diskPath);
+                        if (assetsManager.LazyLoading)
+                        {
+                            assetsManager.LoadFilesForPreview(diskPath);
+                        }
+                        else
+                        {
+                            assetsManager.LoadFiles(diskPath);
+                        }
+                        assetsManager.WaitForAssetsFileLoaded(sfName, 5000);
+                        assetsManager.TryFindSerializedFile(sfName, null, out sf);
+                    }
+                }
+
+                if (sf != null && seenFiles.Add(sf))
+                {
+                    SceneHierarchyBuilderService.MaterializeSceneHierarchyObjectsFast(assetsManager, sf, types, cancellationToken);
+                    loadedFiles.Add(sf);
+                }
+            }
+
+            return loadedFiles;
+        }
+
+        // Scene root node (GameObject == null, not itself a cached GameObject): hydrate ALL root children so
+        // selecting a scene root exports 100% of all root GameObjects and never drops sibling roots.
+        if (targetNode.GameObject == null && !targetNode.IsFromPersistentCache)
+        {
+            List<SerializedFile>? loadedSceneFiles = null;
+            var existingRoots = SceneGlbExportService.CollectRootGameObjectsFromSceneNode(targetNode);
+            if (SceneRootHasUnhydratedCachedNodes(targetNode) || existingRoots.Count == 0)
+            {
+                loadedSceneFiles = LoadAndMaterializeSceneFilesForNode(targetNode, sceneRoot);
+                var children = targetNode.Children;
+                for (var i = 0; i < children.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var child = children[i];
+                    if (child != null && !child.IsPlaceholder && child.IsFromPersistentCache)
+                    {
+                        SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
+                            assetsManager,
+                            child,
+                            resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                            beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                            cancellationToken: cancellationToken);
+                    }
+                }
+
+                existingRoots = SceneGlbExportService.CollectRootGameObjectsFromSceneNode(targetNode);
+            }
+
+            if (existingRoots.Count == 0 && loadedSceneFiles is { Count: > 0 })
+            {
+                var seen = new HashSet<GameObject>();
+                for (var i = 0; i < loadedSceneFiles.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(loadedSceneFiles[i], includeInactive: true);
+                    for (var r = 0; r < sfRoots.Count; r++)
+                    {
+                        if (sfRoots[r] != null && seen.Add(sfRoots[r]))
+                        {
+                            existingRoots.Add(sfRoots[r]);
+                        }
+                    }
+                }
+            }
+
+            for (var i = 0; i < existingRoots.Count; i++)
+            {
+                SceneGlbExportService.EnsureGameObjectComponentsLinked(existingRoots[i]);
+            }
+
+            return existingRoots;
+        }
+
+        // GameObject node (cached or partially hydrated with cached descendants): ensure scene files are
+        // materialized so the entire subtree's transforms, renderers, and components are present.
+        if (NodeSubtreeHasUnhydratedCachedNodes(targetNode))
+        {
+            _ = LoadAndMaterializeSceneFilesForNode(targetNode, sceneRoot);
+            if (targetNode.IsFromPersistentCache)
+            {
+                SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
+                    assetsManager,
+                    targetNode,
+                    resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                    beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                    cancellationToken: cancellationToken);
+            }
+        }
+
+        if (targetNode.GameObject != null)
+        {
+            SceneGlbExportService.EnsureGameObjectComponentsLinked(targetNode.GameObject);
+            return new List<GameObject> { targetNode.GameObject };
+        }
+
+        return new List<GameObject>();
+    }
+
+    internal SceneDependencyClosureResult? PrepareDependenciesAndMaterializeForGameObjects(
+        IReadOnlyList<GameObject> rootGameObjects,
+        HashSet<ClassIDType> requiredObjectTypes,
+        CancellationToken cancellationToken,
+        Action<int, string>? reportProgress = null,
+        string? displayLabel = null)
+    {
+        if (rootGameObjects == null || rootGameObjects.Count == 0)
+        {
+            return null;
+        }
+
+        var seedFiles = new List<SerializedFile>();
+        var seenSeedFiles = new HashSet<SerializedFile>();
+        for (var i = 0; i < rootGameObjects.Count; i++)
+        {
+            var sf = rootGameObjects[i]?.assetsFile;
+            if (sf != null && seenSeedFiles.Add(sf))
+            {
+                seedFiles.Add(sf);
+            }
+        }
+
+        if (seedFiles.Count == 0)
+        {
+            return null;
+        }
+
+        var cacheFolder = GetCurrentCacheFolderPath();
+        var cacheSignature = currentScanResult != null && _sqliteCache != null && !string.IsNullOrWhiteSpace(cacheFolder)
+            ? _sqliteCache.GetFolderSignature(currentScanResult)
+            : null;
+        var projectRoot = !string.IsNullOrWhiteSpace(assetsManager.ProjectRoot)
+            ? assetsManager.ProjectRoot
+            : cacheFolder;
+
+        if (reportProgress != null)
+        {
+            var label = string.IsNullOrWhiteSpace(displayLabel) ? "selection" : $"'{displayLabel}'";
+            reportProgress(8, $"Resolving cross-bundle dependencies for {label}...");
+        }
+
+        var closure = SceneGlbExportService.ResolveAndLoadSceneDependencies(
+            assetsManager: assetsManager,
+            seedFiles: seedFiles,
+            sqliteCache: _sqliteCache,
+            cacheFolderPath: cacheFolder,
+            cacheSignature: cacheSignature,
+            projectRoot: projectRoot,
+            resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+            beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+            maxDepth: _lastSceneExportOptions.MaxExternalDependencyDepth,
+            maxAdditionalFiles: _lastSceneExportOptions.MaxExternalFilesToLoad,
+            cancellationToken: cancellationToken);
+
+        reportProgress?.Invoke(16, $"Materializing hierarchy & components ({closure.AllLoadedFiles.Count} file(s))...");
+        for (var i = 0; i < closure.AllLoadedFiles.Count; i++)
+        {
+            MaterializeSceneObjectsForSerializedFile(closure.AllLoadedFiles[i], requiredObjectTypes, cancellationToken);
+        }
+
+        for (var i = 0; i < rootGameObjects.Count; i++)
+        {
+            var go = rootGameObjects[i];
+            if (go != null)
+            {
+                SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+            }
+        }
+
+        return closure;
+    }
+
+    internal PreparedSceneExportData PrepareSelectedScenesForExport(
         List<SceneCandidateBinding> selectedBindings,
         string displaySceneName,
         SceneExportOptions sceneExportOptions,
@@ -936,6 +1256,7 @@ public partial class MainWindow
         var seenRoots = new HashSet<GameObject>();
         var seedSerializedFiles = new List<SerializedFile>();
         var seenSeedFiles = new HashSet<SerializedFile>();
+        var hydratedSeedFiles = new HashSet<SerializedFile>();
 
         // Step 1: Resolve and load every selected scene (supports additive multi-scene merging!).
         for (var i = 0; i < selectedBindings.Count; i++)
@@ -943,24 +1264,41 @@ public partial class MainWindow
             ctsToken.ThrowIfCancellationRequested();
             var binding = selectedBindings[i];
 
-            if (binding.LoadedSceneRootNode != null)
+            if (binding.LoadedSceneRootNode != null && !SceneRootHasUnhydratedCachedNodes(binding.LoadedSceneRootNode))
             {
                 var nodeRoots = SceneGlbExportService.CollectRootGameObjectsFromSceneNode(binding.LoadedSceneRootNode);
-                foreach (var go in nodeRoots)
+                if (nodeRoots.Count > 0)
                 {
-                    if (go != null && seenRoots.Add(go))
+                    foreach (var go in nodeRoots)
                     {
-                        rootGameObjects.Add(go);
-                        if (go.assetsFile != null && seenSeedFiles.Add(go.assetsFile))
+                        if (go != null && seenRoots.Add(go))
                         {
-                            seedSerializedFiles.Add(go.assetsFile);
+                            rootGameObjects.Add(go);
+                            if (go.assetsFile != null)
+                            {
+                                hydratedSeedFiles.Add(go.assetsFile);
+                                if (seenSeedFiles.Add(go.assetsFile))
+                                {
+                                    seedSerializedFiles.Add(go.assetsFile);
+                                }
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
             }
 
             var targetFiles = EnsureSceneCandidateSerializedFilesLoaded(binding, ctsToken);
+            if (targetFiles.Count == 0 && binding.LoadedSceneRootNode?.LazyScene != null)
+            {
+                targetFiles = SceneHierarchyBuilderService.EnsureSceneFilesMaterializedFor3D(
+                    assetsManager,
+                    binding.LoadedSceneRootNode.LazyScene,
+                    resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
+                    beforeLoadFile: RemovePendingFileFromProgressiveQueue,
+                    cancellationToken: ctsToken);
+            }
+
             foreach (var sf in targetFiles)
             {
                 if (sf != null && seenSeedFiles.Add(sf))
@@ -1059,9 +1397,9 @@ public partial class MainWindow
             }
         }
 
-        // Step 3: Collect roots for any lazily loaded scene files not already coming from loaded SceneTreeNodes.
+        // Step 3: Collect roots for any lazily loaded scene files not already coming from hydrated SceneTreeNodes.
         var lazySeedFiles = seedSerializedFiles
-            .Where(sf => !selectedBindings.Any(b => b.LoadedSceneRootNode != null && rootGameObjects.Any(go => ReferenceEquals(go.assetsFile, sf))))
+            .Where(sf => !hydratedSeedFiles.Contains(sf))
             .ToList();
 
         var usedInactiveFallback = false;
@@ -1166,14 +1504,24 @@ public partial class MainWindow
         }
     }
 
-    private async Task ExportSelectedSubtreeGlbCommandHandlerAsync()
+    private Task ExportSelectedSubtreeGlbCommandHandlerAsync()
+        => ExportSelectedSubtreeGlbCommandHandlerAsync(preResolvedRoots: null, explicitTargetNode: null);
+
+    private async Task ExportSelectedSubtreeGlbCommandHandlerAsync(
+        List<GameObject>? preResolvedRoots,
+        GameObjectNode? explicitTargetNode)
     {
         if (IsWindowClosingOrClosed)
         {
             return;
         }
 
-        GameObjectNode? targetNode = SceneTreeView?.SelectedItem as GameObjectNode;
+        GameObjectNode? targetNode = explicitTargetNode ?? SceneTreeView?.SelectedItem as GameObjectNode;
+        while (targetNode != null && targetNode.IsPlaceholder)
+        {
+            targetNode = targetNode.Parent;
+        }
+
         if (targetNode == null)
         {
             var checkedNodes = GetSelectedParentNodes();
@@ -1189,20 +1537,34 @@ public partial class MainWindow
             return;
         }
 
-        var roots = SceneGlbExportService.CollectRootGameObjectsFromSceneNode(targetNode);
+        var roots = preResolvedRoots is { Count: > 0 }
+            ? preResolvedRoots
+            : SceneGlbExportService.CollectRootGameObjectsFromSceneNode(targetNode);
+        if (roots.Count == 0 || NodeSubtreeHasUnhydratedCachedNodes(targetNode))
+        {
+            roots = await Task.Run(() => HydrateSceneNodeForExport(targetNode));
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+        }
+
         if (roots.Count == 0)
         {
             StatusStripUpdate("Selected node contains no GameObjects to export.");
             return;
         }
 
+        var sceneRoot = SceneGlbExportService.FindSceneRootNode(targetNode);
+        var lazyScene = targetNode.GameObject == null ? sceneRoot.LazyScene : null;
         var sceneName = string.IsNullOrWhiteSpace(targetNode.Name) ? "Subtree" : targetNode.Name;
-        await RunSceneGlbExportAsync(sceneName, roots);
+        await RunSceneGlbExportAsync(sceneName, roots, lazyScene);
     }
 
     private async Task RunSceneGlbExportAsync(
         string sceneName,
-        List<GameObject> rootGameObjects)
+        List<GameObject> rootGameObjects,
+        LazySceneDescriptor? lazyScene = null)
     {
         var suggestedFileName = FixFileName(sceneName) + ".glb";
         var exportFile = await PickSaveSceneGlbDialogAsync($"Export Scene '{sceneName}' to .glb (Instanced)", suggestedFileName);
@@ -1228,17 +1590,52 @@ public partial class MainWindow
         try
         {
             var hasActiveRoot = rootGameObjects.Any(static go => go != null && go.m_IsActive);
-            var options = BuildSceneGlbExportOptions(exportFile, sceneName, includeInactive: !hasActiveRoot);
+            var effectiveIncludeInactive = _lastSceneExportOptions.IncludeInactive || !hasActiveRoot;
             await Task.Run(() =>
             {
                 using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                 using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+
+                ctsToken.ThrowIfCancellationRequested();
+                var requiredObjectTypes = SceneGlbExportService.GetRequiredSceneObjectTypes(
+                    includeAnimations: exportOptions.ExportAnimations,
+                    exportCamerasAndLights: _lastSceneExportOptions.ExportCamerasAndLights,
+                    resolveStaticScriptSpawns: false);
+
+                var dependencyClosure = PrepareDependenciesAndMaterializeForGameObjects(
+                    rootGameObjects,
+                    requiredObjectTypes,
+                    ctsToken,
+                    ReportSceneExportProgress,
+                    sceneName);
+
+                var seedFiles = rootGameObjects
+                    .Select(static go => go?.assetsFile)
+                    .Where(static sf => sf != null)
+                    .Cast<SerializedFile>()
+                    .Distinct()
+                    .ToList();
+
+                var options = BuildSceneGlbExportOptions(
+                    exportFile,
+                    sceneName,
+                    includeInactive: effectiveIncludeInactive,
+                    scenePath: lazyScene?.ScenePath,
+                    buildIndex: lazyScene?.BuildIndex ?? -1,
+                    resolvedDependencies: dependencyClosure?.ResolvedDependencies,
+                    missingDependencies: dependencyClosure?.MissingDependencies,
+                    sceneSerializedFiles: seedFiles.Count > 0 ? seedFiles : dependencyClosure?.AllLoadedFiles);
+
                 var resolverContext = new SceneExportResolverContext();
                 result = _sceneGlbExportService.ExportScene(
                     rootGameObjects,
                     options,
                     textureResolver: ResolveTextureForModelConverter,
-                    progressCallback: (pct, _, status) => ReportSceneExportProgress(pct, status),
+                    progressCallback: (pct, _, status) =>
+                    {
+                        var mappedPct = 20 + (int)(Math.Clamp(pct, 0, 100) * 0.8);
+                        ReportSceneExportProgress(mappedPct, status);
+                    },
                     cancellationToken: ctsToken,
                     meshResolver: renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
                     materialResolver: (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext));
@@ -1258,7 +1655,7 @@ public partial class MainWindow
         await CompleteSceneGlbExportUiAsync(result, exportFolder);
     }
 
-    private (List<SceneExportCandidate> Candidates, Dictionary<string, SceneCandidateBinding> Bindings) GatherAvailableSceneExportCandidates()
+    internal (List<SceneExportCandidate> Candidates, Dictionary<string, SceneCandidateBinding> Bindings) GatherAvailableSceneExportCandidates()
     {
         var candidates = new List<SceneExportCandidate>();
         var bindings = new Dictionary<string, SceneCandidateBinding>(StringComparer.Ordinal);
@@ -1283,7 +1680,7 @@ public partial class MainWindow
         // Fetch indexed scenes from SQLite v16 cache (if available) + live discovery.
         var indexedScenes = new List<IndexedSceneRecord>();
         var cacheFolder = GetCurrentCacheFolderPath();
-        if (currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
+        if (currentScanResult != null && _sqliteCache != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
         {
             var signature = _sqliteCache.GetFolderSignature(currentScanResult);
             indexedScenes.AddRange(_sqliteCache.GetIndexedScenes(cacheFolder, signature));
@@ -1323,7 +1720,50 @@ public partial class MainWindow
             return (-1, -1);
         }
 
-        void AddCandidate(SceneExportCandidate candidate, GameObjectNode? rootNode = null, SerializedFile? loadedFile = null)
+        static bool IsMatchingActiveSceneRoot(GameObjectNode? activeRoot, IndexedSceneRecord rec)
+        {
+            if (activeRoot == null || rec == null)
+            {
+                return false;
+            }
+
+            if (activeRoot.LazyScene is { } lazy)
+            {
+                if (!string.IsNullOrWhiteSpace(lazy.ScenePath)
+                    && !string.IsNullOrWhiteSpace(rec.ScenePath)
+                    && string.Equals(lazy.ScenePath, rec.ScenePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(lazy.SerializedFileName)
+                    && !string.IsNullOrWhiteSpace(rec.EntrySerializedFileName)
+                    && string.Equals(lazy.SerializedFileName, rec.EntrySerializedFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            var cachedSfName = activeRoot.Children
+                .FirstOrDefault(static c => c != null && !c.IsPlaceholder && !string.IsNullOrWhiteSpace(c.CachedSerializedFileName))
+                ?.CachedSerializedFileName;
+            if (!string.IsNullOrWhiteSpace(cachedSfName)
+                && !string.IsNullOrWhiteSpace(rec.EntrySerializedFileName)
+                && string.Equals(cachedSfName, rec.EntrySerializedFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return !string.IsNullOrWhiteSpace(activeRoot.Name)
+                && !string.IsNullOrWhiteSpace(rec.Name)
+                && string.Equals(activeRoot.Name, rec.Name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        void AddCandidate(
+            SceneExportCandidate candidate,
+            GameObjectNode? rootNode = null,
+            SerializedFile? loadedFile = null,
+            IReadOnlyList<(string SerializedFileName, string OriginalPath)>? fallbackCompanionFiles = null)
         {
             var dedupKey = !string.IsNullOrWhiteSpace(candidate.ScenePath)
                 ? $"path:{candidate.ScenePath}"
@@ -1345,6 +1785,10 @@ public partial class MainWindow
                 && discovered.CompanionStageFilesBySceneSf.TryGetValue(candidate.SerializedFileName, out var foundCompanions))
             {
                 companionFiles = foundCompanions;
+            }
+            else if (fallbackCompanionFiles is { Count: > 0 })
+            {
+                companionFiles = fallbackCompanionFiles;
             }
 
             if (companionFiles != null && companionFiles.Count > 0)
@@ -1390,34 +1834,105 @@ public partial class MainWindow
                 continue;
             }
 
+            var isPreselected = ReferenceEquals(rootNode, activeSceneRoot);
+            var hasUnhydratedCachedNodes = SceneRootHasUnhydratedCachedNodes(rootNode);
+            var hydratedRoots = hasUnhydratedCachedNodes
+                ? null
+                : SceneGlbExportService.CollectRootGameObjectsFromSceneNode(rootNode);
+
+            // Never register an unhydrated or partially-hydrated SQLite-cached scene root as a
+            // LoadedSceneRootNode candidate (which would export 0 or partial roots and shadow the real
+            // indexed scene). Carry its LazyScene metadata with rootNode: null so PrepareSelectedScenesForExport
+            // cleanly loads 100% of the scene roots via EnsureSceneCandidateSerializedFilesLoaded, or skip it
+            // so indexed scene discovery registers the real scene instead.
+            if (hasUnhydratedCachedNodes || hydratedRoots == null || hydratedRoots.Count == 0)
+            {
+                if (rootNode.LazyScene is { } lazyDesc)
+                {
+                    var lazySfName = lazyDesc.SerializedFileName;
+                    IndexedSceneRecord? lazyRich = null;
+                    if (!string.IsNullOrWhiteSpace(lazySfName))
+                    {
+                        richByFileName.TryGetValue(lazySfName, out lazyRich);
+                    }
+
+                    var resolvedSfName = !string.IsNullOrWhiteSpace(lazySfName)
+                        ? lazySfName
+                        : (lazyRich?.EntrySerializedFileName ?? string.Empty);
+                    var resolvedOrigPath = !string.IsNullOrWhiteSpace(lazyDesc.OriginalPath)
+                        ? lazyDesc.OriginalPath
+                        : (lazyRich?.EntryOriginalPath ?? string.Empty);
+                    var resolvedScenePath = !string.IsNullOrWhiteSpace(lazyDesc.ScenePath)
+                        ? lazyDesc.ScenePath
+                        : (lazyRich?.ScenePath ?? resolvedSfName);
+                    var resolvedName = !string.IsNullOrWhiteSpace(lazyDesc.Name)
+                        ? lazyDesc.Name
+                        : (!string.IsNullOrWhiteSpace(lazyRich?.Name) ? lazyRich.Name : rootNode.Name);
+                    var (lazyGoCount, lazyRendererCount) = LookupSceneStats(resolvedSfName, resolvedOrigPath);
+                    if (lazyGoCount < 0 && lazyDesc.GameObjectCount >= 0)
+                    {
+                        lazyGoCount = lazyDesc.GameObjectCount;
+                    }
+                    if (lazyRendererCount < 0 && lazyDesc.RendererCount >= 0)
+                    {
+                        lazyRendererCount = lazyDesc.RendererCount;
+                    }
+
+                    AddCandidate(new SceneExportCandidate
+                    {
+                        Id = $"lazy:{i}:{lazyDesc.SourceKind}:{resolvedScenePath}:{resolvedSfName}",
+                        Name = string.IsNullOrWhiteSpace(resolvedName) ? $"Scene_{i}" : resolvedName,
+                        ScenePath = resolvedScenePath,
+                        BuildIndex = lazyDesc.BuildIndex >= 0 ? lazyDesc.BuildIndex : (lazyRich?.BuildIndex ?? -1),
+                        SourceKind = !string.IsNullOrWhiteSpace(lazyDesc.SourceKind)
+                            ? lazyDesc.SourceKind
+                            : (lazyRich != null && !string.IsNullOrWhiteSpace(lazyRich.SourceKind) ? lazyRich.SourceKind : "Indexed"),
+                        SerializedFileName = resolvedSfName,
+                        OriginalPath = resolvedOrigPath,
+                        ContainerKey = !string.IsNullOrWhiteSpace(lazyDesc.ContainerKey)
+                            ? lazyDesc.ContainerKey
+                            : (lazyRich?.ContainerKey ?? string.Empty),
+                        IsPreselected = isPreselected,
+                        GameObjectCount = lazyGoCount,
+                        RendererCount = lazyRendererCount
+                    }, rootNode: null, loadedFile: null, fallbackCompanionFiles: lazyDesc.CompanionStageFiles);
+                }
+
+                continue;
+            }
+
             var rawName = string.IsNullOrWhiteSpace(rootNode.Name) ? $"Scene_{i}" : rootNode.Name;
-            var firstGo = SceneGlbExportService.CollectRootGameObjectsFromSceneNode(rootNode).FirstOrDefault();
+            var firstGo = hydratedRoots[0];
             var sf = firstGo?.assetsFile;
-            var sfName = sf?.fileName ?? rawName;
+            var sfName = sf?.fileName ?? rootNode.LazyScene?.SerializedFileName ?? rawName;
             richByFileName.TryGetValue(sfName, out var rich);
 
-            var displayName = rich != null && !string.IsNullOrWhiteSpace(rich.Name) ? rich.Name : rawName;
-            var isPreselected = ReferenceEquals(rootNode, activeSceneRoot);
-            var resolvedOrigPath = sf?.originalPath ?? rich?.EntryOriginalPath ?? string.Empty;
-            var (goCount, rendererCount) = LookupSceneStats(sfName, resolvedOrigPath, sf);
+            var displayName = rich != null && !string.IsNullOrWhiteSpace(rich.Name)
+                ? rich.Name
+                : (!string.IsNullOrWhiteSpace(rootNode.LazyScene?.Name) ? rootNode.LazyScene.Name : rawName);
+            var resolvedOrigPath2 = sf?.originalPath ?? rich?.EntryOriginalPath ?? rootNode.LazyScene?.OriginalPath ?? string.Empty;
+            var (goCount, rendererCount) = LookupSceneStats(sfName, resolvedOrigPath2, sf);
 
             AddCandidate(new SceneExportCandidate
             {
                 Id = $"loaded:{i}:{sfName}",
                 Name = displayName,
-                ScenePath = rich?.ScenePath ?? sfName,
-                BuildIndex = rich?.BuildIndex ?? -1,
-                SourceKind = rich != null && !string.IsNullOrWhiteSpace(rich.SourceKind) ? rich.SourceKind : "Loaded",
+                ScenePath = rich?.ScenePath ?? (!string.IsNullOrWhiteSpace(rootNode.LazyScene?.ScenePath) ? rootNode.LazyScene.ScenePath : sfName),
+                BuildIndex = rich?.BuildIndex ?? rootNode.LazyScene?.BuildIndex ?? -1,
+                SourceKind = rich != null && !string.IsNullOrWhiteSpace(rich.SourceKind)
+                    ? rich.SourceKind
+                    : (!string.IsNullOrWhiteSpace(rootNode.LazyScene?.SourceKind) ? rootNode.LazyScene.SourceKind : "Loaded"),
                 SerializedFileName = sfName,
-                OriginalPath = resolvedOrigPath,
-                ContainerKey = rich?.ContainerKey ?? string.Empty,
+                OriginalPath = resolvedOrigPath2,
+                ContainerKey = rich?.ContainerKey ?? rootNode.LazyScene?.ContainerKey ?? string.Empty,
                 IsPreselected = isPreselected,
                 GameObjectCount = goCount,
                 RendererCount = rendererCount
-            }, rootNode: rootNode, loadedFile: sf);
+            }, rootNode: rootNode, loadedFile: sf, fallbackCompanionFiles: rootNode.LazyScene?.CompanionStageFiles);
         }
 
         // 2. Live Discovered + Persisted SQLite v16 Scenes (BuildSettings, AssetBundle .unity, Addressables SceneProvider, Streamed SceneBundle, Heuristic).
+        var hasPreselected = candidates.Any(static c => c.IsPreselected);
         for (var i = 0; i < combinedIndexed.Count; i++)
         {
             var rec = combinedIndexed[i];
@@ -1427,6 +1942,11 @@ public partial class MainWindow
             }
 
             var (goCount, rendererCount) = LookupSceneStats(rec.EntrySerializedFileName, rec.EntryOriginalPath);
+            var matchActive = !hasPreselected && IsMatchingActiveSceneRoot(activeSceneRoot, rec);
+            if (matchActive)
+            {
+                hasPreselected = true;
+            }
 
             AddCandidate(new SceneExportCandidate
             {
@@ -1438,7 +1958,7 @@ public partial class MainWindow
                 SerializedFileName = rec.EntrySerializedFileName,
                 OriginalPath = rec.EntryOriginalPath,
                 ContainerKey = rec.ContainerKey,
-                IsPreselected = false,
+                IsPreselected = matchActive,
                 GameObjectCount = goCount,
                 RendererCount = rendererCount
             });
@@ -2054,7 +2574,9 @@ public partial class MainWindow
     private static bool IsBuiltInUnityVirtualResourceName(string? name) =>
         !string.IsNullOrWhiteSpace(name)
         && (string.Equals(name, "unity default resources", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(name, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase));
+            || string.Equals(name, "unity_builtin_extra", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "tuanjie default resources", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "tuanjie_builtin_extra", StringComparison.OrdinalIgnoreCase));
 
     private List<SerializedFile> EnsureSceneCandidateSerializedFilesLoaded(SceneCandidateBinding binding, CancellationToken cancellationToken)
     {
@@ -2352,13 +2874,23 @@ public partial class MainWindow
         return presets;
     }
 
-    private SceneGlbExportOptions BuildSceneGlbExportOptions(string outputPath, string sceneName, bool includeInactive = false)
+    private SceneGlbExportOptions BuildSceneGlbExportOptions(
+        string outputPath,
+        string sceneName,
+        bool includeInactive = false,
+        string? scenePath = null,
+        int buildIndex = -1,
+        IReadOnlyList<string>? resolvedDependencies = null,
+        IReadOnlyList<string>? missingDependencies = null,
+        IReadOnlyList<SerializedFile>? sceneSerializedFiles = null)
     {
         var binary = !outputPath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase);
         return new SceneGlbExportOptions
         {
             OutputPath = outputPath,
             SceneName = sceneName,
+            ScenePath = scenePath ?? string.Empty,
+            BuildIndex = buildIndex,
             IncludeInactive = includeInactive,
             SkipDisabledRenderers = true,
             LodMode = _lastSceneExportOptions.LodMode,
@@ -2373,7 +2905,10 @@ public partial class MainWindow
             EnableInstancing = true,
             ScaleFactor = (float)exportOptions.ScaleFactor,
             ImageFormat = exportOptions.ConvertTextureFormat,
-            Binary = binary
+            Binary = binary,
+            ResolvedDependencies = resolvedDependencies,
+            MissingDependencies = missingDependencies,
+            SceneSerializedFiles = sceneSerializedFiles
         };
     }
 
@@ -2536,6 +3071,10 @@ public partial class MainWindow
         if (material == null && renderer.m_StaticBatchInfo?.subMeshCount > 0)
         {
             material = SceneGlbExportService.SelectMaterialForSlot(resolvedMaterials, slotIndex + renderer.m_StaticBatchInfo.firstSubMesh);
+        }
+        if (material == null && resolvedMaterials.Count > 0 && slotIndex >= resolvedMaterials.Count)
+        {
+            material = resolvedMaterials[resolvedMaterials.Count - 1];
         }
 
         return material;

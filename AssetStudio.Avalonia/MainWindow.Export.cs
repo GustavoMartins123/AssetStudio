@@ -1076,6 +1076,22 @@ public partial class MainWindow
             return;
         }
 
+        if (selectedNodes.Any(static n => n.GameObject == null || NodeSubtreeHasUnhydratedCachedNodes(n)))
+        {
+            StatusStripUpdate("Loading selected objects for export...");
+            selectedNodes = await Task.Run(() => HydrateSelectedNodesForSplitExport(selectedNodes));
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+        }
+
+        if (selectedNodes.Count == 0)
+        {
+            StatusStripUpdate("No Object selected for export.");
+            return;
+        }
+
         var savePath = await PickExportFolderDialogAsync("Select the save folder");
         if (string.IsNullOrWhiteSpace(savePath)) return;
 
@@ -1087,10 +1103,24 @@ public partial class MainWindow
 
     private async Task ExportSelectedObjectsMerge(bool includeAnimations)
     {
-        var gameObjects = GetSelectedParentNodes()
-            .Where(x => x.GameObject != null)
-            .Select(x => x.GameObject!)
-            .ToList();
+        var selectedNodes = GetSelectedParentNodes();
+        if (selectedNodes.Count == 0)
+        {
+            StatusStripUpdate("No Object selected for export.");
+            return;
+        }
+
+        if (selectedNodes.Any(static n => n.GameObject == null || NodeSubtreeHasUnhydratedCachedNodes(n)))
+        {
+            StatusStripUpdate("Loading selected objects for export...");
+        }
+
+        var gameObjects = await Task.Run(() => HydrateSelectedGameObjectNodesForExport(selectedNodes));
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
         if (gameObjects.Count == 0)
         {
             StatusStripUpdate("No Object selected for export.");
@@ -1108,7 +1138,7 @@ public partial class MainWindow
         }
 
         var clips = includeAnimations ? GetSelectedAnimationClips() : null;
-        ExportState.BeginExport(
+        var ctsToken = ExportState.BeginExport(
             ExportOperationMode.SplitObjects,
             1,
             exportFolder,
@@ -1121,6 +1151,9 @@ public partial class MainWindow
         {
             try
             {
+                using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+
                 if (!string.IsNullOrEmpty(exportFolder))
                 {
                     Directory.CreateDirectory(exportFolder);
@@ -1132,9 +1165,24 @@ public partial class MainWindow
                         Encoding.UTF8);
                 }
 
-                IImported convert = gameObjects.Count == 1
-                    ? CreateModelConverter(gameObjects[0], clips)
-                    : CreateModelConverter(Path.GetFileNameWithoutExtension(exportFile), gameObjects, clips);
+                var requiredObjectTypes = SceneGlbExportService.GetRequiredSceneObjectTypes(
+                    includeAnimations: includeAnimations || exportOptions.ExportAnimations,
+                    exportCamerasAndLights: _lastSceneExportOptions.ExportCamerasAndLights,
+                    resolveStaticScriptSpawns: false);
+                PrepareDependenciesAndMaterializeForGameObjects(
+                    gameObjects,
+                    requiredObjectTypes,
+                    ctsToken,
+                    displayLabel: Path.GetFileNameWithoutExtension(exportFile));
+
+                IImported convert = clips != null
+                    ? (gameObjects.Count == 1
+                        ? CreateModelConverter(gameObjects[0], clips)
+                        : CreateModelConverter(Path.GetFileNameWithoutExtension(exportFile), gameObjects, clips))
+                    : BuildMergedObjectsSceneModelConverter(
+                        Path.GetFileNameWithoutExtension(exportFile),
+                        gameObjects,
+                        ctsToken);
                 ExportFbx(convert, exportFile);
                 success = true;
             }
@@ -1175,6 +1223,113 @@ public partial class MainWindow
             ExportState.Fail(status, errorReportPath);
             StatusStripUpdate(status);
         }
+    }
+
+    internal List<GameObject> HydrateSelectedGameObjectNodesForExport(
+        IReadOnlyList<GameObjectNode> selectedNodes,
+        CancellationToken cancellationToken = default)
+    {
+        var collected = new List<GameObject>();
+        var seen = new HashSet<GameObject>();
+
+        for (var i = 0; i < selectedNodes.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var node = selectedNodes[i];
+            if (node == null || node.IsPlaceholder)
+            {
+                continue;
+            }
+
+            var hydrated = HydrateSceneNodeForExport(node, cancellationToken);
+            for (var j = 0; j < hydrated.Count; j++)
+            {
+                var go = hydrated[j];
+                if (go != null && seen.Add(go))
+                {
+                    collected.Add(go);
+                }
+            }
+        }
+
+        return collected.Count > 1
+            ? SceneGlbExportService.GetTopLevelGameObjects(collected)
+            : collected;
+    }
+
+    private List<GameObjectNode> HydrateSelectedNodesForSplitExport(
+        IReadOnlyList<GameObjectNode> selectedNodes,
+        CancellationToken cancellationToken = default)
+    {
+        var result = new List<GameObjectNode>();
+        var seen = new HashSet<GameObject>();
+
+        for (var i = 0; i < selectedNodes.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var node = selectedNodes[i];
+            if (node == null || node.IsPlaceholder)
+            {
+                continue;
+            }
+
+            var hydrated = HydrateSceneNodeForExport(node, cancellationToken);
+            if (node.GameObject != null && seen.Add(node.GameObject))
+            {
+                result.Add(node);
+                continue;
+            }
+
+            for (var j = 0; j < hydrated.Count; j++)
+            {
+                var go = hydrated[j];
+                if (go != null && seen.Add(go))
+                {
+                    result.Add(new GameObjectNode
+                    {
+                        Name = go.m_Name ?? string.Empty,
+                        GameObject = go
+                    });
+                }
+            }
+        }
+
+        return result;
+    }
+
+    internal ModelConverter BuildMergedObjectsSceneModelConverter(
+        string rootName,
+        IReadOnlyList<GameObject> gameObjects,
+        CancellationToken cancellationToken = default)
+    {
+        var hasActiveRoot = gameObjects.Any(static go => go != null && go.m_IsActive);
+        var effectiveIncludeInactive = _lastSceneExportOptions.IncludeInactive || !hasActiveRoot;
+        var resolverContext = new SceneExportResolverContext();
+        var sceneOptions = new SceneConversionOptions
+        {
+            LodExportMode = _lastSceneExportOptions.LodMode,
+            IncludeCamerasAndLights = _lastSceneExportOptions.ExportCamerasAndLights,
+            SkipDisabledCamerasAndLights = true,
+            IncludeNodeProvenanceExtras = true,
+            HideAuxiliaryAndShadowOnlyRenderers = _lastSceneExportOptions.HideAuxiliaryAndShadowOnlyRenderers
+        };
+
+        var sceneName = gameObjects.Count == 1 && !string.IsNullOrWhiteSpace(gameObjects[0].m_Name)
+            ? gameObjects[0].m_Name
+            : (string.IsNullOrWhiteSpace(rootName) ? "MergedModel" : rootName);
+
+        return ModelConverter.CreateForScene(
+            sceneName: sceneName,
+            rootGameObjects: gameObjects,
+            imageFormat: exportOptions.ConvertTextureFormat,
+            includeInactive: effectiveIncludeInactive,
+            includeAnimations: exportOptions.ExportAnimations,
+            textureResolver: ResolveTextureForModelConverter,
+            cancellationToken: cancellationToken,
+            meshResolver: renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
+            materialResolver: (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext),
+            skipDisabledRenderers: true,
+            sceneOptions: sceneOptions);
     }
 
     private async Task ExportSplitObjects(string exportRoot, List<GameObjectNode> nodes, AnimationClip[]? clips, bool createObjectFolders)
@@ -1243,9 +1398,23 @@ public partial class MainWindow
 
     private AnimationClip[]? GetSelectedAnimationClips()
     {
-        var clips = GetSelectedAssets()
+        var selectedClipItems = GetSelectedAssets()
             .Where(x => x.Type == ClassIDType.AnimationClip)
-            .Select(x => (AnimationClip)x.Asset!)
+            .ToList();
+        if (selectedClipItems.Count == 0)
+        {
+            return null;
+        }
+
+        if (assetsManager.LazyLoading && selectedClipItems.Any(static x => x.Asset == null))
+        {
+            EnsureLazyAssetsLoadedForExport(selectedClipItems);
+        }
+
+        var clips = selectedClipItems
+            .Select(static x => x.Asset as AnimationClip)
+            .Where(static clip => clip != null)
+            .Cast<AnimationClip>()
             .ToArray();
         return clips.Length == 0 ? null : clips;
     }
@@ -1264,27 +1433,60 @@ public partial class MainWindow
             : new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, clips, textureResolver: ResolveTextureForModelConverter);
     }
 
-    private List<GameObjectNode> GetSelectedParentNodes()
+    internal List<GameObjectNode> GetSelectedParentNodes()
     {
         var nodes = new List<GameObjectNode>();
-        foreach (var root in sceneTreeNodes)
+        var visitedRoots = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance);
+
+        if (sceneTreeNodes != null)
         {
-            CollectSelectedParentNodes(root, nodes);
+            for (var i = 0; i < sceneTreeNodes.Count; i++)
+            {
+                var root = sceneTreeNodes[i];
+                if (root != null && visitedRoots.Add(root))
+                {
+                    CollectSelectedParentNodes(root, nodes);
+                }
+            }
         }
+
+        if (ViewModel?.SceneHierarchy?.Nodes is { Count: > 0 } hierarchyNodes)
+        {
+            for (var i = 0; i < hierarchyNodes.Count; i++)
+            {
+                var root = hierarchyNodes[i];
+                if (root != null && visitedRoots.Add(root))
+                {
+                    CollectSelectedParentNodes(root, nodes);
+                }
+            }
+        }
+
         return nodes;
     }
 
     private static void CollectSelectedParentNodes(GameObjectNode node, List<GameObjectNode> nodes)
     {
-        if (node.GameObject != null && node.IsChecked)
+        if (node == null || node.IsPlaceholder)
         {
-            nodes.Add(node);
             return;
         }
 
-        foreach (var child in node.Children)
+        if (node.IsChecked)
         {
-            CollectSelectedParentNodes(child, nodes);
+            if (node.GameObject != null
+                || node.IsFromPersistentCache
+                || (node.IsLazySceneRoot && !node.IsSceneLoaded && node.LazyScene != null))
+            {
+                nodes.Add(node);
+                return;
+            }
+        }
+
+        var children = node.Children;
+        for (var i = 0; i < children.Count; i++)
+        {
+            CollectSelectedParentNodes(children[i], nodes);
         }
     }
 

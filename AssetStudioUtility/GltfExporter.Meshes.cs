@@ -50,48 +50,142 @@ namespace AssetStudio
             return (byPath, byNode);
         }
 
+        private readonly HashSet<int> _staticMeshNodes = new HashSet<int>();
+
         private void BuildSkeletonGroups(List<ImportedMesh>? meshList)
         {
             _meshIndexToSkeletonGroup.Clear();
-            if (!_exportSkins || meshList == null || meshList.Count == 0)
+            _staticMeshNodes.Clear();
+            if (meshList == null || meshList.Count == 0)
             {
                 return;
             }
 
-            var entries = new List<(int MeshIndex, HashSet<int> Joints, int CommonAncestor)>();
+            var entries = new List<(int MeshIndex, HashSet<int> Joints, int CommonAncestor, List<int> JointRoots)>();
+            var globalAllJoints = new HashSet<int>();
+
             for (int m = 0; m < meshList.Count; m++)
             {
                 var mesh = meshList[m];
-                if (mesh?.BoneList == null || mesh.BoneList.Count == 0)
+                if (mesh == null || mesh.VertexList == null || mesh.VertexList.Count == 0 || !HasAnySubmeshFaces(mesh))
                 {
                     continue;
                 }
 
-                var joints = new HashSet<int>();
-                for (int b = 0; b < mesh.BoneList.Count; b++)
+                int targetNode = mesh.TargetFrame != null && _nodeByFrame.TryGetValue(mesh.TargetFrame, out int exactFrameNode)
+                    ? exactFrameNode
+                    : (TryResolveNodeIndex(mesh.Path, out int foundTargetNode) ? foundTargetNode : -1);
+
+                bool isSkinnedMesh = false;
+                if (_exportSkins && mesh.BoneList != null && mesh.BoneList.Count > 0)
                 {
-                    if (TryResolveNodeIndex(mesh.BoneList[b]?.Path, out int jointIdx))
+                    var joints = new HashSet<int>();
+                    for (int b = 0; b < mesh.BoneList.Count; b++)
                     {
-                        joints.Add(jointIdx);
+                        if (TryResolveNodeIndex(mesh.BoneList[b]?.Path, out int jointIdx))
+                        {
+                            joints.Add(jointIdx);
+                        }
+                    }
+
+                    bool collapsedToSceneRootOnly = mesh.BoneList.Count > 1
+                        && joints.Count == 1
+                        && _sceneRootNodes.Count > 0
+                        && joints.Contains(_sceneRootNodes[0]);
+
+                    if (joints.Count > 0 && !collapsedToSceneRootOnly)
+                    {
+                        isSkinnedMesh = true;
+                        int? ca = FindCommonAncestor(joints.ToList());
+                        if (ca.HasValue)
+                        {
+                            var jointRoots = CollectJointRoots(joints);
+                            entries.Add((m, joints, ca.Value, jointRoots));
+                            globalAllJoints.UnionWith(joints);
+                        }
                     }
                 }
 
-                if (joints.Count == 0
-                    || (mesh.BoneList.Count > 1 && joints.Count == 1 && _sceneRootNodes.Count > 0 && joints.Contains(_sceneRootNodes[0])))
+                if (!isSkinnedMesh && targetNode >= 0)
                 {
-                    continue;
-                }
-
-                int? ca = FindCommonAncestor(joints.ToList());
-                if (ca.HasValue)
-                {
-                    entries.Add((m, joints, ca.Value));
+                    _staticMeshNodes.Add(targetNode);
                 }
             }
 
-            if (entries.Count == 0)
+            if (!_exportSkins || entries.Count == 0)
             {
                 return;
+            }
+
+            int originalNodeCount = _nodes.Count;
+            var staticMeshOutsideJointsCount = new int[originalNodeCount];
+            var totalJointsInSubtreeCount = new int[originalNodeCount];
+            ComputeSubtreeRigMetrics(originalNodeCount, globalAllJoints, staticMeshOutsideJointsCount, totalJointsInSubtreeCount);
+
+            bool IsDedicatedRigContainer(int candidate)
+            {
+                return candidate >= 0
+                    && candidate < originalNodeCount
+                    && !_staticMeshNodes.Contains(candidate)
+                    && !_nodes[candidate].Mesh.HasValue
+                    && !globalAllJoints.Contains(candidate)
+                    && staticMeshOutsideJointsCount[candidate] == 0;
+            }
+
+            bool HasCleanJointAncestorLink(HashSet<int> ancestorJoints, List<int> descendantRoots)
+            {
+                for (int i = 0; i < descendantRoots.Count; i++)
+                {
+                    int cur = _nodeParentIndices[descendantRoots[i]];
+                    int guard = 0;
+                    while (cur >= 0 && guard++ <= _nodeParentIndices.Count)
+                    {
+                        if (ancestorJoints.Contains(cur))
+                        {
+                            return true;
+                        }
+                        if (cur < originalNodeCount && (_staticMeshNodes.Contains(cur) || staticMeshOutsideJointsCount[cur] > 0))
+                        {
+                            break;
+                        }
+                        cur = _nodeParentIndices[cur];
+                    }
+                }
+                return false;
+            }
+
+            bool TryGetSharedImmediateParent(List<int> rootsA, List<int> rootsB, out int sharedParent)
+            {
+                sharedParent = -1;
+                if (rootsA.Count == 0 || rootsB.Count == 0)
+                {
+                    return false;
+                }
+
+                int parentCandidate = _nodeParentIndices[rootsA[0]];
+                if (parentCandidate < 0)
+                {
+                    return false;
+                }
+
+                for (int i = 1; i < rootsA.Count; i++)
+                {
+                    if (_nodeParentIndices[rootsA[i]] != parentCandidate)
+                    {
+                        return false;
+                    }
+                }
+
+                for (int i = 0; i < rootsB.Count; i++)
+                {
+                    if (_nodeParentIndices[rootsB[i]] != parentCandidate)
+                    {
+                        return false;
+                    }
+                }
+
+                sharedParent = parentCandidate;
+                return true;
             }
 
             int count = entries.Count;
@@ -127,25 +221,19 @@ namespace AssetStudio
                     bool merge = entries[a].Joints.Overlaps(entries[b].Joints);
                     if (!merge)
                     {
-                        int caA = entries[a].CommonAncestor;
-                        int caB = entries[b].CommonAncestor;
-                        if (IsAncestorOrSame(caA, caB) || IsAncestorOrSame(caB, caA))
+                        if (HasCleanJointAncestorLink(entries[a].Joints, entries[b].JointRoots)
+                            || HasCleanJointAncestorLink(entries[b].Joints, entries[a].JointRoots))
                         {
+                            // One skin's root joint hangs directly off another skin's joint hierarchy
+                            // (e.g. HeadPart bones under BodyPart's Spine) with no static mesh container between them.
                             merge = true;
                         }
-                        else
+                        else if (TryGetSharedImmediateParent(entries[a].JointRoots, entries[b].JointRoots, out int sharedParent)
+                            && IsDedicatedRigContainer(sharedParent))
                         {
-                            int? shared = FindCommonAncestor(new[] { caA, caB });
-                            if (shared.HasValue && _nodeParentIndices[shared.Value] >= 0)
-                            {
-                                // Share a non-scene-root skeleton container (e.g. Character/root).
-                                merge = true;
-                            }
-                            else if (_nodeParentIndices[caA] >= 0 && _nodeParentIndices[caA] == _nodeParentIndices[caB])
-                            {
-                                // Direct sibling bone roots under the same immediate parent.
-                                merge = true;
-                            }
+                            // Sibling joint roots under the same dedicated rig/character container
+                            // (no static mesh attached to it and no unrelated static room/scene subtrees).
+                            merge = true;
                         }
                     }
 
@@ -168,6 +256,8 @@ namespace AssetStudio
                 list.Add(i);
             }
 
+            var usedArmatureNodes = new HashSet<int>();
+
             foreach (var list in grouped.Values)
             {
                 var allJoints = new HashSet<int>();
@@ -182,14 +272,77 @@ namespace AssetStudio
                     continue;
                 }
 
+                bool IsEligibleArmatureNode(int candidate)
+                {
+                    return IsDedicatedRigContainer(candidate)
+                        && !usedArmatureNodes.Contains(candidate)
+                        && totalJointsInSubtreeCount[candidate] == allJoints.Count;
+                }
+
                 // Blender (glTF-Blender-IO) creates one Armature at the deepest common ancestor of
                 // (joints + skeleton), stepping up to parent if that ancestor is itself a joint.
-                // Setting skin.skeleton to the non-joint Armature container keeps multi-part characters
-                // unified under one Armature with consistent Armature-space inverse bind matrices.
-                int armatureNode = allJoints.Contains(groupCommon.Value)
-                    ? _nodeParentIndices[groupCommon.Value]
-                    : groupCommon.Value;
-                int skeletonNode = armatureNode >= 0 ? armatureNode : groupCommon.Value;
+                // Never climb onto a node that has a static mesh attached or unrelated static scene
+                // subtrees; insert an identity local Armature wrapper when needed so static meshes
+                // stay untouched and each rig preserves its exact local/world rest pose.
+                int armatureNode;
+                int skeletonNode;
+
+                if (allJoints.Contains(groupCommon.Value))
+                {
+                    int rootJoint = groupCommon.Value;
+                    int parentIdx = _nodeParentIndices[rootJoint];
+                    if (IsEligibleArmatureNode(parentIdx))
+                    {
+                        armatureNode = parentIdx;
+                        skeletonNode = parentIdx;
+                    }
+                    else
+                    {
+                        armatureNode = InsertIdentityArmatureWrapper($"{_nodes[rootJoint].Name}_Armature", parentIdx, new[] { rootJoint });
+                        skeletonNode = armatureNode;
+                    }
+                }
+                else if (IsEligibleArmatureNode(groupCommon.Value))
+                {
+                    armatureNode = groupCommon.Value;
+                    skeletonNode = groupCommon.Value;
+                }
+                else
+                {
+                    var branchesUnderCommon = CollectDirectBranchesLeadingToNodes(groupCommon.Value, allJoints);
+                    bool canWrapCleanBranches = branchesUnderCommon.Count > 0;
+                    int branchJointSum = 0;
+                    for (int i = 0; i < branchesUnderCommon.Count; i++)
+                    {
+                        int branch = branchesUnderCommon[i];
+                        if (branch < 0 || branch >= originalNodeCount || staticMeshOutsideJointsCount[branch] > 0)
+                        {
+                            canWrapCleanBranches = false;
+                            break;
+                        }
+                        branchJointSum += totalJointsInSubtreeCount[branch];
+                    }
+
+                    if (canWrapCleanBranches && branchJointSum == allJoints.Count)
+                    {
+                        armatureNode = InsertIdentityArmatureWrapper(
+                            $"{_nodes[branchesUnderCommon[0]].Name}_Armature",
+                            groupCommon.Value,
+                            branchesUnderCommon);
+                        skeletonNode = armatureNode;
+                    }
+                    else
+                    {
+                        armatureNode = -1;
+                        skeletonNode = -1;
+                    }
+                }
+
+                if (armatureNode >= 0)
+                {
+                    usedArmatureNodes.Add(armatureNode);
+                }
+
                 var group = new SkinSkeletonGroup(skeletonNode, armatureNode);
 
                 for (int i = 0; i < list.Count; i++)
@@ -197,6 +350,190 @@ namespace AssetStudio
                     _meshIndexToSkeletonGroup[entries[list[i]].MeshIndex] = group;
                 }
             }
+        }
+
+        private static bool HasAnySubmeshFaces(ImportedMesh mesh)
+        {
+            if (mesh.SubmeshList == null || mesh.SubmeshList.Count == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < mesh.SubmeshList.Count; i++)
+            {
+                var faces = mesh.SubmeshList[i]?.FaceList;
+                if (faces != null && faces.Count > 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private List<int> CollectJointRoots(HashSet<int> joints)
+        {
+            var roots = new List<int>();
+            foreach (int j in joints)
+            {
+                bool hasJointAncestor = false;
+                int cur = _nodeParentIndices[j];
+                int guard = 0;
+                while (cur >= 0 && guard++ <= _nodeParentIndices.Count)
+                {
+                    if (joints.Contains(cur))
+                    {
+                        hasJointAncestor = true;
+                        break;
+                    }
+                    cur = _nodeParentIndices[cur];
+                }
+
+                if (!hasJointAncestor)
+                {
+                    roots.Add(j);
+                }
+            }
+
+            roots.Sort();
+            return roots;
+        }
+
+        private void ComputeSubtreeRigMetrics(
+            int nodeCount,
+            HashSet<int> globalAllJoints,
+            int[] staticMeshOutsideJointsCount,
+            int[] totalJointsInSubtreeCount)
+        {
+            var postOrder = new List<int>(nodeCount);
+            var visited = new bool[nodeCount];
+            var stack = new Stack<(int Node, bool Expanded)>(nodeCount);
+
+            for (int i = _sceneRootNodes.Count - 1; i >= 0; i--)
+            {
+                int root = _sceneRootNodes[i];
+                if (root >= 0 && root < nodeCount && !visited[root])
+                {
+                    stack.Push((root, false));
+                }
+            }
+
+            for (int i = 0; i < nodeCount; i++)
+            {
+                if (!visited[i] && _nodeParentIndices[i] < 0)
+                {
+                    stack.Push((i, false));
+                }
+            }
+
+            while (stack.Count > 0)
+            {
+                var (node, expanded) = stack.Pop();
+                if (expanded)
+                {
+                    postOrder.Add(node);
+                    continue;
+                }
+
+                if (visited[node])
+                {
+                    continue;
+                }
+
+                visited[node] = true;
+                stack.Push((node, true));
+                var children = _nodes[node].Children;
+                for (int c = children.Count - 1; c >= 0; c--)
+                {
+                    int child = children[c];
+                    if (child >= 0 && child < nodeCount && !visited[child])
+                    {
+                        stack.Push((child, false));
+                    }
+                }
+            }
+
+            for (int i = 0; i < postOrder.Count; i++)
+            {
+                int n = postOrder[i];
+                var children = _nodes[n].Children;
+
+                int jointSum = globalAllJoints.Contains(n) ? 1 : 0;
+                for (int c = 0; c < children.Count; c++)
+                {
+                    int child = children[c];
+                    if (child >= 0 && child < nodeCount)
+                    {
+                        jointSum += totalJointsInSubtreeCount[child];
+                    }
+                }
+                totalJointsInSubtreeCount[n] = jointSum;
+
+                if (globalAllJoints.Contains(n))
+                {
+                    // Static props attached under a bone belong to the rig, not unrelated scene geometry.
+                    staticMeshOutsideJointsCount[n] = 0;
+                }
+                else
+                {
+                    int staticSum = _staticMeshNodes.Contains(n) ? 1 : 0;
+                    for (int c = 0; c < children.Count; c++)
+                    {
+                        int child = children[c];
+                        if (child >= 0 && child < nodeCount)
+                        {
+                            staticSum += staticMeshOutsideJointsCount[child];
+                        }
+                    }
+                    staticMeshOutsideJointsCount[n] = staticSum;
+                }
+            }
+        }
+
+        private List<int> CollectDirectBranchesLeadingToNodes(int ancestorNode, HashSet<int> targetNodes)
+        {
+            var branchSet = new HashSet<int>();
+            foreach (int node in targetNodes)
+            {
+                int cur = node;
+                int guard = 0;
+                while (cur >= 0 && guard++ <= _nodeParentIndices.Count)
+                {
+                    int parentIdx = _nodeParentIndices[cur];
+                    if (parentIdx == ancestorNode)
+                    {
+                        branchSet.Add(cur);
+                        break;
+                    }
+                    cur = parentIdx;
+                }
+            }
+
+            var branches = branchSet.ToList();
+            branches.Sort();
+            return branches;
+        }
+
+        private int InsertIdentityArmatureWrapper(string wrapperName, int parentIdx, IReadOnlyList<int> childNodesToWrap)
+        {
+            int wrapperNode = CreateExtraNode(wrapperName, parentIdx);
+            var parentList = parentIdx >= 0 ? _nodes[parentIdx].Children : _sceneRootNodes;
+            var wrapperChildren = _nodes[wrapperNode].Children;
+
+            for (int i = 0; i < childNodesToWrap.Count; i++)
+            {
+                int childIdx = childNodesToWrap[i];
+                if (childIdx < 0 || childIdx == wrapperNode || _nodeParentIndices[childIdx] != parentIdx)
+                {
+                    continue;
+                }
+
+                parentList.Remove(childIdx);
+                wrapperChildren.Add(childIdx);
+                _nodeParentIndices[childIdx] = wrapperNode;
+            }
+
+            return wrapperNode;
         }
 
         private void ExportMesh(
@@ -314,7 +651,9 @@ namespace AssetStudio
                     ? _nodeGlobalRowMatrices[resolvedTargetNode]
                     : System.Numerics.Matrix4x4.Identity;
 
-                int fallbackParent = _sceneRootNodes.Count > 0 ? _sceneRootNodes[0] : -1;
+                int fallbackParent = _meshIndexToSkeletonGroup.TryGetValue(meshIndex, out var preSkelGroup) && preSkelGroup.ArmatureNode >= 0
+                    ? preSkelGroup.ArmatureNode
+                    : (_sceneRootNodes.Count > 0 ? _sceneRootNodes[0] : -1);
                 var usedJointSet = new HashSet<int>();
 
                 for (int b = 0; b < boneCount; b++)
@@ -410,7 +749,7 @@ namespace AssetStudio
             {
                 if (_meshIndexToSkeletonGroup.TryGetValue(meshIndex, out var skelGroup))
                 {
-                    skinSkeletonNode = skelGroup.SkeletonNode;
+                    skinSkeletonNode = skelGroup.SkeletonNode >= 0 ? skelGroup.SkeletonNode : (int?)null;
                     armatureNode = skelGroup.ArmatureNode;
                 }
                 else
@@ -419,10 +758,29 @@ namespace AssetStudio
                     if (localCommon.HasValue)
                     {
                         var jointSet = new HashSet<int>(skinJointNodes);
-                        armatureNode = jointSet.Contains(localCommon.Value)
+                        int candidate = jointSet.Contains(localCommon.Value)
                             ? _nodeParentIndices[localCommon.Value]
                             : localCommon.Value;
-                        skinSkeletonNode = armatureNode >= 0 ? armatureNode : localCommon.Value;
+                        bool candidateHasStaticMesh = candidate >= 0
+                            && (_staticMeshNodes.Contains(candidate) || _nodes[candidate].Mesh.HasValue);
+                        if (candidate >= 0 && !candidateHasStaticMesh && !jointSet.Contains(candidate))
+                        {
+                            armatureNode = candidate;
+                            skinSkeletonNode = candidate;
+                        }
+                        else if (jointSet.Contains(localCommon.Value))
+                        {
+                            armatureNode = InsertIdentityArmatureWrapper(
+                                $"{_nodes[localCommon.Value].Name}_Armature",
+                                _nodeParentIndices[localCommon.Value],
+                                new[] { localCommon.Value });
+                            skinSkeletonNode = armatureNode;
+                        }
+                        else
+                        {
+                            armatureNode = -1;
+                            skinSkeletonNode = null;
+                        }
                     }
                 }
 
@@ -442,7 +800,7 @@ namespace AssetStudio
                     }
                 }
 
-                if (System.Numerics.Matrix4x4.Invert(armaGlobalRow, out var invArmaGlobal))
+                if (armatureNode >= 0 && System.Numerics.Matrix4x4.Invert(armaGlobalRow, out var invArmaGlobal))
                 {
                     var candidateA = meshGlobalRow * invArmaGlobal;
                     candidateA.M14 = 0f;

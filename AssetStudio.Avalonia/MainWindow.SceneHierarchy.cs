@@ -787,7 +787,12 @@ public partial class MainWindow
         }
 
         var targetNode = selectedNode ?? SceneTreeView?.SelectedItem as GameObjectNode;
-        if (targetNode != null && !targetNode.IsPlaceholder)
+        while (targetNode != null && targetNode.IsPlaceholder)
+        {
+            targetNode = targetNode.Parent;
+        }
+
+        if (targetNode != null)
         {
             var sceneRoot = SceneGlbExportService.FindSceneRootNode(targetNode);
             if (sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
@@ -816,7 +821,23 @@ public partial class MainWindow
             return;
         }
 
-        if (SceneTreeView?.SelectedItem is GameObjectNode selectedNode)
+        var selectedNode = SceneTreeView?.SelectedItem as GameObjectNode;
+        while (selectedNode != null && selectedNode.IsPlaceholder)
+        {
+            selectedNode = selectedNode.Parent;
+        }
+
+        if (selectedNode == null)
+        {
+            var checkedNodes = GetSelectedParentNodes();
+            if (checkedNodes.Count > 0)
+            {
+                selectedNode = checkedNodes[0];
+            }
+        }
+
+        List<GameObject>? hydratedRoots = null;
+        if (selectedNode != null)
         {
             var sceneRoot = SceneGlbExportService.FindSceneRootNode(selectedNode);
             if (sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
@@ -829,25 +850,20 @@ public partial class MainWindow
                 }
             }
 
-            if (selectedNode.IsFromPersistentCache && sceneRoot.LazyScene != null)
+            if (NodeSubtreeHasUnhydratedCachedNodes(selectedNode)
+                || (selectedNode.GameObject == null && SceneGlbExportService.CollectRootGameObjectsFromSceneNode(selectedNode).Count == 0))
             {
-                await Task.Run(() =>
+                var nodeToHydrate = selectedNode;
+                StatusStripUpdate($"Hydrating '{nodeToHydrate.Name}' for scene export...");
+                hydratedRoots = await Task.Run(() => HydrateSceneNodeForExport(nodeToHydrate));
+                if (IsWindowClosingOrClosed)
                 {
-                    SceneHierarchyBuilderService.EnsureSceneFilesMaterializedFor3D(
-                        assetsManager,
-                        sceneRoot.LazyScene,
-                        resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
-                        beforeLoadFile: RemovePendingFileFromProgressiveQueue);
-                    SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
-                        assetsManager,
-                        selectedNode,
-                        resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
-                        beforeLoadFile: RemovePendingFileFromProgressiveQueue);
-                });
+                    return;
+                }
             }
         }
 
-        await ExportSelectedSubtreeGlbCommandHandlerAsync();
+        await ExportSelectedSubtreeGlbCommandHandlerAsync(hydratedRoots, selectedNode);
     }
 
     private void TreeSearch_TextChanged(object? sender, TextChangedEventArgs e)

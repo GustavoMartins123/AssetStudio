@@ -530,6 +530,60 @@ public class SceneGlbExporter
             }
         }
 
+        string? TryResolveBuiltInResourceInSearchDirectories(string candidate)
+        {
+            foreach (var dir in searchDirectories)
+            {
+                if (string.IsNullOrWhiteSpace(dir))
+                {
+                    continue;
+                }
+
+                var directResources = ResolveExistingPath(Path.Combine(dir, "Resources", candidate));
+                if (!string.IsNullOrEmpty(directResources))
+                {
+                    return directResources;
+                }
+
+                try
+                {
+                    if (Directory.Exists(dir))
+                    {
+                        foreach (var dataDir in Directory.EnumerateDirectories(dir, "*_Data", SearchOption.TopDirectoryOnly))
+                        {
+                            var dataResources = ResolveExistingPath(Path.Combine(dataDir, "Resources", candidate));
+                            if (!string.IsNullOrEmpty(dataResources))
+                            {
+                                return dataResources;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                // Bundles inside *_Data/StreamingAssets/... sit beneath the *_Data directory that owns Resources/.
+                try
+                {
+                    var parent = Directory.GetParent(dir);
+                    for (var depth = 0; depth < 4 && parent != null; depth++, parent = parent.Parent)
+                    {
+                        var ancestorResources = ResolveExistingPath(Path.Combine(parent.FullName, "Resources", candidate));
+                        if (!string.IsNullOrEmpty(ancestorResources))
+                        {
+                            return ancestorResources;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return null;
+        }
+
         string? ResolveCandidateDiskPath(
             string externalName,
             string? externalPathName,
@@ -570,10 +624,44 @@ public class SceneGlbExporter
 
                 foreach (var dir in searchDirectories)
                 {
-                    var direct = Path.Combine(dir, candidate);
-                    if (File.Exists(direct))
+                    var direct = ResolveExistingPath(Path.Combine(dir, candidate));
+                    if (!string.IsNullOrEmpty(direct))
                     {
                         return direct;
+                    }
+                }
+
+                if (IsBuiltInVirtualResourceExternal(candidate))
+                {
+                    var builtInPath = TryResolveBuiltInResourceInSearchDirectories(candidate);
+                    if (!string.IsNullOrEmpty(builtInPath))
+                    {
+                        return builtInPath;
+                    }
+                }
+                else
+                {
+                    foreach (var dir in searchDirectories)
+                    {
+                        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            foreach (var dataDir in Directory.EnumerateDirectories(dir, "*_Data", SearchOption.TopDirectoryOnly))
+                            {
+                                var inDataDir = ResolveExistingPath(Path.Combine(dataDir, candidate));
+                                if (!string.IsNullOrEmpty(inDataDir))
+                                {
+                                    return inDataDir;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
                     }
                 }
             }
@@ -611,12 +699,13 @@ public class SceneGlbExporter
                     cancellationToken.ThrowIfCancellationRequested();
                     var extName = transitiveExternalNames[i];
                     if (string.IsNullOrWhiteSpace(extName)
-                        || IsStreamingOrBuiltInExternal(extName)
+                        || IsStreamingSidecarExternal(extName)
                         || loadedFileNames.Contains(extName))
                     {
                         continue;
                     }
 
+                    var isBuiltIn = IsBuiltInVirtualResourceExternal(extName);
                     if (existingByFileName.TryGetValue(extName, out var alreadyInRam))
                     {
                         TrackLoadedFile(alreadyInRam, isSeed: false);
@@ -626,12 +715,12 @@ public class SceneGlbExporter
                     var diskPath = ResolveCandidateDiskPath(extName, null, sqliteExternalPaths);
                     if (!string.IsNullOrWhiteSpace(diskPath))
                     {
-                        if (!TryLoadDependencyDiskFile(diskPath, extName))
+                        if (!TryLoadDependencyDiskFile(diskPath, extName) && !isBuiltIn)
                         {
                             missingDepsSet.Add(extName);
                         }
                     }
-                    else
+                    else if (!isBuiltIn)
                     {
                         missingDepsSet.Add(extName);
                     }
@@ -695,11 +784,12 @@ public class SceneGlbExporter
 
                 var extName = NormalizeExternalLeafName(
                     !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName);
-                if (string.IsNullOrWhiteSpace(extName) || IsStreamingOrBuiltInExternal(extName))
+                if (string.IsNullOrWhiteSpace(extName) || IsStreamingSidecarExternal(extName))
                 {
                     continue;
                 }
 
+                var isBuiltIn = IsBuiltInVirtualResourceExternal(extName);
                 if (loadedFileNames.Contains(extName))
                 {
                     if (!seedFileNames.Contains(extName))
@@ -742,7 +832,7 @@ public class SceneGlbExporter
                         }
                     }
                 }
-                else
+                else if (!isBuiltIn)
                 {
                     missingDepsSet.Add(extName);
                 }
@@ -1396,7 +1486,7 @@ public class SceneGlbExporter
 
                     var extName = NormalizeExternalLeafName(
                         !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName);
-                    if (string.IsNullOrWhiteSpace(extName) || IsStreamingOrBuiltInExternal(extName))
+                    if (string.IsNullOrWhiteSpace(extName) || IsStreamingSidecarExternal(extName))
                     {
                         continue;
                     }
@@ -1405,7 +1495,7 @@ public class SceneGlbExporter
                     {
                         resolvedDeps.Add(extName);
                     }
-                    else
+                    else if (!IsBuiltInVirtualResourceExternal(extName))
                     {
                         missingDeps.Add(extName);
                     }
@@ -1861,11 +1951,15 @@ public class SceneGlbExporter
         }
     }
 
-    private static bool IsStreamingOrBuiltInExternal(string fileName)
+    private static bool IsStreamingSidecarExternal(string fileName)
     {
         return fileName.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
-            || fileName.EndsWith(".resource", StringComparison.OrdinalIgnoreCase)
-            || UnityBuiltInVirtualResources.Contains(fileName);
+            || fileName.EndsWith(".resource", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsBuiltInVirtualResourceExternal(string fileName)
+    {
+        return UnityBuiltInVirtualResources.Contains(fileName);
     }
 
     private static string? ResolveExistingPath(string? candidate)

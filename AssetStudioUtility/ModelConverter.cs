@@ -2665,6 +2665,16 @@ namespace AssetStudio
                     {
                         return resolved;
                     }
+
+                    if (meshR.m_Materials != null && meshR.m_Materials.Length > 0 && slotIndex >= meshR.m_Materials.Length)
+                    {
+                        int clampedSlot = meshR.m_Materials.Length - 1;
+                        resolved = materialResolver(meshR, mesh, clampedSlot);
+                        if (resolved != null)
+                        {
+                            return resolved;
+                        }
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -2759,14 +2769,15 @@ namespace AssetStudio
         private static Material? ResolveRendererSubmeshMaterialInMemory(Renderer meshR, int submeshIndex, int firstSubMesh)
         {
             var slotIndex = submeshIndex - firstSubMesh;
-            if (meshR.m_Materials != null && slotIndex >= 0 && slotIndex < meshR.m_Materials.Length)
+            if (meshR.m_Materials != null && meshR.m_Materials.Length > 0 && slotIndex >= 0)
             {
-                var matPPtr = meshR.m_Materials[slotIndex];
+                int clampedIndex = Math.Min(slotIndex, meshR.m_Materials.Length - 1);
+                var matPPtr = meshR.m_Materials[clampedIndex];
                 if (matPPtr != null && !matPPtr.IsNull)
                 {
                     if (!matPPtr.TryGet(out var m_Material))
                     {
-                        Logger.Warning($"Material TryGet failed for submesh {submeshIndex}: FileID={matPPtr.m_FileID}, PathID={matPPtr.m_PathID}. Searching all loaded files...");
+                        Logger.Warning($"Material TryGet failed for submesh {submeshIndex} (slot {clampedIndex}): FileID={matPPtr.m_FileID}, PathID={matPPtr.m_PathID}. Searching all loaded files...");
                         foreach (var sf in SnapshotAssetsFiles(meshR.assetsFile?.assetsManager))
                         {
                             if (sf.TryGetObject(matPPtr.m_PathID, out var obj) && obj is Material foundMat)
@@ -2780,11 +2791,11 @@ namespace AssetStudio
                     return m_Material;
                 }
 
-                Logger.Warning($"Material PPtr is null for submesh {submeshIndex} (m_Materials.Length={meshR.m_Materials.Length}).");
+                Logger.Warning($"Material PPtr is null for submesh {submeshIndex} (slot {clampedIndex}, m_Materials.Length={meshR.m_Materials.Length}).");
                 return null;
             }
 
-            Logger.Warning($"No material slot for submesh {submeshIndex}: index {slotIndex} >= m_Materials.Length {meshR.m_Materials?.Length ?? 0}.");
+            Logger.Warning($"No material slot for submesh {submeshIndex}: index {slotIndex}, m_Materials.Length {meshR.m_Materials?.Length ?? 0}.");
             return null;
         }
 
@@ -4260,33 +4271,51 @@ namespace AssetStudio
 
         private static Material? ResolvePartMaterial(Renderer? renderer, int slotIndex, IReadOnlyList<Material>? fallbackMaterials)
         {
-            if (renderer?.m_Materials != null && slotIndex >= 0 && slotIndex < renderer.m_Materials.Length)
+            static Material? TryResolveRendererSlot(Renderer r, int idx)
             {
-                var matPPtr = renderer.m_Materials[slotIndex];
-                if (matPPtr != null && !matPPtr.IsNull)
+                var matPPtr = r.m_Materials[idx];
+                if (matPPtr == null || matPPtr.IsNull)
                 {
-                    if (matPPtr.TryGet(out var resolvedMat) && resolvedMat != null)
-                    {
-                        return resolvedMat;
-                    }
+                    return null;
+                }
 
-                    if (renderer.assetsFile?.assetsManager != null)
+                if (matPPtr.TryGet(out var resolvedMat) && resolvedMat != null)
+                {
+                    return resolvedMat;
+                }
+
+                if (r.assetsFile?.assetsManager != null)
+                {
+                    var files = r.assetsFile.assetsManager.assetsFileList;
+                    for (int i = 0; i < files.Count; i++)
                     {
-                        var files = renderer.assetsFile.assetsManager.assetsFileList;
-                        for (int i = 0; i < files.Count; i++)
+                        if (files[i].ObjectsDic.TryGetValue(matPPtr.m_PathID, out var obj) && obj is Material foundMat)
                         {
-                            if (files[i].ObjectsDic.TryGetValue(matPPtr.m_PathID, out var obj) && obj is Material foundMat)
-                            {
-                                return foundMat;
-                            }
+                            return foundMat;
                         }
                     }
+                }
+
+                return null;
+            }
+
+            if (renderer?.m_Materials != null && slotIndex >= 0 && slotIndex < renderer.m_Materials.Length)
+            {
+                var directMat = TryResolveRendererSlot(renderer, slotIndex);
+                if (directMat != null)
+                {
+                    return directMat;
                 }
             }
 
             if (fallbackMaterials != null && slotIndex >= 0 && slotIndex < fallbackMaterials.Count && fallbackMaterials[slotIndex] != null)
             {
                 return fallbackMaterials[slotIndex];
+            }
+
+            if (renderer?.m_Materials != null && renderer.m_Materials.Length > 0 && slotIndex >= renderer.m_Materials.Length)
+            {
+                return TryResolveRendererSlot(renderer, renderer.m_Materials.Length - 1);
             }
 
             return null;
