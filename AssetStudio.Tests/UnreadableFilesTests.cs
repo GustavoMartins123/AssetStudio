@@ -1,0 +1,151 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using AssetStudio.Avalonia.ViewModels;
+using Xunit;
+
+namespace AssetStudio.Tests
+{
+    public sealed class UnreadableFilesTests : IDisposable
+    {
+        private readonly string _workDirectory = Path.Combine(Path.GetTempPath(), "AssetStudio_UnreadableFiles_" + Guid.NewGuid().ToString("N"));
+
+        public UnreadableFilesTests()
+        {
+            Directory.CreateDirectory(_workDirectory);
+        }
+
+        public void Dispose()
+        {
+            try { Directory.Delete(_workDirectory, recursive: true); } catch { }
+        }
+
+        [Fact]
+        public async Task Loader_ReportsEveryFileItGivesUpOn_WhenOpeningFilesOrFoldersAndWhenIndexing()
+        {
+            var source = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");
+            var bytes = File.ReadAllBytes(source);
+            var good = Path.Combine(_workDirectory, "good.bundle");
+            var cut = Path.Combine(_workDirectory, "cut.bundle");
+            var nested = Path.Combine(_workDirectory, "sub", "cut_too.bundle");
+            Directory.CreateDirectory(Path.GetDirectoryName(nested)!);
+            File.WriteAllBytes(good, bytes);
+            File.WriteAllBytes(cut, bytes.AsSpan(0, bytes.Length * 3 / 5).ToArray());
+            File.WriteAllBytes(nested, bytes.AsSpan(0, bytes.Length / 2).ToArray());
+            var expected = new[] { cut, nested }.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+
+            static string[] FailedPaths(ConcurrentBag<AssetDiagnostic> failures) => failures
+                .Select(static d => d.FilePath!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            using (var manager = new AssetsManager { LazyLoading = false })
+            {
+                var failures = new ConcurrentBag<AssetDiagnostic>();
+                manager.FileReadFailed += failures.Add;
+                manager.LoadFiles(good, cut, nested);
+                Assert.Equal(expected, FailedPaths(failures));
+                Assert.All(failures, static d => Assert.Equal(AssetDiagnosticSeverity.Error, d.Severity));
+                Assert.NotEmpty(manager.assetsFileList);
+            }
+
+            using (var manager = new AssetsManager { LazyLoading = false })
+            {
+                var failures = new ConcurrentBag<AssetDiagnostic>();
+                manager.FileReadFailed += failures.Add;
+                await manager.LoadFolderAsync(_workDirectory);
+                Assert.Equal(expected, FailedPaths(failures));
+            }
+
+            using (var manager = new AssetsManager { LazyLoading = true })
+            {
+                var failures = new ConcurrentBag<AssetDiagnostic>();
+                int indexedFiles = 0;
+                manager.FileReadFailed += failures.Add;
+                manager.OnLazySerializedFileIndexed = (_, _, _, _) => indexedFiles++;
+                foreach (var path in new[] { good, cut, nested })
+                {
+                    await manager.IndexSingleFileInWorkerAsync(path);
+                }
+
+                Assert.Equal(expected, FailedPaths(failures));
+                Assert.True(indexedFiles > 0);
+            }
+        }
+
+        [Fact]
+        public void UnreadableFilesList_ShowsEachFileOnceWithItsReason_OnlyAfterTheLoadFinishes()
+        {
+            var root = Path.Combine(_workDirectory, "game");
+            var list = new UnreadableFilesViewModel();
+            list.BeginLoad(root);
+
+            Parallel.For(0, 200, i =>
+            {
+                list.Record(new AssetDiagnostic(
+                    AssetDiagnosticCode.ReadTruncated,
+                    AssetOperationStage.Read,
+                    AssetDiagnosticSeverity.Error,
+                    $"truncated {i}",
+                    FilePath: Path.Combine(root, "data", $"b_{i % 3}.bundle")));
+            });
+            list.Record(new AssetDiagnostic(
+                AssetDiagnosticCode.NestedVolumeExceeded,
+                AssetOperationStage.Decompression,
+                AssetDiagnosticSeverity.Error,
+                "bomb",
+                FilePath: Path.Combine(root, "a.apk")));
+            list.Record(new AssetDiagnostic(
+                AssetDiagnosticCode.OperationCanceled,
+                AssetOperationStage.Read,
+                AssetDiagnosticSeverity.Info,
+                "canceled",
+                FilePath: Path.Combine(root, "canceled.bundle")));
+            list.Record(new AssetDiagnostic(
+                AssetDiagnosticCode.DiskSpaceInsufficient,
+                AssetOperationStage.Decompression,
+                AssetDiagnosticSeverity.Error,
+                "disk",
+                FilePath: Path.Combine(_workDirectory, "elsewhere.bundle")));
+
+            Assert.False(list.HasFiles);
+            Assert.False(list.ShowCommand.CanExecute(null));
+
+            list.Publish();
+            Assert.True(list.HasFiles);
+            Assert.True(list.ShowCommand.CanExecute(null));
+            Assert.Equal("5 files could not be read", list.StatusText);
+            Assert.Equal(
+                new[]
+                {
+                    "a.apk",
+                    Path.Combine("data", "b_0.bundle"),
+                    Path.Combine("data", "b_1.bundle"),
+                    Path.Combine("data", "b_2.bundle"),
+                    Path.Combine(_workDirectory, "elsewhere.bundle")
+                }.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase),
+                list.Entries.Select(static e => e.DisplayPath));
+            var bomb = Assert.Single(list.Entries, static e => e.DisplayPath == "a.apk");
+            Assert.Equal("Unpacks to far more than its own size, like a zip bomb", bomb.Reason);
+            Assert.Equal("bomb", bomb.Details);
+            Assert.All(list.Entries.Where(static e => e.DisplayPath.Contains("b_")), static e => Assert.Equal("Damaged or incomplete", e.Reason));
+            Assert.Equal("Not enough free disk space to unpack it", Assert.Single(list.Entries, static e => e.Details == "disk").Reason);
+            Assert.Contains("a.apk\tUnpacks to far more than its own size, like a zip bomb\tbomb", list.BuildListText());
+
+            list.BeginLoad(root);
+            Assert.False(list.HasFiles);
+            list.Record(new AssetDiagnostic(
+                AssetDiagnosticCode.FormatUnsupported,
+                AssetOperationStage.Read,
+                AssetDiagnosticSeverity.Error,
+                "unsupported",
+                FilePath: Path.Combine(root, "one.bundle")));
+            list.Publish();
+            Assert.Equal("1 file could not be read", list.StatusText);
+            Assert.Equal("Unsupported format or version", Assert.Single(list.Entries).Reason);
+        }
+    }
+}

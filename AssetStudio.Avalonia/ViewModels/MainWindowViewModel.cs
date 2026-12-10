@@ -320,6 +320,7 @@ namespace AssetStudio.Avalonia.ViewModels
             Options = options ?? new WindowOptionsViewModel();
             UpdateState = updateState ?? new AppUpdateViewModel();
             UnexpectedErrors = unexpectedErrors ?? new UnexpectedErrorViewModel(UnexpectedErrorEnvironment.Current(), Array.Empty<string>());
+            UnreadableFiles = new UnreadableFilesViewModel();
             CommandHandlers = new MainWindowCommandHandlers();
 
             PreviewSession.IsPreviewEnabled = Options.EnablePreview;
@@ -565,6 +566,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AppUpdateViewModel UpdateState { get; }
 
         public UnexpectedErrorViewModel UnexpectedErrors { get; }
+
+        public UnreadableFilesViewModel UnreadableFiles { get; }
 
         public AsyncRelayCommand LoadFileCommand { get; }
         public AsyncRelayCommand LoadFolderCommand { get; }

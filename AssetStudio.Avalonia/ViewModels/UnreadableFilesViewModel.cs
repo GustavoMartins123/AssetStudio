@@ -1,0 +1,191 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Input;
+
+namespace AssetStudio.Avalonia.ViewModels
+{
+    public sealed class UnreadableFileEntry
+    {
+        public UnreadableFileEntry(string path, string displayPath, string reason, string details)
+        {
+            Path = path;
+            DisplayPath = displayPath;
+            Reason = reason;
+            Details = details;
+        }
+
+        public string Path { get; }
+
+        public string DisplayPath { get; }
+
+        public string Reason { get; }
+
+        public string Details { get; }
+    }
+
+    public sealed class UnreadableFilesViewModel : ViewModelBase
+    {
+        private static readonly StringComparer PathComparer =
+            OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+
+        private readonly object _pendingLock = new();
+        private readonly Dictionary<string, AssetDiagnostic> _pending = new(PathComparer);
+        private readonly RelayCommand _showCommand;
+        private readonly AsyncRelayCommand _copyCommand;
+        private readonly RelayCommand _closeCommand;
+        private string? _rootFolder;
+        private IReadOnlyList<UnreadableFileEntry> _entries = Array.Empty<UnreadableFileEntry>();
+
+        public UnreadableFilesViewModel()
+        {
+            _showCommand = new RelayCommand(() => ShowRequested?.Invoke(), () => HasFiles);
+            _copyCommand = new AsyncRelayCommand(CopyListAsync);
+            _closeCommand = new RelayCommand(() => RequestClose?.Invoke());
+        }
+
+        public event Action? ShowRequested;
+
+        public event Action? RequestClose;
+
+        public Func<string, Task>? CopyToClipboardAsync { get; set; }
+
+        public IReadOnlyList<UnreadableFileEntry> Entries => _entries;
+
+        public int FileCount => _entries.Count;
+
+        public bool HasFiles => _entries.Count > 0;
+
+        public string StatusText => _entries.Count == 1 ? "1 file could not be read" : $"{_entries.Count:N0} files could not be read";
+
+        public string Title => StatusText;
+
+        public string Summary => "These files were skipped while loading. Everything else was loaded.";
+
+        public ICommand ShowCommand => _showCommand;
+
+        public ICommand CopyCommand => _copyCommand;
+
+        public ICommand CloseCommand => _closeCommand;
+
+        public void BeginLoad(string? rootFolder)
+        {
+            lock (_pendingLock)
+            {
+                _pending.Clear();
+                _rootFolder = string.IsNullOrWhiteSpace(rootFolder) ? null : System.IO.Path.GetFullPath(rootFolder);
+            }
+
+            SetEntries(Array.Empty<UnreadableFileEntry>());
+        }
+
+        public void Record(AssetDiagnostic diagnostic)
+        {
+            if (diagnostic == null
+                || diagnostic.Severity != AssetDiagnosticSeverity.Error
+                || string.IsNullOrWhiteSpace(diagnostic.FilePath))
+            {
+                return;
+            }
+
+            lock (_pendingLock)
+            {
+                _pending.TryAdd(diagnostic.FilePath, diagnostic);
+            }
+        }
+
+        public void Publish()
+        {
+            string? rootFolder;
+            AssetDiagnostic[] failures;
+            lock (_pendingLock)
+            {
+                rootFolder = _rootFolder;
+                failures = _pending.Values.ToArray();
+            }
+
+            var entries = failures
+                .Select(d => new UnreadableFileEntry(d.FilePath!, DisplayPathFor(d.FilePath!, rootFolder), ReasonFor(d.Code), d.Message))
+                .OrderBy(static e => e.DisplayPath, PathComparer)
+                .ToArray();
+            SetEntries(entries);
+        }
+
+        public string BuildListText()
+        {
+            var text = new StringBuilder();
+            foreach (var entry in _entries)
+            {
+                text.Append(entry.DisplayPath).Append('\t').Append(entry.Reason).Append('\t').AppendLine(entry.Details);
+            }
+
+            return text.ToString();
+        }
+
+        public static string ReasonFor(string code)
+        {
+            return code switch
+            {
+                AssetDiagnosticCode.ReadTruncated
+                    or AssetDiagnosticCode.ReadFailed
+                    or AssetDiagnosticCode.DecompressCorrupt => "Damaged or incomplete",
+                AssetDiagnosticCode.NestedVolumeExceeded => "Unpacks to far more than its own size, like a zip bomb",
+                AssetDiagnosticCode.DiskSpaceInsufficient => "Not enough free disk space to unpack it",
+                AssetDiagnosticCode.NestingDepthExceeded => "Archives nested too deeply",
+                AssetDiagnosticCode.FormatUnsupported
+                    or AssetDiagnosticCode.VersionIncompatible => "Unsupported format or version",
+                AssetDiagnosticCode.DecompressLimitExceeded
+                    or AssetDiagnosticCode.LimitExceeded
+                    or AssetDiagnosticCode.ObjectBoundsExceeded
+                    or AssetDiagnosticCode.TypeTreeDepthExceeded => "Goes beyond a safety limit",
+                _ => "Could not be read"
+            };
+        }
+
+        private static string DisplayPathFor(string path, string? rootFolder)
+        {
+            if (rootFolder == null)
+            {
+                return path;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = System.IO.Path.GetFullPath(path);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or System.IO.PathTooLongException)
+            {
+                return path;
+            }
+
+            var relative = System.IO.Path.GetRelativePath(rootFolder, fullPath);
+            return relative.StartsWith("..", StringComparison.Ordinal) || System.IO.Path.IsPathRooted(relative)
+                ? fullPath
+                : relative;
+        }
+
+        private void SetEntries(IReadOnlyList<UnreadableFileEntry> entries)
+        {
+            var hadFiles = HasFiles;
+            _entries = entries;
+            OnPropertyChanged(nameof(Entries));
+            OnPropertyChanged(nameof(FileCount));
+            OnPropertyChanged(nameof(StatusText));
+            OnPropertyChanged(nameof(Title));
+            if (hadFiles != HasFiles)
+            {
+                OnPropertyChanged(nameof(HasFiles));
+                _showCommand.NotifyCanExecuteChanged();
+            }
+        }
+
+        private Task CopyListAsync()
+        {
+            var copy = CopyToClipboardAsync;
+            return copy == null ? Task.CompletedTask : copy(BuildListText());
+        }
+    }
+}

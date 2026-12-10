@@ -164,6 +164,18 @@ namespace AssetStudio
             RecordDiagnostic(diagnostic);
         }
 
+        public event Action<AssetDiagnostic>? FileReadFailed;
+
+        private void ReportFileReadFailure(LoadContext context, AssetDiagnostic diagnostic)
+        {
+            if (diagnostic.Severity != AssetDiagnosticSeverity.Error || IsGenerationStale(context))
+            {
+                return;
+            }
+
+            FileReadFailed?.Invoke(diagnostic);
+        }
+
         private bool IsGenerationStale(LoadContext context) =>
             Interlocked.Read(ref sessionGeneration) != context.SessionGeneration;
 
@@ -266,6 +278,7 @@ namespace AssetStudio
             public readonly ConcurrentBag<BinaryReader> TrackedResourceReaders = new ConcurrentBag<BinaryReader>();
             public readonly ConcurrentDictionary<string, byte> SkippedExternalFiles = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             public readonly ConcurrentQueue<AssetDiagnostic> Diagnostics = new ConcurrentQueue<AssetDiagnostic>();
+            public Action<AssetDiagnostic>? OnLoadError;
             public readonly bool IsolateStreams;
             public readonly bool AllowExternalCascadeGuard;
             public readonly bool SerializedFilesOnly;
@@ -344,6 +357,7 @@ namespace AssetStudio
                     engineVersion: engineVersion,
                     byteOffset: byteOffset);
                 AddDiagnostic(diagnostic);
+                OnLoadError?.Invoke(diagnostic);
                 if (ReportFailures)
                     Interlocked.CompareExchange(ref FirstLoadError,
                         new InvalidDataException($"{message}: {error.Message}", error), null);
@@ -1139,6 +1153,7 @@ namespace AssetStudio
                 ExplicitInput = explicitInput == null ? null : Path.GetFullPath(explicitInput)
             };
             contextRef = context;
+            context.OnLoadError = d => ReportFileReadFailure(context, d);
 
             foreach (var file in files)
             {
@@ -1299,6 +1314,7 @@ namespace AssetStudio
                 ExplicitInput = explicitInput == null ? null : Path.GetFullPath(explicitInput)
             };
             contextRef = context;
+            context.OnLoadError = d => ReportFileReadFailure(context, d);
 
             foreach (var file in files)
             {
@@ -4086,6 +4102,7 @@ namespace AssetStudio
                 isolateStreams: true,
                 limits: ReaderLimits,
                 sessionGeneration: SessionGeneration);
+            context.OnLoadError = d => ReportFileReadFailure(context, d);
             foreach (var file in toReadFiles)
             {
                 context.ImportFiles.Add(file);
@@ -4117,6 +4134,7 @@ namespace AssetStudio
                     catch (Exception ex)
                     {
                         Logger.Error($"Error loading file {nextFile}: {ex.Message}", ex);
+                        ReportFileReadFailure(context, CreateDiagnosticFromException(ex, nextFile, AssetOperationStage.Read));
                     }
                 }
 

@@ -222,6 +222,7 @@ public partial class MainWindow : Window
         SpecifyUnityVersionTextBox.LostFocus += _specifyUnityVersionLostFocusHandler;
         ApplyUnityVersionOption();
         WireViewModelCommandsAndOptions();
+        WireUnreadableFiles();
         EnsureLocalDecryptionLoaded(projectContext?.Project.ProjectRoot);
         assetsManager.ProjectRoot = appSettings.ProjectRoot;
         _shouldYieldForUserInteractionDelegate = ShouldPauseBackgroundWork;
@@ -601,6 +602,7 @@ public partial class MainWindow : Window
         ViewModel.Options.AutoLoadExternalDependenciesChanged -= OnAutoLoadExternalDependenciesOptionChanged;
         ViewModel.Options.ShowErrorMessageChanged -= OnShowErrorMessageOptionChanged;
         ViewModel.Options.ThemeChanged -= OnThemeOptionChanged;
+        UnwireUnreadableFiles();
     }
 
     private async Task LoadFileCommandHandlerAsync()
@@ -633,6 +635,7 @@ public partial class MainWindow : Window
         currentScanResult = null;
         SaveLoadFolder(filePaths[0]);
         ResetForm();
+        ViewModel.UnreadableFiles.BeginLoad(parentFolder);
         ApplyManualCoverageToUi(readableCount, encryptedCount, barriers);
         StatusStripUpdate($"{statusPrefix}...");
         assetsManager.Clear();
@@ -660,6 +663,7 @@ public partial class MainWindow : Window
         finally
         {
             assetsManager.ConfirmExternalCascadeCallback = null;
+            ViewModel.UnreadableFiles.Publish();
         }
 
         if (IsWindowClosingOrClosed || _isReturningToProjectManager) return;
@@ -766,6 +770,7 @@ public partial class MainWindow : Window
 
         SaveLoadFolder(folderPath);
         ResetForm();
+        ViewModel.UnreadableFiles.BeginLoad(folderPath);
         ApplyScanCoverageToUi(currentScanResult);
         StatusStripUpdate("Loading folder (Full / Scene Hierarchy)...");
         assetsManager.Clear();
@@ -792,6 +797,10 @@ public partial class MainWindow : Window
             MessageBox.Show(this, $"Error loading folder:\n{ex.Message}", "Load failed");
             StatusStripUpdate("Folder load failed.");
             return;
+        }
+        finally
+        {
+            ViewModel.UnreadableFiles.Publish();
         }
 
         if (IsWindowClosingOrClosed || _isReturningToProjectManager) return;
@@ -995,6 +1004,7 @@ public partial class MainWindow : Window
         }
 
         ResetForm();
+        ViewModel.UnreadableFiles.BeginLoad(paths.Length > 0 && Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths.FirstOrDefault() ?? string.Empty));
         ApplyScanCoverageToUi(currentScanResult);
         assetsManager.Clear();
         assetsManager.LazyLoading = true;
@@ -1589,6 +1599,7 @@ public partial class MainWindow : Window
                     try
                     {
                         ViewModel.IsIndexingActive = false;
+                        ViewModel.UnreadableFiles.Publish();
                         var rawFinalPercent = originalTotal == 0 ? 100.0 : (double)finalLoadedCount / originalTotal * 100.0;
                         var effectiveFinalPercent = ComputeEffectiveLoadingProgress(wasCancelled ? rawFinalPercent : 100.0);
                         ViewModel.LoadingProgress = effectiveFinalPercent;
