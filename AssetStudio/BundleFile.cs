@@ -676,6 +676,12 @@ namespace AssetStudio
             return size >= int.MaxValue || ((LowMemoryMode || thresholdOverride.HasValue) && size >= threshold);
         }
 
+        internal static FileStream CreateTemporaryStream(string sourcePath, string kind, long requiredBytes)
+        {
+            EnsureFreeDiskSpace(GetTemporaryDirectory(), requiredBytes, sourcePath, suggestTemporaryDirectory: true);
+            return CreateTemporaryStream(sourcePath, kind);
+        }
+
         internal static FileStream CreateTemporaryStream(string sourcePath, string kind)
         {
             var tempDirectory = GetTemporaryDirectory();

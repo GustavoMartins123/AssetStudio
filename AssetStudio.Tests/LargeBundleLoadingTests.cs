@@ -3,6 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -148,6 +149,282 @@ namespace AssetStudio.Tests
             {
                 BundleFile.AvailableDiskSpaceOverride = null;
             }
+        }
+
+        [Fact]
+        public void ApkWhoseBundlesUnpackToMoreThan512MiB_LoadsEveryBundleInPlaceLikeTheLooseBundles()
+        {
+            var source = SourceContent.Read(SourceBundle);
+            var bundles = Enumerable.Range(0, 3)
+                .Select(i =>
+                {
+                    var renamed = source.Renamed(i);
+                    var layout = renamed.WithZerosAfterResourceData(300_000_000 - renamed.TotalSize);
+                    return WriteBundle($"bundle{i}.bundle", renamed, layout, BlockEncoding.Lz4Chunks);
+                })
+                .ToArray();
+            var apkPath = Path.Combine(workDirectory, "game.apk");
+            WriteZip(apkPath, bundles.Select(b => ("assets/aa/Android/" + Path.GetFileName(b), b)), CompressionLevel.NoCompression);
+
+            AssertArchiveLoadsInPlaceLikeTheLooseBundles(apkPath, bundles);
+        }
+
+        [Fact]
+        public void XapkHoldingAnApk_ReadsTheBundlesStoredInsideInPlace()
+        {
+            var source = SourceContent.Read(SourceBundle);
+            var layout = source.WithZerosAfterResourceData(300_000_000 - source.TotalSize);
+            var bundle = WriteBundle("raw.bundle", source, layout, BlockEncoding.SingleUncompressed);
+            var xapkPath = Path.Combine(workDirectory, "game.xapk");
+            using (var output = new FileStream(xapkPath, FileMode.Create, FileAccess.ReadWrite))
+            using (var xapk = new ZipArchive(output, ZipArchiveMode.Create))
+            {
+                using var apkStream = xapk.CreateEntry("com.example.game.apk", CompressionLevel.NoCompression).Open();
+                using var apk = new ZipArchive(apkStream, ZipArchiveMode.Create);
+                using var bundleStream = apk.CreateEntry("assets/aa/Android/raw.bundle", CompressionLevel.NoCompression).Open();
+                using var input = File.OpenRead(bundle);
+                input.CopyTo(bundleStream);
+            }
+
+            AssertArchiveLoadsInPlaceLikeTheLooseBundles(xapkPath, bundle);
+        }
+
+        [Fact]
+        public void ZipWhoseEntriesShareOneCompressedPayload_IsRefusedOnceItUnpacksMoreThan1032TimesItsSize()
+        {
+            var path = Path.Combine(workDirectory, "shared-payload.zip");
+            long declaredBytes = WriteZipWithEntriesSharingOnePayload(path, zeroCount: 32 * 1024 * 1024, entryCount: 300);
+            long fileLength = new FileInfo(path).Length;
+            Assert.True(declaredBytes > fileLength * 1032 * 100);
+
+            long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+            using var manager = new AssetsManager { LazyLoading = false };
+            var result = manager.LoadFilesWithResult(new[] { path });
+            long allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+
+            Assert.Empty(manager.assetsFileList);
+            var diagnostic = Assert.Single(result.Diagnostics, d => d.Code == AssetDiagnosticCode.NestedVolumeExceeded);
+            Assert.Contains("would unpack to more than 1032 times its own size", diagnostic.Message);
+            Assert.True(allocated < 256L * 1024 * 1024, $"Unpacking stopped only after allocating {allocated:N0} bytes.");
+        }
+
+        [Fact]
+        public void ZipNestedSeveralLevelsInsideOtherZips_IsRefusedWithOneDiagnostic()
+        {
+            var level = ZipOf(new[] { ("zeros.bin", new byte[64 * 1024 * 1024]) });
+            for (int depth = 0; depth < 3; depth++)
+            {
+                var inner = level;
+                level = ZipOf(Enumerable.Range(0, 16).Select(i => ($"part{i:D2}.zip", inner)));
+            }
+            var path = Path.Combine(workDirectory, "layered.zip");
+            File.WriteAllBytes(path, level);
+
+            long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+            using var manager = new AssetsManager { LazyLoading = false };
+            var result = manager.LoadFilesWithResult(new[] { path });
+            long allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+
+            Assert.Empty(manager.assetsFileList);
+            var diagnostic = Assert.Single(result.Diagnostics, d => d.Code == AssetDiagnosticCode.NestedVolumeExceeded);
+            Assert.Contains("would unpack to more than 1032 times its own size", diagnostic.Message);
+            Assert.True(allocated < 64L * 1024 * 1024, $"Unpacking stopped only after allocating {allocated:N0} bytes.");
+        }
+
+        [Fact]
+        public void CompressedApkEntryNeedingMoreFreeDiskSpaceThanAvailable_IsRefusedWithTheRequiredSize()
+        {
+            var source = SourceContent.Read(SourceBundle);
+            var layout = source.WithZerosAfterResourceData(300_000_000 - source.TotalSize);
+            var bundle = WriteBundle("needs-disk.bundle", source, layout, BlockEncoding.SingleUncompressed);
+            var apkPath = Path.Combine(workDirectory, "compressed.apk");
+            WriteZip(apkPath, new[] { ("assets/aa/Android/needs-disk.bundle", bundle) }, CompressionLevel.Fastest);
+
+            BundleFile.AvailableDiskSpaceOverride = _ => 1024 * 1024;
+            try
+            {
+                using var manager = new AssetsManager { LazyLoading = false };
+                var result = manager.LoadFilesWithResult(new[] { apkPath });
+
+                Assert.Empty(manager.assetsFileList);
+                var diagnostic = Assert.Single(result.Diagnostics, d => d.Code == AssetDiagnosticCode.DiskSpaceInsufficient);
+                Assert.Contains("needs-disk.bundle", diagnostic.Message);
+                Assert.Contains("286.1 MiB", diagnostic.Message);
+                Assert.Contains("1.0 MiB", diagnostic.Message);
+            }
+            finally
+            {
+                BundleFile.AvailableDiskSpaceOverride = null;
+            }
+        }
+
+        [Fact]
+        public void CompressedZipEntriesBeyondTheDecompressionMemoryBudget_AreUnpackedToDisk()
+        {
+            var pattern = new byte[16 * 1024];
+            new Random(7).NextBytes(pattern);
+            var entryData = new byte[3 * 1024 * 1024];
+            for (int offset = 0; offset < entryData.Length; offset += pattern.Length)
+            {
+                pattern.CopyTo(entryData, offset);
+            }
+            var path = Path.Combine(workDirectory, "entries.zip");
+            File.WriteAllBytes(path, ZipOf(Enumerable.Range(0, 4).Select(i => ($"entry{i}.bin", entryData))));
+
+            int entriesUnpackedToDisk = 0;
+            BundleFile.AvailableDiskSpaceOverride = _ =>
+            {
+                entriesUnpackedToDisk++;
+                return null;
+            };
+            try
+            {
+                using var manager = new AssetsManager
+                {
+                    LazyLoading = false,
+                    MemoryBudget = new MemoryBudgetTracker(new MemoryBudgetPolicy { MaxDecompressionMemoryBytes = 8L * 1024 * 1024 })
+                };
+                manager.LoadFilesWithResult(new[] { path });
+            }
+            finally
+            {
+                BundleFile.AvailableDiskSpaceOverride = null;
+            }
+
+            Assert.Equal(2, entriesUnpackedToDisk);
+        }
+
+        private void AssertArchiveLoadsInPlaceLikeTheLooseBundles(string archivePath, params string[] looseBundles)
+        {
+            var expected = LoadedSnapshot.LoadEveryFile(looseBundles);
+            bool reachedDiskStorage = false;
+            BundleFile.AvailableDiskSpaceOverride = _ =>
+            {
+                reachedDiskStorage = true;
+                return null;
+            };
+            Dictionary<string, LoadedObject> actual;
+            try
+            {
+                var decompressionCache = new DecompressedBundleCache(Path.Combine(workDirectory, "cache"), gameScopePath: workDirectory);
+                actual = LoadedSnapshot.LoadEveryFile(new[] { archivePath }, decompressionCache);
+            }
+            finally
+            {
+                BundleFile.AvailableDiskSpaceOverride = null;
+            }
+
+            Assert.False(reachedDiskStorage);
+            Assert.Equal(looseBundles.Length * LoadedSnapshot.Load(SourceBundle).Objects.Count, expected.Count);
+            Assert.Equal(expected.Keys.OrderBy(k => k, StringComparer.Ordinal), actual.Keys.OrderBy(k => k, StringComparer.Ordinal));
+            foreach (var (key, expectedObject) in expected)
+            {
+                var actualObject = actual[key];
+                Assert.Equal(expectedObject.Type, actualObject.Type);
+                Assert.Equal(expectedObject.Name, actualObject.Name);
+                Assert.Equal(expectedObject.Payload, actualObject.Payload);
+            }
+            Assert.Contains(expected.Values, o => o.Type == ClassIDType.Texture2D && o.Payload is { Length: > 0 });
+            Assert.Contains(expected.Values, o => o.Type == ClassIDType.AudioClip && o.Payload is { Length: > 0 });
+        }
+
+        private static void WriteZip(string path, IEnumerable<(string EntryName, string SourceFile)> entries, CompressionLevel level)
+        {
+            using var output = new FileStream(path, FileMode.Create, FileAccess.ReadWrite);
+            using var archive = new ZipArchive(output, ZipArchiveMode.Create);
+            foreach (var (entryName, sourceFile) in entries)
+            {
+                using var entryStream = archive.CreateEntry(entryName, level).Open();
+                using var input = File.OpenRead(sourceFile);
+                input.CopyTo(entryStream);
+            }
+        }
+
+        private static byte[] ZipOf(IEnumerable<(string Name, byte[] Data)> entries)
+        {
+            var buffer = new MemoryStream();
+            using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (var (name, data) in entries)
+                {
+                    using var entryStream = archive.CreateEntry(name, CompressionLevel.SmallestSize).Open();
+                    entryStream.Write(data);
+                }
+            }
+            return buffer.ToArray();
+        }
+
+        private static long WriteZipWithEntriesSharingOnePayload(string path, int zeroCount, int entryCount)
+        {
+            var compressed = new MemoryStream();
+            using (var deflate = new DeflateStream(compressed, CompressionLevel.SmallestSize, leaveOpen: true))
+            {
+                deflate.Write(new byte[zeroCount]);
+            }
+            var payload = compressed.ToArray();
+            uint crc = Crc32OfZeros(zeroCount);
+            var payloadName = Encoding.ASCII.GetBytes("shared.bin");
+
+            using var output = new FileStream(path, FileMode.Create, FileAccess.ReadWrite);
+            using var writer = new BinaryWriter(output);
+            writer.Write(0x04034B50u);
+            writer.Write((ushort)20);
+            writer.Write((ushort)0);
+            writer.Write((ushort)8);
+            writer.Write(0u);
+            writer.Write(crc);
+            writer.Write((uint)payload.Length);
+            writer.Write((uint)zeroCount);
+            writer.Write((ushort)payloadName.Length);
+            writer.Write((ushort)0);
+            writer.Write(payloadName);
+            writer.Write(payload);
+
+            long directoryOffset = output.Position;
+            for (int i = 0; i < entryCount; i++)
+            {
+                var entryName = Encoding.ASCII.GetBytes($"copy{i:D5}.bin");
+                writer.Write(0x02014B50u);
+                writer.Write((ushort)20);
+                writer.Write((ushort)20);
+                writer.Write((ushort)0);
+                writer.Write((ushort)8);
+                writer.Write(0u);
+                writer.Write(crc);
+                writer.Write((uint)payload.Length);
+                writer.Write((uint)zeroCount);
+                writer.Write((ushort)entryName.Length);
+                writer.Write((ushort)0);
+                writer.Write((ushort)0);
+                writer.Write((ushort)0);
+                writer.Write((ushort)0);
+                writer.Write(0u);
+                writer.Write(0u);
+                writer.Write(entryName);
+            }
+            long directorySize = output.Position - directoryOffset;
+            writer.Write(0x06054B50u);
+            writer.Write((ushort)0);
+            writer.Write((ushort)0);
+            writer.Write((ushort)entryCount);
+            writer.Write((ushort)entryCount);
+            writer.Write((uint)directorySize);
+            writer.Write((uint)directoryOffset);
+            writer.Write((ushort)0);
+            return (long)zeroCount * entryCount;
+        }
+
+        private static uint Crc32OfZeros(int count)
+        {
+            uint crc = 0xFFFFFFFFu;
+            for (int i = 0; i < count; i++)
+            {
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+                }
+            }
+            return ~crc;
         }
 
         private static LoadedSnapshot AssertLoadsLikeTheOriginal(string path)
@@ -368,20 +645,39 @@ namespace AssetStudio.Tests
                 snapshot.ObjectInfoCount = file.m_Objects.Count;
                 foreach (var obj in file.Objects)
                 {
-                    byte[]? payload = obj switch
-                    {
-                        Texture2D texture when texture.image_data != null && texture.image_data.Size > 0 => texture.image_data.GetData(),
-                        AudioClip clip when clip.m_AudioData != null && clip.m_AudioData.Size > 0 => clip.m_AudioData.GetData(),
-                        TextAsset text => text.m_Script,
-                        _ => null
-                    };
                     if (obj is Texture2D { m_StreamData: { } stream } && !string.IsNullOrEmpty(stream.path))
                     {
                         snapshot.StreamOffsets.Add(stream.offset);
                     }
-                    snapshot.Objects.Add(obj.m_PathID, new LoadedObject(obj.type, (obj as NamedObject)?.m_Name, payload));
+                    snapshot.Objects.Add(obj.m_PathID, new LoadedObject(obj.type, (obj as NamedObject)?.m_Name, PayloadOf(obj)));
                 }
                 return snapshot;
+            }
+
+            public static Dictionary<string, LoadedObject> LoadEveryFile(string[] paths, DecompressedBundleCache? decompressionCache = null)
+            {
+                var objects = new Dictionary<string, LoadedObject>(StringComparer.Ordinal);
+                using var manager = new AssetsManager { LazyLoading = false, DecompressionCache = decompressionCache };
+                manager.LoadFiles(paths);
+                foreach (var file in manager.assetsFileList)
+                {
+                    foreach (var obj in file.Objects)
+                    {
+                        objects.Add($"{file.fileName}:{obj.m_PathID}", new LoadedObject(obj.type, (obj as NamedObject)?.m_Name, PayloadOf(obj)));
+                    }
+                }
+                return objects;
+            }
+
+            private static byte[]? PayloadOf(Object obj)
+            {
+                return obj switch
+                {
+                    Texture2D texture when texture.image_data != null && texture.image_data.Size > 0 => texture.image_data.GetData(),
+                    AudioClip clip when clip.m_AudioData != null && clip.m_AudioData.Size > 0 => clip.m_AudioData.GetData(),
+                    TextAsset text => text.m_Script,
+                    _ => null
+                };
             }
         }
 
@@ -415,6 +711,34 @@ namespace AssetStudio.Tests
                 Assert.Contains(nodes, n => n.Item1.EndsWith(".resS", StringComparison.Ordinal));
                 Assert.Contains(nodes, n => n.Item1.EndsWith(".resource", StringComparison.Ordinal));
                 return new SourceContent(bundle.m_Header.unityVersion, bundle.m_Header.unityRevision, nodes);
+            }
+
+            public SourceContent Renamed(int index)
+            {
+                var originalName = Nodes.Single(n => (n.Flags & 4u) != 0).Path;
+                var newName = $"CAB-{index:x2}" + originalName[6..];
+                var from = Encoding.ASCII.GetBytes(originalName);
+                var to = Encoding.ASCII.GetBytes(newName);
+                var nodes = Nodes
+                    .Select(n => (n.Path.Replace(originalName, newName, StringComparison.Ordinal), n.Flags, ReplaceAll(n.Data, from, to)))
+                    .ToList();
+                return new SourceContent(UnityVersion, UnityRevision, nodes);
+            }
+
+            private static byte[] ReplaceAll(byte[] data, byte[] from, byte[] to)
+            {
+                var result = (byte[])data.Clone();
+                int searchFrom = 0;
+                while (true)
+                {
+                    int relative = result.AsSpan(searchFrom).IndexOf(from);
+                    if (relative < 0)
+                    {
+                        return result;
+                    }
+                    to.CopyTo(result, searchFrom + relative);
+                    searchFrom += relative + from.Length;
+                }
             }
 
             public ContentLayout WithZerosAfterResourceData(long zeroCount)

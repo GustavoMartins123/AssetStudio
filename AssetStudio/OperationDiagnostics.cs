@@ -234,7 +234,7 @@ namespace AssetStudio
         public const int DefaultMaxEmptyStructElements = 1024;
         public const int DefaultMaxObjectCount = 10_000_000;
         public const int DefaultMaxContainerNestingDepth = 4;
-        public const long DefaultMaxNestedContainerExtractedBytes = 512L * 1024 * 1024;
+        public const long DefaultMaxNestedContainerExtractedBytes = long.MaxValue;
 
         private readonly long _maxBlockDecompressedBytes = DefaultMaxBlockDecompressedBytes;
         private readonly long _maxBundleTotalDecompressedBytes = DefaultMaxBundleTotalDecompressedBytes;

@@ -116,7 +116,7 @@ namespace AssetStudio.Tests
             Assert.Equal(1024, defaults.MaxEmptyStructElements);
             Assert.Equal(10_000_000, defaults.MaxObjectCount);
             Assert.Equal(4, defaults.MaxContainerNestingDepth);
-            Assert.Equal(512L * 1024 * 1024, defaults.MaxNestedContainerExtractedBytes);
+            Assert.Equal(long.MaxValue, defaults.MaxNestedContainerExtractedBytes);
 
             var customized = defaults.With(maxBlockDecompressedBytes: 4096, maxContainerNestingDepth: 2);
             Assert.Equal(4096L, customized.MaxBlockDecompressedBytes);
