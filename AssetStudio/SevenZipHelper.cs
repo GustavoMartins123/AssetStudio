@@ -7,30 +7,15 @@ namespace AssetStudio
 {
     public static class SevenZipHelper
     {
-        /// <summary>
-        /// Upper bound for the LZMA dictionary (sliding window) requested by a stream header.
-        /// The decoder allocates the whole window up front, so an unchecked 5-byte header could
-        /// otherwise demand up to 4 GB. Unity never uses dictionaries this large.
-        /// </summary>
-        public const uint MaxDictionarySize = 128u * 1024u * 1024u;
-
         private static byte[] PrepareEffectiveProperties(byte[] properties, long decompressedSize)
         {
             var dictionarySize = BitConverter.ToUInt32(properties, 1);
-            if (dictionarySize > MaxDictionarySize)
+            uint cappedDict = (uint)Math.Min(dictionarySize, Math.Max(decompressedSize, 4096L));
+            if (cappedDict < dictionarySize)
             {
-                throw new InvalidDataException($"LZMA dictionary size {dictionarySize} exceeds the safety limit of {MaxDictionarySize} bytes.");
-            }
-
-            if (decompressedSize >= 0)
-            {
-                uint cappedDict = (uint)Math.Min(dictionarySize, Math.Max(decompressedSize, 4096L));
-                if (cappedDict < dictionarySize)
-                {
-                    var effective = (byte[])properties.Clone();
-                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(effective.AsSpan(1, 4), cappedDict);
-                    return effective;
-                }
+                var effective = (byte[])properties.Clone();
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(effective.AsSpan(1, 4), cappedDict);
+                return effective;
             }
 
             return properties;

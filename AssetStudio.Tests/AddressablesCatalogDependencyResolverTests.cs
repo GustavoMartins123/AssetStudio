@@ -650,6 +650,167 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void CatalogJsonLargerThan256MiB_ResolvesDependenciesAndIsAnalyzedLikeASmallOne()
+        {
+            var tempRoot = CreateTempDirectory("catalog_json_large");
+            try
+            {
+                var aaDir = Path.Combine(tempRoot, "Sample_Data", "StreamingAssets", "aa");
+                var winDir = Path.Combine(aaDir, "StandaloneWindows64");
+                Directory.CreateDirectory(winDir);
+                var heroBundle = Path.Combine(winDir, "hero.bundle");
+                var materialBundle = Path.Combine(winDir, "hero_materials.bundle");
+                File.WriteAllBytes(heroBundle, BuildMinimalUnityFsBundle("CAB-66666666666666666666666666666666"));
+                File.WriteAllBytes(materialBundle, BuildMinimalUnityFsBundle("CAB-77777777777777777777777777777777"));
+
+                var catalogJson = BuildAddressablesV1CatalogJson(
+                    internalIds: new[]
+                    {
+                        "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/StandaloneWindows64/hero.bundle",
+                        "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/StandaloneWindows64/hero_materials.bundle",
+                        "Assets/Characters/Hero/Hero.prefab"
+                    },
+                    prefixes: Array.Empty<string>(),
+                    buckets: new[] { new[] { 0, 1 } },
+                    entries: new (int internalIdIdx, int providerIdx, int depBucketIdx, string? bundleName)[]
+                    {
+                        (0, 0, -1, "66666666666666666666666666666666"),
+                        (1, 0, -1, "77777777777777777777777777777777"),
+                        (2, 1, 0, null)
+                    });
+                var smallCatalogPath = Path.Combine(tempRoot, "small", "catalog.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(smallCatalogPath)!);
+                File.WriteAllText(smallCatalogPath, catalogJson, Encoding.UTF8);
+
+                var catalogPath = Path.Combine(aaDir, "catalog.json");
+                int idsEnd = catalogJson.IndexOf(']', catalogJson.IndexOf("\"m_InternalIds\":[", StringComparison.Ordinal));
+                using (var writer = new StreamWriter(catalogPath, append: false, new UTF8Encoding(false)))
+                {
+                    writer.Write(catalogJson.AsSpan(0, idsEnd));
+                    for (int i = 0; i < 6_600_000; i++)
+                    {
+                        writer.Write(",\"Assets/Content/Props/Item");
+                        writer.Write(i.ToString("D7", System.Globalization.CultureInfo.InvariantCulture));
+                        writer.Write(".prefab\"");
+                    }
+                    writer.Write(catalogJson.AsSpan(idsEnd));
+                }
+                Assert.True(new FileInfo(catalogPath).Length > 256L * 1024 * 1024);
+
+                AddressablesCatalogDependencyResolver.ClearCache();
+                var resolved = AddressablesCatalogDependencyResolver.ResolveDependencies(new[] { heroBundle });
+                Assert.Equal(new[] { Path.GetFullPath(materialBundle) }, resolved);
+
+                var analyzer = new AssetStudio.Analysis.AddressablesCatalogAnalyzer();
+                var smallWarnings = new List<string>();
+                var (smallIndex, _) = analyzer.AnalyzeCatalogs(tempRoot, new[] { smallCatalogPath }, smallWarnings);
+                var warnings = new List<string>();
+                var (index, _) = analyzer.AnalyzeCatalogs(tempRoot, new[] { catalogPath }, warnings);
+                Assert.Empty(warnings);
+                Assert.True(smallIndex.TotalBundleCount > 0);
+                Assert.Equal(smallIndex.TotalBundleCount, index.TotalBundleCount);
+            }
+            finally
+            {
+                AddressablesCatalogDependencyResolver.ClearCache();
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void CatalogJsonWithMoreThan50000Bundles_CountsEveryBundle()
+        {
+            var tempRoot = CreateTempDirectory("catalog_json_many_bundles");
+            try
+            {
+                const int bundleCount = 60_000;
+                var internalIds = Enumerable.Range(0, bundleCount)
+                    .Select(i => $"{{UnityEngine.AddressableAssets.Addressables.RuntimePath}}/StandaloneWindows64/content_{i:D6}.bundle")
+                    .ToArray();
+                var entries = Enumerable.Range(0, bundleCount)
+                    .Select(i => (i, 0, -1, (string?)i.ToString("x32", System.Globalization.CultureInfo.InvariantCulture)))
+                    .ToArray();
+                var catalogPath = Path.Combine(tempRoot, "catalog.json");
+                File.WriteAllText(catalogPath, BuildAddressablesV1CatalogJson(internalIds, Array.Empty<string>(), Array.Empty<int[]>(), entries), Encoding.UTF8);
+
+                var warnings = new List<string>();
+                var (index, _) = new AssetStudio.Analysis.AddressablesCatalogAnalyzer().AnalyzeCatalogs(tempRoot, new[] { catalogPath }, warnings);
+
+                Assert.Empty(warnings);
+                Assert.Equal(bundleCount, index.TotalBundleCount);
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void CatalogAnalysis_FindsLocalBundlesWithEncryptionHeaderBesideTheCatalogInEmbedAndInPlatformFolders()
+        {
+            var tempRoot = CreateTempDirectory("catalog_local_encryption");
+            try
+            {
+                var aaDir = Path.Combine(tempRoot, "aa");
+                Directory.CreateDirectory(Path.Combine(aaDir, "Embed"));
+                Directory.CreateDirectory(Path.Combine(aaDir, "StandaloneWindows64"));
+                var encrypted = Encoding.ASCII.GetBytes("Encryption").Concat(new byte[54]).ToArray();
+                File.WriteAllBytes(Path.Combine(aaDir, "beside_plain.bundle"), BuildMinimalUnityFsBundle("CAB-88888888888888888888888888888888"));
+                File.WriteAllBytes(Path.Combine(aaDir, "beside_locked.bundle"), encrypted);
+                File.WriteAllBytes(Path.Combine(aaDir, "Embed", "embed_locked.bundle"), encrypted);
+                File.WriteAllBytes(Path.Combine(aaDir, "StandaloneWindows64", "platform_locked.bundle"), encrypted);
+
+                var names = new[] { "beside_plain.bundle", "beside_locked.bundle", "embed_locked.bundle", "platform_locked.bundle", "not_downloaded.bundle" };
+                var catalogPath = Path.Combine(aaDir, "catalog.json");
+                File.WriteAllText(catalogPath, BuildAddressablesV1CatalogJson(
+                    internalIds: names.Select(n => "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/StandaloneWindows64/" + n).ToArray(),
+                    prefixes: Array.Empty<string>(),
+                    buckets: Array.Empty<int[]>(),
+                    entries: names.Select((_, i) => (i, 0, -1, (string?)i.ToString("x32", System.Globalization.CultureInfo.InvariantCulture))).ToArray()), Encoding.UTF8);
+
+                var (_, hints) = new AssetStudio.Analysis.AddressablesCatalogAnalyzer().AnalyzeCatalogs(tempRoot, new[] { catalogPath }, new List<string>());
+
+                var lockedBundles = hints.Hints
+                    .Where(h => h.Reason.Contains("'Encryption' magic", StringComparison.Ordinal))
+                    .Select(h => h.Bundle)
+                    .OrderBy(b => b, StringComparer.Ordinal);
+                Assert.Equal(new[] { "beside_locked.bundle", "embed_locked.bundle", "platform_locked.bundle" }, lockedBundles);
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void CatalogBinWithMoreThan50000BundlesAndLargerThan4MiB_IsAnalyzedInFull()
+        {
+            var tempRoot = CreateTempDirectory("catalog_bin_large");
+            try
+            {
+                const int bundleCount = 60_000;
+                var bundles = Enumerable.Range(0, bundleCount)
+                    .Select(i => (
+                        $"{{UnityEngine.AddressableAssets.Addressables.RuntimePath}}/StandaloneWindows64/content_{i:D6}.bundle",
+                        i.ToString("x32", System.Globalization.CultureInfo.InvariantCulture),
+                        Array.Empty<int>()))
+                    .ToArray();
+                var catalogPath = Path.Combine(tempRoot, "catalog.bin");
+                File.WriteAllBytes(catalogPath, BuildSyntheticAddressablesV2CatalogBin("AddressablesMainContentCatalog", bundles));
+                Assert.True(new FileInfo(catalogPath).Length > 4L * 1024 * 1024);
+
+                var warnings = new List<string>();
+                var (index, _) = new AssetStudio.Analysis.AddressablesCatalogAnalyzer().AnalyzeCatalogs(tempRoot, new[] { catalogPath }, warnings);
+
+                Assert.Equal(bundleCount, index.Bundles.Count(b => !string.IsNullOrEmpty(b.BundleName)));
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
         public void AddressablesCatalogAnalyzer_IsBundleProvider_ExcludesBundledAssetAndBundledSceneProviders()
         {
             Assert.True(AssetStudio.Analysis.AddressablesCatalogAnalyzer.IsBundleProvider(

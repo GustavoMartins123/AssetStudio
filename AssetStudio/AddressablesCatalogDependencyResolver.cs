@@ -251,7 +251,6 @@ namespace AssetStudio
         private const uint ClearStringFlagsMask = 0x3FFFFFFFu;
         private const int MaxParentDirectoryWalkDepth = 4;
         private const int MaxFallbackHeaderProbeBundles = 48;
-        private const long MaxCatalogFileBytes = 256L * 1024 * 1024;
 
         private static readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, long Length, ParsedAddressablesCatalog Catalog)> CatalogCache =
             new ConcurrentDictionary<string, (DateTime, long, ParsedAddressablesCatalog)>(StringComparer.OrdinalIgnoreCase);
@@ -1110,7 +1109,7 @@ namespace AssetStudio
                 return false;
             }
 
-            if (fileInfo.Length <= 0 || fileInfo.Length > MaxCatalogFileBytes)
+            if (fileInfo.Length <= 0 || fileInfo.Length > Array.MaxLength)
             {
                 return false;
             }
@@ -1157,7 +1156,7 @@ namespace AssetStudio
                 return 0;
             }
 
-            if (fileInfo.Length <= 0 || fileInfo.Length > MaxCatalogFileBytes)
+            if (fileInfo.Length <= 0 || fileInfo.Length > Array.MaxLength)
             {
                 return 0;
             }

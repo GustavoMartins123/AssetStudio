@@ -1755,14 +1755,6 @@ namespace AssetStudio
                 {
                     ThrowIfCanceledOrSuperseded(context);
                     totalWritten += bytesRead;
-                    if (totalWritten > ImportHelper.MaxDecompressedSize)
-                    {
-                        throw AssetLimitViolation.Create(
-                            AssetDiagnosticCode.DecompressLimitExceeded,
-                            AssetOperationStage.Decompression,
-                            $"Decompressed {kind} stream '{Path.GetFileName(sourcePath)}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.",
-                            sourcePath);
-                    }
                     extractionBudget?.Add(bytesRead, sourcePath);
                     if (countTowardNestedVolume)
                     {
@@ -2583,14 +2575,6 @@ namespace AssetStudio
                                 if (entry == null)
                                     break;
                                 totalSize += entry.Length;
-                                if (totalSize > ImportHelper.MaxDecompressedSize)
-                                {
-                                    throw AssetLimitViolation.Create(
-                                        AssetDiagnosticCode.DecompressLimitExceeded,
-                                        AssetOperationStage.Decompression,
-                                        $"Zip split file '{basePath}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.",
-                                        safeSplitPath);
-                                }
                             }
 
                             long remainingBudget = context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes;
@@ -2634,14 +2618,6 @@ namespace AssetStudio
                                         {
                                             ThrowIfCanceledOrSuperseded(context);
                                             totalWritten += bytesRead;
-                                            if (totalWritten > ImportHelper.MaxDecompressedSize)
-                                            {
-                                                throw AssetLimitViolation.Create(
-                                                    AssetDiagnosticCode.DecompressLimitExceeded,
-                                                    AssetOperationStage.Decompression,
-                                                    $"Zip split file '{basePath}' exceeds safety limit of {ImportHelper.MaxDecompressedSize} bytes.",
-                                                    safeSplitPath);
-                                            }
                                             extractionBudget?.Add(bytesRead, safeSplitPath);
                                             context.AddNestedExtractedBytesOrThrow(bytesRead, safeSplitPath, AssetOperationStage.Decompression);
                                             if (splitStream is MemoryStream && ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))

@@ -11,10 +11,7 @@ namespace AssetStudio.Analysis;
 
 public sealed class AddressablesCatalogAnalyzer
 {
-    private const long MaxJsonCatalogBytes = 256L * 1024 * 1024;
-    private const int MaxBinaryCatalogScanBytes = 4 * 1024 * 1024;
     private const uint BinaryCatalogMagic = 0x0DE38942u;
-    private const int MaxIndexedBundles = 50_000;
     private const int MaxBundleDecryptionHintsPerCatalog = 50;
     private const int MaxLocalBundleMagicProbes = 8;
 
@@ -117,9 +114,9 @@ public sealed class AddressablesCatalogAnalyzer
         try
         {
             var fileInfo = new FileInfo(catalogPath);
-            if (fileInfo.Length > MaxJsonCatalogBytes)
+            if (fileInfo.Length > Array.MaxLength)
             {
-                var msg = $"Addressables catalog exceeds {MaxJsonCatalogBytes:N0} byte limit and was skipped: {Path.GetFileName(catalogPath)}";
+                var msg = $"Addressables catalog exceeds {Array.MaxLength:N0} byte limit and was skipped: {Path.GetFileName(catalogPath)}";
                 summary.Warnings.Add(msg);
                 warnings.Add(msg);
                 index.Catalogs.Add(summary);
@@ -213,6 +210,7 @@ public sealed class AddressablesCatalogAnalyzer
             var catalogBundleHintsEmitted = 0;
             var localMagicProbes = 0;
             var catalogDir = Path.GetDirectoryName(catalogPath) ?? string.Empty;
+            var localBundleFolders = new Lazy<LocalBundleFolders?>(() => LocalBundleFolders.Scan(catalogDir));
 
             for (var i = 0; i < internalIds.Count; i++)
             {
@@ -247,10 +245,7 @@ public sealed class AddressablesCatalogAnalyzer
                 };
 
                 summary.BundleCount++;
-                if (index.Bundles.Count < MaxIndexedBundles)
-                {
-                    index.Bundles.Add(entry);
-                }
+                index.Bundles.Add(entry);
 
                 // Emit bundle-level decryption hint if using non-standard provider or custom options
                 if ((nonStandardProvider || (meta?.HasCustomOptions == true))
@@ -277,7 +272,7 @@ public sealed class AddressablesCatalogAnalyzer
                 // Lightweight 10-byte magic check on a few local bundles for AssetStudio's "Encryption" header
                 if (!isRemote && localMagicProbes < MaxLocalBundleMagicProbes && !string.IsNullOrEmpty(bundleFileName))
                 {
-                    var localBundlePath = TryResolveLocalBundlePath(catalogDir, expandedId, bundleFileName);
+                    var localBundlePath = TryResolveLocalBundlePath(localBundleFolders.Value, expandedId, bundleFileName);
                     if (localBundlePath != null)
                     {
                         localMagicProbes++;
@@ -329,7 +324,7 @@ public sealed class AddressablesCatalogAnalyzer
         try
         {
             using var stream = new FileStream(catalogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var readLength = (int)Math.Min(stream.Length, MaxBinaryCatalogScanBytes);
+            var readLength = (int)Math.Min(stream.Length, Array.MaxLength);
             var buffer = new byte[readLength];
             var totalRead = 0;
             while (totalRead < readLength)
@@ -371,21 +366,18 @@ public sealed class AddressablesCatalogAnalyzer
                     }
 
                     summary.BundleCount++;
-                    if (index.Bundles.Count < MaxIndexedBundles)
+                    index.Bundles.Add(new AddressablesBundleEntry
                     {
-                        index.Bundles.Add(new AddressablesBundleEntry
-                        {
-                            CatalogPath = catalogPath,
-                            InternalId = node.InternalId,
-                            BundleFileName = node.BundleFileName,
-                            BundleName = node.BundleName,
-                            Hash = node.Hash,
-                            Crc = node.Crc,
-                            ProviderId = node.ProviderId,
-                            IsRemote = IsRemoteUrl(node.InternalId),
-                            UsesNonStandardProvider = !string.IsNullOrWhiteSpace(node.ProviderId) && IsNonStandardProvider(node.ProviderId)
-                        });
-                    }
+                        CatalogPath = catalogPath,
+                        InternalId = node.InternalId,
+                        BundleFileName = node.BundleFileName,
+                        BundleName = node.BundleName,
+                        Hash = node.Hash,
+                        Crc = node.Crc,
+                        ProviderId = node.ProviderId,
+                        IsRemote = IsRemoteUrl(node.InternalId),
+                        UsesNonStandardProvider = !string.IsNullOrWhiteSpace(node.ProviderId) && IsNonStandardProvider(node.ProviderId)
+                    });
                 }
             }
 
@@ -402,16 +394,13 @@ public sealed class AddressablesCatalogAnalyzer
                 else if (IsBundlePath(token) && !token.Contains(' ') && seenBundles.Add(token))
                 {
                     summary.BundleCount++;
-                    if (index.Bundles.Count < MaxIndexedBundles)
+                    index.Bundles.Add(new AddressablesBundleEntry
                     {
-                        index.Bundles.Add(new AddressablesBundleEntry
-                        {
-                            CatalogPath = catalogPath,
-                            InternalId = token,
-                            BundleFileName = ExtractBundleFileName(token),
-                            IsRemote = IsRemoteUrl(token)
-                        });
-                    }
+                        CatalogPath = catalogPath,
+                        InternalId = token,
+                        BundleFileName = ExtractBundleFileName(token),
+                        IsRemote = IsRemoteUrl(token)
+                    });
                 }
             }
 
@@ -930,39 +919,17 @@ public sealed class AddressablesCatalogAnalyzer
         return lastSlash >= 0 ? clean.Substring(lastSlash + 1) : clean;
     }
 
-    private static string? TryResolveLocalBundlePath(string catalogDir, string expandedId, string bundleFileName)
+    private static string? TryResolveLocalBundlePath(LocalBundleFolders? localBundleFolders, string expandedId, string bundleFileName)
     {
-        if (string.IsNullOrWhiteSpace(catalogDir) || !Directory.Exists(catalogDir))
+        if (localBundleFolders == null)
         {
             return null;
         }
 
-        var direct = Path.Combine(catalogDir, bundleFileName);
-        if (File.Exists(direct))
+        var found = localBundleFolders.Find(bundleFileName);
+        if (found != null)
         {
-            return direct;
-        }
-
-        var embed = Path.Combine(catalogDir, "Embed", bundleFileName);
-        if (File.Exists(embed))
-        {
-            return embed;
-        }
-
-        // Check immediate platform subdirectories (e.g., StandaloneWindows64)
-        try
-        {
-            foreach (var subDir in Directory.EnumerateDirectories(catalogDir))
-            {
-                var candidate = Path.Combine(subDir, bundleFileName);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-            }
-        }
-        catch
-        {
+            return found;
         }
 
         if (!expandedId.Contains('{') && File.Exists(expandedId))
@@ -971,6 +938,72 @@ public sealed class AddressablesCatalogAnalyzer
         }
 
         return null;
+    }
+
+    private sealed class LocalBundleFolders
+    {
+        private readonly List<(string Folder, HashSet<string> FileNames)> _folders;
+
+        private LocalBundleFolders(List<(string Folder, HashSet<string> FileNames)> folders)
+        {
+            _folders = folders;
+        }
+
+        public static LocalBundleFolders? Scan(string catalogDir)
+        {
+            if (string.IsNullOrWhiteSpace(catalogDir) || !Directory.Exists(catalogDir))
+            {
+                return null;
+            }
+
+            var folders = new List<(string Folder, HashSet<string> FileNames)>();
+            AddFolder(folders, catalogDir);
+            AddFolder(folders, Path.Combine(catalogDir, "Embed"));
+            try
+            {
+                foreach (var subDir in Directory.EnumerateDirectories(catalogDir))
+                {
+                    AddFolder(folders, subDir);
+                }
+            }
+            catch
+            {
+            }
+
+            return new LocalBundleFolders(folders);
+        }
+
+        public string? Find(string bundleFileName)
+        {
+            foreach (var (folder, fileNames) in _folders)
+            {
+                if (fileNames.Contains(bundleFileName))
+                {
+                    return Path.Combine(folder, bundleFileName);
+                }
+            }
+
+            return null;
+        }
+
+        private static void AddFolder(List<(string Folder, HashSet<string> FileNames)> folders, string folder)
+        {
+            var fileNames = new HashSet<string>(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal);
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(folder))
+                {
+                    fileNames.Add(Path.GetFileName(file));
+                }
+            }
+            catch
+            {
+            }
+
+            folders.Add((folder, fileNames));
+        }
     }
 
     private static bool StartsWithEncryptionMagic(string bundlePath)

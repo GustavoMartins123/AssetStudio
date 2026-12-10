@@ -176,8 +176,10 @@ namespace AssetStudio.Tests
             using (var ms = new MemoryStream(lzmaOomBundle))
             using (var reader = new FileReader("malicious_lzma_dict_2gib.bundle", ms))
             {
-                Assert.Throws<InvalidDataException>(() => new BundleFile(reader));
+                Assert.Throws<EndOfStreamException>(() => new BundleFile(reader));
             }
+            allocAfter = GC.GetTotalAllocatedBytes(precise: true);
+            Assert.True(allocAfter - allocBefore < 16L * 1024 * 1024, $"Unexpectedly high allocation: {allocAfter - allocBefore} bytes");
             // 5) Malicious sub-2GiB StorageBlock uncompressedSize (0x7FFF_0000 ~2 GiB) from 32-byte LZ4 payload (sequential & parallel)
             const uint nearlyTwoGiB = 0x7FFF_0000u;
             var sub2gLz4BlockInfo = BuildBlocksInfoBytes(

@@ -166,17 +166,22 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void SevenZipHelper_RejectsMaliciousDictionarySizeAndOversizedOutSize()
+        public void SevenZipHelper_NeverReservesMoreDictionaryThanItsOutputAndRejectsOversizedOutSize()
         {
-            // Dictionary size > 128 MB in 1-arg StreamDecompress(MemoryStream)
-            using (var maliciousDictStream = BuildLzmaHeaderStream(SevenZipHelper.MaxDictionarySize + 1, outSize: 64))
+            foreach (var dictionarySize in new[] { 128u * 1024 * 1024 + 1, uint.MaxValue })
             {
-                Assert.Throws<InvalidDataException>(() => SevenZipHelper.StreamDecompress(maliciousDictStream));
-            }
-
-            using (var maxUIntDictStream = BuildLzmaHeaderStream(uint.MaxValue, outSize: 64))
-            {
-                Assert.Throws<InvalidDataException>(() => SevenZipHelper.StreamDecompress(maxUIntDictStream));
+                var zeroInput = new byte[5 + 8 + 1024];
+                zeroInput[0] = 0x5D;
+                BinaryPrimitives.WriteUInt32LittleEndian(zeroInput.AsSpan(1, 4), dictionarySize);
+                BinaryPrimitives.WriteInt64LittleEndian(zeroInput.AsSpan(5, 8), 64);
+                long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+                using (var hugeDictionaryStream = new MemoryStream(zeroInput))
+                using (var decompressed = SevenZipHelper.StreamDecompress(hugeDictionaryStream))
+                {
+                    Assert.Equal(64, decompressed.Length);
+                }
+                long allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+                Assert.True(allocated < 1024 * 1024, $"A {dictionarySize}-byte dictionary for 64 bytes of output allocated {allocated:N0} bytes.");
             }
 
             // Oversized outSize (> int.MaxValue) and negative outSize
@@ -190,15 +195,17 @@ namespace AssetStudio.Tests
                 Assert.Throws<InvalidDataException>(() => SevenZipHelper.StreamDecompress(negativeOutSizeStream));
             }
 
-            // 4-arg StreamDecompress overload rejects dictionary size > 128 MB
-            var propsOnly = new byte[16];
-            propsOnly[0] = 0x5D; // lc=3, lp=0, pb=2
-            BinaryPrimitives.WriteUInt32LittleEndian(propsOnly.AsSpan(1, 4), SevenZipHelper.MaxDictionarySize + 4096);
+            var propsOnly = new byte[5 + 1024];
+            propsOnly[0] = 0x5D;
+            BinaryPrimitives.WriteUInt32LittleEndian(propsOnly.AsSpan(1, 4), uint.MaxValue);
+            long blockAllocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
             using (var inStream = new MemoryStream(propsOnly))
             using (var outStream = new MemoryStream())
             {
-                Assert.Throws<InvalidDataException>(() => SevenZipHelper.StreamDecompress(inStream, outStream, propsOnly.Length, 64));
+                SevenZipHelper.StreamDecompress(inStream, outStream, propsOnly.Length, 64);
+                Assert.Equal(64, outStream.Length);
             }
+            Assert.True(GC.GetTotalAllocatedBytes(precise: true) - blockAllocatedBefore < 1024 * 1024);
 
             // 4-arg overload rejects invalid sizes
             using (var inStream = new MemoryStream(new byte[4]))

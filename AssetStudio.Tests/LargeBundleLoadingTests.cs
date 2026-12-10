@@ -51,6 +51,28 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void LzmaBundleDeclaringADictionaryFarLargerThanItsData_LoadsLikeTheOriginalWithoutReservingIt()
+        {
+            var original = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lzma/fixture");
+            var bytes = File.ReadAllBytes(original);
+            var unityLzmaProperties = new byte[] { 0x5D, 0x00, 0x00, 0x08, 0x00 };
+            int at = bytes.AsSpan().IndexOf(unityLzmaProperties);
+            Assert.True(at > 0);
+            Assert.Equal(-1, bytes.AsSpan(at + 1).IndexOf(unityLzmaProperties));
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(at + 1, 4), 3u * 1024 * 1024 * 1024);
+            var path = Path.Combine(workDirectory, "large-dictionary.bundle");
+            File.WriteAllBytes(path, bytes);
+            var expected = LoadedSnapshot.Load(original);
+
+            long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+            var actual = LoadedSnapshot.Load(path);
+            long allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+
+            AssertSameObjects(expected, actual);
+            Assert.True(allocated < 256L * 1024 * 1024, $"Loading allocated {allocated:N0} bytes.");
+        }
+
+        [Fact]
         public void UncompressedBundleStoredAsOneBlockLargerThan256MiB_LoadsInPlaceLikeTheOriginal()
         {
             var source = SourceContent.Read(SourceBundle);
@@ -187,6 +209,23 @@ namespace AssetStudio.Tests
             }
 
             AssertArchiveLoadsInPlaceLikeTheLooseBundles(xapkPath, bundle);
+        }
+
+        [Fact]
+        public void CompressedZipEntryLargerThanFourGiB_LoadsLikeTheOriginal()
+        {
+            var source = SourceContent.Read(SourceBundle);
+            var layout = source.WithFillerAfterResourceData(uint.MaxValue - source.TotalSize);
+            var bundle = WriteBundle("over-4gib.bundle", source, layout, BlockEncoding.SingleUncompressed);
+            Assert.True(new FileInfo(bundle).Length > FourGiB);
+            var zipPath = Path.Combine(workDirectory, "game-folder.zip");
+            WriteZip(zipPath, new[] { ("Game_Data/over-4gib.bundle", bundle) }, CompressionLevel.Fastest);
+            File.Delete(bundle);
+
+            var expected = LoadedSnapshot.Load(SourceBundle);
+            var actual = LoadedSnapshot.Load(zipPath);
+
+            AssertSameObjects(expected, actual);
         }
 
         [Fact]
@@ -494,6 +533,7 @@ namespace AssetStudio.Tests
                         }
                         else
                         {
+                            Assert.True(segment.IsZeros);
                             encoder.WriteZeros(segment.Length);
                         }
                     }
@@ -748,6 +788,13 @@ namespace AssetStudio.Tests
                     : new[] { Segment.FromBytes(node.Data) });
             }
 
+            public ContentLayout WithFillerAfterResourceData(long fillerCount)
+            {
+                return BuildLayout(node => node.Path.EndsWith(".resS", StringComparison.Ordinal)
+                    ? new[] { Segment.FromBytes(node.Data), Segment.Filler(fillerCount) }
+                    : new[] { Segment.FromBytes(node.Data) });
+            }
+
             public ContentLayout WithZerosBeforeResourceData(long zeroCount, out int movedStreams)
             {
                 var serializedNode = Nodes.Single(n => (n.Flags & 4u) != 0);
@@ -813,18 +860,32 @@ namespace AssetStudio.Tests
 
         private sealed class Segment
         {
-            private Segment(byte[]? data, long length)
+            private static readonly byte[] FillerPattern = CreateFillerPattern();
+
+            private Segment(byte[]? data, long length, byte[]? repeated = null)
             {
                 Data = data;
                 Length = length;
+                Repeated = repeated;
             }
 
             public byte[]? Data { get; }
             public long Length { get; }
+            public byte[]? Repeated { get; }
+            public bool IsZeros => Data == null && Repeated == null;
 
             public static Segment FromBytes(byte[] data) => new(data, data.Length);
 
             public static Segment Zeros(long count) => new(null, count);
+
+            public static Segment Filler(long count) => new(null, count, FillerPattern);
+
+            private static byte[] CreateFillerPattern()
+            {
+                var pattern = new byte[16 * 1024];
+                new Random(11).NextBytes(pattern);
+                return pattern;
+            }
         }
 
         private sealed class ContentLayout
@@ -853,7 +914,7 @@ namespace AssetStudio.Tests
             {
                 for (int i = 0; i < Segments.Count; i++)
                 {
-                    if (Segments[i].Data == null && starts[i] <= start && start + length <= starts[i] + Segments[i].Length)
+                    if (Segments[i].IsZeros && starts[i] <= start && start + length <= starts[i] + Segments[i].Length)
                     {
                         return true;
                     }
@@ -871,11 +932,21 @@ namespace AssetStudio.Tests
                     long segmentEnd = segmentStart + Segments[i].Length;
                     long from = Math.Max(start, segmentStart);
                     long to = Math.Min(end, segmentEnd);
-                    if (from >= to || Segments[i].Data is not { } data)
+                    if (from >= to)
                     {
                         continue;
                     }
-                    Buffer.BlockCopy(data, (int)(from - segmentStart), result, (int)(from - start), (int)(to - from));
+                    if (Segments[i].Data is { } data)
+                    {
+                        Buffer.BlockCopy(data, (int)(from - segmentStart), result, (int)(from - start), (int)(to - from));
+                    }
+                    else if (Segments[i].Repeated is { } repeated)
+                    {
+                        for (long position = from; position < to; position++)
+                        {
+                            result[position - start] = repeated[(position - segmentStart) % repeated.Length];
+                        }
+                    }
                 }
                 return result;
             }
@@ -887,6 +958,13 @@ namespace AssetStudio.Tests
                     if (segment.Data != null)
                     {
                         output.Write(segment.Data);
+                    }
+                    else if (segment.Repeated is { } repeated)
+                    {
+                        for (long written = 0; written < segment.Length; written += repeated.Length)
+                        {
+                            output.Write(repeated, 0, (int)Math.Min(repeated.Length, segment.Length - written));
+                        }
                     }
                     else
                     {
