@@ -1325,7 +1325,8 @@ namespace AssetStudio.Indexing
                 dbPath + "-wal",
                 dbPath + "-shm",
                 dbPath + "-journal",
-                MmapProjectIndexSidecar.GetSidecarPath(dbPath)
+                MmapProjectIndexSidecar.GetSidecarPath(dbPath),
+                UnreadableFilesSidecar.GetPath(dbPath)
             };
 
             string? quarantineDir = null;

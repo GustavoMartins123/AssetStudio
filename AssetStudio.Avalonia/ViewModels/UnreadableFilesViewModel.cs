@@ -38,6 +38,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly RelayCommand _closeCommand;
         private string? _rootFolder;
         private IReadOnlyList<UnreadableFileEntry> _entries = Array.Empty<UnreadableFileEntry>();
+        private IReadOnlyList<AssetDiagnostic> _publishedFailures = Array.Empty<AssetDiagnostic>();
 
         public UnreadableFilesViewModel()
         {
@@ -53,6 +54,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<string, Task>? CopyToClipboardAsync { get; set; }
 
         public IReadOnlyList<UnreadableFileEntry> Entries => _entries;
+
+        public IReadOnlyList<AssetDiagnostic> PublishedFailures => _publishedFailures;
 
         public int FileCount => _entries.Count;
 
@@ -78,6 +81,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 _rootFolder = string.IsNullOrWhiteSpace(rootFolder) ? null : System.IO.Path.GetFullPath(rootFolder);
             }
 
+            _publishedFailures = Array.Empty<AssetDiagnostic>();
             SetEntries(Array.Empty<UnreadableFileEntry>());
         }
 
@@ -110,6 +114,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 .Select(d => new UnreadableFileEntry(d.FilePath!, DisplayPathFor(d.FilePath!, rootFolder), ReasonFor(d.Code), d.Message))
                 .OrderBy(static e => e.DisplayPath, PathComparer)
                 .ToArray();
+            _publishedFailures = failures;
             SetEntries(entries);
         }
 

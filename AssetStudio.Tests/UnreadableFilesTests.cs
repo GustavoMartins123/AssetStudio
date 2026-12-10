@@ -3,7 +3,9 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Indexing;
 using Xunit;
 
 namespace AssetStudio.Tests
@@ -146,6 +148,90 @@ namespace AssetStudio.Tests
             list.Publish();
             Assert.Equal("1 file could not be read", list.StatusText);
             Assert.Equal("Unsupported format or version", Assert.Single(list.Entries).Reason);
+        }
+
+        [Fact]
+        public void SavedUnreadableFiles_ComeBackOnReopen_OnlyWhileTheFileIsUnchangedAndNotReadAgain()
+        {
+            var game = Path.Combine(_workDirectory, "saved");
+            Directory.CreateDirectory(game);
+            var bundle = Path.Combine(game, "a.bundle");
+            var apk = Path.Combine(game, "b.apk");
+            File.WriteAllBytes(bundle, new byte[300]);
+            File.WriteAllBytes(apk, new byte[500]);
+            var dbPath = Path.Combine(_workDirectory, "cache", "project.db");
+            Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+
+            var failures = new[]
+            {
+                new AssetDiagnostic(AssetDiagnosticCode.ReadTruncated, AssetOperationStage.Read, AssetDiagnosticSeverity.Error, "cut", FilePath: bundle),
+                new AssetDiagnostic(AssetDiagnosticCode.DecompressCorrupt, AssetOperationStage.Decompression, AssetDiagnosticSeverity.Error, "broken entry", FilePath: Path.Combine(apk, "assets", "x.bundle")),
+                new AssetDiagnostic(AssetDiagnosticCode.ReadFailed, AssetOperationStage.Read, AssetDiagnosticSeverity.Error, "gone", FilePath: Path.Combine(game, "not-scanned.bundle"))
+            };
+
+            var scan = ProjectScanner.ScanFolder(game);
+            var records = UnreadableFilesHistory.ToRecords(failures, scan);
+            Assert.Equal(new[] { bundle, apk }, records.Select(static r => r.SourcePath));
+            UnreadableFilesSidecar.Save(dbPath, records);
+            Assert.True(File.Exists(UnreadableFilesSidecar.GetPath(dbPath)));
+            Assert.Equal(records, UnreadableFilesSidecar.Load(dbPath));
+
+            static string[] Describe(System.Collections.Generic.IEnumerable<AssetDiagnostic> diagnostics) => diagnostics
+                .Select(static d => $"{d.FilePath}|{d.Code}|{d.Message}")
+                .ToArray();
+
+            Assert.Equal(
+                Describe(failures.Take(2)),
+                Describe(UnreadableFilesHistory.StillUnreadable(UnreadableFilesSidecar.Load(dbPath), scan, filesReadAgain: null)));
+            Assert.Equal(
+                Describe(failures.Take(1)),
+                Describe(UnreadableFilesHistory.StillUnreadable(UnreadableFilesSidecar.Load(dbPath), scan, filesReadAgain: new[] { apk })));
+
+            File.WriteAllBytes(bundle, new byte[301]);
+            var changed = ProjectScanner.ScanFolder(game);
+            Assert.Equal(
+                Describe(failures.Skip(1).Take(1)),
+                Describe(UnreadableFilesHistory.StillUnreadable(UnreadableFilesSidecar.Load(dbPath), changed, filesReadAgain: null)));
+
+            File.Delete(apk);
+            var deleted = ProjectScanner.ScanFolder(game);
+            Assert.Empty(UnreadableFilesHistory.StillUnreadable(UnreadableFilesSidecar.Load(dbPath), deleted, filesReadAgain: null));
+
+            MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
+            Assert.False(File.Exists(UnreadableFilesSidecar.GetPath(dbPath)));
+            Assert.Empty(UnreadableFilesSidecar.Load(dbPath));
+
+            UnreadableFilesSidecar.Save(dbPath, records);
+            UnreadableFilesSidecar.Save(dbPath, Array.Empty<UnreadableFileRecord>());
+            Assert.False(File.Exists(UnreadableFilesSidecar.GetPath(dbPath)));
+
+            File.WriteAllText(UnreadableFilesSidecar.GetPath(dbPath), "{ not json");
+            Assert.Empty(UnreadableFilesSidecar.Load(dbPath));
+        }
+
+        [Fact]
+        public void ClearingTheProjectCache_AlsoRemovesTheSavedUnreadableFiles()
+        {
+            var game = Path.Combine(_workDirectory, "cleared");
+            Directory.CreateDirectory(game);
+            File.WriteAllBytes(Path.Combine(game, "a.bundle"), new byte[64]);
+            var indexDir = Path.Combine(_workDirectory, "index");
+            Directory.CreateDirectory(indexDir);
+
+            using var cache = new SQLiteProjectIndexCache(indexDir);
+            var dbPath = cache.GetDbPath(game);
+            Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+            var scan = ProjectScanner.ScanFolder(game);
+            UnreadableFilesSidecar.Save(dbPath, UnreadableFilesHistory.ToRecords(
+                new[] { new AssetDiagnostic(AssetDiagnosticCode.ReadTruncated, AssetOperationStage.Read, AssetDiagnosticSeverity.Error, "cut", FilePath: Path.Combine(game, "a.bundle")) },
+                scan));
+            Assert.True(File.Exists(UnreadableFilesSidecar.GetPath(dbPath)));
+
+            var observability = new CacheObservabilityService(indexDir, Path.Combine(_workDirectory, "preview"), Path.Combine(_workDirectory, "decompressed"));
+            var before = observability.InspectDiskUsageAndHealth(cache);
+            observability.SafeClearProjectCache(cache, game);
+            Assert.False(File.Exists(UnreadableFilesSidecar.GetPath(dbPath)));
+            Assert.Equal(1, before.MmapSidecarUsage.FileCount);
         }
     }
 }

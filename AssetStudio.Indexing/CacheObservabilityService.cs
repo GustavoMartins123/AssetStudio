@@ -468,7 +468,8 @@ namespace AssetStudio.Indexing
                             continue;
                         }
 
-                        if (fileName.EndsWith(".idx", StringComparison.OrdinalIgnoreCase))
+                        if (fileName.EndsWith(".idx", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".unreadable.json", StringComparison.OrdinalIgnoreCase))
                         {
                             sidecarFileCount++;
                             sidecarTotalBytes += fileLen;
@@ -1169,6 +1170,7 @@ namespace AssetStudio.Indexing
                 dbPath + "-journal",
                 idxPath,
                 MmapProjectIndexSidecar.GetTempSidecarPath(idxPath),
+                UnreadableFilesSidecar.GetPath(dbPath),
                 Path.Combine(effectiveIndexRoot, "PreviewPayloads", folderKey)
             };
 

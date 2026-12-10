@@ -1174,6 +1174,7 @@ public partial class MainWindow : Window
 
                             ViewModel.LoadingProgress = ComputeEffectiveLoadingProgress(100);
                             StatusStripUpdate($"Loaded from cache. Showing {VisibleAssetCount:N0} assets.{FormatPartialCoverageSuffix()}");
+                            RestoreUnreadableFilesFromCache(folderPath, scanResultSnapshot);
 
                             if (currentScanResult == null
                                 || !string.Equals(_sqliteCache.GetFolderSignature(currentScanResult), signature, StringComparison.Ordinal))
@@ -1382,6 +1383,7 @@ public partial class MainWindow : Window
                                 return;
                             }
 
+                            FinishUnreadableFilesAfterIndexing(new[] { folderPath }, Array.Empty<string>(), incScanSnapshot, wasCancelled: false);
                             ViewModel.LoadingProgress = ComputeEffectiveLoadingProgress(100);
                             StatusStripUpdate($"Updated index incrementally. Showing {VisibleAssetCount:N0} assets.{FormatPartialCoverageSuffix()}");
 
@@ -1599,7 +1601,7 @@ public partial class MainWindow : Window
                     try
                     {
                         ViewModel.IsIndexingActive = false;
-                        ViewModel.UnreadableFiles.Publish();
+                        FinishUnreadableFilesAfterIndexing(paths, files, currentScanResult, wasCancelled);
                         var rawFinalPercent = originalTotal == 0 ? 100.0 : (double)finalLoadedCount / originalTotal * 100.0;
                         var effectiveFinalPercent = ComputeEffectiveLoadingProgress(wasCancelled ? rawFinalPercent : 100.0);
                         ViewModel.LoadingProgress = effectiveFinalPercent;

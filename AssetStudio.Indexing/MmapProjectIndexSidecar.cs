@@ -797,6 +797,7 @@ namespace AssetStudio.Indexing
             CleanupOrphanedTempSidecars(idxPath);
             TryDeleteFileQuietly(dbPath + ".idx");
             CleanupOrphanedTempSidecars(dbPath + ".idx");
+            UnreadableFilesSidecar.Delete(dbPath);
         }
 
         public static void CleanupOrphanedTempSidecars(string idxPath)
