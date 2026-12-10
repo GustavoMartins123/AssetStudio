@@ -1332,11 +1332,11 @@ namespace AssetStudio
                                 throw new IOException($"Unsupported compression type {compressionType}");
                             }
 
-                            ValidateZstdBlockBounds(blocksInfoBytes, compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize, readerLimits.MaxBlockDecompressedBytes);
-                            uncompressedInfoBuffer = RentScratchBuffer((int)uncompressedSize, MemoryBudgetCategory.Decompression, allowBlocking: false);
-                            var uncompressedBytes = uncompressedInfoBuffer != null ? uncompressedInfoBuffer.Array : Array.Empty<byte>();
-                            DecompressZstdExact(null, blocksInfoBytes, compressedBlocksInfoSize, uncompressedBytes, (int)uncompressedSize);
-                            blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes, 0, (int)uncompressedSize, writable: false);
+                            ValidateZstdFrameContentSize(blocksInfoBytes, compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
+                            var decodedInfo = new MemoryStream((int)Math.Min(uncompressedSize, Math.Max(compressedBlocksInfoSize * 8L, 64L * 1024)));
+                            DecompressZstdInto(blocksInfoBytes, compressedBlocksInfoSize, decodedInfo, uncompressedSize);
+                            decodedInfo.Position = 0;
+                            blocksInfoUncompresseddStream = decodedInfo;
                             break;
                         }
                 }
@@ -1991,8 +1991,6 @@ namespace AssetStudio
             }
         }
 
-        private const uint MaxSingleZstdBlockBytes = 256u * 1024u * 1024u;
-
         internal static void ValidateLz4BlockBounds(uint compressedSize, uint uncompressedSize)
         {
             if (compressedSize > int.MaxValue || uncompressedSize > int.MaxValue)
@@ -2011,18 +2009,8 @@ namespace AssetStudio
             }
         }
 
-        private static void ValidateZstdBlockBounds(byte[] compressedBuffer, int compressedSize, uint uncompressedSize, long maxBlockBytes = MaxSingleZstdBlockBytes)
+        private static void ValidateZstdFrameContentSize(byte[] compressedBuffer, int compressedSize, uint uncompressedSize)
         {
-            long effectiveMax = Math.Min(maxBlockBytes, int.MaxValue);
-            if (uncompressedSize > effectiveMax
-                || (uncompressedSize > 16u * 1024u * 1024u && (long)uncompressedSize > (long)compressedSize * 1024L))
-            {
-                throw AssetLimitViolation.Create(
-                    AssetDiagnosticCode.DecompressLimitExceeded,
-                    AssetOperationStage.Decompression,
-                    $"Zstd block uncompressed size {uncompressedSize} exceeds safety limit ({effectiveMax} bytes) for {compressedSize} compressed bytes.");
-            }
-
             if (TryReadZstdFrameContentSize(compressedBuffer.AsSpan(0, compressedSize), out ulong frameContentSize)
                 && frameContentSize != uncompressedSize)
             {
@@ -2533,7 +2521,6 @@ namespace AssetStudio
             long dataStart = reader.Position;
             byte[]? compressedBuffer = null;
             byte[]? uncompressedBuffer = null;
-            ZstdSharp.Decompressor? zstdDecompressor = null;
             MemoryLease? decompressionLease = null;
             if (memoryBudget != null && m_BlocksInfo.Length > 0)
             {
@@ -2624,9 +2611,7 @@ namespace AssetStudio
                         default:
                             {
                                 // Custom engine builds may store Zstandard frames under a compression id Unity does not define.
-                                if (blockInfo.compressedSize < 4
-                                    || blockInfo.compressedSize > int.MaxValue
-                                    || blockInfo.uncompressedSize > int.MaxValue)
+                                if (blockInfo.compressedSize < 4 || blockInfo.compressedSize > int.MaxValue)
                                 {
                                     throw new IOException($"Unsupported compression type {compressionType}");
                                 }
@@ -2653,23 +2638,8 @@ namespace AssetStudio
                                     throw new IOException($"Unsupported compression type {compressionType}");
                                 }
 
-                                ValidateZstdBlockBounds(compressedBuffer, compressedSize, blockInfo.uncompressedSize, readerLimits.MaxBlockDecompressedBytes);
-
-                                var uncompressedSize = (int)blockInfo.uncompressedSize;
-                                if (uncompressedBuffer == null || uncompressedBuffer.Length < uncompressedSize)
-                                {
-                                    if (uncompressedBuffer != null)
-                                    {
-                                        var oldBuffer = uncompressedBuffer;
-                                        uncompressedBuffer = null;
-                                        BigArrayPool<byte>.Shared.Return(oldBuffer);
-                                    }
-                                    uncompressedBuffer = BigArrayPool<byte>.Shared.Rent(uncompressedSize);
-                                }
-
-                                zstdDecompressor ??= new ZstdSharp.Decompressor();
-                                DecompressZstdExact(zstdDecompressor, compressedBuffer, compressedSize, uncompressedBuffer, uncompressedSize);
-                                blocksStream.Write(uncompressedBuffer, 0, uncompressedSize);
+                                ValidateZstdFrameContentSize(compressedBuffer, compressedSize, blockInfo.uncompressedSize);
+                                DecompressZstdInto(compressedBuffer, compressedSize, blocksStream, blockInfo.uncompressedSize);
                                 break;
                             }
                     }
@@ -2678,7 +2648,6 @@ namespace AssetStudio
             finally
             {
                 decompressionLease?.Dispose();
-                zstdDecompressor?.Dispose();
                 if (compressedBuffer != null)
                 {
                     BigArrayPool<byte>.Shared.Return(compressedBuffer);
@@ -2885,6 +2854,40 @@ namespace AssetStudio
             if (written != destinationLength)
             {
                 throw new IOException($"Zstd decompression error, write {written} bytes but expected {destinationLength} bytes");
+            }
+        }
+
+        private static void DecompressZstdInto(byte[] source, int sourceLength, Stream destination, long expectedLength)
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
+            long written = 0;
+            try
+            {
+                using var input = new MemoryStream(source, 0, sourceLength, writable: false);
+                using var decompressor = new ZstdSharp.DecompressionStream(input);
+                int read;
+                while ((read = decompressor.Read(buffer, 0, (int)Math.Min(buffer.Length, expectedLength - written + 1))) > 0)
+                {
+                    written += read;
+                    if (written > expectedLength)
+                    {
+                        throw new IOException($"Zstd decompression error, the block holds more than the expected {expectedLength} bytes");
+                    }
+                    destination.Write(buffer, 0, read);
+                }
+            }
+            catch (Exception ex) when (ex is ZstdSharp.ZstdException or EndOfStreamException)
+            {
+                throw new IOException($"Zstd decompression error: {ex.Message}", ex);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            if (written != expectedLength)
+            {
+                throw new IOException($"Zstd decompression error, write {written} bytes but expected {expectedLength} bytes");
             }
         }
 

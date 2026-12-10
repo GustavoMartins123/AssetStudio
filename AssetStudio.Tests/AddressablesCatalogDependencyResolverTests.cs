@@ -443,7 +443,8 @@ namespace AssetStudio.Tests
             string[] internalIds,
             string[] prefixes,
             int[][] buckets,
-            (int internalIdIdx, int providerIdx, int depBucketIdx, string? bundleName)[] entries)
+            (int internalIdIdx, int providerIdx, int depBucketIdx, string? bundleName)[] entries,
+            string[]? providerIds = null)
         {
             using var bucketMs = new MemoryStream();
             using (var bbw = new BinaryWriter(bucketMs, Encoding.UTF8, leaveOpen: true))
@@ -504,7 +505,7 @@ namespace AssetStudio.Tests
             var root = new
             {
                 m_LocatorId = "AddressablesMainContentCatalog",
-                m_ProviderIds = new[]
+                m_ProviderIds = providerIds ?? new[]
                 {
                     "UnityEngine.ResourceManagement.ResourceProviders.AssetBundleProvider",
                     "UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider"
@@ -775,6 +776,68 @@ namespace AssetStudio.Tests
                     .Select(h => h.Bundle)
                     .OrderBy(b => b, StringComparer.Ordinal);
                 Assert.Equal(new[] { "beside_locked.bundle", "embed_locked.bundle", "platform_locked.bundle" }, lockedBundles);
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void CatalogAnalysis_FindsEncryptedLocalBundlesListedAfterManyPlainOnes()
+        {
+            var tempRoot = CreateTempDirectory("catalog_late_encryption");
+            try
+            {
+                var platformDir = Path.Combine(tempRoot, "aa", "StandaloneWindows64");
+                Directory.CreateDirectory(platformDir);
+                var encrypted = Encoding.ASCII.GetBytes("Encryption").Concat(new byte[54]).ToArray();
+                var names = Enumerable.Range(0, 40).Select(i => $"content_{i:D2}.bundle").ToArray();
+                for (int i = 0; i < names.Length; i++)
+                {
+                    File.WriteAllBytes(Path.Combine(platformDir, names[i]), i < 37 ? BuildMinimalUnityFsBundle($"CAB-{i:D32}") : encrypted);
+                }
+                var catalogPath = Path.Combine(tempRoot, "aa", "catalog.json");
+                File.WriteAllText(catalogPath, BuildAddressablesV1CatalogJson(
+                    internalIds: names.Select(n => "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/StandaloneWindows64/" + n).ToArray(),
+                    prefixes: Array.Empty<string>(),
+                    buckets: Array.Empty<int[]>(),
+                    entries: names.Select((_, i) => (i, 0, -1, (string?)i.ToString("x32", System.Globalization.CultureInfo.InvariantCulture))).ToArray()), Encoding.UTF8);
+
+                var (_, hints) = new AssetStudio.Analysis.AddressablesCatalogAnalyzer().AnalyzeCatalogs(tempRoot, new[] { catalogPath }, new List<string>());
+
+                var lockedBundles = hints.Hints
+                    .Where(h => h.Reason.Contains("'Encryption' magic", StringComparison.Ordinal))
+                    .Select(h => h.Bundle)
+                    .OrderBy(b => b, StringComparer.Ordinal);
+                Assert.Equal(new[] { "content_37.bundle", "content_38.bundle", "content_39.bundle" }, lockedBundles);
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void CatalogAnalysis_ReportsACustomProviderThatAppearsAfterManyBundlesOfAnotherOne()
+        {
+            var tempRoot = CreateTempDirectory("catalog_late_provider");
+            try
+            {
+                const string decoyProvider = "Game.Content.StreamingBundleProvider";
+                const string lockedProvider = "Game.Security.LockedBundleProvider";
+                var names = Enumerable.Range(0, 80).Select(i => $"content_{i:D2}.bundle").Append("locked.bundle").ToArray();
+                var catalogPath = Path.Combine(tempRoot, "catalog.json");
+                File.WriteAllText(catalogPath, BuildAddressablesV1CatalogJson(
+                    internalIds: names.Select(n => "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/StandaloneWindows64/" + n).ToArray(),
+                    prefixes: Array.Empty<string>(),
+                    buckets: Array.Empty<int[]>(),
+                    entries: names.Select((name, i) => (i, name == "locked.bundle" ? 1 : 0, -1, (string?)i.ToString("x32", System.Globalization.CultureInfo.InvariantCulture))).ToArray(),
+                    providerIds: new[] { decoyProvider, lockedProvider }), Encoding.UTF8);
+
+                var (_, hints) = new AssetStudio.Analysis.AddressablesCatalogAnalyzer().AnalyzeCatalogs(tempRoot, new[] { catalogPath }, new List<string>());
+
+                Assert.Contains(hints.Hints, h => h.Provider == lockedProvider && h.Bundle == "locked.bundle");
             }
             finally
             {

@@ -51,6 +51,23 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void ZstdBundleStoredAsOneHighlyCompressedBlock_LoadsLikeTheOriginalWithoutHoldingTheBlockInMemory()
+        {
+            var source = SourceContent.Read(SourceBundle);
+            var layout = source.WithZerosAfterResourceData(1_000_000_000 - source.TotalSize);
+            var path = WriteBundle("zstd.bundle", source, layout, BlockEncoding.SingleZstd);
+            Assert.True(new FileInfo(path).Length * 1024 < layout.TotalSize);
+            var expected = LoadedSnapshot.Load(SourceBundle);
+
+            long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+            var actual = LoadedSnapshot.Load(path);
+            long allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+
+            AssertSameObjects(expected, actual);
+            Assert.True(allocated < 256L * 1024 * 1024, $"Loading allocated {allocated:N0} bytes.");
+        }
+
+        [Fact]
         public void LzmaBundleDeclaringADictionaryFarLargerThanItsData_LoadsLikeTheOriginalWithoutReservingIt()
         {
             var original = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lzma/fixture");
@@ -543,6 +560,18 @@ namespace AssetStudio.Tests
                     payloadWriters = new() { s => s.Write(payload) };
                     break;
                 }
+                case BlockEncoding.SingleZstd:
+                {
+                    var encoded = new MemoryStream();
+                    using (var zstd = new ZstdSharp.CompressionStream(encoded, 3, leaveOpen: true))
+                    {
+                        layout.CopyTo(zstd);
+                    }
+                    var payload = encoded.ToArray();
+                    blocks = new() { (checked((uint)layout.TotalSize), (uint)payload.Length, 0x45) };
+                    payloadWriters = new() { s => s.Write(payload) };
+                    break;
+                }
                 case BlockEncoding.SingleUncompressed:
                     blocks = new() { (checked((uint)layout.TotalSize), checked((uint)layout.TotalSize), 0x40) };
                     payloadWriters = new() { s => layout.CopyTo(s) };
@@ -665,6 +694,7 @@ namespace AssetStudio.Tests
         {
             SingleLzma,
             SingleUncompressed,
+            SingleZstd,
             Lz4Chunks
         }
 
@@ -966,12 +996,20 @@ namespace AssetStudio.Tests
                             output.Write(repeated, 0, (int)Math.Min(repeated.Length, segment.Length - written));
                         }
                     }
-                    else
+                    else if (output.CanSeek)
                     {
                         output.Seek(segment.Length, SeekOrigin.Current);
                     }
+                    else
+                    {
+                        var zeros = new byte[1024 * 1024];
+                        for (long written = 0; written < segment.Length; written += zeros.Length)
+                        {
+                            output.Write(zeros, 0, (int)Math.Min(zeros.Length, segment.Length - written));
+                        }
+                    }
                 }
-                if (output.Length < output.Position)
+                if (output.CanSeek && output.Length < output.Position)
                 {
                     output.SetLength(output.Position);
                 }

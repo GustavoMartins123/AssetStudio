@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace AssetStudio.Analysis;
 
@@ -13,7 +14,7 @@ public sealed class AddressablesCatalogAnalyzer
 {
     private const uint BinaryCatalogMagic = 0x0DE38942u;
     private const int MaxBundleDecryptionHintsPerCatalog = 50;
-    private const int MaxLocalBundleMagicProbes = 8;
+    private const int MaxEncryptedBundleExamplesPerCatalog = 8;
 
     private static readonly byte[] EncryptionMagicBytes = Encoding.ASCII.GetBytes("Encryption");
 
@@ -208,9 +209,12 @@ public sealed class AddressablesCatalogAnalyzer
             // Build bundle entries
             var seenBundlesInCatalog = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var catalogBundleHintsEmitted = 0;
-            var localMagicProbes = 0;
+            var bundleHintKinds = new HashSet<string>(StringComparer.Ordinal);
+            var encryptedBundleExamples = 0;
+            var encryptedBundleProviders = new HashSet<string>(StringComparer.Ordinal);
             var catalogDir = Path.GetDirectoryName(catalogPath) ?? string.Empty;
             var localBundleFolders = new Lazy<LocalBundleFolders?>(() => LocalBundleFolders.Scan(catalogDir));
+            var encryptedLocalBundles = FindEncryptedLocalBundles(internalIds, prefixes, metadataByInternalIdIndex, localBundleFolders, cancellationToken);
 
             for (var i = 0; i < internalIds.Count; i++)
             {
@@ -249,7 +253,8 @@ public sealed class AddressablesCatalogAnalyzer
 
                 // Emit bundle-level decryption hint if using non-standard provider or custom options
                 if ((nonStandardProvider || (meta?.HasCustomOptions == true))
-                    && catalogBundleHintsEmitted < MaxBundleDecryptionHintsPerCatalog)
+                    && (bundleHintKinds.Add(nonStandardProvider ? "provider:" + providerId : "options:" + meta?.ExtraClassName)
+                        || catalogBundleHintsEmitted < MaxBundleDecryptionHintsPerCatalog))
                 {
                     catalogBundleHintsEmitted++;
                     var reason = nonStandardProvider
@@ -269,25 +274,24 @@ public sealed class AddressablesCatalogAnalyzer
                     });
                 }
 
-                // Lightweight 10-byte magic check on a few local bundles for AssetStudio's "Encryption" header
-                if (!isRemote && localMagicProbes < MaxLocalBundleMagicProbes && !string.IsNullOrEmpty(bundleFileName))
+                if (!isRemote && encryptedLocalBundles.Count > 0 && !string.IsNullOrEmpty(bundleFileName))
                 {
                     var localBundlePath = TryResolveLocalBundlePath(localBundleFolders.Value, expandedId, bundleFileName);
-                    if (localBundlePath != null)
+                    var magicProvider = !string.IsNullOrEmpty(providerId) ? providerId : "DecryptionHelper.EncryptionMagic";
+                    if (localBundlePath != null
+                        && encryptedLocalBundles.Contains(localBundlePath)
+                        && (encryptedBundleProviders.Add(magicProvider) || encryptedBundleExamples < MaxEncryptedBundleExamplesPerCatalog))
                     {
-                        localMagicProbes++;
-                        if (StartsWithEncryptionMagic(localBundlePath))
+                        encryptedBundleExamples++;
+                        AddHint(hints, seenHints, new DecryptionHintEntry
                         {
-                            AddHint(hints, seenHints, new DecryptionHintEntry
-                            {
-                                Provider = !string.IsNullOrEmpty(providerId) ? providerId : "DecryptionHelper.EncryptionMagic",
-                                CatalogPath = catalogPath,
-                                Bundle = bundleFileName,
-                                Reason = "Local bundle starts with 'Encryption' magic header compatible with DecryptionHelper token derivation.",
-                                Confidence = 0.98,
-                                MetadataSummary = BuildBundleMetadataSummary(entry)
-                            });
-                        }
+                            Provider = magicProvider,
+                            CatalogPath = catalogPath,
+                            Bundle = bundleFileName,
+                            Reason = "Local bundle starts with 'Encryption' magic header compatible with DecryptionHelper token derivation.",
+                            Confidence = 0.98,
+                            MetadataSummary = BuildBundleMetadataSummary(entry)
+                        });
                     }
                 }
             }
@@ -917,6 +921,57 @@ public sealed class AddressablesCatalogAnalyzer
         var clean = queryIdx >= 0 ? internalId.Substring(0, queryIdx) : internalId;
         var lastSlash = Math.Max(clean.LastIndexOf('/'), clean.LastIndexOf('\\'));
         return lastSlash >= 0 ? clean.Substring(lastSlash + 1) : clean;
+    }
+
+    private static HashSet<string> FindEncryptedLocalBundles(
+        List<string> internalIds,
+        List<string> prefixes,
+        Dictionary<int, EntryExtraMetadata> metadataByInternalIdIndex,
+        Lazy<LocalBundleFolders?> localBundleFolders,
+        CancellationToken cancellationToken)
+    {
+        var localPaths = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < internalIds.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var expandedId = ExpandInternalId(internalIds[i], prefixes);
+            metadataByInternalIdIndex.TryGetValue(i, out var meta);
+            var isBundleCandidate = IsBundlePath(expandedId)
+                || (meta != null && (IsBundleProvider(meta.ProviderId) || !string.IsNullOrEmpty(meta.BundleName)));
+            if (!isBundleCandidate || IsRemoteUrl(expandedId))
+            {
+                continue;
+            }
+
+            var bundleFileName = ExtractBundleFileName(expandedId);
+            if (string.IsNullOrEmpty(bundleFileName))
+            {
+                continue;
+            }
+
+            var localBundlePath = TryResolveLocalBundlePath(localBundleFolders.Value, expandedId, bundleFileName);
+            if (localBundlePath != null)
+            {
+                localPaths.Add(localBundlePath);
+            }
+        }
+
+        var encrypted = new HashSet<string>(StringComparer.Ordinal);
+        var gate = new object();
+        Parallel.ForEach(
+            localPaths,
+            new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
+            path =>
+            {
+                if (StartsWithEncryptionMagic(path))
+                {
+                    lock (gate)
+                    {
+                        encrypted.Add(path);
+                    }
+                }
+            });
+        return encrypted;
     }
 
     private static string? TryResolveLocalBundlePath(LocalBundleFolders? localBundleFolders, string expandedId, string bundleFileName)

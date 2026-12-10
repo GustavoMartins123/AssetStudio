@@ -239,7 +239,7 @@ namespace AssetStudio.Tests
             using (var ms = new MemoryStream(sub2gZstdBundle))
             using (var reader = new FileReader("malicious_zstd_sub2g.bundle", ms))
             {
-                Assert.Throws<InvalidDataException>(() => new BundleFile(reader));
+                Assert.Throws<IOException>(() => new BundleFile(reader));
             }
             allocAfter = GC.GetTotalAllocatedBytes(precise: true);
             Assert.True(allocAfter - allocBefore < 16L * 1024 * 1024, $"Unexpectedly high allocation: {allocAfter - allocBefore} bytes");
