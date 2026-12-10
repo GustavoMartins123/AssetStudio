@@ -486,7 +486,8 @@ namespace AssetStudio.Tests
                 "ProjectEditorWindow.axaml",
                 "ProjectManagerWindow.axaml",
                 "MessageBoxWindow.axaml",
-                "SceneExportDialog.axaml"
+                "SceneExportDialog.axaml",
+                "UnexpectedErrorWindow.axaml"
             };
 
             foreach (var fileName in windowAxamlFiles)

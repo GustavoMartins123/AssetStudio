@@ -53,7 +53,7 @@ class Program
         };
     }
 
-    internal static void WriteCrashLog(string title, Exception? exception)
+    internal static string? WriteCrashLog(string title, Exception? exception)
     {
         var sb = new StringBuilder();
         sb.AppendLine("AssetStudio Avalonia crash report");
@@ -65,8 +65,9 @@ class Program
 
         try
         {
-            File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "crash.log"), content);
-            return;
+            var path = Path.Combine(AppContext.BaseDirectory, "crash.log");
+            File.AppendAllText(path, content);
+            return path;
         }
         catch
         {
@@ -78,11 +79,15 @@ class Program
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "AssetStudio");
             Directory.CreateDirectory(fallbackDir);
-            File.AppendAllText(Path.Combine(fallbackDir, "crash.log"), content);
+            var path = Path.Combine(fallbackDir, "crash.log");
+            File.AppendAllText(path, content);
+            return path;
         }
         catch
         {
         }
+
+        return null;
     }
 
     // Avalonia configuration, don't remove; also used by visual designer.

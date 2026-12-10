@@ -1,0 +1,126 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using System.Windows.Input;
+using AssetStudio.Avalonia.Services;
+
+namespace AssetStudio.Avalonia.ViewModels
+{
+    public sealed class UnexpectedErrorViewModel : ViewModelBase
+    {
+        public const int MaxListedErrors = 20;
+
+        private readonly UnexpectedErrorEnvironment _environment;
+        private readonly IReadOnlyList<string> _personalNames;
+        private readonly List<UnexpectedErrorEntry> _entries = new();
+        private readonly RelayCommand _openLogCommand;
+        private readonly AsyncRelayCommand _copyReportCommand;
+        private readonly RelayCommand _closeCommand;
+        private int _errorCount;
+        private int _omittedCount;
+        private bool _removePersonalPaths = true;
+        private string _reportText = string.Empty;
+        private string? _logPath;
+
+        public UnexpectedErrorViewModel(UnexpectedErrorEnvironment environment, IReadOnlyList<string>? personalNames)
+        {
+            ArgumentNullException.ThrowIfNull(environment);
+            _environment = environment;
+            _personalNames = personalNames ?? Array.Empty<string>();
+            _openLogCommand = new RelayCommand(OpenLog, () => HasLogPath);
+            _copyReportCommand = new AsyncRelayCommand(CopyReportAsync);
+            _closeCommand = new RelayCommand(() => RequestClose?.Invoke());
+            RebuildReport();
+        }
+
+        public event Action? RequestClose;
+
+        public Func<string, Task>? CopyToClipboardAsync { get; set; }
+
+        public Action<string>? OpenFile { get; set; }
+
+        public string Title => _errorCount > 1 ? $"Unexpected errors ({_errorCount})" : "Unexpected error";
+
+        public string Summary => HasLogPath
+            ? "AssetStudio ran into an unexpected error and kept running, but the last action may not have finished. The details were saved to the crash log."
+            : "AssetStudio ran into an unexpected error and kept running, but the last action may not have finished. The crash log could not be written.";
+
+        public int ErrorCount => _errorCount;
+
+        public bool RemovePersonalPaths
+        {
+            get => _removePersonalPaths;
+            set
+            {
+                if (SetProperty(ref _removePersonalPaths, value))
+                {
+                    RebuildReport();
+                }
+            }
+        }
+
+        public string ReportText
+        {
+            get => _reportText;
+            private set => SetProperty(ref _reportText, value);
+        }
+
+        public string? LogPath => _logPath;
+
+        public bool HasLogPath => !string.IsNullOrEmpty(_logPath);
+
+        public ICommand OpenLogCommand => _openLogCommand;
+
+        public ICommand CopyReportCommand => _copyReportCommand;
+
+        public ICommand CloseCommand => _closeCommand;
+
+        public void AddError(UnexpectedErrorEntry entry, string? logPath)
+        {
+            ArgumentNullException.ThrowIfNull(entry);
+
+            _errorCount++;
+            if (_entries.Count < MaxListedErrors)
+            {
+                _entries.Add(entry);
+            }
+            else
+            {
+                _omittedCount++;
+            }
+
+            if (!string.IsNullOrEmpty(logPath) && !string.Equals(_logPath, logPath, StringComparison.Ordinal))
+            {
+                _logPath = logPath;
+                OnPropertyChanged(nameof(LogPath));
+                OnPropertyChanged(nameof(HasLogPath));
+                OnPropertyChanged(nameof(Summary));
+                _openLogCommand.NotifyCanExecuteChanged();
+            }
+
+            OnPropertyChanged(nameof(ErrorCount));
+            OnPropertyChanged(nameof(Title));
+            RebuildReport();
+        }
+
+        public Task CopyReportAsync()
+        {
+            var copy = CopyToClipboardAsync;
+            return copy == null ? Task.CompletedTask : copy(ReportText);
+        }
+
+        private void OpenLog()
+        {
+            var path = _logPath;
+            if (!string.IsNullOrEmpty(path))
+            {
+                OpenFile?.Invoke(path);
+            }
+        }
+
+        private void RebuildReport()
+        {
+            ReportText = UnexpectedErrorReport.Build(_environment, _entries, _omittedCount, _removePersonalPaths, _personalNames);
+        }
+    }
+}

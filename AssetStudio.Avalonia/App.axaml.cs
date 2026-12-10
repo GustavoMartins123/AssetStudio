@@ -71,8 +71,9 @@ public partial class App : Application
     {
         Dispatcher.UIThread.UnhandledException += (_, e) =>
         {
-            Program.WriteCrashLog("Dispatcher unhandled exception", e.Exception);
+            var logPath = Program.WriteCrashLog("Dispatcher unhandled exception", e.Exception);
             e.Handled = true;
+            UnexpectedErrorDialog.Show("Dispatcher unhandled exception", e.Exception, logPath);
         };
 
         try
