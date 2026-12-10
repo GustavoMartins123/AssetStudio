@@ -58,6 +58,58 @@ internal readonly struct HdrpLightTiles
     internal int Count => _columns * _rows;
     internal Bounds FullScreen => new(0, 0, _columns - 1, _rows - 1);
 
+    internal static void ComputeLightBoundingSphere(
+        int gpuLightType,
+        Vec3 posLH,
+        Vec3 forwardLH,
+        float range,
+        float shapeWidth,
+        float shapeHeight,
+        out Vec3 centerLH,
+        out float radius)
+    {
+        float r = MathF.Max(range, 1e-4f);
+        float w = MathF.Max(shapeWidth, 0f);
+        float h = MathF.Max(shapeHeight, 0f);
+        switch (gpuLightType)
+        {
+            case HdrpRenderPipelineProvider.HdrpLightTypeBoxSpot:
+            {
+                float halfZ = 0.5f * r;
+                float halfX = 0.5f * w;
+                float halfY = 0.5f * h;
+                centerLH = posLH + halfZ * forwardLH;
+                radius = MathF.Sqrt(halfX * halfX + halfY * halfY + halfZ * halfZ);
+                break;
+            }
+            case HdrpRenderPipelineProvider.HdrpLightTypeTube:
+                centerLH = posLH;
+                radius = 0.5f * w + r;
+                break;
+            case HdrpRenderPipelineProvider.HdrpLightTypeRectangle:
+            {
+                float halfX = r + 0.5f * w;
+                float halfY = r + 0.5f * h;
+                float halfZ = 0.5f * r;
+                centerLH = posLH + halfZ * forwardLH;
+                radius = MathF.Sqrt(halfX * halfX + halfY * halfY + halfZ * halfZ);
+                break;
+            }
+            case HdrpRenderPipelineProvider.HdrpLightTypeDisc:
+            {
+                float halfXY = r + 0.5f * w;
+                float halfZ = 0.5f * r;
+                centerLH = posLH + halfZ * forwardLH;
+                radius = MathF.Sqrt(2f * halfXY * halfXY + halfZ * halfZ);
+                break;
+            }
+            default:
+                centerLH = posLH;
+                radius = r;
+                break;
+        }
+    }
+
     internal bool TryProject(Vec3 center, float radius, out Bounds bounds)
     {
         bounds = FullScreen;

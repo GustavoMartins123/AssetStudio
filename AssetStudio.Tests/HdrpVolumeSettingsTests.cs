@@ -53,6 +53,35 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(0.2f, state.Shadows.CascadeShadowBorder1, precision: 5);
         Assert.Equal(0.2f, state.Shadows.CascadeShadowBorder2, precision: 5);
         Assert.Equal(0.2f, state.Shadows.CascadeShadowBorder3, precision: 5);
+        Assert.False(state.Fog.Enabled);
+        Assert.Equal(1, state.Fog.ColorMode);
+        Assert.Equal(5000f, state.Fog.MaxFogDistance);
+        Assert.Equal(400f, state.Fog.MeanFreePath);
+        Assert.Equal(0f, state.Bloom.Threshold);
+        Assert.Equal(0f, state.Bloom.Intensity);
+        Assert.Equal(0.7f, state.Bloom.Scatter, precision: 5);
+        Assert.Equal(0, state.Vignette.Mode);
+        Assert.Equal(new Vec2(0.5f, 0.5f), state.Vignette.Center);
+        Assert.Equal(0f, state.Vignette.Intensity);
+        Assert.Equal(0.2f, state.Vignette.Smoothness, precision: 5);
+        Assert.Equal(1f, state.Vignette.Opacity);
+        Assert.Equal(0f, state.AmbientOcclusion.Intensity);
+        Assert.Equal(2.0f, state.AmbientOcclusion.Radius, precision: 5);
+        Assert.Equal(6, state.AmbientOcclusion.StepCount);
+        Assert.Equal(40, state.AmbientOcclusion.MaximumRadiusInPixels);
+        Assert.False(state.ContactShadows.Enable);
+        Assert.Equal(0.15f, state.ContactShadows.Length, precision: 5);
+        Assert.Equal(10, state.ContactShadows.SampleCount);
+        Assert.Equal(2, state.Exposure.MeteringMode);
+        Assert.Equal(1, state.Exposure.AdaptationMode);
+        Assert.Equal(3f, state.Exposure.AdaptationSpeedDarkToLight);
+        Assert.Equal(1f, state.Exposure.AdaptationSpeedLightToDark);
+        Assert.Equal(40f, state.Exposure.HistogramLowPercent);
+        Assert.Equal(90f, state.Exposure.HistogramHighPercent);
+        Assert.Equal(0, state.Exposure.TargetMidGray);
+        Assert.Equal(12.5f, HdrpVolumeSettings.ComputeExposureCalibrationK(0));
+        Assert.Equal(14.0f, HdrpVolumeSettings.ComputeExposureCalibrationK(1));
+        Assert.Equal(18.0f, HdrpVolumeSettings.ComputeExposureCalibrationK(2));
     }
 
     [Fact]
@@ -637,9 +666,9 @@ public sealed class HdrpVolumeSettingsTests
     }
 
     [Fact]
-    public void SqliteScene3DLayoutCacheV28_RoundTripsHdrpShadowsDecalsVolumesCamerasAndProbes()
+    public void SqliteScene3DLayoutCacheV29_RoundTripsHdrpVolumesDiffusionLightsProbesAndMultiVersion()
     {
-        Assert.Equal(28, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(29, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         // Ensure zero AssetStudio.Object retention across all HDRP model types
         foreach (var modelType in new[]
@@ -655,6 +684,12 @@ public sealed class HdrpVolumeSettingsTests
             typeof(Scene3DHdrpTonemappingOverride),
             typeof(Scene3DHdrpColorAdjustmentsOverride),
             typeof(Scene3DHdrpShadowSettingsOverride),
+            typeof(Scene3DHdrpFogOverride),
+            typeof(Scene3DHdrpBloomOverride),
+            typeof(Scene3DHdrpVignetteOverride),
+            typeof(Scene3DHdrpAoOverride),
+            typeof(Scene3DHdrpContactShadowsOverride),
+            typeof(Scene3DHdrpDiffusionProfile),
             typeof(Scene3DHdrpVolume),
             typeof(Scene3DHdrpVolumeStack),
             typeof(Scene3DHdrpLight),
@@ -699,7 +734,11 @@ public sealed class HdrpVolumeSettingsTests
                 new Vec3(1f, 0.1f, 0f),
                 0.4f),
             IndirectLighting: new Scene3DHdrpIndirectLightingOverride(3f, 173u, 2.5f, 255u, 1.2f),
-            Exposure: new Scene3DHdrpExposureOverride(Scene3DHdrpExposureMode.AutomaticHistogram, 14.5f, -0.2f, -2.2f, -1.0f),
+            Exposure: new Scene3DHdrpExposureOverride(
+                Scene3DHdrpExposureMode.AutomaticHistogram, 14.5f, -0.2f, -2.2f, -1.0f,
+                MeteringMode: 2, AdaptationMode: 1, AdaptationSpeedDarkToLight: 3.5f, AdaptationSpeedLightToDark: 1.25f,
+                HistogramLowPercent: 35f, HistogramHighPercent: 88f, TargetMidGray: 1,
+                ProceduralCenter: new Vec2(0.45f, 0.55f), ProceduralRadii: new Vec2(0.25f, 0.35f), ProceduralSoftness: 0.6f),
             Tonemapping: new Scene3DHdrpTonemappingOverride(Scene3DHdrpTonemappingMode.Neutral),
             ColorAdjustments: new Scene3DHdrpColorAdjustmentsOverride(0.1f, 5f, new Vec3(0.95f, 0.98f, 1f), -4f, 8f),
             ShadowSettings: new Scene3DHdrpShadowSettingsOverride(
@@ -713,7 +752,26 @@ public sealed class HdrpVolumeSettingsTests
                 CascadeShadowBorder0: 0.125f,
                 CascadeShadowBorder1: 0.55f,
                 CascadeShadowBorder2: 1f,
-                CascadeShadowBorder3: 1f));
+                CascadeShadowBorder3: 1f),
+            Fog: new Scene3DHdrpFogOverride(
+                Enabled: true, ColorMode: 0, ColorLinear: new Vec3(0.1f, 0.2f, 0.3f), TintLinear: new Vec3(0.8f, 0.9f, 1f),
+                MaxFogDistance: 1200f, MipFogMaxMip: 0.4f, MipFogNear: 5f, MipFogFar: 800f,
+                BaseHeight: -10f, MaximumHeight: 65f, MeanFreePath: 180f, EnableVolumetricFog: true),
+            Bloom: new Scene3DHdrpBloomOverride(1.1f, 0.35f, 0.65f, new Vec3(0.9f, 0.8f, 0.7f), 0.25f),
+            Vignette: new Scene3DHdrpVignetteOverride(0, new Vec3(0.05f, 0.02f, 0.01f), new Vec2(0.48f, 0.52f), 0.45f, 0.6f, 0.75f, true, 0.9f),
+            AmbientOcclusion: new Scene3DHdrpAoOverride(0.8f, 0.2f, 1.75f, 0.6f, 12, 64),
+            ContactShadows: new Scene3DHdrpContactShadowsOverride(true, 0.18f, 0.85f, 0.4f, 45f, 0.5f, 6f, 1f, 0.25f, 0.2f, 12));
+
+        var diffProfile = new Scene3DHdrpDiffusionProfile(
+            Hash: 0x406425F8u,
+            ScatteringDistance: new Vec3(0.75f, 0.69f, 0.24f),
+            ScatteringDistanceMultiplier: 1.05f,
+            TransmissionTintLinear: new Vec3(1f, 0.95f, 0.85f),
+            ThicknessRemap: new Vec2(0f, 0.3f),
+            WorldScale: 1f,
+            Ior: 1.4f,
+            TransmissionMode: 1u,
+            TexturingMode: 0u);
 
         var hdCam = new Scene3DCameraInfo(
             new Scene3DAssetRef("CAB-scene", 7L, "CAB-scene#7"), "MainCamera",
@@ -741,11 +799,21 @@ public sealed class HdrpVolumeSettingsTests
             SphereRadius = 6.5f,
             IsHdrpProbe = true,
             SourceFileName = "CAB-scene",
-            GameObjectPathId = 12345L
+            GameObjectPathId = 12345L,
+            ProbeType = 0,
+            BlendDistancePositive = new Vec3(1f, 2f, 3f),
+            BlendDistanceNegative = new Vec3(0.5f, 1.5f, 2.5f),
+            SphereBlendDistance = 1.75f,
+            UseInfluenceVolumeAsProxyVolume = false,
+            ProxyShape = 0,
+            ProxyBoxSize = new Vec3(16f, 10f, 18f),
+            ProxySphereRadius = 8f,
+            CapturePositionProxySpace = new Vec3(0.25f, -0.5f, 0.75f),
+            MinProjectionDistance = 0f
         };
 
         var hdLight = new Scene3DLightInfo(
-            "Sun", LightType.Directional, new Vec3(0f, -1f, 0f), Vec3.One, 2.7f, 10f, true,
+            "AreaRect", LightType.Area, new Vec3(0f, 3f, 0f), Vec3.One, 120f, 12f, true,
             ShadowType: 1, OcclusionMaskChannel: 0)
         {
             Hdrp = new Scene3DHdrpLight(
@@ -754,7 +822,12 @@ public sealed class HdrpVolumeSettingsTests
                 CastsShadows: true, ShadowDimmer: 0.95f, ShadowTintLinear: new Vec3(0.05f, 0.1f, 0.2f),
                 PenumbraTint: true, NormalBias: 0.75f, SlopeBias: 0.5f, ShadowNearPlane: 0.1f,
                 ShadowFadeDistance: 100f, ShadowResolution: 1024, ShadowMaskChannel: 0,
-                UseCustomSpotShadowCone: true, CustomSpotShadowCone: 72f)
+                UseCustomSpotShadowCone: true, CustomSpotShadowCone: 72f,
+                GpuLightType: 6, RightLH: Vec3.UnitX, UpLH: Vec3.UnitY,
+                ShapeWidth: 2.5f, ShapeHeight: 1.5f, AspectRatio: 1.5f,
+                BarnDoorAngle: 60f, BarnDoorLength: 0.2f, SpotIesCutoffPercent: 95f,
+                CookieTextureRef: new Scene3DAssetRef("CAB-cookie", 321L, "CAB-cookie#321"),
+                CookieMode: 1)
         };
 
         HdrpVolumeSettings.ComputeDecalProjectorTransform(
@@ -797,7 +870,8 @@ public sealed class HdrpVolumeSettingsTests
             DirectionalShadowResolution0: 256, DirectionalShadowResolution1: 512,
             DirectionalShadowResolution2: 1024, DirectionalShadowResolution3: 2048,
             PunctualShadowResolution0: 128, PunctualShadowResolution1: 256,
-            PunctualShadowResolution2: 512, PunctualShadowResolution3: 1024);
+            PunctualShadowResolution2: 512, PunctualShadowResolution3: 1024,
+            HdrpGeneration: 17);
 
         var snapshot = new Scene3DPreviewSnapshot
         {
@@ -808,7 +882,7 @@ public sealed class HdrpVolumeSettingsTests
                 ActiveRenderPipeline = "HDRP",
                 HdrpSettings = expectedSettings,
                 Cameras = [hdCam],
-                HdrpVolumes = new Scene3DHdrpVolumeStack(defaultProfile, [fullVolume], LensAttenuationMode: 1, DefaultVolumeLayerMask: 0x11u),
+                HdrpVolumes = new Scene3DHdrpVolumeStack(defaultProfile, [fullVolume], LensAttenuationMode: 1, DefaultVolumeLayerMask: 0x11u, DiffusionProfiles: [diffProfile]),
                 HdrpDecalProjectors = [decalProjector]
             },
             ReflectionProbes = [hdProbe]
@@ -824,12 +898,14 @@ public sealed class HdrpVolumeSettingsTests
         Assert.False(env!.UsesUniversalPipeline);
         Assert.Null(env.CameraVolumes);
         Assert.Equal(expectedSettings, env.HdrpSettings);
+        Assert.Equal(17, env.HdrpSettings!.Value.HdrpGeneration);
         Assert.NotNull(env.HdrpVolumes);
         Assert.Equal(1, env.HdrpVolumes!.LensAttenuationMode);
         Assert.Equal(0x11u, env.HdrpVolumes.DefaultVolumeLayerMask);
         Assert.NotNull(env.HdrpVolumes.DefaultProfile);
         Assert.Equal(Scene3DHdrpTonemappingMode.Aces, env.HdrpVolumes.DefaultProfile!.Tonemapping!.Mode);
         Assert.Equal(defaultProfile.ShadowSettings, env.HdrpVolumes.DefaultProfile.ShadowSettings);
+        Assert.Equal(diffProfile, Assert.Single(env.HdrpVolumes.DiffusionProfiles!));
 
         var vol = Assert.Single(env.HdrpVolumes.Volumes);
         Assert.False(vol.IsGlobal);
@@ -847,8 +923,14 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(fullVolume.Tonemapping, vol.Tonemapping);
         Assert.Equal(fullVolume.ColorAdjustments, vol.ColorAdjustments);
         Assert.Equal(fullVolume.ShadowSettings, vol.ShadowSettings);
+        Assert.Equal(fullVolume.Fog, vol.Fog);
+        Assert.Equal(fullVolume.Bloom, vol.Bloom);
+        Assert.Equal(fullVolume.Vignette, vol.Vignette);
+        Assert.Equal(fullVolume.AmbientOcclusion, vol.AmbientOcclusion);
+        Assert.Equal(fullVolume.ContactShadows, vol.ContactShadows);
 
         var rehydratedLight = Assert.Single(rehydrated.SceneLights);
+        Assert.True(rehydratedLight.IsRealtimeContributor);
         Assert.Equal(hdLight.Hdrp, rehydratedLight.Hdrp);
 
         var rehydratedDecal = Assert.Single(env.HdrpDecalProjectors);
@@ -866,6 +948,16 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal("CAB-scene", rp.SourceFileName);
         Assert.Equal(12345L, rp.GameObjectPathId);
         Assert.Equal(new Scene3DAssetRef("CAB-probe", 555L, "CAB-probe#h#555"), rp.BakedTexture);
+        Assert.Equal(0, rp.ProbeType);
+        Assert.Equal(new Vec3(1f, 2f, 3f), rp.BlendDistancePositive);
+        Assert.Equal(new Vec3(0.5f, 1.5f, 2.5f), rp.BlendDistanceNegative);
+        Assert.Equal(1.75f, rp.SphereBlendDistance);
+        Assert.False(rp.UseInfluenceVolumeAsProxyVolume);
+        Assert.Equal(0, rp.ProxyShape);
+        Assert.Equal(new Vec3(16f, 10f, 18f), rp.ProxyBoxSize);
+        Assert.Equal(8f, rp.ProxySphereRadius);
+        Assert.Equal(new Vec3(0.25f, -0.5f, 0.75f), rp.CapturePositionProxySpace);
+        Assert.Equal(0f, rp.MinProjectionDistance);
     }
 
     [Fact]
@@ -1259,6 +1351,477 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(888L, probe.BakedTexture.PathId);
     }
 
+    [Fact]
+    public void Evaluate_FogBloomVignetteAoContactShadowsAndExtendedExposure_BlendsAndClampsProperly()
+    {
+        var globalVol = new Scene3DHdrpVolume(
+            IsGlobal: true, Priority: 0f, Weight: 1f, BlendDistance: 0f, Layer: 0,
+            Exposure: new Scene3DHdrpExposureOverride(
+                Mode: Scene3DHdrpExposureMode.AutomaticHistogram,
+                LimitMin: -2.5f, LimitMax: -1.0f,
+                MeteringMode: 2, AdaptationMode: 1,
+                AdaptationSpeedDarkToLight: 4f, AdaptationSpeedLightToDark: 2f,
+                HistogramLowPercent: 40f, HistogramHighPercent: 90f,
+                TargetMidGray: 2,
+                ProceduralCenter: new Vec2(0.5f, 0.5f),
+                ProceduralRadii: new Vec2(0.3f, 0.3f),
+                ProceduralSoftness: 0.4f),
+            Fog: new Scene3DHdrpFogOverride(
+                Enabled: true, ColorMode: 1, TintLinear: new Vec3(0.6f, 0.7f, 0.8f),
+                MaxFogDistance: 1000f, MipFogMaxMip: 0.4f, MipFogNear: 10f, MipFogFar: 600f,
+                BaseHeight: -10f, MaximumHeight: 90f, MeanFreePath: 200f, EnableVolumetricFog: true),
+            Bloom: new Scene3DHdrpBloomOverride(1.0f, 0.2f, 0.6f, new Vec3(1f, 0.8f, 0.6f), 0.1f),
+            Vignette: new Scene3DHdrpVignetteOverride(0, new Vec3(0.1f, 0f, 0f), new Vec2(0.5f, 0.5f), 0.4f, 0.5f, 0.6f, true, 0.8f),
+            AmbientOcclusion: new Scene3DHdrpAoOverride(0.6f, 0.2f, 1.5f, 0.4f, 8, 48),
+            ContactShadows: new Scene3DHdrpContactShadowsOverride(true, 0.2f, 0.8f, 0.5f, 40f, 0f, 4f, 0f, 0.2f, 0.15f, 8));
+
+        var localCollider = new Scene3DVolumeCollider(new Vec3(10f, 0f, 0f), Quat.Identity, new Vec3(2f, 2f, 2f), 0f);
+        var localVol = new Scene3DHdrpVolume(
+            IsGlobal: false, Priority: 5f, Weight: 1f, BlendDistance: 4f, Layer: 0,
+            Colliders: [localCollider],
+            Fog: new Scene3DHdrpFogOverride(MeanFreePath: 100f),
+            Bloom: new Scene3DHdrpBloomOverride(Intensity: 0.6f),
+            Vignette: new Scene3DHdrpVignetteOverride(Intensity: 0.8f),
+            AmbientOcclusion: new Scene3DHdrpAoOverride(Intensity: 1.0f, StepCount: 16),
+            ContactShadows: new Scene3DHdrpContactShadowsOverride(Opacity: 0.4f, SampleCount: 16));
+
+        var stack = new Scene3DHdrpVolumeStack(null, [globalVol, localVol]);
+
+        // Halfway in blend range (box face at x=8, eye at x=6 -> dist=2, blend=4 -> w=0.5)
+        var half = HdrpVolumeSettings.Evaluate(stack, new Vec3(6f, 0f, 0f), volumeLayerMask: 1u);
+        Assert.Equal(2, half.Exposure.TargetMidGray);
+        Assert.Equal(18.0f, HdrpVolumeSettings.ComputeExposureCalibrationK(half.Exposure.TargetMidGray));
+        Assert.Equal(4f, half.Exposure.AdaptationSpeedDarkToLight, precision: 4);
+        Assert.Equal(40f, half.Exposure.HistogramLowPercent, precision: 4);
+        Assert.Equal(90f, half.Exposure.HistogramHighPercent, precision: 4);
+        Assert.True(half.Fog.Enabled);
+        Assert.Equal(150f, half.Fog.MeanFreePath, precision: 4);
+        Assert.Equal(0.4f, half.Bloom.Intensity, precision: 4);
+        Assert.Equal(0.6f, half.Vignette.Intensity, precision: 4);
+        Assert.Equal(0.8f, half.AmbientOcclusion.Intensity, precision: 4);
+        Assert.Equal(12, half.AmbientOcclusion.StepCount);
+        Assert.True(half.ContactShadows.Enable);
+        Assert.Equal(0.6f, half.ContactShadows.Opacity, precision: 4);
+        Assert.Equal(12, half.ContactShadows.SampleCount);
+    }
+
+    [Fact]
+    public void ReadHdrpLight_ClassifiesHdrp12_14And17AreaProjectorAndCookieLights()
+    {
+        var baseFields = new System.Collections.Hashtable
+        {
+            ["m_LinkShadowLayers"] = true,
+            ["m_LightlayersMask"] = 1,
+            ["m_InnerSpotPercent"] = 20f,
+            ["m_LightDimmer"] = 1f,
+            ["m_ShapeRadius"] = 0.025f,
+            ["m_FadeDistance"] = 10000f,
+            ["m_ApplyRangeAttenuation"] = true,
+            ["m_AffectDiffuse"] = true,
+            ["m_AffectSpecular"] = true,
+            ["m_SpotLightShape"] = 0,
+            ["m_PointlightHDType"] = 0,
+            ["m_AreaLightShape"] = 0,
+            ["m_ShapeWidth"] = 2.5f,
+            ["m_ShapeHeight"] = 1.5f,
+            ["m_AspectRatio"] = 1.6f,
+            ["m_BarnDoorAngle"] = 75f,
+            ["m_BarnDoorLength"] = 0.15f,
+            ["m_SpotIESCutoffPercent"] = 85f
+        };
+
+        // 1. HDRP 12/14 realtime Area Rect stored on Light.m_Type == Point + m_PointlightHDType == 1
+        var hdrp14RectFields = new System.Collections.Hashtable(baseFields)
+        {
+            ["m_PointlightHDType"] = 1,
+            ["m_AreaLightShape"] = 0
+        };
+        var rectFromPoint = SceneCameraReader.ReadHdrpLight(
+            new Scene3DLightInfo("Rect14", LightType.Point, Vec3.Zero, Vec3.One, 120f, 12f, true),
+            hdrp14RectFields);
+        Assert.True(rectFromPoint.IsRealtimeContributor);
+        Assert.Equal(6, rectFromPoint.Hdrp!.Value.GpuLightType);
+        Assert.Equal(2.5f, rectFromPoint.Hdrp.Value.ShapeWidth, precision: 4);
+        Assert.Equal(1.5f, rectFromPoint.Hdrp.Value.ShapeHeight, precision: 4);
+        Assert.Equal(75f, rectFromPoint.Hdrp.Value.BarnDoorAngle, precision: 4);
+        Assert.Equal(0.15f, rectFromPoint.Hdrp.Value.BarnDoorLength, precision: 4);
+
+        // 2. HDRP 14 realtime Area Tube stored on Light.m_Type == Point + m_PointlightHDType == 1, m_AreaLightShape == 1
+        var hdrp14TubeFields = new System.Collections.Hashtable(baseFields)
+        {
+            ["m_PointlightHDType"] = 1,
+            ["m_AreaLightShape"] = 1
+        };
+        var tubeFromPoint = SceneCameraReader.ReadHdrpLight(
+            new Scene3DLightInfo("Tube14", LightType.Point, Vec3.Zero, Vec3.One, 0.11f, 8f, true),
+            hdrp14TubeFields);
+        Assert.True(tubeFromPoint.IsRealtimeContributor);
+        Assert.Equal(5, tubeFromPoint.Hdrp!.Value.GpuLightType);
+
+        // 3. HDRP 12/14 Spot Pyramid with cookie
+        var pyramidFields = new System.Collections.Hashtable(baseFields)
+        {
+            ["m_SpotLightShape"] = 1
+        };
+        var cookieRef = new Scene3DAssetRef("sharedassets0.assets", 42L, "sharedassets0.assets#42");
+        var pyramid14 = SceneCameraReader.ReadHdrpLight(
+            new Scene3DLightInfo("Pyr14", LightType.Spot, Vec3.Zero, Vec3.One, 160f, 15f, true),
+            pyramidFields,
+            lightCookieRef: cookieRef);
+        Assert.Equal(3, pyramid14.Hdrp!.Value.GpuLightType);
+        Assert.Equal(1.6f, pyramid14.Hdrp.Value.AspectRatio, precision: 4);
+        Assert.Equal(cookieRef, pyramid14.Hdrp.Value.CookieTextureRef);
+        Assert.Equal(1, pyramid14.Hdrp.Value.CookieMode);
+
+        // 4. Unity 6 (HDRP 17) native Light.m_Type: 3=Rectangle, 5=Pyramid, 6=Box, 7=Tube
+        var frame17 = new Scene3DHdrpFrameSettings(true, true, 4, HdrpGeneration: 17);
+        var u6Rect = SceneCameraReader.ReadHdrpLight(
+            new Scene3DLightInfo("Rect17", LightType.Area, Vec3.Zero, Vec3.One, 120f, 12f, true),
+            baseFields, frame17);
+        Assert.True(u6Rect.IsRealtimeContributor);
+        Assert.Equal(6, u6Rect.Hdrp!.Value.GpuLightType);
+
+        var u6Pyr = SceneCameraReader.ReadHdrpLight(
+            new Scene3DLightInfo("Pyr17", (LightType)5, Vec3.Zero, Vec3.One, 160f, 15f, true),
+            baseFields, frame17, lightCookieRef: cookieRef);
+        Assert.True(u6Pyr.IsRealtimeContributor);
+        Assert.Equal(3, u6Pyr.Hdrp!.Value.GpuLightType);
+        Assert.Equal(1, u6Pyr.Hdrp.Value.SpotShape);
+
+        var u6Box = SceneCameraReader.ReadHdrpLight(
+            new Scene3DLightInfo("Box17", (LightType)6, Vec3.Zero, Vec3.One, 80f, 10f, true),
+            baseFields, frame17);
+        Assert.True(u6Box.IsRealtimeContributor);
+        Assert.Equal(4, u6Box.Hdrp!.Value.GpuLightType);
+        Assert.Equal(2, u6Box.Hdrp.Value.SpotShape);
+
+        var u6Tube = SceneCameraReader.ReadHdrpLight(
+            new Scene3DLightInfo("Tube17", (LightType)7, Vec3.Zero, Vec3.One, 40f, 10f, true),
+            baseFields, frame17);
+        Assert.True(u6Tube.IsRealtimeContributor);
+        Assert.Equal(5, u6Tube.Hdrp!.Value.GpuLightType);
+
+        // 5. Non-HDRP Built-in/URP Area light (Hdrp == null) must NOT become a realtime contributor
+        var legacyArea = new Scene3DLightInfo("LegacyArea", LightType.Area, Vec3.Zero, Vec3.One, 10f, 10f, true);
+        Assert.False(legacyArea.IsRealtimeContributor);
+    }
+
+    [Fact]
+    public void SelectBestReflectionProbes_HandlesAsymmetricBlendAndFiltersPlanarProbes()
+    {
+        var asymProbe = new Scene3DReflectionProbeInfo(
+            "AsymBox", Vec3.Zero, new Vec3(10f, 10f, 10f), Vec3.Zero,
+            1f, 0f, true, 1, true, 0, true,
+            new Scene3DAssetRef("CAB-p", 10L, "CAB-p#10"), Scene3DAssetRef.Empty)
+        {
+            IsHdrpProbe = true,
+            ProbeType = 0,
+            BlendDistancePositive = new Vec3(4f, 0f, 0f),
+            BlendDistanceNegative = new Vec3(1f, 0f, 0f),
+            LightLayerMask = 0xFFu,
+            ProbeWeight = 1f
+        };
+
+        var planarProbe = new Scene3DReflectionProbeInfo(
+            "PlanarMirror", Vec3.Zero, new Vec3(20f, 20f, 20f), Vec3.Zero,
+            1f, 0f, false, 100, true, 0, true,
+            new Scene3DAssetRef("CAB-p", 11L, "CAB-p#11"), Scene3DAssetRef.Empty)
+        {
+            IsHdrpProbe = true,
+            ProbeType = 1, // PlanarProbe must be excluded from cubemap selection!
+            LightLayerMask = 0xFFu,
+            ProbeWeight = 1f
+        };
+
+        // At +X=3 (marginPos.X = 5 - 3 = 2, blendPos.X = 4 -> weight 0.5)
+        Span<HdrpWeightedReflectionProbe> slots = new HdrpWeightedReflectionProbe[2];
+        int countPos = HdrpVolumeSettings.SelectBestReflectionProbes([planarProbe, asymProbe], new Vec3(3f, 0f, 0f), slots);
+        Assert.Equal(1, countPos);
+        Assert.Equal("AsymBox", slots[0].Probe.Name);
+        Assert.Equal(0.5f, slots[0].Weight, precision: 4);
+
+        // At -X=-4.5 (marginNeg.X = 5 + (-4.5) = 0.5, blendNeg.X = 1 -> weight 0.5)
+        int countNeg = HdrpVolumeSettings.SelectBestReflectionProbes([planarProbe, asymProbe], new Vec3(-4.5f, 0f, 0f), slots);
+        Assert.Equal(1, countNeg);
+        Assert.Equal(0.5f, slots[0].Weight, precision: 4);
+    }
+
+    [Fact]
+    public void SceneCameraReader_ReadsStrippedHdrp12And17GlobalSettingsAndExtendedVolumeComponents()
+    {
+        // Verify HDRP 17 GraphicsSettings (B256A381CA4E71209D4957BC77A56694) + ManagedReferencesRegistry global settings
+        // + HDRP 14 Fog/Bloom/Vignette/SSAO/ContactShadows/Exposure(with 3 variable-length curves)/DiffusionProfileSettings
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "level0");
+        file.version = [6000, 0, 85, 2];
+        file.originalPath = Path.Combine(Path.GetTempPath(), "hdrp17-stripped-test", "level0");
+        EnsureType(file, ClassIDType.GameObject);
+
+        AddMonoScript(file, 10, "HDRenderPipelineAsset", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 11, "HDRenderPipelineGlobalSettings", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 12, "Volume", "UnityEngine.Rendering");
+        AddMonoScript(file, 13, "VolumeProfile", "UnityEngine.Rendering");
+        AddMonoScript(file, 14, "Fog", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 15, "Bloom", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 16, "Vignette", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 17, "AmbientOcclusion", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 18, "ContactShadows", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 19, "Exposure", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 20, "DiffusionProfileSettings", "UnityEngine.Rendering.HighDefinition");
+
+        using var backing = new MemoryStream();
+        using var bw = new BinaryWriter(backing);
+
+        // Unity 6 GraphicsSettings (B256A381CA4E71209D4957BC77A56694): direct 12B PPtr after 8B flags!
+        AddBinaryObject(file, bw, 50, ClassIDType.GraphicsSettings, "B256A381CA4E71209D4957BC77A56694", w =>
+        {
+            w.Write(new byte[7 * 16 + 4]); // 7 builtin shaders + video mode
+            w.Write(0); // alwaysIncluded
+            w.Write(0); // preloaded
+            w.Write(0); // preloading time limit
+            WritePPtr(w, 0, 0); // default sprite mat
+            WritePPtr(w, 0, 100); // custom render pipeline
+            w.Write(new byte[16 + 3 * 16]); // transparency sorting + tier settings
+            w.Write(0); // platforms count
+            w.Write(new byte[8]); // 8B aligned flags in Unity 6!
+            WritePPtr(w, 0, 101); // m_CurrentRenderPipelineGlobalSettings
+            w.Write(1); // m_DefaultRenderingLayerMask
+            w.Write((short)0); // trailing bools
+        });
+
+        // HDRP 17 HDRenderPipelineAsset (E98D183460D7C861AD1006792A079F16)
+        AddMonoBehaviour(file, bw, 100, 0, 1, 10, "HDRP17Asset", "E98D183460D7C861AD1006792A079F16", w =>
+        {
+            w.Write(25); // m_Version
+            w.Write(new byte[3 * 172]); // 3x ObsoleteFrameSettings
+            w.Write(new byte[2 * 12]);  // 2x obsolete profile PPtrs
+            w.Write(new byte[3 * 64]);  // 3x obsolete FrameSettings (64B each in HDRP 17)
+            for (int i = 0; i < 4; i++) w.Write(0); // 4 empty string lists
+            w.Write(0); w.Write(0); // obsolete log level + lens attenuation
+            w.Write(0); // obsolete diffusion profile list
+            w.Write(new byte[6 * 4]); // 6 flags
+            WriteEmptyScalableSetting(w); // sssSampleBudget
+            WriteEmptyScalableSetting(w); // sssDownsampleSteps
+            w.Write(new byte[2 * 4]); // volumetrics, clouds
+            WriteAlignedBool(w, true); // supportLightLayers
+            WriteAlignedBool(w, false); // renderingLayerMaskBuffer
+            w.Write(new byte[19 * 4]); // water..litShaderMode
+            WriteEmptyScalableSetting(w); // planar
+            WriteEmptyScalableSetting(w); // cube
+            WriteAlignedBool(w, true); // supportDecals
+            WriteAlignedBool(w, true); // supportDecalLayers
+            WriteAlignedBool(w, true); // supportSurfaceGradient
+            WriteAlignedBool(w, false); // decalNormalBufferHP
+            w.Write(new byte[21 * 4]); // highQualityLineRendering..supportedRayTracingMode
+            w.Write(new byte[26 * 4]); // lightLoopSettings
+            w.Write(new byte[14 * 4]); // hdShadowInitParams
+            WriteIntScalableSetting(w, 256, 512, 1024, 2048);
+            WriteIntScalableSetting(w, 256, 512, 1024, 2048);
+            WriteEmptyScalableSetting(w);
+            w.Write(new byte[6 * 4]); // shadow limits
+            w.Write(900); w.Write(2048); w.Write(2048);
+            WriteEmptyScalableSetting(w); // transparentTextureResolution
+            WriteAlignedBool(w, true); // perChannelMask -> 4RT
+        });
+
+        // HDRP 17 HDRenderPipelineGlobalSettings (51E738DF7DAED2400FC32DD96CFD2D8E) with ManagedReferencesRegistry v2 entries
+        AddMonoBehaviour(file, bw, 101, 0, 1, 11, "HDRP17Globals", "51E738DF7DAED2400FC32DD96CFD2D8E", w =>
+        {
+            WriteManagedRefHeader(w, "LensSettings");
+            w.Write(0); // m_Version
+            w.Write(1); // m_LensAttenuationMode = Perfect
+            WriteManagedRefHeader(w, "RenderingPathFrameSettings");
+            w.Write(0); // m_Version
+            w.Write((1UL << 30) | (1UL << 12)); // data1: LightLayers | Decals
+            w.Write(1UL << (96 - 64));          // data2: DecalLayers
+            WriteManagedRefHeader(w, "HDRPDefaultVolumeProfileSettings");
+            w.Write(0); // m_Version
+            WritePPtr(w, 0, 200); // m_VolumeProfile
+            WriteManagedRefHeader(w, "HDRenderPipelineRuntimeAssets");
+            w.Write(0); // m_Version
+            WritePPtr(w, 0, 210); // m_DefaultDiffusionProfile
+        });
+
+        // Default VolumeProfile #200 with Fog(#201), Bloom(#202), Vignette(#203), AmbientOcclusion(#204), ContactShadows(#205), Exposure(#206)
+        AddMonoBehaviour(file, bw, 200, 0, 1, 13, "DefaultProfile17", "415316B9BBC4E339C901A46503E2790B", w =>
+        {
+            w.Write(6);
+            WritePPtr(w, 0, 201);
+            WritePPtr(w, 0, 202);
+            WritePPtr(w, 0, 203);
+            WritePPtr(w, 0, 204);
+            WritePPtr(w, 0, 205);
+            WritePPtr(w, 0, 206);
+        });
+        AddMonoBehaviour(file, bw, 201, 0, 1, 14, "Fog", "858BB6FAD6CC40C4869A8439D250F62F", w =>
+        {
+            WriteAlignedBool(w, true); // active
+            WriteIntParam(w, false, 1); // quality
+            WriteBoolParam(w, true, true); // enabled
+            WriteIntParam(w, true, 0); // ConstantColor
+            WriteColorParam(w, true, 0.2f, 0.3f, 0.4f, 1f); // color
+            WriteColorParam(w, true, 0.8f, 0.9f, 1f, 1f); // tint
+            WriteFloatParam(w, true, 800f); // maxFogDistance
+            WriteFloatParam(w, true, 0.3f); // mipFogMaxMip
+            WriteFloatParam(w, true, 5f); // mipFogNear
+            WriteFloatParam(w, true, 400f); // mipFogFar
+            WriteFloatParam(w, true, -10f); // baseHeight
+            WriteFloatParam(w, true, 60f); // maximumHeight
+            WriteFloatParam(w, true, 125f); // meanFreePath
+            WriteBoolParam(w, true, true); // enableVolumetricFog
+            w.Write(new byte[240 - 132]); // remainder
+        });
+        AddMonoBehaviour(file, bw, 202, 0, 1, 15, "Bloom", "D9F8AC82B6A20281CD7EFEA199C0D1FE", w =>
+        {
+            WriteAlignedBool(w, true);
+            WriteIntParam(w, false, 1); // quality
+            WriteFloatParam(w, true, 1.2f); // threshold
+            WriteFloatParam(w, true, 0.3f); // intensity
+            WriteFloatParam(w, true, 0.65f); // scatter
+            WriteColorParam(w, true, 1f, 0.5f, 0f, 1f); // tint (sRGB -> Linear!)
+            WriteAlignedBool(w, false); WritePPtr(w, 0, 0); // dirtTexture
+            WriteFloatParam(w, true, 0.4f); // dirtIntensity
+            w.Write(new byte[112 - 80]);
+        });
+        AddMonoBehaviour(file, bw, 203, 0, 1, 16, "Vignette", "B807216D90FEDB10E3AB12AE40F5E883", w =>
+        {
+            WriteAlignedBool(w, true); // NO quality!
+            WriteIntParam(w, true, 0); // Procedural
+            WriteColorParam(w, true, 0.5f, 0f, 0f, 1f); // sRGB -> Linear!
+            WriteAlignedBool(w, true); w.Write(0.45f); w.Write(0.55f); // center
+            WriteFloatParam(w, true, 0.4f); // intensity
+            WriteFloatParam(w, true, 0.6f); // smoothness
+            WriteFloatParam(w, true, 0.7f); // roundness
+            WriteBoolParam(w, true, true); // rounded
+            WriteAlignedBool(w, false); WritePPtr(w, 0, 0); // mask
+            WriteFloatParam(w, true, 0.9f); // opacity
+        });
+        AddMonoBehaviour(file, bw, 204, 0, 1, 17, "AmbientOcclusion", "8924622D07BC30C18619FE755A532FCB", w =>
+        {
+            WriteAlignedBool(w, true);
+            WriteIntParam(w, false, 1); // quality
+            WriteBoolParam(w, false, false); // rayTracing
+            WriteFloatParam(w, true, 0.75f); // intensity
+            WriteFloatParam(w, true, 0.25f); // directLightingStrength
+            WriteFloatParam(w, true, 1.5f); // radius
+            w.Write(new byte[5 * 8]); // 5 skipped params
+            WriteFloatParam(w, true, 0.6f); // specularOcclusion
+            w.Write(new byte[2 * 8]); // 2 skipped params
+            WriteIntParam(w, true, 12); // m_StepCount
+            WriteBoolParam(w, false, false); // m_FullResolution
+            WriteIntParam(w, true, 64); // m_MaximumRadiusInPixels
+        });
+        AddMonoBehaviour(file, bw, 205, 0, 1, 18, "ContactShadows", "4EE522268A4A674C67AE84FED33C642A", w =>
+        {
+            WriteAlignedBool(w, true);
+            WriteIntParam(w, false, 1); // quality
+            WriteBoolParam(w, true, true); // enable
+            WriteFloatParam(w, true, 0.12f); // length
+            WriteFloatParam(w, true, 0.85f); // opacity
+            WriteFloatParam(w, true, 0.5f); // distanceScaleFactor
+            WriteFloatParam(w, true, 45f); // maxDistance
+            WriteFloatParam(w, true, 0.25f); // minDistance
+            WriteFloatParam(w, true, 6f); // fadeDistance
+            WriteFloatParam(w, true, 0.5f); // fadeInDistance
+            WriteFloatParam(w, true, 0.3f); // rayBias
+            WriteFloatParam(w, true, 0.2f); // thicknessScale
+            WriteIntParam(w, true, 14); // m_SampleCount
+        });
+        AddMonoBehaviour(file, bw, 206, 0, 1, 19, "Exposure", "0363343DDEBC3A5B7B76284D9E6A39EA", w =>
+        {
+            WriteAlignedBool(w, true);
+            WriteIntParam(w, true, (int)Scene3DHdrpExposureMode.AutomaticHistogram);
+            WriteIntParam(w, true, 2); // CenterWeighted
+            WriteIntParam(w, false, 1); // luminanceSource
+            WriteFloatParam(w, false, 0f);
+            WriteFloatParam(w, true, 0.25f); // compensation
+            WriteFloatParam(w, true, -2.5f); // limitMin
+            WriteFloatParam(w, true, -0.5f); // limitMax
+            WriteAnimationCurveParam(w, keyCount: 3); // variable-length 3-key curve!
+            WriteAnimationCurveParam(w, keyCount: 2);
+            WriteAnimationCurveParam(w, keyCount: 0); // 0-key curve!
+            WriteIntParam(w, true, 1); // Progressive
+            WriteFloatParam(w, true, 4.5f); // speedD2L
+            WriteFloatParam(w, true, 1.5f); // speedL2D
+            WriteAlignedBool(w, false); WritePPtr(w, 0, 0); // weightTextureMask
+            WriteAlignedBool(w, true); w.Write(35f); w.Write(85f); // histogramPercentages
+            WriteBoolParam(w, false, false); // histogramUseCurveRemapping
+            WriteIntParam(w, true, 1); // Grey14 (K=14.0)
+            WriteBoolParam(w, false, false); // centerAroundExposureTarget
+            WriteAlignedBool(w, true); w.Write(0.4f); w.Write(0.6f); // proceduralCenter
+            WriteAlignedBool(w, true); w.Write(0.25f); w.Write(0.35f); // proceduralRadii
+            WriteFloatParam(w, false, -30f);
+            WriteFloatParam(w, false, 30f);
+            WriteFloatParam(w, true, 0.65f); // proceduralSoftness
+        });
+        // DiffusionProfileSettings #210 (HDRP 14 68B layout)
+        AddMonoBehaviour(file, bw, 210, 0, 1, 20, "SkinProfile", "5E89DEE8842B55780D1A95E840F0DEAF", w =>
+        {
+            w.Write(0.75f); w.Write(0.25f); w.Write(0.15f); w.Write(1f); // scatteringDistance
+            w.Write(2.0f); // scatteringDistanceMultiplier
+            w.Write(1f); w.Write(0.8f); w.Write(0.6f); w.Write(1f); // transmissionTint
+            w.Write(0u); // texturingMode
+            w.Write(1u); // transmissionMode
+            w.Write(0f); w.Write(0.5f); // thicknessRemap
+            w.Write(1f); // worldScale
+            w.Write(1.4f); // ior
+            w.Write(0x406425F8u); // hash
+            w.Write(2); // m_Version
+        });
+
+        var bytes = backing.ToArray();
+        file.reader = new FileReader(file.originalPath, new MemoryStream(bytes, writable: false)) { Endian = EndianType.LittleEndian };
+        var managers = CreateSyntheticSerializedFile(manager, "globalgamemanagers");
+        managers.version = file.version;
+        managers.originalPath = file.originalPath;
+        managers.m_Types = file.m_Types;
+        managers.m_Objects = file.m_Objects;
+        managers.Objects = file.Objects;
+        managers.ObjectsDic = file.ObjectsDic;
+        managers.ObjectInfoDic = file.ObjectInfoDic;
+        managers.reader = file.reader.Clone();
+
+        var data = SceneCameraReader.Read([file], resolveDiskPath: null, manager.TypeTreeStore, [], CancellationToken.None);
+        Assert.Null(data.ShaderError);
+        Assert.Equal(PlayerRenderPipelineSettings.HighDefinition, data.ActiveRenderPipeline);
+        Assert.NotNull(data.HdrpSettings);
+        Assert.Equal(17, data.HdrpSettings!.Value.HdrpGeneration);
+        Assert.True(data.HdrpSettings.Value.Decals);
+        Assert.True(data.HdrpSettings.Value.DecalLayers);
+        Assert.True(data.HdrpSettings.Value.DecalSurfaceGradient);
+        Assert.Equal(4, data.HdrpSettings.Value.DecalBufferCount);
+        Assert.Equal(900f, data.HdrpSettings.Value.DecalDrawDistance);
+
+        Assert.NotNull(data.HdrpVolumes);
+        Assert.Equal(1, data.HdrpVolumes!.LensAttenuationMode);
+        var dp = Assert.Single(data.HdrpVolumes.DiffusionProfiles!);
+        Assert.Equal(0x406425F8u, dp.Hash);
+        Assert.Equal(2.0f, dp.ScatteringDistanceMultiplier, precision: 4);
+        Assert.Equal(1.4f, dp.Ior, precision: 4);
+
+        var evaluated = HdrpVolumeSettings.Evaluate(data.HdrpVolumes, Vec3.Zero);
+        Assert.True(evaluated.Fog.Enabled);
+        Assert.Equal(0, evaluated.Fog.ColorMode);
+        Assert.Equal(125f, evaluated.Fog.MeanFreePath, precision: 4);
+        Assert.Equal(1.2f, evaluated.Bloom.Threshold, precision: 4);
+        Assert.Equal(0.3f, evaluated.Bloom.Intensity, precision: 4);
+        Assert.Equal(MathF.Pow((0.5f + 0.055f) / 1.055f, 2.4f), evaluated.Bloom.TintLinear.Y, precision: 4);
+        Assert.Equal(0.4f, evaluated.Vignette.Intensity, precision: 4);
+        Assert.Equal(new Vec2(0.45f, 0.55f), evaluated.Vignette.Center);
+        Assert.Equal(0.75f, evaluated.AmbientOcclusion.Intensity, precision: 4);
+        Assert.Equal(12, evaluated.AmbientOcclusion.StepCount);
+        Assert.Equal(64, evaluated.AmbientOcclusion.MaximumRadiusInPixels);
+        Assert.True(evaluated.ContactShadows.Enable);
+        Assert.Equal(14, evaluated.ContactShadows.SampleCount);
+        Assert.Equal(2, evaluated.Exposure.MeteringMode);
+        Assert.Equal(4.5f, evaluated.Exposure.AdaptationSpeedDarkToLight, precision: 4);
+        Assert.Equal(35f, evaluated.Exposure.HistogramLowPercent, precision: 4);
+        Assert.Equal(85f, evaluated.Exposure.HistogramHighPercent, precision: 4);
+        Assert.Equal(1, evaluated.Exposure.TargetMidGray);
+        Assert.Equal(new Vec2(0.4f, 0.6f), evaluated.Exposure.ProceduralCenter);
+        Assert.Equal(0.65f, evaluated.Exposure.ProceduralSoftness, precision: 4);
+    }
+
     private static SerializedFile CreateSyntheticSerializedFile(AssetsManager manager, string fileName)
     {
         var sf = (SerializedFile)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
@@ -1393,6 +1956,12 @@ public sealed class HdrpVolumeSettingsTests
         Align4(bw);
     }
 
+    private static void WriteBoolParam(BinaryWriter bw, bool ov, bool value)
+    {
+        WriteAlignedBool(bw, ov);
+        WriteAlignedBool(bw, value);
+    }
+
     private static void WriteIntParam(BinaryWriter bw, bool ov, int value)
     {
         WriteAlignedBool(bw, ov);
@@ -1409,6 +1978,32 @@ public sealed class HdrpVolumeSettingsTests
     {
         WriteAlignedBool(bw, ov);
         bw.Write(r); bw.Write(g); bw.Write(b); bw.Write(a);
+    }
+
+    private static void WriteAnimationCurveParam(BinaryWriter bw, int keyCount)
+    {
+        WriteAlignedBool(bw, false); // m_OverrideState
+        bw.Write(keyCount);
+        bw.Write(new byte[keyCount * 28]); // keyframes
+        bw.Write(2); // m_PreInfinity
+        bw.Write(2); // m_PostInfinity
+        bw.Write(4); // m_RotationOrder
+    }
+
+    private static void WriteManagedRefHeader(BinaryWriter bw, string className)
+    {
+        bw.Write(1L); // rid
+        WriteAlignedString(bw, className);
+        WriteAlignedString(bw, "UnityEngine.Rendering.HighDefinition");
+        WriteAlignedString(bw, "Unity.RenderPipelines.HighDefinition.Runtime");
+    }
+
+    private static void WriteAlignedString(BinaryWriter bw, string value)
+    {
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(value);
+        bw.Write(bytes.Length);
+        bw.Write(bytes);
+        Align4(bw);
     }
 
     private static void WriteEmptyScalableSetting(BinaryWriter bw)

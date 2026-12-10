@@ -240,10 +240,19 @@ internal static class PlayerRenderPipelineSettings
                 throw new InvalidDataException($"The {kind} schema does not match the object in '{file.fileName}'.");
             if (pipelineType != null)
             {
-                if (fields["m_SRPDefaultSettings"] is not List<KeyValuePair<object, object>> settings) return null;
-                foreach (var pair in settings)
-                    if (Equals(pair.Key, pipelineType)) return Pointer(pair.Value, file);
-                return null;
+                if (fields.Contains("m_CurrentRenderPipelineGlobalSettings"))
+                {
+                    var current = Pointer(fields["m_CurrentRenderPipelineGlobalSettings"], file);
+                    if (!current.IsNull) return current;
+                }
+                if (fields.Contains("m_SRPDefaultSettings") && fields["m_SRPDefaultSettings"] is List<KeyValuePair<object, object>> settings)
+                {
+                    foreach (var pair in settings)
+                        if (Equals(pair.Key, pipelineType)) return Pointer(pair.Value, file);
+                }
+                return fields.Contains("m_CurrentRenderPipelineGlobalSettings")
+                    ? Pointer(fields["m_CurrentRenderPipelineGlobalSettings"], file)
+                    : null;
             }
             if (kind == ClassIDType.GraphicsSettings)
                 return fields.Contains("m_CustomRenderPipeline") ? Pointer(fields["m_CustomRenderPipeline"], file) : null;
@@ -308,9 +317,11 @@ internal static class PlayerRenderPipelineSettings
                 Skip(12 + 9 * sizeof(int)); // customRenderPipeline and terrain fields
             }
         }
-        if (kind == ClassIDType.GraphicsSettings && hash is graphics2020 or graphics2021 or "B256A381CA4E71209D4957BC77A56694" or "3B625F7E2F02835439539045922904A4" or "53B5F22312B4845018C5A7FA4251DE6B")
+        const string graphics2022 = "3B625F7E2F02835439539045922904A4";
+        const string graphics6000 = "B256A381CA4E71209D4957BC77A56694";
+        if (kind == ClassIDType.GraphicsSettings && hash is graphics2020 or graphics2021 or graphics6000 or graphics2022 or "53B5F22312B4845018C5A7FA4251DE6B")
         {
-            if (pipelineType != null && hash != "3B625F7E2F02835439539045922904A4") return null;
+            if (pipelineType != null && hash is not (graphics2021 or graphics2022 or graphics6000)) return null;
             int builtinShaderCount = hash is graphics2020 or graphics2021 ? 8 : 7;
             Skip(builtinShaderCount * 16 + sizeof(int)); // built-in shader settings and m_VideoShadersIncludeMode
             SkipArray(12); // m_AlwaysIncludedShaders
@@ -325,6 +336,14 @@ internal static class PlayerRenderPipelineSettings
             {
                 Skip(sizeof(int));
                 for (int tier = 0; tier < 3; tier++) SkipArray(sizeof(uint));
+            }
+            if (hash == graphics6000)
+            {
+                // Unity 6000.0+ replaced the m_SRPDefaultSettings map with a direct PPtr
+                // (m_CurrentRenderPipelineGlobalSettings) preceded by 8B of aligned flags;
+                // m_DefaultRenderingLayerMask moved immediately after the PPtr.
+                Skip(8);
+                return ReadPointer();
             }
             Skip(12); // aligned lighting flags, rendering layer mask and shader logging
             int count = ReadCount(sizeof(int) + 12);

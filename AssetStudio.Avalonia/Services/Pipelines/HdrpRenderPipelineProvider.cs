@@ -60,17 +60,16 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         bool opaque = values.TryGetValue("_SurfaceType", out var surface) ? surface.X == 0 : renderQueue <= 2500;
         if (opaque && passes.FirstOrDefault(pass => IsMode(pass, "GBuffer")) is { } gbuffer)
         {
-            // HDRP 14 Lit material IDs 1 and 4 use the Standard and Specular Color GBuffer layout.
-            if (values.TryGetValue("_MaterialID", out var id) && id.X is not (1 or 4))
-                throw new NotSupportedException($"'{shaderName}' uses unsupported HDRP Lit material type {id.X}.");
-            if (values.TryGetValue("_CoatMask", out var coat) && coat.X > 0)
-                throw new NotSupportedException($"'{shaderName}' uses HDRP clear coat lighting.");
             return gbuffer;
         }
         return passes.FirstOrDefault(pass => IsMode(pass, "Forward"))
             ?? passes.FirstOrDefault(IsDefaultUnlit)
+            ?? passes.FirstOrDefault(pass => IsMode(pass, "DistortionVectors"))
             ?? throw new NotSupportedException($"'{shaderName}' has no executable HDRP forward color pass.");
     }
+
+    internal static ShaderPreviewPassDefinition? FindDistortionVectorsPass(IReadOnlyList<ShaderPreviewPassDefinition> passes) =>
+        passes.FirstOrDefault(pass => IsMode(pass, "DistortionVectors"));
 
     internal static ShaderPreviewPassDefinition SelectDecalProjectorPass(
         string shaderName,
@@ -98,16 +97,165 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
 
     public bool IsColorPass(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass,
         IReadOnlyList<ShaderPreviewPassDefinition> allPasses, BuiltInLightingPass lightingPass, int lightCount) =>
-        IsMode(pass, "GBuffer") || IsMode(pass, "Forward") || IsMode(pass, "ForwardOnly") || IsDefaultUnlit(pass);
+        IsMode(pass, "GBuffer") || IsMode(pass, "Forward") || IsMode(pass, "ForwardOnly")
+        || IsDefaultUnlit(pass) || IsMode(pass, "DistortionVectors");
 
     internal const int DirectionalLightDataStride = 236;
+    internal const int DirectionalLightDataStrideHdrp17 = 176;
     internal const int PunctualLightDataStride = 224;
     internal const int DirectionalShadowDataStride = 96;
+    internal const int DirectionalShadowDataStrideHdrp12 = 96;
+    internal const int DirectionalShadowDataStrideHdrp14 = 104;
     internal const int HdShadowDataStride = 208;
+    internal const int HdShadowDataStrideHdrp17 = 240;
+    internal const int HdrpLightTypeDirectional = 0;
     internal const int HdrpLightTypePoint = 1;
     internal const int HdrpLightTypeSpot = 2;
     internal const int HdrpLightTypePyramidSpot = 3;
     internal const int HdrpLightTypeBoxSpot = 4;
+    internal const int HdrpLightTypeTube = 5;
+    internal const int HdrpLightTypeRectangle = 6;
+    internal const int HdrpLightTypeDisc = 7;
+
+    private static readonly NumericsVector4 NeutralDiffusionShapeParamsAndMaxScatterDist = new(16777216f, 16777216f, 16777216f, 0f);
+    private static readonly NumericsVector4 NeutralDiffusionTransmissionTintAndFresnel0 = new(0f, 0f, 0f, 0.04f);
+    private static readonly NumericsVector4 NeutralDiffusionWorldScaleAndThicknessRemap = new(1f, 0f, 0f, 1f);
+    private static readonly NumericsVector4 NeutralDiffusionDualLobeAndDiffusePower = new(1f, 1f, 0f, 0f);
+    internal const int MaxDiffusionProfiles = 16;
+
+    internal static int PackDiffusionProfiles(
+        IReadOnlyList<Scene3DHdrpDiffusionProfile>? profiles,
+        Span<NumericsVector4> shapeParamsAndMaxScatterDists,
+        Span<NumericsVector4> transmissionTintsAndFresnel0,
+        Span<NumericsVector4> worldScalesAndThicknessRemaps,
+        Span<NumericsVector4> dualLobeAndDiffusePower,
+        Span<uint> hashTable,
+        out uint texturingModeFlags,
+        out uint transmissionFlags)
+    {
+        for (int i = 0; i < MaxDiffusionProfiles; i++)
+        {
+            shapeParamsAndMaxScatterDists[i] = NeutralDiffusionShapeParamsAndMaxScatterDist;
+            transmissionTintsAndFresnel0[i] = NeutralDiffusionTransmissionTintAndFresnel0;
+            worldScalesAndThicknessRemaps[i] = NeutralDiffusionWorldScaleAndThicknessRemap;
+            dualLobeAndDiffusePower[i] = NeutralDiffusionDualLobeAndDiffusePower;
+            hashTable[i] = 0u;
+        }
+
+        texturingModeFlags = 0u;
+        transmissionFlags = 0u;
+
+        if (profiles == null || profiles.Count == 0)
+        {
+            return 1;
+        }
+
+        int slot = 1;
+        for (int i = 0; i < profiles.Count && slot < MaxDiffusionProfiles; i++)
+        {
+            var p = profiles[i];
+            if (p.Hash == 0u)
+            {
+                continue;
+            }
+
+            float mult = float.IsFinite(p.ScatteringDistanceMultiplier) ? MathF.Max(p.ScatteringDistanceMultiplier, 0f) : 1f;
+            var sd = new NumericsVector3(
+                float.IsFinite(p.ScatteringDistance.X) ? MathF.Max(p.ScatteringDistance.X, 0f) : 0f,
+                float.IsFinite(p.ScatteringDistance.Y) ? MathF.Max(p.ScatteringDistance.Y, 0f) : 0f,
+                float.IsFinite(p.ScatteringDistance.Z) ? MathF.Max(p.ScatteringDistance.Z, 0f) : 0f) * mult;
+            float maxSd = MathF.Max(sd.X, MathF.Max(sd.Y, sd.Z));
+            var shape = new NumericsVector3(
+                sd.X > 1e-7f ? MathF.Min(16777216f, 1f / sd.X) : 16777216f,
+                sd.Y > 1e-7f ? MathF.Min(16777216f, 1f / sd.Y) : 16777216f,
+                sd.Z > 1e-7f ? MathF.Min(16777216f, 1f / sd.Z) : 16777216f);
+
+            // Exact 99.7% Burley CDF quantile: 1 - 0.25*exp(-u) - 0.75*exp(-u/3) = 0.997 => u = 16.577613.
+            float filterRadius = maxSd * 16.577613f;
+            float worldScale = float.IsFinite(p.WorldScale) ? MathF.Max(p.WorldScale, 0.001f) : 1f;
+            float tMax = float.IsFinite(p.ThicknessRemap.Y) ? MathF.Max(p.ThicknessRemap.Y, 0f) : 5f;
+            float tMin = float.IsFinite(p.ThicknessRemap.X) ? Math.Clamp(p.ThicknessRemap.X, 0f, tMax) : 0f;
+            float ior = float.IsFinite(p.Ior) ? Math.Clamp(p.Ior, 1f, 2f) : 1.4f;
+            float f0 = (ior - 1f) / (ior + 1f);
+            f0 *= f0;
+
+            var tint = new NumericsVector3(
+                float.IsFinite(p.TransmissionTintLinear.X) ? MathF.Max(p.TransmissionTintLinear.X, 0f) : 0f,
+                float.IsFinite(p.TransmissionTintLinear.Y) ? MathF.Max(p.TransmissionTintLinear.Y, 0f) : 0f,
+                float.IsFinite(p.TransmissionTintLinear.Z) ? MathF.Max(p.TransmissionTintLinear.Z, 0f) : 0f) * 0.25f;
+
+            shapeParamsAndMaxScatterDists[slot] = new NumericsVector4(shape, maxSd);
+            transmissionTintsAndFresnel0[slot] = new NumericsVector4(tint, f0);
+            worldScalesAndThicknessRemaps[slot] = new NumericsVector4(worldScale, filterRadius, tMin, tMax - tMin);
+            hashTable[slot] = p.Hash;
+            if (p.TexturingMode != 0u) texturingModeFlags |= 1u << slot;
+            if (p.TransmissionMode != 0u) transmissionFlags |= 1u << slot;
+            slot++;
+        }
+
+        return slot;
+    }
+
+    internal readonly record struct HdrpFogShaderParams(
+        bool Enabled,
+        int ColorMode,
+        NumericsVector4 FogColor,
+        NumericsVector4 MipFogParameters,
+        NumericsVector4 HeightFogBaseScattering,
+        float HeightFogBaseExtinction,
+        float HeightFogBaseHeightRWS,
+        NumericsVector4 HeightFogExponents,
+        float MaxFogDistance);
+
+    internal static HdrpFogShaderParams ComputeHdrpFogShaderParams(
+        in EvaluatedHdrpFog fog,
+        bool fogEnabled,
+        float eyeY)
+    {
+        if (!fogEnabled || !fog.Enabled)
+        {
+            return new HdrpFogShaderParams(
+                Enabled: false,
+                ColorMode: 0,
+                FogColor: default,
+                MipFogParameters: default,
+                HeightFogBaseScattering: default,
+                HeightFogBaseExtinction: 0f,
+                HeightFogBaseHeightRWS: 0f,
+                HeightFogExponents: new NumericsVector4(1f, 1f, 0f, 0f),
+                MaxFogDistance: 5000f);
+        }
+
+        float mfp = float.IsFinite(fog.MeanFreePath) ? MathF.Max(fog.MeanFreePath, 0.05f) : 400f;
+        float extinction = 1f / mfp;
+        float baseH = float.IsFinite(fog.BaseHeight) ? fog.BaseHeight : 0f;
+        float maxH = float.IsFinite(fog.MaximumHeight) ? fog.MaximumHeight : 50f;
+        float layerDepth = MathF.Max(0.01f, maxH - baseH);
+        float scaleHeight = layerDepth * 0.144765f; // 1 / ln(1000)
+        float invScaleHeight = 1f / scaleHeight;
+        float baseHeightRWS = baseH - (float.IsFinite(eyeY) ? eyeY : 0f);
+        float maxDist = float.IsFinite(fog.MaxFogDistance) ? MathF.Max(fog.MaxFogDistance, 1f) : 5000f;
+        int colorMode = fog.ColorMode == 1 ? 1 : 0;
+        var col = colorMode == 1 ? fog.TintLinear : fog.ColorLinear;
+        col = new NumericsVector3(
+            float.IsFinite(col.X) ? MathF.Max(col.X, 0f) : 0f,
+            float.IsFinite(col.Y) ? MathF.Max(col.Y, 0f) : 0f,
+            float.IsFinite(col.Z) ? MathF.Max(col.Z, 0f) : 0f);
+        float mipNear = float.IsFinite(fog.MipFogNear) ? MathF.Max(fog.MipFogNear, 0f) : 0f;
+        float mipFar = float.IsFinite(fog.MipFogFar) ? MathF.Max(fog.MipFogFar, mipNear + 1e-4f) : MathF.Max(1000f, mipNear + 1e-4f);
+        float mipMax = float.IsFinite(fog.MipFogMaxMip) ? Math.Clamp(fog.MipFogMaxMip, 0f, 1f) : 0.5f;
+
+        return new HdrpFogShaderParams(
+            Enabled: true,
+            ColorMode: colorMode,
+            FogColor: new NumericsVector4(col, 0f),
+            MipFogParameters: new NumericsVector4(mipNear, mipFar, mipMax, 0f),
+            HeightFogBaseScattering: new NumericsVector4(extinction, extinction, extinction, 0f),
+            HeightFogBaseExtinction: extinction,
+            HeightFogBaseHeightRWS: baseHeightRWS,
+            HeightFogExponents: new NumericsVector4(invScaleHeight, scaleHeight, 0f, 0f),
+            MaxFogDistance: maxDist);
+    }
 
     internal const string CascadeShadowAtlasSizeUniform = "_CascadeShadowAtlasSize";
     internal const string ShadowAtlasSizeUniform = "_ShadowAtlasSize";
@@ -124,6 +272,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     private static readonly Lazy<ShaderPreviewTexture> DitherMaskLod = new(BuildDitherMaskLod);
 
     private static readonly string[] HdrpShadowQualityKeywords = ["SHADOW_MEDIUM", "SHADOW_LOW", "SHADOW_HIGH", "SHADOW_VERY_HIGH"];
+    private static readonly string[] HdrpDirectionalShadowQualityKeywords = ["DIRECTIONAL_SHADOW_MEDIUM", "DIRECTIONAL_SHADOW_LOW", "DIRECTIONAL_SHADOW_HIGH"];
+    private static readonly string[] HdrpPunctualShadowQualityKeywords = ["PUNCTUAL_SHADOW_MEDIUM", "PUNCTUAL_SHADOW_LOW", "PUNCTUAL_SHADOW_HIGH"];
     private static readonly string[] HdrpAreaShadowQualityKeywords = ["AREA_SHADOW_MEDIUM", "AREA_SHADOW_HIGH"];
     private static readonly string[] HdrpMaskMapKeywords = ["_MASKMAP", "_MASKMAP0", "_MASKMAP1", "_MASKMAP2", "_MASKMAP3"];
     private static readonly string[] HdrpDetailMapKeywords = ["_DETAIL_MAP", "_DETAIL_MAP0", "_DETAIL_MAP1", "_DETAIL_MAP2", "_DETAIL_MAP3"];
@@ -144,10 +294,12 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     private static readonly string[] HdrpShadowCasterStripKeywords =
     [
         "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
-        "LIGHT_LAYERS", "DECALS_OFF", "DECALS_3RT", "DECALS_4RT", "DECAL_SURFACE_GRADIENT",
-        "WRITE_DECAL_BUFFER", "WRITE_NORMAL_BUFFER",
+        "LIGHT_LAYERS", "RENDERING_LAYERS", "DECALS_OFF", "DECALS_3RT", "DECALS_4RT", "DECAL_SURFACE_GRADIENT",
+        "WRITE_DECAL_BUFFER", "WRITE_NORMAL_BUFFER", "WRITE_RENDERING_LAYER", "WRITE_DECAL_BUFFER_AND_RENDERING_LAYER",
         "PROBE_VOLUMES_OFF", "PROBE_VOLUMES_L1", "PROBE_VOLUMES_L2",
         "SHADOW_LOW", "SHADOW_MEDIUM", "SHADOW_HIGH", "SHADOW_VERY_HIGH",
+        "DIRECTIONAL_SHADOW_LOW", "DIRECTIONAL_SHADOW_MEDIUM", "DIRECTIONAL_SHADOW_HIGH",
+        "PUNCTUAL_SHADOW_LOW", "PUNCTUAL_SHADOW_MEDIUM", "PUNCTUAL_SHADOW_HIGH",
         "AREA_SHADOW_MEDIUM", "AREA_SHADOW_HIGH",
         "SCREEN_SPACE_SHADOWS_OFF", "SCREEN_SPACE_SHADOWS_ON",
         "USE_CLUSTERED_LIGHTLIST", "USE_FPTL_LIGHTLIST",
@@ -169,7 +321,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         ["_EnvLightDatas"] = new(288, new byte[288]),
         ["_DecalDatas"] = new(240, new byte[240]),
         ["_HDShadowDatas"] = new(HdShadowDataStride, new byte[HdShadowDataStride]),
-        ["_HDDirectionalShadowData"] = new(DirectionalShadowDataStride, new byte[DirectionalShadowDataStride])
+        ["_HDDirectionalShadowData"] = new(DirectionalShadowDataStride, new byte[DirectionalShadowDataStride]),
+        ["_AmbientProbeData"] = new(16, new byte[16 * 7]),
+        ["_WaterCameraHeightBuffer"] = new(4, new byte[4]),
+        ["_WaterLine"] = new(4, new byte[4]),
+        ["_WaterSurfaceProfiles"] = new(112, new byte[112]),
+        ["_SkyPrecomputedDirections"] = new(12, new byte[12]),
+        ["_AntiLeakData"] = new(4, new byte[4]),
+        ["_APVResIndex"] = new(4, new byte[4]),
+        ["_APVResCellIndices"] = new(12, new byte[12])
     };
 
     internal static LegacyShaderPreviewPass PreparePass(ShaderPreviewReader reader, ShaderPreviewSubShader sub,
@@ -188,13 +348,17 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         bool isDecalEmissive = pass.LightMode.Equals("DecalProjectorForwardEmissive", StringComparison.OrdinalIgnoreCase)
             || pass.LightMode.Equals("DecalMeshForwardEmissive", StringComparison.OrdinalIgnoreCase);
         bool isDecalPass = isDecalMesh || isDecalProjector || isDecalEmissive;
+        bool isDistortionVectors = pass.LightMode.Equals("DistortionVectors", StringComparison.OrdinalIgnoreCase);
 
-        if (declared.Contains("PROBE_VOLUMES_OFF")) active.Add("PROBE_VOLUMES_OFF");
-        if (!isDecalEmissive)
+        if (!isDecalEmissive && !isDistortionVectors)
         {
             if (frame is { } settings)
             {
-                if (settings.LightLayers) active.Add("LIGHT_LAYERS");
+                if (settings.LightLayers)
+                {
+                    if (declared.Contains("LIGHT_LAYERS")) active.Add("LIGHT_LAYERS");
+                    if (declared.Contains("RENDERING_LAYERS")) active.Add("RENDERING_LAYERS");
+                }
                 if (settings.DecalSurfaceGradient) active.Add("DECAL_SURFACE_GRADIENT");
                 active.Add(settings.DecalBufferCount switch
                 {
@@ -220,36 +384,43 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         if (isForward || isForwardOnly)
         {
             AddFirstDeclared(active, declared, HdrpShadowQualityKeywords);
+            AddFirstDeclared(active, declared, HdrpDirectionalShadowQualityKeywords);
+            AddFirstDeclared(active, declared, HdrpPunctualShadowQualityKeywords);
             AddFirstDeclared(active, declared, HdrpAreaShadowQualityKeywords);
             active.Remove("SCREEN_SPACE_SHADOWS_ON");
             active.Remove("SCREEN_SPACE_SHADOWS_OFF");
         }
 
+        string?[] probeVolumeCandidates = BuildProbeVolumeCandidates(declared, active);
         string?[] lightListCandidates = BuildLightListCandidates(declared, isForward, isForwardOnly, transparent);
         string?[] screenSpaceShadowCandidates = BuildScreenSpaceShadowCandidates(declared, isForward || isForwardOnly);
         string?[] depthWriteCandidates = BuildDepthWriteCandidates(declared, isDepthOnly, active);
-        string[][] lightmapCandidates = BuildLightmapCandidates(declared, sceneOptions, isDepthOnly || isDecalPass);
+        string[][] lightmapCandidates = BuildLightmapCandidates(declared, sceneOptions, isDepthOnly || isDecalPass || isDistortionVectors);
 
         Exception? firstError = null;
-        foreach (string? lightList in lightListCandidates)
+        foreach (string? probeVolume in probeVolumeCandidates)
         {
-            foreach (string? ssShadow in screenSpaceShadowCandidates)
+            foreach (string? lightList in lightListCandidates)
             {
-                foreach (string? depthWrite in depthWriteCandidates)
+                foreach (string? ssShadow in screenSpaceShadowCandidates)
                 {
-                    foreach (string[] lmCombo in lightmapCandidates)
+                    foreach (string? depthWrite in depthWriteCandidates)
                     {
-                        var candidate = new HashSet<string>(active, StringComparer.Ordinal);
-                        if (lightList != null) candidate.Add(lightList);
-                        if (ssShadow != null) candidate.Add(ssShadow);
-                        if (depthWrite != null) candidate.Add(depthWrite);
-                        for (int i = 0; i < lmCombo.Length; i++) candidate.Add(lmCombo[i]);
-
-                        if (TryPrepareExact(reader, sub, pass, candidate, values, compatible, out var prepared, out var error))
+                        foreach (string[] lmCombo in lightmapCandidates)
                         {
-                            return prepared!;
+                            var candidate = new HashSet<string>(active, StringComparer.Ordinal);
+                            if (probeVolume != null) candidate.Add(probeVolume);
+                            if (lightList != null) candidate.Add(lightList);
+                            if (ssShadow != null) candidate.Add(ssShadow);
+                            if (depthWrite != null) candidate.Add(depthWrite);
+                            for (int i = 0; i < lmCombo.Length; i++) candidate.Add(lmCombo[i]);
+
+                            if (TryPrepareExact(reader, sub, pass, candidate, values, compatible, out var prepared, out var error))
+                            {
+                                return prepared!;
+                            }
+                            firstError ??= error;
                         }
-                        firstError ??= error;
                     }
                 }
             }
@@ -259,9 +430,14 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         // Unity player builds strip those shading-only keywords from depth-only variants even when GBuffer enables them.
         if (isDepthOnly && !active.Contains("WRITE_NORMAL_BUFFER"))
         {
+            var depthBase = new HashSet<string>(active, StringComparer.Ordinal);
+            if (probeVolumeCandidates.Length > 0 && probeVolumeCandidates[0] != null)
+            {
+                depthBase.Add(probeVolumeCandidates[0]!);
+            }
             for (int i = 0; i < HdrpShadingOnlyStripGroups.Length; i++)
             {
-                if (TryPrepareWithoutKeywords(reader, sub, pass, active, depthWriteCandidates, values, compatible, HdrpShadingOnlyStripGroups[i], out var stripped))
+                if (TryPrepareWithoutKeywords(reader, sub, pass, depthBase, depthWriteCandidates, values, compatible, HdrpShadingOnlyStripGroups[i], out var stripped))
                 {
                     return stripped!;
                 }
@@ -386,43 +562,60 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         int renderQueue = 2000)
     {
         var declared = reader.GetDeclaredKeywords(pass);
-        if (!declared.Contains("WRITE_DECAL_BUFFER"))
+        bool hasDecalOnly = declared.Contains("WRITE_DECAL_BUFFER");
+        bool hasDecalAndLayer = declared.Contains("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
+        if (!hasDecalOnly && !hasDecalAndLayer)
         {
             return null;
         }
 
-        var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
-        active.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
-        active.ExceptWith(HdrpInstancingStripKeywords);
-        active.Add("WRITE_DECAL_BUFFER");
-
-        try
+        var writeKeywords = new List<string>(2);
+        if (frame is { LightLayers: true } && hasDecalAndLayer)
         {
-            var prepared = PreparePass(reader, sub, pass, active, values, compatible, frame, sceneOptions, renderQueue);
-            if (prepared.Keywords.Contains("WRITE_DECAL_BUFFER"))
-            {
-                return prepared;
-            }
+            writeKeywords.Add("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
+            if (hasDecalOnly) writeKeywords.Add("WRITE_DECAL_BUFFER");
         }
-        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        else
         {
-            // Fall through to optional LOD_FADE_CROSSFADE variant retry below.
+            if (hasDecalOnly) writeKeywords.Add("WRITE_DECAL_BUFFER");
+            if (hasDecalAndLayer) writeKeywords.Add("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
         }
 
-        if (declared.Contains("LOD_FADE_CROSSFADE") && !active.Contains("LOD_FADE_CROSSFADE"))
+        foreach (string writeKeyword in writeKeywords)
         {
-            active.Add("LOD_FADE_CROSSFADE");
+            var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
+            active.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
+            active.ExceptWith(HdrpInstancingStripKeywords);
+            active.Add(writeKeyword);
+
             try
             {
                 var prepared = PreparePass(reader, sub, pass, active, values, compatible, frame, sceneOptions, renderQueue);
-                if (prepared.Keywords.Contains("WRITE_DECAL_BUFFER"))
+                if (prepared.Keywords.Contains(writeKeyword))
                 {
                     return prepared;
                 }
             }
             catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
             {
-                return null;
+                // Fall through to optional LOD_FADE_CROSSFADE variant retry below.
+            }
+
+            if (declared.Contains("LOD_FADE_CROSSFADE") && !active.Contains("LOD_FADE_CROSSFADE"))
+            {
+                active.Add("LOD_FADE_CROSSFADE");
+                try
+                {
+                    var prepared = PreparePass(reader, sub, pass, active, values, compatible, frame, sceneOptions, renderQueue);
+                    if (prepared.Keywords.Contains(writeKeyword))
+                    {
+                        return prepared;
+                    }
+                }
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                {
+                    // Try next decal buffer depth keyword if available.
+                }
             }
         }
 
@@ -509,13 +702,41 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         return [null];
     }
 
+    private static string?[] BuildProbeVolumeCandidates(IReadOnlySet<string> declared, IReadOnlySet<string> active)
+    {
+        if (active.Contains("PROBE_VOLUMES_OFF") || active.Contains("PROBE_VOLUMES_L1") || active.Contains("PROBE_VOLUMES_L2"))
+        {
+            return [null];
+        }
+        var list = new List<string?>(3);
+        if (declared.Contains("PROBE_VOLUMES_OFF"))
+        {
+            list.Add("PROBE_VOLUMES_OFF");
+        }
+        else
+        {
+            list.Add(null);
+        }
+        if (declared.Contains("PROBE_VOLUMES_L1")) list.Add("PROBE_VOLUMES_L1");
+        if (declared.Contains("PROBE_VOLUMES_L2")) list.Add("PROBE_VOLUMES_L2");
+        return list.Count > 0 ? list.ToArray() : [null];
+    }
+
     private static string?[] BuildDepthWriteCandidates(IReadOnlySet<string> declared, bool isDepthOnly, IReadOnlySet<string> active)
     {
-        if (isDepthOnly && declared.Contains("WRITE_DECAL_BUFFER") && !active.Contains("WRITE_DECAL_BUFFER"))
+        if (!isDepthOnly
+            || active.Contains("WRITE_DECAL_BUFFER")
+            || active.Contains("WRITE_RENDERING_LAYER")
+            || active.Contains("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER"))
         {
-            return [null, "WRITE_DECAL_BUFFER"];
+            return [null];
         }
-        return [null];
+
+        var list = new List<string?>(4) { null };
+        if (declared.Contains("WRITE_DECAL_BUFFER")) list.Add("WRITE_DECAL_BUFFER");
+        if (declared.Contains("WRITE_RENDERING_LAYER")) list.Add("WRITE_RENDERING_LAYER");
+        if (declared.Contains("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER")) list.Add("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
+        return list.ToArray();
     }
 
     private static string?[] BuildScreenSpaceShadowCandidates(IReadOnlySet<string> declared, bool isForwardPass)
@@ -596,20 +817,32 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     {
         ("_ExposureTexture" or "_PrevExposureTexture", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateExposureTexture(),
         ("_PreIntegratedFGD_GGXDisneyDiffuse", ShaderPreviewTextureDimension.Texture2D) => HdrpDeferredLighting.PreintegratedFgd,
-        ("unity_ProbeVolumeSH" or "_VBufferLighting", ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.CreateSolid3D([0, 0, 0, 0]),
+        ("unity_ProbeVolumeSH" or "_VBufferLighting"
+            or "_APVResL0_L1Rx" or "_APVResL1G_L1Ry" or "_APVResL1B_L1Rz"
+            or "_APVResValidity" or "_SkyOcclusionTexL0L1" or "_SkyShadingDirectionIndicesTex",
+            ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.CreateSolid3D([0, 0, 0, 0]),
+        ("_AtmosphericScatteringLUT", ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.CreateSolid3D([0, 0, 0, 255]),
         ("_DitherMaskLOD", ShaderPreviewTextureDimension.Texture3D) => DitherMaskLod.Value,
         ("_DBufferTexture0" or "_DBufferTexture2" or "_ReflectionAtlas", ShaderPreviewTextureDimension.Texture2DArray)
             => SoftUniformDefaults.CreateSolid2DArray([0, 0, 0, 255], 1),
-        ("_DBufferTexture3" or "_ScreenSpaceShadowsTexture" or "_AmbientOcclusionTexture", ShaderPreviewTextureDimension.Texture2DArray)
+        ("_DBufferTexture3" or "_ScreenSpaceShadowsTexture", ShaderPreviewTextureDimension.Texture2DArray)
             => SoftUniformDefaults.CreateSolid2DArray([255, 255, 255, 255], 1),
         ("_DBufferTexture1", ShaderPreviewTextureDimension.Texture2DArray) => SoftUniformDefaults.CreateSolid2DArray([128, 128, 128, 255], 1),
-        ("_ContactShadowTexture" or "_IndirectDiffuseTexture" or "_SsrLightingTexture" or DecalPrepassTextureName, ShaderPreviewTextureDimension.Texture2DArray)
+        // HDRP stores inverse AO (indirectAmbientOcclusion = 1.0 - tex.x), so 0.0 is unoccluded.
+        ("_AmbientOcclusionTexture" or "_ContactShadowTexture" or "_IndirectDiffuseTexture" or "_SsrLightingTexture"
+            or DecalPrepassTextureName or "_StencilTexture" or "_RefractiveDepthBuffer" or "_WaterGBufferTexture3",
+            ShaderPreviewTextureDimension.Texture2DArray)
             => SoftUniformDefaults.CreateSolid2DArray([0, 0, 0, 0], 1),
-        ("_LtcData", ShaderPreviewTextureDimension.Texture2DArray) => SoftUniformDefaults.CreateSolid2DArray([255, 0, 0, 255], 3),
-        ("_CookieAtlas" or "unity_ShadowMask", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
-        ("_DecalAtlas2D", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateSolid2D([0, 0, 0, 0]),
+        ("_LtcData", ShaderPreviewTextureDimension.Texture2DArray) => HdrpLtcLut.Texture,
+        ("_CookieAtlas" or "unity_ShadowMask" or "_VolumetricCloudsShadowsTexture", ShaderPreviewTextureDimension.Texture2D)
+            => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
+        ("_DecalAtlas2D" or "_Env2DTextures", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateSolid2D([0, 0, 0, 0]),
         ("unity_Lightmap", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateSolid2D([0, 0, 0, 255]),
         ("unity_LightmapInd", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateSolid2D([128, 128, 255, 128]),
+        ("_CameraDepthTexture", ShaderPreviewTextureDimension.Texture2D)
+            => SoftUniformDefaults.CreateSolid2D(reversedZ ? [0, 0, 0, 0] : [255, 255, 255, 255]),
+        ("_CameraDepthTexture", ShaderPreviewTextureDimension.Texture2DArray)
+            => SoftUniformDefaults.CreateSolid2DArray(reversedZ ? [0, 0, 0, 0] : [255, 255, 255, 255], 1),
         ("_ShadowmapAtlas" or "_CachedShadowmapAtlas" or "_ShadowmapCascadeAtlas" or "_ShadowmapAreaAtlas" or "_CachedAreaLightShadowmapAtlas",
             ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateShadowTexture(reversedZ),
         ("_SkyTexture" or "_EnvCubemapTextures", ShaderPreviewTextureDimension.TextureCubeArray)
@@ -663,12 +896,28 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         NumericsVector3 shadowTintLinear = default,
         float shadowDimmer = 0f,
         float penumbraTint = 0f,
-        int shadowMaskChannel = -1)
+        int shadowMaskChannel = -1,
+        int cookieMode = 0,
+        NumericsVector4 cookieScaleOffset = default,
+        NumericsVector3? rightLH = null,
+        NumericsVector3? upLH = null,
+        float lightDimmer = 1f)
     {
-        dest[..DirectionalLightDataStride].Clear();
-        ComputeLightBasis(forwardLH, out var forward, out var right, out var up);
+        if (dest.Length == DirectionalLightDataStrideHdrp17)
+        {
+            WriteDirectionalLightDataHdrp17(
+                dest, forwardLH, linearColorIntensity, lightLayers, affectDiffuse, affectSpecular,
+                shadowIndex, shadowTintLinear, shadowDimmer, penumbraTint, shadowMaskChannel,
+                cookieMode, cookieScaleOffset, rightLH, upLH, lightDimmer);
+            return;
+        }
 
-        // Exact HDRP 14 DirectionalLightData layout (236 bytes, PackingRules.Exact):
+        dest[..DirectionalLightDataStride].Clear();
+        ComputeLightBasis(forwardLH, out var forward, out var computedRight, out var computedUp);
+        var right = rightLH ?? computedRight;
+        var up = upLH ?? computedUp;
+
+        // Exact HDRP 12/14 DirectionalLightData layout (236 bytes, PackingRules.Exact):
         //   0: positionRWS (12), 12: lightLayers (4), 16: lightDimmer (4), 20: volumetricLightDimmer (4),
         //  24: forward (12), 36: cookieMode (4), 40: cookieScaleOffset (16), 56: right (12), 68: shadowIndex (4),
         //  72: up (12), 84: contactShadowIndex (4), 88: color (12), 100: contactShadowMask (4),
@@ -677,8 +926,10 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         // 152: diffuseDimmer (4), 156: specularDimmer (4), 160: penumbraTint (4), 164: isRayTracedContactShadow (4),
         // 168: distanceFromCamera (4).
         BinaryPrimitives.WriteUInt32LittleEndian(dest[12..], lightLayers);
-        BinaryPrimitives.WriteSingleLittleEndian(dest[16..], 1f);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[16..], lightDimmer);
         MemoryMarshal.Write(dest[24..], in forward);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[36..], cookieMode);
+        MemoryMarshal.Write(dest[40..], in cookieScaleOffset);
         MemoryMarshal.Write(dest[56..], in right);
         BinaryPrimitives.WriteInt32LittleEndian(dest[68..], shadowIndex);
         MemoryMarshal.Write(dest[72..], in up);
@@ -693,6 +944,58 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         BinaryPrimitives.WriteSingleLittleEndian(dest[156..], affectSpecular ? 1f : 0f);
         BinaryPrimitives.WriteSingleLittleEndian(dest[160..], penumbraTint);
         BinaryPrimitives.WriteSingleLittleEndian(dest[168..], -1f);
+    }
+
+    internal static void WriteDirectionalLightDataHdrp17(
+        Span<byte> dest,
+        NumericsVector3 forwardLH,
+        NumericsVector3 linearColorIntensity,
+        uint lightLayers,
+        bool affectDiffuse,
+        bool affectSpecular,
+        int shadowIndex = -1,
+        NumericsVector3 shadowTintLinear = default,
+        float shadowDimmer = 0f,
+        float penumbraTint = 0f,
+        int shadowMaskChannel = -1,
+        int cookieMode = 0,
+        NumericsVector4 cookieScaleOffset = default,
+        NumericsVector3? rightLH = null,
+        NumericsVector3? upLH = null,
+        float lightDimmer = 1f)
+    {
+        dest[..DirectionalLightDataStrideHdrp17].Clear();
+        ComputeLightBasis(forwardLH, out var forward, out var computedRight, out var computedUp);
+        var right = rightLH ?? computedRight;
+        var up = upLH ?? computedUp;
+
+        // Exact HDRP 17 DirectionalLightData layout (176 bytes, PackingRules.Exact):
+        //   0: positionRWS (12), 12: lightLayers (4), 16: forward (12), 28: cookieMode (4),
+        //  32: cookieScaleOffset (16), 48: right (12), 60: shadowIndex (4), 64: up (12),
+        //  76: contactShadowIndex (4), 80: color (12), 92: contactShadowMask (4),
+        //  96: shadowTint (12), 108: shadowDimmer (4), 112: volumetricShadowDimmer (4), 116: nonLightMappedOnly (4),
+        // 120: minRoughness (4), 124: screenSpaceShadowIndex (4), 128: shadowMaskSelector (16),
+        // 144: diffuseDimmer (4), 148: specularDimmer (4), 152: lightDimmer (4), 156: volumetricLightDimmer (4),
+        // 160: penumbraTint (4), 164: isRayTracedContactShadow (4), 168: angularDiameter (4), 172: distanceFromCamera (4).
+        BinaryPrimitives.WriteUInt32LittleEndian(dest[12..], lightLayers);
+        MemoryMarshal.Write(dest[16..], in forward);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[28..], cookieMode);
+        MemoryMarshal.Write(dest[32..], in cookieScaleOffset);
+        MemoryMarshal.Write(dest[48..], in right);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[60..], shadowIndex);
+        MemoryMarshal.Write(dest[64..], in up);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[76..], -1);
+        MemoryMarshal.Write(dest[80..], in linearColorIntensity);
+        MemoryMarshal.Write(dest[96..], in shadowTintLinear);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[108..], shadowDimmer);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[120..], 0.002f);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[124..], InvalidScreenSpaceShadowIndex);
+        WriteShadowMaskSelector(dest[128..], shadowMaskChannel);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[144..], affectDiffuse ? 1f : 0f);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[148..], affectSpecular ? 1f : 0f);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[152..], lightDimmer);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[160..], penumbraTint);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[172..], -1f);
     }
 
     internal static void WritePunctualLightData(
@@ -715,45 +1018,68 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         float shadowDimmer = 0f,
         float penumbraTint = 0f,
         int shadowMaskChannel = -1,
-        float lightDimmer = 1f)
+        float lightDimmer = 1f,
+        NumericsVector3? rightLH = null,
+        NumericsVector3? upLH = null,
+        NumericsVector4? size = null,
+        int cookieMode = 0,
+        NumericsVector4 cookieScaleOffset = default,
+        float iesCut = 1f,
+        float boxLightSafeExtent = 1f)
     {
         dest[..PunctualLightDataStride].Clear();
-        ComputeLightBasis(forwardLH, out var forward, out var right, out var up);
+        ComputeLightBasis(forwardLH, out var forward, out var computedRight, out var computedUp);
+        var right = rightLH ?? computedRight;
+        var up = upLH ?? computedUp;
         float effectiveScale = rangeAttenuationScale > 0f
             ? rangeAttenuationScale
             : (range > 1e-6f ? MathF.Sqrt(MathF.Max(0f, rangeAttenuationBias)) / (range * range) : 0f);
 
-        // Exact HDRP 14 LightData layout (224 bytes, PackingRules.Exact):
+        // Exact HDRP 12/14/17 LightData layout (224 bytes, PackingRules.Exact):
         //   0: positionRWS (12), 12: lightLayers (4), 16: lightDimmer (4), 20: volumetricLightDimmer (4),
-        //  24: angleScale (4), 28: angleOffset (4), 32: forward (12), 44: iesIndex (4), 48: lightType (4),
+        //  24: angleScale (4), 28: angleOffset (4), 32: forward (12), 44: iesCut (4), 48: lightType (4),
         //  52: right (12), 64: penumbraTint (4), 68: range (4), 72: cookieMode (4), 76: shadowIndex (4),
         //  80: up (12), 92: rangeAttenuationScale (4), 96: color (12), 108: rangeAttenuationBias (4),
         // 112: cookieScaleOffset (16), 128: shadowTint (12), 140: shadowDimmer (4),
         // 144: volumetricShadowDimmer (4), 148: nonLightMappedOnly (4), 152: minRoughness (4),
-        // 156: contactShadowMask (4), 160: shadowMaskSelector (16), 176: size (8; x = radiusSq),
-        // 196: diffuseDimmer (4), 200: specularDimmer (4).
+        // 156: screenSpaceShadowIndex (4), 160: shadowMaskSelector (16),
+        // 176: size (16; punctual x = radiusSq; area xy = width/height, z = cosBarnDoor, w = barnDoorLen),
+        // 192: contactShadowMask (4), 196: diffuseDimmer (4), 200: specularDimmer (4),
+        // 216: isRayTracedContactShadow (4), 220: boxLightSafeExtent (4).
         MemoryMarshal.Write(dest[0..], in positionRWS);
         BinaryPrimitives.WriteUInt32LittleEndian(dest[12..], lightLayers);
         BinaryPrimitives.WriteSingleLittleEndian(dest[16..], lightDimmer);
         BinaryPrimitives.WriteSingleLittleEndian(dest[24..], angleScale);
         BinaryPrimitives.WriteSingleLittleEndian(dest[28..], angleOffset);
         MemoryMarshal.Write(dest[32..], in forward);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[44..], iesCut);
         BinaryPrimitives.WriteInt32LittleEndian(dest[48..], lightType);
         MemoryMarshal.Write(dest[52..], in right);
         BinaryPrimitives.WriteSingleLittleEndian(dest[64..], penumbraTint);
         BinaryPrimitives.WriteSingleLittleEndian(dest[68..], range);
+        BinaryPrimitives.WriteInt32LittleEndian(dest[72..], cookieMode);
         BinaryPrimitives.WriteInt32LittleEndian(dest[76..], shadowIndex);
         MemoryMarshal.Write(dest[80..], in up);
         BinaryPrimitives.WriteSingleLittleEndian(dest[92..], effectiveScale);
         MemoryMarshal.Write(dest[96..], in linearColorIntensity);
         BinaryPrimitives.WriteSingleLittleEndian(dest[108..], rangeAttenuationBias);
+        MemoryMarshal.Write(dest[112..], in cookieScaleOffset);
         MemoryMarshal.Write(dest[128..], in shadowTintLinear);
         BinaryPrimitives.WriteSingleLittleEndian(dest[140..], shadowDimmer);
         BinaryPrimitives.WriteSingleLittleEndian(dest[152..], 0.002f);
         WriteShadowMaskSelector(dest[160..], shadowMaskChannel);
-        BinaryPrimitives.WriteSingleLittleEndian(dest[176..], radiusSq);
+        if (size.HasValue)
+        {
+            var packedSize = size.Value;
+            MemoryMarshal.Write(dest[176..], in packedSize);
+        }
+        else
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(dest[176..], radiusSq);
+        }
         BinaryPrimitives.WriteSingleLittleEndian(dest[196..], affectDiffuse ? 1f : 0f);
         BinaryPrimitives.WriteSingleLittleEndian(dest[200..], affectSpecular ? 1f : 0f);
+        BinaryPrimitives.WriteSingleLittleEndian(dest[220..], boxLightSafeExtent);
     }
 
     internal static void WriteDirectionalShadowData(
@@ -761,15 +1087,20 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         ReadOnlySpan<NumericsVector4> sphereCascades,
         NumericsVector3 cascadeDirection,
         int cascadeCount,
-        NumericsVector4 cascadeBorders)
+        NumericsVector4 cascadeBorders,
+        float fadeScale = 0f,
+        float fadeBias = 0f)
     {
-        dest[..DirectionalShadowDataStride].Clear();
+        bool isHdrp14OrNewer = dest.Length >= DirectionalShadowDataStrideHdrp14;
+        dest[..(isHdrp14OrNewer ? DirectionalShadowDataStrideHdrp14 : DirectionalShadowDataStrideHdrp12)].Clear();
 
-        // Exact HDRP 14 HDDirectionalShadowData layout (96 bytes):
-        //   0..63: sphereCascades[4] (centerRWS.xyz, radiusSq)
-        //  64..75: cascadeDirection (light forward)
-        //  76..79: cascadeCount (stored as float, ftoi'd in shader)
-        //  80..95: cascadeBorders (cascadeShadowBorder0..3)
+        // Exact HDRP HDDirectionalShadowData layout (96B in HDRP 12; 104B in HDRP 14/17):
+        //    0..63: sphereCascades[4] (centerRWS.xyz, radiusSq)
+        //   64..75: cascadeDirection (light forward)
+        //   76..79: cascadeCount (stored as float, ftoi'd in shader)
+        //   80..95: cascadeBorders (cascadeShadowBorder0..3)
+        //   96..99: fadeScale (HDRP 14/17)
+        // 100..103: fadeBias  (HDRP 14/17)
         int count = Math.Min(4, sphereCascades.Length);
         for (int i = 0; i < count; i++)
         {
@@ -779,6 +1110,11 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         MemoryMarshal.Write(dest[64..], in cascadeDirection);
         BinaryPrimitives.WriteSingleLittleEndian(dest[76..], Math.Clamp(cascadeCount, 0, 4));
         MemoryMarshal.Write(dest[80..], in cascadeBorders);
+        if (isHdrp14OrNewer)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(dest[96..], fadeScale);
+            BinaryPrimitives.WriteSingleLittleEndian(dest[100..], fadeBias);
+        }
     }
 
     internal static void WriteHdShadowData(
@@ -795,11 +1131,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         NumericsVector3 cacheTranslationDelta = default,
         float isInCachedAtlas = 0f,
         NumericsVector4 zBufferParam = default,
-        Matrix shadowToWorld = default)
+        Matrix shadowToWorld = default,
+        NumericsVector4 shadowFilterParams0 = default,
+        NumericsVector4 dirLightPCSSParams0 = default,
+        NumericsVector4 dirLightPCSSParams1 = default)
     {
-        dest[..HdShadowDataStride].Clear();
+        bool isHdrp17 = dest.Length >= HdShadowDataStrideHdrp17;
+        dest[..(isHdrp17 ? HdShadowDataStrideHdrp17 : HdShadowDataStride)].Clear();
 
-        // Exact HDRP 14 HDShadowData layout (208 bytes):
+        // Exact HDRP HDShadowData layout (208B in HDRP 12/14; 240B in HDRP 17):
         //    0..35: row-major float3x3 rot (row0 @0, row1 @12, row2 @24)
         //   36..47: float3 pos (ortho: view translation; perspective: camera-relative light world pos)
         //   48..63: float4 proj (P00, P11, P22, P23; proj.y opposite D3D11 RT M22 sign)
@@ -808,9 +1148,10 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         //   76..79: float normalBias
         //   80..95: float4 zBufferParam
         //  96..103: float2 shadowMapSize (tile size in texels)
-        // 128..139: float3 cacheTranslationDelta
-        // 140..143: float isInCachedAtlas (0 = _ShadowmapAtlas, >0 = _CachedShadowmapAtlas)
-        // 144..207: float4x4 shadowToWorld
+        // 112..127: float4 shadowFilterParams0
+        // HDRP 12/14 (208B): 128..139 cacheTranslationDelta, 140..143 isInCachedAtlas, 144..207 shadowToWorld
+        // HDRP 17    (240B): 128..143 dirLightPCSSParams0, 144..159 dirLightPCSSParams1,
+        //                    160..171 cacheTranslationDelta, 172..175 isInCachedAtlas, 176..239 shadowToWorld
         MemoryMarshal.Write(dest[0..], in rotRow0);
         MemoryMarshal.Write(dest[12..], in rotRow1);
         MemoryMarshal.Write(dest[24..], in rotRow2);
@@ -821,9 +1162,21 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         BinaryPrimitives.WriteSingleLittleEndian(dest[76..], normalBias);
         MemoryMarshal.Write(dest[80..], in zBufferParam);
         MemoryMarshal.Write(dest[96..], in shadowMapSize);
-        MemoryMarshal.Write(dest[128..], in cacheTranslationDelta);
-        BinaryPrimitives.WriteSingleLittleEndian(dest[140..], isInCachedAtlas);
-        MemoryMarshal.Write(dest[144..], in shadowToWorld);
+        MemoryMarshal.Write(dest[112..], in shadowFilterParams0);
+        if (isHdrp17)
+        {
+            MemoryMarshal.Write(dest[128..], in dirLightPCSSParams0);
+            MemoryMarshal.Write(dest[144..], in dirLightPCSSParams1);
+            MemoryMarshal.Write(dest[160..], in cacheTranslationDelta);
+            BinaryPrimitives.WriteSingleLittleEndian(dest[172..], isInCachedAtlas);
+            MemoryMarshal.Write(dest[176..], in shadowToWorld);
+        }
+        else
+        {
+            MemoryMarshal.Write(dest[128..], in cacheTranslationDelta);
+            BinaryPrimitives.WriteSingleLittleEndian(dest[140..], isInCachedAtlas);
+            MemoryMarshal.Write(dest[144..], in shadowToWorld);
+        }
     }
 
     private static void ComputeLightBasis(NumericsVector3 forwardLH, out NumericsVector3 forward, out NumericsVector3 right, out NumericsVector3 up)
@@ -873,7 +1226,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         value = default;
         if (arraySize != 1)
         {
-            if (name == "_PlanarCaptureVP" && arraySize == 16 && (uint)element < 16u)
+            if ((name is "_PlanarCaptureVP" or "_PlanarCaptureVPWL" && arraySize == 16 && (uint)element < 16u)
+                || (name == "_Env2DCaptureVP" && arraySize == 32 && (uint)element < 32u))
             {
                 value = Matrix.Identity;
                 return true;
@@ -894,9 +1248,11 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_NonJitteredViewProjMatrix":
             case "_PrevViewProjMatrix": value = view * ctx.Projection; return true;
             case "_InvViewProjMatrix":
+            case "_NonJitteredInvViewProjMatrix":
             case "_PrevInvViewProjMatrix": return Matrix.Invert(view * ctx.Projection, out value);
             case "unity_MatrixPreviousM":
             case "unity_MatrixPreviousMI":
+            case "_UnderWaterSurfaceTransform_Inverse":
             case NormalToWorldUniform: value = Matrix.Identity; return true;
             default: return false;
         }
@@ -913,11 +1269,30 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
                 value = ExtractFrustumPlane(in vp, element, ctx.Projection.M33 >= 0f && ctx.Projection.M43 > 0f);
                 return true;
             }
-            if ((name == "_PlanarScaleOffset" && arraySize == 16 && (uint)element < 16u) ||
-                (name == "_CubeScaleOffset" && arraySize == 128 && (uint)element < 128u) ||
-                (name is "_ShapeParamsAndMaxScatterDists" or "_TransmissionTintsAndFresnel0"
-                    or "_WorldScalesAndFilterRadiiAndThicknessRemaps" or "_DiffusionProfileHashTable"
-                    && arraySize == 16 && (uint)element < 16u))
+            if (arraySize == 16 && (uint)element < 16u)
+            {
+                switch (name)
+                {
+                    case "_ShapeParamsAndMaxScatterDists":
+                        value = NeutralDiffusionShapeParamsAndMaxScatterDist;
+                        return true;
+                    case "_TransmissionTintsAndFresnel0":
+                        value = NeutralDiffusionTransmissionTintAndFresnel0;
+                        return true;
+                    case "_WorldScalesAndFilterRadiiAndThicknessRemaps":
+                        value = NeutralDiffusionWorldScaleAndThicknessRemap;
+                        return true;
+                    case "_DualLobeAndDiffusePower":
+                        value = NeutralDiffusionDualLobeAndDiffusePower;
+                        return true;
+                    case "_DiffusionProfileHashTable":
+                    case "_PlanarScaleOffset":
+                    case "_PlanarScaleOffsetWL":
+                        return true;
+                }
+            }
+            if ((name is "_CubeScaleOffset" or "_CubeScaleOffsetWL" && arraySize == 128 && (uint)element < 128u)
+                || (name is "_Env2DCaptureForward" or "_Env2DAtlasScaleOffset" && arraySize == 32 && (uint)element < 32u))
             {
                 return true;
             }
@@ -932,12 +1307,14 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_ShadowBias": return true;
             case "_LightDirection": value = new(ctx.Draw.Light.Direction, 0); return true;
             case "_ProjectionParams": value = new(-1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, 1f / ShaderPreviewCamera.Far); return true;
+            case "_InvProjParams": value = ComputeInvProjParams(ctx.Projection); return true;
             case "_ProbeExposureScale": value = NumericsVector4.One; return true;
             case "unity_LightmapST":
             case "unity_DynamicLightmapST":
             case "unity_Lightmap_HDR":
             case "_ScreenCoordScaleBias":
             case "_CookieAtlasData":
+            case "_PlanarAtlasData":
             case "_ReflectionAtlasCubeData":
             case "_ReflectionAtlasPlanarData": value = new(1, 1, 0, 0); return true;
             case "unity_MotionVectorsParams": return true;
@@ -953,6 +1330,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_RTHandlePostProcessScaleHistory":
             case "_DynamicResolutionFullscreenScale":
             case "_ScreenSizeOverride":
+            case "_ColorPyramidUvScaleAndLimitCurrentFrame":
             case "_ColorPyramidUvScaleAndLimitPrevFrame":
             case "_GlobalMipBiasPow2":
             case "_DeExposureMultiplier":
@@ -982,16 +1360,31 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_IntensityMultiplier":
             case "_ColorSaturation":
             case "_AlphaSaturation":
-            case "_AlphaMultiplier": value = NumericsVector4.One; return true;
+            case "_AlphaMultiplier":
+            case "_VolumetricCloudsShadowScale":
+            case "_VolumetricCloudsFallBackValue":
+            case "_UnderWaterCausticsTilingFactor":
+            case "_UnderWaterCausticsRegionSize":
+            case "_CelestialLightExposure":
+            case "_PoolDim_MinBrickSize":
+            case "_RcpPoolDim_XY": value = NumericsVector4.One; return true;
             case "_DecalAtlasResolution": value = new(1, 1, 0, 0); return true;
+            case "_BoundsSS": value = new(0f, 0f, -1f, 1f); return true;
+            case "_UpDirectionY": value = new(1f, 0f, 0f, 0f); return true;
+            case "_UnderWaterSurfaceIndex": value = new(-1f, 0f, 0f, 0f); return true;
             case "_TimeParameters":
             case "_LastTimeParameters": value = new(ctx.Time, MathF.Sin(ctx.Time), MathF.Cos(ctx.Time), 0); return true;
             case "_IndirectDiffuseLightingLayers":
             case "_ReflectionLightingLayers":
-            case "_DirectionalLightLayerMask": value = new(255, 0, 0, 0); return true;
-            case "_DirectionalLightCount": value = new(ctx.Scene.Lights.Count, 0, 0, 0); return true;
+            case "_DirectionalLightLayerMask":
+            case "_ProbeVolumeLayerMask": value = new(255, 0, 0, 0); return true;
+            case "_DirectionalLightCount":
+            case "_WorldDirectionalLightCount": value = new(ctx.Scene.Lights.Count, 0, 0, 0); return true;
             case "_DirectionalShadowIndex": value = new(-1, 0, 0, 0); return true;
-            case "_EnableLightLayers": value = ctx.Scene.HdrpSettings is { LightLayers: true } ? new(1, 0, 0, 0) : default; return true;
+            case "_HdrpGeneration": value = new(14, 0, 0, 0); return true;
+            case "_EnableLightLayers":
+            case "_EnableRenderingLayers": value = ctx.Scene.HdrpSettings is { LightLayers: true } ? new(1, 0, 0, 0) : default; return true;
+            case "_DiffusionProfileCount": value = new(1, 0, 0, 0); return true;
             case "_NumTileFtplX": value = new((ctx.Width + 15) / 16, 0, 0, 0); return true;
             case "_NumTileFtplY": value = new((ctx.Height + 15) / 16, 0, 0, 0); return true;
             case "_NumTileClusteredX": value = new((ctx.Width + 31) / 32, 0, 0, 0); return true;
@@ -1011,6 +1404,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_AerosolDensityFalloff": value = new(1f / 1200f, 0, 0, 0); return true;
             case "_AerosolScaleHeight": value = new(1200f, 0, 0, 0); return true;
             case "_PlanetCenterPosition": value = new(0, -6378100f, 0, 0); return true;
+            case "_PlanetCenterRadius": value = new(0, -6378100f, 0, 6378100f); return true;
+            case "_PlanetUpAltitude": value = new(0, 1f, 0, 0); return true;
+            case "_GroundAlbedo_PlanetRadius": value = new(0, 0, 0, 6378100f); return true;
+            case "_OzoneScaleOffset": value = new(2f / 30000f, -2f * 10000f / 30000f - 1f, 0f, 0f); return true;
+            case "_OzoneLayerStart": value = new(6388100f, 0f, 0f, 0f); return true;
+            case "_OzoneLayerEnd": value = new(6418100f, 0f, 0f, 0f); return true;
+            case "_MinLoadedCellInEntries_IndirectionEntryDim":
+            case "_MaxLoadedCellInEntries_RcpIndirectionEntryDim": value = new(0f, 0f, 0f, 1f); return true;
+            case "_EntryCount_X_XY_LeakReduction": value = new(1f, 1f, 1f, 0f); return true;
             case "_EnableRecursiveRayTracing":
             case "_IndirectDiffuseMode":
             case "_GlobalMipBias":
@@ -1040,6 +1442,9 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_PunctualLightCount":
             case "_AreaLightCount":
             case "_EnvLightCount":
+            case "_WorldPunctualLightCount":
+            case "_WorldAreaLightCount":
+            case "_WorldEnvLightCount":
             case "_EnvLightSkyEnabled":
             case "_CascadeShadowCount":
             case "_EnableSkyReflection":
@@ -1057,7 +1462,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_EnableSubsurfaceScattering":
             case "_TexturingModeFlags":
             case "_TransmissionFlags":
-            case "_DiffusionProfileCount":
             case "_FrameCount":
             case "_EnableRayTracedReflections":
             case "_RaytracingFrameIndex":
@@ -1072,9 +1476,47 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_GroundAlbedo":
             case "_AerosolSeaLevelExtinction":
             case "_HorizonZenithShiftPower":
-            case "_HorizonZenithShiftScale": return true;
+            case "_HorizonZenithShiftScale":
+            case "_OzoneSeaLevelExtinction":
+            case "_CelestialLightCount":
+            case "_CelestialBodyCount":
+            case "_VolumetricCloudsBottomAltitude":
+            case "_UpDirectionX":
+            case "_BufferStride":
+            case "_EnableWater":
+            case "_WaterAmbientProbe":
+            case "_UnderWaterScatteringExtinction":
+            case "_UnderWaterUpHeight":
+            case "_UnderWaterCausticsIntensity":
+            case "_UnderWaterCausticsPlaneBlendDistance":
+            case "_UnderWaterCausticsMaxLOD":
+            case "_UnderWaterCausticsShadowIntensity":
+            case "_CustomOutputForCustomPass":
+            case "_PreRefractionPass":
+            case "_SpecularFade":
+            case "_EnableComputeThickness":
+            case "_RayTracingCheckerIndex":
+            case "_VolumetricCloudsShadowOriginToggle":
+            case "_Offset_LayerCount":
+            case "_MinEntryPos_Noise":
+            case "_Biases_NormalizationClamp":
+            case "_FrameIndex_Weights": return true;
             default: return false;
         }
+    }
+
+    private static NumericsVector4 ComputeInvProjParams(in Matrix proj)
+    {
+        if (MathF.Abs(proj.M11) < 1e-8f || MathF.Abs(proj.M22) < 1e-8f || MathF.Abs(proj.M43) < 1e-8f)
+        {
+            return new NumericsVector4(0f, 0f, 1f, 0f);
+        }
+        float invP23 = 1f / proj.M43;
+        float x = (proj.M13 / proj.M11) * invP23;
+        float y = (proj.M23 / proj.M22) * invP23;
+        float z = invP23;
+        float w = proj.M33 * invP23;
+        return new NumericsVector4(x * 2f, y * 2f, z, w - x - y);
     }
 
     private static NumericsVector4 ExtractFrustumPlane(in Matrix vp, int index, bool reversedZ)
@@ -1100,6 +1542,171 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
 
     public IReadOnlyList<ShaderPreviewOperation> PostProcessOperations(ShaderPreviewReader reader,
         ShaderPreviewSubShader subShader, IReadOnlyList<ShaderPreviewOperation> operations, IReadOnlyList<ShaderPreviewLight> lights,
-        Dictionary<string, NumericsVector4> values, Dictionary<string, ShaderPreviewTexture> textures, int renderSize) =>
-        HdrpDeferredLighting.AddResolve(operations, lights[0], renderSize);
+        Dictionary<string, NumericsVector4> values, Dictionary<string, ShaderPreviewTexture> textures, int renderSize)
+    {
+        var resolved = HdrpDeferredLighting.AddResolve(operations, lights[0], renderSize);
+        List<ShaderPreviewOperation>? rewritten = null;
+        for (int i = 0; i < resolved.Count; i++)
+        {
+            if (resolved[i] is ShaderPreviewDraw draw && TryBuildStrideAdaptedBuffers(draw, lights, out var adapted))
+            {
+                if (rewritten == null)
+                {
+                    rewritten = new List<ShaderPreviewOperation>(resolved.Count);
+                    for (int k = 0; k < i; k++) rewritten.Add(resolved[k]);
+                }
+                rewritten.Add(draw with { StructuredBuffers = adapted });
+            }
+            else if (rewritten != null)
+            {
+                rewritten.Add(resolved[i]);
+            }
+        }
+        return rewritten ?? resolved;
+    }
+
+    private static bool TryBuildStrideAdaptedBuffers(
+        ShaderPreviewDraw draw,
+        IReadOnlyList<ShaderPreviewLight> lights,
+        out IReadOnlyDictionary<string, ShaderPreviewStructuredBufferData> adapted)
+    {
+        Dictionary<string, ShaderPreviewStructuredBufferData>? updated = null;
+        foreach (var stage in draw.Pass.Stages)
+        {
+            foreach (var binding in stage.StructuredBuffers)
+            {
+                if (binding.Name == "_DirectionalLightDatas"
+                    && TryReadDxbcStructuredStride(stage.Bytecode, binding.Slot, out int dirStride)
+                    && dirStride == DirectionalLightDataStrideHdrp17)
+                {
+                    updated ??= draw.StructuredBuffers != null
+                        ? new Dictionary<string, ShaderPreviewStructuredBufferData>(draw.StructuredBuffers, StringComparer.Ordinal)
+                        : new Dictionary<string, ShaderPreviewStructuredBufferData>(StringComparer.Ordinal);
+                    int count = Math.Max(1, lights.Count);
+                    var dirBytes = new byte[count * DirectionalLightDataStrideHdrp17];
+                    for (int i = 0; i < lights.Count; i++)
+                    {
+                        var l = lights[i];
+                        WriteDirectionalLightDataHdrp17(
+                            dirBytes.AsSpan(i * DirectionalLightDataStrideHdrp17, DirectionalLightDataStrideHdrp17),
+                            forwardLH: -l.Direction,
+                            linearColorIntensity: l.Color,
+                            lightLayers: 255u,
+                            affectDiffuse: true,
+                            affectSpecular: true);
+                    }
+                    updated["_DirectionalLightDatas"] = new(DirectionalLightDataStrideHdrp17, dirBytes);
+                }
+                else if (binding.Name == "_HDDirectionalShadowData"
+                    && TryReadDxbcStructuredStride(stage.Bytecode, binding.Slot, out int dirShadowStride)
+                    && dirShadowStride == DirectionalShadowDataStrideHdrp14)
+                {
+                    updated ??= draw.StructuredBuffers != null
+                        ? new Dictionary<string, ShaderPreviewStructuredBufferData>(draw.StructuredBuffers, StringComparer.Ordinal)
+                        : new Dictionary<string, ShaderPreviewStructuredBufferData>(StringComparer.Ordinal);
+                    updated["_HDDirectionalShadowData"] = new(DirectionalShadowDataStrideHdrp14, new byte[DirectionalShadowDataStrideHdrp14]);
+                }
+                else if (binding.Name == "_HDShadowDatas"
+                    && TryReadDxbcStructuredStride(stage.Bytecode, binding.Slot, out int shadowStride)
+                    && shadowStride == HdShadowDataStrideHdrp17)
+                {
+                    updated ??= draw.StructuredBuffers != null
+                        ? new Dictionary<string, ShaderPreviewStructuredBufferData>(draw.StructuredBuffers, StringComparer.Ordinal)
+                        : new Dictionary<string, ShaderPreviewStructuredBufferData>(StringComparer.Ordinal);
+                    updated["_HDShadowDatas"] = new(HdShadowDataStrideHdrp17, new byte[HdShadowDataStrideHdrp17]);
+                }
+            }
+        }
+
+        if (updated != null)
+        {
+            adapted = new ReadOnlyDictionary<string, ShaderPreviewStructuredBufferData>(updated);
+            return true;
+        }
+
+        adapted = default!;
+        return false;
+    }
+
+    internal static bool TryReadDxbcStructuredStride(byte[] bytecode, int targetSlot, out int stride)
+    {
+        stride = 0;
+        ReadOnlySpan<byte> span = bytecode;
+        if (span.Length < 32 || !span[..4].SequenceEqual("DXBC"u8))
+        {
+            return false;
+        }
+
+        uint totalSize = BinaryPrimitives.ReadUInt32LittleEndian(span[24..]);
+        if (totalSize != (uint)span.Length)
+        {
+            return false;
+        }
+
+        uint chunkCount = BinaryPrimitives.ReadUInt32LittleEndian(span[28..]);
+        if (chunkCount > 64 || chunkCount * 4 > (uint)(span.Length - 32))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> program = default;
+        for (uint i = 0; i < chunkCount; i++)
+        {
+            uint offset = BinaryPrimitives.ReadUInt32LittleEndian(span[(int)(32 + i * 4)..]);
+            if (offset < 32 + chunkCount * 4 || offset > (uint)(span.Length - 8))
+            {
+                return false;
+            }
+            var chunk = span[(int)offset..];
+            uint len = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
+            if (len > (uint)(chunk.Length - 8))
+            {
+                return false;
+            }
+            if (chunk[..4].SequenceEqual("SHEX"u8) || chunk[..4].SequenceEqual("SHDR"u8))
+            {
+                program = chunk.Slice(8, (int)len);
+                break;
+            }
+        }
+
+        if (program.Length < 8 || (program.Length & 3) != 0)
+        {
+            return false;
+        }
+
+        int pos = 8;
+        while (pos + 4 <= program.Length)
+        {
+            uint token = BinaryPrimitives.ReadUInt32LittleEndian(program[pos..]);
+            uint opcode = token & 0x7FFu;
+            uint words = opcode == 53u
+                ? (pos + 8 <= program.Length ? BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]) : 0u)
+                : (token >> 24) & 0x7Fu;
+            if (words == 0 || words > (uint)((program.Length - pos) / 4))
+            {
+                break;
+            }
+
+            // DclResourceStructured (opcode 162): [opcode, operandToken, slotIndex, byteStride]
+            if (opcode == 162u && words == 4u && (token & 0x80000000u) == 0)
+            {
+                uint operand = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]);
+                if (((operand >> 20) & 3u) == 1u && (operand & 0x9FC00000u) == 0)
+                {
+                    int slot = (int)BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 8)..]);
+                    uint declared = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 12)..]);
+                    if (slot == targetSlot && declared is >= 4u and <= 4096u && (declared & 3u) == 0)
+                    {
+                        stride = (int)declared;
+                        return true;
+                    }
+                }
+            }
+
+            pos += (int)words * 4;
+        }
+
+        return false;
+    }
 }

@@ -210,7 +210,8 @@ public readonly record struct Scene3DHdrpFrameSettings(
     int PunctualShadowResolution0 = 256,
     int PunctualShadowResolution1 = 512,
     int PunctualShadowResolution2 = 1024,
-    int PunctualShadowResolution3 = 2048)
+    int PunctualShadowResolution3 = 2048,
+    int HdrpGeneration = 14)
 {
     public int ResolveDirectionalShadowResolution(int level) => level switch
     {
@@ -395,14 +396,34 @@ public sealed record Scene3DHdrpExposureOverride(
     float? FixedExposure = null,
     float? Compensation = null,
     float? LimitMin = null,
-    float? LimitMax = null)
+    float? LimitMax = null,
+    int? MeteringMode = null,
+    int? AdaptationMode = null,
+    float? AdaptationSpeedDarkToLight = null,
+    float? AdaptationSpeedLightToDark = null,
+    float? HistogramLowPercent = null,
+    float? HistogramHighPercent = null,
+    int? TargetMidGray = null,
+    System.Numerics.Vector2? ProceduralCenter = null,
+    System.Numerics.Vector2? ProceduralRadii = null,
+    float? ProceduralSoftness = null)
 {
     public bool HasAnyOverride =>
         Mode.HasValue
         || FixedExposure.HasValue
         || Compensation.HasValue
         || LimitMin.HasValue
-        || LimitMax.HasValue;
+        || LimitMax.HasValue
+        || MeteringMode.HasValue
+        || AdaptationMode.HasValue
+        || AdaptationSpeedDarkToLight.HasValue
+        || AdaptationSpeedLightToDark.HasValue
+        || HistogramLowPercent.HasValue
+        || HistogramHighPercent.HasValue
+        || TargetMidGray.HasValue
+        || ProceduralCenter.HasValue
+        || ProceduralRadii.HasValue
+        || ProceduralSoftness.HasValue;
 }
 
 public sealed record Scene3DHdrpTonemappingOverride(
@@ -453,6 +474,126 @@ public sealed record Scene3DHdrpShadowSettingsOverride(
         || CascadeShadowBorder3.HasValue;
 }
 
+public sealed record Scene3DHdrpFogOverride(
+    bool? Enabled = null,
+    int? ColorMode = null,
+    System.Numerics.Vector3? ColorLinear = null,
+    System.Numerics.Vector3? TintLinear = null,
+    float? MaxFogDistance = null,
+    float? MipFogMaxMip = null,
+    float? MipFogNear = null,
+    float? MipFogFar = null,
+    float? BaseHeight = null,
+    float? MaximumHeight = null,
+    float? MeanFreePath = null,
+    bool? EnableVolumetricFog = null)
+{
+    public bool HasAnyOverride =>
+        Enabled.HasValue
+        || ColorMode.HasValue
+        || ColorLinear.HasValue
+        || TintLinear.HasValue
+        || MaxFogDistance.HasValue
+        || MipFogMaxMip.HasValue
+        || MipFogNear.HasValue
+        || MipFogFar.HasValue
+        || BaseHeight.HasValue
+        || MaximumHeight.HasValue
+        || MeanFreePath.HasValue
+        || EnableVolumetricFog.HasValue;
+}
+
+public sealed record Scene3DHdrpBloomOverride(
+    float? Threshold = null,
+    float? Intensity = null,
+    float? Scatter = null,
+    System.Numerics.Vector3? TintLinear = null,
+    float? DirtIntensity = null)
+{
+    public bool HasAnyOverride =>
+        Threshold.HasValue
+        || Intensity.HasValue
+        || Scatter.HasValue
+        || TintLinear.HasValue
+        || DirtIntensity.HasValue;
+}
+
+public sealed record Scene3DHdrpVignetteOverride(
+    int? Mode = null,
+    System.Numerics.Vector3? ColorLinear = null,
+    System.Numerics.Vector2? Center = null,
+    float? Intensity = null,
+    float? Smoothness = null,
+    float? Roundness = null,
+    bool? Rounded = null,
+    float? Opacity = null)
+{
+    public bool HasAnyOverride =>
+        Mode.HasValue
+        || ColorLinear.HasValue
+        || Center.HasValue
+        || Intensity.HasValue
+        || Smoothness.HasValue
+        || Roundness.HasValue
+        || Rounded.HasValue
+        || Opacity.HasValue;
+}
+
+public sealed record Scene3DHdrpAoOverride(
+    float? Intensity = null,
+    float? DirectLightingStrength = null,
+    float? Radius = null,
+    float? SpecularOcclusion = null,
+    int? StepCount = null,
+    int? MaximumRadiusInPixels = null)
+{
+    public bool HasAnyOverride =>
+        Intensity.HasValue
+        || DirectLightingStrength.HasValue
+        || Radius.HasValue
+        || SpecularOcclusion.HasValue
+        || StepCount.HasValue
+        || MaximumRadiusInPixels.HasValue;
+}
+
+public sealed record Scene3DHdrpContactShadowsOverride(
+    bool? Enable = null,
+    float? Length = null,
+    float? Opacity = null,
+    float? DistanceScaleFactor = null,
+    float? MaxDistance = null,
+    float? MinDistance = null,
+    float? FadeDistance = null,
+    float? FadeInDistance = null,
+    float? RayBias = null,
+    float? ThicknessScale = null,
+    int? SampleCount = null)
+{
+    public bool HasAnyOverride =>
+        Enable.HasValue
+        || Length.HasValue
+        || Opacity.HasValue
+        || DistanceScaleFactor.HasValue
+        || MaxDistance.HasValue
+        || MinDistance.HasValue
+        || FadeDistance.HasValue
+        || FadeInDistance.HasValue
+        || RayBias.HasValue
+        || ThicknessScale.HasValue
+        || SampleCount.HasValue;
+}
+
+public readonly record struct Scene3DHdrpDiffusionProfile(
+    uint Hash,
+    System.Numerics.Vector3 ScatteringDistance,
+    float ScatteringDistanceMultiplier,
+    System.Numerics.Vector3 TransmissionTintLinear,
+    System.Numerics.Vector2 ThicknessRemap,
+    float WorldScale,
+    float Ior,
+    uint TransmissionMode,
+    uint TexturingMode);
+
 public sealed record Scene3DHdrpVolume(
     bool IsGlobal,
     float Priority,
@@ -468,7 +609,12 @@ public sealed record Scene3DHdrpVolume(
     Scene3DHdrpExposureOverride? Exposure = null,
     Scene3DHdrpTonemappingOverride? Tonemapping = null,
     Scene3DHdrpColorAdjustmentsOverride? ColorAdjustments = null,
-    Scene3DHdrpShadowSettingsOverride? ShadowSettings = null)
+    Scene3DHdrpShadowSettingsOverride? ShadowSettings = null,
+    Scene3DHdrpFogOverride? Fog = null,
+    Scene3DHdrpBloomOverride? Bloom = null,
+    Scene3DHdrpVignetteOverride? Vignette = null,
+    Scene3DHdrpAoOverride? AmbientOcclusion = null,
+    Scene3DHdrpContactShadowsOverride? ContactShadows = null)
 {
     public bool HasAnyOverride =>
         VisualEnvironment is { HasAnyOverride: true }
@@ -479,14 +625,20 @@ public sealed record Scene3DHdrpVolume(
         || Exposure is { HasAnyOverride: true }
         || Tonemapping is { HasAnyOverride: true }
         || ColorAdjustments is { HasAnyOverride: true }
-        || ShadowSettings is { HasAnyOverride: true };
+        || ShadowSettings is { HasAnyOverride: true }
+        || Fog is { HasAnyOverride: true }
+        || Bloom is { HasAnyOverride: true }
+        || Vignette is { HasAnyOverride: true }
+        || AmbientOcclusion is { HasAnyOverride: true }
+        || ContactShadows is { HasAnyOverride: true };
 }
 
 public sealed record Scene3DHdrpVolumeStack(
     Scene3DHdrpVolume? DefaultProfile,
     IReadOnlyList<Scene3DHdrpVolume> Volumes,
     int LensAttenuationMode = 0,
-    uint DefaultVolumeLayerMask = 1u);
+    uint DefaultVolumeLayerMask = 1u,
+    IReadOnlyList<Scene3DHdrpDiffusionProfile>? DiffusionProfiles = null);
 
 public readonly record struct Scene3DHdrpLight(
     float Radius,
@@ -506,7 +658,34 @@ public readonly record struct Scene3DHdrpLight(
     int ShadowResolution = 512,
     int ShadowMaskChannel = -1,
     bool UseCustomSpotShadowCone = false,
-    float CustomSpotShadowCone = 30f);
+    float CustomSpotShadowCone = 30f,
+    int GpuLightType = -1,
+    System.Numerics.Vector3 RightLH = default,
+    System.Numerics.Vector3 UpLH = default,
+    float ShapeWidth = 0.5f,
+    float ShapeHeight = 0.5f,
+    float AspectRatio = 1f,
+    float BarnDoorAngle = 90f,
+    float BarnDoorLength = 0.05f,
+    float SpotIesCutoffPercent = 100f,
+    Scene3DAssetRef? CookieTextureRef = null,
+    int CookieMode = 0)
+{
+    public int ResolveGpuLightType(LightType kind) => GpuLightType is >= 0 and <= 7
+        ? GpuLightType
+        : (int)kind switch
+        {
+            1 => 0, // Directional
+            0 => SpotShape switch { 1 => 3, 2 => 4, _ => 2 }, // SpotCone / ProjectorPyramid / ProjectorBox
+            2 => 1, // Point
+            3 => 6, // Rectangle
+            4 => 7, // Disc
+            5 => 3, // Pyramid
+            6 => 4, // Box
+            7 => 5, // Tube
+            _ => 1
+        };
+}
 
 public sealed record Scene3DHdrpDecalProjectorInfo(
     string Name,
@@ -645,6 +824,16 @@ public sealed record Scene3DReflectionProbeInfo(
     public bool IsHdrpProbe { get; init; }
     public string SourceFileName { get; init; } = string.Empty;
     public long GameObjectPathId { get; init; }
+    public int ProbeType { get; init; }
+    public System.Numerics.Vector3 BlendDistancePositive { get; init; }
+    public System.Numerics.Vector3 BlendDistanceNegative { get; init; }
+    public float SphereBlendDistance { get; init; }
+    public bool UseInfluenceVolumeAsProxyVolume { get; init; } = true;
+    public int ProxyShape { get; init; }
+    public System.Numerics.Vector3 ProxyBoxSize { get; init; }
+    public float ProxySphereRadius { get; init; }
+    public System.Numerics.Vector3 CapturePositionProxySpace { get; init; }
+    public float MinProjectionDistance { get; init; }
 
     public Scene3DAssetRef EffectiveTexture =>
         Mode == 2 && CustomBakedTexture.IsValid
@@ -684,7 +873,9 @@ public sealed record Scene3DLightInfo(
 {
     public Scene3DGroupMembership[] Groups { get; init; } = [];
     public bool IsRealtimeContributor => IsEnabled && float.IsFinite(Intensity) && Intensity > 0f
-        && Kind is LightType.Directional or LightType.Spot or LightType.Point
+        && (Kind is LightType.Directional or LightType.Spot or LightType.Point
+            || ((int)Kind is >= 5 and <= 7)
+            || ((int)Kind is 3 or 4 && Hdrp.HasValue))
         && !(IsBaked && BakingOutputLightmapType == LightBakingOutput.Baked);
     public Scene3DHdrpLight? Hdrp { get; init; }
 

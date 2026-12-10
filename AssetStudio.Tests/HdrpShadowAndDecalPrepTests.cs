@@ -642,6 +642,670 @@ public sealed class HdrpShadowAndDecalPrepTests
     }
 
     // -------------------------------------------------------------------------
+    // 7. Multi-Version HDRP 12 / 14 / 17 Structured Buffer Writers
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WriteDirectionalLightData_DispatchesExact176ByteHdrp17Layout()
+    {
+        Assert.Equal(176, HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17);
+        var bytes = new byte[HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17];
+        bytes.AsSpan().Fill(0xAA);
+
+        var forward = NumericsVector3.Normalize(new NumericsVector3(0.2f, -0.9f, 0.35f));
+        var right = new NumericsVector3(0.5f, 0f, 0f);
+        var up = new NumericsVector3(0f, 0f, 0.25f);
+        var color = new NumericsVector3(4.5f, 3.5f, 2.5f);
+        var shadowTint = new NumericsVector3(0.05f, 0.08f, 0.12f);
+        var cookieSo = new NumericsVector4(0.5f, 0.5f, 0.25f, 0.25f);
+
+        HdrpRenderPipelineProvider.WriteDirectionalLightData(
+            bytes,
+            forwardLH: forward,
+            linearColorIntensity: color,
+            lightLayers: 0x13u,
+            affectDiffuse: true,
+            affectSpecular: false,
+            shadowIndex: 2,
+            shadowTintLinear: shadowTint,
+            shadowDimmer: 0.9f,
+            penumbraTint: 0.75f,
+            shadowMaskChannel: 3,
+            cookieMode: 1,
+            cookieScaleOffset: cookieSo,
+            rightLH: right,
+            upLH: up,
+            lightDimmer: 0.8f);
+
+        Assert.Equal(0x13u, BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(12)));
+        Assert.Equal(forward, MemoryMarshal.Read<NumericsVector3>(bytes.AsSpan(16)));
+        Assert.Equal(1, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(28)));
+        Assert.Equal(cookieSo, MemoryMarshal.Read<NumericsVector4>(bytes.AsSpan(32)));
+        Assert.Equal(right, MemoryMarshal.Read<NumericsVector3>(bytes.AsSpan(48)));
+        Assert.Equal(2, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(60)));
+        Assert.Equal(up, MemoryMarshal.Read<NumericsVector3>(bytes.AsSpan(64)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(76)));
+        Assert.Equal(color, MemoryMarshal.Read<NumericsVector3>(bytes.AsSpan(80)));
+        Assert.Equal(shadowTint, MemoryMarshal.Read<NumericsVector3>(bytes.AsSpan(96)));
+        Assert.Equal(0.9f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(108)));
+        Assert.Equal(0.002f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(120)), precision: 5);
+        Assert.Equal(0xFF, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(124)));
+        Assert.Equal(new NumericsVector4(0f, 0f, 0f, 1f), MemoryMarshal.Read<NumericsVector4>(bytes.AsSpan(128)));
+        Assert.Equal(1f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(144)));
+        Assert.Equal(0f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(148)));
+        Assert.Equal(0.8f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(152)));
+        Assert.Equal(0.75f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(160)));
+        Assert.Equal(-1f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(172)));
+    }
+
+    [Fact]
+    public void WriteDirectionalShadowData_SupportsBoth96ByteHdrp12And104ByteHdrp14Layouts()
+    {
+        Assert.Equal(96, HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp12);
+        Assert.Equal(104, HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14);
+
+        var bytes104 = new byte[HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14];
+        bytes104.AsSpan().Fill(0xAA);
+        NumericsVector4[] spheres = [new(1f, 2f, 3f, 64f), new(-1f, -2f, -3f, 256f)];
+        var direction = new NumericsVector3(0f, -1f, 0f);
+        var borders = new NumericsVector4(0.1f, 0.2f, 0.3f, 0.4f);
+
+        HdrpRenderPipelineProvider.WriteDirectionalShadowData(
+            bytes104, spheres, direction, cascadeCount: 2, borders, fadeScale: 0.0005f, fadeBias: -0.25f);
+
+        Assert.Equal(spheres[0], MemoryMarshal.Read<NumericsVector4>(bytes104.AsSpan(0)));
+        Assert.Equal(spheres[1], MemoryMarshal.Read<NumericsVector4>(bytes104.AsSpan(16)));
+        Assert.Equal(direction, MemoryMarshal.Read<NumericsVector3>(bytes104.AsSpan(64)));
+        Assert.Equal(2f, BinaryPrimitives.ReadSingleLittleEndian(bytes104.AsSpan(76)));
+        Assert.Equal(borders, MemoryMarshal.Read<NumericsVector4>(bytes104.AsSpan(80)));
+        Assert.Equal(0.0005f, BinaryPrimitives.ReadSingleLittleEndian(bytes104.AsSpan(96)));
+        Assert.Equal(-0.25f, BinaryPrimitives.ReadSingleLittleEndian(bytes104.AsSpan(100)));
+    }
+
+    [Fact]
+    public void WriteHdShadowData_Supports240ByteHdrp17Layout()
+    {
+        Assert.Equal(240, HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17);
+        var bytes240 = new byte[HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17];
+        bytes240.AsSpan().Fill(0xAA);
+
+        var rot0 = new NumericsVector3(1f, 0f, 0f);
+        var rot1 = new NumericsVector3(0f, 1f, 0f);
+        var rot2 = new NumericsVector3(0f, 0f, 1f);
+        var pos = new NumericsVector3(5f, 6f, 7f);
+        var proj = new NumericsVector4(0.25f, -0.25f, -0.01f, 1f);
+        var atlasOffset = new NumericsVector2(0.5f, 0.25f);
+        var shadowMapSize = new NumericsVector2(512f, 512f);
+        var cacheDelta = new NumericsVector3(1f, -2f, 3f);
+        var zBufferParam = new NumericsVector4(9f, 1f, 0.1f, 0.01f);
+        var shadowToWorld = new NumericsMatrix4x4(
+            1f, 2f, 3f, 4f,
+            5f, 6f, 7f, 8f,
+            9f, 10f, 11f, 12f,
+            13f, 14f, 15f, 16f);
+        var filter0 = new NumericsVector4(0.1f, 0.2f, 0.3f, 0.4f);
+        var pcss0 = new NumericsVector4(1.1f, 1.2f, 1.3f, 1.4f);
+        var pcss1 = new NumericsVector4(2.1f, 2.2f, 2.3f, 2.4f);
+
+        HdrpRenderPipelineProvider.WriteHdShadowData(
+            bytes240,
+            rot0, rot1, rot2, pos, proj, atlasOffset,
+            worldTexelSize: 0.05f, normalBias: 0.5f, shadowMapSize,
+            cacheTranslationDelta: cacheDelta, isInCachedAtlas: 1f,
+            zBufferParam: zBufferParam, shadowToWorld: shadowToWorld,
+            shadowFilterParams0: filter0,
+            dirLightPCSSParams0: pcss0,
+            dirLightPCSSParams1: pcss1);
+
+        Assert.Equal(filter0, MemoryMarshal.Read<NumericsVector4>(bytes240.AsSpan(112)));
+        Assert.Equal(pcss0, MemoryMarshal.Read<NumericsVector4>(bytes240.AsSpan(128)));
+        Assert.Equal(pcss1, MemoryMarshal.Read<NumericsVector4>(bytes240.AsSpan(144)));
+        Assert.Equal(cacheDelta, MemoryMarshal.Read<NumericsVector3>(bytes240.AsSpan(160)));
+        Assert.Equal(1f, BinaryPrimitives.ReadSingleLittleEndian(bytes240.AsSpan(172)));
+        Assert.Equal(shadowToWorld, MemoryMarshal.Read<NumericsMatrix4x4>(bytes240.AsSpan(176)));
+    }
+
+    [Fact]
+    public void WritePunctualLightData_PacksAreaRectTubeAndProjectorCookieFields()
+    {
+        var bytes = new byte[HdrpRenderPipelineProvider.PunctualLightDataStride];
+        bytes.AsSpan().Fill(0xAA);
+
+        var right = new NumericsVector3(2f, 0f, 0f);
+        var up = new NumericsVector3(0f, 3f, 0f);
+        var areaSize = new NumericsVector4(4.5f, 2.25f, 0.5f, 0.2f);
+        var cookieSo = new NumericsVector4(0.25f, 0.25f, 0.5f, 0.75f);
+
+        HdrpRenderPipelineProvider.WritePunctualLightData(
+            bytes,
+            lightType: HdrpRenderPipelineProvider.HdrpLightTypeRectangle,
+            positionRWS: new NumericsVector3(1f, 2f, 3f),
+            forwardLH: new NumericsVector3(0f, 0f, 1f),
+            linearColorIntensity: new NumericsVector3(10f, 20f, 30f),
+            range: 15f,
+            rightLH: right,
+            upLH: up,
+            size: areaSize,
+            cookieMode: 1,
+            cookieScaleOffset: cookieSo,
+            iesCut: 0.85f,
+            boxLightSafeExtent: 1.0f);
+
+        Assert.Equal(0.85f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(44)));
+        Assert.Equal(HdrpRenderPipelineProvider.HdrpLightTypeRectangle, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(48)));
+        Assert.Equal(right, MemoryMarshal.Read<NumericsVector3>(bytes.AsSpan(52)));
+        Assert.Equal(1, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(72)));
+        Assert.Equal(up, MemoryMarshal.Read<NumericsVector3>(bytes.AsSpan(80)));
+        Assert.Equal(cookieSo, MemoryMarshal.Read<NumericsVector4>(bytes.AsSpan(112)));
+        Assert.Equal(areaSize, MemoryMarshal.Read<NumericsVector4>(bytes.AsSpan(176)));
+        Assert.Equal(1.0f, BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(220)));
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Inverse-AO Default Fix & 64x64x3 Heitz 2016 _LtcData LUT
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void AmbientOcclusionTextureDefault_IsBlackForInverseAoContract()
+    {
+        var ao = HdrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
+            "_AmbientOcclusionTexture",
+            ShaderPreviewTextureDimension.Texture2DArray,
+            NumericsVector3.Zero,
+            reversedZ: true);
+
+        Assert.NotNull(ao);
+        Assert.Equal(ShaderPreviewTextureDimension.Texture2DArray, ao!.Dimension);
+        Assert.Equal(new byte[] { 0, 0, 0, 0 }, ao.Pixels[..4]);
+    }
+
+    [Fact]
+    public void HdrpLtcLut_Provides64x64x3FiniteSymmetricPositiveDeterminantMatrices()
+    {
+        var ltc = HdrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
+            "_LtcData",
+            ShaderPreviewTextureDimension.Texture2DArray,
+            NumericsVector3.Zero,
+            reversedZ: true);
+
+        Assert.NotNull(ltc);
+        Assert.Same(HdrpLtcLut.Texture, ltc);
+        Assert.Equal(64, ltc!.Width);
+        Assert.Equal(64, ltc.Height);
+        Assert.Equal(3, ltc.ArraySize);
+        Assert.Equal(PreviewTextureFormat.Rgba16Float, ltc.Format);
+        Assert.Equal(8, ltc.BytesPerBlock);
+        Assert.Equal(1, ltc.Filter);
+        Assert.Equal(1, ltc.Wrap);
+        Assert.Equal(3 * 64 * 64 * 8, ltc.Pixels.Length);
+
+        ReadOnlySpan<Half> halves = MemoryMarshal.Cast<byte, Half>(ltc.Pixels);
+        for (int slice = 0; slice < 3; slice++)
+        {
+            for (int y = 0; y < 64; y++)
+            {
+                for (int x = 0; x < 64; x++)
+                {
+                    int o = (slice * 64 * 64 + y * 64 + x) * 4;
+                    float r = (float)halves[o];
+                    float g = (float)halves[o + 1];
+                    float b = (float)halves[o + 2];
+                    float a = (float)halves[o + 3];
+
+                    Assert.True(float.IsFinite(r) && float.IsFinite(g) && float.IsFinite(b) && float.IsFinite(a),
+                        $"Non-finite LTC texel at slice={slice} ({x},{y}): ({r},{g},{b},{a})");
+                    Assert.True(r > 0f && b > 0f,
+                        $"Non-positive LTC diagonal at slice={slice} ({x},{y}): R={r}, B={b}");
+                    Assert.True(r - g * a > 0f,
+                        $"Non-positive LTC determinant factor at slice={slice} ({x},{y}): R-G*A={r - g * a}");
+
+                    if (slice == HdrpLtcLut.IdentitySlice)
+                    {
+                        Assert.Equal(1f, r);
+                        Assert.Equal(0f, g);
+                        Assert.Equal(1f, b);
+                        Assert.Equal(0f, a);
+                    }
+                    else if (y == 0)
+                    {
+                        // Normal incidence rotational symmetry: diagonal isotropic matrix (R == B, G == 0, A == 0).
+                        Assert.Equal(0f, g);
+                        Assert.Equal(0f, a);
+                        Assert.True(MathF.Abs(r - b) <= 0.01f,
+                            $"Normal incidence anisotropy at slice={slice} x={x}: R={r}, B={b}");
+                    }
+                }
+            }
+        }
+
+        // GGX sanity checks: smooth normal incidence narrows to ~1/(2*alpha)=500, rough approaches ~1,
+        // mid-angle smooth reflects along -X (G < 0, A > 0, B > R).
+        int ggxSmoothNormal = (HdrpLtcLut.GgxSlice * 64 * 64 + 0 * 64 + 0) * 4;
+        Assert.InRange((float)halves[ggxSmoothNormal], 450f, 550f);
+
+        int ggxRoughNormal = (HdrpLtcLut.GgxSlice * 64 * 64 + 0 * 64 + 63) * 4;
+        Assert.InRange((float)halves[ggxRoughNormal], 0.7f, 1.3f);
+
+        int ggxMidSmooth = (HdrpLtcLut.GgxSlice * 64 * 64 + 31 * 64 + 0) * 4;
+        Assert.True((float)halves[ggxMidSmooth + 1] < -0.5f, "Expected negative G reflection tilt for smooth GGX.");
+        Assert.True((float)halves[ggxMidSmooth + 3] > 100f, "Expected positive A shear term for smooth GGX.");
+        Assert.True((float)halves[ggxMidSmooth + 2] > (float)halves[ggxMidSmooth], "Expected foreshortened B > R for smooth GGX.");
+
+        // Disney Diffuse sanity check: near identity across all angles/roughnesses.
+        int disneyMid = (HdrpLtcLut.DisneyDiffuseSlice * 64 * 64 + 31 * 64 + 32) * 4;
+        Assert.InRange((float)halves[disneyMid], 0.7f, 1.3f);
+        Assert.InRange((float)halves[disneyMid + 2], 0.7f, 1.3f);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. All 6 HDRP/Lit MaterialIDs + Clear Coat + DiffusionProfile Defaults
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(0, 0f)]
+    [InlineData(1, 0f)]
+    [InlineData(2, 0f)]
+    [InlineData(3, 0f)]
+    [InlineData(4, 0f)]
+    [InlineData(5, 0f)]
+    [InlineData(1, 1f)]
+    [InlineData(2, 0.75f)]
+    [InlineData(3, 0.5f)]
+    public void HdrpLit_SelectColorPass_AcceptsAllMaterialIdsAndClearCoat(int materialId, float coatMask)
+    {
+        var gbuffer = new ShaderPreviewPassDefinition(PassType.Normal, "GBuffer", "GBuffer", "", [0], [0]);
+        var forward = new ShaderPreviewPassDefinition(PassType.Normal, "Forward", "Forward", "", [0], [0]);
+        var values = new Dictionary<string, NumericsVector4>(StringComparer.Ordinal)
+        {
+            ["_SurfaceType"] = NumericsVector4.Zero,
+            ["_MaterialID"] = new(materialId, 0f, 0f, 0f),
+            ["_CoatMask"] = new(coatMask, 0f, 0f, 0f)
+        };
+
+        var selected = HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [forward, gbuffer], values, 2000);
+        Assert.Same(gbuffer, selected);
+    }
+
+    [Fact]
+    public void HdrpDiffusionProfileDefaults_BindValidNeutralProfileValues()
+    {
+        var cb = new ShaderPreviewBuffer(
+            "ShaderVariablesGlobal",
+            Slot: 0,
+            Size: 1312,
+            [
+                new("_ShapeParamsAndMaxScatterDists", 0, 1, 4, false, 16, 0),
+                new("_TransmissionTintsAndFresnel0", 0, 1, 4, false, 16, 256),
+                new("_WorldScalesAndFilterRadiiAndThicknessRemaps", 0, 1, 4, false, 16, 512),
+                new("_DualLobeAndDiffusePower", 0, 1, 4, false, 16, 768),
+                new("_DiffusionProfileHashTable", 5, 1, 4, false, 16, 1024),
+                new("_DiffusionProfileCount", 5, 1, 1, false, 1, 1280)
+            ]);
+        var stage = new ShaderPreviewStage([0x44, 0x58, 0x42, 0x43], [cb], []);
+        var forward = new SyntheticPassDef("ForwardOnly", "ForwardOnly", [([], stage)], [([], MinimalStage)]);
+        var reader = new SyntheticShaderPreviewReader("Synthetic/HdrpSssDefaults", [CreateHdrpSubShader(forward)]);
+        var env = new Scene3DEnvironmentInfo { ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition };
+        var scene = ShaderPreviewService.PrepareFromReader(reader, sceneOptions: Scene3DShaderPrepareOptions.ForEnvironment(null, env), isPassCompatible: static _ => true);
+        var draw = Assert.IsType<ShaderPreviewDraw>(Assert.Single(scene.Operations));
+
+        byte[] packed = ShaderPreviewService.BindConstants(
+            scene, draw, cb, NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity, NumericsVector3.Zero,
+            size: 256, captures: new HashSet<string>(), time: 0f, deltaTime: 0f,
+            lighting: null, cameraTextures: null, motion: null, billboardTransform: null, unusedVertexParameter: null);
+
+        Assert.Equal(new NumericsVector4(16777216f, 16777216f, 16777216f, 0f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(0)));
+        Assert.Equal(new NumericsVector4(0f, 0f, 0f, 0.04f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(256)));
+        Assert.Equal(new NumericsVector4(1f, 0f, 0f, 1f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(512)));
+        Assert.Equal(new NumericsVector4(1f, 1f, 0f, 0f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(768)));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(packed.AsSpan(1024)));
+        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(packed.AsSpan(1280)));
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. DistortionVectors-Only & Dual-Pass Preparation
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void HdrpDistortionVectorsOnlyShader_PreparesCleanlyInSceneAndStandaloneModes()
+    {
+        var psStage = new ShaderPreviewStage(
+            [0x44, 0x58, 0x42, 0x43],
+            [
+                new("ShaderVariablesGlobal", Slot: 0, Size: 64,
+                [
+                    new("_ScreenSize", 0, 1, 4, false, 1, 0),
+                    new("_ZBufferParams", 0, 1, 4, false, 1, 16),
+                    new("_ScreenParams", 0, 1, 4, false, 1, 32),
+                    new("_TimeParameters", 0, 1, 4, false, 1, 48)
+                ])
+            ],
+            [
+                new("_CameraDepthTexture", Slot: 0, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2DArray)
+            ]);
+        var distortionPass = new SyntheticPassDef(
+            "DistortionVectors",
+            "DistortionVectors",
+            [(["_SURFACE_TYPE_TRANSPARENT"], MinimalStage)],
+            [(["_SURFACE_TYPE_TRANSPARENT"], psStage)])
+        {
+            State = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.LEqual,
+                ZWrite = false,
+                Blend = true,
+                Source = ShaderPreviewBlend.One,
+                Destination = ShaderPreviewBlend.One
+            }
+        };
+
+        var reader = new SyntheticShaderPreviewReader("Shader Graphs/SyntheticDistortionOnly", [CreateHdrpSubShader(distortionPass)]);
+        var mat = CreateMaterial(keywords: ["_SURFACE_TYPE_TRANSPARENT"]);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: true, Decals: true, DecalBufferCount: 4)
+        };
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, env);
+
+        // Scene 3D mode (sceneCameraTextures = true)
+        var scene3D = ShaderPreviewService.PrepareFromReader(
+            reader, mat, sceneCameraTextures: true, sceneOptions: options, isPassCompatible: static _ => true);
+        Assert.True(scene3D.IsHdrpDistortionOnly);
+        Assert.NotNull(scene3D.HdrpDistortionDraw);
+        Assert.Equal("DistortionVectors", scene3D.HdrpDistortionDraw!.Pass.LightMode);
+        Assert.Contains("_CameraDepthTexture", scene3D.CameraTextures);
+        Assert.Null(scene3D.ShadowCasterDraw);
+        Assert.Null(scene3D.HdrpDepthDraw);
+
+        // Standalone preview mode (sceneCameraTextures = false) also binds neutral _CameraDepthTexture
+        var standalone = ShaderPreviewService.PrepareFromReader(
+            reader, mat, sceneCameraTextures: false, sceneOptions: options, isPassCompatible: static _ => true);
+        Assert.True(standalone.IsHdrpDistortionOnly);
+        Assert.True(standalone.Textures.ContainsKey("_CameraDepthTexture"));
+
+        // Dual-pass shader (ForwardOnly + DistortionVectors) sets HdrpDistortionDraw with IsHdrpDistortionOnly = false.
+        var forwardOnly = new SyntheticPassDef("ForwardOnly", "ForwardOnly", [([], MinimalStage)], [(["DECALS_4RT"], MinimalStage)]);
+        var dualReader = new SyntheticShaderPreviewReader("Synthetic/HdrpDualDistortion", [CreateHdrpSubShader(forwardOnly, distortionPass)]);
+        var enabledMat = CreateMaterial(keywords: ["_SURFACE_TYPE_TRANSPARENT"], floats: [new("_DistortionEnable", 1f)]);
+        var dualScene = ShaderPreviewService.PrepareFromReader(
+            dualReader, enabledMat, sceneCameraTextures: true, sceneOptions: options, isPassCompatible: static _ => true);
+        Assert.False(dualScene.IsHdrpDistortionOnly);
+        Assert.NotNull(dualScene.HdrpDistortionDraw);
+        Assert.Equal("DistortionVectors", dualScene.HdrpDistortionDraw!.Pass.LightMode);
+
+        // Disabled DistortionVectors pass skips HdrpDistortionDraw cleanly.
+        var disabledMat = CreateMaterial(keywords: ["_SURFACE_TYPE_TRANSPARENT"], disabledPasses: ["DistortionVectors"]);
+        var disabledScene = ShaderPreviewService.PrepareFromReader(
+            dualReader, disabledMat, sceneCameraTextures: true, sceneOptions: options, isPassCompatible: static _ => true);
+        Assert.Null(disabledScene.HdrpDistortionDraw);
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. HDRP 12 & HDRP 17 Keywords, Uniforms, Textures & StructuredBuffers
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void Hdrp12ForwardContract_ResolvesEnv2DTexturesAndUniforms()
+    {
+        var cb = new ShaderPreviewBuffer(
+            "ShaderVariablesGlobal",
+            Slot: 0,
+            Size: 3088,
+            [
+                new("_Env2DCaptureVP", 0, 4, 4, true, 32, 0),
+                new("_Env2DCaptureForward", 0, 1, 4, false, 32, 2048),
+                new("_Env2DAtlasScaleOffset", 0, 1, 4, false, 32, 2560),
+                new("_PlanarAtlasData", 0, 1, 4, false, 1, 3072)
+            ]);
+        var ps = new ShaderPreviewStage(
+            [0x44, 0x58, 0x42, 0x43],
+            [cb],
+            [new("_Env2DTextures", Slot: 10, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D)]);
+        var pass = new SyntheticPassDef(
+            "Forward",
+            "Forward",
+            [([], MinimalStage)],
+            [(["PROBE_VOLUMES_OFF", "DECALS_4RT", "SHADOW_MEDIUM", "SCREEN_SPACE_SHADOWS_OFF", "USE_CLUSTERED_LIGHTLIST"], ps)]);
+
+        var reader = new SyntheticShaderPreviewReader("Synthetic/Hdrp12Forward", [CreateHdrpSubShader(pass)]);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: false, Decals: true, DecalBufferCount: 4)
+        };
+        var scene = ShaderPreviewService.PrepareFromReader(reader, sceneOptions: Scene3DShaderPrepareOptions.ForEnvironment(null, env), isPassCompatible: static _ => true);
+        var draw = Assert.IsType<ShaderPreviewDraw>(Assert.Single(scene.Operations));
+
+        Assert.Contains("PROBE_VOLUMES_OFF", draw.Pass.Keywords);
+        Assert.Contains("SHADOW_MEDIUM", draw.Pass.Keywords);
+        Assert.True(scene.Textures.ContainsKey("_Env2DTextures"));
+
+        byte[] packed = ShaderPreviewService.BindConstants(
+            scene, draw, cb, NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity, NumericsVector3.Zero,
+            size: 256, captures: new HashSet<string>(), time: 0f, deltaTime: 0f,
+            lighting: null, cameraTextures: null, motion: null, billboardTransform: null, unusedVertexParameter: null);
+        Assert.Equal(NumericsMatrix4x4.Identity, MemoryMarshal.Read<NumericsMatrix4x4>(packed.AsSpan(0)));
+        Assert.Equal(new NumericsVector4(1f, 1f, 0f, 0f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(3072)));
+    }
+
+    [Fact]
+    public void Hdrp17Contracts_ResolveSplitShadowKeywordsRenderingLayersUniformsTexturesAndBuffers()
+    {
+        var globalCb = new ShaderPreviewBuffer(
+            "ShaderVariablesGlobal",
+            Slot: 0,
+            Size: 336,
+            [
+                new("_NonJitteredInvViewProjMatrix", 0, 4, 4, true, 1, 0),
+                new("_InvProjParams", 0, 1, 4, false, 1, 64),
+                new("_PlanetCenterRadius", 0, 1, 4, false, 1, 80),
+                new("_PlanetUpAltitude", 0, 1, 4, false, 1, 96),
+                new("_BoundsSS", 0, 1, 4, false, 1, 112),
+                new("_UpDirectionX", 0, 1, 1, false, 1, 128),
+                new("_UpDirectionY", 0, 1, 1, false, 1, 132),
+                new("_UnderWaterSurfaceIndex", 1, 1, 1, false, 1, 136),
+                new("_PreRefractionPass", 1, 1, 1, false, 1, 140),
+                new("_SpecularFade", 1, 1, 1, false, 1, 144),
+                new("_EnableRenderingLayers", 5, 1, 1, false, 1, 148),
+                new("_WorldDirectionalLightCount", 5, 1, 1, false, 1, 152),
+                new("_VolumetricCloudsFallBackValue", 0, 1, 1, false, 1, 156),
+                new("_VolumetricCloudsShadowScale", 0, 1, 2, false, 1, 160),
+                new("_VolumetricCloudsShadowOriginToggle", 0, 1, 4, false, 1, 176),
+                new("_EnableWater", 1, 1, 1, false, 1, 192),
+                new("_EnableComputeThickness", 5, 1, 1, false, 1, 196),
+                new("_BufferStride", 0, 1, 1, false, 1, 200),
+                new("_CustomOutputForCustomPass", 1, 1, 1, false, 1, 204),
+                new("_RayTracingCheckerIndex", 5, 1, 1, false, 1, 208),
+                new("_GroundAlbedo_PlanetRadius", 0, 1, 4, false, 1, 224),
+                new("_OzoneScaleOffset", 0, 1, 2, false, 1, 240),
+                new("_OzoneLayerStart", 0, 1, 1, false, 1, 248),
+                new("_OzoneLayerEnd", 0, 1, 1, false, 1, 252),
+                new("_OzoneSeaLevelExtinction", 0, 1, 4, false, 1, 256),
+                new("_CelestialLightCount", 5, 1, 1, false, 1, 272),
+                new("_CelestialBodyCount", 5, 1, 1, false, 1, 276),
+                new("_CelestialLightExposure", 0, 1, 1, false, 1, 280),
+                new("_VolumetricCloudsBottomAltitude", 0, 1, 1, false, 1, 284),
+                new("_WorldPunctualLightCount", 5, 1, 1, false, 1, 288),
+                new("_WorldAreaLightCount", 5, 1, 1, false, 1, 292),
+                new("_WorldEnvLightCount", 5, 1, 1, false, 1, 296),
+                new("_ColorPyramidUvScaleAndLimitCurrentFrame", 0, 1, 4, false, 1, 304)
+            ]);
+
+        var hdrp17ForwardPs = new ShaderPreviewStage(
+            [0x44, 0x58, 0x42, 0x43],
+            [globalCb],
+            [
+                new("_AtmosphericScatteringLUT", Slot: 15, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture3D),
+                new("_StencilTexture", Slot: 16, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2DArray),
+                new("_RefractiveDepthBuffer", Slot: 17, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2DArray),
+                new("_WaterGBufferTexture3", Slot: 20, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2DArray),
+                new("_VolumetricCloudsShadowsTexture", Slot: 9, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D)
+            ]);
+
+        var forward17 = new SyntheticPassDef(
+            "Forward",
+            "Forward",
+            [([], MinimalStage)],
+            [
+                (["DECALS_4RT", "DIRECTIONAL_SHADOW_MEDIUM", "PUNCTUAL_SHADOW_MEDIUM", "AREA_SHADOW_MEDIUM", "SCREEN_SPACE_SHADOWS_OFF", "USE_CLUSTERED_LIGHTLIST"], hdrp17ForwardPs)
+            ]);
+
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: true, Decals: true, DecalBufferCount: 4)
+        };
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, env);
+        var forwardReader = new SyntheticShaderPreviewReader("Synthetic/Hdrp17Forward", [CreateHdrpSubShader(forward17)]);
+        var forwardScene = ShaderPreviewService.PrepareFromReader(forwardReader, sceneOptions: options, isPassCompatible: static _ => true);
+        var forwardDraw = Assert.IsType<ShaderPreviewDraw>(Assert.Single(forwardScene.Operations));
+
+        Assert.Contains("DIRECTIONAL_SHADOW_MEDIUM", forwardDraw.Pass.Keywords);
+        Assert.Contains("PUNCTUAL_SHADOW_MEDIUM", forwardDraw.Pass.Keywords);
+        Assert.Contains("AREA_SHADOW_MEDIUM", forwardDraw.Pass.Keywords);
+        Assert.DoesNotContain("PROBE_VOLUMES_OFF", forwardDraw.Pass.Keywords);
+
+        Assert.True(forwardScene.Textures.ContainsKey("_AtmosphericScatteringLUT"));
+        Assert.True(forwardScene.Textures.ContainsKey("_StencilTexture"));
+        Assert.True(forwardScene.Textures.ContainsKey("_RefractiveDepthBuffer"));
+        Assert.True(forwardScene.Textures.ContainsKey("_WaterGBufferTexture3"));
+        Assert.True(forwardScene.Textures.ContainsKey("_VolumetricCloudsShadowsTexture"));
+
+        Assert.NotNull(forwardScene.StructuredBuffers);
+        Assert.Equal(16, forwardScene.StructuredBuffers!["_AmbientProbeData"].Stride);
+        Assert.Equal(4, forwardScene.StructuredBuffers["_WaterCameraHeightBuffer"].Stride);
+        Assert.Equal(4, forwardScene.StructuredBuffers["_WaterLine"].Stride);
+        Assert.Equal(112, forwardScene.StructuredBuffers["_WaterSurfaceProfiles"].Stride);
+        Assert.Equal(12, forwardScene.StructuredBuffers["_SkyPrecomputedDirections"].Stride);
+        Assert.Equal(4, forwardScene.StructuredBuffers["_AntiLeakData"].Stride);
+        Assert.Equal(4, forwardScene.StructuredBuffers["_APVResIndex"].Stride);
+        Assert.Equal(12, forwardScene.StructuredBuffers["_APVResCellIndices"].Stride);
+
+        var proj = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 100f);
+        byte[] packed = ShaderPreviewService.BindConstants(
+            forwardScene, forwardDraw, globalCb, NumericsMatrix4x4.Identity, proj, NumericsVector3.Zero,
+            size: 256, captures: new HashSet<string>(), time: 0f, deltaTime: 0f,
+            lighting: null, cameraTextures: null, motion: null, billboardTransform: null, unusedVertexParameter: null);
+
+        Assert.Equal(new NumericsVector4(0f, -6378100f, 0f, 6378100f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(80)));
+        Assert.Equal(new NumericsVector4(0f, 1f, 0f, 0f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(96)));
+        Assert.Equal(new NumericsVector4(0f, 0f, -1f, 1f), MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(112)));
+        Assert.Equal(1f, BinaryPrimitives.ReadSingleLittleEndian(packed.AsSpan(132)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(packed.AsSpan(136)));
+        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(packed.AsSpan(148)));
+        Assert.Equal(1f, BinaryPrimitives.ReadSingleLittleEndian(packed.AsSpan(156)));
+        Assert.Equal(NumericsVector4.Zero, MemoryMarshal.Read<NumericsVector4>(packed.AsSpan(176)));
+
+        // HDRP 17 GBuffer RENDERING_LAYERS + DepthOnly WRITE_DECAL_BUFFER_AND_RENDERING_LAYER
+        var gbuffer17 = new SyntheticPassDef(
+            "GBuffer",
+            "GBuffer",
+            [([], MinimalStage)],
+            [(["DECALS_4RT", "RENDERING_LAYERS"], MinimalStage)]);
+        var depth17 = new SyntheticPassDef(
+            "DepthOnly",
+            "DepthOnly",
+            [([], MinimalStage)],
+            [
+                ([], MinimalStage),
+                (["WRITE_DECAL_BUFFER_AND_RENDERING_LAYER"], MinimalStage)
+            ]);
+        var gbufferReader = new SyntheticShaderPreviewReader("Synthetic/Hdrp17GBuffer", [CreateHdrpSubShader(gbuffer17, depth17)]);
+        var gbufferScene = ShaderPreviewService.PrepareFromReader(gbufferReader, sceneOptions: options, isPassCompatible: static _ => true);
+        var gbufferDraw = gbufferScene.Operations.OfType<ShaderPreviewDraw>().First();
+        Assert.Contains("RENDERING_LAYERS", gbufferDraw.Pass.Keywords);
+        Assert.NotNull(gbufferScene.HdrpDecalBufferDepthDraw);
+        Assert.Contains("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER", gbufferScene.HdrpDecalBufferDepthDraw!.Pass.Keywords);
+    }
+
+    [Fact]
+    public void Hdrp17PostProcessOperations_AdaptsStructuredBufferStridesPastCustomDataBlock()
+    {
+        byte[] psDxbc = BuildMinimalStructuredBufferDxbc(
+            includeLeadingCustomData: true,
+            (Slot: 4, Stride: HdrpRenderPipelineProvider.DirectionalLightDataStrideHdrp17),
+            (Slot: 28, Stride: HdrpRenderPipelineProvider.HdShadowDataStrideHdrp17),
+            (Slot: 29, Stride: HdrpRenderPipelineProvider.DirectionalShadowDataStrideHdrp14));
+
+        var ps = new ShaderPreviewStage(psDxbc, [], [])
+        {
+            StructuredBuffers =
+            [
+                new("_DirectionalLightDatas", Slot: 4),
+                new("_HDShadowDatas", Slot: 28),
+                new("_HDDirectionalShadowData", Slot: 29)
+            ]
+        };
+        var forward17 = new SyntheticPassDef(
+            "Forward",
+            "Forward",
+            [([], MinimalStage)],
+            [(["DECALS_4RT", "DIRECTIONAL_SHADOW_MEDIUM", "PUNCTUAL_SHADOW_MEDIUM", "USE_CLUSTERED_LIGHTLIST"], ps)]);
+        var reader = new SyntheticShaderPreviewReader("Synthetic/Hdrp17StrideAdapt", [CreateHdrpSubShader(forward17)]);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: false, Decals: true, DecalBufferCount: 4)
+        };
+        var light = new ShaderPreviewLight(NumericsVector3.Normalize(new NumericsVector3(0f, 1f, 0f)), new NumericsVector3(3f, 2f, 1f));
+        var scene = ShaderPreviewService.PrepareFromReader(
+            reader, lights: [light], sceneOptions: Scene3DShaderPrepareOptions.ForEnvironment(null, env), isPassCompatible: static _ => true);
+
+        var draw = Assert.IsType<ShaderPreviewDraw>(Assert.Single(scene.Operations));
+        Assert.NotNull(draw.StructuredBuffers);
+        Assert.Equal(176, draw.StructuredBuffers!["_DirectionalLightDatas"].Stride);
+        Assert.Equal(176, draw.StructuredBuffers["_DirectionalLightDatas"].Data.Length);
+        Assert.Equal(new NumericsVector3(3f, 2f, 1f), MemoryMarshal.Read<NumericsVector3>(draw.StructuredBuffers["_DirectionalLightDatas"].Data.AsSpan(80)));
+        Assert.Equal(240, draw.StructuredBuffers["_HDShadowDatas"].Stride);
+        Assert.Equal(104, draw.StructuredBuffers["_HDDirectionalShadowData"].Stride);
+    }
+
+    private static byte[] BuildMinimalStructuredBufferDxbc(bool includeLeadingCustomData, params (int Slot, int Stride)[] buffers)
+    {
+        var words = new List<uint>
+        {
+            0x00000050u, // ps_5_0
+            0u           // placeholder for dword count
+        };
+        if (includeLeadingCustomData)
+        {
+            // Opcode 53 (CustomData: ImmediateConstantBuffer) with 6 total dwords: [opcode53, length=6, 4 data dwords]
+            words.Add(53u | (3u << 11));
+            words.Add(6u);
+            words.Add(0x3F800000u);
+            words.Add(0u);
+            words.Add(0u);
+            words.Add(0u);
+        }
+        foreach (var (slot, stride) in buffers)
+        {
+            // DclResourceStructured (opcode 162, 4 dwords): [opcode|(4<<24), operand(1D immediate t#), slot, stride]
+            words.Add(162u | (4u << 24));
+            words.Add((7u << 12) | (1u << 20)); // D3D10_SB_OPERAND_TYPE_RESOURCE (7) + 1D immediate index
+            words.Add((uint)slot);
+            words.Add((uint)stride);
+        }
+        words[1] = (uint)words.Count;
+
+        int chunkDataBytes = words.Count * 4;
+        int totalBytes = 32 + 4 + 8 + chunkDataBytes;
+        var dxbc = new byte[totalBytes];
+        "DXBC"u8.CopyTo(dxbc.AsSpan(0, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(20), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(24), (uint)totalBytes);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(28), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(32), 36u);
+        "SHEX"u8.CopyTo(dxbc.AsSpan(36, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(40), (uint)chunkDataBytes);
+        for (int i = 0; i < words.Count; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(44 + i * 4), words[i]);
+        }
+        return dxbc;
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 

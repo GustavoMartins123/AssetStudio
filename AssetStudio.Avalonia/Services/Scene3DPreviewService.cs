@@ -931,7 +931,8 @@ public static class Scene3DSceneBuilder
             for (int i = 0; i < sceneLights.Count; i++)
             {
                 var light = sceneLights[i];
-                if (light?.IsRealtimeContributor != true || light.Intensity <= 0.01f ||
+                float minIntensity = hdrp ? 0f : 0.01f;
+                if (light?.IsRealtimeContributor != true || light.Intensity <= minIntensity ||
                     !Scene3DGroupMembership.IsActive(light.Groups, selections))
                 {
                     continue;
@@ -1353,7 +1354,10 @@ public static class Scene3DSceneBuilder
         {
             WorldToProbeRotationUnity = worldToProbeRotationUnity,
             SourceFileName = NormalizeSceneFileName(probe.assetsFile?.fileName),
-            GameObjectPathId = probe.m_GameObject is { IsNull: false, m_FileID: 0 } ? probe.m_GameObject.m_PathID : 0L
+            GameObjectPathId = probe.m_GameObject is { IsNull: false, m_FileID: 0 } ? probe.m_GameObject.m_PathID : 0L,
+            ProxyShape = probe.m_BoxProjection ? 0 : 2,
+            ProxyBoxSize = boxSize,
+            MinProjectionDistance = probe.m_BoxProjection ? 0f : 1e5f
         };
     }
 

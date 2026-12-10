@@ -1825,7 +1825,19 @@ public partial class MainWindow
         bool hasEnv = snapshot.Environment != null;
         bool hasLightmaps = snapshot.Lightmaps is { Count: > 0 };
         bool hasProbes = snapshot.ReflectionProbes is { Count: > 0 };
-        if (!hasEnv && !hasLightmaps && !hasProbes)
+        bool hasHdrpCookies = false;
+        if (snapshot.SceneLights is { Count: > 0 } snapshotLights)
+        {
+            for (int i = 0; i < snapshotLights.Count; i++)
+            {
+                if (snapshotLights[i].Hdrp?.CookieTextureRef is { IsValid: true })
+                {
+                    hasHdrpCookies = true;
+                    break;
+                }
+            }
+        }
+        if (!hasEnv && !hasLightmaps && !hasProbes && !hasHdrpCookies)
         {
             _scene3DShaderEnvironmentLoadCompleted = true;
             return;
@@ -1933,6 +1945,58 @@ public partial class MainWindow
                     if (HasHdrpVolumeSky(env))
                     {
                         hasSkybox = true;
+                        anyEnvUploaded = true;
+                    }
+                }
+
+                // 1c. HDRP Light Cookies (2D / Cube cookies attached to HDAdditionalLightData)
+                if (hasHdrpCookies || env?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+                {
+                    prepToken.ThrowIfCancellationRequested();
+                    var hdrpLightCookies = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
+                    if (snapshot.SceneLights is { Count: > 0 } lights)
+                    {
+                        for (int i = 0; i < lights.Count; i++)
+                        {
+                            if (lights[i].Hdrp?.CookieTextureRef is not { IsValid: true } cookieRef)
+                            {
+                                continue;
+                            }
+
+                            string key = cookieRef.EffectiveUniqueId;
+                            if (string.IsNullOrWhiteSpace(key) || hdrpLightCookies.ContainsKey(key))
+                            {
+                                continue;
+                            }
+
+                            prepToken.ThrowIfCancellationRequested();
+                            try
+                            {
+                                var cookieTex = session.TryPrepareTexture(cookieRef, linearColorSpace: true, cache, prepToken, out _);
+                                if (cookieTex is { Dimension: ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Cube })
+                                {
+                                    hdrpLightCookies[key] = cookieTex;
+                                }
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                            {
+                                fatalError = ex.Message;
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                LogScene3DShaderWarningOnce($"env:hdrpcookie:{key}", ex.Message, $"HDRP light cookie skipped: {ex.Message}");
+                            }
+                        }
+                    }
+
+                    await worker.EnqueueUploadAsync(r => r.SetHdrpLightCookies(hdrpLightCookies), prepToken).ConfigureAwait(false);
+                    if (hdrpLightCookies.Count > 0)
+                    {
                         anyEnvUploaded = true;
                     }
                 }

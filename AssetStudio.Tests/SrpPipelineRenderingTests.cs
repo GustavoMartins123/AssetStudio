@@ -937,10 +937,17 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     {
         var gbuffer = new ShaderPreviewPassDefinition(PassType.Normal, "GBuffer", "GBuffer", "", [0], [0]);
         var forward = new ShaderPreviewPassDefinition(PassType.Normal, "Forward", "Forward", "", [0], [0]);
-        var values = new Dictionary<string, NumericsVector4> { ["_MaterialID"] = new(2, 0, 0, 0) };
-        Assert.Throws<NotSupportedException>(() => HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [forward, gbuffer], values, 2000));
-        values["_SurfaceType"] = NumericsVector4.One;
-        Assert.Same(forward, HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [gbuffer, forward], values, 3000));
+        for (int materialId = 0; materialId <= 5; materialId++)
+        {
+            var values = new Dictionary<string, NumericsVector4>
+            {
+                ["_MaterialID"] = new(materialId, 0, 0, 0),
+                ["_CoatMask"] = new(materialId == 0 ? 1f : 0.5f, 0, 0, 0)
+            };
+            Assert.Same(gbuffer, HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [forward, gbuffer], values, 2000));
+            values["_SurfaceType"] = NumericsVector4.One;
+            Assert.Same(forward, HdrpRenderPipelineProvider.SelectColorPass("HDRP/Lit", [gbuffer, forward], values, 3000));
+        }
     }
 
     [Theory]

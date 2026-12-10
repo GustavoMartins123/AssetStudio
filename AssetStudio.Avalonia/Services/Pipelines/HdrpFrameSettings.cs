@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.IO;
+using System.Text;
 
 namespace AssetStudio.Avalonia.Services.Pipelines;
 
@@ -8,19 +9,33 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
 {
     private const int LightLayerBit = 30, DecalBit = 12, DecalLayerBitInData2 = 96 - 64;
     internal const string PipelineType = "UnityEngine.Rendering.HighDefinition.HDRenderPipeline";
+    internal const string Hdrp12PipelineHash = "C79ACEF3BF6214F505489EC57E3B64CA";
+    internal const string Hdrp14PipelineHash = "E04B3D7EFB7B6B41B6C1FF110D89E84C";
+    internal const string Hdrp17PipelineHash = "E98D183460D7C861AD1006792A079F16";
+    internal const string Hdrp12GlobalSettingsHash = "4688B12B380183ADDA1E70340CFE961C";
+    internal const string Hdrp14GlobalSettingsHash = "4AA3BCED95EE2A788E37E2BCD7D188F9";
+    internal const string Hdrp17GlobalSettingsHash = "51E738DF7DAED2400FC32DD96CFD2D8E";
 
     internal static HdrpFrameSettings Read(MonoBehaviour pipeline, MonoScript script, MonoBehaviour globals, MonoScript globalScript,
         PlayerBehaviourFields fields)
     {
-        var capabilities = TryReadFields(pipeline, script, fields, out var pipelineFields) && pipelineFields != null
-            ? FromPipelineFields(EffectPreviewAssets.Fields(pipelineFields, "m_RenderPipelineSettings"))
-            : HasLayout(pipeline, "E04B3D7EFB7B6B41B6C1FF110D89E84C")
-                ? ReadBody(pipeline, ReadCapabilities)
-                : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"));
+        bool hasPipelineFields = TryReadFields(pipeline, script, fields, out var pipelineFields) && pipelineFields != null;
+        bool hasGlobalFields = TryReadFields(globals, globalScript, fields, out var globalFields) && globalFields != null;
+        int generation = DetectGeneration(pipeline, globals, globalFields);
 
-        var (defaults1, defaults2) = TryReadFields(globals, globalScript, fields, out var globalFields) && globalFields != null
-            ? FrameBitsPair(globalFields, "m_RenderingPathDefaultCameraFrameSettings", "bitDatas")
-            : HasLayout(globals, "4AA3BCED95EE2A788E37E2BCD7D188F9")
+        var capabilities = hasPipelineFields
+            ? FromPipelineFields(EffectPreviewAssets.Fields(pipelineFields!, "m_RenderPipelineSettings"), generation)
+            : HasLayout(pipeline, Hdrp14PipelineHash)
+                ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp14(reader, 14))
+                : HasLayout(pipeline, Hdrp12PipelineHash)
+                    ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp12(reader, 12))
+                    : HasLayout(pipeline, Hdrp17PipelineHash)
+                        ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp17(reader, 17))
+                        : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation);
+
+        var (defaults1, defaults2) = hasGlobalFields
+            ? ReadGlobalFrameBits(globalFields!)
+            : HasLayout(globals, Hdrp14GlobalSettingsHash) || HasLayout(globals, Hdrp12GlobalSettingsHash)
                 ? ReadBody(globals, static reader =>
                 {
                     Skip(reader, 12); // default volume profile PPtr
@@ -31,9 +46,131 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
                         : 0UL;
                     return (d1, d2);
                 })
-                : FrameBitsPair(fields.Read(globals, globalScript), "m_RenderingPathDefaultCameraFrameSettings", "bitDatas");
+                : HasLayout(globals, Hdrp17GlobalSettingsHash)
+                    ? ReadBody(globals, static reader => ReadStrippedHdrp17CameraFrameBits(reader))
+                    : ReadGlobalFrameBits(fields.Read(globals, globalScript));
 
         return new(capabilities, defaults1, defaults2);
+    }
+
+    internal static IDictionary? FindManagedReferenceData(IDictionary globalFields, string className)
+    {
+        if (!globalFields.Contains("references") || globalFields["references"] is not IDictionary refs)
+            return null;
+        if (!refs.Contains("RefIds") || refs["RefIds"] is not IList refIds)
+            return null;
+        for (int i = 0; i < refIds.Count; i++)
+        {
+            if (refIds[i] is not IDictionary entry) continue;
+            if (!entry.Contains("type") || entry["type"] is not IDictionary typeDict) continue;
+            if (Equals(typeDict["class"], className) && entry.Contains("data") && entry["data"] is IDictionary data)
+                return data;
+        }
+        return null;
+    }
+
+    internal static bool TrySeekManagedReferenceData(ObjectReader reader, long end, string className)
+    {
+        // ManagedReferencesRegistry v2 entry header:
+        // [int32 classLen][UTF8 className][align4][int32 nsLen]["UnityEngine.Rendering.HighDefinition"][align4][int32 asmLen][asm][align4]
+        const string hdrpNs = "UnityEngine.Rendering.HighDefinition";
+        long startPos = reader.Position;
+        int remaining = checked((int)(end - startPos));
+        if (remaining <= 0)
+            return false;
+
+        byte[] buffer = reader.ReadBytes(remaining);
+        byte[] pattern = BuildManagedRefHeaderPrefix(className, hdrpNs);
+        int matchIndex = buffer.AsSpan().IndexOf(pattern);
+        if (matchIndex < 0)
+        {
+            reader.Position = startPos;
+            return false;
+        }
+
+        int afterNs = matchIndex + pattern.Length;
+        if (afterNs + sizeof(int) > buffer.Length)
+        {
+            reader.Position = startPos;
+            return false;
+        }
+
+        int asmLen = BitConverter.ToInt32(buffer, afterNs);
+        if (asmLen < 0 || asmLen > 256)
+        {
+            reader.Position = startPos;
+            return false;
+        }
+
+        int dataOffset = afterNs + sizeof(int) + Align4(asmLen);
+        if (dataOffset > buffer.Length)
+        {
+            reader.Position = startPos;
+            return false;
+        }
+
+        reader.Position = startPos + dataOffset;
+        return true;
+    }
+
+    private static byte[] BuildManagedRefHeaderPrefix(string className, string ns)
+    {
+        byte[] clsBytes = Encoding.UTF8.GetBytes(className);
+        byte[] nsBytes = Encoding.UTF8.GetBytes(ns);
+        int clsAligned = Align4(clsBytes.Length);
+        int nsAligned = Align4(nsBytes.Length);
+        var buf = new byte[sizeof(int) + clsAligned + sizeof(int) + nsAligned];
+        BitConverter.TryWriteBytes(buf.AsSpan(0, 4), clsBytes.Length);
+        clsBytes.CopyTo(buf, 4);
+        int nsOffset = 4 + clsAligned;
+        BitConverter.TryWriteBytes(buf.AsSpan(nsOffset, 4), nsBytes.Length);
+        nsBytes.CopyTo(buf, nsOffset + 4);
+        return buf;
+    }
+
+    private static int Align4(int length) => (length + 3) & ~3;
+
+    private static int DetectGeneration(MonoBehaviour pipeline, MonoBehaviour globals, IDictionary? globalFields)
+    {
+        if (HasLayout(pipeline, Hdrp17PipelineHash) || HasLayout(globals, Hdrp17GlobalSettingsHash))
+            return 17;
+        if (HasLayout(pipeline, Hdrp14PipelineHash) || HasLayout(globals, Hdrp14GlobalSettingsHash))
+            return 14;
+        if (HasLayout(pipeline, Hdrp12PipelineHash) || HasLayout(globals, Hdrp12GlobalSettingsHash))
+            return 12;
+        if (globalFields != null && (globalFields.Contains("references") || globalFields.Contains("m_Settings")))
+            return 17;
+        int major = pipeline.assetsFile.version is { Length: > 0 } pv && pv[0] > 0
+            ? pv[0]
+            : (globals.assetsFile.version is { Length: > 0 } gv ? gv[0] : 0);
+        if (major >= 6000) return 17;
+        if (major > 0 && major <= 2021) return 12;
+        return 14;
+    }
+
+    private static (ulong Data1, ulong Data2) ReadGlobalFrameBits(IDictionary globalFields)
+    {
+        if (FindManagedReferenceData(globalFields, "RenderingPathFrameSettings") is { } refData)
+            return FrameBitsPair(refData, "m_Camera", "bitDatas");
+        if (globalFields.Contains("m_RenderingPathDefaultCameraFrameSettings"))
+            return FrameBitsPair(globalFields, "m_RenderingPathDefaultCameraFrameSettings", "bitDatas");
+        if (globalFields.Contains("m_ObsoleteRenderingPath") && globalFields["m_ObsoleteRenderingPath"] is IDictionary obsPath)
+            return FrameBitsPair(obsPath, "m_Camera", "bitDatas");
+        if (globalFields.Contains("m_ObsoleteRenderingPathDefaultCameraFrameSettings"))
+            return FrameBitsPair(globalFields, "m_ObsoleteRenderingPathDefaultCameraFrameSettings", "bitDatas");
+        throw new InvalidDataException("Invalid HDRP global camera frame settings.");
+    }
+
+    private static (ulong Data1, ulong Data2) ReadStrippedHdrp17CameraFrameBits(ObjectReader reader)
+    {
+        long end = reader.byteStart + reader.byteSize;
+        if (!TrySeekManagedReferenceData(reader, end, "RenderingPathFrameSettings"))
+            throw new InvalidDataException("Missing RenderingPathFrameSettings in stripped HDRP 17 global settings.");
+        Skip(reader, sizeof(int)); // m_Version
+        Require(reader, 2 * sizeof(ulong));
+        ulong d1 = reader.ReadUInt64();
+        ulong d2 = reader.ReadUInt64();
+        return (d1, d2);
     }
 
     internal Scene3DHdrpFrameSettings ForCamera(IDictionary? camera)
@@ -81,7 +218,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         return (d1, d2);
     }
 
-    private static Scene3DHdrpFrameSettings FromPipelineFields(IDictionary settings)
+    private static Scene3DHdrpFrameSettings FromPipelineFields(IDictionary settings, int generation)
     {
         bool decals = Flag(settings, "supportDecals");
         bool decalLayers = decals && settings.Contains("supportDecalLayers") && Flag(settings, "supportDecalLayers");
@@ -127,7 +264,8 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             decalLayers,
             decalDrawDistance,
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
-            punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3);
+            punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
+            generation);
     }
 
     private static (int R0, int R1, int R2, int R3) ReadScalableIntSettingFromFields(
@@ -173,7 +311,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         return read(reader);
     }
 
-    private static Scene3DHdrpFrameSettings ReadCapabilities(ObjectReader reader)
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp14(ObjectReader reader, int generation)
     {
         Skip(reader, 6 * sizeof(int)); // aligned flags through supportSubsurfaceScattering
         SkipScalableSetting(reader); // sssSampleBudget
@@ -184,7 +322,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         SkipScalableSetting(reader); // cubeReflectionResolution
         bool decals = ReadFlag(reader);
         if (reader.Position >= reader.byteStart + reader.byteSize)
-            return new(layers, decals, 0);
+            return new(layers, decals, 0, HdrpGeneration: generation);
         bool rawDecalLayers = ReadFlag(reader);
         bool rawGradient = ReadFlag(reader);
         bool rawHighPrecision = ReadFlag(reader);
@@ -212,7 +350,131 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             decalLayers,
             decalDrawDistance,
             dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
-            punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3);
+            punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
+            generation);
+    }
+
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp12(ObjectReader reader, int generation)
+    {
+        Skip(reader, 6 * sizeof(int)); // aligned flags through supportSubsurfaceScattering
+        SkipScalableSetting(reader); // sssSampleBudget
+        Skip(reader, 2 * sizeof(int)); // volumetrics and clouds
+        bool layers = ReadFlag(reader);
+        Skip(reader, 8 * sizeof(int)); // supportDistortion through supportedLitShaderMode (no water in HDRP 12)
+        SkipScalableSetting(reader); // planarReflectionResolution (no cubeReflectionResolution in HDRP 12)
+        bool decals = ReadFlag(reader);
+        if (reader.Position >= reader.byteStart + reader.byteSize)
+            return new(layers, decals, 0, HdrpGeneration: generation);
+        bool rawDecalLayers = ReadFlag(reader);
+        bool rawGradient = ReadFlag(reader);
+        bool rawHighPrecision = ReadFlag(reader);
+        Skip(reader, 10 * sizeof(int)); // msaaSampleCount through supportedRayTracingMode
+        Skip(reader, 21 * sizeof(int)); // GlobalLightLoopSettings (HDRP 12)
+        Skip(reader, 11 * sizeof(int)); // hdShadowInitParams before shadowResolutionDirectional
+        var dirRes = ReadScalableIntSetting(reader);
+        var punctualRes = ReadScalableIntSetting(reader);
+        SkipScalableSetting(reader); // area resolution
+        Skip(reader, 6 * sizeof(int)); // shadow limits
+        Require(reader, 3 * sizeof(int));
+        int rawDrawDistance = reader.ReadInt32();
+        float decalDrawDistance = rawDrawDistance > 0 ? rawDrawDistance : 1000f;
+        Skip(reader, 2 * sizeof(int)); // decalSettings.atlasWidth, atlasHeight
+        bool perChannelMask = ReadFlag(reader);
+        bool gradient = decals && rawGradient;
+        bool highPrecision = gradient && rawHighPrecision;
+        bool decalLayers = decals && rawDecalLayers;
+        return new(
+            layers,
+            decals,
+            decals ? (perChannelMask ? 4 : 3) : 0,
+            gradient,
+            highPrecision,
+            decalLayers,
+            decalDrawDistance,
+            dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
+            punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
+            generation);
+    }
+
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp17(ObjectReader reader, int generation)
+    {
+        // HDRP 17 serializes migration fields (m_Version, 3x ObsoleteFrameSettings, 2x PPtrs, 3x FrameSettings,
+        // 4x string lists, 2 ints, diffusion profile PPtr list) before m_RenderPipelineSettings.
+        Skip(reader, sizeof(int)); // m_Version
+        Skip(reader, 3 * 172); // 3x ObsoleteFrameSettings
+        Skip(reader, 2 * 12); // m_ObsoleteDefaultVolumeProfile, m_ObsoleteDefaultLookDevProfile
+        Skip(reader, 3 * 64); // 3x FrameSettings (bitDatas 16B + 12 * 4B = 64B each in HDRP 17)
+        for (int i = 0; i < 4; i++)
+            SkipStringList(reader); // 4x m_Obsolete*CustomPostProcesses
+        Skip(reader, 2 * sizeof(int)); // m_ObsoleteShaderVariantLogLevel, m_ObsoleteLensAttenuation
+        SkipPPtrList(reader); // m_ObsoleteDiffusionProfileSettingsList
+
+        Skip(reader, 6 * sizeof(int)); // aligned flags through supportSubsurfaceScattering
+        SkipScalableSetting(reader); // sssSampleBudget
+        SkipScalableSetting(reader); // sssDownsampleSteps
+        Skip(reader, 2 * sizeof(int)); // volumetrics and clouds
+        bool layers = ReadFlag(reader);
+        Skip(reader, sizeof(int)); // renderingLayerMaskBuffer
+        Skip(reader, 19 * sizeof(int)); // supportWater..computeThicknessLayerMask (11) + supportDistortion..supportedLitShaderMode (8)
+        SkipScalableSetting(reader); // planarReflectionResolution
+        SkipScalableSetting(reader); // cubeReflectionResolution
+        bool decals = ReadFlag(reader);
+        if (reader.Position >= reader.byteStart + reader.byteSize)
+            return new(layers, decals, 0, HdrpGeneration: generation);
+        bool rawDecalLayers = ReadFlag(reader);
+        bool rawGradient = ReadFlag(reader);
+        bool rawHighPrecision = ReadFlag(reader);
+        Skip(reader, 21 * sizeof(int)); // supportHighQualityLineRendering through supportedRayTracingMode
+        Skip(reader, 26 * sizeof(int)); // GlobalLightLoopSettings (HDRP 17)
+        Skip(reader, 14 * sizeof(int)); // hdShadowInitParams before shadowResolutionDirectional
+        var dirRes = ReadScalableIntSetting(reader);
+        var punctualRes = ReadScalableIntSetting(reader);
+        SkipScalableSetting(reader); // area resolution
+        Skip(reader, 6 * sizeof(int)); // shadow limits
+        Require(reader, 3 * sizeof(int));
+        int rawDrawDistance = reader.ReadInt32();
+        float decalDrawDistance = rawDrawDistance > 0 ? rawDrawDistance : 1000f;
+        Skip(reader, 2 * sizeof(int)); // decalSettings.atlasWidth, atlasHeight
+        SkipScalableSetting(reader); // decalSettings.transparentTextureResolution
+        bool perChannelMask = ReadFlag(reader);
+        bool gradient = decals && rawGradient;
+        bool highPrecision = gradient && rawHighPrecision;
+        bool decalLayers = decals && rawDecalLayers;
+        return new(
+            layers,
+            decals,
+            decals ? (perChannelMask ? 4 : 3) : 0,
+            gradient,
+            highPrecision,
+            decalLayers,
+            decalDrawDistance,
+            dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
+            punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
+            generation);
+    }
+
+    private static void SkipStringList(ObjectReader reader)
+    {
+        Require(reader, sizeof(int));
+        int count = reader.ReadInt32();
+        if (count < 0)
+            throw new InvalidDataException("Invalid HDRP string list count.");
+        for (int i = 0; i < count; i++)
+        {
+            Require(reader, sizeof(int));
+            int len = reader.ReadInt32();
+            Skip(reader, len);
+            reader.AlignStream();
+        }
+    }
+
+    private static void SkipPPtrList(ObjectReader reader)
+    {
+        Require(reader, sizeof(int));
+        int count = reader.ReadInt32();
+        if (count < 0)
+            throw new InvalidDataException("Invalid HDRP PPtr list count.");
+        Skip(reader, (long)count * 12);
     }
 
     private static (int R0, int R1, int R2, int R3) ReadScalableIntSetting(ObjectReader reader)

@@ -145,6 +145,8 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewDraw? HdrpDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalBufferDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalEmissiveDraw { get; init; }
+    internal bool IsHdrpDistortionOnly { get; init; }
+    internal ShaderPreviewDraw? HdrpDistortionDraw { get; init; }
     internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
 }
@@ -1067,6 +1069,8 @@ internal static partial class ShaderPreviewService
         ShaderPreviewDraw? hdrpDepthDraw = null;
         ShaderPreviewDraw? hdrpDecalBufferDepthDraw = null;
         ShaderPreviewDraw? hdrpDecalEmissiveDraw = null;
+        bool isHdrpDistortionOnly = hdrpColorPass != null && IsMode(hdrpColorPass, "DistortionVectors");
+        ShaderPreviewDraw? hdrpDistortionDraw = isHdrpDistortionOnly && preparedDraws.Length > 0 ? preparedDraws[0] : null;
         if (hdrpDecalProjector && values.TryGetValue("_AffectEmission", out var affectEmission) && affectEmission.X != 0f)
         {
             var emissiveDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
@@ -1080,7 +1084,7 @@ internal static partial class ShaderPreviewService
                 PrepareInputs(hdrpDecalEmissiveDraw, output: null);
             }
         }
-        if (!hdrpDecalProjector && sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp
+        if (!hdrpDecalProjector && !isHdrpDistortionOnly && sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp
             && hdrpColorPass is { LightMode: not ("DBufferMesh" or "DBufferProjector") } && renderQueue <= 2500)
         {
             var color = preparedDraws[0].Pass;
@@ -1103,7 +1107,7 @@ internal static partial class ShaderPreviewService
 
                     if (sceneOptions.HdrpSettings is { Decals: true })
                     {
-                        if (pass.Keywords.Contains("WRITE_DECAL_BUFFER"))
+                        if (pass.Keywords.Contains("WRITE_DECAL_BUFFER") || pass.Keywords.Contains("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER"))
                         {
                             hdrpDecalBufferDepthDraw = hdrpDepthDraw;
                         }
@@ -1138,13 +1142,37 @@ internal static partial class ShaderPreviewService
                         !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
             }
         }
+        if (!hdrpDecalProjector && !isHdrpDistortionOnly && pipelineProvider.Kind == RenderPipelineKind.Hdrp
+            && sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp
+            && (!values.TryGetValue("_DistortionEnable", out var distortionEnable) || distortionEnable.X != 0f))
+        {
+            var distortionDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+                IsMode(p.Pass, "DistortionVectors") &&
+                !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
+            if (distortionDef.Pass != null)
+            {
+                try
+                {
+                    var distortionPass = WithReaderLock(distortionDef.Reader, () => HdrpRenderPipelineProvider.PreparePass(
+                        distortionDef.Reader, distortionDef.Sub, distortionDef.Pass, enabled, values, effectivePassPredicate,
+                        sceneOptions.HdrpSettings, sceneOptions, renderQueue));
+                    var candidateDistortion = new ShaderPreviewDraw(distortionPass, lights[0]);
+                    PrepareInputs(candidateDistortion, output: null);
+                    hdrpDistortionDraw = candidateDistortion;
+                }
+                catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+                {
+                    hdrpDistortionDraw = null;
+                }
+            }
+        }
         if (!hdrpDecalProjector && sceneOptions != null && !forceLinearSkybox
             && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles)
         {
             if (!IsShaderPassDisabled(material, "ShadowCaster"))
             {
                 shadowCasterDraw = pipelineProvider.Kind == RenderPipelineKind.Hdrp
-                    ? (hdrpColorPass is { LightMode: "DBufferMesh" or "DBufferProjector" }
+                    ? (hdrpColorPass is { LightMode: "DBufferMesh" or "DBufferProjector" or "DistortionVectors" }
                         ? null
                         : TryPrepareHdrpShadowCasterDraw(passes, material, enabled, values, lights[0], effectivePassPredicate, cancellationToken))
                     : TryPrepareShadowCasterDraw(passes, pipelineProvider, enabled, values, lights[0], effectivePassPredicate, cancellationToken);
@@ -1159,7 +1187,8 @@ internal static partial class ShaderPreviewService
                 or ImageEffectPass.SkinDeformation or ImageEffectPass.PostProcessingGrain ||
             MotionPreview.UsesHistory(imageEffect) ||
             geometry == ShaderPreviewGeometry.Particles || HasAnimatedOperations(operations) ||
-            (hdrpDecalEmissiveDraw != null && HasAnimatedOperations([hdrpDecalEmissiveDraw]));
+            (hdrpDecalEmissiveDraw != null && HasAnimatedOperations([hdrpDecalEmissiveDraw])) ||
+            (hdrpDistortionDraw != null && !isHdrpDistortionOnly && HasAnimatedOperations([hdrpDistortionDraw]));
 
         if (shadowCasterDraw != null)
         {
@@ -1201,6 +1230,8 @@ internal static partial class ShaderPreviewService
             HdrpDepthDraw = hdrpDepthDraw,
             HdrpDecalBufferDepthDraw = hdrpDecalBufferDepthDraw,
             HdrpDecalEmissiveDraw = hdrpDecalEmissiveDraw,
+            IsHdrpDistortionOnly = isHdrpDistortionOnly,
+            HdrpDistortionDraw = hdrpDistortionDraw,
             ShadowCasterDraw = shadowCasterDraw,
             ForwardAddDraw = forwardAddDraw
         };
