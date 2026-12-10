@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.BatchExport;
 using K4os.Compression.LZ4;
 using SkiaSharp;
 using Xunit;
@@ -19,6 +20,7 @@ namespace AssetStudio.Tests
     public sealed class MultiGenerationUnityCorpusTests
     {
         private const int CustomZstdCompressionId = 5;
+        private const int EmptyStructCollectionCount = 1025;
 
         private sealed record SyntheticObjectSpec(
             long PathId,
@@ -3259,6 +3261,60 @@ namespace AssetStudio.Tests
             Assert.Equal(new[] { 100, 250, 500 }, doc.RootElement.GetProperty("m_Scores").EnumerateArray().Select(e => e.GetInt32()).ToArray());
         }
 
+        [Fact]
+        public void MonoBehaviour_EmptyStructVector_CliExportsCompleteJson()
+        {
+            using var temp = new TempDirectory();
+            string inputPath = WriteEmptyStructVectorMonoBehaviour(temp.Path);
+            string outDir = Path.Combine(temp.Path, "out");
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+
+            int exit = CLI.CliRunner.Run(
+                ["export", inputPath, "--output", outDir, "--type", "MonoBehaviour", "--no-local-profiles", "--no-decompression-cache"],
+                stdout,
+                stderr);
+
+            Assert.True(exit == CLI.CliRunner.ExitSuccess, stderr.ToString());
+            string jsonPath = Assert.Single(Directory.EnumerateFiles(outDir, "*.json", SearchOption.AllDirectories));
+            AssertEmptyStructVectorJson(jsonPath);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData(3_000L)]
+        public void MonoBehaviour_EmptyStructVector_BatchHonorsJsonExpansionBudget(long? maxExpansionBytes)
+        {
+            using var temp = new TempDirectory();
+            string inputPath = WriteEmptyStructVectorMonoBehaviour(temp.Path);
+            string outDir = Path.Combine(temp.Path, "out");
+            using var budget = maxExpansionBytes is long bytes
+                ? new MemoryBudgetTracker(new MemoryBudgetPolicy { MaxExportMemoryBytes = bytes })
+                : null;
+            using var manager = new AssetsManager { MemoryBudget = budget };
+            manager.LoadFiles(inputPath);
+
+            var result = new BatchExportEngine(manager, ExportPreset.CreateDefault()).Execute(new BatchExportRequest
+            {
+                InputPath = inputPath,
+                OutputDirectory = outDir,
+            });
+
+            var entry = Assert.Single(result.Manifest.Entries);
+            if (maxExpansionBytes.HasValue)
+            {
+                Assert.Equal(BatchEntryStatus.Failed, entry.Status);
+                Assert.NotNull(entry.FailureMessage);
+                Assert.Contains("JSON output budget", entry.FailureMessage, StringComparison.Ordinal);
+                Assert.Equal(result.ManifestFilePath, Assert.Single(Directory.EnumerateFiles(outDir, "*", SearchOption.AllDirectories)));
+            }
+            else
+            {
+                Assert.Equal(BatchEntryStatus.Exported, entry.Status);
+                AssertEmptyStructVectorJson(Path.Combine(outDir, entry.OutputRelativePath));
+            }
+        }
+
         [Theory]
         [InlineData("2019.4.40f1", SerializedFileFormatVersion.StoresTypeDependencies)]
         [InlineData("6000.0.28f1", SerializedFileFormatVersion.LargeFilesSupport)]
@@ -3791,6 +3847,42 @@ namespace AssetStudio.Tests
             }
             bw.Flush();
             return ms.ToArray();
+        }
+
+        private static string WriteEmptyStructVectorMonoBehaviour(string directory)
+        {
+            var payload = BuildMonoBehaviourData("EmptyStructVector", string.Empty, level: 0, weight: 0f, scores: []);
+            int collectionOffset = payload.Length;
+            Array.Resize(ref payload, collectionOffset + 2 * sizeof(int));
+            BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(collectionOffset), EmptyStructCollectionCount);
+            BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(collectionOffset + sizeof(int)), 73);
+
+            var tree = BuildMonoBehaviourTypeTree().Concat(new TypeTreeNodeSpec[]
+            {
+                new(1, "vector", "m_EmptyItems", -1, 0, 0),
+                new(2, "Array", "Array", -1, 1, 0),
+                new(3, "int", "size", 4, 0, 0),
+                new(3, "EmptyStruct", "data", 0, 0, 0),
+                new(1, "int", "m_Following", 4, 0, 0),
+            }).ToArray();
+            var bytes = BuildSerializedFile(
+                "2022.3.42f1",
+                SerializedFileFormatVersion.LargeFilesSupport,
+                BuildTarget.StandaloneWindows64,
+                enableTypeTree: true,
+                [new SyntheticObjectSpec(50, (int)ClassIDType.MonoBehaviour, payload, tree)]);
+            string path = Path.Combine(directory, "empty_struct_vector.assets");
+            File.WriteAllBytes(path, bytes);
+            return path;
+        }
+
+        private static void AssertEmptyStructVectorJson(string path)
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var items = doc.RootElement.GetProperty("m_EmptyItems");
+            Assert.Equal(EmptyStructCollectionCount, items.GetArrayLength());
+            Assert.All(items.EnumerateArray(), item => Assert.Empty(item.EnumerateObject()));
+            Assert.Equal(73, doc.RootElement.GetProperty("m_Following").GetInt32());
         }
 
         private static byte[] BuildTexture2DData(

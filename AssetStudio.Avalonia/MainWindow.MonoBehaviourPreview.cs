@@ -1,11 +1,14 @@
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Modding;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -60,154 +63,36 @@ public partial class MainWindow
 
         try
         {
-            // Fast path: attempt direct ToType() off the UI thread, checking for TextMeshPro TMP_FontAsset first.
-            var directResult = await Task.Run<(bool Succeeded, PreparedMonoBehaviourTreeResult? Tree, PreparedTmpFontPreviewResult? TmpFont)>(() =>
+            var tree = m_MonoBehaviour.serializedType?.m_Type;
+            if (tree == null)
             {
-                token.ThrowIfCancellationRequested();
-                try
-                {
-                    var obj = m_MonoBehaviour.ToType();
-                    if (obj != null)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        var tmpFontPreview = TryPrepareTmpFontPreviewBackground(m_MonoBehaviour, obj, token);
-                        if (tmpFontPreview != null)
-                        {
-                            return (true, null, tmpFontPreview);
-                        }
-
-                        var preparedTree = BuildPreparedMonoBehaviourTreeBackground(
-                            assetItem,
-                            m_MonoBehaviour,
-                            obj,
-                            fbxHeader,
-                            scanResultSnapshot,
-                            folderPath,
-                            token);
-                        return (true, preparedTree, null);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Fall through to TypeTree / Dump fallback.
-                }
-
-                return (false, null, null);
-            }, token);
-
-            if (directResult.TmpFont != null)
-            {
-                ApplyTmpFontPreview(assetItem, requestId, previewVersion, token, directResult.TmpFont);
-                return;
-            }
-
-            if (directResult.Succeeded && directResult.Tree != null)
-            {
-                ApplyMonoBehaviourTreePreview(assetItem, requestId, previewVersion, token, directResult.Tree);
-                return;
+                tree = await MonoBehaviourToTypeTree(m_MonoBehaviour, token);
             }
 
             if (!IsPreviewRequestCurrent(requestId, previewVersion, token))
-            {
                 return;
-            }
 
-            // TypeTree path: assembly folder prompt (if needed) on UI thread, assembly load + ConvertToTypeTree off UI thread.
-            TypeTree? typeTree = null;
-            try
-            {
-                typeTree = await MonoBehaviourToTypeTree(m_MonoBehaviour, token);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch
-            {
-                typeTree = null;
-            }
-
-            if (!IsPreviewRequestCurrent(requestId, previewVersion, token))
-            {
-                return;
-            }
-
-            var resolved = await Task.Run<(PreparedMonoBehaviourTreeResult? Tree, string? Text, string Status, PreparedTmpFontPreviewResult? TmpFont)>(() =>
+            var result = await Task.Run<(PreparedMonoBehaviourTreeResult? Tree, PreparedTmpFontPreviewResult? Font)>(() =>
             {
                 token.ThrowIfCancellationRequested();
+                var fields = m_MonoBehaviour.ToType(tree);
+                if (fields == null)
+                    return (null, null);
 
-                if (typeTree != null)
-                {
-                    try
-                    {
-                        var obj = m_MonoBehaviour.ToType(typeTree);
-                        if (obj != null)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            var tmpFontPreview = TryPrepareTmpFontPreviewBackground(m_MonoBehaviour, obj, token);
-                            if (tmpFontPreview != null)
-                            {
-                                return (null, null, tmpFontPreview.StatusMessage, tmpFontPreview);
-                            }
+                var font = TryPrepareTmpFontPreviewBackground(m_MonoBehaviour, fields, token);
+                if (font != null)
+                    return (null, font);
 
-                            var preparedTree = BuildPreparedMonoBehaviourTreeBackground(
-                                assetItem,
-                                m_MonoBehaviour,
-                                obj,
-                                fbxHeader,
-                                scanResultSnapshot,
-                                folderPath,
-                                token);
-                            return (preparedTree, null, preparedTree.StatusMessage, null);
-                        }
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Fall through to text dump fallback.
-                    }
-                }
-
-                string? dumpStr = null;
-                try
-                {
-                    dumpStr = m_MonoBehaviour.Dump();
-                    if (dumpStr == null && typeTree != null)
-                    {
-                        dumpStr = m_MonoBehaviour.Dump(typeTree);
-                    }
-                }
-                catch (Exception dumpEx)
-                {
-                    dumpStr = $"Failed to dump MonoBehaviour: {dumpEx.Message}";
-                }
-
-                token.ThrowIfCancellationRequested();
-                return dumpStr != null
-                    ? (null, TruncatePreviewText(fbxHeader + dumpStr), "MonoBehaviour loaded (text dump).", null)
-                    : (null, null, "MonoBehaviour loaded (no dump/types available).", null);
+                return (BuildPreparedMonoBehaviourTreeBackground(
+                    assetItem, m_MonoBehaviour, fields, fbxHeader, scanResultSnapshot, folderPath, token), null);
             }, token);
 
-            if (resolved.TmpFont != null)
-            {
-                ApplyTmpFontPreview(assetItem, requestId, previewVersion, token, resolved.TmpFont);
-                return;
-            }
-
-            if (resolved.Tree != null)
-            {
-                ApplyMonoBehaviourTreePreview(assetItem, requestId, previewVersion, token, resolved.Tree);
-                return;
-            }
-
-            ApplyMonoBehaviourPreviewText(requestId, previewVersion, token, resolved.Text, resolved.Status);
+            if (result.Font != null)
+                ApplyTmpFontPreview(assetItem, requestId, previewVersion, token, result.Font);
+            else if (result.Tree != null)
+                ApplyMonoBehaviourTreePreview(assetItem, requestId, previewVersion, token, result.Tree);
+            else
+                ApplyMonoBehaviourPreviewText(requestId, previewVersion, token, null, "MonoBehaviour has no TypeTree available.");
         }
         catch (OperationCanceledException)
         {
@@ -249,10 +134,9 @@ public partial class MainWindow
             cancellationToken: token);
 
         token.ThrowIfCancellationRequested();
-        var json = Newtonsoft.Json.JsonConvert.SerializeObject(fields, Newtonsoft.Json.Formatting.Indented);
-        token.ThrowIfCancellationRequested();
-        var fullJson = string.IsNullOrEmpty(fbxHeader) ? json : fbxHeader + json;
-        var displayJson = TruncatePreviewText(fullJson);
+        var policy = sourceFile.assetsManager?.MemoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
+        var (fullJson, displayJson) = BuildMonoBehaviourPreviewJson(fields, fbxHeader,
+            policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Preview), token);
 
         var status = $"MonoBehaviour loaded: {scriptTitle} ({treeResult.SummaryText})";
         return new PreparedMonoBehaviourTreeResult
@@ -262,6 +146,26 @@ public partial class MainWindow
             DisplayJsonText = displayJson,
             StatusMessage = status
         };
+    }
+
+    internal static (string FullText, string DisplayText) BuildMonoBehaviourPreviewJson(
+        OrderedDictionary fields, string header, long previewBudgetBytes, CancellationToken token)
+    {
+        using var text = new StringWriter(CultureInfo.InvariantCulture);
+        text.Write(header);
+        try
+        {
+            // The tree can show the logical count even when expanding the repeated values would fill the text preview.
+            long expansionBytes = Math.Min(previewBudgetBytes, PreviewSessionViewModel.MaxPreviewTextChars);
+            TypeTreeJsonWriter.Write(text, fields, token, expansionBytes);
+        }
+        catch (InvalidDataException ex)
+        {
+            return (string.Empty, $"JSON preview unavailable: {ex.Message}{Environment.NewLine}Use Export to write the JSON to a file.");
+        }
+
+        var fullText = text.ToString();
+        return (fullText, TruncatePreviewText(fullText));
     }
 
     internal Dictionary<string, AssetReferenceItem>? BuildSemanticOutgoingLookupBackground(

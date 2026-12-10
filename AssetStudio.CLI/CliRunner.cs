@@ -1090,7 +1090,7 @@ namespace AssetStudio.CLI
                             }
                             default:
                             {
-                                int written = extraExporter.Export(handle, obj, fullOutputRoot, baseName, reservedPaths);
+                                int written = extraExporter.Export(handle, obj, fullOutputRoot, baseName, reservedPaths, cancellationToken);
                                 if (written > 0)
                                 {
                                     exportedCount += written;

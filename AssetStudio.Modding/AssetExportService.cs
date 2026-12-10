@@ -307,6 +307,7 @@ namespace AssetStudio.Modding
             _filesLock = filesLock;
         }
 
+        public CancellationToken CancellationToken { get; init; }
         public int ReservedPathCount => _reservedOutputPaths.Count;
 
         public void InvalidateDynamicCaches()
@@ -1400,7 +1401,10 @@ namespace AssetStudio.Modding
 
             var conversionContext = new ExportConversionContext(
                 options.AssetsFiles ?? new List<SerializedFile>(),
-                options.FilesLock);
+                options.FilesLock)
+            {
+                CancellationToken = cancellationToken
+            };
 
             List<LazyExportSourceBatch> batches;
             HashSet<string>? initiallyLoadedFileNames = null;
@@ -1834,57 +1838,24 @@ namespace AssetStudio.Modding
 
                 case MonoBehaviour m_MonoBehaviour:
                 {
-                    TypeTree? convertedTypeTree = null;
-                    bool typeTreeConverted = false;
-                    TypeTree? GetOrConvertTypeTree()
+                    var tree = m_MonoBehaviour.serializedType?.m_Type;
+                    if (tree == null && assemblyLoader is { Loaded: true })
                     {
-                        if (!typeTreeConverted && assemblyLoader != null && assemblyLoader.Loaded)
+                        lock (assemblyLoader)
                         {
-                            typeTreeConverted = true;
-                            lock (assemblyLoader)
-                            {
-                                convertedTypeTree = m_MonoBehaviour.ConvertToTypeTree(assemblyLoader);
-                            }
-                        }
-                        return convertedTypeTree;
-                    }
-
-                    object? obj = m_MonoBehaviour.ToType();
-                    if (obj == null && assemblyLoader != null && assemblyLoader.Loaded)
-                    {
-                        var typeTree = GetOrConvertTypeTree();
-                        if (typeTree != null)
-                        {
-                            obj = m_MonoBehaviour.ToType(typeTree);
+                            tree = m_MonoBehaviour.ConvertToTypeTree(assemblyLoader);
                         }
                     }
 
-                    if (obj != null)
-                    {
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".json", item, out var filePath)) return false;
-                        var str = Newtonsoft.Json.JsonConvert.SerializeObject(obj, Newtonsoft.Json.Formatting.Indented);
-                        WriteTextExport(filePath, str);
-                        return true;
-                    }
+                    conversionContext.CancellationToken.ThrowIfCancellationRequested();
+                    var fields = m_MonoBehaviour.ToType(tree);
+                    if (fields == null || !conversionContext.TryGetAssetFilePath(exportPath, fileName, ".json", item, out var filePath))
+                        return false;
 
-                    var dumpStr = m_MonoBehaviour.Dump();
-                    if (dumpStr == null && assemblyLoader != null && assemblyLoader.Loaded)
-                    {
-                        var typeTree = GetOrConvertTypeTree();
-                        if (typeTree != null)
-                        {
-                            dumpStr = m_MonoBehaviour.Dump(typeTree);
-                        }
-                    }
-
-                    if (dumpStr != null)
-                    {
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".txt", item, out var dumpPath)) return false;
-                        WriteTextExport(dumpPath, dumpStr);
-                        return true;
-                    }
-
-                    return false;
+                    var policy = m_MonoBehaviour.assetsFile.assetsManager?.MemoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
+                    TypeTreeJsonWriter.WriteFile(filePath, fields, conversionContext.CancellationToken,
+                        policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
+                    return true;
                 }
 
                 case AssetStudio.Object obj when obj.type == ClassIDType.PrefabInstance:

@@ -14,6 +14,7 @@ namespace AssetStudio
     {
         private const int MaxRecursionDepth = 64;
         private const int MaxInitialCollectionCapacity = 4096;
+        private const int MaxZeroByteCollectionDumpCharacters = 4 * 1024 * 1024;
 
         private sealed class SkipTableEntry
         {
@@ -96,6 +97,8 @@ namespace AssetStudio
         private static AssetReaderLimits? currentReaderLimits;
         [ThreadStatic]
         private static bool currentReaderLimitsExplicit;
+        [ThreadStatic]
+        private static int remainingZeroByteCollectionDumpCharacters;
 
         private readonly struct ReaderLimitsScope : IDisposable
         {
@@ -147,9 +150,6 @@ namespace AssetStudio
             currentReaderLimitsExplicit && currentReaderLimits != null
                 ? currentReaderLimits.MaxTypeTreeDepth
                 : MaxRecursionDepth;
-
-        private static int GetActiveMaxEmptyStructElements() =>
-            GetActiveLimits().MaxEmptyStructElements;
 
         internal static void ValidateDepth(int depth)
         {
@@ -536,9 +536,16 @@ namespace AssetStudio
             var sb = new StringBuilder();
             var m_Nodes = m_Type.m_Nodes;
             var nextSibling = GetNextSiblingTable(m_Nodes);
-            for (int i = 0; i < m_Nodes.Count; i++)
+            int previousDumpBudget = remainingZeroByteCollectionDumpCharacters;
+            remainingZeroByteCollectionDumpCharacters = MaxZeroByteCollectionDumpCharacters;
+            try
             {
-                ReadStringValue(sb, m_Nodes, nextSibling, reader, ref i, depth: 0, levelOffset: 0);
+                for (int i = 0; i < m_Nodes.Count; i++)
+                    ReadStringValue(sb, m_Nodes, nextSibling, reader, ref i, depth: 0, levelOffset: 0);
+            }
+            finally
+            {
+                remainingZeroByteCollectionDumpCharacters = previousDumpBudget;
             }
             var readed = reader.Position - reader.byteStart;
             if (readed != reader.byteSize)
@@ -651,12 +658,16 @@ namespace AssetStudio
                         {
                             throw new InvalidDataException("Invalid map TypeTree node layout.");
                         }
-                        long minPairBytes = size > 0
-                            ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, firstIndex) + GetMinimumSubtreeByteSize(m_Nodes, nextSibling, secondIndex)
-                            : 0;
-                        ValidateCollectionCount(reader, size, minPairBytes, "map");
+                        bool zeroByteElements = ValidateTypeTreeCollectionCount(m_Nodes, nextSibling, reader, size,
+                            firstIndex, secondIndex, depth + 1, out bool alignElements);
                         sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                         i = mapEnd - 1;
+                        if (zeroByteElements)
+                        {
+                            if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                ReserveZeroByteCollectionDumpCharacters(m_Nodes, firstIndex, mapEnd, level, levelOffset, size, isMap: true);
+                            AlignZeroByteCollection(reader, alignElements || align);
+                        }
                         for (int j = 0; j < size; j++)
                         {
                             long posBefore = reader.Position;
@@ -670,17 +681,8 @@ namespace AssetStudio
                             {
                                 reader.AlignStream();
                             }
-                            if (j == 0 && reader.Position == posBefore)
-                            {
-                                int maxEmpty = GetActiveMaxEmptyStructElements();
-                                if (size > maxEmpty)
-                                {
-                                    throw AssetLimitViolation.Create(
-                                        AssetDiagnosticCode.LimitExceeded,
-                                        AssetOperationStage.Decoding,
-                                        $"Zero-byte map element count {size} exceeds safety limit ({maxEmpty}).");
-                                }
-                            }
+                            if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                                ValidateEmptyCollectionCount(size, "map");
                         }
                         break;
                     }
@@ -834,27 +836,24 @@ namespace AssetStudio
                             {
                                 throw new InvalidDataException("Invalid Array TypeTree node layout.");
                             }
-                            long minElemBytes = size > 0 ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, elemIndex) : 0;
-                            ValidateCollectionCount(reader, size, minElemBytes, "Array");
+                            bool zeroByteElements = ValidateTypeTreeCollectionCount(m_Nodes, nextSibling, reader, size,
+                                elemIndex, secondIndex: null, depth + 1, out bool alignElements);
                             sb.Append('\t', level + 1).Append("int size = ").Append(size.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
                             i = arrayEnd - 1;
+                            if (zeroByteElements)
+                            {
+                                if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                    ReserveZeroByteCollectionDumpCharacters(m_Nodes, elemIndex, arrayEnd, level, levelOffset, size, isMap: false);
+                                AlignZeroByteCollection(reader, alignElements || align);
+                            }
                             for (int j = 0; j < size; j++)
                             {
                                 long posBefore = reader.Position;
                                 sb.Append('\t', level + 2).Append('[').Append(j.ToString(CultureInfo.InvariantCulture)).Append("]\r\n");
                                 int tmp = elemIndex;
                                 ReadStringValue(sb, m_Nodes, nextSibling, reader, ref tmp, depth + 1, levelOffset);
-                                if (j == 0 && reader.Position == posBefore)
-                                {
-                                    int maxEmpty = GetActiveMaxEmptyStructElements();
-                                    if (size > maxEmpty)
-                                    {
-                                        throw AssetLimitViolation.Create(
-                                            AssetDiagnosticCode.LimitExceeded,
-                                            AssetOperationStage.Decoding,
-                                            $"Zero-byte Array element count {size} exceeds safety limit ({maxEmpty}).");
-                                    }
-                                }
+                                if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                                    ValidateEmptyCollectionCount(size, "Array");
                             }
                             break;
                         }
@@ -1023,10 +1022,19 @@ namespace AssetStudio
                         {
                             throw new InvalidDataException("Invalid map TypeTree node layout.");
                         }
-                        long minPairBytes = size > 0
-                            ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, firstIndex) + GetMinimumSubtreeByteSize(m_Nodes, nextSibling, secondIndex)
-                            : 0;
-                        ValidateCollectionCount(reader, size, minPairBytes, "map");
+                        bool zeroByteElements = ValidateTypeTreeCollectionCount(m_Nodes, nextSibling, reader, size,
+                            firstIndex, secondIndex, depth + 1, out bool alignElements);
+                        if (zeroByteElements)
+                        {
+                            AlignZeroByteCollection(reader, alignElements || align);
+                            if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                            {
+                                var key = ReadZeroByteStructShape(m_Nodes, nextSibling, firstIndex);
+                                var item = ReadZeroByteStructShape(m_Nodes, nextSibling, secondIndex);
+                                value = new TypeTreeZeroByteCollection(size, new KeyValuePair<object, object>(key, item));
+                                break;
+                            }
+                        }
                         var dic = new List<KeyValuePair<object, object>>(Math.Min(size, MaxInitialCollectionCapacity));
                         for (int j = 0; j < size; j++)
                         {
@@ -1040,17 +1048,8 @@ namespace AssetStudio
                             {
                                 reader.AlignStream();
                             }
-                            if (j == 0 && reader.Position == posBefore)
-                            {
-                                int maxEmpty = GetActiveMaxEmptyStructElements();
-                                if (size > maxEmpty)
-                                {
-                                    throw AssetLimitViolation.Create(
-                                        AssetDiagnosticCode.LimitExceeded,
-                                        AssetOperationStage.Decoding,
-                                        $"Zero-byte map element count {size} exceeds safety limit ({maxEmpty}).");
-                                }
-                            }
+                            if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                                ValidateEmptyCollectionCount(size, "map");
                         }
                         value = dic;
                         break;
@@ -1200,16 +1199,25 @@ namespace AssetStudio
                             {
                                 throw new InvalidDataException("Invalid Array TypeTree node layout.");
                             }
-                            long minElemBytes = size > 0 ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, elemIndex) : 0;
                             bool packed = size > GetActiveLimits().MaxCollectionElements
                                 && (m_Nodes[elemIndex].m_MetaFlag & 0x4000) == 0
                                 && TryGetFixedPrimitiveByteSize(m_Nodes[elemIndex], out _);
-                            ValidateCollectionCount(reader, size, minElemBytes, "Array", packed);
+                            bool zeroByteElements = ValidateTypeTreeCollectionCount(m_Nodes, nextSibling, reader, size,
+                                elemIndex, secondIndex: null, depth + 1, out bool alignElements, packed);
                             if (packed)
                             {
                                 ValidateDepth(depth + 1);
                                 value = ReadPackedPrimitiveArray(reader, m_Nodes[elemIndex], size);
                                 break;
+                            }
+                            if (zeroByteElements)
+                            {
+                                AlignZeroByteCollection(reader, alignElements || align);
+                                if (size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                {
+                                    value = new TypeTreeZeroByteCollection(size, ReadZeroByteStructShape(m_Nodes, nextSibling, elemIndex));
+                                    break;
+                                }
                             }
                             var list = new List<object>(Math.Min(size, MaxInitialCollectionCapacity));
                             for (int j = 0; j < size; j++)
@@ -1217,17 +1225,8 @@ namespace AssetStudio
                                 long posBefore = reader.Position;
                                 int tmp = elemIndex;
                                 list.Add(ReadValue(m_Nodes, nextSibling, reader, ref tmp, depth + 1));
-                                if (j == 0 && reader.Position == posBefore)
-                                {
-                                    int maxEmpty = GetActiveMaxEmptyStructElements();
-                                    if (size > maxEmpty)
-                                    {
-                                        throw AssetLimitViolation.Create(
-                                            AssetDiagnosticCode.LimitExceeded,
-                                            AssetOperationStage.Decoding,
-                                            $"Zero-byte Array element count {size} exceeds safety limit ({maxEmpty}).");
-                                    }
-                                }
+                                if (!zeroByteElements && j == 0 && reader.Position == posBefore)
+                                    ValidateEmptyCollectionCount(size, "Array");
                             }
                             value = list;
                             break;
@@ -1288,7 +1287,8 @@ namespace AssetStudio
             }
         }
 
-        private static void ValidateCollectionCount(ObjectReader reader, int size, long minBytesPerElement, string kind, bool packed = false)
+        private static void ValidateCollectionCount(ObjectReader reader, int size, long minBytesPerElement, string kind,
+            bool packed = false, bool zeroByteElements = false)
         {
             if (size < 0 || size > Array.MaxLength)
             {
@@ -1317,15 +1317,152 @@ namespace AssetStudio
             }
             else
             {
-                int maxEmpty = GetActiveMaxEmptyStructElements();
-                if (size > maxEmpty)
-                {
-                    throw AssetLimitViolation.Create(
-                        AssetDiagnosticCode.LimitExceeded,
-                        AssetOperationStage.Decoding,
-                        $"Zero-byte {kind} element count {size} exceeds safety limit ({maxEmpty}).");
-                }
+                ValidateEmptyCollectionCount(size, kind, zeroByteElements);
             }
+        }
+
+        private static void ValidateEmptyCollectionCount(int size, string kind, bool zeroByteElements = false)
+        {
+            int? maxEmpty = GetActiveLimits().ExplicitMaxEmptyStructElements;
+            if (!zeroByteElements)
+                maxEmpty ??= AssetReaderLimits.DefaultMaxEmptyStructElements;
+            if (maxEmpty.HasValue && size > maxEmpty.Value)
+            {
+                string message = zeroByteElements
+                    ? $"Zero-byte {kind} element count {size} exceeds safety limit ({maxEmpty.Value})."
+                    : $"{kind} element count {size} exceeds safety limit ({maxEmpty.Value}) for elements without a known serialized size.";
+                throw AssetLimitViolation.Create(AssetDiagnosticCode.LimitExceeded, AssetOperationStage.Decoding, message);
+            }
+        }
+
+        private static bool ValidateTypeTreeCollectionCount(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader,
+            int size, int firstIndex, int? secondIndex, int elementDepth, out bool alignElements, bool packed = false)
+        {
+            long minBytes = 0;
+            bool zeroByteElements = false;
+            alignElements = false;
+            if (size > 0)
+            {
+                minBytes = GetMinimumSubtreeByteSize(nodes, nextSibling, firstIndex);
+                if (secondIndex is int second)
+                    minBytes += GetMinimumSubtreeByteSize(nodes, nextSibling, second);
+
+                if (minBytes == 0)
+                    zeroByteElements = TryGetZeroByteCollectionLayout(nodes, nextSibling, firstIndex, secondIndex,
+                        elementDepth, out alignElements);
+            }
+
+            ValidateCollectionCount(reader, size, minBytes, secondIndex.HasValue ? "map" : "Array", packed, zeroByteElements);
+            return zeroByteElements;
+        }
+
+        private static bool TryGetZeroByteCollectionLayout(List<TypeTreeNode> nodes, int[] nextSibling,
+            int firstIndex, int? secondIndex, int elementDepth, out bool alignElements)
+        {
+            alignElements = false;
+            int itemIndex = secondIndex.HasValue ? firstIndex - 1 : firstIndex;
+            int sizeIndex = itemIndex - 1;
+            int arrayIndex = sizeIndex - 1;
+            int collectionIndex = arrayIndex - 1;
+            var array = nodes[arrayIndex];
+            var size = nodes[sizeIndex];
+            var item = nodes[itemIndex];
+            if (array.m_Type != "Array" || (array.m_TypeFlags & ~1) != 0
+                || (size.m_Type is not ("int" or "SInt32" or "UInt32" or "unsigned int")) || size.m_TypeFlags != 0
+                || array.m_Level != nodes[collectionIndex].m_Level + 1 || size.m_Level != array.m_Level + 1
+                || item.m_Level != size.m_Level || nextSibling[sizeIndex] != itemIndex
+                || nextSibling[itemIndex] != nextSibling[arrayIndex] || nextSibling[arrayIndex] != nextSibling[collectionIndex]
+                || !TryGetZeroByteStructLayout(nodes, nextSibling, firstIndex, elementDepth, out alignElements))
+            {
+                return false;
+            }
+
+            if (secondIndex is not int second)
+                return true;
+
+            if (item.m_Type != "pair" || item.m_TypeFlags != 0 || item.m_ByteSize is not (0 or -1)
+                || nodes[firstIndex].m_Level != item.m_Level + 1 || nodes[second].m_Level != nodes[firstIndex].m_Level
+                || nextSibling[second] != nextSibling[itemIndex]
+                || !TryGetZeroByteStructLayout(nodes, nextSibling, second, elementDepth, out bool alignSecond))
+            {
+                return false;
+            }
+
+            alignElements |= alignSecond || (item.m_MetaFlag & 0x4000) != 0;
+            return true;
+        }
+
+        private static bool TryGetZeroByteStructLayout(List<TypeTreeNode> nodes, int[] nextSibling, int index, int depth,
+            out bool align)
+        {
+            align = false;
+            int baseLevel = nodes[index].m_Level;
+            int previousLevel = baseLevel;
+            int deepestLevel = baseLevel;
+            int end = nextSibling[index];
+            for (int i = index; i < end; i++)
+            {
+                var node = nodes[i];
+                // An unknown leaf width cannot prove that a generic struct occupies zero bytes.
+                if ((node.m_ByteSize != 0 && (node.m_ByteSize != -1 || nextSibling[i] == i + 1))
+                    || node.m_TypeFlags != 0 || string.IsNullOrEmpty(node.m_Type) || !IsClassNode(nodes, i)
+                    || node.m_Type is "Array" or "ManagedReferencesRegistry" or "ReferencedObject"
+                        or "ReferencedManagedType" or "ReferencedObjectData"
+                    || node.m_Level < 0 || (i != index && node.m_Level <= baseLevel) || node.m_Level > (long)previousLevel + 1)
+                {
+                    return false;
+                }
+                previousLevel = node.m_Level;
+                deepestLevel = Math.Max(deepestLevel, previousLevel);
+                align |= (node.m_MetaFlag & 0x4000) != 0;
+            }
+
+            ValidateDepth(checked(depth + (deepestLevel - baseLevel)));
+            return true;
+        }
+
+        private static void AlignZeroByteCollection(ObjectReader reader, bool align)
+        {
+            // Once the first element reaches the next alignment boundary, every other element starts there.
+            if (align)
+                AdvanceObjectBytes(reader, (4 - reader.Position % 4) % 4);
+        }
+
+        private static OrderedDictionary ReadZeroByteStructShape(List<TypeTreeNode> nodes, int[] nextSibling, int index)
+        {
+            var fields = new OrderedDictionary();
+            for (int child = index + 1; child < nextSibling[index]; child = nextSibling[child])
+                fields[nodes[child].m_Name] = ReadZeroByteStructShape(nodes, nextSibling, child);
+            return fields.AsReadOnly();
+        }
+
+        private static void ReserveZeroByteCollectionDumpCharacters(List<TypeTreeNode> nodes,
+            int firstIndex, int end, int level, int levelOffset, int size, bool isMap)
+        {
+            // Count one digit for every index, then one more for each decimal threshold it reaches.
+            long indexDigits = size;
+            for (long threshold = 10; threshold < size; threshold *= 10)
+                indexDigits += size - threshold;
+
+            long maxCharsPerElement = (remainingZeroByteCollectionDumpCharacters - indexDigits) / size;
+            long indexIndent = (long)level + 2;
+            long charsPerElement = indexIndent + 4;
+            if (isMap)
+                charsPerElement += indexIndent + "pair data\r\n".Length;
+            for (int i = firstIndex; i < end && charsPerElement <= maxCharsPerElement; i++)
+            {
+                var node = nodes[i];
+                charsPerElement += (long)node.m_Level + levelOffset + node.m_Type.Length + (node.m_Name?.Length ?? 0) + 3;
+            }
+            if (charsPerElement > maxCharsPerElement)
+            {
+                string kind = isMap ? "map" : "Array";
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.LimitExceeded,
+                    AssetOperationStage.Decoding,
+                    $"Zero-byte {kind} element count {size} exceeds the TypeTree text dump limit ({MaxZeroByteCollectionDumpCharacters} characters).");
+            }
+            remainingZeroByteCollectionDumpCharacters -= (int)(charsPerElement * size + indexDigits);
         }
 
         private static IList ReadPackedPrimitiveArray(ObjectReader reader, TypeTreeNode element, int count)
@@ -1553,10 +1690,12 @@ namespace AssetStudio
                             {
                                 throw new InvalidDataException("Invalid map TypeTree node layout.");
                             }
-                            long minPairBytes = size > 0
-                                ? GetMinimumSubtreeByteSize(nodes, nextSibling, firstIndex) + GetMinimumSubtreeByteSize(nodes, nextSibling, secondIndex)
-                                : 0;
-                            ValidateCollectionCount(reader, size, minPairBytes, "map");
+                            if (ValidateTypeTreeCollectionCount(nodes, nextSibling, reader, size, firstIndex, secondIndex,
+                                depth + 1, out bool alignElements))
+                            {
+                                AlignZeroByteCollection(reader, alignElements || align);
+                                break;
+                            }
                             for (int j = 0; j < size; j++)
                             {
                                 long posBefore = reader.Position;
@@ -1569,16 +1708,7 @@ namespace AssetStudio
                                     reader.AlignStream();
                                 }
                                 if (j == 0 && reader.Position == posBefore)
-                                {
-                                    int maxEmpty = GetActiveMaxEmptyStructElements();
-                                    if (size > maxEmpty)
-                                    {
-                                        throw AssetLimitViolation.Create(
-                                            AssetDiagnosticCode.LimitExceeded,
-                                            AssetOperationStage.Decoding,
-                                            $"Zero-byte map element count {size} exceeds safety limit ({maxEmpty}).");
-                                    }
-                                }
+                                    ValidateEmptyCollectionCount(size, "map");
                             }
                             break;
                         }
@@ -1720,24 +1850,19 @@ namespace AssetStudio
                                 }
                                 else
                                 {
-                                    long minElemBytes = size > 0 ? GetMinimumSubtreeByteSize(nodes, nextSibling, elemIndex) : 0;
-                                    ValidateCollectionCount(reader, size, minElemBytes, "Array");
+                                    if (ValidateTypeTreeCollectionCount(nodes, nextSibling, reader, size, elemIndex,
+                                        secondIndex: null, depth + 1, out bool alignElements))
+                                    {
+                                        AlignZeroByteCollection(reader, alignElements || align);
+                                        break;
+                                    }
                                     for (int j = 0; j < size; j++)
                                     {
                                         long posBefore = reader.Position;
                                         int tmp = elemIndex;
                                         SkipNodeCore(nodes, nextSibling, reader, ref tmp, depth + 1);
                                         if (j == 0 && reader.Position == posBefore)
-                                        {
-                                            int maxEmpty = GetActiveMaxEmptyStructElements();
-                                            if (size > maxEmpty)
-                                            {
-                                                throw AssetLimitViolation.Create(
-                                                    AssetDiagnosticCode.LimitExceeded,
-                                                    AssetOperationStage.Decoding,
-                                                    $"Zero-byte Array element count {size} exceeds safety limit ({maxEmpty}).");
-                                            }
-                                        }
+                                            ValidateEmptyCollectionCount(size, "Array");
                                     }
                                 }
                             }

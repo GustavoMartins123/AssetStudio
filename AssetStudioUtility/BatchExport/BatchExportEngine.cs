@@ -1,13 +1,9 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
-using System.Text.Json;
 using System.Threading;
 
 namespace AssetStudio.BatchExport
@@ -59,8 +55,6 @@ namespace AssetStudio.BatchExport
         };
 
         private static readonly HashSet<ClassIDType> SupportedTypeSet = new(AllSupportedTypes);
-
-        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
         private readonly AssetsManager _assetsManager;
         private readonly ExportPreset _preset;
@@ -173,7 +167,7 @@ namespace AssetStudio.BatchExport
                         resolver,
                         previousByKey,
                         dryRun,
-                        request.ProgressWriter);
+                        request);
 
                     for (int e = 0; e < itemEntries.Count; e++)
                     {
@@ -302,8 +296,9 @@ namespace AssetStudio.BatchExport
             ExportPathResolver resolver,
             Dictionary<(string SourceKey, string OutputRelativePath, int? SliceIndex), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter)
+            BatchExportRequest request)
         {
+            TextWriter? progressWriter = request.ProgressWriter;
             switch (obj)
             {
                 case Texture2D tex2d:
@@ -357,7 +352,7 @@ namespace AssetStudio.BatchExport
                 case MonoBehaviour behaviour:
                     return new List<BatchExportManifestEntry>
                     {
-                        ExportMonoBehaviour(handle, behaviour, sourceKey, baseName, resolver, previousByKey, dryRun, progressWriter)
+                        ExportMonoBehaviour(handle, behaviour, sourceKey, baseName, resolver, previousByKey, dryRun, request)
                     };
 
                 case VideoClip video:
@@ -926,8 +921,11 @@ namespace AssetStudio.BatchExport
             ExportPathResolver resolver,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter)
+            BatchExportRequest request)
         {
+            CancellationToken cancellationToken = request.CancellationToken;
+            cancellationToken.ThrowIfCancellationRequested();
+            TextWriter? progressWriter = request.ProgressWriter;
             if (dryRun)
             {
                 return ExportSingleFile(
@@ -946,24 +944,17 @@ namespace AssetStudio.BatchExport
             }
 
             var loader = GetAssemblyLoader();
-            TypeTree? fromAssemblies = null;
-            TypeTree? GetAssemblyTree()
+            var data = behaviour.ToType();
+            if (data == null && loader != null)
             {
-                if (fromAssemblies == null && loader != null)
-                {
-                    fromAssemblies = behaviour.ConvertToTypeTree(loader);
-                }
-                return fromAssemblies;
+                data = behaviour.ToType(behaviour.ConvertToTypeTree(loader));
             }
 
-            OrderedDictionary? data = behaviour.ToType();
-            if (data == null && GetAssemblyTree() is { } tree)
-            {
-                data = behaviour.ToType(tree);
-            }
-
+            cancellationToken.ThrowIfCancellationRequested();
             if (data != null)
             {
+                var policy = _assetsManager.MemoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
+                long maxExpansionBytes = policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export);
                 return ExportSingleFile(
                     handle,
                     sourceKey,
@@ -978,40 +969,10 @@ namespace AssetStudio.BatchExport
                     losses: new List<BatchFormatLoss>(),
                     writeToPath: path =>
                     {
-                        string json = SerializeOrderedDictionaryToJson(data);
-                        EnsureParentDirectory(path);
-                        AssetExportHelper.WriteTextExport(path, json);
-                    });
-            }
-
-            string? dump = behaviour.Dump() ?? (GetAssemblyTree() is { } dumpTree ? behaviour.Dump(dumpTree) : null);
-            if (dump != null)
-            {
-                return ExportSingleFile(
-                    handle,
-                    sourceKey,
-                    baseName,
-                    ".txt",
-                    sliceIndex: null,
-                    resolver,
-                    previousByKey,
-                    dryRun: false,
-                    progressWriter,
-                    conversions: new List<string> { "MonoBehaviour->TypeTreeDump(.txt)" },
-                    losses: new List<BatchFormatLoss>
-                    {
-                        new()
-                        {
-                            Code = "MonoBehaviourTextDumpFallback",
-                            Message = "MonoBehaviour exported as raw text dump instead of structured JSON.",
-                            Severity = ExportDiagnosticSeverity.Info
-                        }
+                        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                        BatchTypeTreeJsonWriter.Write(stream, data, cancellationToken, maxExpansionBytes);
                     },
-                    writeToPath: path =>
-                    {
-                        EnsureParentDirectory(path);
-                        AssetExportHelper.WriteTextExport(path, dump);
-                    });
+                    cancellationToken: cancellationToken);
             }
 
             return CreateSimpleEntry(
@@ -1191,7 +1152,8 @@ namespace AssetStudio.BatchExport
             TextWriter? progressWriter,
             List<string> conversions,
             List<BatchFormatLoss> losses,
-            Action<string> writeToPath)
+            Action<string> writeToPath,
+            CancellationToken cancellationToken = default)
         {
             var resolved = resolver.Resolve(handle, baseName, extension);
 
@@ -1346,10 +1308,16 @@ namespace AssetStudio.BatchExport
             }
 
             string tempPath = resolved.FullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string sha256;
+            long byteLength;
             try
             {
                 EnsureParentDirectory(resolved.FullPath);
                 writeToPath(tempPath);
+                cancellationToken.ThrowIfCancellationRequested();
+                sha256 = BatchExportManifest.ComputeFileSha256(tempPath, cancellationToken);
+                byteLength = new FileInfo(tempPath).Length;
+                cancellationToken.ThrowIfCancellationRequested();
                 File.Move(tempPath, resolved.FullPath, overwrite: true);
             }
             catch (SkipExportException skipEx)
@@ -1380,8 +1348,6 @@ namespace AssetStudio.BatchExport
                 throw;
             }
 
-            string sha256 = BatchExportManifest.ComputeFileSha256(resolved.FullPath);
-            long byteLength = new FileInfo(resolved.FullPath).Length;
             progressWriter?.WriteLine($"Exported: {resolved.RelativePosixPath}");
 
             return new BatchExportManifestEntry
@@ -1638,93 +1604,6 @@ namespace AssetStudio.BatchExport
 
             _bonePathHash = bonePathHash;
             _morphChannelNames = morphChannelNames;
-        }
-
-        private static string SerializeOrderedDictionaryToJson(OrderedDictionary dict)
-        {
-            using var ms = new MemoryStream();
-            using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
-            {
-                WriteJsonValue(writer, dict, depth: 0);
-            }
-
-            return Utf8NoBom.GetString(ms.ToArray());
-        }
-
-        private static void WriteJsonValue(Utf8JsonWriter writer, object? value, int depth)
-        {
-            if (value == null || depth > 64)
-            {
-                writer.WriteNullValue();
-                return;
-            }
-
-            switch (value)
-            {
-                case string s:
-                    writer.WriteStringValue(s);
-                    break;
-                case bool b:
-                    writer.WriteBooleanValue(b);
-                    break;
-                case sbyte v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case byte v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case short v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case ushort v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case int v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case uint v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case long v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case ulong v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case float v:
-                    if (float.IsFinite(v)) writer.WriteNumberValue(v); else writer.WriteNullValue();
-                    break;
-                case double v:
-                    if (double.IsFinite(v)) writer.WriteNumberValue(v); else writer.WriteNullValue();
-                    break;
-                case decimal v:
-                    writer.WriteNumberValue(v);
-                    break;
-                case byte[] bytes:
-                    writer.WriteBase64StringValue(bytes);
-                    break;
-                case IDictionary dict:
-                    writer.WriteStartObject();
-                    foreach (DictionaryEntry entry in dict)
-                    {
-                        string key = Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? string.Empty;
-                        writer.WritePropertyName(key);
-                        WriteJsonValue(writer, entry.Value, depth + 1);
-                    }
-                    writer.WriteEndObject();
-                    break;
-                case IEnumerable enumerable:
-                    writer.WriteStartArray();
-                    foreach (var item in enumerable)
-                    {
-                        WriteJsonValue(writer, item, depth + 1);
-                    }
-                    writer.WriteEndArray();
-                    break;
-                default:
-                    writer.WriteStringValue(Convert.ToString(value, CultureInfo.InvariantCulture));
-                    break;
-            }
         }
 
         private static BatchExportManifestEntry CreateSimpleEntry(

@@ -240,7 +240,7 @@ namespace AssetStudio
         private readonly long _maxBundleTotalDecompressedBytes = DefaultMaxBundleTotalDecompressedBytes;
         private readonly int _maxTypeTreeDepth = DefaultMaxTypeTreeDepth;
         private readonly int? _maxCollectionElements;
-        private readonly int _maxEmptyStructElements = DefaultMaxEmptyStructElements;
+        private readonly int? _maxEmptyStructElements;
         private readonly int _maxObjectCount = DefaultMaxObjectCount;
         private readonly int _maxContainerNestingDepth = DefaultMaxContainerNestingDepth;
         private readonly long _maxNestedContainerExtractedBytes = DefaultMaxNestedContainerExtractedBytes;
@@ -278,11 +278,17 @@ namespace AssetStudio
         // configured count still applies to both packed and expanded collections.
         internal int MaxPackedCollectionElements => _maxCollectionElements ?? Array.MaxLength;
 
+        /// <summary>
+        /// Limits repeated elements with no known serialized width. Setting this limit also
+        /// applies it to elements the TypeTree proves occupy zero bytes.
+        /// </summary>
         public int MaxEmptyStructElements
         {
-            get => _maxEmptyStructElements;
+            get => _maxEmptyStructElements ?? DefaultMaxEmptyStructElements;
             init => _maxEmptyStructElements = ValidatePositive(value, nameof(MaxEmptyStructElements));
         }
+
+        internal int? ExplicitMaxEmptyStructElements => _maxEmptyStructElements;
 
         public int MaxObjectCount
         {
@@ -317,11 +323,21 @@ namespace AssetStudio
         }
 
         public AssetReaderLimits(
+            long maxBlockDecompressedBytes, long maxBundleTotalDecompressedBytes,
+            int maxTypeTreeDepth, int? maxCollectionElements, int maxEmptyStructElements,
+            int maxObjectCount, int maxContainerNestingDepth, long maxNestedContainerExtractedBytes)
+            : this(maxBlockDecompressedBytes, maxBundleTotalDecompressedBytes, maxTypeTreeDepth,
+                   maxCollectionElements, (int?)maxEmptyStructElements, maxObjectCount,
+                   maxContainerNestingDepth, maxNestedContainerExtractedBytes)
+        {
+        }
+
+        public AssetReaderLimits(
             long maxBlockDecompressedBytes = DefaultMaxBlockDecompressedBytes,
             long maxBundleTotalDecompressedBytes = DefaultMaxBundleTotalDecompressedBytes,
             int maxTypeTreeDepth = DefaultMaxTypeTreeDepth,
             int? maxCollectionElements = null,
-            int maxEmptyStructElements = DefaultMaxEmptyStructElements,
+            int? maxEmptyStructElements = null,
             int maxObjectCount = DefaultMaxObjectCount,
             int maxContainerNestingDepth = DefaultMaxContainerNestingDepth,
             long maxNestedContainerExtractedBytes = DefaultMaxNestedContainerExtractedBytes)
@@ -331,7 +347,8 @@ namespace AssetStudio
             MaxTypeTreeDepth = maxTypeTreeDepth;
             if (maxCollectionElements.HasValue)
                 MaxCollectionElements = maxCollectionElements.Value;
-            MaxEmptyStructElements = maxEmptyStructElements;
+            if (maxEmptyStructElements.HasValue)
+                MaxEmptyStructElements = maxEmptyStructElements.Value;
             MaxObjectCount = maxObjectCount;
             MaxContainerNestingDepth = maxContainerNestingDepth;
             MaxNestedContainerExtractedBytes = maxNestedContainerExtractedBytes;
@@ -352,7 +369,7 @@ namespace AssetStudio
                 maxBundleTotalDecompressedBytes ?? MaxBundleTotalDecompressedBytes,
                 maxTypeTreeDepth ?? MaxTypeTreeDepth,
                 maxCollectionElements ?? _maxCollectionElements,
-                maxEmptyStructElements ?? MaxEmptyStructElements,
+                maxEmptyStructElements ?? _maxEmptyStructElements,
                 maxObjectCount ?? MaxObjectCount,
                 maxContainerNestingDepth ?? MaxContainerNestingDepth,
                 maxNestedContainerExtractedBytes ?? MaxNestedContainerExtractedBytes);

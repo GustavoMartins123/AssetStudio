@@ -1,9 +1,10 @@
+using AssetStudio.Modding;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
+using System.Threading;
 
 namespace AssetStudio.CLI
 {
@@ -115,7 +116,13 @@ namespace AssetStudio.CLI
         }
 
         /// <summary>Exports one asset of an additional type. Returns the number of files written (or planned on dry run).</summary>
-        public int Export(AssetHandle handle, Object obj, string outputRoot, string baseName, ISet<string> reservedPaths)
+        public int Export(
+            AssetHandle handle,
+            Object obj,
+            string outputRoot,
+            string baseName,
+            ISet<string> reservedPaths,
+            CancellationToken cancellationToken = default)
         {
             string typeFolder = handle.Type.ToString();
             bool genericName = baseName.StartsWith("Unnamed_", StringComparison.Ordinal)
@@ -194,7 +201,7 @@ namespace AssetStudio.CLI
                 }
 
                 case MonoBehaviour behaviour:
-                    return ExportMonoBehaviour(handle, behaviour, baseName, Reserve);
+                    return ExportMonoBehaviour(handle, behaviour, baseName, Reserve, cancellationToken);
 
                 case VideoClip video:
                 {
@@ -346,39 +353,34 @@ namespace AssetStudio.CLI
             return WriteBytes(reserve(audio.Extension), audio.Data);
         }
 
-        private int ExportMonoBehaviour(AssetHandle handle, MonoBehaviour behaviour, string baseName, Func<string, string> reserve)
+        private int ExportMonoBehaviour(
+            AssetHandle handle,
+            MonoBehaviour behaviour,
+            string baseName,
+            Func<string, string> reserve,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_settings.DryRun)
             {
                 return Planned(handle, reserve(".json"));
             }
 
             var loader = GetAssemblyLoader();
-            TypeTree? fromAssemblies = null;
-            TypeTree? AssemblyTree()
+            var data = behaviour.ToType();
+            if (data == null && loader != null)
             {
-                if (fromAssemblies == null && loader != null)
-                {
-                    fromAssemblies = behaviour.ConvertToTypeTree(loader);
-                }
-                return fromAssemblies;
+                data = behaviour.ToType(behaviour.ConvertToTypeTree(loader));
             }
 
-            object? data = behaviour.ToType();
-            if (data == null && AssemblyTree() is { } tree)
-            {
-                data = behaviour.ToType(tree);
-            }
-
+            cancellationToken.ThrowIfCancellationRequested();
             if (data != null)
             {
-                return WriteText(reserve(".json"), Newtonsoft.Json.JsonConvert.SerializeObject(data, Newtonsoft.Json.Formatting.Indented));
-            }
-
-            var dump = behaviour.Dump() ?? (AssemblyTree() is { } dumpTree ? behaviour.Dump(dumpTree) : null);
-            if (dump != null)
-            {
-                return WriteText(reserve(".txt"), dump);
+                string path = reserve(".json");
+                long maxExpansionBytes = _assetsManager.MemoryBudget?.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export)
+                    ?? MemoryBudgetPolicy.DefaultMaxExportMemoryBytes;
+                TypeTreeJsonWriter.WriteFile(path, data, cancellationToken, maxExpansionBytes);
+                return ReportExport(path);
             }
 
             string reason = $"no TypeTree in the file{(loader == null ? " (pass --assemblies <Managed folder>)" : " and its script was not found in the assemblies")}";
@@ -455,8 +457,6 @@ namespace AssetStudio.CLI
 
         private int WriteBytes(string path, byte[] bytes) => WriteFile(path, () => AssetExportHelper.WriteBytesExport(path, bytes));
 
-        private int WriteText(string path, string text) => WriteFile(path, () => AssetExportHelper.WriteTextExport(path, text));
-
         private int Write(string path, Action<Stream> writeStream) => WriteFile(path, () =>
         {
             using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
@@ -476,6 +476,11 @@ namespace AssetStudio.CLI
                 throw;
             }
 
+            return ReportExport(path);
+        }
+
+        private int ReportExport(string path)
+        {
             if (!_settings.SuppressStdoutProgress)
             {
                 _stdout.WriteLine($"Exported: {path}");

@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace AssetStudio.BatchExport
 {
@@ -188,10 +189,14 @@ namespace AssetStudio.BatchExport
             }
         }
 
-        public static string ComputeFileSha256(string filePath)
+        public static string ComputeFileSha256(string filePath) => ComputeFileSha256(filePath, CancellationToken.None);
+
+        internal static string ComputeFileSha256(string filePath, CancellationToken cancellationToken)
         {
             using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024);
-            byte[] hash = SHA256.HashData(stream);
+            byte[] hash = cancellationToken.CanBeCanceled
+                ? SHA256.HashDataAsync(stream, cancellationToken).AsTask().GetAwaiter().GetResult()
+                : SHA256.HashData(stream);
             return Convert.ToHexStringLower(hash);
         }
     }
