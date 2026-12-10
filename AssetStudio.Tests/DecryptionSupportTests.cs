@@ -1296,6 +1296,243 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        public async Task DecryptionSettings_ShowEveryKindOfCatalogHint_EvenAfterManyHintsOfOneKind()
+        {
+            DecryptionHelper.Clear();
+            var tempRoot = Path.Combine(Path.GetTempPath(), "AssetStudio_HintKindsTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempRoot);
+            var catalogPath = Path.Combine(tempRoot, "catalog.json");
+
+            static DecryptionHintEntry Hint(string provider, string reason, string bundle, string catalogPath) => new()
+            {
+                Provider = provider,
+                CatalogPath = catalogPath,
+                Bundle = bundle,
+                Reason = reason,
+                Confidence = 0.9
+            };
+
+            async Task<IReadOnlyList<StreamEncryptionBarrier>> OpenSettingsWith(List<DecryptionHintEntry> hints)
+            {
+                var captureDialogs = new CapturingDecryptionDialogService();
+                using var mainVm = new MainWindowViewModel(dialogService: captureDialogs);
+                mainVm.ProjectSession.ApplyProjectAnalysis(new ProjectAnalysisResult
+                {
+                    Report = new ProjectAnalysisReport
+                    {
+                        ProjectRoot = tempRoot,
+                        Status = ProjectAnalysisStatus.Ready,
+                        DecryptionHintCount = hints.Count
+                    },
+                    DecryptionHints = new DecryptionHintsReport { ProjectRoot = tempRoot, Hints = hints }
+                });
+                await mainVm.OpenDecryptionSettingsCommand.ExecuteAsync();
+                Assert.NotNull(captureDialogs.LastDecryptionContext);
+                Assert.Same(hints, captureDialogs.LastDecryptionContext!.CatalogHints);
+                return captureDialogs.LastDecryptionContext.DetectedBarriers;
+            }
+
+            try
+            {
+                const string xorProvider = "Game.XorAssetBundleProvider";
+                const string xorReason = "Bundle loaded via non-standard provider 'Game.XorAssetBundleProvider'.";
+                const string magicProvider = "DecryptionHelper.EncryptionMagic";
+                const string magicReason = "Local bundle starts with 'Encryption' magic header compatible with DecryptionHelper token derivation.";
+
+                var oneKind = Enumerable.Range(0, 30)
+                    .Select(i => Hint(xorProvider, xorReason, $"xor_{i:D2}.bundle", catalogPath))
+                    .ToList();
+                var oneKindBarriers = await OpenSettingsWith(oneKind);
+                Assert.Equal(
+                    Enumerable.Range(0, 10).Select(i => $"xor_{i:D2}.bundle"),
+                    oneKindBarriers.Select(static b => b.FilePath));
+
+                var lateKind = oneKind
+                    .Append(Hint("Il2CppGlobalMetadata", "IL2CPP global-metadata header does not match standard magic.", string.Empty, catalogPath))
+                    .Append(Hint(magicProvider, magicReason, "late_magic.bundle", catalogPath))
+                    .ToList();
+                var lateKindBarriers = await OpenSettingsWith(lateKind);
+                Assert.Equal(10, lateKindBarriers.Count);
+                Assert.Equal(
+                    new[] { "xor_00.bundle", "late_magic.bundle" }
+                        .Concat(Enumerable.Range(1, 8).Select(i => $"xor_{i:D2}.bundle")),
+                    lateKindBarriers.Select(static b => b.FilePath));
+                Assert.DoesNotContain(lateKindBarriers, static b => b.ProviderId == "Il2CppGlobalMetadata");
+                var magicBarrier = Assert.Single(lateKindBarriers, static b => b.ProviderId == magicProvider);
+                Assert.Equal(magicReason, magicBarrier.Reason);
+
+                var lateKindDialog = new DecryptionKeyDialogViewModel(new DecryptionDialogContext(
+                    IsInitialLoadPrompt: false,
+                    ProjectRoot: tempRoot,
+                    ReadableAssetFileCount: 0,
+                    EncryptedFileCount: 0,
+                    CoveragePercent: 100.0,
+                    DetectedBarriers: lateKindBarriers,
+                    CatalogHints: lateKind));
+                Assert.Contains(lateKindDialog.BarrierSamples, static s => s.FileName == "late_magic.bundle" && s.ProviderId == magicProvider);
+
+                var manyKinds = Enumerable.Range(0, 14)
+                    .SelectMany(k => Enumerable.Range(0, 3).Select(i => Hint(
+                        $"Game.Provider{k:D2}",
+                        $"Bundle loaded via non-standard provider 'Game.Provider{k:D2}'.",
+                        $"p{k:D2}_{i}.bundle",
+                        catalogPath)))
+                    .ToList();
+                var manyKindsBarriers = await OpenSettingsWith(manyKinds);
+                Assert.Equal(
+                    Enumerable.Range(0, 14).Select(k => $"p{k:D2}_0.bundle"),
+                    manyKindsBarriers.Select(static b => b.FilePath));
+            }
+            finally
+            {
+                DecryptionHelper.Clear();
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void FolderScan_KeepsAnExampleOfEveryKindOfEncryptedFile_EvenAfterManyFilesOfOneKind()
+        {
+            DecryptionHelper.Clear();
+            var tempRoot = Path.Combine(Path.GetTempPath(), "AssetStudio_BarrierKindsTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempRoot);
+
+            try
+            {
+                byte[] plainBundle = BuildValidLz4UnityFsBundle("CAB-kinds-test", BuildValidSerializedHeaderPayload(1024));
+                byte[] key256 = Convert.FromHexString("00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF");
+                byte[] iv16 = Convert.FromHexString("0102030405060708090A0B0C0D0E0F10");
+                byte[] encryptedBundle = EncryptAes(plainBundle, key256, iv16, CipherMode.CBC, PaddingMode.PKCS7);
+                byte[] magicBundle = new byte[26 + 512];
+                Encoding.ASCII.GetBytes("Encryption").CopyTo(magicBundle, 0);
+                new Random(7).NextBytes(magicBundle.AsSpan(10));
+
+                for (int i = 0; i < 400; i++)
+                {
+                    File.WriteAllBytes(Path.Combine(tempRoot, $"a_{i:D3}.bundle"), encryptedBundle);
+                }
+                File.WriteAllBytes(Path.Combine(tempRoot, "zz_magic.bundle"), magicBundle);
+
+                var scan = ProjectScanner.ScanFolder(tempRoot);
+                Assert.Equal(401, scan.EncryptedFileCount);
+                var expected = new[] { "a_000.bundle", "zz_magic.bundle" }
+                    .Concat(Enumerable.Range(1, 198).Select(i => $"a_{i:D3}.bundle"))
+                    .ToArray();
+                Assert.Equal(expected, scan.EncryptionBarriers.Select(static b => Path.GetFileName(b.FilePath)));
+                Assert.Equal(expected, ProjectScanner.ScanFolder(tempRoot).EncryptionBarriers.Select(static b => Path.GetFileName(b.FilePath)));
+
+                File.WriteAllBytes(Path.Combine(tempRoot, "b_late.enc"), encryptedBundle);
+                var revalidation = ProjectScanner.RevalidateFolder(tempRoot, scan);
+                Assert.Single(revalidation.AddedFiles);
+                var revalidated = revalidation.CurrentScanResult!.EncryptionBarriers.Select(static b => Path.GetFileName(b.FilePath)).ToArray();
+                Assert.Equal(
+                    new[] { "a_000.bundle", "b_late.enc", "zz_magic.bundle" }
+                        .Concat(Enumerable.Range(1, 197).Select(i => $"a_{i:D3}.bundle")),
+                    revalidated);
+                Assert.Equal(
+                    revalidated,
+                    ProjectScanner.ScanFolder(tempRoot).EncryptionBarriers.Select(static b => Path.GetFileName(b.FilePath)));
+            }
+            finally
+            {
+                DecryptionHelper.Clear();
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void EncryptionBarrierSamples_KeepEveryKindEvenWhenThereAreMoreKindsThanExamples()
+        {
+            static StreamEncryptionBarrier Barrier(string provider, string path, params string[] schemes) => new(
+                provider,
+                path,
+                "reason for " + path,
+                0.9,
+                "00",
+                schemes.Select(static s => new DetectedCipherCandidate(null, s, s, 0.5, s)).ToArray());
+
+            var barriers = new[]
+            {
+                Barrier("EncryptedUnityBundle", "/game/d.bundle", "aes-cbc", "aes-ctr"),
+                Barrier("EncryptedUnityBundle", "/game/c.bundle", "aes-ctr", "aes-cbc"),
+                Barrier("EncryptedUnityBundle", "/game/b.BUNDLE", "aes-cbc", "aes-ctr"),
+                Barrier("EncryptedUnityBundle", "/game/e.bundle", "aes-ctr"),
+                Barrier("EncryptedUnityBundle", "/game/f.enc", "aes-cbc", "aes-ctr"),
+                Barrier("VfsChunkContainer", "/game/g.blc"),
+                Barrier("VfsChunkContainer", "/game/a.blc")
+            };
+
+            var two = EncryptionBarrierSamples.Select(barriers, 2, StringComparer.Ordinal);
+            Assert.Equal(
+                new[] { "/game/a.blc", "/game/b.BUNDLE", "/game/e.bundle", "/game/f.enc" },
+                two.Select(static b => b.FilePath));
+
+            var six = EncryptionBarrierSamples.Select(barriers.Reverse(), 6, StringComparer.Ordinal);
+            Assert.Equal(
+                new[] { "/game/a.blc", "/game/b.BUNDLE", "/game/e.bundle", "/game/f.enc", "/game/c.bundle", "/game/d.bundle" },
+                six.Select(static b => b.FilePath));
+
+            Assert.Empty(EncryptionBarrierSamples.Select(Array.Empty<StreamEncryptionBarrier>(), 10, StringComparer.Ordinal));
+        }
+
+        [Fact]
+        public void DecryptionCatalogHints_ReadEveryCatalogNearTheEncryptedFiles()
+        {
+            var tempRoot = Path.Combine(Path.GetTempPath(), "AssetStudio_CatalogHintsTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempRoot);
+
+            static void WriteCatalog(string path, string provider)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(
+                    path,
+                    "{\"m_LocatorId\":\"AddressablesMainContentLocator\",\"m_ProviderIds\":[\"" + provider + "\"],\"m_InternalIds\":[]}");
+            }
+
+            try
+            {
+                var packsRoot = Path.Combine(tempRoot, "packs");
+                var files = new List<string>();
+                for (int k = 0; k < 20; k++)
+                {
+                    var packDir = Path.Combine(packsRoot, $"pack_{k:D2}");
+                    WriteCatalog(Path.Combine(packDir, "catalog.json"), $"Game.Pack{k:D2}CryptoBundleProvider");
+                    var file = Path.Combine(packDir, "data.bundle");
+                    File.WriteAllBytes(file, new byte[64]);
+                    files.Add(file);
+                }
+
+                var hints = CatalogDecryptionHints.FindForFiles(packsRoot, files);
+                Assert.Equal(
+                    Enumerable.Range(0, 20).Select(k => $"Game.Pack{k:D2}CryptoBundleProvider"),
+                    hints.Where(h => h.CatalogPath.StartsWith(packsRoot, StringComparison.OrdinalIgnoreCase)).Select(static h => h.Provider));
+
+                var sequential = new AddressablesCatalogAnalyzer().AnalyzeCatalogs(
+                    packsRoot,
+                    AddressablesCatalogDependencyResolver.FindCatalogPathsForFiles(files, packsRoot),
+                    new List<string>()).DecryptionHints.Hints;
+                Assert.Equal(
+                    sequential.Select(static h => (h.Provider, h.CatalogPath, h.Bundle, h.Reason, h.Confidence)),
+                    hints.Select(static h => (h.Provider, h.CatalogPath, h.Bundle, h.Reason, h.Confidence)));
+
+                var gameRoot = Path.Combine(tempRoot, "game");
+                for (int k = 0; k < 6; k++)
+                {
+                    WriteCatalog(Path.Combine(gameRoot, "aa", $"catalog_{k}.json"), $"Game.Remote{k}CryptoBundleProvider");
+                }
+
+                var nearRoot = CatalogDecryptionHints.FindForFiles(gameRoot, Array.Empty<string>());
+                Assert.Equal(
+                    Enumerable.Range(0, 6).Select(k => $"Game.Remote{k}CryptoBundleProvider"),
+                    nearRoot.Select(static h => h.Provider).OrderBy(static p => p, StringComparer.Ordinal));
+            }
+            finally
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
         private sealed class CapturingDecryptionDialogService : IDialogService
         {
             public DecryptionDialogContext? LastDecryptionContext { get; private set; }

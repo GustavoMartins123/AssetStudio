@@ -1062,37 +1062,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var catalogHints = ProjectSession.CurrentAnalysisResult?.DecryptionHints?.Hints;
-            var barriers = new List<StreamEncryptionBarrier>();
-            if (catalogHints != null && catalogHints.Count > 0)
-            {
-                foreach (var hint in catalogHints)
-                {
-                    if (barriers.Count >= 10)
-                    {
-                        break;
-                    }
-
-                    if (UnityHeaderProbe.IsNonStreamDiagnosticHint(hint.Provider))
-                    {
-                        continue;
-                    }
-
-                    var targetPath = !string.IsNullOrWhiteSpace(hint.Bundle) ? hint.Bundle : hint.CatalogPath;
-                    var candidates = UnityHeaderProbe.AnalyzeEncryptionCandidates(
-                        ReadOnlySpan<byte>.Empty,
-                        totalStreamLength: 0,
-                        filePath: targetPath,
-                        providerHint: hint.Provider,
-                        reasonHint: hint.Reason);
-                    barriers.Add(new StreamEncryptionBarrier(
-                        providerId: hint.Provider,
-                        filePath: targetPath,
-                        reason: hint.Reason,
-                        confidence: hint.Confidence,
-                        headerPrefixHex: hint.MetadataSummary,
-                        candidateAlgorithms: candidates));
-                }
-            }
+            var barriers = CatalogHintBarriers.Select(catalogHints);
 
             var ctx = new DecryptionDialogContext(
                 IsInitialLoadPrompt: false,

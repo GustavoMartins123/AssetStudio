@@ -217,6 +217,7 @@ namespace AssetStudio
     {
         public const int RiskyUnityBundleCount = 1000;
         private const int MaxSamples = 20;
+        private const int MaxEncryptionBarrierSamples = 200;
         private const int ProgressReportInterval = 200;
 
         // Decompressed RAM usage is estimated at 6x size on disk.
@@ -346,7 +347,7 @@ namespace AssetStudio
                             break;
                         case ProjectFileKind.Encrypted:
                             Interlocked.Increment(ref encryptedFileCount);
-                            if (barrier.HasValue && encryptionBarriers.Count < 200)
+                            if (barrier.HasValue)
                             {
                                 encryptionBarriers.Add(barrier.Value);
                             }
@@ -390,7 +391,7 @@ namespace AssetStudio
             result.Files.AddRange(filesBag);
             result.SampleUnityBundles.AddRange(sampleBundles.Take(MaxSamples));
             result.EncryptionBarriers.AddRange(
-                encryptionBarriers.OrderBy(static b => b.FilePath, OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase));
+                EncryptionBarrierSamples.Select(encryptionBarriers, MaxEncryptionBarrierSamples, EncryptionBarrierSamples.PlatformPathComparer));
             result.DecryptionContextDigest = ComputeDecryptionContextDigest();
 
             result.EstimatedMemoryBytes = (long)(bundleBytesOnDisk * MemoryMultiplier);
@@ -645,7 +646,7 @@ namespace AssetStudio
                         break;
                     case ProjectFileKind.Encrypted:
                         encryptedFileCount++;
-                        if (fi.EncryptionBarrier.HasValue && barriers.Count < 200)
+                        if (fi.EncryptionBarrier.HasValue)
                         {
                             barriers.Add(fi.EncryptionBarrier.Value);
                         }
@@ -674,7 +675,7 @@ namespace AssetStudio
             updated.EncryptedFileCount = encryptedFileCount;
             updated.OtherFileCount = otherFileCount;
             updated.ErrorCount = errorCount;
-            updated.EncryptionBarriers.AddRange(barriers.OrderBy(static b => b.FilePath, pathComparer));
+            updated.EncryptionBarriers.AddRange(EncryptionBarrierSamples.Select(barriers, MaxEncryptionBarrierSamples, pathComparer));
             updated.EstimatedMemoryBytes = (long)(bundleBytesOnDisk * MemoryMultiplier);
             updated.AvailableMemoryBytes = GetAvailableMemoryBytes();
             updated.IsMemoryRisky = updated.AvailableMemoryBytes > 0

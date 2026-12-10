@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private string _lastLoadStatusPrefix = "Indexing folder";
     private int _lastReadableAssetFileCount;
     private int _lastEncryptedFileCount;
+    private const int MaxOpenedFileBarrierSamples = 64;
     private List<StreamEncryptionBarrier> _lastDetectedBarriers = new();
     private bool _localDecryptionInitialized;
 
@@ -229,10 +230,7 @@ public partial class MainWindow : Window
             if (DecryptionHelper.InspectFileBarrier(path, out var barrier))
             {
                 encrypted++;
-                if (barriers.Count < 64)
-                {
-                    barriers.Add(barrier);
-                }
+                barriers.Add(barrier);
             }
             else
             {
@@ -240,7 +238,7 @@ public partial class MainWindow : Window
             }
         }
 
-        return (readable, encrypted, barriers);
+        return (readable, encrypted, EncryptionBarrierSamples.Select(barriers, MaxOpenedFileBarrierSamples, EncryptionBarrierSamples.PlatformPathComparer));
     }
 
     private async Task OpenDecryptionSettingsCommandHandlerAsync()
@@ -264,33 +262,7 @@ public partial class MainWindow : Window
 
         if (barriers.Count == 0 && catalogHints.Count > 0)
         {
-            foreach (var hint in catalogHints)
-            {
-                if (barriers.Count >= 10)
-                {
-                    break;
-                }
-
-                if (UnityHeaderProbe.IsNonStreamDiagnosticHint(hint.Provider))
-                {
-                    continue;
-                }
-
-                var targetPath = !string.IsNullOrWhiteSpace(hint.Bundle) ? hint.Bundle : hint.CatalogPath;
-                var candidates = UnityHeaderProbe.AnalyzeEncryptionCandidates(
-                    ReadOnlySpan<byte>.Empty,
-                    totalStreamLength: 0,
-                    filePath: targetPath,
-                    providerHint: hint.Provider,
-                    reasonHint: hint.Reason);
-                barriers.Add(new StreamEncryptionBarrier(
-                    providerId: hint.Provider,
-                    filePath: targetPath,
-                    reason: hint.Reason,
-                    confidence: hint.Confidence,
-                    headerPrefixHex: hint.MetadataSummary,
-                    candidateAlgorithms: candidates));
-            }
+            barriers = CatalogHintBarriers.Select(catalogHints);
         }
 
         var context = new DecryptionDialogContext(
@@ -327,87 +299,8 @@ public partial class MainWindow : Window
             return existingHints;
         }
 
-        var filesSnapshot = sampleFilePaths?
-            .Where(static p => !string.IsNullOrWhiteSpace(p))
-            .Take(16)
-            .ToArray()
-            ?? Array.Empty<string>();
-
-        if (string.IsNullOrWhiteSpace(projectRoot) && filesSnapshot.Length == 0)
-        {
-            return Array.Empty<DecryptionHintEntry>();
-        }
-
-        return await Task.Run<IReadOnlyList<DecryptionHintEntry>>(() =>
-        {
-            try
-            {
-                var catalogPaths = AddressablesCatalogDependencyResolver
-                    .FindCatalogPathsForFiles(filesSnapshot, projectRoot)
-                    .Take(4)
-                    .ToList();
-
-                if (catalogPaths.Count == 0 && !string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
-                {
-                    var probeDirs = new[]
-                    {
-                        projectRoot,
-                        Path.Combine(projectRoot, "aa"),
-                        Path.Combine(projectRoot, "StreamingAssets", "aa")
-                    };
-                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var dir in probeDirs)
-                    {
-                        if (!Directory.Exists(dir))
-                        {
-                            continue;
-                        }
-
-                        foreach (var pattern in new[] { "catalog*.json", "catalog*.bin" })
-                        {
-                            foreach (var file in Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly))
-                            {
-                                if (seen.Add(file))
-                                {
-                                    catalogPaths.Add(file);
-                                    if (catalogPaths.Count >= 4)
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (catalogPaths.Count >= 4)
-                            {
-                                break;
-                            }
-                        }
-
-                        if (catalogPaths.Count >= 4)
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                if (catalogPaths.Count == 0)
-                {
-                    return Array.Empty<DecryptionHintEntry>();
-                }
-
-                var analyzer = new AddressablesCatalogAnalyzer();
-                var warnings = new List<string>();
-                var (_, hintsReport) = analyzer.AnalyzeCatalogs(
-                    projectRoot ?? Path.GetDirectoryName(catalogPaths[0]) ?? string.Empty,
-                    catalogPaths,
-                    warnings);
-                return hintsReport.Hints;
-            }
-            catch
-            {
-                return Array.Empty<DecryptionHintEntry>();
-            }
-        });
+        var filesSnapshot = sampleFilePaths?.ToArray();
+        return await Task.Run(() => CatalogDecryptionHints.FindForFiles(projectRoot, filesSnapshot));
     }
 
     private string? ResolveCurrentDecryptionTargetRoot()
