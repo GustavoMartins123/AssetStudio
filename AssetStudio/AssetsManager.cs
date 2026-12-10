@@ -2147,7 +2147,8 @@ namespace AssetStudio
                         serializedFilesOnly: serializedFilesOnly,
                         lazyBlockDecompression: false,
                         limits: bundleLimits,
-                        memoryBudget: MemoryBudget);
+                        memoryBudget: MemoryBudget,
+                        readLargeBundlesInPlace: true);
                 }
                 catch (InvalidDataException limitEx) when (tightenedForNestedVolume
                     && AssetLimitViolation.TryExtract(limitEx, out var code, out _, out _, out var offset)

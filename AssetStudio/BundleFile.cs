@@ -6,6 +6,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 
@@ -43,6 +44,12 @@ namespace AssetStudio
         public static long LowMemoryThreshold { get; set; } = 200L * 1024 * 1024;
         public static string TemporaryDirectory { get; set; } = "";
         public static string CacheDirectory { get; set; } = "";
+        private static readonly System.Threading.AsyncLocal<Func<string, long?>?> availableDiskSpaceOverride = new();
+        internal static Func<string, long?>? AvailableDiskSpaceOverride
+        {
+            get => availableDiskSpaceOverride.Value;
+            set => availableDiskSpaceOverride.Value = value;
+        }
         public const int MaxUncompressedBlocksInfoSize = 128 * 1024 * 1024; // 128 MiB safety cap
         public const int MinParallelBlockCount = 4;
         private const int PersistentCacheSampleBytes = 1024 * 1024;
@@ -154,8 +161,9 @@ namespace AssetStudio
             bool serializedFilesOnly,
             bool lazyBlockDecompression,
             AssetReaderLimits? limits,
-            MemoryBudgetTracker? memoryBudget)
-            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits, memoryBudget: memoryBudget)
+            MemoryBudgetTracker? memoryBudget,
+            bool readLargeBundlesInPlace = false)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits, memoryBudget: memoryBudget, readLargeBundlesInPlace: readLargeBundlesInPlace)
         {
         }
 
@@ -165,7 +173,7 @@ namespace AssetStudio
         }
 
         private BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache,
-            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit, AssetReaderLimits? limits, MemoryBudgetTracker? memoryBudget = null)
+            bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit, AssetReaderLimits? limits, MemoryBudgetTracker? memoryBudget = null, bool readLargeBundlesInPlace = false)
         {
             this.editSizeLimit = editSizeLimit;
             this.allowParallelDecompression = allowParallelDecompression;
@@ -204,7 +212,11 @@ namespace AssetStudio
                             var cacheEntry = decompressionCache.GetOrExtractBlocks(
                                 reader.FullPath,
                                 uncompressedSizeSum,
-                                tempStream => ReadBlocksAndDirectory(reader, tempStream),
+                                tempStream =>
+                                {
+                                    EnsureFreeDiskSpaceFor(tempStream, uncompressedSizeSum, reader.FullPath);
+                                    ReadBlocksAndDirectory(reader, tempStream);
+                                },
                                 decryptionFingerprint: reader.DecryptionFingerprint);
                             if (cacheEntry.FromCache)
                             {
@@ -358,6 +370,11 @@ namespace AssetStudio
                                 reader.FullPath,
                                 reader.BaseStream.CanSeek ? reader.Position : null);
                         }
+                        ValidateBlocksBeforeFullDecompression(reader);
+                        if (readLargeBundlesInPlace && CanReadInPlace(reader) && TryReadFilesLazyBlocks(reader))
+                        {
+                            break;
+                        }
                         if (decompressionCache != null
                             && HasCompressedBlocks()
                             && !string.IsNullOrEmpty(reader.FullPath)
@@ -368,7 +385,11 @@ namespace AssetStudio
                             var cacheEntry = decompressionCache.GetOrExtractBlocks(
                                 reader.FullPath,
                                 uncompressedSizeSum,
-                                tempStream => ReadBlocks(reader, tempStream),
+                                tempStream =>
+                                {
+                                    EnsureFreeDiskSpaceFor(tempStream, uncompressedSizeSum, reader.FullPath);
+                                    ReadBlocks(reader, tempStream);
+                                },
                                 cachedNodes,
                                 decryptionFingerprint: reader.DecryptionFingerprint);
                             LoadedFromDecompressionCache = cacheEntry.FromCache;
@@ -594,6 +615,7 @@ namespace AssetStudio
                         }
                     }
 
+                    EnsureFreeDiskSpace(CacheDirectory, uncompressedSizeSum, path, suggestTemporaryDirectory: false);
                     targetCachePath = cachedFilePath;
                     tempCachePath = cachedFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     return new FileStream(tempCachePath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
@@ -610,6 +632,7 @@ namespace AssetStudio
             {
                 /*var memoryMappedFile = MemoryMappedFile.CreateNew(null, uncompressedSizeSum);
                 assetsDataStream = memoryMappedFile.CreateViewStream();*/
+                EnsureFreeDiskSpace(GetTemporaryDirectory(), uncompressedSizeSum, path, suggestTemporaryDirectory: true);
                 blocksStream = CreateTemporaryStream(path, "blocks");
             }
             else
@@ -688,6 +711,212 @@ namespace AssetStudio
             }
 
             return Path.Combine(Path.GetTempPath(), "AssetStudio");
+        }
+
+        private void ValidateBlocksBeforeFullDecompression(FileReader reader)
+        {
+            long remaining = reader.BaseStream.CanSeek
+                ? Math.Max(0L, reader.BaseStream.Length - reader.Position)
+                : long.MaxValue;
+            long expectedStreamLength = 0;
+            foreach (var block in m_BlocksInfo)
+            {
+                if (TuanjieDetector.HasUnityCnBlockEncryptionFlag(block.flags))
+                {
+                    throw new NotSupportedException($"UnityFS storage block uses Tuanjie/UnityCN block encryption flag (0x{(uint)block.flags:X}) and requires a matching decryption key or adapter.");
+                }
+                var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+                string truncatedMessage;
+                switch (compressionType)
+                {
+                    case CompressionType.None:
+                        expectedStreamLength += block.compressedSize;
+                        truncatedMessage = $"Unexpected end of bundle stream while copying uncompressed block: {block.compressedSize} bytes requested, {remaining} bytes remaining.";
+                        break;
+                    case CompressionType.Lzma:
+                        if (block.compressedSize < 5)
+                        {
+                            throw new InvalidDataException($"Invalid LZMA block sizes (compressed {block.compressedSize}, uncompressed {block.uncompressedSize}).");
+                        }
+                        expectedStreamLength += block.uncompressedSize;
+                        truncatedMessage = $"Unexpected end of LZMA block stream: expected {block.compressedSize} bytes, only {remaining} bytes remain.";
+                        break;
+                    case CompressionType.Lz4:
+                    case CompressionType.Lz4HC:
+                        ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
+                        expectedStreamLength += block.uncompressedSize;
+                        truncatedMessage = $"Unexpected end of bundle stream: expected {block.compressedSize} bytes, only {remaining} bytes remain.";
+                        break;
+                    default:
+                        if (block.compressedSize < 4 || block.compressedSize > int.MaxValue || block.uncompressedSize > int.MaxValue)
+                        {
+                            throw new IOException($"Unsupported compression type {compressionType}");
+                        }
+                        expectedStreamLength += block.uncompressedSize;
+                        truncatedMessage = $"Unexpected end of bundle stream: expected {block.compressedSize} bytes, only {remaining} bytes remain.";
+                        break;
+                }
+                if (block.compressedOffset == null)
+                {
+                    if (block.compressedSize > remaining)
+                    {
+                        throw new EndOfStreamException(truncatedMessage);
+                    }
+                    remaining -= block.compressedSize;
+                }
+            }
+
+            foreach (var node in m_DirectoryInfo)
+            {
+                if (node.offset < 0 || node.size < 0 || node.offset > expectedStreamLength - node.size)
+                {
+                    throw new InvalidDataException($"Invalid bundle node '{node.path}' range (offset {node.offset}, size {node.size}, stream length {expectedStreamLength}).");
+                }
+            }
+        }
+
+        private bool CanReadInPlace(FileReader reader)
+        {
+            if (!ShouldUseTemporaryStream(TotalUncompressedBytes, lowMemoryThresholdOverride))
+            {
+                return false;
+            }
+
+            if (reader.BaseStream is not (FileStream { Name.Length: > 0 } or SubStream { SharedHandle: not null }))
+            {
+                return false;
+            }
+
+            long cachedBlockBudget = lowMemoryThresholdOverride ?? LowMemoryThreshold;
+            foreach (var block in m_BlocksInfo)
+            {
+                var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+                if (compressionType is CompressionType.Lz4 or CompressionType.Lz4HC)
+                {
+                    if ((long)block.uncompressedSize * UnityFsBlockStream.DefaultMaxCachedBlocks > cachedBlockBudget)
+                    {
+                        return false;
+                    }
+                }
+                else if (compressionType != CompressionType.None)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void EnsureFreeDiskSpaceFor(Stream destination, long requiredBytes, string? sourcePath)
+        {
+            if (destination is FileStream fileStream)
+            {
+                var directory = Path.GetDirectoryName(fileStream.Name);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    EnsureFreeDiskSpace(directory, requiredBytes, sourcePath, suggestTemporaryDirectory: false);
+                }
+            }
+        }
+
+        private static void EnsureFreeDiskSpace(string directory, long requiredBytes, string? sourcePath, bool suggestTemporaryDirectory)
+        {
+            if (requiredBytes <= 0 || string.IsNullOrEmpty(directory))
+            {
+                return;
+            }
+
+            long? available;
+            try
+            {
+                available = (AvailableDiskSpaceOverride ?? ProbeAvailableDiskSpace)(directory);
+            }
+            catch
+            {
+                available = null;
+            }
+
+            if (available is long freeBytes && freeBytes < requiredBytes)
+            {
+                var fileName = string.IsNullOrEmpty(sourcePath) ? "bundle" : Path.GetFileName(sourcePath);
+                var message = $"Not enough free disk space to decompress '{fileName}': it needs {FormatByteSize(requiredBytes)} in '{directory}', but only {FormatByteSize(freeBytes)} is free there.";
+                if (suggestTemporaryDirectory)
+                {
+                    message += " Free up space on that drive or set the ASSETSTUDIO_TEMP_DIR environment variable to a folder on a drive with more room.";
+                }
+                throw AssetLimitViolation.CreateIOException(
+                    AssetDiagnosticCode.DiskSpaceInsufficient,
+                    AssetOperationStage.Decompression,
+                    message,
+                    sourcePath);
+            }
+        }
+
+        private static long? ProbeAvailableDiskSpace(string directory)
+        {
+            var fullPath = Path.GetFullPath(directory);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            DriveInfo? bestDrive = null;
+            int bestRootLength = -1;
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                string root;
+                try
+                {
+                    root = drive.RootDirectory.FullName;
+                }
+                catch
+                {
+                    continue;
+                }
+                if (root.Length > bestRootLength && IsSameOrChildPath(fullPath, root, comparison))
+                {
+                    bestDrive = drive;
+                    bestRootLength = root.Length;
+                }
+            }
+
+            if (bestDrive == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return bestDrive.IsReady ? bestDrive.AvailableFreeSpace : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsSameOrChildPath(string path, string root, StringComparison comparison)
+        {
+            if (!path.StartsWith(root, comparison))
+            {
+                return false;
+            }
+            if (path.Length == root.Length)
+            {
+                return true;
+            }
+            char lastRootChar = root[^1];
+            if (lastRootChar == Path.DirectorySeparatorChar || lastRootChar == Path.AltDirectorySeparatorChar)
+            {
+                return true;
+            }
+            char next = path[root.Length];
+            return next == Path.DirectorySeparatorChar || next == Path.AltDirectorySeparatorChar;
+        }
+
+        private static string FormatByteSize(long bytes)
+        {
+            const double GiB = 1024d * 1024 * 1024;
+            const double MiB = 1024d * 1024;
+            return bytes >= GiB
+                ? (bytes / GiB).ToString("0.0", CultureInfo.InvariantCulture) + " GiB"
+                : (bytes / MiB).ToString("0.0", CultureInfo.InvariantCulture) + " MiB";
         }
 
         private static string SanitizeTempFilePart(string value)
@@ -1307,6 +1536,29 @@ namespace AssetStudio
             }
 
             long baseCompressedOffset = reader.Position;
+            long sourceLength = reader.BaseStream.Length;
+            for (int b = 0; b < blockCount; b++)
+            {
+                if (!neededBlocks[b])
+                {
+                    continue;
+                }
+
+                var neededBlock = m_BlocksInfo[b];
+                var neededType = (CompressionType)(neededBlock.flags & StorageBlockFlags.CompressionTypeMask);
+                if (neededType == CompressionType.Lz4 || neededType == CompressionType.Lz4HC)
+                {
+                    ValidateLz4BlockBounds(neededBlock.compressedSize, neededBlock.uncompressedSize);
+                }
+
+                long blockFileOffset = baseCompressedOffset + compressedOffsets[b];
+                if (blockFileOffset < 0 || neededBlock.compressedSize > sourceLength - blockFileOffset)
+                {
+                    long available = Math.Max(0L, sourceLength - blockFileOffset);
+                    throw new EndOfStreamException($"Unexpected end of bundle stream: expected {neededBlock.compressedSize} bytes, only {available} bytes remain.");
+                }
+            }
+
             var nodeBuffers = new byte[selectedNodes.Count][];
             for (int n = 0; n < selectedNodes.Count; n++)
             {
@@ -1460,7 +1712,8 @@ namespace AssetStudio
                 out var compressedOffsets,
                 out var uncompressedOffsets,
                 out var totalCompressedSize,
-                out var totalUncompressedSize))
+                out var totalUncompressedSize,
+                allowUncompressedBlocksOver2GiB: true))
             {
                 return false;
             }
@@ -1629,7 +1882,8 @@ namespace AssetStudio
             out long[] compressedOffsets,
             out long[] uncompressedOffsets,
             out long totalCompressedSize,
-            out long totalUncompressedSize)
+            out long totalUncompressedSize,
+            bool allowUncompressedBlocksOver2GiB = false)
         {
             compressedOffsets = Array.Empty<long>();
             uncompressedOffsets = Array.Empty<long>();
@@ -1657,7 +1911,8 @@ namespace AssetStudio
                     return false;
                 }
 
-                if (block.compressedSize > int.MaxValue || block.uncompressedSize > int.MaxValue)
+                if ((block.compressedSize > int.MaxValue || block.uncompressedSize > int.MaxValue)
+                    && !(allowUncompressedBlocksOver2GiB && compressionType == CompressionType.None))
                 {
                     return false;
                 }

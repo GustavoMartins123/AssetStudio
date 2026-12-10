@@ -64,6 +64,7 @@ namespace AssetStudio
         public const string OperationCanceled = "AS_OPERATION_CANCELED";
         public const string WriteFailed = "AS_WRITE_FAILED";
         public const string LimitExceeded = "AS_LIMIT_EXCEEDED";
+        public const string DiskSpaceInsufficient = "AS_DISK_SPACE_INSUFFICIENT";
     }
 
     /// <summary>
@@ -226,8 +227,8 @@ namespace AssetStudio
     /// </summary>
     public sealed class AssetReaderLimits
     {
-        public const long DefaultMaxBlockDecompressedBytes = 256L * 1024 * 1024;
-        public const long DefaultMaxBundleTotalDecompressedBytes = 2L * 1024 * 1024 * 1024;
+        public const long DefaultMaxBlockDecompressedBytes = long.MaxValue;
+        public const long DefaultMaxBundleTotalDecompressedBytes = long.MaxValue;
         public const int DefaultMaxTypeTreeDepth = 128;
         public const int DefaultMaxCollectionElements = 16_000_000;
         public const int DefaultMaxEmptyStructElements = 1024;
@@ -387,6 +388,23 @@ namespace AssetStudio
             var ex = innerException == null
                 ? new InvalidDataException(message)
                 : new InvalidDataException(message, innerException);
+            Annotate(ex, diagnosticCode, stage, filePath, byteOffset);
+            return ex;
+        }
+
+        public static IOException CreateIOException(
+            string diagnosticCode,
+            AssetOperationStage stage,
+            string message,
+            string? filePath = null)
+        {
+            var ex = new IOException(message);
+            Annotate(ex, diagnosticCode, stage, filePath, null);
+            return ex;
+        }
+
+        private static void Annotate(Exception ex, string diagnosticCode, AssetOperationStage stage, string? filePath, long? byteOffset)
+        {
             ex.Data[DiagnosticCodeKey] = diagnosticCode;
             ex.Data[StageKey] = stage;
             if (filePath != null)
@@ -397,7 +415,6 @@ namespace AssetStudio
             {
                 ex.Data[ByteOffsetKey] = byteOffset.Value;
             }
-            return ex;
         }
 
         public static bool TryExtract(

@@ -15,10 +15,12 @@ namespace AssetStudio
     public sealed class UnityFsBlockStream : Stream
     {
         public const int DefaultMaxCachedBlocks = 8;
+        private const int UncompressedSegmentBytes = 128 * 1024;
 
         private struct CachedBlockSlot
         {
             public int BlockIndex;
+            public long SegmentStart;
             public byte[]? Buffer;
             public int Length;
             public long LastUsedTick;
@@ -154,7 +156,7 @@ namespace AssetStudio
                     }
 
                     long blockStart = _uncompressedOffsets[blockIdx];
-                    int blockLen = (int)_blocksInfo[blockIdx].uncompressedSize;
+                    long blockLen = _blocksInfo[blockIdx].uncompressedSize;
                     if (blockLen <= 0)
                     {
                         blockIdx++;
@@ -167,18 +169,27 @@ namespace AssetStudio
                             break;
                         }
                         blockStart = _uncompressedOffsets[blockIdx];
-                        blockLen = (int)_blocksInfo[blockIdx].uncompressedSize;
+                        blockLen = _blocksInfo[blockIdx].uncompressedSize;
                     }
 
-                    var blockData = GetOrDecompressBlockLocked(blockIdx, out int actualLen);
-                    int offsetInBlock = (int)(pos - blockStart);
-                    if (offsetInBlock < 0 || offsetInBlock >= actualLen)
+                    long offsetInBlock = pos - blockStart;
+                    if (offsetInBlock < 0 || offsetInBlock >= blockLen)
                     {
                         break;
                     }
 
-                    int take = Math.Min(toRead - copied, actualLen - offsetInBlock);
-                    blockData.AsSpan(offsetInBlock, take).CopyTo(buffer.Slice(copied, take));
+                    long segmentStart = IsUncompressed(_blocksInfo[blockIdx])
+                        ? offsetInBlock - (offsetInBlock % UncompressedSegmentBytes)
+                        : 0;
+                    var segmentData = GetOrLoadSegmentLocked(blockIdx, segmentStart, out int segmentLength);
+                    int offsetInSegment = (int)(offsetInBlock - segmentStart);
+                    if (offsetInSegment >= segmentLength)
+                    {
+                        break;
+                    }
+
+                    int take = Math.Min(toRead - copied, segmentLength - offsetInSegment);
+                    segmentData.AsSpan(offsetInSegment, take).CopyTo(buffer.Slice(copied, take));
                     copied += take;
                     pos += take;
                 }
@@ -263,14 +274,17 @@ namespace AssetStudio
             return best;
         }
 
-        private byte[] GetOrDecompressBlockLocked(int blockIndex, out int uncompressedLength)
+        private static bool IsUncompressed(BundleFile.StorageBlock block) =>
+            (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask) == CompressionType.None;
+
+        private byte[] GetOrLoadSegmentLocked(int blockIndex, long segmentStart, out int segmentLength)
         {
             for (int i = 0; i < _cache.Length; i++)
             {
-                if (_cache[i].BlockIndex == blockIndex && _cache[i].Buffer != null)
+                if (_cache[i].BlockIndex == blockIndex && _cache[i].SegmentStart == segmentStart && _cache[i].Buffer != null)
                 {
                     _cache[i].LastUsedTick = ++_lruTick;
-                    uncompressedLength = _cache[i].Length;
+                    segmentLength = _cache[i].Length;
                     return _cache[i].Buffer!;
                 }
             }
@@ -292,9 +306,10 @@ namespace AssetStudio
             }
 
             var block = _blocksInfo[blockIndex];
-            int compressedSize = (int)block.compressedSize;
-            int uncompressedSize = (int)block.uncompressedSize;
             var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+            int uncompressedSize = compressionType == CompressionType.None
+                ? (int)Math.Min(UncompressedSegmentBytes, block.uncompressedSize - segmentStart)
+                : (int)block.uncompressedSize;
 
             byte[]? dstBuffer = _cache[slotIndex].Buffer;
             if (dstBuffer == null || dstBuffer.Length < uncompressedSize)
@@ -317,12 +332,13 @@ namespace AssetStudio
             switch (compressionType)
             {
                 case CompressionType.None:
-                    ReadExactFromSourceLocked(dstBuffer.AsSpan(0, uncompressedSize), readOffset);
+                    ReadExactFromSourceLocked(dstBuffer.AsSpan(0, uncompressedSize), readOffset + segmentStart);
                     break;
 
                 case CompressionType.Lz4:
                 case CompressionType.Lz4HC:
                     BundleFile.ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
+                    int compressedSize = (int)block.compressedSize;
                     if (_compressedScratch == null || _compressedScratch.Length < compressedSize)
                     {
                         if (_compressedScratch != null)
@@ -347,13 +363,14 @@ namespace AssetStudio
             }
 
             _cache[slotIndex].BlockIndex = blockIndex;
+            _cache[slotIndex].SegmentStart = segmentStart;
             _cache[slotIndex].Length = uncompressedSize;
             _cache[slotIndex].LastUsedTick = ++_lruTick;
 
             Interlocked.Increment(ref _decompressedBlockReadCount);
             Interlocked.Add(ref _totalDecompressedBytes, uncompressedSize);
 
-            uncompressedLength = uncompressedSize;
+            segmentLength = uncompressedSize;
             return dstBuffer;
         }
 

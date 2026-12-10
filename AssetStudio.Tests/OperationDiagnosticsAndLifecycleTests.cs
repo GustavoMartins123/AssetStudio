@@ -109,8 +109,8 @@ namespace AssetStudio.Tests
 
             // Default AssetReaderLimits match documented safe defaults.
             var defaults = AssetReaderLimits.Default;
-            Assert.Equal(256L * 1024 * 1024, defaults.MaxBlockDecompressedBytes);
-            Assert.Equal(2L * 1024 * 1024 * 1024, defaults.MaxBundleTotalDecompressedBytes);
+            Assert.Equal(long.MaxValue, defaults.MaxBlockDecompressedBytes);
+            Assert.Equal(long.MaxValue, defaults.MaxBundleTotalDecompressedBytes);
             Assert.Equal(128, defaults.MaxTypeTreeDepth);
             Assert.Equal(16_000_000, defaults.MaxCollectionElements);
             Assert.Equal(1024, defaults.MaxEmptyStructElements);
