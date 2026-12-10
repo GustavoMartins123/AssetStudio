@@ -20,6 +20,7 @@ public sealed class ProjectRuntimeDetector
     public const int MinExpectedMetadataVersion = 16;
     public const int MaxExpectedMetadataVersion = 100;
     private const string SignatureSchemaVersion = "project-analysis-sig-v2";
+    private const int MaxVfsBarrierExamples = 4;
 
     private static readonly string[] GameAssemblyNames =
     {
@@ -1015,26 +1016,30 @@ public sealed class ProjectRuntimeDetector
                     continue;
                 }
 
-                int vfsSamples = 0;
+                var vfsFiles = new List<string>();
                 foreach (var file in Directory.EnumerateFiles(vfsRoot, "*.*", SearchOption.AllDirectories))
                 {
                     var ext = Path.GetExtension(file);
-                    if (!string.Equals(ext, ".blc", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(ext, ".chk", StringComparison.OrdinalIgnoreCase))
+                    if ((string.Equals(ext, ".blc", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(ext, ".chk", StringComparison.OrdinalIgnoreCase))
+                        && seenFiles.Add(file))
                     {
-                        continue;
-                    }
-
-                    if (seenFiles.Add(file) && DecryptionHelper.InspectFileBarrier(file, out var vfsBarrier))
-                    {
-                        barriers.Add(vfsBarrier);
-                        vfsSamples++;
-                        if (vfsSamples >= 4)
-                        {
-                            break;
-                        }
+                        vfsFiles.Add(file);
                     }
                 }
+
+                var vfsBarriers = new ConcurrentBag<StreamEncryptionBarrier>();
+                Parallel.ForEach(
+                    vfsFiles,
+                    new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = Environment.ProcessorCount },
+                    file =>
+                    {
+                        if (DecryptionHelper.InspectFileBarrier(file, out var vfsBarrier))
+                        {
+                            vfsBarriers.Add(vfsBarrier);
+                        }
+                    });
+                barriers.AddRange(EncryptionBarrierSamples.Select(vfsBarriers, MaxVfsBarrierExamples, EncryptionBarrierSamples.PlatformPathComparer));
             }
         }
 

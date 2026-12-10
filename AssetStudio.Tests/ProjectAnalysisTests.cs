@@ -820,6 +820,40 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        public void RuntimeDetection_KeepsAnExampleOfEachKindOfVfsFile_EvenAfterManyOfOneKind()
+        {
+            var tempRoot = CreateTempDirectory("vfs_every_kind");
+            try
+            {
+                var vfsDir = Path.Combine(tempRoot, "Game_Data", "StreamingAssets", "VFS");
+                Directory.CreateDirectory(Path.Combine(vfsDir, "late"));
+                var payload = new byte[4096];
+                new Random(11).NextBytes(payload);
+                for (int i = 0; i < 12; i++)
+                {
+                    File.WriteAllBytes(Path.Combine(vfsDir, $"a_{i:D2}.chk"), payload);
+                }
+                File.WriteAllBytes(Path.Combine(vfsDir, "late", "z_index.blc"), payload);
+
+                var detection = new ProjectRuntimeDetector().Detect(tempRoot);
+                Assert.Equal(
+                    new[]
+                    {
+                        Path.Combine(vfsDir, "a_00.chk"),
+                        Path.Combine(vfsDir, "late", "z_index.blc"),
+                        Path.Combine(vfsDir, "a_01.chk"),
+                        Path.Combine(vfsDir, "a_02.chk")
+                    },
+                    detection.EncryptionBarriers.Select(static b => b.FilePath));
+                Assert.All(detection.EncryptionBarriers, static b => Assert.Equal("VfsChunkContainer", b.ProviderId));
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
         private static void CreateDirectoryLink(string link, string target)
         {
             if (OperatingSystem.IsWindows())
