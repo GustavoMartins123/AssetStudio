@@ -42,13 +42,16 @@ public sealed class Scene3DMeshGeometryPayload
 /// </summary>
 public sealed class Scene3DUniqueMesh
 {
+    private string? _terrainDataId;
+
     public int MeshIndex { get; init; }
     public string Name { get; init; } = string.Empty;
     public Mesh? SourceMesh { get; set; }
     public TerrainPatch? TerrainPatch { get; init; }
     public TerrainData? SourceTerrain { get; init; }
     public string TerrainDataId => TerrainPatch.HasValue
-        ? AssetHandle.BuildUniqueID(MeshSourceFileName, MeshOriginalPath, MeshPathId) : string.Empty;
+        ? (_terrainDataId ??= AssetHandle.BuildUniqueID(MeshSourceFileName, MeshOriginalPath, MeshPathId))
+        : string.Empty;
     public Scene3DMeshGeometryPayload? PreparedGeometry { get; set; }
     public ColliderMeshGeometry? ColliderGeometry { get; init; }
     public string MeshSourceFileName { get; init; } = string.Empty;
@@ -756,7 +759,18 @@ public sealed class Scene3DEnvironmentInfo
     public Scene3DHeightFog? HeightFog { get; init; }
 
     public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>
-        Array.ConvertAll(GroupSelectors, selector => selector.Select(cameraPositionUnity));
+        GroupSelectors.Length == 0
+            ? Array.Empty<int>()
+            : Array.ConvertAll(GroupSelectors, selector => selector.Select(cameraPositionUnity));
+
+    internal void SelectGroups(NumericsVector3? cameraPositionUnity, Span<int> destination)
+    {
+        var selectors = GroupSelectors;
+        for (int i = 0; i < selectors.Length; i++)
+        {
+            destination[i] = selectors[i].Select(cameraPositionUnity);
+        }
+    }
 
     public Scene3DCameraColor? EvaluateCameraColor(NumericsVector3 cameraPositionUnity, Scene3DCameraInfo? camera = null) =>
         CameraVolumes?.Evaluate(cameraPositionUnity, SelectGroups(cameraPositionUnity), camera);
@@ -1200,6 +1214,58 @@ public sealed class Scene3DPreviewSnapshot
         {
             UniqueMeshes[i].PreparedGeometry = null;
         }
+    }
+}
+
+/// <summary>
+/// Ephemeral per-load string deduplication pool for snapshot assembly so tens of thousands of
+/// render items sharing a small set of shaders, materials, meshes, layers, and source files
+/// reference canonical string instances without bloating managed heap or pinning strings globally.
+/// </summary>
+internal sealed class Scene3DStringPool
+{
+    private readonly Dictionary<string, string> _pool;
+
+    public Scene3DStringPool(int initialCapacity = 256)
+    {
+        _pool = new Dictionary<string, string>(initialCapacity, StringComparer.Ordinal);
+    }
+
+    public string Intern(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        if (_pool.TryGetValue(value, out var existing))
+        {
+            return existing;
+        }
+
+        _pool[value] = value;
+        return value;
+    }
+
+    public string? InternNullable(string? value)
+    {
+        if (value == null)
+        {
+            return null;
+        }
+
+        if (value.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (_pool.TryGetValue(value, out var existing))
+        {
+            return existing;
+        }
+
+        _pool[value] = value;
+        return value;
     }
 }
 

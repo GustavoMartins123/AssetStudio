@@ -25,7 +25,12 @@ namespace AssetStudio
 
         private sealed record ProgramTable(Lazy<byte[]>[] Segments, int EntryCount, int EntrySize, int TableEnd);
 
-        internal sealed record ConstantBufferLayout(string Name, int Size, bool IsPartial, ShaderPreviewParameter[] Parameters);
+        internal sealed record ConstantBufferLayout(
+            string Name,
+            int Size,
+            bool IsPartial,
+            ShaderPreviewParameter[] Parameters,
+            ShaderPreviewInstancedArray[]? InstancedArrays = null);
         internal sealed record EmbeddedResourceBinding(string Name, int Slot, int DescriptorSet = 0, byte StageMask = 0);
         internal sealed record EmbeddedTextureEntry(ShaderPreviewTextureBinding Binding, byte StageMask = 0);
         internal sealed record EmbeddedUavEntry(ShaderPreviewUavBinding Binding, byte StageMask = 0);
@@ -456,7 +461,8 @@ namespace AssetStudio
                 var bb = buffersB[i];
                 if (ba.Slot != bb.Slot || ba.Size != bb.Size || ba.DescriptorSet != bb.DescriptorSet ||
                     !string.Equals(ba.Name, bb.Name, StringComparison.Ordinal) ||
-                    ba.Parameters.Length != bb.Parameters.Length)
+                    ba.Parameters.Length != bb.Parameters.Length ||
+                    !AreInstancedArraysEqual(ba.InstancedArrays, bb.InstancedArrays))
                 {
                     return false;
                 }
@@ -650,7 +656,11 @@ namespace AssetStudio
                     throw new InvalidDataException($"Invalid constant buffer size for '{name}'.");
                 }
                 var parameters = MergeConstantBufferParameters(name, layouts);
-                buffers.Add(new ShaderPreviewBuffer(name, slot, size, parameters));
+                var instancedArrays = MergeConstantBufferInstancedArrays(layouts);
+                buffers.Add(new ShaderPreviewBuffer(name, slot, size, parameters)
+                {
+                    InstancedArrays = instancedArrays
+                });
             }
             if (constants.Values.SelectMany(layouts => layouts).Any(layout => layout.Parameters.Length != 0))
             {
@@ -707,17 +717,22 @@ namespace AssetStudio
             string name = nameOf(buffer.m_NameIndex);
             var parameters = new List<ShaderPreviewParameter>(
                 buffer.m_MatrixParams.Length + buffer.m_VectorParams.Length);
+            List<ShaderPreviewInstancedArray>? instancedArrays = null;
 
             foreach (var m in buffer.m_MatrixParams)
             {
-                parameters.Add(new ShaderPreviewParameter(
-                    nameOf(m.m_NameIndex), m.m_Type, m.m_RowCount, 4, true, ReadArraySize(m.m_ArraySize), m.m_Index));
+                var param = new ShaderPreviewParameter(
+                    nameOf(m.m_NameIndex), m.m_Type, m.m_RowCount, 4, true, ReadArraySize(m.m_ArraySize), m.m_Index);
+                parameters.Add(param);
+                TryAddPlainInstancedArray(name, param, ref instancedArrays);
             }
 
             foreach (var v in buffer.m_VectorParams)
             {
-                parameters.Add(new ShaderPreviewParameter(
-                    nameOf(v.m_NameIndex), v.m_Type, 1, v.m_Dim, false, ReadArraySize(v.m_ArraySize), v.m_Index));
+                var param = new ShaderPreviewParameter(
+                    nameOf(v.m_NameIndex), v.m_Type, 1, v.m_Dim, false, ReadArraySize(v.m_ArraySize), v.m_Index);
+                parameters.Add(param);
+                TryAddPlainInstancedArray(name, param, ref instancedArrays);
             }
 
             foreach (var s in buffer.m_StructParams)
@@ -734,10 +749,11 @@ namespace AssetStudio
                     members.Add(new ShaderPreviewParameter(
                         nameOf(v.m_NameIndex), v.m_Type, 1, v.m_Dim, false, ReadArraySize(v.m_ArraySize), v.m_Index));
                 }
-                UnfoldStructMembers(parameters, structName, s.m_Index, s.m_ArraySize, s.m_StructSize, members);
+                UnfoldStructMembers(parameters, ref instancedArrays, name, structName, s.m_Index, s.m_ArraySize, s.m_StructSize, members);
             }
 
-            return new ConstantBufferLayout(name, buffer.m_Size, buffer.m_IsPartialCB, parameters.ToArray());
+            return new ConstantBufferLayout(name, buffer.m_Size, buffer.m_IsPartialCB, parameters.ToArray(),
+                instancedArrays?.ToArray());
         }
 
         internal static void UnfoldStructMembers(
@@ -747,6 +763,34 @@ namespace AssetStudio
             int structArraySize,
             int structSize,
             IReadOnlyList<ShaderPreviewParameter> members)
+        {
+            List<ShaderPreviewInstancedArray>? unused = null;
+            UnfoldStructMembersCore(destination, ref unused, bufferName: string.Empty, structName,
+                structBaseOffset, structArraySize, structSize, members, allowInstancedCompaction: false);
+        }
+
+        internal static void UnfoldStructMembers(
+            List<ShaderPreviewParameter> destination,
+            ref List<ShaderPreviewInstancedArray>? instancedArrays,
+            string bufferName,
+            string structName,
+            int structBaseOffset,
+            int structArraySize,
+            int structSize,
+            IReadOnlyList<ShaderPreviewParameter> members) =>
+            UnfoldStructMembersCore(destination, ref instancedArrays, bufferName, structName,
+                structBaseOffset, structArraySize, structSize, members, allowInstancedCompaction: true);
+
+        private static void UnfoldStructMembersCore(
+            List<ShaderPreviewParameter> destination,
+            ref List<ShaderPreviewInstancedArray>? instancedArrays,
+            string bufferName,
+            string structName,
+            int structBaseOffset,
+            int structArraySize,
+            int structSize,
+            IReadOnlyList<ShaderPreviewParameter> members,
+            bool allowInstancedCompaction)
         {
             int count = ReadArraySize(structArraySize);
             if (members.Count == 0)
@@ -775,6 +819,30 @@ namespace AssetStudio
                 stride = (maxEnd + 15) & ~15;
             }
 
+            if (allowInstancedCompaction && IsInstancedStructArray(bufferName, structName, count))
+            {
+                var instMembers = new ShaderPreviewInstancedMember[members.Count];
+                for (int i = 0; i < members.Count; i++)
+                {
+                    var member = members[i];
+                    int relOffset = membersAreAbsolute ? member.Offset - structBaseOffset : member.Offset;
+                    int memberArraySize = ReadArraySize(member.ArraySize);
+                    string cleanName = StripStructPrefix(structName, member.Name);
+                    instMembers[i] = new ShaderPreviewInstancedMember(
+                        cleanName, member.Type, member.Rows, member.Columns, member.IsMatrix, memberArraySize, relOffset);
+                    string fullName = FormatStructMemberName(structName, member.Name, count, 0);
+                    destination.Add(member with
+                    {
+                        Name = fullName,
+                        ArraySize = memberArraySize,
+                        Offset = structBaseOffset + relOffset
+                    });
+                }
+                instancedArrays ??= [];
+                instancedArrays.Add(new ShaderPreviewInstancedArray(structName, structBaseOffset, stride, count, instMembers));
+                return;
+            }
+
             for (int element = 0; element < count; element++)
             {
                 int elementOffset = structBaseOffset + element * stride;
@@ -790,6 +858,137 @@ namespace AssetStudio
                     });
                 }
             }
+        }
+
+        internal static bool IsInstancedStructArray(string bufferName, string structName, int arrayCount)
+        {
+            if (arrayCount <= 1)
+            {
+                return false;
+            }
+            if (bufferName.StartsWith("UnityInstancing_", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (structName.EndsWith("Array", StringComparison.Ordinal) &&
+                (structName.StartsWith("unity_", StringComparison.OrdinalIgnoreCase) || arrayCount >= 8))
+            {
+                return true;
+            }
+            return arrayCount >= 16;
+        }
+
+        internal static bool IsPlainInstancedArrayParameter(string bufferName, ShaderPreviewParameter param)
+        {
+            if (param.ArraySize <= 1)
+            {
+                return false;
+            }
+            if (bufferName.StartsWith("UnityInstancing_", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return param.Name.EndsWith("Array", StringComparison.Ordinal) &&
+                (param.Name.StartsWith("unity_", StringComparison.Ordinal) || param.Name.StartsWith("_", StringComparison.Ordinal));
+        }
+
+        private static void TryAddPlainInstancedArray(
+            string bufferName,
+            ShaderPreviewParameter param,
+            ref List<ShaderPreviewInstancedArray>? instancedArrays)
+        {
+            if (!IsPlainInstancedArrayParameter(bufferName, param))
+            {
+                return;
+            }
+            int elementStride = param.IsMatrix ? param.Rows * 16 : 16;
+            instancedArrays ??= [];
+            instancedArrays.Add(new ShaderPreviewInstancedArray(
+                param.Name,
+                param.Offset,
+                elementStride,
+                param.ArraySize,
+                [
+                    new ShaderPreviewInstancedMember(
+                        param.Name, param.Type, param.Rows, param.Columns, param.IsMatrix, 1, 0)
+                ]));
+        }
+
+        private static string StripStructPrefix(string structName, string memberName)
+        {
+            if (!string.IsNullOrEmpty(structName) && memberName.StartsWith(structName + ".", StringComparison.Ordinal))
+            {
+                return memberName[(structName.Length + 1)..];
+            }
+            return memberName;
+        }
+
+        internal static ShaderPreviewInstancedArray[] MergeConstantBufferInstancedArrays(IEnumerable<ConstantBufferLayout> layouts)
+        {
+            List<ShaderPreviewInstancedArray>? merged = null;
+            foreach (var layout in layouts)
+            {
+                if (layout.InstancedArrays is not { Length: > 0 } arrays)
+                {
+                    continue;
+                }
+                merged ??= [];
+                foreach (var arr in arrays)
+                {
+                    bool duplicate = false;
+                    for (int i = 0; i < merged.Count; i++)
+                    {
+                        var existing = merged[i];
+                        if (string.Equals(existing.Name, arr.Name, StringComparison.Ordinal) &&
+                            existing.BaseOffset == arr.BaseOffset &&
+                            existing.ElementStride == arr.ElementStride &&
+                            existing.MaxInstances == arr.MaxInstances)
+                        {
+                            if (arr.Members.Length > existing.Members.Length)
+                            {
+                                merged[i] = arr;
+                            }
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate)
+                    {
+                        merged.Add(arr);
+                    }
+                }
+            }
+            return merged == null ? [] : merged.ToArray();
+        }
+
+        private static bool AreInstancedArraysEqual(ShaderPreviewInstancedArray[]? a, ShaderPreviewInstancedArray[]? b)
+        {
+            int lenA = a?.Length ?? 0;
+            int lenB = b?.Length ?? 0;
+            if (lenA != lenB)
+            {
+                return false;
+            }
+            if (lenA == 0)
+            {
+                return true;
+            }
+            var orderedA = a!.OrderBy(x => x.BaseOffset).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
+            var orderedB = b!.OrderBy(x => x.BaseOffset).ThenBy(x => x.Name, StringComparer.Ordinal).ToArray();
+            for (int i = 0; i < lenA; i++)
+            {
+                var ia = orderedA[i];
+                var ib = orderedB[i];
+                if (!string.Equals(ia.Name, ib.Name, StringComparison.Ordinal) ||
+                    ia.BaseOffset != ib.BaseOffset ||
+                    ia.ElementStride != ib.ElementStride ||
+                    ia.MaxInstances != ib.MaxInstances ||
+                    !ia.Members.SequenceEqual(ib.Members))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static string FormatStructMemberName(string structName, string memberName, int arrayCount, int elementIndex)
@@ -882,6 +1081,7 @@ namespace AssetStudio
 
                 int paramCount = ReadCount(reader, 4096);
                 var fields = new List<ShaderPreviewParameter>(paramCount);
+                List<ShaderPreviewInstancedArray>? instancedArrays = null;
                 for (int j = 0; j < paramCount; j++)
                 {
                     var parameter = ReadProgramParameter(reader);
@@ -889,7 +1089,9 @@ namespace AssetStudio
                     {
                         _ = reader.ReadInt32(); // m_IndexInCB
                     }
-                    fields.Add(parameter with { ArraySize = ReadArraySize(parameter.ArraySize) });
+                    var normalized = parameter with { ArraySize = ReadArraySize(parameter.ArraySize) };
+                    fields.Add(normalized);
+                    TryAddPlainInstancedArray(name, normalized, ref instancedArrays);
                 }
 
                 int structCount = ReadCount(reader, 4096);
@@ -914,12 +1116,12 @@ namespace AssetStudio
                         }
                         members[k] = member with { ArraySize = ReadArraySize(member.ArraySize) };
                     }
-                    UnfoldStructMembers(fields, structName, structIndex, structArraySize, structSize, members);
+                    UnfoldStructMembers(fields, ref instancedArrays, name, structName, structIndex, structArraySize, structSize, members);
                 }
 
                 if (name.Length != 0 || size != 0 || fields.Count != 0)
                 {
-                    layouts.Add(new ConstantBufferLayout(name, size, true, fields.ToArray()));
+                    layouts.Add(new ConstantBufferLayout(name, size, true, fields.ToArray(), instancedArrays?.ToArray()));
                 }
             }
 
@@ -942,8 +1144,13 @@ namespace AssetStudio
                 string name = ReadString(reader);
                 int size = ReadCount(reader, 65536);
                 var fields = new List<ShaderPreviewParameter>();
+                List<ShaderPreviewInstancedArray>? instancedArrays = null;
                 ReadUnity7Fields(reader, name, size, matrix: false, fields);
                 ReadUnity7Fields(reader, name, size, matrix: true, fields);
+                for (int f = 0; f < fields.Count; f++)
+                {
+                    TryAddPlainInstancedArray(name, fields[f], ref instancedArrays);
+                }
 
                 int structCount = ReadCount(reader, 4096);
                 for (int j = 0; j < structCount; j++)
@@ -955,10 +1162,10 @@ namespace AssetStudio
                     var members = new List<ShaderPreviewParameter>();
                     ReadUnity7Fields(reader, structName, size, matrix: false, members);
                     ReadUnity7Fields(reader, structName, size, matrix: true, members);
-                    UnfoldStructMembers(fields, structName, structIndex, structArraySize, structSize, members);
+                    UnfoldStructMembers(fields, ref instancedArrays, name, structName, structIndex, structArraySize, structSize, members);
                 }
 
-                layouts[i] = new ConstantBufferLayout(name, size, true, fields.ToArray());
+                layouts[i] = new ConstantBufferLayout(name, size, true, fields.ToArray(), instancedArrays?.ToArray());
             }
 
             int maxSlot = decodeVulkanBindings ? 65536 : 128;
@@ -1079,10 +1286,13 @@ namespace AssetStudio
                 int size = ReadCount(reader, 65536);
                 int paramCount = ReadCount(reader, 4096);
                 var fields = new List<ShaderPreviewParameter>(paramCount);
+                List<ShaderPreviewInstancedArray>? instancedArrays = null;
                 for (int j = 0; j < paramCount; j++)
                 {
                     var parameter = ReadProgramParameter(reader);
-                    fields.Add(parameter with { ArraySize = ReadArraySize(parameter.ArraySize) });
+                    var normalized = parameter with { ArraySize = ReadArraySize(parameter.ArraySize) };
+                    fields.Add(normalized);
+                    TryAddPlainInstancedArray(name, normalized, ref instancedArrays);
                 }
 
                 int structCount = ReadCount(reader, 4096);
@@ -1099,12 +1309,12 @@ namespace AssetStudio
                         var member = ReadProgramParameter(reader);
                         members[k] = member with { ArraySize = ReadArraySize(member.ArraySize) };
                     }
-                    UnfoldStructMembers(fields, structName, structIndex, structArraySize, structSize, members);
+                    UnfoldStructMembers(fields, ref instancedArrays, name, structName, structIndex, structArraySize, structSize, members);
                 }
 
                 if (name.Length != 0 || size != 0 || fields.Count != 0)
                 {
-                    layouts.Add(new ConstantBufferLayout(name, size, true, fields.ToArray()));
+                    layouts.Add(new ConstantBufferLayout(name, size, true, fields.ToArray(), instancedArrays?.ToArray()));
                 }
             }
 

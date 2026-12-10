@@ -121,8 +121,62 @@ public partial class MainWindow
         public bool HasMore { get; } = hasMore;
     }
 
+    private sealed class Scene3DShaderItemDenseCache
+    {
+        public const int UncachedProbe = -2;
+
+        public Scene3DShaderItemDenseCache(
+            Scene3DPreviewSnapshot snapshot,
+            FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
+            bool uses2DRenderer,
+            Scene3DReflectionProbeBounds[] reflectionProbes)
+        {
+            Snapshot = snapshot;
+            DeclaredLightmaps = declaredLightmaps;
+            Uses2DRenderer = uses2DRenderer;
+            ReflectionProbes = reflectionProbes;
+
+            int maxIndex = -1;
+            var snapshotItems = snapshot.Items;
+            for (int i = 0; i < snapshotItems.Count; i++)
+            {
+                var item = snapshotItems[i];
+                if (item != null && item.Index > maxIndex)
+                {
+                    maxIndex = item.Index;
+                }
+            }
+
+            int length = maxIndex >= 0 && maxIndex < 1_048_576 ? maxIndex + 1 : 0;
+            RealMaterialKeys = length > 0 ? new int[length] : Array.Empty<int>();
+            StaticProbeIndexNoRot = length > 0 ? new int[length] : Array.Empty<int>();
+            StaticProbeIndexWithRot = length > 0 ? new int[length] : Array.Empty<int>();
+            if (length > 0)
+            {
+                Array.Fill(StaticProbeIndexNoRot, UncachedProbe);
+                Array.Fill(StaticProbeIndexWithRot, UncachedProbe);
+            }
+        }
+
+        public Scene3DPreviewSnapshot Snapshot { get; }
+        public FrozenDictionary<int, Scene3DLightmapEntry> DeclaredLightmaps { get; }
+        public bool Uses2DRenderer { get; }
+        public Scene3DReflectionProbeBounds[] ReflectionProbes { get; }
+        public int[] RealMaterialKeys { get; }
+        public int[] StaticProbeIndexNoRot { get; }
+        public int[] StaticProbeIndexWithRot { get; }
+    }
+
     private sealed class Scene3DShaderDrawStateSnapshot
     {
+        private const int DenseKeyLimit = 65536;
+        public const byte MaterialFlagReady = 1;
+        public const byte MaterialFlagAnimated = 2;
+        public const byte MaterialFlagFullMesh = 4;
+        private const byte MeshFlagReady = 1;
+        private const byte MeshFlagFastUploaded = 2;
+        private const byte MeshFlagSessionUploaded = 4;
+
         public static readonly Scene3DShaderDrawStateSnapshot Empty = new(
             new Dictionary<int, Scene3DShaderAssetState>(),
             new HashSet<int>(),
@@ -137,6 +191,11 @@ public partial class MainWindow
             environmentLoadCompleted: false,
             FrozenDictionary<int, Scene3DLightmapEntry>.Empty,
             Array.Empty<Scene3DReflectionProbeBounds>());
+
+        private readonly byte[] _materialFlagsDense;
+        private readonly byte[] _meshFlagsDense;
+        private readonly bool[] _uploadedAnimatedMeshesDense;
+        private readonly bool[] _validLightmapsDense;
 
         public Scene3DShaderDrawStateSnapshot(
             Dictionary<int, Scene3DShaderAssetState> materialStates,
@@ -169,6 +228,219 @@ public partial class MainWindow
             HasAnyRenderablePair = (materialStates.ContainsValue(Scene3DShaderAssetState.Ready)
                 || readyLiveOverrideMaterials.Count > 0)
                 && (readyMeshes.Count > 0 || uploadedSessionMeshes.Count > 0 || uploadedAnimatedMeshes.Count > 0);
+
+            int maxMatKey = -1;
+            foreach (var kvp in materialStates)
+            {
+                if (kvp.Key >= 0 && kvp.Key < DenseKeyLimit && kvp.Key > maxMatKey)
+                {
+                    maxMatKey = kvp.Key;
+                }
+            }
+            if (maxMatKey >= 0)
+            {
+                var flags = new byte[maxMatKey + 1];
+                foreach (var kvp in materialStates)
+                {
+                    if (kvp.Value == Scene3DShaderAssetState.Ready && (uint)kvp.Key < (uint)flags.Length)
+                    {
+                        flags[kvp.Key] |= MaterialFlagReady;
+                    }
+                }
+                foreach (int key in animatedMaterials)
+                {
+                    if ((uint)key < (uint)flags.Length)
+                    {
+                        flags[key] |= MaterialFlagAnimated;
+                    }
+                }
+                foreach (int key in fullMeshMaterials)
+                {
+                    if ((uint)key < (uint)flags.Length)
+                    {
+                        flags[key] |= MaterialFlagFullMesh;
+                    }
+                }
+                _materialFlagsDense = flags;
+            }
+            else
+            {
+                _materialFlagsDense = Array.Empty<byte>();
+            }
+
+            int maxMeshKey = -1;
+            foreach (int key in readyMeshes)
+            {
+                if (key >= 0 && key < DenseKeyLimit && key > maxMeshKey) maxMeshKey = key;
+            }
+            foreach (int key in fastUploadedMeshes)
+            {
+                if (key >= 0 && key < DenseKeyLimit && key > maxMeshKey) maxMeshKey = key;
+            }
+            foreach (int key in uploadedSessionMeshes)
+            {
+                if (key >= 0 && key < DenseKeyLimit && key > maxMeshKey) maxMeshKey = key;
+            }
+            if (maxMeshKey >= 0)
+            {
+                var meshFlags = new byte[maxMeshKey + 1];
+                foreach (int key in readyMeshes)
+                {
+                    if ((uint)key < (uint)meshFlags.Length) meshFlags[key] |= MeshFlagReady;
+                }
+                foreach (int key in fastUploadedMeshes)
+                {
+                    if ((uint)key < (uint)meshFlags.Length) meshFlags[key] |= MeshFlagFastUploaded;
+                }
+                foreach (int key in uploadedSessionMeshes)
+                {
+                    if ((uint)key < (uint)meshFlags.Length) meshFlags[key] |= MeshFlagSessionUploaded;
+                }
+                _meshFlagsDense = meshFlags;
+            }
+            else
+            {
+                _meshFlagsDense = Array.Empty<byte>();
+            }
+
+            if (uploadedAnimatedMeshes.Count > 0)
+            {
+                int maxAnimIdx = -1;
+                foreach (int idx in uploadedAnimatedMeshes)
+                {
+                    if (idx >= 0 && idx < DenseKeyLimit && idx > maxAnimIdx) maxAnimIdx = idx;
+                }
+                if (maxAnimIdx >= 0)
+                {
+                    var animDense = new bool[maxAnimIdx + 1];
+                    foreach (int idx in uploadedAnimatedMeshes)
+                    {
+                        if ((uint)idx < (uint)animDense.Length) animDense[idx] = true;
+                    }
+                    _uploadedAnimatedMeshesDense = animDense;
+                }
+                else
+                {
+                    _uploadedAnimatedMeshesDense = Array.Empty<bool>();
+                }
+            }
+            else
+            {
+                _uploadedAnimatedMeshesDense = Array.Empty<bool>();
+            }
+
+            if (validLightmaps.Count > 0)
+            {
+                int maxLmIdx = -1;
+                foreach (int idx in validLightmaps)
+                {
+                    if (idx >= 0 && idx < 4096 && idx > maxLmIdx) maxLmIdx = idx;
+                }
+                if (maxLmIdx >= 0)
+                {
+                    var lmDense = new bool[maxLmIdx + 1];
+                    foreach (int idx in validLightmaps)
+                    {
+                        if ((uint)idx < (uint)lmDense.Length) lmDense[idx] = true;
+                    }
+                    _validLightmapsDense = lmDense;
+                }
+                else
+                {
+                    _validLightmapsDense = Array.Empty<bool>();
+                }
+            }
+            else
+            {
+                _validLightmapsDense = Array.Empty<bool>();
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public byte GetMaterialFlags(int materialKey)
+        {
+            var dense = _materialFlagsDense;
+            if ((uint)materialKey < (uint)dense.Length)
+            {
+                return dense[materialKey];
+            }
+            byte flags = 0;
+            if (MaterialStates.TryGetValue(materialKey, out var state) && state == Scene3DShaderAssetState.Ready)
+            {
+                flags |= MaterialFlagReady;
+            }
+            if (AnimatedMaterials.Contains(materialKey)) flags |= MaterialFlagAnimated;
+            if (FullMeshMaterials.Contains(materialKey)) flags |= MaterialFlagFullMesh;
+            return flags;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool HasUploadedAnimatedMesh(int itemIndex)
+        {
+            if (UploadedAnimatedMeshes.Count == 0) return false;
+            var dense = _uploadedAnimatedMeshesDense;
+            return (uint)itemIndex < (uint)dense.Length
+                ? dense[itemIndex]
+                : UploadedAnimatedMeshes.Contains(itemIndex);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryResolveMeshKey(int itemIndex, int meshIndex, out int meshKey)
+        {
+            if (HasUploadedAnimatedMesh(itemIndex))
+            {
+                meshKey = AnimatedShaderMeshKey(itemIndex);
+                return true;
+            }
+            var dense = _meshFlagsDense;
+            if ((uint)meshIndex < (uint)dense.Length)
+            {
+                byte f = dense[meshIndex];
+                if ((f & MeshFlagSessionUploaded) != 0)
+                {
+                    meshKey = SessionShaderMeshKey(meshIndex);
+                    return true;
+                }
+                if ((f & MeshFlagReady) != 0)
+                {
+                    meshKey = meshIndex;
+                    return true;
+                }
+                meshKey = 0;
+                return false;
+            }
+            if (UploadedSessionMeshes.Count > 0 && UploadedSessionMeshes.Contains(meshIndex))
+            {
+                meshKey = SessionShaderMeshKey(meshIndex);
+                return true;
+            }
+            if (ReadyMeshes.Contains(meshIndex))
+            {
+                meshKey = meshIndex;
+                return true;
+            }
+            meshKey = 0;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsFastUploadedMesh(int meshKey)
+        {
+            if (FastUploadedMeshes.Count == 0) return false;
+            var dense = _meshFlagsDense;
+            return (uint)meshKey < (uint)dense.Length
+                ? (dense[meshKey] & MeshFlagFastUploaded) != 0
+                : FastUploadedMeshes.Contains(meshKey);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsValidLightmap(int lightmapIndex)
+        {
+            if (lightmapIndex < 0 || ValidLightmaps.Count == 0) return false;
+            var dense = _validLightmapsDense;
+            return (uint)lightmapIndex < (uint)dense.Length
+                ? dense[lightmapIndex]
+                : ValidLightmaps.Contains(lightmapIndex);
         }
 
         public Dictionary<int, Scene3DShaderAssetState> MaterialStates { get; }
@@ -246,6 +518,8 @@ public partial class MainWindow
 
     private readonly Stopwatch _scene3DShaderClock = new();
     private Scene3DShaderDrawStateSnapshot _scene3DShaderDrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
+    private volatile Scene3DShaderItemDenseCache? _scene3DShaderItemDenseCache;
+    private List<Scene3DShaderDraw>? _scene3DShaderDrawsPool;
     private bool _scene3DShaderDrawStateDirty = true;
     private int _scene3DShaderNextMaterialKey;
     private int _scene3DShaderEmittedWarningCount;
@@ -508,6 +782,8 @@ public partial class MainWindow
         }
 
         _scene3DShaderDrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
+        _scene3DShaderItemDenseCache = null;
+        Interlocked.Exchange(ref _scene3DShaderDrawsPool, null);
         _scene3DShaderDrawStateDirty = true;
         Volatile.Write(ref _scene3DShaderNextMaterialKey, 0);
         Volatile.Write(ref _scene3DShaderEmittedWarningCount, 0);
@@ -1507,6 +1783,27 @@ public partial class MainWindow
         return hash.ToHashCode();
     }
 
+    private Scene3DShaderItemDenseCache GetOrCreateScene3DShaderItemDenseCache(
+        Scene3DPreviewSnapshot snapshot,
+        FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
+        bool uses2DRenderer,
+        Scene3DReflectionProbeBounds[] reflectionProbes)
+    {
+        var existing = _scene3DShaderItemDenseCache;
+        if (existing != null
+            && ReferenceEquals(existing.Snapshot, snapshot)
+            && ReferenceEquals(existing.DeclaredLightmaps, declaredLightmaps)
+            && existing.Uses2DRenderer == uses2DRenderer
+            && ReferenceEquals(existing.ReflectionProbes, reflectionProbes))
+        {
+            return existing;
+        }
+
+        var created = new Scene3DShaderItemDenseCache(snapshot, declaredLightmaps, uses2DRenderer, reflectionProbes);
+        _scene3DShaderItemDenseCache = created;
+        return created;
+    }
+
     private Scene3DShaderRenderOutcome BuildAndRenderScene3DShaderFrame(
         D3D11ShaderPreviewRenderer.SceneRenderer renderer,
         Scene3DShaderViewRequest request,
@@ -1523,198 +1820,268 @@ public partial class MainWindow
         renderToken.ThrowIfCancellationRequested();
 
         var items = request.Items;
-        var draws = new List<Scene3DShaderDraw>(items.Count);
-        bool hasAnimatedDraw = false;
-        int realDrawCount = 0;
-        int fallbackDrawCount = 0;
-        var probes = drawState.ReflectionProbes;
-        var environment = request.Snapshot.Environment;
-        bool shadowsSupported = AreShadowsSupportedForEnvironment(environment);
-
-        for (int i = 0; i < items.Count; i++)
+        var draws = Interlocked.Exchange(ref _scene3DShaderDrawsPool, null) ?? new List<Scene3DShaderDraw>(items.Count);
+        draws.Clear();
+        if (draws.Capacity < items.Count)
         {
-            var visible = items[i];
-            var item = visible.Item;
+            draws.Capacity = items.Count;
+        }
 
-            if (ShouldSkipHeightFogItem(environment, item, enableFog, out var itemHeightFog))
-            {
-                continue;
-            }
+        try
+        {
+            bool hasAnimatedDraw = false;
+            int realDrawCount = 0;
+            int fallbackDrawCount = 0;
+            var probes = drawState.ReflectionProbes;
+            var environment = request.Snapshot.Environment;
+            bool shadowsSupported = AreShadowsSupportedForEnvironment(environment);
+            var denseCache = GetOrCreateScene3DShaderItemDenseCache(
+                request.Snapshot,
+                drawState.DeclaredLightmaps,
+                request.Uses2DRenderer,
+                probes);
+            var denseMatKeys = denseCache.RealMaterialKeys;
+            var denseProbesNoRot = denseCache.StaticProbeIndexNoRot;
+            var denseProbesWithRot = denseCache.StaticProbeIndexWithRot;
+            var liveEdited = request.LiveEditedItemIndices;
+            bool hasLiveEdited = liveEdited != null && liveEdited.Count > 0;
+            bool hasProbes = probes.Length > 0;
 
-            int meshKey;
-            if (drawState.UploadedAnimatedMeshes.Contains(item.Index))
+            for (int i = 0; i < items.Count; i++)
             {
-                meshKey = AnimatedShaderMeshKey(item.Index);
-            }
-            else if (drawState.UploadedSessionMeshes.Contains(item.MeshIndex))
-            {
-                meshKey = SessionShaderMeshKey(item.MeshIndex);
-            }
-            else if (drawState.ReadyMeshes.Contains(item.MeshIndex))
-            {
-                meshKey = item.MeshIndex;
-            }
-            else
-            {
-                continue;
-            }
+                var visible = items[i];
+                var item = visible.Item;
 
-            int selectedMaterialKey;
-            bool isFallbackPbr;
-            bool isShadowOnly = item.IsShadowsOnly || visible.IsShadowOnlyCapture;
-            if (!shadowsSupported && isShadowOnly)
-            {
-                continue;
-            }
-            bool isLiveEdited = !isShadowOnly
-                && request.LiveEditedItemIndices != null
-                && request.LiveEditedItemIndices.Contains(item.Index);
-
-            bool isSpriteFallback = !isShadowOnly && IsSpriteFallbackRenderItem(item);
-            if (isLiveEdited || isSpriteFallback)
-            {
-                int liveKey = LiveOverrideFallbackMaterialKey(item.Index);
-                if (drawState.ReadyLiveOverrideMaterials.Contains(liveKey))
-                {
-                    selectedMaterialKey = liveKey;
-                    isFallbackPbr = true;
-                }
-                else
+                if (ShouldSkipHeightFogItem(environment, item, enableFog, out var itemHeightFog))
                 {
                     continue;
                 }
-            }
-            else if (TryGetScene3DShaderRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out int realMatKey, out _, out _, out _)
-                && drawState.MaterialStates.TryGetValue(realMatKey, out var state)
-                && state == Scene3DShaderAssetState.Ready)
-            {
-                var meshTier = drawState.FastUploadedMeshes.Contains(meshKey)
-                    ? Scene3DShaderMeshTier.FastUploaded
-                    : Scene3DShaderMeshTier.FullReady;
-                if (ShouldDeferDrawForFullMeshUpgrade(
-                        meshKey,
-                        item.MeshIndex,
-                        drawState.FullMeshMaterials.Contains(realMatKey),
-                        meshTier))
+
+                if (!drawState.TryResolveMeshKey(item.Index, item.MeshIndex, out int meshKey))
                 {
                     continue;
                 }
-                selectedMaterialKey = realMatKey;
-                isFallbackPbr = false;
-            }
-            else
-            {
-                continue;
-            }
 
-            var worldUnity = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(visible.WorldRightHanded);
-            bool hasEffectiveBounds = (visible.EffectiveWorldMaxRH - visible.EffectiveWorldMinRH).LengthSquared() > 1e-10f;
-            var minRh = hasEffectiveBounds ? visible.EffectiveWorldMinRH : item.WorldMin;
-            var maxRh = hasEffectiveBounds ? visible.EffectiveWorldMaxRH : item.WorldMax;
-            var centerRh = (minRh + maxRh) * 0.5f;
-            var worldCenterUnity = new System.Numerics.Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
-            var worldBoundsExtentUnity = System.Numerics.Vector3.Abs(maxRh - minRh) * 0.5f;
-
-            int lightmapIdx = (item.LightmapIndex >= 0 && drawState.ValidLightmaps.Contains(item.LightmapIndex))
-                ? item.LightmapIndex
-                : -1;
-            if (ShouldDeferDrawForPendingLightmap(
-                    isFallbackPbr,
-                    item.LightmapIndex,
-                    drawState.ValidLightmaps,
-                    drawState.DeclaredLightmaps,
-                    drawState.FailedLightmaps,
-                    drawState.EnvironmentLoadCompleted))
-            {
-                continue;
-            }
-            bool useProbeRotation = !isFallbackPbr && renderer.UsesProbeRotation(selectedMaterialKey);
-            int probeIdx = item.ReflectionProbeUsage != 0
-                ? SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation)
-                : -1;
-
-            draws.Add(new Scene3DShaderDraw(
-                ItemIndex: item.Index,
-                MaterialKey: selectedMaterialKey,
-                MeshKey: meshKey,
-                WorldUnity: worldUnity,
-                ViewDepth: visible.ViewDepth,
-                IsFallbackPbr: isFallbackPbr,
-                CastShadows: item.CastShadows,
-                ReceiveShadows: item.ReceiveShadows,
-                LightmapIndex: lightmapIdx,
-                LightmapScaleOffset: item.LightmapScaleOffset,
-                ReflectionProbeIndex: probeIdx,
-                WorldCenterUnity: worldCenterUnity,
-                WorldBoundsExtentUnity: worldBoundsExtentUnity,
-                ShadowPassOnly: visible.IsShadowOnlyCapture,
-                RenderingLayerMask: item.RenderingLayerMask,
-                HeightFog: itemHeightFog));
-
-            if (!isShadowOnly)
-            {
-                if (isFallbackPbr)
+                int selectedMaterialKey;
+                bool isFallbackPbr;
+                byte matFlags = 0;
+                bool isShadowOnly = item.IsShadowsOnly || visible.IsShadowOnlyCapture;
+                if (!shadowsSupported && isShadowOnly)
                 {
-                    fallbackDrawCount++;
+                    continue;
                 }
-                else
+                bool isLiveEdited = !isShadowOnly
+                    && hasLiveEdited
+                    && liveEdited!.Contains(item.Index);
+
+                bool isSpriteFallback = !isShadowOnly && IsSpriteFallbackRenderItem(item);
+                if (isLiveEdited || isSpriteFallback)
                 {
-                    realDrawCount++;
-                    if (drawState.AnimatedMaterials.Contains(selectedMaterialKey))
+                    int liveKey = LiveOverrideFallbackMaterialKey(item.Index);
+                    if (drawState.ReadyLiveOverrideMaterials.Contains(liveKey))
                     {
-                        hasAnimatedDraw = true;
+                        selectedMaterialKey = liveKey;
+                        isFallbackPbr = true;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    int realMatKey;
+                    bool hasRealKey;
+                    if ((uint)item.Index < (uint)denseMatKeys.Length)
+                    {
+                        int cachedKey = denseMatKeys[item.Index];
+                        if (cachedKey > 0)
+                        {
+                            realMatKey = cachedKey;
+                            hasRealKey = true;
+                        }
+                        else if (cachedKey < 0)
+                        {
+                            continue;
+                        }
+                        else
+                        {
+                            hasRealKey = TryGetScene3DShaderRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out realMatKey, out _, out _, out _);
+                            denseMatKeys[item.Index] = hasRealKey ? realMatKey : -1;
+                        }
+                    }
+                    else
+                    {
+                        hasRealKey = TryGetScene3DShaderRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out realMatKey, out _, out _, out _);
+                    }
+
+                    if (!hasRealKey)
+                    {
+                        continue;
+                    }
+
+                    matFlags = drawState.GetMaterialFlags(realMatKey);
+                    if ((matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagReady) == 0)
+                    {
+                        continue;
+                    }
+
+                    var meshTier = drawState.IsFastUploadedMesh(meshKey)
+                        ? Scene3DShaderMeshTier.FastUploaded
+                        : Scene3DShaderMeshTier.FullReady;
+                    if (ShouldDeferDrawForFullMeshUpgrade(
+                            meshKey,
+                            item.MeshIndex,
+                            (matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagFullMesh) != 0,
+                            meshTier))
+                    {
+                        continue;
+                    }
+                    selectedMaterialKey = realMatKey;
+                    isFallbackPbr = false;
+                }
+
+                var worldUnity = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(visible.WorldRightHanded);
+                bool hasEffectiveBounds = (visible.EffectiveWorldMaxRH - visible.EffectiveWorldMinRH).LengthSquared() > 1e-10f;
+                var minRh = hasEffectiveBounds ? visible.EffectiveWorldMinRH : item.WorldMin;
+                var maxRh = hasEffectiveBounds ? visible.EffectiveWorldMaxRH : item.WorldMax;
+                var centerRh = (minRh + maxRh) * 0.5f;
+                var worldCenterUnity = new System.Numerics.Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
+                var worldBoundsExtentUnity = System.Numerics.Vector3.Abs(maxRh - minRh) * 0.5f;
+
+                int lightmapIdx = drawState.IsValidLightmap(item.LightmapIndex)
+                    ? item.LightmapIndex
+                    : -1;
+                if (item.LightmapIndex >= 0
+                    && lightmapIdx < 0
+                    && ShouldDeferDrawForPendingLightmap(
+                        isFallbackPbr,
+                        item.LightmapIndex,
+                        drawState.ValidLightmaps,
+                        drawState.DeclaredLightmaps,
+                        drawState.FailedLightmaps,
+                        drawState.EnvironmentLoadCompleted))
+                {
+                    continue;
+                }
+
+                int probeIdx;
+                if (item.ReflectionProbeUsage == 0 || !hasProbes)
+                {
+                    probeIdx = -1;
+                }
+                else
+                {
+                    bool useProbeRotation = !isFallbackPbr && renderer.UsesProbeRotation(selectedMaterialKey);
+                    if (!hasEffectiveBounds && (uint)item.Index < (uint)denseProbesNoRot.Length)
+                    {
+                        var probeArr = useProbeRotation ? denseProbesWithRot : denseProbesNoRot;
+                        int cachedProbe = probeArr[item.Index];
+                        if (cachedProbe != Scene3DShaderItemDenseCache.UncachedProbe)
+                        {
+                            probeIdx = cachedProbe;
+                        }
+                        else
+                        {
+                            probeIdx = SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation);
+                            probeArr[item.Index] = probeIdx;
+                        }
+                    }
+                    else
+                    {
+                        probeIdx = SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation);
+                    }
+                }
+
+                draws.Add(new Scene3DShaderDraw(
+                    ItemIndex: item.Index,
+                    MaterialKey: selectedMaterialKey,
+                    MeshKey: meshKey,
+                    WorldUnity: worldUnity,
+                    ViewDepth: visible.ViewDepth,
+                    IsFallbackPbr: isFallbackPbr,
+                    CastShadows: item.CastShadows,
+                    ReceiveShadows: item.ReceiveShadows,
+                    LightmapIndex: lightmapIdx,
+                    LightmapScaleOffset: item.LightmapScaleOffset,
+                    ReflectionProbeIndex: probeIdx,
+                    WorldCenterUnity: worldCenterUnity,
+                    WorldBoundsExtentUnity: worldBoundsExtentUnity,
+                    ShadowPassOnly: visible.IsShadowOnlyCapture,
+                    RenderingLayerMask: item.RenderingLayerMask,
+                    HeightFog: itemHeightFog));
+
+                if (!isShadowOnly)
+                {
+                    if (isFallbackPbr)
+                    {
+                        fallbackDrawCount++;
+                    }
+                    else
+                    {
+                        realDrawCount++;
+                        if ((matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagAnimated) != 0)
+                        {
+                            hasAnimatedDraw = true;
+                        }
                     }
                 }
             }
-        }
 
-        bool useSharedPresent = allowSharedPresent && renderer.SupportsSharedPresent;
-        var renderOptions = new Scene3DShaderRenderOptions(
-            EnableShadows: enableShadows && shadowsSupported,
-            EnableSkybox: enableSkybox,
-            EnableFog: enableFog,
-            UseSharedPresent: useSharedPresent,
-            RequireCpuReadback: !useSharedPresent,
-            UnifiedMode: true);
+            bool useSharedPresent = allowSharedPresent && renderer.SupportsSharedPresent;
+            var renderOptions = new Scene3DShaderRenderOptions(
+                EnableShadows: enableShadows && shadowsSupported,
+                EnableSkybox: enableSkybox,
+                EnableFog: enableFog,
+                UseSharedPresent: useSharedPresent,
+                RequireCpuReadback: !useSharedPresent,
+                UnifiedMode: true,
+                ReuseReadbackBuffer: !useSharedPresent);
 
-        int signature = ComputeScene3DShaderRenderSignature(request, displayMode, draws, renderOptions);
-        if (draws.Count == 0 && !renderer.HasSkyboxMaterial && !_scene3DShaderHasRenderedUnifiedFrame)
-        {
+            int signature = ComputeScene3DShaderRenderSignature(request, displayMode, draws, renderOptions);
+            if (draws.Count == 0 && !renderer.HasSkyboxMaterial && !_scene3DShaderHasRenderedUnifiedFrame)
+            {
+                Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
+                return new Scene3DShaderRenderOutcome(Skipped: false, Frame: null, HasAnimatedDraw: false, Signature: signature, RealDrawCount: 0, FallbackDrawCount: 0);
+            }
+
+            if (!forceRender && signature == Volatile.Read(ref _scene3DShaderLastRenderedSignature))
+            {
+                return new Scene3DShaderRenderOutcome(Skipped: true, Frame: null, HasAnimatedDraw: hasAnimatedDraw, Signature: signature, RealDrawCount: realDrawCount, FallbackDrawCount: fallbackDrawCount);
+            }
+
+            renderToken.ThrowIfCancellationRequested();
+            var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+                request.ViewRightHanded,
+                request.ProjectionOpenGl,
+                request.EyeRightHanded);
+            var frame = renderer.Render(
+                draws,
+                view,
+                projection,
+                eye,
+                request.PixelWidth,
+                request.PixelHeight,
+                time,
+                renderToken,
+                renderOptions,
+                sceneLighting: request.EffectiveLighting,
+                cameraNear: request.NearPlane,
+                cameraFar: request.FarPlane);
             Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
-            return new Scene3DShaderRenderOutcome(Skipped: false, Frame: null, HasAnimatedDraw: false, Signature: signature, RealDrawCount: 0, FallbackDrawCount: 0);
+            return new Scene3DShaderRenderOutcome(
+                Skipped: false,
+                Frame: frame,
+                HasAnimatedDraw: hasAnimatedDraw,
+                Signature: signature,
+                RealDrawCount: realDrawCount,
+                FallbackDrawCount: fallbackDrawCount);
         }
-
-        if (!forceRender && signature == Volatile.Read(ref _scene3DShaderLastRenderedSignature))
+        finally
         {
-            return new Scene3DShaderRenderOutcome(Skipped: true, Frame: null, HasAnimatedDraw: hasAnimatedDraw, Signature: signature, RealDrawCount: realDrawCount, FallbackDrawCount: fallbackDrawCount);
+            draws.Clear();
+            Interlocked.Exchange(ref _scene3DShaderDrawsPool, draws);
         }
-
-        renderToken.ThrowIfCancellationRequested();
-        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
-            request.ViewRightHanded,
-            request.ProjectionOpenGl,
-            request.EyeRightHanded);
-        var frame = renderer.Render(
-            draws,
-            view,
-            projection,
-            eye,
-            request.PixelWidth,
-            request.PixelHeight,
-            time,
-            renderToken,
-            renderOptions,
-            sceneLighting: request.EffectiveLighting,
-            cameraNear: request.NearPlane,
-            cameraFar: request.FarPlane);
-        Volatile.Write(ref _scene3DShaderLastRenderedSignature, signature);
-        return new Scene3DShaderRenderOutcome(
-            Skipped: false,
-            Frame: frame,
-            HasAnimatedDraw: hasAnimatedDraw,
-            Signature: signature,
-            RealDrawCount: realDrawCount,
-            FallbackDrawCount: fallbackDrawCount);
     }
 
     private void ResetWorkerForNewSnapshot(Scene3DShaderViewRequest request)

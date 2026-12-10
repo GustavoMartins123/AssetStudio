@@ -34,8 +34,22 @@ internal sealed record PreviewNativeShaderStage(
 internal enum PreviewVertexAttributeFormat
 {
     Float,
-    UInt32
+    UInt32,
+    Unorm8
 }
+
+internal enum PreviewVertexLayoutKind
+{
+    Monolithic240 = 0,
+    SplitCompact64 = 1,
+    SplitExtended240 = 2,
+    SplitDepth20 = 3
+}
+
+internal readonly record struct GpuVertexStreamBinding(
+    GpuBufferHandle Buffer,
+    int Stride,
+    int Offset = 0);
 
 internal enum PreviewTextureFormat
 {
@@ -155,7 +169,11 @@ internal sealed record PreviewDeviceCapabilities(
     bool SupportsNativeSpirV = false,
     bool SupportsNativeDxil = false,
     bool SupportsSeparateSamplers = false,
-    int MaxColorAttachments = 8);
+    int MaxColorAttachments = 8,
+    bool SupportsConstantBufferRange = false,
+    int ConstantBufferOffsetAlignment = 256,
+    bool SupportsMapNoOverwriteCb = false,
+    bool SupportsInstancedDrawing = false);
 
 internal readonly record struct GpuBufferHandle(int Id)
 {
@@ -242,7 +260,8 @@ internal readonly record struct PreviewVertexAttribute(
     int SemanticIndex,
     int ByteOffset,
     int ComponentCount,
-    PreviewVertexAttributeFormat Format = PreviewVertexAttributeFormat.Float);
+    PreviewVertexAttributeFormat Format = PreviewVertexAttributeFormat.Float,
+    int InputSlot = 0);
 
 internal sealed record PreviewGraphicsPipelineDesc(
     ShaderPreviewStage Vertex,
@@ -268,7 +287,8 @@ internal sealed record PreviewGraphicsPipelineDesc(
     PreviewNativeShaderStage? NativeGeometry = null,
     PreviewNativeShaderStage? NativeHull = null,
     PreviewNativeShaderStage? NativeDomain = null,
-    bool FrontCounterClockwise = true)
+    bool FrontCounterClockwise = true,
+    PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240)
 {
     internal int EffectiveColorTargetCount => DepthOnly
         ? 0
@@ -336,6 +356,10 @@ internal interface IShaderPreviewDevice : IDisposable
     GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0);
     void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data);
     void DestroyBuffer(GpuBufferHandle buffer) { }
+    nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false) =>
+        throw new NotSupportedException($"{BackendName} does not support mapping dynamic buffers.");
+    void UnmapDynamicBuffer(GpuBufferHandle buffer) =>
+        throw new NotSupportedException($"{BackendName} does not support unmapping dynamic buffers.");
 
     GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride);
     GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride);
@@ -349,6 +373,7 @@ internal interface IShaderPreviewDevice : IDisposable
     void DestroySampler(GpuSamplerHandle sampler) { }
 
     GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc);
+    void DestroyGraphicsPipeline(GpuGraphicsPipelineHandle pipeline) { }
     GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc);
 
     void ClearBindings();
@@ -368,11 +393,36 @@ internal interface IShaderPreviewDevice : IDisposable
 
     void SetRenderPass(PreviewRenderPassDesc pass);
     void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology);
+    void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
+    {
+        if (streams.Length == 1 && streams[0].Offset == 0)
+        {
+            SetGeometry(streams[0].Buffer, indexBuffer, streams[0].Stride, PreviewPrimitiveTopology.TriangleList);
+            return;
+        }
+        throw new NotSupportedException($"{BackendName} does not support multi-stream vertex bindings.");
+    }
     void SetTopology(PreviewPrimitiveTopology topology);
     void BindComputePipeline(GpuComputePipelineHandle pipeline);
 
     void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer);
+    void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize)
+    {
+        if (byteOffset == 0)
+        {
+            SetConstantBuffer(stage, slot, buffer);
+            return;
+        }
+        throw new NotSupportedException($"{BackendName} does not support constant buffer range offsets.");
+    }
     void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture);
+    void SetTextures(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuTextureHandle> textures)
+    {
+        for (int i = 0; i < textures.Length; i++)
+        {
+            SetTexture(stage, startSlot + i, textures[i]);
+        }
+    }
     void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler);
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer);
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer);
@@ -381,6 +431,19 @@ internal interface IShaderPreviewDevice : IDisposable
     void SetComputeOutput(int slot, GpuTextureHandle texture);
 
     void DrawIndexed(int indexCount, int startIndex = 0);
+    void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
+    {
+        if (instanceCount <= 0)
+        {
+            return;
+        }
+        if (instanceCount == 1 && baseVertex == 0 && startInstance == 0)
+        {
+            DrawIndexed(indexCount, startIndex);
+            return;
+        }
+        throw new NotSupportedException($"{BackendName} does not support instanced indexed drawing.");
+    }
     void DrawVertices(int vertexCount);
     void DrawAppendPoints(GpuAppendBufferHandle appendBuffer);
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);

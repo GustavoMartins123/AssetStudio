@@ -50,12 +50,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private PreviewRenderPassDesc _activeRenderPass;
     private VkGraphicsPipelineResource? _activeGraphicsPipeline;
     private VkComputePipelineResource? _activeComputePipeline;
-    private VkBufferResource? _boundVertexBuffer;
+    private readonly BoundVertexStream[] _boundVertexStreams = new BoundVertexStream[8];
+    private int _boundVertexStreamCount;
     private VkBufferResource? _boundIndexBuffer;
-    private int _boundVertexStride;
     private PreviewPrimitiveTopology _activeTopology = PreviewPrimitiveTopology.TriangleList;
 
-    private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuBufferHandle> _boundConstantBuffers = new();
+    private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundConstantBuffer> _boundConstantBuffers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuTextureHandle> _boundTextures = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuSamplerHandle> _boundSamplers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundStructuredSource> _boundStructuredBuffers = new();
@@ -79,6 +79,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         _dev = _context.Api;
         _caps = _context.Capabilities;
 
+        VkPhysicalDeviceProperties physProps = default;
+        _context.InstanceApi.GetPhysicalDeviceProperties(_context.PhysicalDevice, &physProps);
+        int uboAlignment = (int)Math.Clamp(physProps.Limits.MinUniformBufferOffsetAlignment, 16UL, 4096UL);
+
         BackendName = $"Vulkan {_caps.ApiMajor}.{_caps.ApiMinor}";
         Capabilities = new PreviewDeviceCapabilities(
             SupportsCompute: _caps.SupportsCompute,
@@ -93,7 +97,11 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             SupportsNativeSpirV: true,
             SupportsNativeDxil: false,
             SupportsSeparateSamplers: true,
-            MaxColorAttachments: Math.Min(8, _caps.MaxColorAttachments));
+            MaxColorAttachments: Math.Min(8, _caps.MaxColorAttachments),
+            SupportsConstantBufferRange: true,
+            ConstantBufferOffsetAlignment: uboAlignment,
+            SupportsMapNoOverwriteCb: true,
+            SupportsInstancedDrawing: true);
 
         try
         {
@@ -138,7 +146,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
         _context.CreateBuffer(
             DummyBufferBytes,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             out _dummyBuffer,
             out _dummyBufferMemory);
@@ -257,6 +265,25 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         _context.WriteHostMemory(newMem, data);
 
         res.ByteSize = data.Length;
+    }
+
+    public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
+    {
+        var res = GetBuffer(buffer);
+        void* mapped = null;
+        CheckResult(_dev.MapMemory(_context.Device, res.Memory, 0, res.AllocatedSize, 0, &mapped), "vkMapMemory(MapDynamicBuffer)");
+        if (mapped == null)
+        {
+            _dev.UnmapMemory(_context.Device, res.Memory);
+            throw new InvalidOperationException("Vulkan vkMapMemory returned a null pointer.");
+        }
+        return (nint)mapped;
+    }
+
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer)
+    {
+        var res = GetBuffer(buffer);
+        _dev.UnmapMemory(_context.Device, res.Memory);
     }
 
     public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride)
@@ -984,7 +1011,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             (setLayouts, pipelineLayout) = CreateDescriptorAndPipelineLayouts(mergedSets);
 
             var vertexStage = stages[0];
-            var vertexInputs = BuildVertexAttributeDescriptions(vertexStage.Reflection.VertexInputs, desc.VertexAttributes, desc.VertexStride);
+            var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
+            var vertexInputs = BuildVertexAttributeDescriptions(vertexStage.Reflection.VertexInputs, resolvedAttrs, desc.VertexStride, desc.VertexLayout);
+            var vertexBindings = BuildVertexBindingDescriptions(vertexInputs, desc.VertexStride, desc.VertexLayout);
             int patchControlPoints = stages.Select(s => s.Reflection.OutputVertices).FirstOrDefault(v => v > 0);
             if (patchControlPoints <= 0) patchControlPoints = 3;
 
@@ -994,6 +1023,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 mergedSets,
                 setLayouts,
                 pipelineLayout,
+                vertexBindings,
                 vertexInputs,
                 patchControlPoints);
 
@@ -1167,7 +1197,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         _boundStructuredBuffers.Clear();
         _boundComputeOutputBuffers.Clear();
         _boundComputeOutputTextures.Clear();
-        _boundVertexBuffer = null;
+        Array.Clear(_boundVertexStreams);
+        _boundVertexStreamCount = 0;
         _boundIndexBuffer = null;
         _activeGraphicsPipeline = null;
         _activeComputePipeline = null;
@@ -1455,10 +1486,37 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology)
     {
-        _boundVertexBuffer = vertexBuffer.IsValid ? GetBuffer(vertexBuffer) : null;
+        if (vertexBuffer.IsValid)
+        {
+            _boundVertexStreams[0] = new BoundVertexStream(GetBuffer(vertexBuffer), vertexStride, 0);
+            _boundVertexStreamCount = 1;
+        }
+        else
+        {
+            Array.Clear(_boundVertexStreams);
+            _boundVertexStreamCount = 0;
+        }
         _boundIndexBuffer = indexBuffer.IsValid ? GetBuffer(indexBuffer) : null;
-        _boundVertexStride = vertexStride;
         _activeTopology = topology;
+    }
+
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
+    {
+        if (streams.Length > _boundVertexStreams.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(streams),
+                $"Vulkan preview supports at most {_boundVertexStreams.Length} simultaneous vertex streams.");
+        }
+        for (int i = 0; i < streams.Length; i++)
+        {
+            var s = streams[i];
+            _boundVertexStreams[i] = new BoundVertexStream(s.Buffer.IsValid ? GetBuffer(s.Buffer) : null, s.Stride, s.Offset);
+        }
+        _boundVertexStreamCount = streams.Length;
+        if (indexBuffer.IsValid)
+        {
+            _boundIndexBuffer = GetBuffer(indexBuffer);
+        }
     }
 
     public void SetTopology(PreviewPrimitiveTopology topology) => _activeTopology = topology;
@@ -1470,7 +1528,16 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     }
 
     public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
-        _boundConstantBuffers[(stage, slot)] = buffer;
+        _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, 0, 0);
+
+    public void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize)
+    {
+        if (byteOffset < 0 || byteSize < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), "Constant buffer range offset and size must be non-negative.");
+        }
+        _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, byteOffset, byteSize);
+    }
 
     public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture) =>
         _boundTextures[(stage, slot)] = texture;
@@ -1500,17 +1567,32 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     public void DrawIndexed(int indexCount, int startIndex = 0)
     {
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawIndexed.");
-        if (_boundVertexBuffer == null || _boundIndexBuffer == null)
+        if (_boundVertexStreamCount == 0 || _boundIndexBuffer == null)
         {
             throw new InvalidOperationException("Vertex and index buffers must be bound before DrawIndexed.");
         }
         ExecuteGraphicsDraw(pipeline, indexed: true, count: indexCount, startIndex: startIndex, useVertexBuffer: true, topologyOverride: null);
     }
 
+    public void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
+    {
+        if (indexCount <= 0 || instanceCount <= 0)
+        {
+            return;
+        }
+        var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawIndexedInstanced.");
+        if (_boundVertexStreamCount == 0 || _boundIndexBuffer == null)
+        {
+            throw new InvalidOperationException("Vertex and index buffers must be bound before DrawIndexedInstanced.");
+        }
+        ExecuteGraphicsDraw(pipeline, indexed: true, count: indexCount, startIndex: startIndex, useVertexBuffer: true,
+            topologyOverride: null, instanceCount: instanceCount, baseVertex: baseVertex, startInstance: startInstance);
+    }
+
     public void DrawVertices(int vertexCount)
     {
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawVertices.");
-        ExecuteGraphicsDraw(pipeline, indexed: false, count: vertexCount, startIndex: 0, useVertexBuffer: _boundVertexBuffer != null && pipeline.VertexAttributes.Length > 0, topologyOverride: null);
+        ExecuteGraphicsDraw(pipeline, indexed: false, count: vertexCount, startIndex: 0, useVertexBuffer: _boundVertexStreamCount > 0 && pipeline.VertexAttributes.Length > 0, topologyOverride: null);
     }
 
     public void DrawAppendPoints(GpuAppendBufferHandle appendBuffer)
@@ -1536,7 +1618,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         int count,
         int startIndex,
         bool useVertexBuffer,
-        PreviewPrimitiveTopology? topologyOverride)
+        PreviewPrimitiveTopology? topologyOverride,
+        int instanceCount = 1,
+        int baseVertex = 0,
+        int startInstance = 0)
     {
         if (count <= 0)
         {
@@ -1679,21 +1764,35 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 }
             }
 
-            if (useVertexBuffer && _boundVertexBuffer != null)
+            if (useVertexBuffer && pipeline.VertexBindings.Length > 0)
             {
-                ulong vb = _boundVertexBuffer.Buffer;
-                ulong offset = 0;
-                _dev.CmdBindVertexBuffers(cmd, 0, 1, &vb, &offset);
+                int bindCount = Math.Max(_boundVertexStreamCount, pipeline.VertexBindings.Length);
+                ulong* vbs = stackalloc ulong[bindCount];
+                ulong* offsets = stackalloc ulong[bindCount];
+                for (int i = 0; i < bindCount; i++)
+                {
+                    if (i < _boundVertexStreamCount && _boundVertexStreams[i].Buffer is { } streamBuf)
+                    {
+                        vbs[i] = streamBuf.Buffer;
+                        offsets[i] = (ulong)Math.Max(0, _boundVertexStreams[i].Offset);
+                    }
+                    else
+                    {
+                        vbs[i] = _dummyBuffer;
+                        offsets[i] = 0;
+                    }
+                }
+                _dev.CmdBindVertexBuffers(cmd, 0, (uint)bindCount, vbs, offsets);
             }
 
             if (indexed)
             {
                 _dev.CmdBindIndexBuffer(cmd, _boundIndexBuffer!.Buffer, 0, VK_INDEX_TYPE_UINT32);
-                _dev.CmdDrawIndexed(cmd, (uint)count, 1, (uint)startIndex, 0, 0);
+                _dev.CmdDrawIndexed(cmd, (uint)count, checked((uint)instanceCount), (uint)startIndex, baseVertex, checked((uint)startInstance));
             }
             else
             {
-                _dev.CmdDraw(cmd, (uint)count, 1, 0, 0);
+                _dev.CmdDraw(cmd, (uint)count, checked((uint)instanceCount), 0, checked((uint)startInstance));
             }
 
             _dev.CmdEndRenderPass(cmd);
@@ -2270,13 +2369,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 };
             }
 
-            var bindingDesc = new VkVertexInputBindingDescription
-            {
-                Binding = 0,
-                Stride = (uint)Math.Max(0, pipeline.Desc.VertexStride),
-                InputRate = VK_VERTEX_INPUT_RATE_VERTEX
-            };
-            bool hasVertexInputs = pipeline.VertexAttributes.Length > 0 && pipeline.Desc.VertexStride > 0;
+            bool hasVertexInputs = pipeline.VertexAttributes.Length > 0 && pipeline.VertexBindings.Length > 0;
 
             var inputAssembly = new VkPipelineInputAssemblyStateCreateInfo
             {
@@ -2388,13 +2481,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             };
 
             fixed (VkPipelineShaderStageCreateInfo* pStages = stageInfos)
+            fixed (VkVertexInputBindingDescription* pBindings = pipeline.VertexBindings)
             fixed (VkVertexInputAttributeDescription* pAttrs = pipeline.VertexAttributes)
             {
                 var vertexInput = new VkPipelineVertexInputStateCreateInfo
                 {
                     SType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-                    VertexBindingDescriptionCount = hasVertexInputs ? 1u : 0u,
-                    PVertexBindingDescriptions = hasVertexInputs ? &bindingDesc : null,
+                    VertexBindingDescriptionCount = hasVertexInputs ? (uint)pipeline.VertexBindings.Length : 0u,
+                    PVertexBindingDescriptions = hasVertexInputs ? pBindings : null,
                     VertexAttributeDescriptionCount = hasVertexInputs ? (uint)pipeline.VertexAttributes.Length : 0u,
                     PVertexAttributeDescriptions = hasVertexInputs ? pAttrs : null
                 };
@@ -2578,8 +2672,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                             int start = bufCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong range);
-                                bufferInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = 0, Range = range };
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range);
+                                bufferInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
                             }
                             write.PBufferInfo = pBufInfos + start;
                             break;
@@ -2713,17 +2807,22 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         return false;
     }
 
-    private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong range)
+    private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range)
     {
         int slot = binding.Binding + arrayIndex;
-        if (TryFindStageBinding(_boundConstantBuffers, binding.Stages, binding.Set, slot, static h => h.IsValid, out var handle))
+        if (TryFindStageBinding(_boundConstantBuffers, binding.Stages, binding.Set, slot, static b => b.Handle.IsValid, out var bound))
         {
-            var res = GetBuffer(handle);
+            var res = GetBuffer(bound.Handle);
             buffer = res.Buffer;
-            range = (ulong)res.ByteSize;
+            offset = (ulong)Math.Max(0, bound.ByteOffset);
+            int remaining = Math.Max(0, res.ByteSize - bound.ByteOffset);
+            range = bound.ByteSize > 0
+                ? (ulong)Math.Min(bound.ByteSize, remaining)
+                : (ulong)remaining;
             return;
         }
         buffer = _dummyBuffer;
+        offset = 0;
         range = DummyBufferBytes;
     }
 
@@ -3189,12 +3288,53 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             .ToList();
     }
 
+    private static VkVertexInputBindingDescription[] BuildVertexBindingDescriptions(
+        VkVertexInputAttributeDescription[] vertexAttributes,
+        int vertexStride,
+        PreviewVertexLayoutKind layout)
+    {
+        if (vertexAttributes.Length == 0)
+        {
+            return [];
+        }
+        if (layout == PreviewVertexLayoutKind.Monolithic240)
+        {
+            if (vertexStride <= 0)
+            {
+                return [];
+            }
+            return
+            [
+                new VkVertexInputBindingDescription
+                {
+                    Binding = 0,
+                    Stride = (uint)vertexStride,
+                    InputRate = VK_VERTEX_INPUT_RATE_VERTEX
+                }
+            ];
+        }
+
+        int[] strides = ShaderPreviewRenderer.GetVertexStreamStrides(layout, vertexStride);
+        var bindings = new VkVertexInputBindingDescription[strides.Length];
+        for (int i = 0; i < strides.Length; i++)
+        {
+            bindings[i] = new VkVertexInputBindingDescription
+            {
+                Binding = (uint)i,
+                Stride = (uint)Math.Max(0, strides[i]),
+                InputRate = VK_VERTEX_INPUT_RATE_VERTEX
+            };
+        }
+        return bindings;
+    }
+
     private static VkVertexInputAttributeDescription[] BuildVertexAttributeDescriptions(
         IReadOnlyList<SpirVVertexInput> spirvInputs,
         IReadOnlyList<PreviewVertexAttribute> descAttrs,
-        int vertexStride)
+        int vertexStride,
+        PreviewVertexLayoutKind layout)
     {
-        if (spirvInputs.Count == 0 || descAttrs.Count == 0 || vertexStride <= 0)
+        if (spirvInputs.Count == 0 || descAttrs.Count == 0 || (layout == PreviewVertexLayoutKind.Monolithic240 && vertexStride <= 0))
         {
             return [];
         }
@@ -3206,7 +3346,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             if (matched is { } attr)
             {
                 int byteOffset = attr.ByteOffset;
-                if (attr.SemanticName.Equals("BLENDINDICES", StringComparison.OrdinalIgnoreCase) &&
+                if (layout == PreviewVertexLayoutKind.Monolithic240 &&
+                    attr.SemanticName.Equals("BLENDINDICES", StringComparison.OrdinalIgnoreCase) &&
                     attr.SemanticIndex == 0 &&
                     input.ComponentKind == VertexComponentKind.Float &&
                     byteOffset == 208 &&
@@ -3217,7 +3358,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 result.Add(new VkVertexInputAttributeDescription
                 {
                     Location = (uint)input.Location,
-                    Binding = 0,
+                    Binding = (uint)Math.Max(0, attr.InputSlot),
                     Format = MapVertexAttributeFormat(attr.ComponentCount, attr.Format, input.ComponentKind),
                     Offset = (uint)Math.Max(0, byteOffset)
                 });
@@ -3228,7 +3369,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 result.Add(new VkVertexInputAttributeDescription
                 {
                     Location = (uint)input.Location,
-                    Binding = 0,
+                    Binding = (uint)Math.Max(0, fallback.InputSlot),
                     Format = MapVertexAttributeFormat(Math.Clamp(input.ComponentCount, 1, 4), fallback.Format, input.ComponentKind),
                     Offset = (uint)Math.Max(0, fallback.ByteOffset)
                 });
@@ -3275,6 +3416,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private static uint MapVertexAttributeFormat(int componentCount, PreviewVertexAttributeFormat attrFormat, VertexComponentKind spirvKind)
     {
+        if (attrFormat == PreviewVertexAttributeFormat.Unorm8)
+        {
+            return VK_FORMAT_R8G8B8A8_UNORM;
+        }
         int count = Math.Clamp(componentCount, 1, 4);
         if (attrFormat == PreviewVertexAttributeFormat.UInt32 || spirvKind == VertexComponentKind.UInt32)
         {
@@ -3675,9 +3820,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        if (ReferenceEquals(_boundVertexBuffer, resource))
+        for (int i = 0; i < _boundVertexStreamCount; i++)
         {
-            _boundVertexBuffer = null;
+            if (ReferenceEquals(_boundVertexStreams[i].Buffer, resource))
+            {
+                _boundVertexStreams[i] = default;
+            }
         }
         if (ReferenceEquals(_boundIndexBuffer, resource))
         {
@@ -3692,6 +3840,33 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         if (resource.Memory != 0)
         {
             _dev.FreeMemory(_context.Device, resource.Memory, null);
+        }
+    }
+
+    public void DestroyGraphicsPipeline(GpuGraphicsPipelineHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_graphicsPipelines.Remove(handle.Id, out var gp))
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_activeGraphicsPipeline, gp))
+        {
+            _activeGraphicsPipeline = null;
+        }
+        _ = _dev.DeviceWaitIdle(_context.Device);
+        foreach (ulong pipe in gp.CompiledVariants.Values)
+        {
+            if (pipe != 0) _dev.DestroyPipeline(_context.Device, pipe, null);
+        }
+        if (gp.PipelineLayout != 0) _dev.DestroyPipelineLayout(_context.Device, gp.PipelineLayout, null);
+        foreach (ulong dsl in gp.SetLayouts)
+        {
+            if (dsl != 0) _dev.DestroyDescriptorSetLayout(_context.Device, dsl, null);
+        }
+        foreach (var st in gp.Stages)
+        {
+            if (st.Module != 0) _dev.DestroyShaderModule(_context.Device, st.Module, null);
         }
     }
 
@@ -4085,12 +4260,16 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private sealed record VkSamplerResource(ulong Sampler, PreviewSamplerDesc Desc);
 
+    private readonly record struct BoundVertexStream(VkBufferResource? Buffer, int Stride, int Offset);
+    private readonly record struct BoundConstantBuffer(GpuBufferHandle Handle, int ByteOffset, int ByteSize);
+
     private sealed class VkGraphicsPipelineResource(
         PreviewGraphicsPipelineDesc desc,
         IReadOnlyList<CompiledSpirVStage> stages,
         IReadOnlyList<MergedDescriptorSet> descriptorSets,
         ulong[] setLayouts,
         ulong pipelineLayout,
+        VkVertexInputBindingDescription[] vertexBindings,
         VkVertexInputAttributeDescription[] vertexAttributes,
         int patchControlPoints)
     {
@@ -4099,6 +4278,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         public IReadOnlyList<MergedDescriptorSet> DescriptorSets { get; } = descriptorSets;
         public ulong[] SetLayouts { get; } = setLayouts;
         public ulong PipelineLayout { get; } = pipelineLayout;
+        public VkVertexInputBindingDescription[] VertexBindings { get; } = vertexBindings;
         public VkVertexInputAttributeDescription[] VertexAttributes { get; } = vertexAttributes;
         public int PatchControlPoints { get; } = patchControlPoints;
         public Dictionary<GraphicsPipelineVariantKey, ulong> CompiledVariants { get; } = new();

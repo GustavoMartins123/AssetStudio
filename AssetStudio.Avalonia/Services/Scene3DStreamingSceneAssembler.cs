@@ -63,6 +63,33 @@ public static class Scene3DStreamingSceneAssembler
                 (OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).GetHashCode(obj.OriginalPath ?? string.Empty));
     }
 
+    private readonly struct PPtrCacheKey : IEquatable<PPtrCacheKey>
+    {
+        public readonly SerializedFile OwnerFile;
+        public readonly int FileId;
+        public readonly long PathId;
+        public readonly ClassIDType ExpectedType;
+
+        public PPtrCacheKey(SerializedFile ownerFile, int fileId, long pathId, ClassIDType expectedType)
+        {
+            OwnerFile = ownerFile;
+            FileId = fileId;
+            PathId = pathId;
+            ExpectedType = expectedType;
+        }
+
+        public bool Equals(PPtrCacheKey other) =>
+            ReferenceEquals(OwnerFile, other.OwnerFile)
+            && FileId == other.FileId
+            && PathId == other.PathId
+            && ExpectedType == other.ExpectedType;
+
+        public override bool Equals(object? obj) => obj is PPtrCacheKey other && Equals(other);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(OwnerFile), FileId, PathId, (int)ExpectedType);
+    }
+
     private sealed class PendingRendererRecord
     {
         public string Name = string.Empty;
@@ -190,6 +217,7 @@ public static class Scene3DStreamingSceneAssembler
         var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
         Scene3DEnvironmentInfo? environment = null;
         var lightmaps = new List<Scene3DLightmapEntry>();
+        var stringPool = new Scene3DStringPool(512);
         int skippedLodCount = 0;
         int skippedAuxCount = 0;
         int unassignedMeshRenderers = 0;
@@ -208,22 +236,22 @@ public static class Scene3DStreamingSceneAssembler
             }
 
             var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(key.FileName);
-            var effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName;
+            var effectiveFileName = stringPool.Intern(!string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName);
             if (key.OriginalPath != null)
-                return new Scene3DAssetRef(effectiveFileName, key.PathId, AssetHandle.BuildUniqueID(effectiveFileName, key.OriginalPath, key.PathId));
+                return new Scene3DAssetRef(effectiveFileName, key.PathId, stringPool.Intern(AssetHandle.BuildUniqueID(effectiveFileName, key.OriginalPath, key.PathId)));
             string uniqueId;
             if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(effectiveFileName, key.PathId, out _, out _, out var indexedUid, out var indexedOrigin)
                 && !string.IsNullOrWhiteSpace(indexedUid))
             {
                 if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
                 {
-                    effectiveFileName = indexedOrigin.SerializedFileName;
+                    effectiveFileName = stringPool.Intern(indexedOrigin.SerializedFileName);
                 }
-                uniqueId = indexedUid;
+                uniqueId = stringPool.Intern(indexedUid);
             }
             else
             {
-                uniqueId = $"{effectiveFileName}#{key.PathId}";
+                uniqueId = stringPool.Intern($"{effectiveFileName}#{key.PathId}");
             }
 
             return new Scene3DAssetRef(effectiveFileName, key.PathId, uniqueId);
@@ -241,15 +269,15 @@ public static class Scene3DStreamingSceneAssembler
             {
                 var fallbackRef = Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(ownerSf, fileId, pathId);
                 string? fallbackPath = !string.IsNullOrWhiteSpace(fallbackRef.SourceFileName)
-                    ? resolveDiskPathByFileName(fallbackRef.SourceFileName)
+                    ? stringPool.InternNullable(resolveDiskPathByFileName(fallbackRef.SourceFileName))
                     : null;
-                return new ResolvedHdrpMaterialMetadata(string.Empty, fallbackRef.SourceFileName, fallbackPath, fallbackRef.PathId);
+                return new ResolvedHdrpMaterialMetadata(string.Empty, stringPool.Intern(fallbackRef.SourceFileName), fallbackPath, fallbackRef.PathId);
             }
 
             var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(key.FileName);
-            var effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName;
+            var effectiveFileName = stringPool.Intern(!string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName);
             string materialName = string.Empty;
-            string? originalPath = key.OriginalPath;
+            string? originalPath = stringPool.InternNullable(key.OriginalPath);
 
             if (originalPath != null)
             {
@@ -257,7 +285,7 @@ public static class Scene3DStreamingSceneAssembler
                 if (mainAssetsManager.ProjectIndex?.GetHandle(id) is { Type: ClassIDType.Material } handle
                     && !string.IsNullOrWhiteSpace(handle.Name))
                 {
-                    materialName = handle.Name.Trim();
+                    materialName = stringPool.Intern(handle.Name.Trim());
                 }
             }
             else if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
@@ -270,25 +298,25 @@ public static class Scene3DStreamingSceneAssembler
             {
                 if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
                 {
-                    effectiveFileName = indexedOrigin.SerializedFileName;
+                    effectiveFileName = stringPool.Intern(indexedOrigin.SerializedFileName);
                 }
                 if (!string.IsNullOrWhiteSpace(indexedOrigin.OriginalPath))
                 {
-                    originalPath = indexedOrigin.OriginalPath;
+                    originalPath = stringPool.InternNullable(indexedOrigin.OriginalPath);
                 }
                 if (indexedType is ClassIDType.Material or ClassIDType.UnknownType)
                 {
                     string indexedName = mainAssetsManager.ProjectIndex?.Arena?.GetName(arenaIndex) ?? string.Empty;
                     if (!string.IsNullOrWhiteSpace(indexedName))
                     {
-                        materialName = indexedName.Trim();
+                        materialName = stringPool.Intern(indexedName.Trim());
                     }
                 }
             }
 
             if (string.IsNullOrWhiteSpace(originalPath) && !string.IsNullOrWhiteSpace(effectiveFileName))
             {
-                originalPath = resolveDiskPathByFileName(effectiveFileName);
+                originalPath = stringPool.InternNullable(resolveDiskPathByFileName(effectiveFileName));
             }
 
             return new ResolvedHdrpMaterialMetadata(materialName, effectiveFileName, originalPath, key.PathId);
@@ -322,6 +350,7 @@ public static class Scene3DStreamingSceneAssembler
                 ResolveSceneAssetRef,
                 loadedSceneFiles,
                 resolveDiskPathByFileName,
+                stringPool,
                 ref skippedLodCount,
                 ref skippedAuxCount,
                 ref unassignedMeshRenderers,
@@ -404,6 +433,7 @@ public static class Scene3DStreamingSceneAssembler
                     ResolveSceneAssetRef,
                     materializedFiles,
                     resolveDiskPathByFileName,
+                    stringPool,
                     ref skippedLodCount,
                     ref skippedAuxCount,
                     ref unassignedMeshRenderers,
@@ -521,6 +551,7 @@ public static class Scene3DStreamingSceneAssembler
             resolvedSurfaces,
             meshMetaByKey,
             meshColliderGeomByKey,
+            stringPool,
             skippedLodCount,
             skippedAuxCount,
             unassignedMeshRenderers,
@@ -804,6 +835,7 @@ public static class Scene3DStreamingSceneAssembler
         Func<SerializedFile?, int, long, Scene3DAssetRef> resolveAssetRef,
         HashSet<SerializedFile> discoveredSceneFiles,
         Func<string, string?> resolveDiskPathByFileName,
+        Scene3DStringPool stringPool,
         ref int skippedLodCount,
         ref int skippedAuxCount,
         ref int unassignedMeshRenderers,
@@ -909,6 +941,34 @@ public static class Scene3DStreamingSceneAssembler
         var hierarchyPathCache = new Dictionary<Transform, string>(Math.Max(64, collected.Count / 3), ReferenceEqualityComparer.Instance);
         var activeHierarchyCache = new Dictionary<Transform, bool>(Math.Max(64, collected.Count / 2), ReferenceEqualityComparer.Instance);
         var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+        var pptrCache = new Dictionary<PPtrCacheKey, AssetRefKey>(256);
+        var singleMaterialArrayCache = new Dictionary<AssetRefKey, AssetRefKey[]>(64, AssetRefKeyComparer.Instance);
+
+        AssetRefKey ResolvePPtrCached(SerializedFile? ownerSf, int fileId, long pathId, ClassIDType expectedType)
+        {
+            if (ownerSf == null || pathId == 0)
+            {
+                return default;
+            }
+
+            var cacheKey = new PPtrCacheKey(ownerSf, fileId, pathId, expectedType);
+            if (pptrCache.TryGetValue(cacheKey, out var cached))
+            {
+                return cached;
+            }
+
+            var resolved = ResolvePPtrRef(ownerSf, fileId, pathId, mainAssetsManager, expectedType);
+            if (resolved.IsValid)
+            {
+                resolved = new AssetRefKey(
+                    stringPool.Intern(resolved.FileName),
+                    resolved.PathId,
+                    stringPool.InternNullable(resolved.OriginalPath));
+            }
+
+            pptrCache[cacheKey] = resolved;
+            return resolved;
+        }
 
         for (int idx = 0; idx < collected.Count; idx++)
         {
@@ -992,10 +1052,11 @@ public static class Scene3DStreamingSceneAssembler
             Matrix4x4 world = transform != null
                 ? Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(Scene3DSceneBuilder.ResolveWorldMatrix(transform, worldMatrixCache, visitingScratch))
                 : Matrix4x4.Identity;
-            string path = transform != null ? Scene3DSceneBuilder.ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject");
+            string path = stringPool.Intern(transform != null ? Scene3DSceneBuilder.ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject"));
             bool effectiveActive = transform != null ? Scene3DSceneBuilder.ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
-            string sourceFile = go.assetsFile?.fileName ?? string.Empty;
+            string sourceFile = stringPool.Intern(go.assetsFile?.fileName);
+            string internedGoName = stringPool.Intern(go.m_Name);
             if (terrain != null && !terrain.m_TerrainData.IsNull)
                 terrains.Add(Scene3DTerrainPlacement.Read(terrain, go, path, effectiveActive, world, mainAssetsManager));
 
@@ -1113,10 +1174,10 @@ public static class Scene3DStreamingSceneAssembler
                 }
                 else
                 {
-                    var meshRef = ResolveRendererMeshRef(go, renderer, mainAssetsManager);
+                    var meshRef = ResolveRendererMeshRefCached(go, renderer, ResolvePPtrCached);
                     if (meshRef.IsValid)
                     {
-                        var matRefs = ResolveRendererMaterialRefs(renderer, mainAssetsManager);
+                        var matRefs = ResolveRendererMaterialRefsCached(renderer, ResolvePPtrCached, singleMaterialArrayCache);
                         bool isStaticBatched = false;
                         int firstSub = 0;
                         int subCount = 0;
@@ -1135,7 +1196,7 @@ public static class Scene3DStreamingSceneAssembler
 
                         pendingRenderers.Add(new PendingRendererRecord
                         {
-                            Name = go.m_Name ?? string.Empty,
+                            Name = internedGoName,
                             HierarchyPath = path,
                             Layer = layer,
                             EffectiveActive = effectiveActive,
@@ -1174,12 +1235,12 @@ public static class Scene3DStreamingSceneAssembler
                             && props.Kind == ColliderKind.Mesh
                             && props.MeshPathId != 0)
                         {
-                            var colMeshRef = ResolvePPtrRef(comp.assetsFile, props.MeshFileId, props.MeshPathId, mainAssetsManager, ClassIDType.Mesh);
+                            var colMeshRef = ResolvePPtrCached(comp.assetsFile, props.MeshFileId, props.MeshPathId, ClassIDType.Mesh);
                             if (colMeshRef.IsValid)
                             {
                                 pendingMeshColliders.Add(new PendingMeshColliderRecord
                                 {
-                                    Name = go.m_Name ?? string.Empty,
+                                    Name = internedGoName,
                                     HierarchyPath = path,
                                     Layer = layer,
                                     EffectiveActive = effectiveActive,
@@ -2610,6 +2671,7 @@ public static class Scene3DStreamingSceneAssembler
         Dictionary<AssetRefKey, Scene3DResolvedSurface> resolvedSurfaces,
         Dictionary<AssetRefKey, MeshMetaRecord> meshMetaByKey,
         Dictionary<AssetRefKey, ColliderMeshGeometry> meshColliderGeomByKey,
+        Scene3DStringPool stringPool,
         int skippedLodCount,
         int skippedAuxCount,
         int unassignedMeshRenderers,
@@ -2658,9 +2720,9 @@ public static class Scene3DStreamingSceneAssembler
             PreserveAlpha: false,
             MaterialName: string.Empty,
             ShadingMode: Scene3DShadingMode.BasicFallback);
-        var unresolvedFallbackMetaCache = new Dictionary<AssetRefKey, (string MaterialName, string SourceFileName)>(AssetRefKeyComparer.Instance);
+        var unresolvedFallbackMetaCache = new Dictionary<AssetRefKey, (string MaterialName, string SourceFileName, string MaterialAssetId)>(AssetRefKeyComparer.Instance);
 
-        (string MaterialName, string SourceFileName) ResolveUnresolvedMaterialMetadata(AssetRefKey matRef)
+        (string MaterialName, string SourceFileName, string MaterialAssetId) ResolveUnresolvedMaterialMetadata(AssetRefKey matRef)
         {
             if (unresolvedFallbackMetaCache.TryGetValue(matRef, out var cached))
             {
@@ -2668,14 +2730,16 @@ public static class Scene3DStreamingSceneAssembler
             }
 
             string normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(matRef.FileName);
-            string effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : matRef.FileName;
+            string effectiveFileName = stringPool.Intern(!string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : matRef.FileName);
             string indexedMaterialName = string.Empty;
+            string materialAssetId = string.Empty;
 
             if (matRef.OriginalPath != null)
             {
                 string id = AssetHandle.BuildUniqueID(effectiveFileName, matRef.OriginalPath, matRef.PathId);
+                materialAssetId = stringPool.Intern(id);
                 if (mainAssetsManager.ProjectIndex.GetHandle(id) is { Type: ClassIDType.Material } material)
-                    indexedMaterialName = material.Name;
+                    indexedMaterialName = stringPool.Intern(material.Name);
             }
             else if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
                 effectiveFileName,
@@ -2687,21 +2751,38 @@ public static class Scene3DStreamingSceneAssembler
             {
                 if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
                 {
-                    effectiveFileName = indexedOrigin.SerializedFileName;
+                    effectiveFileName = stringPool.Intern(indexedOrigin.SerializedFileName);
                 }
                 if (indexedType == ClassIDType.Material || indexedType == ClassIDType.UnknownType)
                 {
                     var handleName = mainAssetsManager.ProjectIndex?.GetHandle(indexedUid)?.Name;
                     if (!string.IsNullOrWhiteSpace(handleName))
                     {
-                        indexedMaterialName = handleName.Trim();
+                        indexedMaterialName = stringPool.Intern(handleName.Trim());
                     }
                 }
             }
 
-            var meta = (indexedMaterialName, effectiveFileName);
+            var meta = (indexedMaterialName, effectiveFileName, materialAssetId);
             unresolvedFallbackMetaCache[matRef] = meta;
             return meta;
+        }
+
+        // Pre-intern repeated strings on resolved surfaces once (O(uniqueMaterials) instead of O(items)).
+        var internedSurfaceStrings = new Dictionary<Scene3DResolvedSurface, (string MatName, string ShaderName, string MatSourceFile, string MatAssetId)>(
+            resolvedSurfaces.Count + 1, ReferenceEqualityComparer.Instance);
+        (string MatName, string ShaderName, string MatSourceFile, string MatAssetId) GetInternedSurfaceStrings(Scene3DResolvedSurface s)
+        {
+            if (!internedSurfaceStrings.TryGetValue(s, out var entry))
+            {
+                entry = (
+                    stringPool.Intern(s.MaterialName),
+                    stringPool.Intern(s.ShaderName),
+                    stringPool.Intern(s.MaterialSourceFileName),
+                    stringPool.Intern(s.MaterialAssetId));
+                internedSurfaceStrings[s] = entry;
+            }
+            return entry;
         }
 
         for (int i = 0; i < pendingRenderers.Count; i++)
@@ -2818,10 +2899,10 @@ public static class Scene3DStreamingSceneAssembler
                     uniqueMeshes.Add(new Scene3DUniqueMesh
                     {
                         MeshIndex = uniqueIdx,
-                        Name = string.IsNullOrWhiteSpace(meta.Name) ? $"Mesh_{uniqueIdx}" : meta.Name,
+                        Name = stringPool.Intern(string.IsNullOrWhiteSpace(meta.Name) ? $"Mesh_{uniqueIdx}" : meta.Name),
                         SourceMesh = null,
-                        MeshSourceFileName = rec.MeshRef.FileName,
-                        MeshOriginalPath = rec.MeshRef.OriginalPath,
+                        MeshSourceFileName = stringPool.Intern(rec.MeshRef.FileName),
+                        MeshOriginalPath = stringPool.InternNullable(rec.MeshRef.OriginalPath),
                         MeshPathId = rec.MeshRef.PathId,
                         FirstSubMesh = uniqueFirstSub,
                         SubMeshCount = uniqueSubCount,
@@ -2864,8 +2945,10 @@ public static class Scene3DStreamingSceneAssembler
                     }
                 }
 
-                string effectiveMaterialName = surface.MaterialName ?? string.Empty;
-                string effectiveMaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty;
+                var surfStrings = GetInternedSurfaceStrings(surface);
+                string effectiveMaterialName = surfStrings.MatName;
+                string effectiveMaterialSourceFileName = surfStrings.MatSourceFile;
+                string effectiveMaterialAssetId = surfStrings.MatAssetId;
                 long effectiveMaterialPathId = surface.MaterialPathId;
                 if (unresolvedMatRef.IsValid)
                 {
@@ -2875,6 +2958,10 @@ public static class Scene3DStreamingSceneAssembler
                         effectiveMaterialName = fallbackMeta.MaterialName;
                     }
                     effectiveMaterialSourceFileName = fallbackMeta.SourceFileName;
+                    if (unresolvedMatRef.OriginalPath != null)
+                    {
+                        effectiveMaterialAssetId = fallbackMeta.MaterialAssetId;
+                    }
                     effectiveMaterialPathId = unresolvedMatRef.PathId;
                 }
 
@@ -2909,7 +2996,7 @@ public static class Scene3DStreamingSceneAssembler
                     MaskTextureIndex = maskTexIdx,
                     MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                     EmissionTextureIndex = emissionTexIdx,
-                    Name = string.IsNullOrWhiteSpace(rec.Name) ? meta.Name : rec.Name,
+                    Name = string.IsNullOrWhiteSpace(rec.Name) ? stringPool.Intern(meta.Name) : rec.Name,
                     HierarchyPath = rec.HierarchyPath,
                     Layer = rec.Layer,
                     LayerName = layerName,
@@ -2926,11 +3013,9 @@ public static class Scene3DStreamingSceneAssembler
                     ShadingMode = shadingMode,
                     EmissionColor = surface.EmissionColor,
                     MaterialName = effectiveMaterialName,
-                    ShaderName = surface.ShaderName ?? string.Empty,
+                    ShaderName = surfStrings.ShaderName,
                     MaterialSourceFileName = effectiveMaterialSourceFileName,
-                    MaterialAssetId = unresolvedMatRef.OriginalPath != null
-                        ? AssetHandle.BuildUniqueID(unresolvedMatRef.FileName, unresolvedMatRef.OriginalPath, unresolvedMatRef.PathId)
-                        : surface.MaterialAssetId,
+                    MaterialAssetId = effectiveMaterialAssetId,
                     MaterialPathId = effectiveMaterialPathId,
                     MeshSourceFileName = uMesh.MeshSourceFileName,
                     MeshPathId = uMesh.MeshPathId,
@@ -3118,16 +3203,19 @@ public static class Scene3DStreamingSceneAssembler
         };
     }
 
-    private static AssetRefKey ResolveRendererMeshRef(GameObject go, Renderer renderer, AssetsManager mainAssetsManager)
+    private static AssetRefKey ResolveRendererMeshRefCached(
+        GameObject go,
+        Renderer renderer,
+        Func<SerializedFile?, int, long, ClassIDType, AssetRefKey> resolvePPtr)
     {
         if (renderer is SkinnedMeshRenderer smr && smr.m_Mesh != null && !smr.m_Mesh.IsNull)
         {
-            return ResolvePPtrRef(smr.assetsFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, mainAssetsManager, ClassIDType.Mesh);
+            return resolvePPtr(smr.assetsFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, ClassIDType.Mesh);
         }
 
         if (go.m_MeshFilter != null && go.m_MeshFilter.m_Mesh != null && !go.m_MeshFilter.m_Mesh.IsNull)
         {
-            return ResolvePPtrRef(go.m_MeshFilter.assetsFile, go.m_MeshFilter.m_Mesh.m_FileID, go.m_MeshFilter.m_Mesh.m_PathID, mainAssetsManager, ClassIDType.Mesh);
+            return resolvePPtr(go.m_MeshFilter.assetsFile, go.m_MeshFilter.m_Mesh.m_FileID, go.m_MeshFilter.m_Mesh.m_PathID, ClassIDType.Mesh);
         }
 
         if (go.m_Components != null)
@@ -3136,7 +3224,7 @@ public static class Scene3DStreamingSceneAssembler
             {
                 if (go.m_Components[c].TryGet(out var comp) && comp is MeshFilter mf && mf.m_Mesh != null && !mf.m_Mesh.IsNull)
                 {
-                    return ResolvePPtrRef(mf.assetsFile, mf.m_Mesh.m_FileID, mf.m_Mesh.m_PathID, mainAssetsManager, ClassIDType.Mesh);
+                    return resolvePPtr(mf.assetsFile, mf.m_Mesh.m_FileID, mf.m_Mesh.m_PathID, ClassIDType.Mesh);
                 }
             }
         }
@@ -3144,12 +3232,37 @@ public static class Scene3DStreamingSceneAssembler
         return default;
     }
 
-    private static AssetRefKey[] ResolveRendererMaterialRefs(Renderer renderer, AssetsManager mainAssetsManager)
+    private static AssetRefKey[] ResolveRendererMaterialRefsCached(
+        Renderer renderer,
+        Func<SerializedFile?, int, long, ClassIDType, AssetRefKey> resolvePPtr,
+        Dictionary<AssetRefKey, AssetRefKey[]> singleMaterialArrayCache)
     {
         var mats = renderer.m_Materials;
         if (mats == null || mats.Length == 0)
         {
             return Array.Empty<AssetRefKey>();
+        }
+
+        if (mats.Length == 1)
+        {
+            var ptr = mats[0];
+            if (ptr == null || ptr.IsNull)
+            {
+                return Array.Empty<AssetRefKey>();
+            }
+
+            var resolved = resolvePPtr(renderer.assetsFile, ptr.m_FileID, ptr.m_PathID, ClassIDType.Material);
+            if (!resolved.IsValid)
+            {
+                return Array.Empty<AssetRefKey>();
+            }
+
+            if (!singleMaterialArrayCache.TryGetValue(resolved, out var singleArray))
+            {
+                singleArray = new[] { resolved };
+                singleMaterialArrayCache[resolved] = singleArray;
+            }
+            return singleArray;
         }
 
         var result = new AssetRefKey[mats.Length];
@@ -3158,7 +3271,7 @@ public static class Scene3DStreamingSceneAssembler
             var ptr = mats[i];
             if (ptr != null && !ptr.IsNull)
             {
-                result[i] = ResolvePPtrRef(renderer.assetsFile, ptr.m_FileID, ptr.m_PathID, mainAssetsManager, ClassIDType.Material);
+                result[i] = resolvePPtr(renderer.assetsFile, ptr.m_FileID, ptr.m_PathID, ClassIDType.Material);
             }
         }
         return result;

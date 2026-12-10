@@ -10,7 +10,7 @@ using OpenTK.Graphics.OpenGL;
 
 namespace AssetStudio.Avalonia
 {
-    public sealed record Scene3DShaderViewItem(
+    public readonly record struct Scene3DShaderViewItem(
         Scene3DRenderItem Item,
         System.Numerics.Matrix4x4 WorldRightHanded,
         float ViewDepth,
@@ -49,6 +49,58 @@ namespace AssetStudio.Avalonia
 
         private int _lastRequestedSceneShaderWidth;
         private int _lastRequestedSceneShaderHeight;
+        private Scene3DPreviewSnapshot? _shaderViewPooledSnapshot;
+        private readonly List<Scene3DShaderViewItem>?[] _shaderViewItemsRing = new List<Scene3DShaderViewItem>?[4];
+        private int _shaderViewRingCursor;
+        private Scene3DEffectiveLighting? _lastShaderViewBaseLighting;
+        private Scene3DCameraInfo? _lastShaderViewLightingCamera;
+        private Scene3DEffectiveLighting? _lastShaderViewCombinedLighting;
+
+        private void ClearSceneShaderViewCaches()
+        {
+            _shaderViewPooledSnapshot = null;
+            Array.Clear(_shaderViewItemsRing);
+            _shaderViewRingCursor = 0;
+            _lastShaderViewBaseLighting = null;
+            _lastShaderViewLightingCamera = null;
+            _lastShaderViewCombinedLighting = null;
+        }
+
+        private List<Scene3DShaderViewItem> AcquireSceneShaderViewItemBuffer(Scene3DPreviewSnapshot snapshot, int initialCapacityHint)
+        {
+            // The first capture for a new snapshot is retained by background preparation & environment loading tasks,
+            // so hand out a dedicated non-pooled list on snapshot switch and reuse ring slots on steady-state frames.
+            if (!ReferenceEquals(_shaderViewPooledSnapshot, snapshot))
+            {
+                _shaderViewPooledSnapshot = snapshot;
+                Array.Clear(_shaderViewItemsRing);
+                _shaderViewRingCursor = 0;
+                return new List<Scene3DShaderViewItem>(initialCapacityHint);
+            }
+
+            int slotIndex = _shaderViewRingCursor;
+            _shaderViewRingCursor = (slotIndex + 1) & (_shaderViewItemsRing.Length - 1);
+            var list = _shaderViewItemsRing[slotIndex];
+            if (list == null)
+            {
+                list = new List<Scene3DShaderViewItem>(initialCapacityHint);
+                _shaderViewItemsRing[slotIndex] = list;
+            }
+            else
+            {
+                if (list.Capacity > 16384 && initialCapacityHint <= 4096)
+                {
+                    list = new List<Scene3DShaderViewItem>(initialCapacityHint);
+                    _shaderViewItemsRing[slotIndex] = list;
+                }
+                else
+                {
+                    list.Clear();
+                }
+            }
+
+            return list;
+        }
 
         private const string vsSceneShaderComposite = @"
 out vec2 vUv;
@@ -822,11 +874,28 @@ void main()
             var projection = camera.Projection;
             var eye = camera.Eye;
             var viewProj = camera.ViewProj;
-            var frustum = ViewFrustum.FromViewProjection(viewProj);
             var filters = vm.CreateFilterOptions();
             bool useSceneLights = ResolveCurrentScene3DUseSceneLights(vm);
-            var effectiveLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights, snapshot.Environment, eye)
-                with { Camera = vm.SelectedCamera.FromCurrentScene ? vm.SelectedCamera.Camera : null };
+            var baseLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshot.SceneLights, useSceneLights, snapshot.Environment, eye);
+            var selectedCamera = vm.SelectedCamera.FromCurrentScene ? vm.SelectedCamera.Camera : null;
+            Scene3DEffectiveLighting effectiveLighting;
+            if (selectedCamera == null && baseLighting.Camera == null)
+            {
+                effectiveLighting = baseLighting;
+            }
+            else if (ReferenceEquals(baseLighting, _lastShaderViewBaseLighting)
+                && ReferenceEquals(selectedCamera, _lastShaderViewLightingCamera)
+                && _lastShaderViewCombinedLighting != null)
+            {
+                effectiveLighting = _lastShaderViewCombinedLighting;
+            }
+            else
+            {
+                effectiveLighting = baseLighting with { Camera = selectedCamera };
+                _lastShaderViewBaseLighting = baseLighting;
+                _lastShaderViewLightingCamera = selectedCamera;
+                _lastShaderViewCombinedLighting = effectiveLighting;
+            }
             vm.UpdateLightingSummary(effectiveLighting.SummaryText);
 
             // Reuse the lock-free occlusion snapshot published by the GL pass; never lock or rasterize on the UI thread.
@@ -842,97 +911,444 @@ void main()
                     (float)Math.Max(1.0, Bounds.Height),
                     Volatile.Read(ref sceneOccluderMeshVersion));
 
-            var visible = new List<Scene3DShaderViewItem>(Math.Min(snapshot.Items.Count, 1024));
+            var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            bool includeInactive = filters.ShowInactiveObjects;
+            int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
+            bool enableFrustum = filters.EnableFrustumCulling;
+            bool enableShadows = vm.EnableShadows;
+            bool hasLiveEditFilters = liveMaterial != null || sessionMaterialKeys != null || sessionTextureIndices != null;
+            bool hasAnimatedMeshes = animatedMeshes.Count > 0;
+            bool hasOverrides = overrides.Length > 0;
+
+            ViewFrustum frustum = enableFrustum ? ViewFrustum.FromViewProjection(viewProj) : default;
+            if (enableFrustum && filters.ShowRenderers && scanCount > 0)
+            {
+                accelerator.EvaluateFrustumIntoCache(in viewProj, in frustum, includeInactive, sceneFrustumEvalCache);
+            }
+
+            if (hasOverrides)
+            {
+                accelerator.ResolveOverriddenSlots(overrides, sceneOverrideMatchesScratch, ref sceneOverrideBitsetScratch);
+            }
+            else
+            {
+                sceneOverrideMatchesScratch.Clear();
+            }
+
+            ulong visibleLayerMask = Scene3DCullingAccelerator.BuildVisibleLayerMask(filters.VisibleLayers, out bool hasOutOfRangeLayers);
+            var visible = AcquireSceneShaderViewItemBuffer(snapshot, Math.Min(Math.Max(scanCount, 64), 2048));
             HashSet<int>? liveEditedItems = null;
             const float ShadowOnlyMaxDistSq = 250f * 250f;
 
-            foreach (var item in snapshot.Items)
+            var snapshotItems = snapshot.Items;
+            var origIndexSpan = accelerator.OriginalItemIndices;
+            var logicalIndexSpan = accelerator.ItemLogicalIndices;
+            var flagsSpan = accelerator.PackedFlagsAndLayers;
+            var radiusSpan = accelerator.BoundingRadii;
+            var minXSpan = accelerator.MinX;
+            var minYSpan = accelerator.MinY;
+            var minZSpan = accelerator.MinZ;
+            var maxXSpan = accelerator.MaxX;
+            var maxYSpan = accelerator.MaxY;
+            var maxZSpan = accelerator.MaxZ;
+
+            float viewM13 = view.M13, viewM23 = view.M23, viewM33 = view.M33, viewM43 = view.M43;
+            float eyeX = eye.X, eyeY = eye.Y, eyeZ = eye.Z;
+
+            if (filters.ShowRenderers && scanCount > 0)
             {
-                if (item == null || item.IsCollider)
+                if (enableFrustum)
                 {
-                    continue;
-                }
+                    int passedLimit = includeInactive
+                        ? sceneFrustumEvalCache.TotalPassedCount
+                        : sceneFrustumEvalCache.ActivePassedCount;
+                    var passedSlots = sceneFrustumEvalCache.PassedSlots;
 
-                var transformOverride = overrides.Length > 0 ? FindTransformOverrideForItem(item, overrides) : null;
-                bool hasTransformOverride = transformOverride != null;
-                var world = item.WorldMatrix;
-                var min = item.WorldMin;
-                var max = item.WorldMax;
-                bool active = item.IsActive;
-                if (hasTransformOverride)
-                {
-                    ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out world, out min, out max, out active);
-                }
-
-                if (item.IsShadowsOnly)
-                {
-                    bool passesShadow = hasTransformOverride
-                        ? PassesShadowCasterFilterWithOverride(item, filters, active)
-                        : Scene3DSceneBuilder.PassesShadowCasterFilter(item, filters);
-                    if (!passesShadow)
+                    for (int pi = 0; pi < passedLimit; pi++)
                     {
-                        continue;
-                    }
-
-                    var shadowCenterWorld = (min + max) * 0.5f;
-                    if (filters.EnableFrustumCulling
-                        && !frustum.IntersectsAabb(min, max)
-                        && System.Numerics.Vector3.DistanceSquared(shadowCenterWorld, eye) > ShadowOnlyMaxDistSq)
-                    {
-                        continue;
-                    }
-
-                    var shadowViewCenter = System.Numerics.Vector3.Transform(shadowCenterWorld, view);
-                    float shadowDepth = -shadowViewCenter.Z >= 0f
-                        ? -shadowViewCenter.Z
-                        : (1_000_000f + System.Numerics.Vector3.Distance(shadowCenterWorld, eye));
-                    visible.Add(new Scene3DShaderViewItem(item, world, shadowDepth, min, max));
-                    continue;
-                }
-
-                bool passes = hasTransformOverride
-                    ? PassesFilterWithOverride(item, filters, active)
-                    : Scene3DSceneBuilder.PassesFilter(item, filters);
-                if (!passes)
-                {
-                    continue;
-                }
-
-                bool hasAnimatedMesh = animatedMeshes.ContainsKey(item.Index);
-                bool outsideFrustum = filters.EnableFrustumCulling && !frustum.IntersectsAabb(min, max);
-                bool occluded = usePublishedOcclusion && !hasTransformOverride && occlusionSnapshot!.IsOccluded(item.Index);
-                bool followsCamera = snapshot.Environment?.HeightFog is { CameraRelativeBasis: not null } fog && fog.Owns(item);
-                if (!hasAnimatedMesh && !followsCamera && (outsideFrustum || occluded))
-                {
-                    // Preserve off-screen and occluded opaque shadow casters within shadow distance so objects
-                    // behind, beside, or occluded from the camera continue casting shadows into the visible viewport
-                    // without entering the color pass. Give them positive far depth (1_000_000f + dist) so they
-                    // NEVER sort ahead of visible on-screen objects in shader/mesh prep waves.
-                    if (vm.EnableShadows
-                        && item.CastShadows != Renderer.ShadowCastingModeOff
-                        && item.AlphaMode != 2)
-                    {
-                        var offCenterWorld = (min + max) * 0.5f;
-                        float boundsRadius = System.Numerics.Vector3.Distance(min, max) * 0.5f;
-                        float maxCasterDist = 180f + boundsRadius;
-                        float distSq = System.Numerics.Vector3.DistanceSquared(offCenterWorld, eye);
-                        if (distSq <= maxCasterDist * maxCasterDist)
+                        int slot = passedSlots[pi];
+                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
                         {
-                            float shadowSortDepth = 1_000_000f + MathF.Sqrt(distSq);
-                            visible.Add(new Scene3DShaderViewItem(item, world, shadowSortDepth, min, max, IsShadowOnlyCapture: true));
+                            continue;
+                        }
+
+                        uint flags = flagsSpan[slot];
+                        if ((flags & Scene3DCullingAccelerator.FlagIsCollider) != 0)
+                        {
+                            continue;
+                        }
+
+                        if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                        {
+                            continue;
+                        }
+
+                        if ((flags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0)
+                        {
+                            if ((flags & Scene3DCullingAccelerator.FlagCastShadows) == 0)
+                            {
+                                continue;
+                            }
+
+                            var item = snapshotItems[origIndexSpan[slot]];
+                            float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                            float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                            float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                            float negViewZ = -(cx * viewM13 + cy * viewM23 + cz * viewM33 + viewM43);
+                            float shadowDepth;
+                            if (negViewZ >= 0f)
+                            {
+                                shadowDepth = negViewZ;
+                            }
+                            else
+                            {
+                                float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
+                                shadowDepth = 1_000_000f + MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+                            }
+
+                            visible.Add(new Scene3DShaderViewItem(item, item.WorldMatrix, shadowDepth, item.WorldMin, item.WorldMax));
+                            continue;
+                        }
+
+                        int logicalIdx = logicalIndexSpan[slot];
+                        bool occluded = usePublishedOcclusion && occlusionSnapshot!.IsOccluded(logicalIdx);
+                        if (occluded
+                            && (flags & Scene3DCullingAccelerator.FlagFollowsCamera) == 0
+                            && !(hasAnimatedMeshes && animatedMeshes.ContainsKey(logicalIdx)))
+                        {
+                            if (enableShadows
+                                && (flags & Scene3DCullingAccelerator.FlagCastShadows) != 0
+                                && (flags & Scene3DCullingAccelerator.FlagIsAlphaBlend) == 0)
+                            {
+                                float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                                float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                                float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                                float maxCasterDist = 180f + radiusSpan[slot];
+                                float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
+                                float distSq = dx * dx + dy * dy + dz * dz;
+                                if (distSq <= maxCasterDist * maxCasterDist)
+                                {
+                                    var item = snapshotItems[origIndexSpan[slot]];
+                                    visible.Add(new Scene3DShaderViewItem(item, item.WorldMatrix, 1_000_000f + MathF.Sqrt(distSq), item.WorldMin, item.WorldMax, IsShadowOnlyCapture: true));
+                                }
+                            }
+                            continue;
+                        }
+
+                        var visibleItem = snapshotItems[origIndexSpan[slot]];
+                        if (hasLiveEditFilters && IsItemLiveEditedForShaderView(visibleItem, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                        {
+                            liveEditedItems ??= new HashSet<int>();
+                            liveEditedItems.Add(visibleItem.Index);
+                        }
+
+                        float vcx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                        float vcy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                        float vcz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                        float viewDepth = -(vcx * viewM13 + vcy * viewM23 + vcz * viewM33 + viewM43);
+                        visible.Add(new Scene3DShaderViewItem(visibleItem, visibleItem.WorldMatrix, viewDepth, visibleItem.WorldMin, visibleItem.WorldMax));
+                    }
+
+                    // Camera-following height-fog items outside the frustum remain visible.
+                    var followsCameraSlots = accelerator.FollowsCameraSlots;
+                    for (int fi = 0; fi < followsCameraSlots.Length; fi++)
+                    {
+                        int slot = followsCameraSlots[fi];
+                        if (slot >= scanCount || sceneFrustumEvalCache.IsSlotInsideFrustum(slot))
+                        {
+                            continue;
+                        }
+                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                        {
+                            continue;
+                        }
+
+                        uint flags = flagsSpan[slot];
+                        if ((flags & (Scene3DCullingAccelerator.FlagIsCollider | Scene3DCullingAccelerator.FlagIsShadowsOnly)) != 0)
+                        {
+                            continue;
+                        }
+                        if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                        {
+                            continue;
+                        }
+
+                        var fogItem = snapshotItems[origIndexSpan[slot]];
+                        if (hasLiveEditFilters && IsItemLiveEditedForShaderView(fogItem, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                        {
+                            liveEditedItems ??= new HashSet<int>();
+                            liveEditedItems.Add(fogItem.Index);
+                        }
+
+                        float fcx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                        float fcy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                        float fcz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                        float viewDepth = -(fcx * viewM13 + fcy * viewM23 + fcz * viewM33 + viewM43);
+                        visible.Add(new Scene3DShaderViewItem(fogItem, fogItem.WorldMatrix, viewDepth, fogItem.WorldMin, fogItem.WorldMax));
+                    }
+
+                    // Animated meshes outside the static bind-pose frustum remain visible.
+                    if (hasAnimatedMeshes)
+                    {
+                        foreach (int animLogicalIdx in animatedMeshes.Keys)
+                        {
+                            if (!accelerator.TryGetSlotByLogicalItemIndex(animLogicalIdx, out int slot)
+                                || slot >= scanCount
+                                || sceneFrustumEvalCache.IsSlotInsideFrustum(slot))
+                            {
+                                continue;
+                            }
+                            if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                            {
+                                continue;
+                            }
+
+                            uint flags = flagsSpan[slot];
+                            if ((flags & (Scene3DCullingAccelerator.FlagIsCollider | Scene3DCullingAccelerator.FlagIsShadowsOnly | Scene3DCullingAccelerator.FlagFollowsCamera)) != 0)
+                            {
+                                continue;
+                            }
+                            if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                            {
+                                continue;
+                            }
+
+                            var animItem = snapshotItems[origIndexSpan[slot]];
+                            if (hasLiveEditFilters && IsItemLiveEditedForShaderView(animItem, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                            {
+                                liveEditedItems ??= new HashSet<int>();
+                                liveEditedItems.Add(animItem.Index);
+                            }
+
+                            float acx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                            float acy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                            float acz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                            float viewDepth = -(acx * viewM13 + acy * viewM23 + acz * viewM33 + viewM43);
+                            visible.Add(new Scene3DShaderViewItem(animItem, animItem.WorldMatrix, viewDepth, animItem.WorldMin, animItem.WorldMax));
                         }
                     }
-                    continue;
-                }
 
-                if (IsItemLiveEditedForShaderView(item, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                    // Off-screen shadow casters (ShadowsOnly proxies + opaque casters within 180m + radius).
+                    int failedShadowLimit = includeInactive
+                        ? sceneFrustumEvalCache.TotalFailedShadowCount
+                        : sceneFrustumEvalCache.ActiveFailedShadowCount;
+                    var failedShadowSlots = sceneFrustumEvalCache.FailedShadowEligibleSlots;
+
+                    for (int fi = 0; fi < failedShadowLimit; fi++)
+                    {
+                        int slot = failedShadowSlots[fi];
+                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                        {
+                            continue;
+                        }
+
+                        uint flags = flagsSpan[slot];
+                        if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                        {
+                            continue;
+                        }
+
+                        if ((flags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0)
+                        {
+                            float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                            float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                            float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                            float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
+                            float distSq = dx * dx + dy * dy + dz * dz;
+                            if (distSq > ShadowOnlyMaxDistSq)
+                            {
+                                continue;
+                            }
+
+                            var item = snapshotItems[origIndexSpan[slot]];
+                            float negViewZ = -(cx * viewM13 + cy * viewM23 + cz * viewM33 + viewM43);
+                            float shadowDepth = negViewZ >= 0f ? negViewZ : (1_000_000f + MathF.Sqrt(distSq));
+                            visible.Add(new Scene3DShaderViewItem(item, item.WorldMatrix, shadowDepth, item.WorldMin, item.WorldMax));
+                        }
+                        else if (enableShadows)
+                        {
+                            if ((flags & Scene3DCullingAccelerator.FlagFollowsCamera) != 0
+                                || (hasAnimatedMeshes && animatedMeshes.ContainsKey(logicalIndexSpan[slot])))
+                            {
+                                continue;
+                            }
+
+                            float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                            float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                            float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                            float maxCasterDist = 180f + radiusSpan[slot];
+                            float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
+                            float distSq = dx * dx + dy * dy + dz * dz;
+                            if (distSq <= maxCasterDist * maxCasterDist)
+                            {
+                                var item = snapshotItems[origIndexSpan[slot]];
+                                visible.Add(new Scene3DShaderViewItem(item, item.WorldMatrix, 1_000_000f + MathF.Sqrt(distSq), item.WorldMin, item.WorldMax, IsShadowOnlyCapture: true));
+                            }
+                        }
+                    }
+                }
+                else
                 {
-                    liveEditedItems ??= new HashSet<int>();
-                    liveEditedItems.Add(item.Index);
+                    for (int slot = 0; slot < scanCount; slot++)
+                    {
+                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                        {
+                            continue;
+                        }
+
+                        uint flags = flagsSpan[slot];
+                        if ((flags & Scene3DCullingAccelerator.FlagIsCollider) != 0)
+                        {
+                            continue;
+                        }
+
+                        if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                        {
+                            continue;
+                        }
+
+                        if ((flags & Scene3DCullingAccelerator.FlagIsShadowsOnly) != 0)
+                        {
+                            if ((flags & Scene3DCullingAccelerator.FlagCastShadows) == 0)
+                            {
+                                continue;
+                            }
+
+                            var item = snapshotItems[origIndexSpan[slot]];
+                            float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                            float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                            float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                            float negViewZ = -(cx * viewM13 + cy * viewM23 + cz * viewM33 + viewM43);
+                            float shadowDepth;
+                            if (negViewZ >= 0f)
+                            {
+                                shadowDepth = negViewZ;
+                            }
+                            else
+                            {
+                                float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
+                                shadowDepth = 1_000_000f + MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+                            }
+
+                            visible.Add(new Scene3DShaderViewItem(item, item.WorldMatrix, shadowDepth, item.WorldMin, item.WorldMax));
+                            continue;
+                        }
+
+                        int logicalIdx = logicalIndexSpan[slot];
+                        bool occluded = usePublishedOcclusion && occlusionSnapshot!.IsOccluded(logicalIdx);
+                        if (occluded
+                            && (flags & Scene3DCullingAccelerator.FlagFollowsCamera) == 0
+                            && !(hasAnimatedMeshes && animatedMeshes.ContainsKey(logicalIdx)))
+                        {
+                            if (enableShadows
+                                && (flags & Scene3DCullingAccelerator.FlagCastShadows) != 0
+                                && (flags & Scene3DCullingAccelerator.FlagIsAlphaBlend) == 0)
+                            {
+                                float cx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                                float cy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                                float cz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                                float maxCasterDist = 180f + radiusSpan[slot];
+                                float dx = cx - eyeX, dy = cy - eyeY, dz = cz - eyeZ;
+                                float distSq = dx * dx + dy * dy + dz * dz;
+                                if (distSq <= maxCasterDist * maxCasterDist)
+                                {
+                                    var item = snapshotItems[origIndexSpan[slot]];
+                                    visible.Add(new Scene3DShaderViewItem(item, item.WorldMatrix, 1_000_000f + MathF.Sqrt(distSq), item.WorldMin, item.WorldMax, IsShadowOnlyCapture: true));
+                                }
+                            }
+                            continue;
+                        }
+
+                        var visibleItem = snapshotItems[origIndexSpan[slot]];
+                        if (hasLiveEditFilters && IsItemLiveEditedForShaderView(visibleItem, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                        {
+                            liveEditedItems ??= new HashSet<int>();
+                            liveEditedItems.Add(visibleItem.Index);
+                        }
+
+                        float vcx = (minXSpan[slot] + maxXSpan[slot]) * 0.5f;
+                        float vcy = (minYSpan[slot] + maxYSpan[slot]) * 0.5f;
+                        float vcz = (minZSpan[slot] + maxZSpan[slot]) * 0.5f;
+                        float viewDepth = -(vcx * viewM13 + vcy * viewM23 + vcz * viewM33 + viewM43);
+                        visible.Add(new Scene3DShaderViewItem(visibleItem, visibleItem.WorldMatrix, viewDepth, visibleItem.WorldMin, visibleItem.WorldMax));
+                    }
+                }
+            }
+
+            if (sceneOverrideMatchesScratch.Count > 0)
+            {
+                var heightFog = snapshot.Environment?.HeightFog is { CameraRelativeBasis: not null } fog ? fog : null;
+                for (int mi = 0; mi < sceneOverrideMatchesScratch.Count; mi++)
+                {
+                    var (slot, transformOverride) = sceneOverrideMatchesScratch[mi];
+                    var item = snapshotItems[origIndexSpan[slot]];
+                    if (item.IsCollider)
+                    {
+                        continue;
+                    }
+
+                    ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out var world, out var min, out var max, out bool active);
+                    if (item.IsShadowsOnly)
+                    {
+                        if (!PassesShadowCasterFilterWithOverride(item, filters, active))
+                        {
+                            continue;
+                        }
+
+                        var shadowCenterWorld = (min + max) * 0.5f;
+                        if (enableFrustum
+                            && !frustum.IntersectsAabb(min, max)
+                            && System.Numerics.Vector3.DistanceSquared(shadowCenterWorld, eye) > ShadowOnlyMaxDistSq)
+                        {
+                            continue;
+                        }
+
+                        var shadowViewCenter = System.Numerics.Vector3.Transform(shadowCenterWorld, view);
+                        float shadowDepth = -shadowViewCenter.Z >= 0f
+                            ? -shadowViewCenter.Z
+                            : (1_000_000f + System.Numerics.Vector3.Distance(shadowCenterWorld, eye));
+                        visible.Add(new Scene3DShaderViewItem(item, world, shadowDepth, min, max));
+                        continue;
+                    }
+
+                    if (!PassesFilterWithOverride(item, filters, active))
+                    {
+                        continue;
+                    }
+
+                    bool hasAnimatedMesh = hasAnimatedMeshes && animatedMeshes.ContainsKey(item.Index);
+                    bool outsideFrustum = enableFrustum && !frustum.IntersectsAabb(min, max);
+                    bool followsCamera = heightFog != null && heightFog.Owns(item);
+                    if (!hasAnimatedMesh && !followsCamera && outsideFrustum)
+                    {
+                        if (enableShadows
+                            && item.CastShadows != Renderer.ShadowCastingModeOff
+                            && item.AlphaMode != 2)
+                        {
+                            var offCenterWorld = (min + max) * 0.5f;
+                            float boundsRadius = System.Numerics.Vector3.Distance(min, max) * 0.5f;
+                            float maxCasterDist = 180f + boundsRadius;
+                            float distSq = System.Numerics.Vector3.DistanceSquared(offCenterWorld, eye);
+                            if (distSq <= maxCasterDist * maxCasterDist)
+                            {
+                                float shadowSortDepth = 1_000_000f + MathF.Sqrt(distSq);
+                                visible.Add(new Scene3DShaderViewItem(item, world, shadowSortDepth, min, max, IsShadowOnlyCapture: true));
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (hasLiveEditFilters && IsItemLiveEditedForShaderView(item, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
+                    {
+                        liveEditedItems ??= new HashSet<int>();
+                        liveEditedItems.Add(item.Index);
+                    }
+
+                    var center = System.Numerics.Vector3.Transform((min + max) * 0.5f, view);
+                    visible.Add(new Scene3DShaderViewItem(item, world, -center.Z, min, max));
                 }
 
-                var center = System.Numerics.Vector3.Transform((min + max) * 0.5f, view);
-                visible.Add(new Scene3DShaderViewItem(item, world, -center.Z, min, max));
+                Scene3DCullingAccelerator.ClearOverrideBitset(sceneOverrideMatchesScratch, sceneOverrideBitsetScratch);
             }
 
             Volatile.Write(ref lastCapturedScene3DShaderCamera, camera);

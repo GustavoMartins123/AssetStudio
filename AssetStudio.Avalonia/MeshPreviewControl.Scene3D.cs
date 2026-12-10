@@ -585,6 +585,9 @@ void main()
         private int sceneInstanceVboCapacityInstances;
         private float[] sceneInstanceScratch = Array.Empty<float>();
         private readonly List<Scene3DRenderItem> sceneFrustumVisibleScratch = new(1024);
+        private readonly Scene3DFrustumEvaluationCache sceneFrustumEvalCache = new();
+        private readonly List<(int Slot, Scene3DLiveTransformOverride Override)> sceneOverrideMatchesScratch = new(16);
+        private ulong[] sceneOverrideBitsetScratch = Array.Empty<ulong>();
         private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOpaqueCullableBuckets = new();
         private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOpaqueDoubleSidedBuckets = new();
         private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOverlayBuckets = new();
@@ -938,9 +941,8 @@ void main()
                 return true;
             }
 
-            return string.Equals(
-                GetFileNameCrossPlatform(item.SourceFileName),
-                GetFileNameCrossPlatform(transformOverride.SourceFileName),
+            return GetFileNameCrossPlatformSpan(item.SourceFileName).Equals(
+                GetFileNameCrossPlatformSpan(transformOverride.SourceFileName),
                 StringComparison.OrdinalIgnoreCase);
         }
 
@@ -1009,9 +1011,15 @@ void main()
 
         private static string GetFileNameCrossPlatform(string path)
         {
-            var trimmed = path.Trim();
-            int lastSlash = trimmed.LastIndexOfAny(new[] { '/', '\\' });
-            return lastSlash >= 0 ? trimmed.Substring(lastSlash + 1) : trimmed;
+            var span = GetFileNameCrossPlatformSpan(path);
+            return span.Length == path.Length ? path : span.ToString();
+        }
+
+        private static ReadOnlySpan<char> GetFileNameCrossPlatformSpan(string path)
+        {
+            var trimmed = path.AsSpan().Trim();
+            int lastSlash = trimmed.LastIndexOfAny('/', '\\');
+            return lastSlash >= 0 ? trimmed.Slice(lastSlash + 1) : trimmed;
         }
 
         internal void SuspendScene3DForHiddenTab()
@@ -2081,6 +2089,10 @@ void main()
             }
             sceneOccludedIndicesScratch.Clear();
             sceneFrustumVisibleScratch.Clear();
+            sceneFrustumEvalCache.ClearAndTrim();
+            sceneOverrideMatchesScratch.Clear();
+            sceneOverrideBitsetScratch = Array.Empty<ulong>();
+            ClearSceneShaderViewCaches();
             sceneOpaqueCullableBuckets.Clear();
             sceneOpaqueDoubleSidedBuckets.Clear();
             sceneOverlayBuckets.Clear();
@@ -2846,47 +2858,195 @@ void main()
             }
             var sessionSlots = sessionMaterialSlotsFrame;
 
-            for (int i = 0; i < items.Count; i++)
+            var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            bool includeInactive = filters == null || filters.ShowInactiveObjects;
+            int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
+            bool useFrustum = frustum.HasValue;
+            if (useFrustum)
             {
-                var item = items[i];
-                int meshIdx = item.MeshIndex;
-                if (waitingForShaderFrame && !item.IsCollider)
-                    continue;
-                bool hasGlMesh = gpuMeshes != null && (uint)meshIdx < (uint)meshCount && gpuMeshes[meshIdx] != null;
-                if (!hasGlMesh && !(unifiedPresented && !item.IsCollider))
-                {
-                    continue;
-                }
+                accelerator.EvaluateFrustumIntoCache(in sysViewProj, frustum!.Value, includeInactive, sceneFrustumEvalCache);
+            }
 
-                var transformOverride = transformOverrides.Length > 0 ? FindTransformOverrideForItem(item, transformOverrides) : null;
-                bool hasTransformOverride = transformOverride != null;
-                System.Numerics.Vector3 effectiveMin = item.WorldMin;
-                System.Numerics.Vector3 effectiveMax = item.WorldMax;
-                bool effectiveIsActive = item.IsActive;
-                if (hasTransformOverride)
-                {
-                    ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out _, out effectiveMin, out effectiveMax, out effectiveIsActive);
-                }
+            bool hasTransformOverrides = transformOverrides.Length > 0;
+            if (hasTransformOverrides)
+            {
+                accelerator.ResolveOverriddenSlots(transformOverrides, sceneOverrideMatchesScratch, ref sceneOverrideBitsetScratch);
+            }
+            else
+            {
+                sceneOverrideMatchesScratch.Clear();
+            }
 
-                if (filters != null)
+            bool hasOutOfRangeLayers = false;
+            ulong visibleLayerMask = filters != null
+                ? Scene3DCullingAccelerator.BuildVisibleLayerMask(filters.VisibleLayers, out hasOutOfRangeLayers)
+                : ulong.MaxValue;
+
+            var origIndexSpan = accelerator.OriginalItemIndices;
+            var meshIndexSpan = accelerator.MeshIndices;
+            var flagsSpan = accelerator.PackedFlagsAndLayers;
+
+            // Account for filtered inactive items in O(1)/O(UniqueMeshCount) without scanning [ActiveCount..TotalCount).
+            if (!includeInactive && filters != null && accelerator.InactiveCount > 0)
+            {
+                if (waitingForShaderFrame)
                 {
-                    bool passes = hasTransformOverride
-                        ? PassesFilterWithOverride(item, filters, effectiveIsActive)
-                        : Scene3DSceneBuilder.PassesFilter(item, filters);
-                    if (!passes)
+                    if (gpuMeshes != null && accelerator.InactiveColliderTotalCount > 0)
+                    {
+                        var colliderSlots = accelerator.ColliderSlots;
+                        for (int ci = 0; ci < colliderSlots.Length; ci++)
+                        {
+                            int cSlot = colliderSlots[ci];
+                            if (cSlot < accelerator.ActiveCount) continue;
+                            int cMeshIdx = meshIndexSpan[cSlot];
+                            if ((uint)cMeshIdx < (uint)meshCount && gpuMeshes[cMeshIdx] != null)
+                            {
+                                culledFilter++;
+                            }
+                        }
+                    }
+                }
+                else if (unifiedPresented)
+                {
+                    culledFilter += accelerator.InactiveRendererTotalCount;
+                    if (gpuMeshes != null && accelerator.InactiveColliderTotalCount > 0)
+                    {
+                        var colliderSlots = accelerator.ColliderSlots;
+                        for (int ci = 0; ci < colliderSlots.Length; ci++)
+                        {
+                            int cSlot = colliderSlots[ci];
+                            if (cSlot < accelerator.ActiveCount) continue;
+                            int cMeshIdx = meshIndexSpan[cSlot];
+                            if ((uint)cMeshIdx < (uint)meshCount && gpuMeshes[cMeshIdx] != null)
+                            {
+                                culledFilter++;
+                            }
+                        }
+                    }
+                }
+                else if (gpuMeshes != null && meshCount > 0)
+                {
+                    var inactiveByMesh = accelerator.InactiveCountByMesh;
+                    int meshLimit = Math.Min(inactiveByMesh.Length, meshCount);
+                    for (int m = 0; m < meshLimit; m++)
+                    {
+                        int c = inactiveByMesh[m];
+                        if (c > 0 && gpuMeshes[m] != null)
+                        {
+                            culledFilter += c;
+                        }
+                    }
+                }
+            }
+
+            if (waitingForShaderFrame)
+            {
+                // While waiting for the first shader frame, only colliders are eligible.
+                var colliderSlots = accelerator.ColliderSlots;
+                for (int ci = 0; ci < colliderSlots.Length; ci++)
+                {
+                    int slot = colliderSlots[ci];
+                    if (slot >= scanCount) continue;
+                    if (hasTransformOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                    {
+                        continue;
+                    }
+
+                    int meshIdx = meshIndexSpan[slot];
+                    if (gpuMeshes == null || (uint)meshIdx >= (uint)meshCount || gpuMeshes[meshIdx] == null)
+                    {
+                        continue;
+                    }
+
+                    if (filters != null && !accelerator.PassesStaticFilter(slot, filters, visibleLayerMask, hasOutOfRangeLayers))
                     {
                         culledFilter++;
                         continue;
                     }
-                }
 
-                if (frustum.HasValue && !frustum.Value.IntersectsAabb(effectiveMin, effectiveMax))
+                    if (useFrustum && !sceneFrustumEvalCache.IsSlotInsideFrustum(slot))
+                    {
+                        culledFrustum++;
+                        continue;
+                    }
+
+                    sceneFrustumVisibleScratch.Add(items[origIndexSpan[slot]]);
+                }
+            }
+            else
+            {
+                for (int slot = 0; slot < scanCount; slot++)
                 {
-                    culledFrustum++;
-                    continue;
+                    if (hasTransformOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                    {
+                        continue;
+                    }
+
+                    uint flags = flagsSpan[slot];
+                    bool isCollider = (flags & Scene3DCullingAccelerator.FlagIsCollider) != 0;
+                    int meshIdx = meshIndexSpan[slot];
+                    bool hasGlMesh = gpuMeshes != null && (uint)meshIdx < (uint)meshCount && gpuMeshes[meshIdx] != null;
+                    if (!hasGlMesh && !(unifiedPresented && !isCollider))
+                    {
+                        continue;
+                    }
+
+                    if (filters != null && !accelerator.PassesStaticFilter(slot, filters, visibleLayerMask, hasOutOfRangeLayers))
+                    {
+                        culledFilter++;
+                        continue;
+                    }
+
+                    if (useFrustum && !sceneFrustumEvalCache.IsSlotInsideFrustum(slot))
+                    {
+                        culledFrustum++;
+                        continue;
+                    }
+
+                    sceneFrustumVisibleScratch.Add(items[origIndexSpan[slot]]);
+                }
+            }
+
+            if (sceneOverrideMatchesScratch.Count > 0)
+            {
+                for (int m = 0; m < sceneOverrideMatchesScratch.Count; m++)
+                {
+                    var (slot, transformOverride) = sceneOverrideMatchesScratch[m];
+                    var item = items[origIndexSpan[slot]];
+                    if (waitingForShaderFrame && !item.IsCollider)
+                    {
+                        continue;
+                    }
+
+                    int meshIdx = item.MeshIndex;
+                    bool hasGlMesh = gpuMeshes != null && (uint)meshIdx < (uint)meshCount && gpuMeshes[meshIdx] != null;
+                    if (!hasGlMesh && !(unifiedPresented && !item.IsCollider))
+                    {
+                        continue;
+                    }
+
+                    if (!includeInactive && filters != null && slot >= accelerator.ActiveCount)
+                    {
+                        culledFilter--;
+                    }
+
+                    ComputeEffectiveWorldBounds(item, snapshot, transformOverride, out _, out var effectiveMin, out var effectiveMax, out bool effectiveIsActive);
+                    if (filters != null && !PassesFilterWithOverride(item, filters, effectiveIsActive))
+                    {
+                        culledFilter++;
+                        continue;
+                    }
+
+                    if (frustum.HasValue && !frustum.Value.IntersectsAabb(effectiveMin, effectiveMax))
+                    {
+                        culledFrustum++;
+                        continue;
+                    }
+
+                    sceneFrustumVisibleScratch.Add(item);
                 }
 
-                sceneFrustumVisibleScratch.Add(item);
+                Scene3DCullingAccelerator.ClearOverrideBitset(sceneOverrideMatchesScratch, sceneOverrideBitsetScratch);
             }
 
             bool runOcclusion = !isUnifiedSingle && vm!.EnableOcclusionCulling && sceneFrustumVisibleScratch.Count > 0;

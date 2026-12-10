@@ -27,6 +27,7 @@ internal sealed unsafe class GlDispatchTable
     internal const uint GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS = 0x90DA;
     internal const uint GL_SAMPLES = 0x80A9;
     internal const uint GL_NUM_SAMPLE_COUNTS = 0x9380;
+    internal const uint GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT = 0x8A34;
 
     // Pixel store
     internal const uint GL_UNPACK_ROW_LENGTH = 0x0CF2;
@@ -132,6 +133,9 @@ internal sealed unsafe class GlDispatchTable
     internal const uint GL_STATIC_DRAW = 0x88E4;
     internal const uint GL_DYNAMIC_DRAW = 0x88E8;
     internal const uint GL_DYNAMIC_COPY = 0x88EA;
+    internal const uint GL_MAP_WRITE_BIT = 0x0002;
+    internal const uint GL_MAP_INVALIDATE_BUFFER_BIT = 0x0008;
+    internal const uint GL_MAP_UNSYNCHRONIZED_BIT = 0x0020;
 
     // Textures & formats
     internal const uint GL_TEXTURE0 = 0x84C0;
@@ -292,6 +296,8 @@ internal sealed unsafe class GlDispatchTable
     internal readonly delegate* unmanaged<uint, uint, uint, void> BindBufferBase;
     internal readonly delegate* unmanaged<uint, uint, uint, nint, nint, void> BindBufferRange;
     internal readonly delegate* unmanaged<uint, uint, nint, nint, nint, void> CopyBufferSubData;
+    internal readonly delegate* unmanaged<uint, nint, nint, uint, void*> MapBufferRange;
+    internal readonly delegate* unmanaged<uint, byte> UnmapBuffer;
 
     // Vertex Arrays
     internal readonly delegate* unmanaged<int, uint*, void> GenVertexArrays;
@@ -301,6 +307,9 @@ internal sealed unsafe class GlDispatchTable
     internal readonly delegate* unmanaged<uint, void> DisableVertexAttribArray;
     internal readonly delegate* unmanaged<uint, int, uint, byte, int, void*, void> VertexAttribPointer;
     internal readonly delegate* unmanaged<uint, int, uint, int, void*, void> VertexAttribIPointer;
+    internal readonly delegate* unmanaged<uint, uint, void> VertexAttribDivisor;
+    internal readonly delegate* unmanaged<uint, float*, void> VertexAttrib4fv;
+    internal readonly delegate* unmanaged<uint, uint*, void> VertexAttribI4uiv;
 
     // Textures & Samplers
     internal readonly delegate* unmanaged<int, uint*, void> GenTextures;
@@ -369,6 +378,9 @@ internal sealed unsafe class GlDispatchTable
     internal readonly delegate* unmanaged<uint, int, int, void> DrawArrays;
     internal readonly delegate* unmanaged<uint, int, uint, void*, void> DrawElements;
     internal readonly delegate* unmanaged<uint, int, uint, void*, int, void> DrawElementsBaseVertex;
+    internal readonly delegate* unmanaged<uint, int, uint, void*, int, void> DrawElementsInstanced;
+    internal readonly delegate* unmanaged<uint, int, uint, void*, int, int, void> DrawElementsInstancedBaseVertex;
+    internal readonly delegate* unmanaged<uint, int, uint, void*, int, int, uint, void> DrawElementsInstancedBaseVertexBaseInstance;
     internal readonly delegate* unmanaged<uint, int, void> PatchParameteri;
     internal readonly delegate* unmanaged<uint, uint, uint, void> DispatchCompute;
     internal readonly delegate* unmanaged<uint, uint, int, byte, int, uint, uint, void> BindImageTexture;
@@ -438,6 +450,8 @@ internal sealed unsafe class GlDispatchTable
         BindBufferBase = (delegate* unmanaged<uint, uint, uint, void>)LoadRequired("glBindBufferBase");
         BindBufferRange = (delegate* unmanaged<uint, uint, uint, nint, nint, void>)LoadRequired("glBindBufferRange");
         CopyBufferSubData = (delegate* unmanaged<uint, uint, nint, nint, nint, void>)LoadRequired("glCopyBufferSubData");
+        MapBufferRange = (delegate* unmanaged<uint, nint, nint, uint, void*>)LoadRequired("glMapBufferRange");
+        UnmapBuffer = (delegate* unmanaged<uint, byte>)LoadRequired("glUnmapBuffer");
 
         GenVertexArrays = (delegate* unmanaged<int, uint*, void>)LoadRequired("glGenVertexArrays");
         DeleteVertexArrays = (delegate* unmanaged<int, uint*, void>)LoadRequired("glDeleteVertexArrays");
@@ -446,6 +460,9 @@ internal sealed unsafe class GlDispatchTable
         DisableVertexAttribArray = (delegate* unmanaged<uint, void>)LoadRequired("glDisableVertexAttribArray");
         VertexAttribPointer = (delegate* unmanaged<uint, int, uint, byte, int, void*, void>)LoadRequired("glVertexAttribPointer");
         VertexAttribIPointer = (delegate* unmanaged<uint, int, uint, int, void*, void>)LoadRequired("glVertexAttribIPointer");
+        VertexAttribDivisor = (delegate* unmanaged<uint, uint, void>)LoadRequired("glVertexAttribDivisor");
+        VertexAttrib4fv = (delegate* unmanaged<uint, float*, void>)LoadRequired("glVertexAttrib4fv");
+        VertexAttribI4uiv = (delegate* unmanaged<uint, uint*, void>)LoadRequired("glVertexAttribI4uiv");
 
         GenTextures = (delegate* unmanaged<int, uint*, void>)LoadRequired("glGenTextures");
         DeleteTextures = (delegate* unmanaged<int, uint*, void>)LoadRequired("glDeleteTextures");
@@ -510,6 +527,9 @@ internal sealed unsafe class GlDispatchTable
         DrawArrays = (delegate* unmanaged<uint, int, int, void>)LoadRequired("glDrawArrays");
         DrawElements = (delegate* unmanaged<uint, int, uint, void*, void>)LoadRequired("glDrawElements");
         DrawElementsBaseVertex = (delegate* unmanaged<uint, int, uint, void*, int, void>)LoadRequired("glDrawElementsBaseVertex");
+        DrawElementsInstanced = (delegate* unmanaged<uint, int, uint, void*, int, void>)LoadRequired("glDrawElementsInstanced");
+        DrawElementsInstancedBaseVertex = (delegate* unmanaged<uint, int, uint, void*, int, int, void>)LoadRequired("glDrawElementsInstancedBaseVertex");
+        DrawElementsInstancedBaseVertexBaseInstance = (delegate* unmanaged<uint, int, uint, void*, int, int, uint, void>)LoadOptional("glDrawElementsInstancedBaseVertexBaseInstance");
         PatchParameteri = (delegate* unmanaged<uint, int, void>)LoadOptional("glPatchParameteri");
         DispatchCompute = (delegate* unmanaged<uint, uint, uint, void>)LoadOptional("glDispatchCompute");
         BindImageTexture = (delegate* unmanaged<uint, uint, int, byte, int, uint, uint, void>)LoadOptional("glBindImageTexture");

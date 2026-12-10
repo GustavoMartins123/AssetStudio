@@ -44,6 +44,9 @@ namespace AssetStudio.Indexing
         private const int DefaultPageSizeBytes = 8192;
         private const int ConnectionCacheSizeKiB = -65536;
         private const long ConnectionMmapSizeBytes = 268435456;
+        private const int SqliteErrorGeneric = 1;
+        private const int SqliteErrorCantOpen = 14;
+        private const int SqliteErrorNotADb = 26;
         internal static readonly int MaxIdleReadConnectionsPerDatabase = Math.Clamp(Environment.ProcessorCount, 4, 16);
         private static readonly object WriteGate = new object();
         private static readonly ConcurrentDictionary<string, long> s_dbWriteGenerations =
@@ -52,7 +55,7 @@ namespace AssetStudio.Indexing
         private readonly bool _caseSensitivePaths;
         private readonly StringComparer _pathComparer;
         private readonly StringComparison _pathComparison;
-        private readonly HashSet<string> _initializedDbs;
+        private readonly ConcurrentDictionary<string, byte> _initializedDbs;
         private readonly object _initLock = new object();
         private readonly ConcurrentDictionary<string, long> _projectIdCache = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, CachedSemanticCacheStatus> _semanticStatusCache = new(StringComparer.Ordinal);
@@ -90,7 +93,7 @@ namespace AssetStudio.Indexing
             _caseSensitivePaths = caseSensitivePaths ?? OperatingSystem.IsLinux();
             _pathComparer = _caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
             _pathComparison = _caseSensitivePaths ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-            _initializedDbs = new HashSet<string>(_pathComparer);
+            _initializedDbs = new ConcurrentDictionary<string, byte>(_pathComparer);
             _readConnectionPools = new ConcurrentDictionary<string, ReadConnectionPoolBucket>(_pathComparer);
             Directory.CreateDirectory(_cacheDir);
         }
@@ -241,6 +244,11 @@ namespace AssetStudio.Indexing
             }
         }
 
+        internal bool IsDatabaseInitializedTracked(string dbPath)
+        {
+            return !string.IsNullOrWhiteSpace(dbPath) && _initializedDbs.ContainsKey(dbPath);
+        }
+
         internal void ForgetInitializedDatabase(string dbPath)
         {
             if (string.IsNullOrWhiteSpace(dbPath))
@@ -250,7 +258,12 @@ namespace AssetStudio.Indexing
 
             lock (_initLock)
             {
-                _initializedDbs.Remove(dbPath);
+                _initializedDbs.TryRemove(dbPath, out _);
+                var normalized = NormalizeDbPath(dbPath);
+                if (!string.Equals(normalized, dbPath, _pathComparison))
+                {
+                    _initializedDbs.TryRemove(normalized, out _);
+                }
             }
         }
 
@@ -339,6 +352,7 @@ namespace AssetStudio.Indexing
                 return false;
             }
 
+            _initializedDbs.TryRemove(dbPath, out _);
             InvalidateReadConnectionPool(dbPath);
             ClearConnectionPoolsForDb(dbPath);
             InvalidateProjectIdCacheForDb(dbPath);
@@ -806,6 +820,7 @@ namespace AssetStudio.Indexing
             {
                 lock (WriteGate)
                 {
+                    _initializedDbs.TryRemove(dbPath, out _);
                     InvalidateReadConnectionPool(dbPath);
                     ClearConnectionPoolsForDb(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
@@ -1113,14 +1128,18 @@ namespace AssetStudio.Indexing
         {
             lock (_initLock)
             {
-                if (_initializedDbs.Contains(dbPath) && File.Exists(dbPath))
+                if (_initializedDbs.ContainsKey(dbPath) && File.Exists(dbPath))
                 {
                     return;
                 }
 
                 if (InitializeDatabaseByPath(dbPath))
                 {
-                    _initializedDbs.Add(dbPath);
+                    _initializedDbs[dbPath] = 0;
+                }
+                else
+                {
+                    _initializedDbs.TryRemove(dbPath, out _);
                 }
             }
         }
@@ -1392,6 +1411,8 @@ namespace AssetStudio.Indexing
                 {
                     InvalidateBucket(bucket);
                 }
+
+                SqliteConnection.ClearAllPools();
             }
             else
             {
@@ -1400,9 +1421,13 @@ namespace AssetStudio.Indexing
                 {
                     InvalidateBucket(bucket);
                 }
-            }
 
-            SqliteConnection.ClearAllPools();
+                ClearConnectionPoolsForDb(normalizedDbPath);
+                if (!string.Equals(normalizedDbPath, dbPath, _pathComparison))
+                {
+                    ClearConnectionPoolsForDb(dbPath);
+                }
+            }
         }
 
         public void ReleaseReadConnections()
@@ -1412,12 +1437,7 @@ namespace AssetStudio.Indexing
 
         public void PrepareForShutdown()
         {
-            string[] trackedDbs;
-            lock (_initLock)
-            {
-                trackedDbs = new string[_initializedDbs.Count];
-                _initializedDbs.CopyTo(trackedDbs);
-            }
+            var trackedDbs = new List<string>(_initializedDbs.Keys);
 
             ReleaseReadConnections();
             foreach (var dbPath in trackedDbs)
@@ -1783,34 +1803,131 @@ namespace AssetStudio.Indexing
             string errorContext,
             Action<SqliteConnection, SqliteTransaction, long> query)
         {
-            EnsureInitialized(folderPath);
             var dbPath = GetDbPath(folderPath);
-            try
+            if (!_initializedDbs.ContainsKey(dbPath))
             {
-                using var lease = RentReadConnection(dbPath);
-                var conn = lease.Connection;
+                EnsureInitializedByDbPath(dbPath);
+            }
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                SqliteException? recoveryCause = null;
+                var inspectedInnerError = false;
                 try
                 {
-                    using var transaction = conn.BeginTransaction(deferred: true);
-                    var projectId = TryGetOrResolveProjectId(conn, transaction, dbPath, folderPath, signature, out _);
-                    if (projectId == null)
+                    using var lease = RentReadConnection(dbPath);
+                    var conn = lease.Connection;
+                    try
                     {
+                        using var transaction = conn.BeginTransaction(deferred: true);
+                        var projectId = TryGetOrResolveProjectId(conn, transaction, dbPath, folderPath, signature, out _);
+                        if (projectId == null)
+                        {
+                            return;
+                        }
+
+                        query(conn, transaction, projectId.Value);
                         return;
                     }
-
-                    query(conn, transaction, projectId.Value);
+                    catch (SqliteException ex)
+                    {
+                        lease.MarkUnhealthy();
+                        inspectedInnerError = true;
+                        if (attempt == 0 && ShouldRecoverDatabaseAfterReadError(dbPath, conn, ex))
+                        {
+                            recoveryCause = ex;
+                        }
+                        else
+                        {
+                            throw;
+                        }
+                    }
+                    catch
+                    {
+                        lease.MarkUnhealthy();
+                        throw;
+                    }
                 }
-                catch
+                catch (SqliteException ex) when (attempt == 0 && !inspectedInnerError && IsRecoverableReadOpenException(dbPath, ex))
                 {
-                    lease.MarkUnhealthy();
-                    throw;
+                    recoveryCause = ex;
+                }
+                catch (Exception ex)
+                {
+                    EvictProjectIdCacheEntry(dbPath, folderPath, signature);
+                    Logger.Warning($"Failed to load {errorContext} from SQLite: {ex.Message}");
+                    return;
+                }
+
+                if (recoveryCause != null)
+                {
+                    RecoverDatabaseForReadRetry(dbPath, errorContext, recoveryCause);
                 }
             }
-            catch (Exception ex)
+        }
+
+        private static bool IsRecoverableReadOpenException(string dbPath, SqliteException ex)
+        {
+            return ex.SqliteErrorCode == SqliteErrorCantOpen
+                || ex.SqliteErrorCode == SqliteErrorNotADb
+                || IsSqliteCorruptionException(ex)
+                || !File.Exists(dbPath);
+        }
+
+        private static bool ShouldRecoverDatabaseAfterReadError(string dbPath, SqliteConnection conn, SqliteException ex)
+        {
+            if (ex.SqliteErrorCode == SqliteErrorCantOpen
+                || ex.SqliteErrorCode == SqliteErrorNotADb
+                || IsSqliteCorruptionException(ex)
+                || !File.Exists(dbPath)
+                || !HasValidSqliteHeader(dbPath))
             {
-                EvictProjectIdCacheEntry(dbPath, folderPath, signature);
-                Logger.Warning($"Failed to load {errorContext} from SQLite: {ex.Message}");
+                return true;
             }
+
+            if (ex.SqliteErrorCode == SqliteErrorGeneric
+                && ex.Message.Contains("no such table", StringComparison.OrdinalIgnoreCase))
+            {
+                return !HasCoreSchemaTables(conn);
+            }
+
+            return false;
+        }
+
+        private static bool HasCoreSchemaTables(SqliteConnection conn)
+        {
+            if (conn == null || conn.State != ConnectionState.Open)
+            {
+                return false;
+            }
+
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('CacheSchema', 'Projects');";
+                return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L) == 2L;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void RecoverDatabaseForReadRetry(string dbPath, string errorContext, SqliteException cause)
+        {
+            ForgetInitializedDatabase(dbPath);
+            InvalidateReadConnectionPool(dbPath);
+            InvalidateProjectIdCacheForDb(dbPath);
+
+            if (IsSqliteCorruptionException(cause) || (File.Exists(dbPath) && !HasValidSqliteHeader(dbPath)))
+            {
+                TryRecoverCorruptDatabase(
+                    dbPath,
+                    $"SQLite database corruption detected while loading {errorContext} (code {cause.SqliteErrorCode}): {cause.Message}",
+                    cause);
+            }
+
+            EnsureInitializedByDbPath(dbPath);
         }
 
         private static DateTime? ReadNullableDateTime(SqliteDataReader reader, int ordinal)

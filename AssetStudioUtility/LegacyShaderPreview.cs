@@ -8,9 +8,12 @@ using NumericsVector4 = System.Numerics.Vector4;
 namespace AssetStudio
 {
     public sealed record ShaderPreviewParameter(string Name, int Type, int Rows, int Columns, bool IsMatrix, int ArraySize, int Offset);
+    public sealed record ShaderPreviewInstancedMember(string Name, int Type, int Rows, int Columns, bool IsMatrix, int ArraySize, int RelativeOffset);
+    public sealed record ShaderPreviewInstancedArray(string Name, int BaseOffset, int ElementStride, int MaxInstances, ShaderPreviewInstancedMember[] Members);
     public sealed record ShaderPreviewBuffer(string Name, int Slot, int Size, ShaderPreviewParameter[] Parameters)
     {
         public int DescriptorSet { get; init; }
+        public ShaderPreviewInstancedArray[] InstancedArrays { get; init; } = [];
     }
     public enum ShaderPreviewTextureDimension { Texture2D = 2, Texture3D = 3, Cube = 4, Texture2DArray = 5, TextureCubeArray = 6 }
     public sealed record ShaderPreviewTextureBinding(string Name, int Slot, int SamplerSlot, ShaderPreviewTextureDimension Dimension)

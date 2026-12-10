@@ -398,7 +398,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         Span<float> posY = stackalloc float[maxLights];
         Span<float> posZ = stackalloc float[maxLights];
         Span<float> atten0 = stackalloc float[maxLights];
-        var colors = new NumericsVector4[maxLights];
+        Span<NumericsVector4> colors = stackalloc NumericsVector4[maxLights];
 
         for (int slot = 0; slot < filled; slot++)
         {

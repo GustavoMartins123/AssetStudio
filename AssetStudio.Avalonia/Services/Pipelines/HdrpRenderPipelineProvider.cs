@@ -447,6 +447,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         throw firstError ?? new NotSupportedException($"HDRP pass '{pass.DisplayName}' has no matching D3D11 variant.");
     }
 
+    internal static LegacyShaderPreviewPass? TryPrepareInstancedPass(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader sub,
+        ShaderPreviewPassDefinition pass,
+        LegacyShaderPreviewPass basePass,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Func<LegacyShaderPreviewPass, bool>? compatible) =>
+        ShaderPreviewService.TryPrepareInstancedPassVariant(reader, sub, pass, basePass, values, compatible);
+
     internal static LegacyShaderPreviewPass PrepareShadowCasterPass(
         ShaderPreviewReader reader,
         ShaderPreviewSubShader sub,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using AssetStudio.Avalonia;
@@ -947,6 +948,201 @@ namespace AssetStudio.Tests
                 SqliteConnection.ClearAllPools();
                 TryDeleteDirectory(tempRoot);
             }
+        }
+
+        [Fact]
+        public void WarmReadFastPath_StaysSubMillisecondWithZeroScans_AndRecoversCleanlyAfterExternalDatabaseDeletion()
+        {
+            var tempRoot = CreateTempDirectory("sqlite_warm_read_recovery");
+            try
+            {
+                var (cache, projectDir, signature, scanResult, sourcePath) = CreateSampleProject(tempRoot, assetGroupCount: 40);
+                using (cache)
+                {
+                    var (handles, relations, sampleIds) = BuildSyntheticProjectGraph(sourcePath, groupCount: 40);
+                    Assert.True(cache.SaveIndexCache(projectDir, signature, scanResult, "2022.3.10f1", handles, preserveSemanticRelations: false));
+                    Assert.True(cache.SaveSemanticRelations(projectDir, signature, relations, replaceExisting: true));
+
+                    var dbPath = cache.GetDbPath(projectDir);
+                    Assert.True(cache.IsDatabaseInitializedTracked(dbPath));
+
+                    // Warm up read connection pool and JIT before timing.
+                    Assert.Equal(new[] { sampleIds.MaterialId }, cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+                    Assert.Equal(1L, cache.PhysicalReadConnectionsOpened);
+                    Assert.Equal(1, cache.GetIdleReadConnectionCount(dbPath));
+
+                    const int warmIterations = 50;
+                    var sw = Stopwatch.StartNew();
+                    for (var i = 0; i < warmIterations; i++)
+                    {
+                        Assert.Equal(new[] { sampleIds.MaterialId }, cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+                    }
+                    sw.Stop();
+
+                    var avgQueryMs = sw.Elapsed.TotalMilliseconds / warmIterations;
+                    Assert.True(avgQueryMs < 1.0, $"Expected warm read average < 1.0 ms, actual {avgQueryMs:0.####} ms ({sw.Elapsed.TotalMilliseconds:0.###} ms for {warmIterations} queries).");
+                    Assert.Equal(1L, cache.PhysicalReadConnectionsOpened);
+                    Assert.True(cache.ReadPoolHits >= warmIterations);
+
+                    using (var planConn = cache.CreateReadConnection(projectDir))
+                    {
+                        Assert.True(cache.TryGetCachedProjectId(projectDir, signature, out var projectId));
+                        var plan = AssertQueryPlanUsesSearchWithoutPhysicalScans(
+                            planConn,
+                            "WarmReadFastPath_MeshMaterials",
+                            @"
+                                SELECT MaterialAssetUniqueID
+                                FROM MeshMaterials
+                                WHERE ProjectId = @projectId
+                                  AND MeshAssetUniqueID = @meshAssetId
+                                  AND MaterialAssetUniqueID <> ''",
+                            cmd =>
+                            {
+                                cmd.Parameters.AddWithValue("@projectId", projectId);
+                                cmd.Parameters.AddWithValue("@meshAssetId", sampleIds.MeshId);
+                            });
+                        Assert.Contains(plan, line => line.Contains("SEARCH MeshMaterials USING PRIMARY KEY", StringComparison.OrdinalIgnoreCase));
+                    }
+
+                    // Release handles while keeping the initialized DB and ProjectId cache entries hot,
+                    // then externally delete the database files on disk.
+                    cache.InvalidateReadConnectionPool(dbPath);
+                    Assert.True(cache.IsDatabaseInitializedTracked(dbPath));
+                    Assert.True(cache.TryGetCachedProjectId(projectDir, signature, out _));
+
+                    DeleteDatabaseFilesExternally(dbPath);
+                    Assert.False(File.Exists(dbPath));
+
+                    // Next read must detect SQLITE_CANTOPEN, evict stale tracking/project IDs, re-initialize cleanly, and return empty without throwing.
+                    Assert.Empty(cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+                    Assert.False(cache.TryGetCachedProjectId(projectDir, signature, out _));
+                    Assert.True(File.Exists(dbPath));
+                    Assert.True(cache.IsDatabaseInitializedTracked(dbPath));
+                    AssertDatabaseSchemaVersion(cache, projectDir, "16");
+
+                    // Re-saving after external deletion restores full query coherence cleanly.
+                    Assert.True(cache.SaveIndexCache(projectDir, signature, scanResult, "2022.3.10f1", handles, preserveSemanticRelations: false));
+                    Assert.True(cache.SaveSemanticRelations(projectDir, signature, relations, replaceExisting: true));
+                    Assert.Equal(new[] { sampleIds.MaterialId }, cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+
+                    // External replacement with corrupt bytes (SQLITE_NOTADB) while cached must also recover cleanly.
+                    cache.InvalidateReadConnectionPool(dbPath);
+                    DeleteDatabaseFilesExternally(dbPath);
+                    var corruptPayload = new byte[256];
+                    Array.Fill(corruptPayload, (byte)0xA5);
+                    File.WriteAllBytes(dbPath, corruptPayload);
+
+                    Assert.Empty(cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+                    Assert.False(cache.TryGetCachedProjectId(projectDir, signature, out _));
+                    Assert.True(File.Exists(dbPath));
+                    Assert.True(cache.IsDatabaseInitializedTracked(dbPath));
+                    AssertDatabaseSchemaVersion(cache, projectDir, "16");
+
+                    Assert.True(cache.SaveIndexCache(projectDir, signature, scanResult, "2022.3.10f1", handles, preserveSemanticRelations: false));
+                    Assert.True(cache.SaveSemanticRelations(projectDir, signature, relations, replaceExisting: true));
+                    Assert.Equal(new[] { sampleIds.MaterialId }, cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+
+                    // External replacement with an empty 0-byte file (missing schema) while cached must also recover cleanly.
+                    cache.InvalidateReadConnectionPool(dbPath);
+                    DeleteDatabaseFilesExternally(dbPath);
+                    File.WriteAllBytes(dbPath, Array.Empty<byte>());
+
+                    Assert.Empty(cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+                    Assert.False(cache.TryGetCachedProjectId(projectDir, signature, out _));
+                    Assert.True(File.Exists(dbPath));
+                    Assert.True(cache.IsDatabaseInitializedTracked(dbPath));
+                    AssertDatabaseSchemaVersion(cache, projectDir, "16");
+
+                    Assert.True(cache.SaveIndexCache(projectDir, signature, scanResult, "2022.3.10f1", handles, preserveSemanticRelations: false));
+                    Assert.True(cache.SaveSemanticRelations(projectDir, signature, relations, replaceExisting: true));
+                    Assert.Equal(new[] { sampleIds.MaterialId }, cache.LoadMeshMaterialAssetIds(projectDir, signature, sampleIds.MeshId));
+                }
+            }
+            finally
+            {
+                SqliteConnection.ClearAllPools();
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void ScopedInvalidateReadConnectionPool_ClearsOnlyTargetDatabasePool()
+        {
+            var tempRoot = CreateTempDirectory("sqlite_scoped_pool_invalidation");
+            try
+            {
+                var cacheDir = Path.Combine(tempRoot, "IndexCache");
+                var projectA = Path.Combine(tempRoot, "ProjectA");
+                var projectB = Path.Combine(tempRoot, "ProjectB");
+                Directory.CreateDirectory(projectA);
+                Directory.CreateDirectory(projectB);
+
+                var sourceA = Path.Combine(projectA, "level0");
+                var sourceB = Path.Combine(projectB, "level0");
+                File.WriteAllBytes(sourceA, new byte[128]);
+                File.WriteAllBytes(sourceB, new byte[256]);
+
+                var scanA = ProjectScanner.ScanFolder(projectA);
+                var scanB = ProjectScanner.ScanFolder(projectB);
+
+                using var cache = new SQLiteProjectIndexCache(cacheDir);
+                var sigA = cache.GetFolderSignature(scanA);
+                var sigB = cache.GetFolderSignature(scanB);
+                var (handlesA, relationsA, idsA) = BuildSyntheticProjectGraph(sourceA, groupCount: 4);
+                var (handlesB, relationsB, idsB) = BuildSyntheticProjectGraph(sourceB, groupCount: 4);
+
+                Assert.True(cache.SaveIndexCache(projectA, sigA, scanA, "2022.3.10f1", handlesA, preserveSemanticRelations: false));
+                Assert.True(cache.SaveSemanticRelations(projectA, sigA, relationsA, replaceExisting: true));
+                Assert.True(cache.SaveIndexCache(projectB, sigB, scanB, "2022.3.10f1", handlesB, preserveSemanticRelations: false));
+                Assert.True(cache.SaveSemanticRelations(projectB, sigB, relationsB, replaceExisting: true));
+
+                Assert.Equal(new[] { idsA.MaterialId }, cache.LoadMeshMaterialAssetIds(projectA, sigA, idsA.MeshId));
+                Assert.Equal(new[] { idsB.MaterialId }, cache.LoadMeshMaterialAssetIds(projectB, sigB, idsB.MeshId));
+                Assert.Equal(2L, cache.PhysicalReadConnectionsOpened);
+
+                var dbPathA = cache.GetDbPath(projectA);
+                var dbPathB = cache.GetDbPath(projectB);
+                Assert.Equal(1, cache.GetIdleReadConnectionCount(dbPathA));
+                Assert.Equal(1, cache.GetIdleReadConnectionCount(dbPathB));
+
+                // Scoped invalidation on DB A must leave DB B's warm read pool untouched.
+                cache.InvalidateReadConnectionPool(dbPathA);
+                Assert.Equal(0, cache.GetIdleReadConnectionCount(dbPathA));
+                Assert.Equal(1, cache.GetIdleReadConnectionCount(dbPathB));
+
+                var hitsBeforeB = cache.ReadPoolHits;
+                Assert.Equal(new[] { idsB.MaterialId }, cache.LoadMeshMaterialAssetIds(projectB, sigB, idsB.MeshId));
+                Assert.Equal(2L, cache.PhysicalReadConnectionsOpened);
+                Assert.Equal(hitsBeforeB + 1, cache.ReadPoolHits);
+
+                Assert.Equal(new[] { idsA.MaterialId }, cache.LoadMeshMaterialAssetIds(projectA, sigA, idsA.MeshId));
+                Assert.Equal(3L, cache.PhysicalReadConnectionsOpened);
+                Assert.Equal(1, cache.GetIdleReadConnectionCount(dbPathA));
+            }
+            finally
+            {
+                SqliteConnection.ClearAllPools();
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        private static void DeleteDatabaseFilesExternally(string dbPath)
+        {
+            foreach (var file in new[] { dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal" })
+            {
+                if (File.Exists(file))
+                {
+                    File.Delete(file);
+                }
+            }
+        }
+
+        private static void AssertDatabaseSchemaVersion(SQLiteProjectIndexCache cache, string projectDir, string expectedVersion)
+        {
+            using var conn = cache.CreateReadConnection(projectDir);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT Value FROM CacheSchema WHERE Key = 'SemanticSchemaVersion' LIMIT 1;";
+            Assert.Equal(expectedVersion, cmd.ExecuteScalar()?.ToString());
         }
 
         private static List<string> AssertQueryPlanUsesSearchWithoutPhysicalScans(

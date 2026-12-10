@@ -110,12 +110,16 @@ namespace AssetStudio.Tests
                     Assert.True(session.Commit());
                 }
 
+                // Warm up read connection pool and JIT so the < 5 ms gate measures indexed query latency.
+                _ = cache.LoadAnimationClipTargets(projectDir, signature, clipDirectId);
+
                 var sw = Stopwatch.StartNew();
                 var directTargets = cache.LoadAnimationClipTargets(projectDir, signature, clipDirectId);
                 var overrideTargets = cache.LoadAnimationClipTargets(projectDir, signature, clipOverrideId);
                 var legacyTargets = cache.LoadAnimationClipTargets(projectDir, signature, clipLegacyId);
                 sw.Stop();
 
+                _output.WriteLine($"DirectRelations 3-query elapsed: {sw.Elapsed.TotalMilliseconds.ToString("0.###", CultureInfo.InvariantCulture)} ms");
                 Assert.True(sw.Elapsed.TotalMilliseconds < 5.0, $"Expected < 5 ms for 3 direct relation queries, actual {sw.Elapsed.TotalMilliseconds:0.###} ms.");
 
                 var topDirect = Assert.Single(directTargets);

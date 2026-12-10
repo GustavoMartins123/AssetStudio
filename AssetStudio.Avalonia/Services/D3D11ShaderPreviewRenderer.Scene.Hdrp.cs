@@ -43,7 +43,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _decalWidth, _decalHeight;
         private PreviewTextureFormat[] _decalFormats = [];
         private bool _decalBufferDirty;
-        private bool _hasHdrpDepthEqual;
+        private bool _hasHdrpForwardDepthEqual;
+        private bool _hasHdrpDeferredDepthEqual;
+        private bool _hasHdrpDeferredRequiresPrepass;
+        private bool _hdrpSinglePassGBufferActive;
+        internal bool LastFrameSkippedHdrpDepthPrepass { get; private set; }
         private Scene3DHdrpFrameSettings? _hdrpDecalSettings;
         private GpuTextureHandle _hdrpLightLayerTarget;
         private readonly GpuTextureHandle[] _hdrpGBufferExtra = new GpuTextureHandle[3];
@@ -57,8 +61,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpGBufferExtra[2] = _hdrpLightLayerTarget;
         }
 
-        private void RenderHdrpPrepass(List<Scene3DShaderDraw> forward, SceneFrameContext frame, HashSet<int> rendered, CancellationToken token)
+        private void RenderHdrpPrepass(List<Scene3DShaderDraw> forward, SceneFrameContext frame, BitsetReadOnlySet rendered, CancellationToken token)
         {
+            _hdrpSinglePassGBufferActive = false;
+            LastFrameSkippedHdrpDepthPrepass = false;
+
             var effectiveHdrp = _hdrpDecalSettings ?? frame.SceneLighting?.Environment?.HdrpSettings;
             if (effectiveHdrp is { Decals: true, DecalBufferCount: 3 or 4 } hdrp)
             {
@@ -115,7 +122,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     unionRayMax += margin;
                 }
 
-                if (_hdrpDeferredScratch.Count > 1) _hdrpDeferredScratch.Sort(_opaqueSortComparison);
                 DrawHdrpDecalBufferPrepass(forward, frame, token, useDecalLayers, frustumPlanes, useRayBoxCull, unionRayMin, unionRayMax);
                 DrawHdrpDecalBufferPrepass(_hdrpDeferredScratch, frame, token, useDecalLayers, frustumPlanes, useRayBoxCull, unionRayMin, unionRayMax);
 
@@ -141,15 +147,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             frame.HdrpDecalPrepassActive = false;
-            if (_hdrpDecals.Count == 0 && !_hasHdrpDepthEqual) return;
-            PrepareHdrpDecalCuller(frame);
-            if (_hasHdrpDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
+            bool ssaoActive = IsHdrpSsaoActive(frame);
+            bool hasMeshDecals = _hdrpDecals.Count > 0;
+            bool allowSinglePass = !hasMeshDecals && !ssaoActive && !_hasHdrpForwardDepthEqual && !ForceHdrpDepthPrepass;
+            if (allowSinglePass && _hasHdrpDeferredDepthEqual)
             {
-                if (_hdrpDeferredScratch.Count > 1) _hdrpDeferredScratch.Sort(_opaqueSortComparison);
-                DrawGeometryList(forward, frame, rendered, token, default, depthOnly: true);
+                _hdrpSinglePassGBufferActive = true;
+                if (!_hasHdrpDeferredRequiresPrepass)
+                {
+                    LastFrameSkippedHdrpDepthPrepass = true;
+                    return;
+                }
+            }
+
+            bool anyDepthEqual = _hasHdrpForwardDepthEqual
+                || _hasHdrpDeferredRequiresPrepass
+                || (_hasHdrpDeferredDepthEqual && !_hdrpSinglePassGBufferActive);
+            if (!hasMeshDecals && !anyDepthEqual) return;
+            PrepareHdrpDecalCuller(frame);
+            if (anyDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
+            {
+                if (_hasHdrpForwardDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
+                {
+                    DrawGeometryList(forward, frame, rendered, token, default, depthOnly: true);
+                }
                 DrawGeometryList(_hdrpDeferredScratch, frame, rendered, token, default, depthOnly: true);
             }
-            if (_hdrpDecals.Count == 0) return;
+            if (!hasMeshDecals) return;
             if (_hdrpDecals.Count > 1) _hdrpDecals.Sort(_decalSortComparison);
             _device.ClearBindings();
             _decalBufferDirty = true;
@@ -180,7 +204,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int i = 0; i < _hdrpDecals.Count; i++)
             {
                 var draw = _hdrpDecals[i];
-                var mat = _materials[draw.MaterialKey];
+                var mat = GetMaterialByKey(draw.MaterialKey);
                 var scene = mat.Scene;
                 var passState = mat.Passes[0].Operation.Pass.State;
                 // Only the stock, unbiased DBufferMesh pass guarantees original vertex bounds and standard depth occlusion.
@@ -196,7 +220,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return;
                 }
 
-                var mesh = _meshes[draw.MeshKey];
+                ref readonly var mesh = ref GetMeshByKey(draw.MeshKey);
                 var mvp = draw.WorldUnity * frame.ViewProj;
                 if (!TryProjectBoxToNdc(mesh.LocalMin, mesh.LocalMax, in mvp, reversedZ, zClip: true,
                     out float minX, out float maxX, out float minY, out float maxY, out float minZ, out float maxZ))
@@ -251,6 +275,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             var depthPass = material.HdrpDepthPass;
             if (depthPass == null) return false;
+            if (_hdrpSinglePassGBufferActive && material.CanUseSinglePassHdrpGBuffer) return false;
             if (material.RequiresHdrpDepthPrepass || _hdrpDecalFullPrepass) return true;
             if (_hdrpDecalBounds.Count == 0) return false;
 
@@ -474,8 +499,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private int CompareDecals(Scene3DShaderDraw a, Scene3DShaderDraw b)
         {
-            float orderA = _materials[a.MaterialKey].Scene.Values.GetValueOrDefault("_DrawOrder").X;
-            float orderB = _materials[b.MaterialKey].Scene.Values.GetValueOrDefault("_DrawOrder").X;
+            float orderA = GetMaterialByKey(a.MaterialKey).Scene.Values.GetValueOrDefault("_DrawOrder").X;
+            float orderB = GetMaterialByKey(b.MaterialKey).Scene.Values.GetValueOrDefault("_DrawOrder").X;
             int order = orderA.CompareTo(orderB);
             return order != 0 ? order : a.ItemIndex.CompareTo(b.ItemIndex);
         }
@@ -1548,16 +1573,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _decalFormats = [];
         }
 
-        private GpuGraphicsPipelineHandle GetHdrpDepthPipeline(CompiledPass compiled, bool frontCounterClockwise)
+        private readonly Dictionary<(LegacyShaderPreviewPass Pass, bool FrontCcw, PreviewVertexLayoutKind Layout), (GpuGraphicsPipelineHandle Pipeline, bool KeepFragment)> _hdrpDepthPipelines = new();
+
+        private (GpuGraphicsPipelineHandle Pipeline, bool KeepFragment) GetHdrpDepthPipeline(
+            CompiledPass compiled,
+            bool frontCounterClockwise,
+            PreviewVertexLayoutKind vertexLayout)
         {
-            ref var cached = ref (frontCounterClockwise ? ref compiled.DepthPipeline : ref compiled.MirroredDepthPipeline);
-            if (cached.IsValid) return cached;
             var pass = compiled.Operation.Pass;
-            compiled.DepthNeedsFragment = pass.State.AlphaToMask || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment.Bytecode);
-            cached = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, pass.State,
+            var key = (pass, frontCounterClockwise, vertexLayout);
+            if (_hdrpDepthPipelines.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
+            bool keepFragment = pass.State.AlphaToMask || ShaderPreviewRenderer.NeedsFragmentInDepthPass(pass.Fragment.Bytecode);
+            var pipeline = GetOrCreateGraphicsPipeline(pass.Vertex, pass.Fragment, pass.State,
                 compiled.Gpu.VertexAttributes, depthOnly: true, frontCounterClockwise: frontCounterClockwise,
-                keepFragmentForDepthOnly: compiled.DepthNeedsFragment, geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain);
-            return cached;
+                keepFragmentForDepthOnly: keepFragment, geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain,
+                vertexLayout: vertexLayout);
+            var entry = (pipeline, keepFragment);
+            _hdrpDepthPipelines.Add(key, entry);
+            return entry;
         }
 
         // --- HDRP 14 Volume Sky, Dynamic Exposure, IBL & Color Grading ---
@@ -3138,7 +3175,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (_hdrpDecalSettings is { HdrpGeneration: > 0 } decGen)
                 return decGen.HdrpGeneration;
             if (_hdrpDeferredScratch.Count > 0
-                && _materials.TryGetValue(_hdrpDeferredScratch[0].MaterialKey, out var mat)
+                && TryGetMaterial(_hdrpDeferredScratch[0].MaterialKey, out var mat)
                 && mat.Scene.HdrpSettings is { HdrpGeneration: > 0 } matGen)
                 return matGen.HdrpGeneration;
             return 14;
@@ -3287,7 +3324,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                         if (options.RequireCpuReadback)
                         {
-                            byte[] bgra = _device.ReadPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm);
+                            byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
                             SwizzleBgraToRgbaInPlace(bgra);
                             return bgra;
                         }
@@ -3314,7 +3351,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, _presentReadbackTarget, width, height);
             return (options.RequireCpuReadback || options.UseSharedPresent)
-                ? _device.ReadPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm)
+                ? ReadPresentPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm, options.ReuseReadbackBuffer)
                 : Array.Empty<byte>();
         }
 
@@ -3483,10 +3520,63 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public long LastUsedFrameId;
         }
 
+        private struct HdrpCascadeCacheEntry
+        {
+            public bool Valid;
+            public Vec3 LightForwardLH;
+            public int TileSize;
+            public float SlopeBias;
+            public float HalfExtent;
+            public float Cx;
+            public float Cy;
+            public float RawCasterMaxZ;
+            public float NearWorldZ;
+            public float FarWorldZ;
+            public Vec3 OriginWS;
+            public Mat4 OrthoRev;
+            public ulong CastersHash;
+            public int CasterCount;
+            public bool AnyAnimated;
+            public float LastTime;
+        }
+
+        private static List<int>[] CreatePunctualIndexLists()
+        {
+            var lists = new List<int>[HdrpMaxPunctualTiles];
+            for (int i = 0; i < lists.Length; i++)
+            {
+                lists[i] = new List<int>();
+            }
+            return lists;
+        }
+
         private readonly List<Scene3DShaderDraw> _hdrpShadowCastersScratch = new();
         private HdrpCasterBounds[] _hdrpCasterBoundsScratch = [];
+        private Vec3[] _hdrpShadowMinsScratch = [];
+        private Vec3[] _hdrpShadowMaxsScratch = [];
+        private readonly Scene3DFlatLbvh _hdrpShadowLbvh = new();
+        private int _hdrpShadowLbvhCount;
+        private ulong _hdrpShadowLbvhHash;
+        private readonly List<int>[] _hdrpCascadeCulledIndices = [new(), new(), new(), new()];
+        private readonly List<int>[] _hdrpPunctualSphereIndices = CreatePunctualIndexLists();
+        private readonly List<int> _hdrpPunctualFaceIndices = new();
+        private readonly HdrpCascadeCacheEntry[] _hdrpCascadeCache = new HdrpCascadeCacheEntry[4];
+        private readonly bool[] _hdrpCascadeCacheHitScratch = new bool[4];
+        private readonly float[] _hdrpCascadeCxScratch = new float[4];
+        private readonly float[] _hdrpCascadeCyScratch = new float[4];
+        private readonly float[] _hdrpCascadeHalfExtentScratch = new float[4];
+        private readonly float[] _hdrpCascadeTexelSizeScratch = new float[4];
+        private readonly float[] _hdrpCascadeRawMaxZScratch = new float[4];
+        private readonly float[] _hdrpCascadeNearZScratch = new float[4];
+        private readonly float[] _hdrpCascadeFarZScratch = new float[4];
+        private readonly float[] _hdrpCascadeLightFarScratch = new float[4];
+        private readonly Vec3[] _hdrpCascadeOriginScratch = new Vec3[4];
+        private readonly Mat4[] _hdrpCascadeOrthoRevScratch = new Mat4[4];
+        internal int LastFrameHdrpShadowCascadeRedraws { get; private set; }
+        internal int LastFrameHdrpShadowCascadeCacheHits { get; private set; }
+        internal int LastFrameHdrpShadowDrawCount { get; private set; }
         private readonly Dictionary<string, Vec4> _sharedHdrpShadowCasterFrameValues = new(StringComparer.Ordinal);
-        private readonly Dictionary<(LegacyShaderPreviewPass Pass, ShaderPreviewCull Cull, bool FrontCcw, int SlopeBiasQuarter), (GpuGraphicsPipelineHandle Pipeline, bool KeepFragment)> _hdrpShadowCasterPipelines = new();
+        private readonly Dictionary<(LegacyShaderPreviewPass Pass, ShaderPreviewCull Cull, bool FrontCcw, int SlopeBiasQuarter, PreviewVertexLayoutKind Layout), (GpuGraphicsPipelineHandle Pipeline, bool KeepFragment)> _hdrpShadowCasterPipelines = new();
         private readonly List<HdrpPunctualCandidate> _hdrpPunctualCandidatesScratch = new();
         private readonly List<HdrpAllocatedPunctualShadow> _hdrpAllocatedPunctualScratch = new();
         private readonly HdrpPunctualTileSlot[] _hdrpPunctualTileSlots = new HdrpPunctualTileSlot[HdrpMaxPunctualTiles];
@@ -3650,6 +3740,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpCascadeAtlasWidth = width;
             _hdrpCascadeAtlasHeight = height;
             _hdrpDirShadowCached = false;
+            Array.Clear(_hdrpCascadeCache);
         }
 
         private void EnsureHdrpPunctualShadowAtlas()
@@ -3688,10 +3779,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneGpuPass gpu,
             ShaderPreviewCull cullOverride,
             bool frontCounterClockwise,
-            float slopeBias)
+            float slopeBias,
+            PreviewVertexLayoutKind vertexLayout)
         {
             int slopeBiasQuarter = (int)MathF.Round(Math.Clamp(slopeBias, 0f, 4f) * 4f);
-            var key = (pass, cullOverride, frontCounterClockwise, slopeBiasQuarter);
+            var key = (pass, cullOverride, frontCounterClockwise, slopeBiasQuarter, vertexLayout);
             if (_hdrpShadowCasterPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -3720,7 +3812,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 keepFragmentForDepthOnly: keepFragment,
                 geometry: pass.Geometry,
                 hull: pass.Hull,
-                domain: pass.Domain);
+                domain: pass.Domain,
+                vertexLayout: vertexLayout);
             var entry = (pipeline, keepFragment);
             _hdrpShadowCasterPipelines.Add(key, entry);
             return entry;
@@ -3728,7 +3821,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void ExecuteHdrpShadowPass(
             SceneFrameContext frameCtx,
-            HashSet<int> rendered,
+            BitsetReadOnlySet rendered,
             CancellationToken token)
         {
             frameCtx.HdrpDirectionalShadowActive = false;
@@ -3740,6 +3833,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             frameCtx.HdrpDirectionalShadowTintLinear = default;
             frameCtx.HdrpDirectionalShadowDimmer = 0f;
             frameCtx.HdrpDirectionalShadowPenumbraTint = 0f;
+            LastFrameHdrpShadowCascadeRedraws = 0;
+            LastFrameHdrpShadowCascadeCacheHits = 0;
+            LastFrameHdrpShadowDrawCount = 0;
 
             if (!frameCtx.Options.EnableShadows || _hdrpShadowCastersScratch.Count == 0)
             {
@@ -3753,7 +3849,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int casterCount = _hdrpShadowCastersScratch.Count;
             if (_hdrpCasterBoundsScratch.Length < casterCount)
             {
-                _hdrpCasterBoundsScratch = new HdrpCasterBounds[checked((int)BitOperations.RoundUpToPowerOf2((uint)casterCount))];
+                int cap = checked((int)BitOperations.RoundUpToPowerOf2((uint)casterCount));
+                _hdrpCasterBoundsScratch = new HdrpCasterBounds[cap];
+                _hdrpShadowMinsScratch = new Vec3[cap];
+                _hdrpShadowMaxsScratch = new Vec3[cap];
             }
 
             ulong allCastersHash = 14695981039346656037UL;
@@ -3768,10 +3867,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ComputeDrawWorldAabb(in item, out var minW, out var maxW);
                 var center = 0.5f * (minW + maxW);
                 var extent = 0.5f * (maxW - minW);
-                bool animated = _materials.TryGetValue(item.MaterialKey, out var mat) && mat.Scene.IsAnimated;
+                bool animated = TryGetMaterial(item.MaterialKey, out var mat) && mat.Scene.IsAnimated;
                 anyAnimatedCaster |= animated;
                 _hdrpCasterBoundsScratch[i] = new HdrpCasterBounds(minW, maxW, center, extent, animated);
+                _hdrpShadowMinsScratch[i] = minW;
+                _hdrpShadowMaxsScratch[i] = maxW;
                 allCastersHash = HashShadowCaster(allCastersHash, in item);
+            }
+
+            if (!ForceBruteForceShadowCulling && (_hdrpShadowLbvhCount != casterCount || _hdrpShadowLbvhHash != allCastersHash))
+            {
+                _hdrpShadowLbvh.Rebuild(_hdrpShadowMinsScratch.AsSpan(0, casterCount), _hdrpShadowMaxsScratch.AsSpan(0, casterCount));
+                _hdrpShadowLbvhCount = casterCount;
+                _hdrpShadowLbvhHash = allCastersHash;
             }
 
             int totalShadowSlots = 0;
@@ -3837,11 +3945,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     allCastersHash,
                     casterCount);
 
-                bool dirCacheHit = _hdrpDirShadowCached
+                bool dirCacheHit = !ForceDisableShadowCache
+                    && _hdrpDirShadowCached
                     && _hdrpDirShadowCacheKey == dirCacheKey
                     && (!_hdrpDirShadowHasAnimatedCasters || _hdrpDirShadowLastTime == frameCtx.Time);
 
-                if (!dirCacheHit)
+                if (dirCacheHit)
+                {
+                    LastFrameHdrpShadowCascadeCacheHits = cascadeCount;
+                }
+                else
                 {
                     ComputeHdrpDirectionalCascades(
                         frameCtx,
@@ -3854,9 +3967,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         normalBias,
                         slopeBias,
                         casterCount,
+                        allCastersHash,
+                        anyAnimatedCaster,
                         token);
                     _hdrpDirShadowCacheKey = dirCacheKey;
-                    _hdrpDirShadowCached = true;
+                    _hdrpDirShadowCached = !ForceDisableShadowCache;
                     _hdrpDirShadowLastTime = frameCtx.Time;
                     _hdrpDirShadowHasAnimatedCasters = anyAnimatedCaster;
                 }
@@ -3952,19 +4067,39 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         float normalBias = hd is { } hdN ? Math.Clamp(hdN.NormalBias, 0f, 4f) : 0.75f;
                         float slopeBias = hd is { } hdS ? Math.Clamp(hdS.SlopeBias, 0f, 4f) : 0.5f;
 
-                        // Compute hash of casters intersecting this punctual light's range sphere.
+                        // Query and hash casters intersecting this punctual light's range sphere via LBVH.
+                        int allocIdx = _hdrpAllocatedPunctualScratch.Count;
+                        var sphereList = _hdrpPunctualSphereIndices[allocIdx];
+                        sphereList.Clear();
+                        if (!ForceBruteForceShadowCulling)
+                        {
+                            _hdrpShadowLbvh.QuerySphere(cand.PositionWS, far, sphereList, shadowCastersOnly: false);
+                            if (sphereList.Count > 1)
+                            {
+                                CollectionsMarshal.AsSpan(sphereList).Sort();
+                            }
+                        }
+                        else
+                        {
+                            float rangeSq = far * far;
+                            for (int c = 0; c < casterCount; c++)
+                            {
+                                ref readonly var cb = ref _hdrpCasterBoundsScratch[c];
+                                if (AabbIntersectsSphereSq(cb.Min, cb.Max, cand.PositionWS, rangeSq))
+                                {
+                                    sphereList.Add(c);
+                                }
+                            }
+                        }
+
                         ulong localHash = 14695981039346656037UL;
                         bool localAnimated = false;
-                        float rangeSq = far * far;
-                        for (int c = 0; c < casterCount; c++)
+                        for (int sIdx = 0; sIdx < sphereList.Count; sIdx++)
                         {
-                            ref readonly var cb = ref _hdrpCasterBoundsScratch[c];
-                            if (AabbIntersectsSphereSq(cb.Min, cb.Max, cand.PositionWS, rangeSq))
-                            {
-                                var item = _hdrpShadowCastersScratch[c];
-                                localHash = HashShadowCaster(localHash, in item);
-                                localAnimated |= cb.IsAnimated;
-                            }
+                            int c = sphereList[sIdx];
+                            var item = _hdrpShadowCastersScratch[c];
+                            localHash = HashShadowCaster(localHash, in item);
+                            localAnimated |= _hdrpCasterBoundsScratch[c].IsAnimated;
                         }
 
                         int slotBase = totalShadowSlots + tilesUsed;
@@ -4005,7 +4140,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 for (int s = 0; s < HdrpMaxPunctualTiles; s++)
                                 {
                                     ref var slot = ref _hdrpPunctualTileSlots[s];
-                                    if (slot.Valid
+                                    if (!ForceDisableShadowCache
+                                        && slot.Valid
                                         && slot.LastUsedFrameId != frameCtx.FrameId
                                         && slot.SourceLightIndex == alloc.SourceIndex
                                         && slot.FaceIndex == face
@@ -4065,7 +4201,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         for (int i = 0; i < _hdrpAllocatedPunctualScratch.Count; i++)
                         {
                             var alloc = _hdrpAllocatedPunctualScratch[i];
-                            WriteAndRenderPunctualShadow(frameCtx, in alloc, flatCursor, casterCount, token);
+                            WriteAndRenderPunctualShadow(frameCtx, in alloc, flatCursor, _hdrpPunctualSphereIndices[i], token);
                             flatCursor += alloc.TileCount;
 
                             var hd = alloc.Light.Hdrp;
@@ -4132,6 +4268,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float normalBias,
             float slopeBias,
             int casterCount,
+            ulong allCastersHash,
+            bool anyAnimatedCaster,
             CancellationToken token)
         {
             BuildHdrpLightBasis(lightForwardLH, out var xAxis, out var yAxis, out var zAxis);
@@ -4177,14 +4315,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Span<Vec4> sphereCascades = stackalloc Vec4[4];
             sphereCascades.Clear();
 
-            _device.ClearBindings();
-            _device.ClearDepth(_hdrpCascadeShadowAtlas, 0f, clearStencil: false);
-
             var absX = Vec3.Abs(xAxis);
             var absY = Vec3.Abs(yAxis);
             var absZ = Vec3.Abs(zAxis);
             var dirToLight = zAxis;
+            const float lightNear = 0.5f;
 
+            // 1. Determine per-cascade cache hits and LBVH-cull dirty cascades on CPU.
+            int dirtyCount = 0;
             for (int c = 0; c < cascadeCount; c++)
             {
                 token.ThrowIfCancellationRequested();
@@ -4204,59 +4342,209 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float sphereCenterZ = Vec3.Dot(centerWS, zAxis);
                 float sphereMaxZ = sphereCenterZ + radius;
                 float sphereMinZ = sphereCenterZ - radius;
-                float casterMaxZ = sphereMaxZ;
-                for (int i = 0; i < casterCount; i++)
-                {
-                    ref readonly var b = ref _hdrpCasterBoundsScratch[i];
-                    float px = Vec3.Dot(b.Center, xAxis);
-                    float ex = Vec3.Dot(b.Extent, absX);
-                    if (px + ex < cx - halfExtent || px - ex > cx + halfExtent) continue;
-                    float py = Vec3.Dot(b.Center, yAxis);
-                    float ey = Vec3.Dot(b.Extent, absY);
-                    if (py + ey < cy - halfExtent || py - ey > cy + halfExtent) continue;
-                    float pzMax = Vec3.Dot(b.Center, zAxis) + Vec3.Dot(b.Extent, absZ);
-                    if (pzMax > casterMaxZ) casterMaxZ = pzMax;
-                }
-
                 float zPad = MathF.Max(radius * 0.25f, 4f);
                 float maxNearPullback = sphereMaxZ + MathF.Max(radius * 4f, 150f);
-                float nearWorldZ = MathF.Min(casterMaxZ + zPad, maxNearPullback);
+
+                _hdrpCascadeCxScratch[c] = cx;
+                _hdrpCascadeCyScratch[c] = cy;
+                _hdrpCascadeHalfExtentScratch[c] = halfExtent;
+                _hdrpCascadeTexelSizeScratch[c] = worldTexelSize;
+
+                ref readonly var cached = ref _hdrpCascadeCache[c];
+                bool cascadeHit = !ForceDisableShadowCache
+                    && cached.Valid
+                    && cached.LightForwardLH == lightForwardLH
+                    && cached.TileSize == tileSize
+                    && cached.SlopeBias == slopeBias
+                    && cached.HalfExtent == halfExtent
+                    && cached.Cx == cx
+                    && cached.Cy == cy
+                    && cached.CastersHash == allCastersHash
+                    && cached.CasterCount == casterCount
+                    && (!cached.AnyAnimated || cached.LastTime == frameCtx.Time)
+                    && sphereMinZ >= cached.FarWorldZ
+                    && MathF.Min(MathF.Max(sphereMaxZ, cached.RawCasterMaxZ), maxNearPullback) <= cached.NearWorldZ;
+
+                if (cascadeHit)
+                {
+                    _hdrpCascadeCacheHitScratch[c] = true;
+                    _hdrpCascadeOriginScratch[c] = cached.OriginWS;
+                    _hdrpCascadeOrthoRevScratch[c] = cached.OrthoRev;
+                    continue;
+                }
+
+                _hdrpCascadeCacheHitScratch[c] = false;
+                dirtyCount++;
+
                 float farWorldZ = sphereMinZ - zPad;
-                const float lightNear = 0.5f;
+                var culledIndices = _hdrpCascadeCulledIndices[c];
+                culledIndices.Clear();
+                float casterMaxZ = sphereMaxZ;
+                float rawCasterMaxZ = float.NegativeInfinity;
+
+                if (!ForceBruteForceShadowCulling)
+                {
+                    // Use a conservative epsilon on the LBVH query so 1-ULP rounding can never drop a boundary caster,
+                    // then refine with the exact light-basis test so casterMaxZ and rendered casters match brute-force bit-for-bit.
+                    const float lbvhEps = 1e-3f;
+                    _hdrpShadowLbvh.QueryOrthoBox(
+                        xAxis, yAxis, zAxis,
+                        cx - halfExtent - lbvhEps, cx + halfExtent + lbvhEps,
+                        cy - halfExtent - lbvhEps, cy + halfExtent + lbvhEps,
+                        farWorldZ - lbvhEps, float.PositiveInfinity,
+                        culledIndices,
+                        out _,
+                        shadowCastersOnly: false);
+
+                    int writeIdx = 0;
+                    var span = CollectionsMarshal.AsSpan(culledIndices);
+                    for (int k = 0; k < span.Length; k++)
+                    {
+                        int i = span[k];
+                        ref readonly var b = ref _hdrpCasterBoundsScratch[i];
+                        float px = Vec3.Dot(b.Center, xAxis);
+                        float ex = Vec3.Dot(b.Extent, absX);
+                        if (px + ex < cx - halfExtent || px - ex > cx + halfExtent) continue;
+                        float py = Vec3.Dot(b.Center, yAxis);
+                        float ey = Vec3.Dot(b.Extent, absY);
+                        if (py + ey < cy - halfExtent || py - ey > cy + halfExtent) continue;
+                        float pzMax = Vec3.Dot(b.Center, zAxis) + Vec3.Dot(b.Extent, absZ);
+                        if (pzMax > rawCasterMaxZ) rawCasterMaxZ = pzMax;
+                        if (pzMax > casterMaxZ) casterMaxZ = pzMax;
+                        if (pzMax >= farWorldZ)
+                        {
+                            span[writeIdx++] = i;
+                        }
+                    }
+                    if (writeIdx < culledIndices.Count)
+                    {
+                        culledIndices.RemoveRange(writeIdx, culledIndices.Count - writeIdx);
+                    }
+                    if (culledIndices.Count > 1)
+                    {
+                        CollectionsMarshal.AsSpan(culledIndices).Sort();
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < casterCount; i++)
+                    {
+                        ref readonly var b = ref _hdrpCasterBoundsScratch[i];
+                        float px = Vec3.Dot(b.Center, xAxis);
+                        float ex = Vec3.Dot(b.Extent, absX);
+                        if (px + ex < cx - halfExtent || px - ex > cx + halfExtent) continue;
+                        float py = Vec3.Dot(b.Center, yAxis);
+                        float ey = Vec3.Dot(b.Extent, absY);
+                        if (py + ey < cy - halfExtent || py - ey > cy + halfExtent) continue;
+                        float pzMax = Vec3.Dot(b.Center, zAxis) + Vec3.Dot(b.Extent, absZ);
+                        if (pzMax > rawCasterMaxZ) rawCasterMaxZ = pzMax;
+                        if (pzMax > casterMaxZ) casterMaxZ = pzMax;
+                        if (pzMax >= farWorldZ)
+                        {
+                            culledIndices.Add(i);
+                        }
+                    }
+                }
+
+                float nearWorldZ = MathF.Min(casterMaxZ + zPad, maxNearPullback);
                 float zSpan = MathF.Max(nearWorldZ - farWorldZ, 2f);
                 float lightFar = lightNear + zSpan;
                 var originWS = xAxis * cx + yAxis * cy + zAxis * (nearWorldZ + lightNear);
-
                 var orthoForward = Mat4.CreateOrthographic(2f * halfExtent, 2f * halfExtent, lightNear, lightFar);
                 var orthoRev = ConvertProjectionToReversedZ(orthoForward);
+
+                _hdrpCascadeRawMaxZScratch[c] = rawCasterMaxZ;
+                _hdrpCascadeNearZScratch[c] = nearWorldZ;
+                _hdrpCascadeFarZScratch[c] = farWorldZ;
+                _hdrpCascadeLightFarScratch[c] = lightFar;
+                _hdrpCascadeOriginScratch[c] = originWS;
+                _hdrpCascadeOrthoRevScratch[c] = orthoRev;
+            }
+
+            // 2. Clear only dirty cascade tiles (or whole atlas when all cascades are dirty) and render casters.
+            if (dirtyCount > 0)
+            {
+                _device.ClearBindings();
+                bool clearWholeAtlas = dirtyCount == cascadeCount;
+                if (clearWholeAtlas)
+                {
+                    _device.ClearDepth(_hdrpCascadeShadowAtlas, 0f, clearStencil: false);
+                }
+
+                for (int c = 0; c < cascadeCount; c++)
+                {
+                    if (_hdrpCascadeCacheHitScratch[c])
+                    {
+                        continue;
+                    }
+
+                    int col = c & 1;
+                    int row = c >> 1;
+                    int vpX = col * tileSize;
+                    int vpY = row * tileSize;
+
+                    if (!clearWholeAtlas)
+                    {
+                        ClearHdrpShadowAtlasTile(_hdrpCascadeShadowAtlas, vpX, vpY, tileSize);
+                    }
+
+                    RenderHdrpShadowTile(
+                        _hdrpCascadeShadowAtlas,
+                        vpX,
+                        vpY,
+                        tileSize,
+                        in lightViewPureRot,
+                        in _hdrpCascadeOrthoRevScratch[c],
+                        _hdrpCascadeOriginScratch[c],
+                        lightNear,
+                        _hdrpCascadeLightFarScratch[c],
+                        dirToLight,
+                        slopeBias,
+                        frameCtx,
+                        _hdrpCascadeCulledIndices[c],
+                        token);
+
+                    _hdrpCascadeCache[c] = ForceDisableShadowCache
+                        ? default
+                        : new HdrpCascadeCacheEntry
+                        {
+                            Valid = true,
+                            LightForwardLH = lightForwardLH,
+                            TileSize = tileSize,
+                            SlopeBias = slopeBias,
+                            HalfExtent = _hdrpCascadeHalfExtentScratch[c],
+                            Cx = _hdrpCascadeCxScratch[c],
+                            Cy = _hdrpCascadeCyScratch[c],
+                            RawCasterMaxZ = _hdrpCascadeRawMaxZScratch[c],
+                            NearWorldZ = _hdrpCascadeNearZScratch[c],
+                            FarWorldZ = _hdrpCascadeFarZScratch[c],
+                            OriginWS = _hdrpCascadeOriginScratch[c],
+                            OrthoRev = _hdrpCascadeOrthoRevScratch[c],
+                            CastersHash = allCastersHash,
+                            CasterCount = casterCount,
+                            AnyAnimated = anyAnimatedCaster,
+                            LastTime = frameCtx.Time
+                        };
+                    LastFrameHdrpShadowCascadeRedraws++;
+                }
+
+                _device.ClearBindings();
+            }
+
+            // 3. Write camera-relative HdShadowData for every cascade (hits and redraws alike).
+            for (int c = 0; c < cascadeCount; c++)
+            {
+                if (_hdrpCascadeCacheHitScratch[c])
+                {
+                    LastFrameHdrpShadowCascadeCacheHits++;
+                }
 
                 int col = c & 1;
                 int row = c >> 1;
                 int vpX = col * tileSize;
                 int vpY = row * tileSize;
-
-                RenderHdrpShadowTile(
-                    _hdrpCascadeShadowAtlas,
-                    vpX,
-                    vpY,
-                    tileSize,
-                    in lightViewPureRot,
-                    in orthoRev,
-                    originWS,
-                    lightNear,
-                    lightFar,
-                    dirToLight,
-                    slopeBias,
-                    frameCtx,
-                    casterCount,
-                    isDirectional: true,
-                    xAxis, yAxis, zAxis, absX, absY, absZ,
-                    cx, cy, halfExtent, farWorldZ,
-                    punctualPosWS: default,
-                    punctualRangeSq: 0f,
-                    punctualPlanes: default,
-                    token);
-
+                var originWS = _hdrpCascadeOriginScratch[c];
+                var orthoRev = _hdrpCascadeOrthoRevScratch[c];
                 var relEye = frameCtx.Eye - originWS;
                 var orthoPos = new Vec3(Vec3.Dot(xAxis, relEye), Vec3.Dot(yAxis, relEye), Vec3.Dot(zAxis, relEye));
                 // proj.y MUST have opposite sign to D3D11 RT M22 because HDRP samples uv.y = ndc.y * 0.5 + 0.5.
@@ -4271,12 +4559,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     pos: orthoPos,
                     proj: hdProj,
                     atlasOffset: atlasOffset,
-                    worldTexelSize: worldTexelSize,
+                    worldTexelSize: _hdrpCascadeTexelSizeScratch[c],
                     normalBias: normalBias,
                     shadowMapSize: new Vec2(tileSize, tileSize));
             }
-
-            _device.ClearBindings();
 
             bool inter = settings.InterCascadeBorders;
             var borders = new Vec4(
@@ -4322,11 +4608,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneFrameContext frameCtx,
             in HdrpAllocatedPunctualShadow alloc,
             int flatBaseIndex,
-            int casterCount,
+            List<int> sphereCasterIndices,
             CancellationToken token)
         {
             var posRWS = alloc.PositionWS - frameCtx.Eye;
-            float rangeSq = alloc.FarPlane * alloc.FarPlane;
             Span<Vec4> planes = stackalloc Vec4[6];
 
             if (alloc.TileCount == 1)
@@ -4350,6 +4635,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ClearHdrpShadowAtlasTile(_hdrpPunctualShadowAtlas, vpX, vpY, HdrpPunctualTileSize);
                     var vp = lightViewPureRot * perspRev;
                     ExtractFrustumPlanes6(in vp, reversedZ: true, planes);
+                    _hdrpPunctualFaceIndices.Clear();
+                    for (int sIdx = 0; sIdx < sphereCasterIndices.Count; sIdx++)
+                    {
+                        int c = sphereCasterIndices[sIdx];
+                        ref readonly var b = ref _hdrpCasterBoundsScratch[c];
+                        if (AabbIntersectsFrustum(b.Min - alloc.PositionWS, b.Max - alloc.PositionWS, planes))
+                        {
+                            _hdrpPunctualFaceIndices.Add(c);
+                        }
+                    }
+
                     RenderHdrpShadowTile(
                         _hdrpPunctualShadowAtlas,
                         vpX,
@@ -4363,18 +4659,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         zAxis,
                         alloc.SlopeBias,
                         frameCtx,
-                        casterCount,
-                        isDirectional: false,
-                        default, default, default, default, default, default,
-                        0f, 0f, 0f, 0f,
-                        alloc.PositionWS,
-                        rangeSq,
-                        planes,
+                        _hdrpPunctualFaceIndices,
                         token);
 
                     _hdrpPunctualTileSlots[tileIdx] = new HdrpPunctualTileSlot
                     {
-                        Valid = true,
+                        Valid = !ForceDisableShadowCache,
                         SourceLightIndex = alloc.SourceIndex,
                         FaceIndex = 0,
                         IsPoint = false,
@@ -4434,6 +4724,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         0f, 0f, 0f, 1f);
                     var vp = lightViewPureRot * pointRev;
                     ExtractFrustumPlanes6(in vp, reversedZ: true, planes);
+                    _hdrpPunctualFaceIndices.Clear();
+                    for (int sIdx = 0; sIdx < sphereCasterIndices.Count; sIdx++)
+                    {
+                        int c = sphereCasterIndices[sIdx];
+                        ref readonly var b = ref _hdrpCasterBoundsScratch[c];
+                        if (AabbIntersectsFrustum(b.Min - alloc.PositionWS, b.Max - alloc.PositionWS, planes))
+                        {
+                            _hdrpPunctualFaceIndices.Add(c);
+                        }
+                    }
+
                     RenderHdrpShadowTile(
                         _hdrpPunctualShadowAtlas,
                         vpX,
@@ -4447,18 +4748,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         zAxis,
                         alloc.SlopeBias,
                         frameCtx,
-                        casterCount,
-                        isDirectional: false,
-                        default, default, default, default, default, default,
-                        0f, 0f, 0f, 0f,
-                        alloc.PositionWS,
-                        rangeSq,
-                        planes,
+                        _hdrpPunctualFaceIndices,
                         token);
 
                     _hdrpPunctualTileSlots[tileIdx] = new HdrpPunctualTileSlot
                     {
-                        Valid = true,
+                        Valid = !ForceDisableShadowCache,
                         SourceLightIndex = alloc.SourceIndex,
                         FaceIndex = face,
                         IsPoint = true,
@@ -4503,16 +4798,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Vec3 dirToLightLH,
             float slopeBias,
             SceneFrameContext frameCtx,
-            int casterCount,
-            bool isDirectional,
-            Vec3 xAxis, Vec3 yAxis, Vec3 zAxis,
-            Vec3 absX, Vec3 absY, Vec3 absZ,
-            float cx, float cy, float halfExtent, float farWorldZ,
-            Vec3 punctualPosWS,
-            float punctualRangeSq,
-            ReadOnlySpan<Vec4> punctualPlanes,
+            List<int> casterIndices,
             CancellationToken token)
         {
+            if (casterIndices.Count == 0)
+            {
+                return;
+            }
+
             long passFrameId = -(++_hdrpShadowPassSeq);
             var screen = new Vec4(tileSize, tileSize, 1f + 1f / tileSize, 1f + 1f / tileSize);
             _sharedHdrpShadowCasterFrameValues["_ScreenParams"] = screen;
@@ -4522,43 +4815,135 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _sharedHdrpShadowCasterFrameValues["_ShadowBias"] = Vec4.Zero;
             _sharedHdrpShadowCasterFrameValues["_LightDirection"] = new Vec4(dirToLightLH, 0f);
 
+            if (EnsureCbRingBuffer())
+            {
+                RenderHdrpShadowTileRingBuffered(
+                    atlasTarget, viewportX, viewportY, tileSize,
+                    in lightViewPureRot, in lightProjRev, shadowOriginWS,
+                    slopeBias, frameCtx, passFrameId, casterIndices, token);
+                return;
+            }
+
             var bindState = default(PassBindState);
             bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool allowInstancing = UsesInstancedDrawing;
+            var castersSpan = CollectionsMarshal.AsSpan(_hdrpShadowCastersScratch);
+            var indicesSpan = CollectionsMarshal.AsSpan(casterIndices);
 
-            for (int i = 0; i < casterCount; i++)
+            for (int ci = 0; ci < indicesSpan.Length; ci++)
             {
                 token.ThrowIfCancellationRequested();
-                ref readonly var b = ref _hdrpCasterBoundsScratch[i];
-                if (isDirectional)
-                {
-                    float px = Vec3.Dot(b.Center, xAxis);
-                    float ex = Vec3.Dot(b.Extent, absX);
-                    if (px + ex < cx - halfExtent || px - ex > cx + halfExtent) continue;
-                    float py = Vec3.Dot(b.Center, yAxis);
-                    float ey = Vec3.Dot(b.Extent, absY);
-                    if (py + ey < cy - halfExtent || py - ey > cy + halfExtent) continue;
-                    float pzMax = Vec3.Dot(b.Center, zAxis) + Vec3.Dot(b.Extent, absZ);
-                    if (pzMax < farWorldZ) continue;
-                }
-                else
-                {
-                    if (!AabbIntersectsSphereSq(b.Min, b.Max, punctualPosWS, punctualRangeSq)) continue;
-                    if (!AabbIntersectsFrustum(b.Min - punctualPosWS, b.Max - punctualPosWS, punctualPlanes)) continue;
-                }
-
-                var item = _hdrpShadowCastersScratch[i];
-                var mat = _materials[item.MaterialKey];
+                ref readonly var item = ref castersSpan[indicesSpan[ci]];
+                var mat = GetMaterialByKey(item.MaterialKey);
                 var shadowPass = mat.ShadowCasterPass;
                 if (shadowPass == null) continue;
-                var mesh = _meshes[item.MeshKey];
+                ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
                 bool isMirrored = IsMirroredTransform(item.WorldUnity);
                 bool frontCcw = !isMirrored;
                 bool twoSided = item.CastShadows == Renderer.ShadowCastingModeTwoSided;
 
+                if (allowInstancing && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
+                {
+                    int batchCount = 1;
+                    while (ci + batchCount < indicesSpan.Length
+                        && batchCount < instShadowPass.MaxBatchInstances
+                        && CanBatchRealShadowItems(in item, in castersSpan[indicesSpan[ci + batchCount]], isMirrored, twoSided))
+                    {
+                        batchCount++;
+                    }
+                    if (batchCount >= 2)
+                    {
+                        try
+                        {
+                            var cull = twoSided ? ShaderPreviewCull.Off : instShadowPass.Operation.Pass.State.Cull;
+                            var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, instShadowPass.Gpu.CanUseSplitDepth20);
+                            var (pipe, keepFragment) = GetHdrpShadowCasterPipeline(instShadowPass.Operation.Pass, instShadowPass.Gpu, cull, frontCcw, slopeBias, layout);
+                            if (!bindState.HasPipeline || bindState.LastPipeline != pipe)
+                            {
+                                _device.SetRenderPass(new PreviewRenderPassDesc(
+                                    ColorTarget: default,
+                                    DepthTarget: atlasTarget,
+                                    Pipeline: pipe,
+                                    ViewportX: viewportX,
+                                    ViewportY: viewportY,
+                                    ViewportWidth: tileSize,
+                                    ViewportHeight: tileSize));
+                                bindState.HasPipeline = true;
+                                bindState.LastPipeline = pipe;
+                                bindState.LastMaterialPass = null;
+                                bindState.InvalidateConstantBuffers();
+                            }
+
+                            var topology = instShadowPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
+                            BindMeshGeometry(in mesh, layout, topology, ref bindState);
+
+                            var shadowDrawCtx = default(DrawContext);
+                            shadowDrawCtx.Draw = item;
+                            if (!ReferenceEquals(bindState.LastMaterialPass, instShadowPass))
+                            {
+                                BindCompiledStageResources(mat, instShadowPass, instShadowPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                                    instShadowPass.Gpu.UnusedVertexParameter, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                    tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in shadowDrawCtx, ref bindState);
+                                if (keepFragment)
+                                {
+                                    BindCompiledStageResources(mat, instShadowPass, instShadowPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                                        unusedVertexParameter: null, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                        tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in shadowDrawCtx, ref bindState);
+                                }
+                                if (instShadowPass.Geometry != null)
+                                {
+                                    BindCompiledStageResources(mat, instShadowPass, instShadowPass.Geometry, ShaderPreviewProgramKind.Geometry,
+                                        null, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                        tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in shadowDrawCtx, ref bindState);
+                                }
+                                bindState.LastMaterialPass = instShadowPass;
+                            }
+
+                            PopulateInstancedBatchMatrixCaches(castersSpan, ci, batchCount, isMirrored, indexMap: indicesSpan);
+                            long drawSeq = ++_drawSeq;
+                            if (instShadowPass.Vertex.PerDrawBuffers.Length > 0)
+                            {
+                                UpdateInstancedStagePerDrawBuffers(instShadowPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                                    castersSpan, ci, batchCount, isMirrored, lightViewPureRot, lightProjRev, rebindPerDrawCbSlot,
+                                    frameCtx, ref shadowDrawCtx, mat.IsLinear, ref bindState, trackBindState: true, drawSeq, indexMap: indicesSpan);
+                            }
+                            if (keepFragment && instShadowPass.Fragment.PerDrawBuffers.Length > 0)
+                            {
+                                UpdateInstancedStagePerDrawBuffers(instShadowPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                                    castersSpan, ci, batchCount, isMirrored, lightViewPureRot, lightProjRev, rebindPerDrawCbSlot,
+                                    frameCtx, ref shadowDrawCtx, mat.IsLinear, ref bindState, trackBindState: true, drawSeq, indexMap: indicesSpan);
+                            }
+                            if (instShadowPass.Geometry is { PerDrawBuffers.Length: > 0 } igs)
+                            {
+                                UpdateInstancedStagePerDrawBuffers(igs, ShaderPreviewProgramKind.Geometry,
+                                    castersSpan, ci, batchCount, isMirrored, lightViewPureRot, lightProjRev, rebindPerDrawCbSlot,
+                                    frameCtx, ref shadowDrawCtx, mat.IsLinear, ref bindState, trackBindState: false, drawSeq, indexMap: indicesSpan);
+                            }
+
+                            _device.DrawIndexedInstanced(mesh.Count, batchCount, 0, 0, 0);
+                            LastFrameHdrpShadowDrawCount++;
+                            LastFrameDrawCallCount++;
+                            LastFrameInstancedDrawCallCount++;
+                            LastFrameInstancedInstanceCount += batchCount;
+                            ci += batchCount - 1;
+                            continue;
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        {
+                            bindState = default;
+                            if (_warnedPassErrors.Add((item.MaterialKey, "HdrpShadowCaster")))
+                            {
+                                Logger.Warning($"HDRP shadow caster pass skipped: {ex.Message}");
+                            }
+                        }
+                    }
+                }
+
                 try
                 {
                     var cull = twoSided ? ShaderPreviewCull.Off : shadowPass.Operation.Pass.State.Cull;
-                    var (pipe, keepFragment) = GetHdrpShadowCasterPipeline(shadowPass.Operation.Pass, shadowPass.Gpu, cull, frontCcw, slopeBias);
+                    var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, shadowPass.Gpu.CanUseSplitDepth20);
+                    var (pipe, keepFragment) = GetHdrpShadowCasterPipeline(shadowPass.Operation.Pass, shadowPass.Gpu, cull, frontCcw, slopeBias, layout);
                     if (!bindState.HasPipeline || bindState.LastPipeline != pipe)
                     {
                         _device.SetRenderPass(new PreviewRenderPassDesc(
@@ -4576,13 +4961,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
 
                     var topology = shadowPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
-                    if (bindState.LastVertexBuffer != mesh.Vertices || bindState.LastIndexBuffer != mesh.Indices || bindState.LastTopology != topology)
-                    {
-                        _device.SetGeometry(mesh.Vertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, topology);
-                        bindState.LastVertexBuffer = mesh.Vertices;
-                        bindState.LastIndexBuffer = mesh.Indices;
-                        bindState.LastTopology = topology;
-                    }
+                    BindMeshGeometry(in mesh, layout, topology, ref bindState);
 
                     var shadowDrawCtx = default(DrawContext);
                     shadowDrawCtx.Draw = item;
@@ -4651,6 +5030,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
 
                     _device.DrawIndexed(mesh.Count);
+                    LastFrameHdrpShadowDrawCount++;
+                    LastFrameDrawCallCount++;
                 }
                 catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
                 {
@@ -4658,6 +5039,333 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (_warnedPassErrors.Add((item.MaterialKey, "HdrpShadowCaster")))
                     {
                         Logger.Warning($"HDRP shadow caster pass skipped: {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        private void RenderHdrpShadowTileRingBuffered(
+            GpuTextureHandle atlasTarget,
+            int viewportX,
+            int viewportY,
+            int tileSize,
+            in Mat4 lightViewPureRot,
+            in Mat4 lightProjRev,
+            Vec3 shadowOriginWS,
+            float slopeBias,
+            SceneFrameContext frameCtx,
+            long passFrameId,
+            List<int> casterIndices,
+            CancellationToken token)
+        {
+            var bindState = default(PassBindState);
+            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool allowInstancing = UsesInstancedDrawing;
+            var castersSpan = CollectionsMarshal.AsSpan(_hdrpShadowCastersScratch);
+            var indicesSpan = CollectionsMarshal.AsSpan(casterIndices);
+            int totalCount = indicesSpan.Length;
+            int cursor = 0;
+
+            while (cursor < totalCount)
+            {
+                token.ThrowIfCancellationRequested();
+                int chunkCount = 0;
+                int chunkNeededBytes = 0;
+
+                while (cursor < totalCount && chunkCount < CbRingChunkMaxDraws)
+                {
+                    int casterIdx = indicesSpan[cursor];
+                    ref readonly var item = ref castersSpan[casterIdx];
+                    var mat = GetMaterialByKey(item.MaterialKey);
+                    var shadowPass = mat.ShadowCasterPass;
+                    if (shadowPass == null)
+                    {
+                        cursor++;
+                        continue;
+                    }
+
+                    ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                    bool isMirrored = IsMirroredTransform(item.WorldUnity);
+                    bool frontCcw = !isMirrored;
+                    bool twoSided = item.CastShadows == Renderer.ShadowCastingModeTwoSided;
+
+                    int batchCount = 1;
+                    bool isInstancedBatch = false;
+                    if (allowInstancing && shadowPass.InstancedPass is { MaxBatchInstances: >= 2 } instShadowPass)
+                    {
+                        while (cursor + batchCount < totalCount
+                            && batchCount < instShadowPass.MaxBatchInstances
+                            && CanBatchRealShadowItems(in item, in castersSpan[indicesSpan[cursor + batchCount]], isMirrored, twoSided))
+                        {
+                            batchCount++;
+                        }
+                        isInstancedBatch = batchCount >= 2;
+                    }
+
+                    var targetPass = isInstancedBatch ? shadowPass.InstancedPass! : shadowPass;
+                    var cull = twoSided ? ShaderPreviewCull.Off : targetPass.Operation.Pass.State.Cull;
+                    var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, targetPass.Gpu.CanUseSplitDepth20);
+
+                    bool keepFragment;
+                    byte flags = isInstancedBatch ? ChunkFlagInstanced : (byte)0;
+                    try
+                    {
+                        (_, keepFragment) = GetHdrpShadowCasterPipeline(targetPass.Operation.Pass, targetPass.Gpu, cull, frontCcw, slopeBias, layout);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        if (_warnedPassErrors.Add((item.MaterialKey, "HdrpShadowCaster")))
+                        {
+                            Logger.Warning($"HDRP shadow caster pass skipped: {ex.Message}");
+                        }
+                        cursor += batchCount;
+                        continue;
+                    }
+
+                    int itemBytes = isInstancedBatch
+                        ? MeasureInstancedPassCbRingBytes(targetPass, includeFragment: keepFragment, batchCount)
+                        : MeasurePassCbRingBytes(targetPass, includeFragment: keepFragment);
+                    if (chunkCount > 0 && chunkNeededBytes + itemBytes > _cbRingCapacity)
+                    {
+                        break;
+                    }
+
+                    if (keepFragment)
+                    {
+                        flags |= ChunkFlagIncludeFragment;
+                    }
+
+                    try
+                    {
+                        EnsurePassPerDrawBaseDataFresh(mat, targetPass, includeFragment: keepFragment,
+                            lightViewPureRot, lightProjRev, shadowOriginWS,
+                            tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        flags |= ChunkFlagSkipped;
+                        if (_warnedPassErrors.Add((item.MaterialKey, "HdrpShadowCaster")))
+                        {
+                            Logger.Warning($"HDRP shadow caster pass skipped: {ex.Message}");
+                        }
+                    }
+
+                    _chunkItemIndices[chunkCount] = cursor;
+                    _chunkBatchCounts[chunkCount] = batchCount;
+                    var drawCtx = default(DrawContext);
+                    drawCtx.Draw = item;
+                    _chunkDrawContexts[chunkCount] = drawCtx;
+                    _chunkMatrixCaches[chunkCount] = new DrawMatrixCache
+                    {
+                        World = item.WorldUnity,
+                        IsMirrored = isMirrored
+                    };
+                    _chunkDrawFlags[chunkCount] = flags;
+                    chunkNeededBytes += (flags & ChunkFlagSkipped) == 0 ? itemBytes : 0;
+                    chunkCount++;
+                    cursor += batchCount;
+                }
+
+                if (chunkCount == 0)
+                {
+                    break;
+                }
+
+                // Pack all per-draw and instanced CB slices for this chunk in ONE Map/Unmap.
+                _chunkSliceCount = 0;
+                if (chunkNeededBytes > 0)
+                {
+                    nint mappedBase = BeginCbRingChunkMap(chunkNeededBytes, out int startOffset);
+                    int writeOffset = startOffset;
+                    try
+                    {
+                        for (int k = 0; k < chunkCount; k++)
+                        {
+                            _chunkFirstSlice[k] = _chunkSliceCount;
+                            byte flags = _chunkDrawFlags[k];
+                            if ((flags & ChunkFlagSkipped) != 0)
+                            {
+                                continue;
+                            }
+
+                            int startCursor = _chunkItemIndices[k];
+                            int batchCount = _chunkBatchCounts[k];
+                            bool isInstanced = (flags & ChunkFlagInstanced) != 0;
+                            bool keepFragment = (flags & ChunkFlagIncludeFragment) != 0;
+                            ref readonly var item = ref castersSpan[indicesSpan[startCursor]];
+                            var mat = GetMaterialByKey(item.MaterialKey);
+                            if (isInstanced)
+                            {
+                                PackInstancedPassToRing(mappedBase, ref writeOffset, mat.ShadowCasterPass!.InstancedPass!, includeFragment: keepFragment,
+                                    castersSpan, startCursor, batchCount, _chunkMatrixCaches[k].IsMirrored, lightViewPureRot, lightProjRev,
+                                    frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, indexMap: indicesSpan);
+                            }
+                            else
+                            {
+                                var shadowPass = mat.ShadowCasterPass!;
+                                int seenShared = 0;
+                                PackPassPerDrawToRing(mappedBase, ref writeOffset, shadowPass, includeFragment: keepFragment,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev,
+                                    frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref seenShared);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _device.UnmapDynamicBuffer(_cbRingBuffer);
+                        _cbRingOffset = writeOffset;
+                    }
+                }
+                else
+                {
+                    for (int k = 0; k < chunkCount; k++)
+                    {
+                        _chunkFirstSlice[k] = 0;
+                    }
+                }
+
+                // Issue draws for this chunk.
+                for (int k = 0; k < chunkCount; k++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    byte flags = _chunkDrawFlags[k];
+                    if ((flags & ChunkFlagSkipped) != 0)
+                    {
+                        continue;
+                    }
+
+                    int startCursor = _chunkItemIndices[k];
+                    int batchCount = _chunkBatchCounts[k];
+                    bool isInstanced = (flags & ChunkFlagInstanced) != 0;
+                    ref readonly var item = ref castersSpan[indicesSpan[startCursor]];
+                    var mat = GetMaterialByKey(item.MaterialKey);
+                    var shadowPass = isInstanced ? mat.ShadowCasterPass!.InstancedPass! : mat.ShadowCasterPass!;
+                    ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                    bool frontCcw = !_chunkMatrixCaches[k].IsMirrored;
+                    bool twoSided = item.CastShadows == Renderer.ShadowCastingModeTwoSided;
+
+                    try
+                    {
+                        var cull = twoSided ? ShaderPreviewCull.Off : shadowPass.Operation.Pass.State.Cull;
+                        var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: true, shadowPass.Gpu.CanUseSplitDepth20);
+                        var (pipe, keepFragment) = GetHdrpShadowCasterPipeline(shadowPass.Operation.Pass, shadowPass.Gpu, cull, frontCcw, slopeBias, layout);
+                        if (!bindState.HasPipeline || bindState.LastPipeline != pipe)
+                        {
+                            _device.SetRenderPass(new PreviewRenderPassDesc(
+                                ColorTarget: default,
+                                DepthTarget: atlasTarget,
+                                Pipeline: pipe,
+                                ViewportX: viewportX,
+                                ViewportY: viewportY,
+                                ViewportWidth: tileSize,
+                                ViewportHeight: tileSize));
+                            bindState.HasPipeline = true;
+                            bindState.LastPipeline = pipe;
+                            bindState.LastMaterialPass = null;
+                            bindState.InvalidateConstantBuffers();
+                        }
+
+                        var topology = shadowPass.HasTessellation ? PreviewPrimitiveTopology.TrianglePatchList : PreviewPrimitiveTopology.TriangleList;
+                        BindMeshGeometry(in mesh, layout, topology, ref bindState);
+
+                        if (!ReferenceEquals(bindState.LastMaterialPass, shadowPass))
+                        {
+                            BindCompiledStageResources(mat, shadowPass, shadowPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                                shadowPass.Gpu.UnusedVertexParameter, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in _chunkDrawContexts[k], ref bindState, skipRingPerDrawBind: true);
+                            if (keepFragment)
+                            {
+                                BindCompiledStageResources(mat, shadowPass, shadowPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                                    unusedVertexParameter: null, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                    tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in _chunkDrawContexts[k], ref bindState, skipRingPerDrawBind: true);
+                            }
+                            if (shadowPass.Geometry != null)
+                            {
+                                BindCompiledStageResources(mat, shadowPass, shadowPass.Geometry, ShaderPreviewProgramKind.Geometry,
+                                    null, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                    tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in _chunkDrawContexts[k], ref bindState, skipRingPerDrawBind: true);
+                            }
+                            if (shadowPass.Hull != null)
+                            {
+                                BindCompiledStageResources(mat, shadowPass, shadowPass.Hull, ShaderPreviewProgramKind.Hull,
+                                    null, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                    tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in _chunkDrawContexts[k], ref bindState, skipRingPerDrawBind: true);
+                            }
+                            if (shadowPass.Domain != null)
+                            {
+                                BindCompiledStageResources(mat, shadowPass, shadowPass.Domain, ShaderPreviewProgramKind.Domain,
+                                    null, lightViewPureRot, lightProjRev, shadowOriginWS,
+                                    tileSize, tileSize, frameCtx.Time, frameCtx.DeltaTime, passFrameId, frameCtx, in _chunkDrawContexts[k], ref bindState, skipRingPerDrawBind: true);
+                            }
+                            bindState.LastMaterialPass = shadowPass;
+                        }
+
+                        int sliceCursor = _chunkFirstSlice[k];
+                        long drawSeq = ++_drawSeq;
+                        if (isInstanced)
+                        {
+                            if (shadowPass.Vertex.PerDrawBuffers.Length > 0)
+                            {
+                                BindInstancedStagePerDrawBuffersFromRing(shadowPass.Vertex, ShaderPreviewProgramKind.Vertex, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                            }
+                            if (keepFragment && shadowPass.Fragment.PerDrawBuffers.Length > 0)
+                            {
+                                BindInstancedStagePerDrawBuffersFromRing(shadowPass.Fragment, ShaderPreviewProgramKind.Pixel, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                            }
+                            if (shadowPass.Geometry is { PerDrawBuffers.Length: > 0 } igs)
+                            {
+                                BindInstancedStagePerDrawBuffersFromRing(igs, ShaderPreviewProgramKind.Geometry, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: false, drawSeq);
+                            }
+
+                            _device.DrawIndexedInstanced(mesh.Count, batchCount, 0, 0, 0);
+                            LastFrameHdrpShadowDrawCount++;
+                            LastFrameDrawCallCount++;
+                            LastFrameInstancedDrawCallCount++;
+                            LastFrameInstancedInstanceCount += batchCount;
+                        }
+                        else
+                        {
+                            if (shadowPass.Vertex.PerDrawBuffers.Length > 0)
+                            {
+                                BindStagePerDrawBuffersFromRing(shadowPass.Vertex, ShaderPreviewProgramKind.Vertex, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                            }
+                            if (keepFragment && shadowPass.Fragment.PerDrawBuffers.Length > 0)
+                            {
+                                BindStagePerDrawBuffersFromRing(shadowPass.Fragment, ShaderPreviewProgramKind.Pixel, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                            }
+                            if (shadowPass.Geometry is { PerDrawBuffers.Length: > 0 } sgs)
+                            {
+                                BindStagePerDrawBuffersFromRing(sgs, ShaderPreviewProgramKind.Geometry, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: false, drawSeq);
+                            }
+                            if (shadowPass.Hull is { PerDrawBuffers.Length: > 0 } shs)
+                            {
+                                BindStagePerDrawBuffersFromRing(shs, ShaderPreviewProgramKind.Hull, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: false, drawSeq);
+                            }
+                            if (shadowPass.Domain is { PerDrawBuffers.Length: > 0 } sds)
+                            {
+                                BindStagePerDrawBuffersFromRing(sds, ShaderPreviewProgramKind.Domain, ref sliceCursor,
+                                    ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: false, drawSeq);
+                            }
+
+                            _device.DrawIndexed(mesh.Count);
+                            LastFrameHdrpShadowDrawCount++;
+                            LastFrameDrawCallCount++;
+                        }
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        bindState = default;
+                        if (_warnedPassErrors.Add((item.MaterialKey, "HdrpShadowCaster")))
+                        {
+                            Logger.Warning($"HDRP shadow caster pass skipped: {ex.Message}");
+                        }
                     }
                 }
             }
@@ -4843,9 +5551,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 1, 5, 6, 1, 6, 2
             ];
 
-            var vb = _device.CreateBuffer(vertices, PreviewBufferKind.Vertex);
-            var ib = _device.CreateBuffer(indices, PreviewBufferKind.Index);
-            _hdrpDecalCubeMesh = new SceneMesh(vb, ib, indices.Length, new Vec3(-h), new Vec3(h));
+            _hdrpDecalCubeMesh = CreateSceneMesh(vertices, indices, new Vec3(-h), new Vec3(h));
             _hdrpDecalCubeInitialized = true;
         }
 
@@ -4891,7 +5597,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 var entry = projectors[i];
                 if (entry.Projector == null
-                    || !_materials.TryGetValue(entry.MaterialKey, out var mat)
+                    || !TryGetMaterial(entry.MaterialKey, out var mat)
                     || !mat.IsHdrpDecalProjector)
                 {
                     continue;
@@ -4923,6 +5629,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private readonly List<int> _hdrpDecalPrepassIndicesScratch = new();
+
         private void DrawHdrpDecalBufferPrepass(
             List<Scene3DShaderDraw> items,
             SceneFrameContext frameCtx,
@@ -4938,17 +5646,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            var bindState = default(PassBindState);
-            bindState.LastLightmapIndex = int.MinValue;
-            bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
-
-            for (int i = 0; i < items.Count; i++)
+            var span = CollectionsMarshal.AsSpan(items);
+            _hdrpDecalPrepassIndicesScratch.Clear();
+            for (int i = 0; i < span.Length; i++)
             {
-                token.ThrowIfCancellationRequested();
-                var item = items[i];
+                ref readonly var item = ref span[i];
                 if (item.IsFallbackPbr) continue;
-                var material = _materials[item.MaterialKey];
+                var material = GetMaterialByKey(item.MaterialKey);
                 bool useWdb = writeDecalBuffer && material.HdrpDecalBufferDepthPass != null;
                 var compiledPass = useWdb ? material.HdrpDecalBufferDepthPass : material.HdrpDepthPass;
                 if (compiledPass == null) continue;
@@ -4965,16 +5669,89 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     continue;
                 }
+                _hdrpDecalPrepassIndicesScratch.Add(i);
+            }
 
-                var mesh = _meshes[item.MeshKey];
+            if (_hdrpDecalPrepassIndicesScratch.Count == 0)
+            {
+                return;
+            }
+
+            var idxSpan = CollectionsMarshal.AsSpan(_hdrpDecalPrepassIndicesScratch);
+            var bindState = default(PassBindState);
+            bindState.LastLightmapIndex = int.MinValue;
+            bindState.LastFallbackMaterialKey = int.MinValue;
+            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool allowInstancing = UsesInstancedDrawing;
+
+            for (int ci = 0; ci < idxSpan.Length; ci++)
+            {
+                token.ThrowIfCancellationRequested();
+                ref readonly var item = ref span[idxSpan[ci]];
+                var material = GetMaterialByKey(item.MaterialKey);
+                bool useWdb = writeDecalBuffer && material.HdrpDecalBufferDepthPass != null;
+                var compiledPass = (useWdb ? material.HdrpDecalBufferDepthPass : material.HdrpDepthPass)!;
+                ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                bool isMirrored = IsMirroredTransform(item.WorldUnity);
                 var drawCtx = default(DrawContext);
                 ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                long drawSeq = ++_drawSeq;
+
+                if (allowInstancing && compiledPass.InstancedPass is { MaxBatchInstances: >= 2 } instPass)
+                {
+                    int batchCount = 1;
+                    while (ci + batchCount < idxSpan.Length
+                        && batchCount < instPass.MaxBatchInstances
+                        && CanBatchRealDepthItems(in item, in span[idxSpan[ci + batchCount]], isMirrored, instPass))
+                    {
+                        batchCount++;
+                    }
+                    if (batchCount >= 2)
+                    {
+                        try
+                        {
+                            int unusedSlice = 0;
+                            DrawInstancedRealBatchCore(
+                                colorTarget: useWdb ? _hdrpDecalPrepassTexture : default,
+                                material,
+                                instPass,
+                                in mesh,
+                                span,
+                                ci,
+                                batchCount,
+                                isMirrored,
+                                ref bindState,
+                                frameCtx,
+                                ref drawCtx,
+                                rebindPerDrawCbSlot,
+                                secondaryColorTarget: default,
+                                additionalColorTargets: null,
+                                drawSeq: drawSeq,
+                                depthOnly: !useWdb,
+                                useRingSlices: false,
+                                ref unusedSlice,
+                                indexMap: idxSpan);
+                            ci += batchCount - 1;
+                            continue;
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                        {
+                            bindState = default;
+                            bindState.LastLightmapIndex = int.MinValue;
+                            bindState.LastFallbackMaterialKey = int.MinValue;
+                            if (_warnedPassErrors.Add((item.MaterialKey, useWdb ? "HdrpDecalBufferDepth" : "HdrpDepthPrepass")))
+                            {
+                                Logger.Warning($"HDRP decal prepass skipped: {ex.Message}");
+                            }
+                        }
+                    }
+                }
+
                 var matrixCache = new DrawMatrixCache
                 {
                     World = item.WorldUnity,
-                    IsMirrored = IsMirroredTransform(item.WorldUnity)
+                    IsMirrored = isMirrored
                 };
-                long drawSeq = ++_drawSeq;
 
                 try
                 {
@@ -5023,7 +5800,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 token.ThrowIfCancellationRequested();
                 var vis = _visibleHdrpProjectorsScratch[i];
-                var material = _materials[vis.MaterialKey];
+                var material = GetMaterialByKey(vis.MaterialKey);
                 var compiledPass = material.Passes[0];
 
                 var drawCtx = default(DrawContext);
@@ -5089,7 +5866,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 token.ThrowIfCancellationRequested();
                 var vis = _visibleHdrpProjectorsScratch[i];
                 if (!vis.HasEmissive) continue;
-                var material = _materials[vis.MaterialKey];
+                var material = GetMaterialByKey(vis.MaterialKey);
                 var emissivePass = material.HdrpDecalEmissivePass;
                 if (emissivePass == null) continue;
 
@@ -5147,8 +5924,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_hdrpDecalPrepassTexture);
             if (_hdrpDecalCubeInitialized)
             {
-                ReleaseBuffer(_hdrpDecalCubeMesh.Vertices);
-                ReleaseBuffer(_hdrpDecalCubeMesh.Indices);
+                ReleaseSceneMesh(in _hdrpDecalCubeMesh);
                 _hdrpDecalCubeMesh = default;
                 _hdrpDecalCubeInitialized = false;
             }
@@ -5173,9 +5949,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpShadowDatas240Version = -1;
             _hdrpShadowBaseInitialized = false;
             _hdrpDirShadowCached = false;
+            Array.Clear(_hdrpCascadeCache);
             Array.Clear(_hdrpPunctualTileSlots);
             _hdrpShadowCastersScratch.Clear();
+            _hdrpShadowLbvhCount = 0;
+            _hdrpShadowLbvhHash = 0;
+            for (int i = 0; i < _hdrpCascadeCulledIndices.Length; i++)
+            {
+                _hdrpCascadeCulledIndices[i].Clear();
+            }
+            for (int i = 0; i < _hdrpPunctualSphereIndices.Length; i++)
+            {
+                _hdrpPunctualSphereIndices[i].Clear();
+            }
+            _hdrpPunctualFaceIndices.Clear();
             _hdrpShadowCasterPipelines.Clear();
+            _hdrpDepthPipelines.Clear();
             _sharedHdrpShadowCasterFrameValues.Clear();
             _hdrpPunctualCandidatesScratch.Clear();
             _hdrpAllocatedPunctualScratch.Clear();

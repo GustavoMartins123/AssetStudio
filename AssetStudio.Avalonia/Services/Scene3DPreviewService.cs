@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -689,6 +690,13 @@ public readonly struct ViewFrustum
     private readonly System.Numerics.Vector4 _near;
     private readonly System.Numerics.Vector4 _far;
 
+    internal System.Numerics.Vector4 Left => _left;
+    internal System.Numerics.Vector4 Right => _right;
+    internal System.Numerics.Vector4 Bottom => _bottom;
+    internal System.Numerics.Vector4 Top => _top;
+    internal System.Numerics.Vector4 Near => _near;
+    internal System.Numerics.Vector4 Far => _far;
+
     private ViewFrustum(
         System.Numerics.Vector4 left,
         System.Numerics.Vector4 right,
@@ -895,6 +903,67 @@ public static class Scene3DSceneBuilder
     private static readonly System.Numerics.Vector3 StudioFillLightColor = new(0.62f, 0.72f, 0.88f);
     private static readonly System.Numerics.Vector3 StudioAmbientColor = new(0.34f, 0.38f, 0.44f);
 
+    private sealed class EffectiveLightingCacheEntry
+    {
+        public readonly IReadOnlyList<Scene3DLightInfo>? SceneLightsRef;
+        public readonly Scene3DLightInfo?[]? SnapshotLightRefs;
+        public readonly Scene3DEnvironmentInfo? EnvironmentRef;
+        public readonly int[]? GroupSelections;
+        public readonly bool HasCameraPosition;
+        public readonly System.Numerics.Vector3 CameraPositionRH;
+        public readonly Scene3DEffectiveLighting Result;
+
+        public EffectiveLightingCacheEntry(
+            IReadOnlyList<Scene3DLightInfo>? sceneLightsRef,
+            Scene3DLightInfo?[]? snapshotLightRefs,
+            Scene3DEnvironmentInfo? environmentRef,
+            int[]? groupSelections,
+            bool hasCameraPosition,
+            System.Numerics.Vector3 cameraPositionRH,
+            Scene3DEffectiveLighting result)
+        {
+            SceneLightsRef = sceneLightsRef;
+            SnapshotLightRefs = snapshotLightRefs;
+            EnvironmentRef = environmentRef;
+            GroupSelections = groupSelections;
+            HasCameraPosition = hasCameraPosition;
+            CameraPositionRH = cameraPositionRH;
+            Result = result;
+        }
+
+        public bool MatchesLights(IReadOnlyList<Scene3DLightInfo>? sceneLights)
+        {
+            if (!ReferenceEquals(SceneLightsRef, sceneLights))
+            {
+                return false;
+            }
+
+            if (sceneLights == null)
+            {
+                return SnapshotLightRefs == null;
+            }
+
+            var snapshot = SnapshotLightRefs;
+            if (snapshot == null || snapshot.Length != sceneLights.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                if (!ReferenceEquals(snapshot[i], sceneLights[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private static EffectiveLightingCacheEntry? _cachedSceneEffectiveLighting;
+    private static EffectiveLightingCacheEntry? _cachedStudioEffectiveLighting;
+
     public static Scene3DEffectiveLighting ComputeEffectiveLighting(
         IReadOnlyList<Scene3DLightInfo>? sceneLights,
         bool useSceneLights,
@@ -903,7 +972,13 @@ public static class Scene3DSceneBuilder
     {
         if (!useSceneLights)
         {
-            return new Scene3DEffectiveLighting(
+            var studioCached = Volatile.Read(ref _cachedStudioEffectiveLighting);
+            if (studioCached != null && ReferenceEquals(studioCached.EnvironmentRef, environment))
+            {
+                return studioCached.Result;
+            }
+
+            var studioResult = new Scene3DEffectiveLighting(
                 StudioKeyLightDirection,
                 StudioKeyLightColor,
                 StudioFillLightDirection,
@@ -917,14 +992,84 @@ public static class Scene3DSceneBuilder
                 Environment = environment,
                 UseSceneLights = false
             };
+
+            Volatile.Write(
+                ref _cachedStudioEffectiveLighting,
+                new EffectiveLightingCacheEntry(null, null, environment, null, false, default, studioResult));
+            return studioResult;
         }
 
+        int groupCount = environment?.GroupSelectors.Length ?? 0;
+        var cached = Volatile.Read(ref _cachedSceneEffectiveLighting);
+        if (cached != null
+            && ReferenceEquals(cached.EnvironmentRef, environment)
+            && cached.MatchesLights(sceneLights))
+        {
+            if (groupCount == 0)
+            {
+                return cached.Result;
+            }
+
+            if (cached.HasCameraPosition == cameraPositionRH.HasValue
+                && (!cached.HasCameraPosition || cached.CameraPositionRH == cameraPositionRH!.Value))
+            {
+                return cached.Result;
+            }
+        }
+
+        Span<int> groupSelectionsSpan = groupCount == 0
+            ? Span<int>.Empty
+            : (groupCount <= 32 ? stackalloc int[groupCount] : new int[groupCount]);
+        if (groupCount > 0)
+        {
+            System.Numerics.Vector3? eyeUnity = cameraPositionRH is { } eye ? new(-eye.X, eye.Y, eye.Z) : null;
+            environment!.SelectGroups(eyeUnity, groupSelectionsSpan);
+            if (cached != null
+                && ReferenceEquals(cached.EnvironmentRef, environment)
+                && cached.MatchesLights(sceneLights)
+                && cached.GroupSelections != null
+                && groupSelectionsSpan.SequenceEqual(cached.GroupSelections))
+            {
+                return cached.Result;
+            }
+        }
+
+        var computed = ComputeEffectiveLightingCore(sceneLights, environment, groupSelectionsSpan);
+        Scene3DLightInfo?[]? lightRefSnapshot = null;
+        if (sceneLights != null)
+        {
+            int count = sceneLights.Count;
+            lightRefSnapshot = count == 0 ? Array.Empty<Scene3DLightInfo?>() : new Scene3DLightInfo?[count];
+            for (int i = 0; i < count; i++)
+            {
+                lightRefSnapshot[i] = sceneLights[i];
+            }
+        }
+
+        int[]? storedSelections = groupCount > 0 ? groupSelectionsSpan.ToArray() : null;
+        Volatile.Write(
+            ref _cachedSceneEffectiveLighting,
+            new EffectiveLightingCacheEntry(
+                sceneLights,
+                lightRefSnapshot,
+                environment,
+                storedSelections,
+                cameraPositionRH.HasValue,
+                cameraPositionRH.GetValueOrDefault(),
+                computed));
+        return computed;
+    }
+
+    private static Scene3DEffectiveLighting ComputeEffectiveLightingCore(
+        IReadOnlyList<Scene3DLightInfo>? sceneLights,
+        Scene3DEnvironmentInfo? environment,
+        ReadOnlySpan<int> selections)
+    {
         List<Scene3DLightInfo>? activeDirectionals = null;
         List<Scene3DLightInfo>? activeOthers = null;
         bool hdrp = environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
         // HDRP culls punctual lights against the actual render camera before uploading them.
         int additionalLimit = hdrp ? sceneLights?.Count ?? 0 : MaxAdditionalSceneLights;
-        var selections = environment?.SelectGroups(cameraPositionRH is { } eye ? new(-eye.X, eye.Y, eye.Z) : null) ?? [];
 
         if (sceneLights != null)
         {
@@ -1688,15 +1833,36 @@ public static class Scene3DSceneBuilder
     private sealed record UniqueMeshKey(Mesh Mesh, int FirstSubMesh, int SubMeshCount);
     private sealed record SpriteMeshKey(Sprite Sprite, bool FlipX, bool FlipY);
 
-    public static string GetUnityLayerName(int layer) => layer switch
+    private static readonly SearchValues<string> AuxiliaryNameSearchValues =
+        SearchValues.Create(AuxiliaryNameMarkers, StringComparison.OrdinalIgnoreCase);
+
+    private static readonly SearchValues<string> AuxiliaryMaterialSearchValues =
+        SearchValues.Create(["occlude", "collider", "invisible"], StringComparison.OrdinalIgnoreCase);
+
+    private static readonly string[] UnityLayerNames = CreateUnityLayerNames();
+
+    private static string[] CreateUnityLayerNames()
     {
-        0 => "Default",
-        1 => "TransparentFX",
-        2 => "Ignore Raycast",
-        4 => "Water",
-        5 => "UI",
-        _ => $"Layer {layer}"
-    };
+        var names = new string[32];
+        for (int i = 0; i < names.Length; i++)
+        {
+            names[i] = i switch
+            {
+                0 => "Default",
+                1 => "TransparentFX",
+                2 => "Ignore Raycast",
+                4 => "Water",
+                5 => "UI",
+                _ => $"Layer {i}"
+            };
+        }
+        return names;
+    }
+
+    public static string GetUnityLayerName(int layer) =>
+        (uint)layer < (uint)UnityLayerNames.Length
+            ? UnityLayerNames[layer]
+            : $"Layer {layer}";
 
     public static Scene3DPreviewSnapshot BuildFromSerializedFiles(
         IReadOnlyList<SerializedFile> files,
@@ -2301,6 +2467,7 @@ public static class Scene3DSceneBuilder
         var activeHierarchyCache = new Dictionary<Transform, bool>(Math.Max(64, gameObjects.Count / 2), ReferenceEqualityComparer.Instance);
         var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(128, ReferenceEqualityComparer.Instance);
         var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+        var stringPool = new Scene3DStringPool(256);
         var layerCounts = new int[32];
         var collectedLights = new List<Scene3DLightInfo>(32);
         var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
@@ -2446,11 +2613,11 @@ public static class Scene3DSceneBuilder
             Matrix4x4 world = transform != null
                 ? ConvertLeftHandedMatrixToRightHanded(ResolveWorldMatrix(transform, worldMatrixCache, visitingScratch))
                 : Matrix4x4.Identity;
-            string path = transform != null ? ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject");
+            string path = stringPool.Intern(transform != null ? ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject"));
             bool effectiveActive = transform != null ? ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string layerName = GetUnityLayerName(layer);
-            string sourceFile = go.assetsFile?.fileName ?? string.Empty;
+            string sourceFile = stringPool.Intern(go.assetsFile?.fileName);
             if (terrain != null && !terrain.m_TerrainData.IsNull)
             {
                 if (!terrain.m_TerrainData.TryGet(out var data))
@@ -2697,10 +2864,10 @@ public static class Scene3DSceneBuilder
                             uniqueMeshes.Add(new Scene3DUniqueMesh
                             {
                                 MeshIndex = uniqueIdx,
-                                Name = string.IsNullOrWhiteSpace(resolvedMesh.m_Name) ? $"Mesh_{uniqueIdx}" : resolvedMesh.m_Name,
+                                Name = stringPool.Intern(string.IsNullOrWhiteSpace(resolvedMesh.m_Name) ? $"Mesh_{uniqueIdx}" : resolvedMesh.m_Name),
                                 SourceMesh = resolvedMesh,
-                                MeshSourceFileName = resolvedMesh.assetsFile?.fileName ?? string.Empty,
-                                MeshOriginalPath = resolvedMesh.assetsFile?.originalPath,
+                                MeshSourceFileName = stringPool.Intern(resolvedMesh.assetsFile?.fileName),
+                                MeshOriginalPath = stringPool.InternNullable(resolvedMesh.assetsFile?.originalPath),
                                 MeshPathId = resolvedMesh.m_PathID,
                                 FirstSubMesh = uniqueFirstSub,
                                 SubMeshCount = uniqueSubCount,
@@ -2762,7 +2929,7 @@ public static class Scene3DSceneBuilder
                             MaskTextureIndex = maskTexIdx,
                             MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                             EmissionTextureIndex = emissionTexIdx,
-                            Name = string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name,
+                            Name = stringPool.Intern(string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name),
                             HierarchyPath = path,
                             Layer = layer,
                             LayerName = layerName,
@@ -2778,10 +2945,10 @@ public static class Scene3DSceneBuilder
                             IsToon = surface.IsToon,
                             ShadingMode = shadingMode,
                             EmissionColor = surface.EmissionColor,
-                            MaterialName = surface.MaterialName ?? string.Empty,
-                            ShaderName = surface.ShaderName ?? string.Empty,
-                            MaterialSourceFileName = surface.MaterialSourceFileName ?? string.Empty,
-                            MaterialAssetId = surface.MaterialAssetId,
+                            MaterialName = stringPool.Intern(surface.MaterialName),
+                            ShaderName = stringPool.Intern(surface.ShaderName),
+                            MaterialSourceFileName = stringPool.Intern(surface.MaterialSourceFileName),
+                            MaterialAssetId = stringPool.Intern(surface.MaterialAssetId),
                             MaterialPathId = surface.MaterialPathId,
                             MeshSourceFileName = uMesh.MeshSourceFileName,
                             MeshPathId = uMesh.MeshPathId,
@@ -3037,10 +3204,25 @@ public static class Scene3DSceneBuilder
         out System.Numerics.Vector3 focusMin,
         out System.Numerics.Vector3 focusMax)
     {
-        var candidates = items.Where(static i => !i.IsCollider && !i.IsShadowsOnly && i.IsActive).ToList();
+        var candidates = new List<Scene3DRenderItem>(Math.Min(items.Count, 4096));
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (!item.IsCollider && !item.IsShadowsOnly && item.IsActive)
+            {
+                candidates.Add(item);
+            }
+        }
         if (candidates.Count == 0)
         {
-            candidates = items.Where(static i => !i.IsCollider && !i.IsShadowsOnly).ToList();
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (!item.IsCollider && !item.IsShadowsOnly)
+                {
+                    candidates.Add(item);
+                }
+            }
         }
         if (candidates.Count == 0)
         {
@@ -3952,22 +4134,17 @@ public static class Scene3DSceneBuilder
 
     internal static bool IsLikelyAuxiliaryHelper(string? goName, string hierarchyPath, string? matName)
     {
-        string combined = $"{goName} {hierarchyPath}";
-        foreach (var marker in AuxiliaryNameMarkers)
+        if (!string.IsNullOrEmpty(goName) && goName.AsSpan().ContainsAny(AuxiliaryNameSearchValues))
         {
-            if (combined.Contains(marker, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
+            return true;
         }
-        if (!string.IsNullOrEmpty(matName))
+        if (!string.IsNullOrEmpty(hierarchyPath) && hierarchyPath.AsSpan().ContainsAny(AuxiliaryNameSearchValues))
         {
-            if (matName.Contains("occlude", StringComparison.OrdinalIgnoreCase)
-                || matName.Contains("collider", StringComparison.OrdinalIgnoreCase)
-                || matName.Contains("invisible", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
+            return true;
+        }
+        if (!string.IsNullOrEmpty(matName) && matName.AsSpan().ContainsAny(AuxiliaryMaterialSearchValues))
+        {
+            return true;
         }
         return false;
     }

@@ -77,19 +77,7 @@ public sealed class Scene3DSkyboxAndOriginTests
         using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
         renderer.AddMaterial(1, skyMeshScene);
         Assert.True(renderer.HasMaterial(1));
-
-        var materialsField = typeof(D3D11ShaderPreviewRenderer.SceneRenderer)
-            .GetField("_materials", BindingFlags.NonPublic | BindingFlags.Instance);
-        Assert.NotNull(materialsField);
-        var materialsDict = materialsField!.GetValue(renderer);
-        Assert.NotNull(materialsDict);
-        var indexer = materialsDict!.GetType().GetProperty("Item");
-        Assert.NotNull(indexer);
-        var sceneMaterial = indexer!.GetValue(materialsDict, [1]);
-        Assert.NotNull(sceneMaterial);
-        var transparentProp = sceneMaterial!.GetType().GetProperty("Transparent", BindingFlags.Public | BindingFlags.Instance);
-        Assert.NotNull(transparentProp);
-        Assert.False((bool)transparentProp!.GetValue(sceneMaterial)!);
+        Assert.False(renderer.IsMaterialTransparent(1));
     }
 
     [Fact]

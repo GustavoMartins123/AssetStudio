@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector2 = System.Numerics.Vector2;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -18,6 +19,18 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
     private const int FrameSize = ShaderPreviewService.RenderSize;
     private const int BokehPointStride = 28;
     internal const int VertexStride = 240; // 15 * Vector4 (Pos, Nrm, Tan, Col, UV0..7, BlendWeights, BlendIndices, BlendIndicesFloat)
+    internal const int PositionUv0VertexStride = 20;
+    internal const int ShadingVertexStride = 44;
+    internal const int ExtendedVertexStride = 176;
+    internal const int DefaultVertexStreamZeroOffset = 0;
+    internal const int DefaultVertexStreamOneOffset = 16;
+    internal const int DefaultVertexStreamUnitXOffset = 32;
+    internal static readonly NumericsVector4[] DefaultVertexStreamVectors =
+    [
+        NumericsVector4.Zero,
+        NumericsVector4.One,
+        NumericsVector4.UnitX
+    ];
     private static readonly NumericsMatrix4x4 Projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(ShaderPreviewCamera.FieldOfView, 1,
         ShaderPreviewCamera.Near, ShaderPreviewCamera.Far);
     private static readonly NumericsMatrix4x4 ReversedProjection = BuiltInLightingPreview.DepthProjection(Projection, reversedDepth: true);
@@ -1827,6 +1840,257 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         NumericsVector4 BlendWeights = default,
         NumericsVector4 BlendIndices = default,
         NumericsVector4 BlendIndicesFloat = default);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    internal readonly record struct PositionUv0Vertex(
+        NumericsVector3 Position,
+        NumericsVector2 Uv0);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    internal readonly record struct ShadingVertex(
+        NumericsVector3 Normal,
+        NumericsVector4 Tangent,
+        uint ColorRgba8,
+        NumericsVector2 Uv1,
+        uint Padding = 0);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    internal readonly record struct UInt4(uint X, uint Y, uint Z, uint W);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    internal readonly record struct ExtendedVertex(
+        NumericsVector4 ColorHdr,
+        NumericsVector4 Uv0Ext,
+        NumericsVector4 Uv1Ext,
+        NumericsVector4 Uv2,
+        NumericsVector4 Uv3,
+        NumericsVector4 Uv4,
+        NumericsVector4 Uv5,
+        NumericsVector4 Uv6,
+        NumericsVector4 Uv7,
+        NumericsVector4 BoneWeights,
+        UInt4 BoneIndices);
+
+    internal static GpuBufferHandle CreateDefaultVertexStreamBuffer(IShaderPreviewDevice device)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        return device.CreateBuffer<NumericsVector4>(DefaultVertexStreamVectors, PreviewBufferKind.Vertex);
+    }
+
+    internal static uint PackColorRgba8(NumericsVector4 color)
+    {
+        uint r = PackUnorm8Channel(color.X);
+        uint g = PackUnorm8Channel(color.Y);
+        uint b = PackUnorm8Channel(color.Z);
+        uint a = PackUnorm8Channel(color.W);
+        return r | (g << 8) | (b << 16) | (a << 24);
+    }
+
+    private static uint PackUnorm8Channel(float value)
+    {
+        if (!float.IsFinite(value))
+        {
+            return 0u;
+        }
+        float clamped = Math.Clamp(value, 0f, 1f);
+        return (uint)Math.Clamp((int)MathF.Round(clamped * 255f), 0, 255);
+    }
+
+    internal static bool IsExactRgba8Unorm(NumericsVector4 color) =>
+        IsExactUnorm8Channel(color.X) &&
+        IsExactUnorm8Channel(color.Y) &&
+        IsExactUnorm8Channel(color.Z) &&
+        IsExactUnorm8Channel(color.W);
+
+    private static bool IsExactUnorm8Channel(float value)
+    {
+        if (!float.IsFinite(value) || value < 0f || value > 1f)
+        {
+            return false;
+        }
+        float quantized = MathF.Round(value * 255f) / 255f;
+        return MathF.Abs(value - quantized) <= 1e-5f;
+    }
+
+    internal static void PackSplitStreams(
+        ReadOnlySpan<Vertex> vertices,
+        out PositionUv0Vertex[] stream0,
+        out ShadingVertex[] stream1,
+        out ExtendedVertex[]? stream2,
+        out bool isExtended)
+    {
+        isExtended = false;
+        for (int i = 0; i < vertices.Length; i++)
+        {
+            ref readonly var v = ref vertices[i];
+            if (v.Uv2 != default || v.Uv3 != default || v.Uv4 != default ||
+                v.Uv5 != default || v.Uv6 != default || v.Uv7 != default ||
+                v.Uv.Z != 0f || v.Uv.W != 0f ||
+                v.Uv1.Z != 0f || v.Uv1.W != 0f ||
+                !IsExactRgba8Unorm(v.Color) ||
+                v.BlendIndices != default ||
+                v.BlendIndicesFloat != default ||
+                (v.BlendWeights != default && v.BlendWeights != NumericsVector4.UnitX))
+            {
+                isExtended = true;
+                break;
+            }
+        }
+
+        stream0 = new PositionUv0Vertex[vertices.Length];
+        stream1 = new ShadingVertex[vertices.Length];
+        stream2 = isExtended ? new ExtendedVertex[vertices.Length] : null;
+
+        for (int i = 0; i < vertices.Length; i++)
+        {
+            ref readonly var v = ref vertices[i];
+            stream0[i] = new PositionUv0Vertex(
+                new NumericsVector3(v.Position.X, v.Position.Y, v.Position.Z),
+                new NumericsVector2(v.Uv.X, v.Uv.Y));
+            stream1[i] = new ShadingVertex(
+                new NumericsVector3(v.Normal.X, v.Normal.Y, v.Normal.Z),
+                v.Tangent,
+                PackColorRgba8(v.Color),
+                new NumericsVector2(v.Uv1.X, v.Uv1.Y));
+
+            if (stream2 != null)
+            {
+                UInt4 boneIndices = v.BlendIndices != default
+                    ? new UInt4(
+                        BitConverter.SingleToUInt32Bits(v.BlendIndices.X),
+                        BitConverter.SingleToUInt32Bits(v.BlendIndices.Y),
+                        BitConverter.SingleToUInt32Bits(v.BlendIndices.Z),
+                        BitConverter.SingleToUInt32Bits(v.BlendIndices.W))
+                    : v.BlendIndicesFloat != default
+                        ? new UInt4(
+                            (uint)Math.Max(0, (int)MathF.Round(v.BlendIndicesFloat.X)),
+                            (uint)Math.Max(0, (int)MathF.Round(v.BlendIndicesFloat.Y)),
+                            (uint)Math.Max(0, (int)MathF.Round(v.BlendIndicesFloat.Z)),
+                            (uint)Math.Max(0, (int)MathF.Round(v.BlendIndicesFloat.W)))
+                        : default;
+                stream2[i] = new ExtendedVertex(
+                    v.Color,
+                    v.Uv,
+                    v.Uv1,
+                    v.Uv2,
+                    v.Uv3,
+                    v.Uv4,
+                    v.Uv5,
+                    v.Uv6,
+                    v.Uv7,
+                    v.BlendWeights,
+                    boneIndices);
+            }
+        }
+    }
+
+    internal static bool CanUseSplitDepth20(IReadOnlyList<PreviewVertexAttribute> attributes)
+    {
+        for (int i = 0; i < attributes.Count; i++)
+        {
+            var attr = attributes[i];
+            string upper = attr.SemanticName.ToUpperInvariant();
+            if (upper == "POSITION" && attr.SemanticIndex == 0)
+            {
+                continue;
+            }
+            if (upper == "TEXCOORD" && (attr.SemanticIndex == 0 || (attr.SemanticIndex == 1 && attr.ByteOffset == 64)))
+            {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    internal static int[] GetVertexStreamStrides(PreviewVertexLayoutKind layout, int monolithicStride = VertexStride) => layout switch
+    {
+        PreviewVertexLayoutKind.Monolithic240 => [monolithicStride],
+        PreviewVertexLayoutKind.SplitCompact64 => [PositionUv0VertexStride, ShadingVertexStride, 0],
+        PreviewVertexLayoutKind.SplitExtended240 => [PositionUv0VertexStride, ShadingVertexStride, ExtendedVertexStride, 0],
+        PreviewVertexLayoutKind.SplitDepth20 => [PositionUv0VertexStride, 0],
+        _ => throw new ArgumentOutOfRangeException(nameof(layout), layout, "Unknown vertex layout kind.")
+    };
+
+    internal static PreviewVertexAttribute[] ResolveVertexAttributesForLayout(
+        IReadOnlyList<PreviewVertexAttribute> attributes,
+        PreviewVertexLayoutKind layout)
+    {
+        if (layout == PreviewVertexLayoutKind.Monolithic240 || attributes.Count == 0)
+        {
+            if (attributes is PreviewVertexAttribute[] arr)
+            {
+                return arr;
+            }
+            var copy = new PreviewVertexAttribute[attributes.Count];
+            for (int i = 0; i < attributes.Count; i++)
+            {
+                copy[i] = attributes[i];
+            }
+            return copy;
+        }
+
+        var resolved = new PreviewVertexAttribute[attributes.Count];
+        for (int i = 0; i < attributes.Count; i++)
+        {
+            resolved[i] = MapAttributeForSplitLayout(attributes[i], layout);
+        }
+        return resolved;
+    }
+
+    private static PreviewVertexAttribute MapAttributeForSplitLayout(
+        PreviewVertexAttribute attr,
+        PreviewVertexLayoutKind layout)
+    {
+        string upper = attr.SemanticName.ToUpperInvariant();
+        int idx = attr.SemanticIndex;
+        int comp = Math.Clamp(attr.ComponentCount, 1, 4);
+
+        if (layout == PreviewVertexLayoutKind.SplitDepth20)
+        {
+            return (upper, idx) switch
+            {
+                ("POSITION", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 0, Math.Min(comp, 3), PreviewVertexAttributeFormat.Float, InputSlot: 0),
+                ("TEXCOORD", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 12, Math.Min(comp, 2), PreviewVertexAttributeFormat.Float, InputSlot: 0),
+                ("TEXCOORD", 1) when attr.ByteOffset == 64 => new PreviewVertexAttribute(attr.SemanticName, 1, 12, Math.Min(comp, 2), PreviewVertexAttributeFormat.Float, InputSlot: 0),
+                ("COLOR", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, DefaultVertexStreamOneOffset, comp, PreviewVertexAttributeFormat.Float, InputSlot: 1),
+                ("BLENDWEIGHT" or "BLENDWEIGHTS", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, DefaultVertexStreamUnitXOffset, comp, PreviewVertexAttributeFormat.Float, InputSlot: 1),
+                _ => new PreviewVertexAttribute(attr.SemanticName, idx, DefaultVertexStreamZeroOffset, comp, attr.Format, InputSlot: 1)
+            };
+        }
+
+        if (layout == PreviewVertexLayoutKind.SplitCompact64)
+        {
+            return (upper, idx) switch
+            {
+                ("POSITION", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 0, Math.Min(comp, 3), PreviewVertexAttributeFormat.Float, InputSlot: 0),
+                ("TEXCOORD", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 12, Math.Min(comp, 2), PreviewVertexAttributeFormat.Float, InputSlot: 0),
+                ("TEXCOORD", 1) when attr.ByteOffset == 64 => new PreviewVertexAttribute(attr.SemanticName, 1, 12, Math.Min(comp, 2), PreviewVertexAttributeFormat.Float, InputSlot: 0),
+                ("NORMAL", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 0, Math.Min(comp, 3), PreviewVertexAttributeFormat.Float, InputSlot: 1),
+                ("TANGENT", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 12, comp, PreviewVertexAttributeFormat.Float, InputSlot: 1),
+                ("COLOR", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 28, 4, PreviewVertexAttributeFormat.Unorm8, InputSlot: 1),
+                ("TEXCOORD", 1) => new PreviewVertexAttribute(attr.SemanticName, 1, 32, Math.Min(comp, 2), PreviewVertexAttributeFormat.Float, InputSlot: 1),
+                ("BLENDWEIGHT" or "BLENDWEIGHTS", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, DefaultVertexStreamUnitXOffset, comp, PreviewVertexAttributeFormat.Float, InputSlot: 2),
+                _ => new PreviewVertexAttribute(attr.SemanticName, idx, DefaultVertexStreamZeroOffset, comp, attr.Format, InputSlot: 2)
+            };
+        }
+
+        // SplitExtended240: Slot 0 = PositionUv0 (20 B), Slot 1 = Shading (44 B), Slot 2 = Extended (176 B), Slot 3 = Default (Stride 0)
+        return (upper, idx) switch
+        {
+            ("POSITION", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 0, Math.Min(comp, 3), PreviewVertexAttributeFormat.Float, InputSlot: 0),
+            ("NORMAL", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 0, Math.Min(comp, 3), PreviewVertexAttributeFormat.Float, InputSlot: 1),
+            ("TANGENT", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 12, comp, PreviewVertexAttributeFormat.Float, InputSlot: 1),
+            ("COLOR", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 0, comp, PreviewVertexAttributeFormat.Float, InputSlot: 2),
+            ("TEXCOORD", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 16, comp, PreviewVertexAttributeFormat.Float, InputSlot: 2),
+            ("TEXCOORD", 1) when attr.ByteOffset == 64 => new PreviewVertexAttribute(attr.SemanticName, 1, 16, comp, PreviewVertexAttributeFormat.Float, InputSlot: 2),
+            ("TEXCOORD", 1) => new PreviewVertexAttribute(attr.SemanticName, 1, 32, comp, PreviewVertexAttributeFormat.Float, InputSlot: 2),
+            ("TEXCOORD", >= 2 and <= 7) => new PreviewVertexAttribute(attr.SemanticName, idx, 48 + (idx - 2) * 16, comp, PreviewVertexAttributeFormat.Float, InputSlot: 2),
+            ("BLENDWEIGHT" or "BLENDWEIGHTS", 0) => new PreviewVertexAttribute(attr.SemanticName, 0, 144, comp, PreviewVertexAttributeFormat.Float, InputSlot: 2),
+            ("BLENDINDICES", 0) when attr.Format == PreviewVertexAttributeFormat.UInt32 => new PreviewVertexAttribute(attr.SemanticName, 0, 160, comp, PreviewVertexAttributeFormat.UInt32, InputSlot: 2),
+            _ => new PreviewVertexAttribute(attr.SemanticName, idx, DefaultVertexStreamZeroOffset, comp, attr.Format, InputSlot: 3)
+        };
+    }
 
     private static (Vertex[], uint[]) BuildPlane() =>
         ([PlaneVertex(-1, -1, 0, 0), PlaneVertex(1, -1, 1, 0), PlaneVertex(1, 1, 1, 1), PlaneVertex(-1, 1, 0, 1)],

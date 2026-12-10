@@ -123,9 +123,11 @@ namespace AssetStudio
                 boundNames.Add(bind.Name);
                 int size = layouts.Max(l => l.Size);
                 var merged = SerializedShaderPreview.MergeConstantBufferParameters(bind.Name, layouts);
+                var instancedArrays = SerializedShaderPreview.MergeConstantBufferInstancedArrays(layouts);
                 buffers.Add(new ShaderPreviewBuffer(bind.Name, bind.Slot, size, merged)
                 {
-                    DescriptorSet = bind.DescriptorSet
+                    DescriptorSet = bind.DescriptorSet,
+                    InstancedArrays = instancedArrays
                 });
             }
             foreach (var (name, layouts) in layoutsByName)
@@ -136,7 +138,11 @@ namespace AssetStudio
                 }
                 int size = layouts.Max(l => l.Size);
                 var merged = SerializedShaderPreview.MergeConstantBufferParameters(name, layouts);
-                buffers.Add(new ShaderPreviewBuffer(name, -1, size, merged));
+                var instancedArrays = SerializedShaderPreview.MergeConstantBufferInstancedArrays(layouts);
+                buffers.Add(new ShaderPreviewBuffer(name, -1, size, merged)
+                {
+                    InstancedArrays = instancedArrays
+                });
             }
 
             return new ParsedPlayerParameterBlob(
@@ -1573,7 +1579,8 @@ namespace AssetStudio
                 }
                 buffers.Add(new ShaderPreviewBuffer(bind.Name, bind.Slot, size, mergedParams)
                 {
-                    DescriptorSet = bind.DescriptorSet
+                    DescriptorSet = bind.DescriptorSet,
+                    InstancedArrays = SerializedShaderPreview.MergeConstantBufferInstancedArrays(layouts)
                 });
             }
 

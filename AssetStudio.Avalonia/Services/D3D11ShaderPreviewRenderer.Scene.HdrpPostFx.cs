@@ -179,7 +179,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private void RenderHdrpDistortion(SceneFrameContext frameCtx, HashSet<int> rendered, CancellationToken token)
+        private void RenderHdrpDistortion(SceneFrameContext frameCtx, BitsetReadOnlySet rendered, CancellationToken token)
         {
             int count = _hdrpDistortionScratch.Count;
             if (count == 0)
@@ -208,14 +208,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 token.ThrowIfCancellationRequested();
                 var item = _hdrpDistortionScratch[i];
-                var material = _materials[item.MaterialKey];
+                var material = GetMaterialByKey(item.MaterialKey);
                 var distortionPass = material.HdrpDistortionPass;
                 if (distortionPass == null)
                 {
                     continue;
                 }
 
-                var mesh = _meshes[item.MeshKey];
+                ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
                 var drawCtx = default(DrawContext);
                 ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
                 var matrixCache = new DrawMatrixCache

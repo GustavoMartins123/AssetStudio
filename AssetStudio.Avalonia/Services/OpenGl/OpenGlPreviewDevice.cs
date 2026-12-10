@@ -61,12 +61,12 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     private GlGraphicsPipelineResource? _activeGraphicsPipeline;
     private GlComputePipelineResource? _activeComputePipeline;
     private GpuAppendBufferHandle _activeAppendTarget;
-    private GlBufferResource? _boundVertexBuffer;
+    private readonly BoundVertexStream[] _boundVertexStreams = new BoundVertexStream[8];
+    private int _boundVertexStreamCount;
     private GlBufferResource? _boundIndexBuffer;
-    private int _boundVertexStride;
     private PreviewPrimitiveTopology _activeTopology = PreviewPrimitiveTopology.TriangleList;
 
-    private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuBufferHandle> _boundConstantBuffers = new();
+    private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundConstantBuffer> _boundConstantBuffers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuTextureHandle> _boundTextures = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuSamplerHandle> _boundSamplers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundStructuredSource> _boundStructuredBuffers = new();
@@ -116,27 +116,16 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             : $"OpenGL {Math.Min(_caps.MajorVersion, 4)}.{Math.Min(_caps.MinorVersion, 1)} Core";
         BackendName = $"{profileLabel} ({_caps.ContextApi})";
 
-        Capabilities = new PreviewDeviceCapabilities(
-            SupportsCompute: true, // Native GL 4.3+ compute OR pure-C# DxbcComputeInterpreter fallback on GL 4.1
-            SupportsAppendBuffer: _profile.SupportsShaderStorageBuffers &&
-                _caps.SupportsImageLoadStore &&
-                _caps.MaxFragmentShaderStorageBlocks >= 2,
-            SupportsVertexRenderTargetArrayIndex: true, // Native ARB_shader_viewport_layer_array OR synthesized pass-through GS
-            SupportsClipControlZeroToOne: _profile.UseClipControlZeroToOne,
-            SupportsS3tc: _caps.SupportsS3tc,
-            SupportsRgtc: _caps.SupportsRgtc,
-            SupportsBptc: _caps.SupportsBptc,
-            MaxMsaaSamples: _caps.MaxMsaaSamples,
-            IsSoftwareRenderer: _caps.IsSoftwareRenderer,
-            SupportsNativeSpirV: false,
-            SupportsNativeDxil: false,
-            SupportsSeparateSamplers: false,
-            MaxColorAttachments: 8);
-
+        int uboAlignment = 256;
         try
         {
             using (_context.EnterScope())
             {
+                int queriedAlign = _gl.GetInteger(GlDispatchTable.GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT);
+                if (queriedAlign > 0)
+                {
+                    uboAlignment = queriedAlign;
+                }
                 _gl.Enable(GlDispatchTable.GL_TEXTURE_CUBE_MAP_SEAMLESS);
                 if (_profile.UseClipControlZeroToOne && _gl.ClipControl != null)
                 {
@@ -165,6 +154,27 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             Dispose();
             throw;
         }
+
+        Capabilities = new PreviewDeviceCapabilities(
+            SupportsCompute: true, // Native GL 4.3+ compute OR pure-C# DxbcComputeInterpreter fallback on GL 4.1
+            SupportsAppendBuffer: _profile.SupportsShaderStorageBuffers &&
+                _caps.SupportsImageLoadStore &&
+                _caps.MaxFragmentShaderStorageBlocks >= 2,
+            SupportsVertexRenderTargetArrayIndex: true, // Native ARB_shader_viewport_layer_array OR synthesized pass-through GS
+            SupportsClipControlZeroToOne: _profile.UseClipControlZeroToOne,
+            SupportsS3tc: _caps.SupportsS3tc,
+            SupportsRgtc: _caps.SupportsRgtc,
+            SupportsBptc: _caps.SupportsBptc,
+            MaxMsaaSamples: _caps.MaxMsaaSamples,
+            IsSoftwareRenderer: _caps.IsSoftwareRenderer,
+            SupportsNativeSpirV: false,
+            SupportsNativeDxil: false,
+            SupportsSeparateSamplers: false,
+            MaxColorAttachments: 8,
+            SupportsConstantBufferRange: true,
+            ConstantBufferOffsetAlignment: uboAlignment,
+            SupportsMapNoOverwriteCb: true,
+            SupportsInstancedDrawing: true);
     }
 
     public IDisposable EnterContextScope() => _context.EnterScope();
@@ -240,6 +250,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             resource.ByteSize = data.Length;
         }
         _gl.BindBuffer(target, 0);
+        resource.ConstantReadbackCache = null;
 
         if (resource.CpuShadow != null || (!_profile.SupportsComputeShaders && resource.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource))
         {
@@ -257,6 +268,36 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                     resource.CpuShadow.AsSpan(data.Length).Clear();
                 }
             }
+        }
+    }
+
+    public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
+    {
+        var resource = GetBuffer(buffer);
+        uint target = MapBufferTarget(resource.Kind);
+        uint flags = GlDispatchTable.GL_MAP_WRITE_BIT |
+            (noOverwrite ? GlDispatchTable.GL_MAP_UNSYNCHRONIZED_BIT : GlDispatchTable.GL_MAP_INVALIDATE_BUFFER_BIT);
+        _gl.BindBuffer(target, resource.GlBuffer);
+        void* mapped = _gl.MapBufferRange(target, 0, resource.ByteSize, flags);
+        _gl.BindBuffer(target, 0);
+        if (mapped == null)
+        {
+            throw new InvalidOperationException("OpenGL glMapBufferRange returned a null pointer.");
+        }
+        resource.ConstantReadbackCache = null;
+        return (nint)mapped;
+    }
+
+    public void UnmapDynamicBuffer(GpuBufferHandle buffer)
+    {
+        var resource = GetBuffer(buffer);
+        uint target = MapBufferTarget(resource.Kind);
+        _gl.BindBuffer(target, resource.GlBuffer);
+        _ = _gl.UnmapBuffer(target);
+        _gl.BindBuffer(target, 0);
+        if (resource.CpuShadow != null)
+        {
+            resource.CpuShadow = ReadGlBufferBytes(resource.GlBuffer, resource.ByteSize);
         }
     }
 
@@ -803,7 +844,8 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             program = _gl.LinkProgramStages(CollectionsMarshal.AsSpan(compiledShaders));
             ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers);
 
-            var attributeBindings = BuildVertexAttributeBindings(translated.VertexInputs, desc.VertexAttributes);
+            var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
+            var attributeBindings = BuildVertexAttributeBindings(translated.VertexInputs, resolvedAttrs);
             vao = _gl.GenVertexArray();
             _gl.CheckError("CreateGraphicsPipeline");
 
@@ -903,7 +945,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                     throw new ArgumentOutOfRangeException(nameof(descAttrs),
                         $"Vertex attribute '{attr.SemanticName}{attr.SemanticIndex}' has negative byte offset {attr.ByteOffset}.");
                 }
-                list.Add(new VertexAttributeSlot(input.Location, attr.ComponentCount, attr.ByteOffset, input.ComponentType));
+                list.Add(new VertexAttributeSlot(input.Location, attr.ComponentCount, attr.ByteOffset, attr.InputSlot, attr.Format, input.ComponentType));
             }
         }
         return list.ToArray();
@@ -922,7 +964,8 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _boundComputeOutputBuffers.Clear();
         _boundComputeOutputTextures.Clear();
         _activeAppendTarget = default;
-        _boundVertexBuffer = null;
+        Array.Clear(_boundVertexStreams);
+        _boundVertexStreamCount = 0;
         _boundIndexBuffer = null;
         _gl.UseProgram(0);
     }
@@ -1195,10 +1238,29 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology)
     {
-        _boundVertexBuffer = GetBuffer(vertexBuffer);
+        _boundVertexStreams[0] = new BoundVertexStream(GetBuffer(vertexBuffer), vertexStride, 0);
+        _boundVertexStreamCount = 1;
         _boundIndexBuffer = GetBuffer(indexBuffer);
-        _boundVertexStride = vertexStride;
         _activeTopology = topology;
+    }
+
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
+    {
+        if (streams.Length > _boundVertexStreams.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(streams),
+                $"OpenGL preview supports at most {_boundVertexStreams.Length} simultaneous vertex streams.");
+        }
+        for (int i = 0; i < streams.Length; i++)
+        {
+            var s = streams[i];
+            _boundVertexStreams[i] = new BoundVertexStream(s.Buffer.IsValid ? GetBuffer(s.Buffer) : null, s.Stride, s.Offset);
+        }
+        _boundVertexStreamCount = streams.Length;
+        if (indexBuffer.IsValid)
+        {
+            _boundIndexBuffer = GetBuffer(indexBuffer);
+        }
     }
 
     public void SetTopology(PreviewPrimitiveTopology topology) => _activeTopology = topology;
@@ -1210,7 +1272,16 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     }
 
     public void SetConstantBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
-        _boundConstantBuffers[(stage, slot)] = buffer;
+        _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, 0, 0);
+
+    public void SetConstantBufferRange(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer, int byteOffset, int byteSize)
+    {
+        if (byteOffset < 0 || byteSize < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), "Constant buffer range offset and size must be non-negative.");
+        }
+        _boundConstantBuffers[(stage, slot)] = new BoundConstantBuffer(buffer, byteOffset, byteSize);
+    }
 
     public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture) =>
         _boundTextures[(stage, slot)] = texture;
@@ -1240,17 +1311,57 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     public void DrawIndexed(int indexCount, int startIndex = 0)
     {
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawIndexed.");
-        if (_boundVertexBuffer == null || _boundIndexBuffer == null)
+        if (_boundVertexStreamCount == 0 || _boundIndexBuffer == null)
         {
             throw new InvalidOperationException("Vertex and index buffers must be bound before DrawIndexed.");
         }
 
         ApplyGraphicsBindings(pipeline);
-        BindPipelineVao(pipeline, _boundVertexBuffer, _boundIndexBuffer, _boundVertexStride);
+        BindPipelineVao(pipeline, _boundIndexBuffer);
         PrepareTopology(_activeTopology, pipeline.Translated.TessellationControlPoints);
 
         nuint indexByteOffset = (nuint)(startIndex * sizeof(uint));
         _gl.DrawElements(MapTopology(_activeTopology), indexCount, GlDispatchTable.GL_UNSIGNED_INT, (void*)indexByteOffset);
+        _gl.BindVertexArray(0);
+        if (_activeAppendTarget.IsValid && _gl.MemoryBarrier != null)
+        {
+            _gl.MemoryBarrier(GlDispatchTable.GL_SHADER_STORAGE_BARRIER_BIT | GlDispatchTable.GL_ATOMIC_COUNTER_BARRIER_BIT);
+        }
+    }
+
+    public void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
+    {
+        if (indexCount <= 0 || instanceCount <= 0)
+        {
+            return;
+        }
+        var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawIndexedInstanced.");
+        if (_boundVertexStreamCount == 0 || _boundIndexBuffer == null)
+        {
+            throw new InvalidOperationException("Vertex and index buffers must be bound before DrawIndexedInstanced.");
+        }
+
+        ApplyGraphicsBindings(pipeline);
+        BindPipelineVao(pipeline, _boundIndexBuffer);
+        PrepareTopology(_activeTopology, pipeline.Translated.TessellationControlPoints);
+
+        uint mode = MapTopology(_activeTopology);
+        void* indexByteOffset = (void*)(nuint)(startIndex * sizeof(uint));
+        if (startInstance != 0 && _gl.DrawElementsInstancedBaseVertexBaseInstance != null)
+        {
+            _gl.DrawElementsInstancedBaseVertexBaseInstance(mode, indexCount, GlDispatchTable.GL_UNSIGNED_INT,
+                indexByteOffset, instanceCount, baseVertex, checked((uint)startInstance));
+        }
+        else if (baseVertex != 0)
+        {
+            _gl.DrawElementsInstancedBaseVertex(mode, indexCount, GlDispatchTable.GL_UNSIGNED_INT,
+                indexByteOffset, instanceCount, baseVertex);
+        }
+        else
+        {
+            _gl.DrawElementsInstanced(mode, indexCount, GlDispatchTable.GL_UNSIGNED_INT,
+                indexByteOffset, instanceCount);
+        }
         _gl.BindVertexArray(0);
         if (_activeAppendTarget.IsValid && _gl.MemoryBarrier != null)
         {
@@ -1387,11 +1498,23 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     private void DispatchCpuComputeFallback(GlComputePipelineResource pipeline, uint groupsX, uint groupsY, uint groupsZ)
     {
         var cbs = new Dictionary<int, byte[]>();
-        foreach (var ((stage, slot), handle) in _boundConstantBuffers)
+        foreach (var ((stage, slot), bound) in _boundConstantBuffers)
         {
             if (stage == ShaderPreviewProgramKind.Compute)
             {
-                cbs[slot] = ReadBufferBytes(GetBuffer(handle));
+                var buf = GetBuffer(bound.Handle);
+                byte[] full = ReadBufferBytes(buf);
+                if (bound.ByteOffset > 0 || bound.ByteSize > 0)
+                {
+                    int len = bound.ByteSize > 0
+                        ? Math.Min(bound.ByteSize, Math.Max(0, full.Length - bound.ByteOffset))
+                        : Math.Max(0, full.Length - bound.ByteOffset);
+                    cbs[slot] = full.AsSpan(bound.ByteOffset, len).ToArray();
+                }
+                else
+                {
+                    cbs[slot] = full;
+                }
             }
         }
 
@@ -1554,10 +1677,20 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         foreach (var ub in bindings)
         {
             var stage = MapFromDxbcStage(ub.Stage);
-            if (_boundConstantBuffers.TryGetValue((stage, ub.DxbcSlot), out var handle))
+            if (_boundConstantBuffers.TryGetValue((stage, ub.DxbcSlot), out var bound))
             {
-                var buf = GetBuffer(handle);
-                _gl.BindBufferBase(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer);
+                var buf = GetBuffer(bound.Handle);
+                if (bound.ByteOffset > 0 || bound.ByteSize > 0)
+                {
+                    int size = bound.ByteSize > 0
+                        ? Math.Min(bound.ByteSize, Math.Max(1, buf.ByteSize - bound.ByteOffset))
+                        : Math.Max(1, buf.ByteSize - bound.ByteOffset);
+                    _gl.BindBufferRange(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer, bound.ByteOffset, size);
+                }
+                else
+                {
+                    _gl.BindBufferBase(GlDispatchTable.GL_UNIFORM_BUFFER, (uint)ub.BindingPoint, buf.GlBuffer);
+                }
             }
         }
     }
@@ -1678,27 +1811,100 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         throw new NotSupportedException("Append buffers cannot be bound as GL 4.1 texture buffers.");
     }
 
-    private void BindPipelineVao(GlGraphicsPipelineResource pipeline, GlBufferResource vb, GlBufferResource ib, int stride)
+    private void BindPipelineVao(GlGraphicsPipelineResource pipeline, GlBufferResource ib)
     {
         _gl.BindVertexArray(pipeline.Vao);
-        _gl.BindBuffer(GlDispatchTable.GL_ARRAY_BUFFER, vb.GlBuffer);
         _gl.BindBuffer(GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER, ib.GlBuffer);
 
+        uint lastArrayBuffer = 0;
         foreach (var attr in pipeline.VertexAttributes)
         {
+            int streamIndex = (uint)attr.InputSlot < (uint)_boundVertexStreamCount ? attr.InputSlot : 0;
+            var stream = _boundVertexStreams[streamIndex];
+            if (stream.Buffer == null)
+            {
+                _gl.DisableVertexAttribArray((uint)attr.Location);
+                continue;
+            }
+
+            if (stream.Stride == 0)
+            {
+                BindConstantVertexAttribute(attr, stream.Buffer, stream.Offset + attr.ByteOffset);
+                continue;
+            }
+
+            if (stream.Buffer.GlBuffer != lastArrayBuffer)
+            {
+                _gl.BindBuffer(GlDispatchTable.GL_ARRAY_BUFFER, stream.Buffer.GlBuffer);
+                lastArrayBuffer = stream.Buffer.GlBuffer;
+            }
             _gl.EnableVertexAttribArray((uint)attr.Location);
-            if (attr.ComponentType is DxbcComponentType.SInt32 or DxbcComponentType.UInt32)
+            _gl.VertexAttribDivisor((uint)attr.Location, 0);
+            void* offsetPtr = (void*)(nuint)(stream.Offset + attr.ByteOffset);
+            if (attr.Format == PreviewVertexAttributeFormat.Unorm8)
+            {
+                _gl.VertexAttribPointer((uint)attr.Location, 4, GlDispatchTable.GL_UNSIGNED_BYTE, 1,
+                    stream.Stride, offsetPtr);
+            }
+            else if (attr.Format == PreviewVertexAttributeFormat.UInt32 ||
+                     attr.ComponentType is DxbcComponentType.SInt32 or DxbcComponentType.UInt32)
             {
                 _gl.VertexAttribIPointer((uint)attr.Location, attr.ComponentCount,
-                    attr.ComponentType == DxbcComponentType.UInt32 ? GlDispatchTable.GL_UNSIGNED_INT : GlDispatchTable.GL_INT,
-                    stride, (void*)(nuint)attr.ByteOffset);
+                    attr.ComponentType == DxbcComponentType.SInt32 ? GlDispatchTable.GL_INT : GlDispatchTable.GL_UNSIGNED_INT,
+                    stream.Stride, offsetPtr);
             }
             else
             {
                 _gl.VertexAttribPointer((uint)attr.Location, attr.ComponentCount, GlDispatchTable.GL_FLOAT, 0,
-                    stride, (void*)(nuint)attr.ByteOffset);
+                    stream.Stride, offsetPtr);
             }
         }
+    }
+
+    private void BindConstantVertexAttribute(VertexAttributeSlot attr, GlBufferResource buffer, int byteOffset)
+    {
+        _gl.DisableVertexAttribArray((uint)attr.Location);
+        byte[] bytes = buffer.ConstantReadbackCache ??= ReadBufferBytes(buffer);
+        if (attr.Format == PreviewVertexAttributeFormat.UInt32 ||
+            attr.ComponentType is DxbcComponentType.SInt32 or DxbcComponentType.UInt32)
+        {
+            uint* vals = stackalloc uint[4];
+            for (int c = 0; c < 4; c++)
+            {
+                int pos = byteOffset + c * 4;
+                vals[c] = pos >= 0 && pos + 4 <= bytes.Length
+                    ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(pos, 4))
+                    : 0u;
+            }
+            _gl.VertexAttribI4uiv((uint)attr.Location, vals);
+            return;
+        }
+
+        float* floats = stackalloc float[4];
+        floats[0] = 0f;
+        floats[1] = 0f;
+        floats[2] = 0f;
+        floats[3] = 1f;
+        if (attr.Format == PreviewVertexAttributeFormat.Unorm8)
+        {
+            for (int c = 0; c < 4; c++)
+            {
+                int pos = byteOffset + c;
+                floats[c] = pos >= 0 && pos < bytes.Length ? bytes[pos] / 255f : (c == 3 ? 1f : 0f);
+            }
+        }
+        else
+        {
+            int count = Math.Clamp(attr.ComponentCount, 1, 4);
+            for (int c = 0; c < count; c++)
+            {
+                int pos = byteOffset + c * 4;
+                floats[c] = pos >= 0 && pos + 4 <= bytes.Length
+                    ? BitConverter.Int32BitsToSingle(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(pos, 4)))
+                    : (c == 3 ? 1f : 0f);
+            }
+        }
+        _gl.VertexAttrib4fv((uint)attr.Location, floats);
     }
 
     private void PrepareTopology(PreviewPrimitiveTopology topology, int patchVertices)
@@ -1944,9 +2150,12 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        if (ReferenceEquals(_boundVertexBuffer, resource))
+        for (int i = 0; i < _boundVertexStreamCount; i++)
         {
-            _boundVertexBuffer = null;
+            if (ReferenceEquals(_boundVertexStreams[i].Buffer, resource))
+            {
+                _boundVertexStreams[i] = default;
+            }
         }
         if (ReferenceEquals(_boundIndexBuffer, resource))
         {
@@ -1960,6 +2169,27 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         if (resource.GlBuffer != 0)
         {
             _gl.DeleteBuffer(resource.GlBuffer);
+        }
+    }
+
+    public void DestroyGraphicsPipeline(GpuGraphicsPipelineHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_graphicsPipelines.Remove(handle.Id, out var pipeline))
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_activeGraphicsPipeline, pipeline))
+        {
+            _activeGraphicsPipeline = null;
+        }
+        if (pipeline.Vao != 0)
+        {
+            _gl.DeleteVertexArray(pipeline.Vao);
+        }
+        if (pipeline.Program != 0)
+        {
+            _gl.DeleteProgram(pipeline.Program);
         }
     }
 
@@ -2524,7 +2754,9 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _computePipelines.TryGetValue(handle.Id, out var res) ? res : throw new InvalidOperationException($"Invalid GPU compute pipeline handle {handle.Id}.");
 
     private readonly record struct GlTextureFormatInfo(uint InternalFormat, uint PixelFormat, uint PixelType, bool IsCompressed);
-    private readonly record struct VertexAttributeSlot(int Location, int ComponentCount, int ByteOffset, DxbcComponentType ComponentType);
+    private readonly record struct VertexAttributeSlot(int Location, int ComponentCount, int ByteOffset, int InputSlot, PreviewVertexAttributeFormat Format, DxbcComponentType ComponentType);
+    private readonly record struct BoundVertexStream(GlBufferResource? Buffer, int Stride, int Offset);
+    private readonly record struct BoundConstantBuffer(GpuBufferHandle Handle, int ByteOffset, int ByteSize);
 
     private readonly record struct BoundStructuredSource(
         GpuBufferHandle Buffer,
@@ -2556,6 +2788,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         internal int StructureStride { get; }
         internal bool Mutable { get; }
         internal byte[]? CpuShadow { get; set; }
+        internal byte[]? ConstantReadbackCache { get; set; }
     }
 
     private sealed class GlComputeBufferResource
