@@ -776,6 +776,74 @@ namespace AssetStudio.Tests
             return JsonSerializer.Serialize(catalog, new JsonSerializerOptions { WriteIndented = true });
         }
 
+        [Fact]
+        public void RuntimeDetection_FindsCatalogsInDeepAndCrowdedFolders_AndVisitsLinkedFoldersOnce()
+        {
+            var tempRoot = CreateTempDirectory("addressables_every_folder");
+            var link = Path.Combine(tempRoot, "Game_Data", "StreamingAssets", "aa", "crowd", "d000", "back_to_game");
+            try
+            {
+                var aaDir = Path.Combine(tempRoot, "Game_Data", "StreamingAssets", "aa");
+                var deepDir = Path.Combine(aaDir, "a", "b", "c", "d", "e", "f", "g");
+                var lateDir = Path.Combine(aaDir, "crowd", "zz");
+                Directory.CreateDirectory(deepDir);
+                Directory.CreateDirectory(lateDir);
+                for (int i = 0; i < 600; i++)
+                {
+                    Directory.CreateDirectory(Path.Combine(aaDir, "crowd", $"d{i:D3}"));
+                }
+
+                var expected = new[]
+                {
+                    Path.Combine(aaDir, "catalog.json"),
+                    Path.Combine(deepDir, "catalog_deep.json"),
+                    Path.Combine(lateDir, "catalog_late.json")
+                };
+                foreach (var catalog in expected)
+                {
+                    File.WriteAllText(catalog, "{\"m_ProviderIds\":[],\"m_InternalIds\":[]}");
+                }
+
+                CreateDirectoryLink(link, tempRoot);
+                Assert.True(File.Exists(Path.Combine(link, "Game_Data", "StreamingAssets", "aa", "catalog.json")));
+
+                var detection = new ProjectRuntimeDetector().Detect(tempRoot);
+                Assert.True(detection.HasAddressables);
+                Assert.Equal(
+                    expected.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase),
+                    detection.AddressablesCatalogPaths);
+            }
+            finally
+            {
+                try { Directory.Delete(link); } catch { }
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        private static void CreateDirectoryLink(string link, string target)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    ArgumentList = { "/c", "mklink", "/J", link, target },
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                })!;
+                process.StandardOutput.ReadToEnd();
+                process.StandardError.ReadToEnd();
+                process.WaitForExit();
+                Assert.Equal(0, process.ExitCode);
+            }
+            else
+            {
+                Directory.CreateSymbolicLink(link, target);
+            }
+        }
+
         private static string CreateTempDirectory(string prefix)
         {
             var path = Path.Combine(Path.GetTempPath(), "AssetStudioTests_" + prefix + "_" + Guid.NewGuid().ToString("N"));

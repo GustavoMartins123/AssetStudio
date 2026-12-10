@@ -1,13 +1,16 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Enumeration;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace AssetStudio.Analysis;
 
@@ -17,8 +20,6 @@ public sealed class ProjectRuntimeDetector
     public const int MinExpectedMetadataVersion = 16;
     public const int MaxExpectedMetadataVersion = 100;
     private const string SignatureSchemaVersion = "project-analysis-sig-v2";
-    private const int MaxDirectoryVisits = 512;
-    private const int MaxSearchDepth = 4;
 
     private static readonly string[] GameAssemblyNames =
     {
@@ -743,69 +744,148 @@ public sealed class ProjectRuntimeDetector
         IReadOnlyList<string> dataDirectories,
         CancellationToken cancellationToken)
     {
-        var catalogs = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+        var catalogs = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var visitedDirectories = new ConcurrentDictionary<string, byte>(pathComparer);
+        var parallelOptions = new ParallelOptions
+        {
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = Environment.ProcessorCount
+        };
+        var enumerationOptions = new EnumerationOptions
+        {
+            AttributesToSkip = 0,
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = false,
+            ReturnSpecialDirectories = false
+        };
 
-        void CollectInDirectory(string rootDir, int maxDepth)
+        void WalkTree(string startPath, string startRealPath, ConcurrentBag<string> links)
+        {
+            var level = new List<(string Path, string RealPath)> { (startPath, startRealPath) };
+            while (level.Count > 0)
+            {
+                var nextLevel = new ConcurrentBag<(string Path, string RealPath)>();
+                Parallel.ForEach(level, parallelOptions, directory =>
+                {
+                    if (!visitedDirectories.TryAdd(directory.RealPath, 0))
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        var entries = new FileSystemEnumerable<(string FullPath, string Name, bool IsDirectory, bool IsLink)>(
+                            directory.Path,
+                            static (ref FileSystemEntry entry) => (
+                                entry.ToFullPath(),
+                                entry.FileName.ToString(),
+                                entry.IsDirectory,
+                                (entry.Attributes & FileAttributes.ReparsePoint) != 0),
+                            enumerationOptions)
+                        {
+                            ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                                entry.IsDirectory || entry.FileName.StartsWith("catalog", StringComparison.OrdinalIgnoreCase)
+                        };
+
+                        foreach (var entry in entries)
+                        {
+                            if (!entry.IsDirectory)
+                            {
+                                if (IsAddressablesCatalogFileName(entry.Name))
+                                {
+                                    catalogs.TryAdd(entry.FullPath, 0);
+                                }
+                            }
+                            else if (entry.IsLink)
+                            {
+                                links.Add(entry.FullPath);
+                            }
+                            else
+                            {
+                                nextLevel.Add((entry.FullPath, Path.Combine(directory.RealPath, entry.Name)));
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                });
+
+                level = nextLevel.ToList();
+            }
+        }
+
+        void CollectInDirectory(string rootDir)
         {
             if (!Directory.Exists(rootDir))
             {
                 return;
             }
 
-            var queue = new Queue<(string Dir, int Depth)>();
-            queue.Enqueue((rootDir, 0));
-            var visited = 0;
-
-            while (queue.Count > 0 && visited < MaxDirectoryVisits)
+            var pending = new List<string> { Path.GetFullPath(rootDir) };
+            while (pending.Count > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var (current, depth) = queue.Dequeue();
-                visited++;
-
-                try
+                pending.Sort(pathComparer);
+                var links = new ConcurrentBag<string>();
+                foreach (var start in pending)
                 {
-                    foreach (var file in Directory.EnumerateFiles(current, "catalog*.*", SearchOption.TopDirectoryOnly))
-                    {
-                        var fileName = Path.GetFileName(file);
-                        if (IsAddressablesCatalogFileName(fileName) && seen.Add(file))
-                        {
-                            catalogs.Add(file);
-                        }
-                    }
+                    WalkTree(start, ResolveRealDirectoryPath(start), links);
+                }
 
-                    if (depth < maxDepth)
-                    {
-                        foreach (var subDir in Directory.EnumerateDirectories(current))
-                        {
-                            queue.Enqueue((subDir, depth + 1));
-                        }
-                    }
-                }
-                catch
-                {
-                }
+                pending = links.ToList();
             }
         }
 
-        // Priority: standard *_Data/StreamingAssets/aa locations
         foreach (var dataDir in dataDirectories)
         {
-            CollectInDirectory(Path.Combine(dataDir, "StreamingAssets", "aa"), maxDepth: 4);
-            CollectInDirectory(Path.Combine(dataDir, "StreamingAssets"), maxDepth: 3);
+            CollectInDirectory(Path.Combine(dataDir, "StreamingAssets", "aa"));
+            CollectInDirectory(Path.Combine(dataDir, "StreamingAssets"));
         }
 
-        CollectInDirectory(Path.Combine(fullRoot, "StreamingAssets", "aa"), maxDepth: 4);
-        CollectInDirectory(Path.Combine(fullRoot, "aa"), maxDepth: 3);
+        CollectInDirectory(Path.Combine(fullRoot, "StreamingAssets", "aa"));
+        CollectInDirectory(Path.Combine(fullRoot, "aa"));
 
-        // Fallback bounded shallow scan if no catalog found in standard StreamingAssets/aa paths
-        if (catalogs.Count == 0)
+        if (catalogs.IsEmpty)
         {
-            CollectInDirectory(fullRoot, maxDepth: MaxSearchDepth - 1);
+            CollectInDirectory(fullRoot);
         }
 
-        catalogs.Sort(StringComparer.OrdinalIgnoreCase);
-        return catalogs;
+        var result = catalogs.Keys.ToList();
+        result.Sort(StringComparer.OrdinalIgnoreCase);
+        return result;
+    }
+
+    private static string ResolveRealDirectoryPath(string path)
+    {
+        var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root))
+        {
+            return fullPath;
+        }
+
+        var realPath = root;
+        var parts = fullPath.Substring(root.Length).Split(
+            new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+            StringSplitOptions.RemoveEmptyEntries);
+        foreach (var part in parts)
+        {
+            realPath = Path.Combine(realPath, part);
+            try
+            {
+                var target = new DirectoryInfo(realPath).ResolveLinkTarget(returnFinalTarget: true);
+                if (target != null)
+                {
+                    realPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target.FullName));
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return Path.TrimEndingDirectorySeparator(realPath);
     }
 
     private static bool IsAddressablesCatalogFileName(string fileName)
