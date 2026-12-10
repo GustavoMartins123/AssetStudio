@@ -36,14 +36,19 @@ public sealed record Scene3DShaderPrepareOptions(
         init => ScenePipeline = value ? RenderPipelineKind.Urp : null;
     }
     internal bool? Use2DRenderer { get; init; }
+    internal Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
     internal IReadOnlyDictionary<string, NumericsVector4>? ShaderVectors { get; init; }
+    internal bool HasHeightFogVolumes { get; init; }
+    internal bool HasSceneShadowmask { get; init; }
     internal Scene3DUniqueMesh? TerrainMesh { get; init; }
     internal Scene3DTerrainLayerBindings? TerrainLayers { get; init; }
 
     internal static Scene3DShaderPrepareOptions? ForEnvironment(Scene3DShaderPrepareOptions? options, Scene3DEnvironmentInfo? environment)
     {
         if (environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
-            return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Hdrp };
+            return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Hdrp,
+                HdrpSettings = environment.HdrpSettings, ShaderVectors = environment.ShaderVectors,
+                HasHeightFogVolumes = environment.HeightFog is { Volumes.Length: > 0 } };
         if (environment?.UsesUniversalPipeline != true) return options;
         return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Urp, ShaderVectors = environment.ShaderVectors,
             Use2DRenderer = options?.Use2DRenderer ?? (environment.DefaultRenderer == PlayerRenderPipelineSettings.Renderer2D) };
@@ -130,11 +135,14 @@ internal sealed record ShaderPreviewScene(
     internal TerrainPreviewMesh? TerrainMesh { get; init; }
     internal string? SampleFontName { get; init; }
     internal bool UniversalPipeline { get; init; }
+    internal bool HasHeightFogVolumes { get; init; }
+    internal Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
     internal int RenderQueue { get; init; } = 2000;
     internal RenderPipelineKind PipelineKind { get; init; } = RenderPipelineKind.BuiltIn;
     internal IRenderPipelineProvider? PipelineProvider { get; init; }
     internal IReadOnlyDictionary<string, ShaderPreviewStructuredBufferData>? StructuredBuffers { get; init; }
     internal bool LinearColorSpace { get; init; }
+    internal ShaderPreviewDraw? HdrpDepthDraw { get; init; }
     internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
 }
@@ -210,7 +218,8 @@ internal static partial class ShaderPreviewService
         bool sceneCameraTextures = false,
         ShaderPreviewSceneCache? cache = null,
         Scene3DShaderPrepareOptions? sceneOptions = null,
-        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null,
+        RenderPipelineKind? fallbackPipelineHint = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         return PrepareCore(shader: null, reader, material,
@@ -223,7 +232,8 @@ internal static partial class ShaderPreviewService
             cache ?? ShaderPreviewSceneCache.Shared,
             sceneOptions,
             forceLinearSkybox: false,
-            isPassCompatible: isPassCompatible);
+            isPassCompatible: isPassCompatible,
+            fallbackPipelineHint: fallbackPipelineHint);
     }
 
     internal static ShaderPreviewScene PrepareSkyboxFromReader(ShaderPreviewReader reader,
@@ -250,7 +260,8 @@ internal static partial class ShaderPreviewService
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
         RenderPipelineRegistry? pipelineRegistry = null, bool sceneCameraTextures = false,
-        ShaderPreviewSceneCache? cache = null)
+        ShaderPreviewSceneCache? cache = null,
+        RenderPipelineKind? fallbackPipelineHint = null)
     {
         ArgumentNullException.ThrowIfNull(shader);
         cancellationToken.ThrowIfCancellationRequested();
@@ -275,7 +286,8 @@ internal static partial class ShaderPreviewService
         var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
         var reader = effectiveCache.GetOrAddReader(shader);
         return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
-            lights, pipelineRegistry, sceneCameraTextures, effectiveCache, sceneOptions: null, forceLinearSkybox: false);
+            lights, pipelineRegistry, sceneCameraTextures, effectiveCache, sceneOptions: null, forceLinearSkybox: false,
+            fallbackPipelineHint: fallbackPipelineHint);
     }
 
     internal static ShaderPreviewScene PrepareForScene3D(Shader shader, Material? material,
@@ -341,7 +353,8 @@ internal static partial class ShaderPreviewService
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights,
         RenderPipelineRegistry? pipelineRegistry, bool sceneCameraTextures, ShaderPreviewSceneCache cache,
         Scene3DShaderPrepareOptions? sceneOptions, bool forceLinearSkybox,
-        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null,
+        RenderPipelineKind? fallbackPipelineHint = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         bool unity2019_3 = shader?.version is [2019, 3, ..];
@@ -385,7 +398,7 @@ internal static partial class ShaderPreviewService
                 textureSlots[name] = slot;
             }
         }
-        if (sceneOptions?.ShaderVectors is { } shaderVectors)
+        if (sceneOptions is { ShaderVectors: { } shaderVectors, ScenePipeline: not RenderPipelineKind.Hdrp })
         {
             foreach (var (name, value) in shaderVectors)
                 values.TryAdd(name, value);
@@ -408,6 +421,13 @@ internal static partial class ShaderPreviewService
         var registry = pipelineRegistry ?? RenderPipelineRegistry.Default;
         IRenderPipelineProvider pipelineProvider;
         ShaderPreviewSubShader subShader;
+        RenderPipelineKind? effectiveFallbackHint = serialized
+            && lightingPass == BuiltInLightingPass.None
+            && cameraPreview == null
+            && !guiShader
+            && !uiElements
+                ? fallbackPipelineHint
+                : null;
         if (sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp)
         {
             pipelineProvider = HdrpRenderPipelineProvider.Instance;
@@ -420,20 +440,57 @@ internal static partial class ShaderPreviewService
             subShader = UrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader)
                 ?? throw new NotSupportedException($"'{reader.Name}' has no executable Universal Render Pipeline SubShader.");
         }
-        else if (ReferenceEquals(registry, RenderPipelineRegistry.Default) &&
-            RenderPipelineDetector.Detect(reader) == RenderPipelineKind.Urp)
+        else if (ReferenceEquals(registry, RenderPipelineRegistry.Default))
         {
-            // Respect Unity SubShader priority order: when the first executable SubShader is URP,
-            // do not let BuiltInRenderPipelineProvider skip past it to a fallback Built-in SubShader.
-            pipelineProvider = UrpRenderPipelineProvider.Instance;
-            subShader = pipelineProvider.SelectSubShader(reader, shadowFilter)
-                ?? throw new NotSupportedException($"'{reader.Name}' has no executable Universal Render Pipeline SubShader.");
+            var readerPipeline = RenderPipelineDetector.Detect(reader, effectiveFallbackHint);
+            if (readerPipeline == RenderPipelineKind.Urp)
+            {
+                // Respect Unity SubShader priority order: when the first executable SubShader is URP
+                // (explicit tag/name/LightMode, URP CBuffer signature, or URP project fallback hint),
+                // do not let BuiltInRenderPipelineProvider skip past it or reject tagless URP globals.
+                var urpSub = UrpRenderPipelineProvider.Instance.SelectSubShader(reader, shadowFilter)
+                    ?? UrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader);
+                if (urpSub != null)
+                {
+                    pipelineProvider = UrpRenderPipelineProvider.Instance;
+                    subShader = urpSub;
+                }
+                else if (effectiveFallbackHint == RenderPipelineKind.Urp && RenderPipelineDetector.Detect(reader) != RenderPipelineKind.Urp)
+                {
+                    pipelineProvider = registry.Resolve(reader, shadowFilter, out subShader);
+                }
+                else
+                {
+                    throw new NotSupportedException($"'{reader.Name}' has no executable Universal Render Pipeline SubShader.");
+                }
+            }
+            else if (readerPipeline == RenderPipelineKind.Hdrp)
+            {
+                var hdrpSub = HdrpRenderPipelineProvider.Instance.SelectSubShader(reader, shadowFilter)
+                    ?? HdrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader);
+                if (hdrpSub != null)
+                {
+                    pipelineProvider = HdrpRenderPipelineProvider.Instance;
+                    subShader = hdrpSub;
+                }
+                else
+                {
+                    pipelineProvider = registry.Resolve(reader, shadowFilter, out subShader);
+                }
+            }
+            else
+            {
+                pipelineProvider = registry.Resolve(reader, shadowFilter, out subShader);
+            }
         }
         else
         {
             pipelineProvider = registry.Resolve(reader, shadowFilter, out subShader);
         }
-        var detectedPipelineKind = sceneOptions?.ScenePipeline ?? RenderPipelineDetector.Detect(subShader, reader.Name);
+        var detectedPipelineKind = sceneOptions?.ScenePipeline
+            ?? (pipelineProvider.Kind != RenderPipelineKind.BuiltIn
+                ? pipelineProvider.Kind
+                : RenderPipelineDetector.Detect(subShader, reader.Name));
         bool isBuiltInPipeline = pipelineProvider.Kind == RenderPipelineKind.BuiltIn;
         bool linearColorSpace = forceLinearSkybox || detectedPipelineKind != RenderPipelineKind.BuiltIn;
         if (linearColorSpace)
@@ -475,6 +532,10 @@ internal static partial class ShaderPreviewService
             {
                 geometry = ShaderPreviewGeometry.UiElements;
             }
+            if (textShader || reader.Name.StartsWith("UI/", StringComparison.OrdinalIgnoreCase))
+            {
+                values.TryAdd("unity_GUIZTestMode", new NumericsVector4(8, 0, 0, 0));
+            }
         }
         var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
         string? sampleFontName = null;
@@ -497,7 +558,7 @@ internal static partial class ShaderPreviewService
         var allPassDefinitions = passes.Select(item => item.Pass).ToArray();
         int renderQueue = ResolveRenderQueue(material, subShader);
         var hdrpColorPass = pipelineProvider.Kind == RenderPipelineKind.Hdrp
-            ? HdrpRenderPipelineProvider.SelectColorPass(reader.Name, allPassDefinitions, values, renderQueue) : null;
+            ? HdrpRenderPipelineProvider.SelectColorPass(reader.Name, allPassDefinitions, values, renderQueue, sceneOptions?.HdrpSettings) : null;
         bool rendering2D = sceneOptions is { UseUniversalPipeline: true, Use2DRenderer: true }
             && geometry != ShaderPreviewGeometry.Skybox;
         var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(allPassDefinitions
@@ -590,8 +651,8 @@ internal static partial class ShaderPreviewService
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
                 var pass = hdrpColorPass != null
-                    ? WithReaderLock(owner, () => HdrpRenderPipelineProvider.PrepareColorPass(
-                        owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate))
+                    ? WithReaderLock(owner, () => HdrpRenderPipelineProvider.PreparePass(
+                        owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions))
                     : PrepareColorPassWithFallback(
                         owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
                         forceLinearSkybox ? null : sceneOptions,
@@ -629,6 +690,14 @@ internal static partial class ShaderPreviewService
             }
         }
         var preparedDraws = operations.OfType<ShaderPreviewDraw>().ToArray();
+        if (sceneOptions is { ScenePipeline: RenderPipelineKind.Hdrp, ShaderVectors.Count: > 0 })
+        {
+            foreach (var draw in preparedDraws)
+            foreach (var stage in draw.Pass.Stages)
+            foreach (var buffer in stage.Buffers)
+            foreach (var parameter in buffer.Parameters)
+                if (sceneOptions.ShaderVectors.TryGetValue(parameter.Name, out var value)) values.TryAdd(parameter.Name, value);
+        }
         if (preparedDraws.Length == 0
             || (primaryUniversalForwardFailed && srpPassErrors is { Count: > 0 } && preparedDraws.All(IsSecondarySrpDefaultUnlit)))
         {
@@ -940,6 +1009,30 @@ internal static partial class ShaderPreviewService
 
         ShaderPreviewDraw? shadowCasterDraw = null;
         ShaderPreviewDraw? forwardAddDraw = null;
+        ShaderPreviewDraw? hdrpDepthDraw = null;
+        if (sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp && hdrpColorPass is { LightMode: not "DBufferMesh" } && renderQueue <= 2500)
+        {
+            var color = preparedDraws[0].Pass;
+            bool needsDepth = color.State.ZTest == ShaderPreviewDepth.Equal;
+            if (needsDepth || sceneOptions.HdrpSettings is { Decals: true })
+            {
+                string depthMode = color.LightMode == "ForwardOnly" ? "DepthForwardOnly" : "DepthOnly";
+                var depth = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+                    p.Pass.LightMode.Equals(depthMode, StringComparison.OrdinalIgnoreCase) &&
+                    !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
+                if (depth.Pass != null)
+                {
+                    var pass = WithReaderLock(depth.Reader, () => HdrpRenderPipelineProvider.PreparePass(
+                        depth.Reader, depth.Sub, depth.Pass, enabled, values, effectivePassPredicate, sceneOptions.HdrpSettings, sceneOptions));
+                    hdrpDepthDraw = new(pass, lights[0]);
+                    PrepareInputs(hdrpDepthDraw, output: null);
+                }
+                else if (needsDepth)
+                {
+                    throw new NotSupportedException($"HDRP pass '{color.PassName}' tests for equal depth and requires '{depthMode}'.");
+                }
+            }
+        }
         if (sceneOptions != null && !forceLinearSkybox
             && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles)
         {
@@ -989,10 +1082,13 @@ internal static partial class ShaderPreviewService
             StereoLayout = cameraTextures.Contains(ImageEffectPreview.MainTexture) ? cameraPreview?.StereoLayout : null,
             TerrainMesh = terrainMesh, SampleFontName = sampleFontName,
             UniversalPipeline = detectedPipelineKind == RenderPipelineKind.Urp,
+            HdrpSettings = sceneOptions?.HdrpSettings,
+            HasHeightFogVolumes = sceneOptions?.HasHeightFogVolumes == true,
             RenderQueue = renderQueue,
             PipelineKind = detectedPipelineKind, PipelineProvider = pipelineProvider,
             StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
             LinearColorSpace = linearColorSpace,
+            HdrpDepthDraw = hdrpDepthDraw,
             ShadowCasterDraw = shadowCasterDraw,
             ForwardAddDraw = forwardAddDraw
         };
@@ -1839,11 +1935,15 @@ internal static partial class ShaderPreviewService
         IRenderPipelineProvider? pipelineProvider = null,
         bool reversedZ = false)
     {
-        bool cube = dimension == ShaderPreviewTextureDimension.Cube;
+        bool cube = dimension is ShaderPreviewTextureDimension.Cube or ShaderPreviewTextureDimension.TextureCubeArray;
         string normalized = (declared ?? string.Empty).Trim().ToLowerInvariant();
-        if (cube && normalized == "_skybox")
+        if (dimension == ShaderPreviewTextureDimension.Cube && normalized == "_skybox")
         {
             return CreateReflectionProbe(PreviewAmbientLinear, srgb: linearColorSpace);
+        }
+        if (dimension == ShaderPreviewTextureDimension.TextureCubeArray && normalized == "_skybox")
+        {
+            return SoftUniformDefaults.CreateReflectionProbeCubeArray(PreviewAmbientLinear, srgb: linearColorSpace);
         }
 
         byte[]? value = normalized switch
@@ -1875,6 +1975,7 @@ internal static partial class ShaderPreviewService
         return dimension switch
         {
             ShaderPreviewTextureDimension.Cube => CreateSolidTexture(value, 6),
+            ShaderPreviewTextureDimension.TextureCubeArray => SoftUniformDefaults.CreateSolidCubeArray(value, cubeCount: 1),
             ShaderPreviewTextureDimension.Texture2DArray => SoftUniformDefaults.CreateSolid2DArray(value, arraySize: 2),
             ShaderPreviewTextureDimension.Texture3D => SoftUniformDefaults.CreateSolid3D(value),
             _ => CreateSolidTexture(value, 1)
@@ -2734,6 +2835,10 @@ internal static partial class ShaderPreviewService
                 {
                     return SoftUniformDefaults.ResolveMatrix(name, uniformCtx);
                 }
+                if (IsUnsetCustomHdrpGlobal(buffer.Name, name, provider))
+                {
+                    return default;
+                }
                 throw MissingValue(name);
             }
             if (provider != null && provider.Kind != RenderPipelineKind.BuiltIn &&
@@ -2801,6 +2906,10 @@ internal static partial class ShaderPreviewService
             if (allowSoft)
             {
                 return SoftUniformDefaults.ResolveMatrix(name, uniformCtx);
+            }
+            if (IsUnsetCustomHdrpGlobal(buffer.Name, name, provider))
+            {
+                return default;
             }
             throw MissingValue(name);
         }
@@ -2883,6 +2992,10 @@ internal static partial class ShaderPreviewService
                 {
                     return SoftUniformDefaults.ResolveVector(name, uniformCtx);
                 }
+                if (IsUnsetCustomHdrpGlobal(buffer.Name, name, provider))
+                {
+                    return default;
+                }
                 throw MissingValue(name);
             }
             if (scene.NoiseSettings is { } noise && name is "_GrainOffsetScale" or "_ScratchOffsetScale" or "_Intensity")
@@ -2955,7 +3068,8 @@ internal static partial class ShaderPreviewService
                 "_ClipRange" or "_ClipRange0" or "_ClipRange1" or "_ClipRange2" or "_ClipRange3" => new NumericsVector4(0, 0, 1, 1),
                 "_ClipArgs0" or "_ClipArgs1" or "_ClipArgs2" or "_ClipArgs3" => new NumericsVector4(16, 16, 0, 1),
                 "_ClipSharpness" => new NumericsVector4(16, 16, 0, 0),
-                "_ClipRect" => new NumericsVector4(-1, -1, 1, 1),
+                "_ClipRect" => TextMeshProShaderPreview.DefaultUnclippedRect,
+                "_UIMaskSoftnessX" or "_UIMaskSoftnessY" or "_UIVertexColorAlwaysGammaSpace" => NumericsVector4.Zero,
                 "_TextureSampleAdd" => scene.Textures.TryGetValue("_MainTex", out var main) && main.Format == PreviewTextureFormat.A8Unorm
                     ? new NumericsVector4(1, 1, 1, 0) : NumericsVector4.Zero,
                 "_UndoOutputSRGB" when scene.ImageEffect == ImageEffectPass.RenderTargetDisplay => NumericsVector4.Zero,
@@ -3081,6 +3195,10 @@ internal static partial class ShaderPreviewService
             {
                 return SoftUniformDefaults.ResolveVector(name, uniformCtx);
             }
+            if (IsUnsetCustomHdrpGlobal(buffer.Name, name, provider))
+            {
+                return default;
+            }
             throw MissingValue(name);
         }
 
@@ -3158,6 +3276,19 @@ internal static partial class ShaderPreviewService
         value = default;
         return false;
     }
+
+    // Unity's D3D11 runtime zero-initializes custom script-driven globals in $Globals when no controller sets them.
+    // Built-in engine constant buffers and engine-prefixed globals remain strictly validated.
+    private static bool IsUnsetCustomHdrpGlobal(string bufferName, string name, IRenderPipelineProvider? provider) =>
+        provider?.Kind == RenderPipelineKind.Hdrp
+        && bufferName == "$Globals"
+        && name.Length > 0
+        && name[0] != '_'
+        && !name.StartsWith("unity_", StringComparison.Ordinal)
+        && !name.StartsWith("UNITY_", StringComparison.Ordinal)
+        && !name.StartsWith("g_", StringComparison.Ordinal)
+        && !name.StartsWith("hlslcc_", StringComparison.Ordinal)
+        && !name.StartsWith("glstate_", StringComparison.Ordinal);
 
     internal static byte[] BindComputeConstants(ShaderPreviewBuffer buffer, ShaderPreviewProgramOperation operation) =>
         PackConstants(buffer, (name, _, _) => throw MissingValue(name),

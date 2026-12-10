@@ -14,10 +14,11 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCameraVolumeStack? Volumes,
     Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors, string? ShaderError = null,
-    string DefaultRenderer = "", string? ActiveRenderPipeline = null);
+    string DefaultRenderer = "", string? ActiveRenderPipeline = null, Scene3DHdrpFrameSettings? HdrpSettings = null,
+    Scene3DHeightFog? HeightFog = null);
 
-/// <summary>Reads native scene viewpoints and resolves their URP settings while the scene files are available.</summary>
-internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token) : IDisposable
+/// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
+internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token) : IDisposable
 {
     private const string Universal = "UnityEngine.Rendering.Universal";
     private const string Rendering = "UnityEngine.Rendering";
@@ -44,7 +45,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         if (files.Length == 0)
             return new([], null, [], []);
         var schemas = projectTypeTrees ?? files[0].assetsManager.TypeTreeStore;
-        using var reader = new UrpCameraColorReader(resolveDiskPath, schemas, token);
+        using var reader = new SceneCameraReader(resolveDiskPath, schemas, token);
         var sources = reader.ReadCameras(files);
         var cameras = sources.Select(s => s.Info).ToArray();
         try
@@ -67,23 +68,56 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         MonoBehaviour? pipelineAsset = null;
         PPtr<MonoBehaviour>[] renderers = [];
         int defaultIndex = 0;
+        bool strippedUniversalPipeline = false;
+        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData = null;
         var rendererNames = new Dictionary<int, string>();
         if (settings != null && PlayerRenderPipelineSettings.ReadActivePipeline(settings, typeTrees) is { } pipeline)
         {
             if (pipeline.IsNull) return new(cameras, null, [], [], ActiveRenderPipeline: "Built-in");
             pipelineAsset = Resolve(settings, pipeline);
             var pipelineScript = Script(pipelineAsset);
+            if (PlayerRenderPipelineSettings.PipelineName(pipelineScript) == PlayerRenderPipelineSettings.HighDefinition)
+                return ReadHdrpScene(files, sources, cameras, sceneLights, settings, pipelineAsset, pipelineScript);
             if (pipelineScript is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
                 return new(cameras, null, [], [], ActiveRenderPipeline: PlayerRenderPipelineSettings.PipelineName(pipelineScript));
-            (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, Fields(pipelineAsset, pipelineScript));
+            try
+            {
+                (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, Fields(pipelineAsset, pipelineScript));
+            }
+            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(pipelineAsset))
+            {
+                strippedUniversalPipeline = true;
+                if (PlayerRenderPipelineSettings.TryReadStrippedUniversalPipeline(pipelineAsset, out var decoded))
+                {
+                    strippedPipelineData = decoded;
+                    renderers = decoded.Renderers;
+                    defaultIndex = decoded.DefaultRendererIndex;
+                }
+            }
         }
         string RendererAt(int index)
         {
             if (pipelineAsset == null) return string.Empty;
+            if (strippedUniversalPipeline && renderers.Length == 0)
+                return PlayerRenderPipelineSettings.UniversalRenderer;
             if ((uint)index >= (uint)renderers.Length || renderers[index].IsNull)
+            {
+                if (strippedUniversalPipeline)
+                    return PlayerRenderPipelineSettings.UniversalRenderer;
                 throw new InvalidDataException($"Missing URP renderer at index {index} in '{pipelineAsset.m_Name}'.");
+            }
             if (!rendererNames.TryGetValue(index, out var name))
-                rendererNames.Add(index, name = PlayerRenderPipelineSettings.RendererName(Script(Resolve(pipelineAsset.assetsFile, renderers[index]))));
+            {
+                try
+                {
+                    name = PlayerRenderPipelineSettings.RendererName(Script(Resolve(pipelineAsset.assetsFile, renderers[index])));
+                }
+                catch (Exception ex) when (strippedUniversalPipeline && ex is InvalidDataException or IOException)
+                {
+                    name = PlayerRenderPipelineSettings.UniversalRenderer;
+                }
+                rendererNames.Add(index, name);
+            }
             return name;
         }
         string defaultRenderer = RendererAt(defaultIndex);
@@ -114,7 +148,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         var bases = cameras.Where(c => c.IsActive && !c.IsOverlay).ToArray();
         var tagged = bases.Where(c => c.IsMain).ToArray();
         var inspection = tagged.Length == 1 ? tagged[0] : bases.Length == 1 ? bases[0] : null;
-        bool hdr = post && ReadHdrGrading(pipelineAsset);
+        bool hdr = post && ReadHdrGrading(pipelineAsset, strippedPipelineData, strippedUniversalPipeline);
         var selectors = new List<Scene3DNearestGroupSelector>();
         var volumes = new List<MonoBehaviour>();
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
@@ -127,7 +161,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
             ApplyLightGroups(grouped, files);
             for (int i = 0; i < grouped.Count; i++) sceneLights[i] = grouped[i];
         }
-        return new(cameras, stack, selectors.ToArray(), vectors, DefaultRenderer: defaultRenderer, ActiveRenderPipeline: "URP");
+        return new(cameras, stack, selectors.ToArray(), vectors, DefaultRenderer: defaultRenderer, ActiveRenderPipeline: PlayerRenderPipelineSettings.Universal);
     }
 
     private List<CameraSource> ReadCameras(SerializedFile[] files)
@@ -188,7 +222,17 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
             var data = ObjectAt<MonoBehaviour>(owner.assetsFile, info.m_PathID);
             if (data.m_Enabled == 0 || data.m_Script.IsNull ||
                 Script(data) is not { m_Namespace: Universal, m_ClassName: "UniversalAdditionalCameraData" } script) continue;
-            var fields = Fields(data, script);
+            IDictionary fields;
+            try
+            {
+                fields = Fields(data, script);
+            }
+            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(data))
+            {
+                if (PlayerRenderPipelineSettings.TryReadStrippedUniversalCameraData(data, out var cameraData))
+                    return (cameraData.IsOverlay, null, true, cameraData.RendererIndex);
+                return (false, null, true, null);
+            }
             if (fields["m_CameraType"] is not int kind || kind is not (0 or 1)) throw Missing(data, "m_CameraType");
             int? rendererIndex = fields["m_RendererIndex"] as int?;
             if (fields.Contains("m_RendererIndex") && rendererIndex == null) throw Missing(data, "m_RendererIndex");
@@ -217,15 +261,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         {
             if (info.classID != (int)ClassIDType.MonoBehaviour) continue;
             token.ThrowIfCancellationRequested();
-            var type = info.serializedType;
-            MonoBehaviour? component = null;
-            MonoScript? script = null;
-            if (type is not { m_ScriptTypeIndex: >= 0 } || !scriptsByType.TryGetValue(type, out script))
-            {
-                component = ObjectAt<MonoBehaviour>(file, info.m_PathID);
-                if (!component.m_Script.IsNull) script = Script(component);
-                if (type is { m_ScriptTypeIndex: >= 0 }) scriptsByType[type] = script;
-            }
+            var script = ComponentScript(file, info, scriptsByType, out var component);
             if (script == null) continue;
             bool isVolume = post && script is { m_Namespace: Rendering, m_ClassName: "Volume" };
             var (groups, bindings) = GetLayouts(file, script);
@@ -240,6 +276,18 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
                 if (bindings.Length > 0) ReadShaderVectors(component, script, bindings, vectors);
             }
         }
+    }
+
+    private MonoScript? ComponentScript(SerializedFile file, ObjectInfo info, Dictionary<SerializedType, MonoScript?> cache,
+        out MonoBehaviour? component)
+    {
+        component = null;
+        var type = info.serializedType;
+        if (type is { m_ScriptTypeIndex: >= 0 } && cache.TryGetValue(type, out var script)) return script;
+        component = ObjectAt<MonoBehaviour>(file, info.m_PathID);
+        script = component.m_Script.IsNull ? null : Script(component);
+        if (type is { m_ScriptTypeIndex: >= 0 }) cache.Add(type, script);
+        return script;
     }
 
     private (Scene3DLightGroupLayout? Groups, Scene3DShaderVectorBinding[] Vectors) GetLayouts(SerializedFile file, MonoScript script)
@@ -351,7 +399,15 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
                 continue;
             var activation = ReadActivation(owner);
             if (!activation.Active) continue;
-            var fields = Fields(behaviour, Script(behaviour));
+            IDictionary fields;
+            try
+            {
+                fields = Fields(behaviour, Script(behaviour));
+            }
+            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(behaviour))
+            {
+                continue;
+            }
             float weight = Math.Clamp(EffectPreviewAssets.Float(fields, "weight"), 0f, 1f);
             var profile = Pointer<MonoBehaviour>(fields["sharedProfile"], file);
             if (weight == 0 || profile.IsNull) continue;
@@ -371,8 +427,18 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
     {
         float? exposure = null, contrast = null, saturation = null;
         Scene3DTonemapping? tonemapping = null;
-        if (Script(profile) is not { m_Namespace: Rendering, m_ClassName: "VolumeProfile" } script ||
-            Fields(profile, script)["components"] is not IList components)
+        if (Script(profile) is not { m_Namespace: Rendering, m_ClassName: "VolumeProfile" } script)
+            throw Missing(profile, "VolumeProfile.components");
+        IDictionary profileFields;
+        try
+        {
+            profileFields = Fields(profile, script);
+        }
+        catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(profile))
+        {
+            return null;
+        }
+        if (profileFields["components"] is not IList components)
             throw Missing(profile, "VolumeProfile.components");
         foreach (var value in components)
         {
@@ -383,7 +449,15 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
             var kind = Script(component);
             if (kind.m_Namespace != Universal || kind.m_ClassName is not ("ColorAdjustments" or "Tonemapping"))
                 continue;
-            var fields = Fields(component, kind);
+            IDictionary fields;
+            try
+            {
+                fields = Fields(component, kind);
+            }
+            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(component))
+            {
+                continue;
+            }
             if (!Flag(fields, "active"))
                 continue;
             if (kind.m_ClassName == "ColorAdjustments")
@@ -417,13 +491,21 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         return path == null ? null : Open(scene, managers, path);
     }
 
-    private bool ReadHdrGrading(MonoBehaviour asset)
+    private bool ReadHdrGrading(MonoBehaviour asset, PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedData, bool stripped)
     {
+        if (strippedData.HasValue)
+            return strippedData.Value.SupportsHdr && strippedData.Value.ColorGradingMode == 1;
+        if (stripped)
+            return false;
         var fields = Fields(asset, Script(asset));
         if (fields["m_ColorGradingMode"] is not int mode || mode is not (0 or 1))
             throw Missing(asset, "m_ColorGradingMode");
         return Flag(fields, "m_SupportsHDR") && mode == 1;
     }
+
+    private bool IsStrippedBehaviourWithoutSchema(MonoBehaviour behaviour) =>
+        typeTrees.GetExactTypeTree(behaviour.serializedType)?.m_Nodes is not { Count: > 0 }
+        && !behaviourFields.OpenManagedDirectory(behaviour.assetsFile);
 
     private Scene3DVolumeCollider[] ReadLocalColliders(GameObject owner)
     {
@@ -538,7 +620,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
 
     private static bool Flag(IDictionary fields, string name) => fields[name] switch {
         bool flag => flag, byte b when b <= 1 => b != 0,
-        _ => throw new InvalidDataException($"Invalid URP boolean field '{name}'.")
+        _ => throw new InvalidDataException($"Invalid boolean field '{name}'.")
     };
 
     private MonoScript Script(MonoBehaviour behaviour)
@@ -581,7 +663,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         {
             scope = Scene3DEphemeralBundleReader.Open(path, owner.assetsManager.ProjectRoot, owner.assetsManager.SpecifyUnityVersion,
                 typeTrees, serializedFilesOnly: true)
-                ?? throw new InvalidDataException($"Cannot open the URP dependency '{name}'.");
+                ?? throw new InvalidDataException($"Cannot open the render pipeline dependency '{name}'.");
             scopes.Add(path, scope);
         }
         return scope.SerializedFiles.SingleOrDefault(f => string.Equals(f.fileName, name, StringComparison.OrdinalIgnoreCase))
@@ -609,7 +691,7 @@ internal sealed class UrpCameraColorReader(Func<string, string?>? resolveDiskPat
         new($"Cannot read '{field}' from '{obj.assetsFile.fileName}' #{obj.m_PathID}.");
 
     private static InvalidDataException MissingReference(SerializedFile file, int fileId, long id) =>
-        new($"Unresolved URP reference {fileId}:{id} in '{file.fileName}'.");
+        new($"Unresolved render pipeline reference {fileId}:{id} in '{file.fileName}'.");
 
     public void Dispose()
     {

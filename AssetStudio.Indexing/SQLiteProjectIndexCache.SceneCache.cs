@@ -121,7 +121,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 23;
+        internal const int Scene3DLayoutCacheFormatVersion = 26;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -737,6 +737,7 @@ namespace AssetStudio.Indexing
             if (snapshot.Environment is { } preEnv)
             {
                 InternFileName(preEnv.SkyboxMaterial.SourceFileName);
+                if (preEnv.HeightFog != null) InternFileName(preEnv.HeightFog.Owner.SourceFileName);
                 InternFileName(preEnv.SunLight.SourceFileName);
                 InternFileName(preEnv.CustomReflectionTexture.SourceFileName);
                 InternFileName(preEnv.GeneratedSkyboxReflectionTexture.SourceFileName);
@@ -969,6 +970,16 @@ namespace AssetStudio.Indexing
                     bw.Write(l.OcclusionMaskChannel);
                     bw.Write(l.IsBaked);
                     WriteGroups(bw, l.Groups);
+                    bw.Write(l.Hdrp.HasValue);
+                    if (l.Hdrp is { } hdLight)
+                    {
+                        bw.Write(hdLight.Radius);
+                        bw.Write(hdLight.FadeDistance);
+                        bw.Write(hdLight.ApplyRangeAttenuation);
+                        bw.Write(hdLight.AffectDiffuse);
+                        bw.Write(hdLight.AffectSpecular);
+                        bw.Write(hdLight.SpotShape);
+                    }
                 }
 
                 // Environment (optional)
@@ -983,14 +994,33 @@ namespace AssetStudio.Indexing
                     bw.Write(env.HasRenderSettings);
                     bw.Write(env.ActiveRenderPipeline ?? string.Empty);
                     bw.Write(env.DefaultRenderer);
+                    bw.Write(env.HdrpSettings.HasValue);
+                    if (env.HdrpSettings is { } hdrp)
+                    {
+                        bw.Write(hdrp.LightLayers);
+                        bw.Write(hdrp.Decals);
+                        bw.Write((byte)hdrp.DecalBufferCount);
+                        bw.Write(hdrp.DecalSurfaceGradient);
+                        bw.Write(hdrp.HighPrecisionDecalNormal);
+                    }
                     WriteCameras(bw, env.Cameras);
                     WriteGroupSelectors(bw, env.GroupSelectors);
                     WriteCameraVolumes(bw, env.CameraVolumes);
-                    bw.Write(env.ShaderVectors.Count);
-                    foreach (var (name, value) in env.ShaderVectors)
+                    WriteShaderVectors(bw, env.ShaderVectors);
+                    bw.Write(env.HeightFog != null);
+                    if (env.HeightFog is { } fog)
                     {
-                        bw.Write(name);
-                        WriteVec4(bw, value);
+                        WriteAssetRef(bw, fog.Owner, InternFileName);
+                        bw.Write(fog.RenderQueue);
+                        bw.Write(fog.CameraRelativeBasis.HasValue);
+                        if (fog.CameraRelativeBasis is { } basis) WriteMat4(bw, basis);
+                        bw.Write(fog.Volumes.Length);
+                        foreach (var volume in fog.Volumes)
+                        {
+                            WriteCollider(bw, volume.Collider);
+                            bw.Write(volume.FadeDistance);
+                            WriteShaderVectors(bw, volume.Values);
+                        }
                     }
                     WriteAssetRef(bw, env.SkyboxMaterial, InternFileName);
                     WriteAssetRef(bw, env.SunLight, InternFileName);
@@ -1408,7 +1438,8 @@ namespace AssetStudio.Indexing
                         BakingOutputLightmapType: bakingOutputLightmapType,
                         MixedLightingMode: mixedLightingMode,
                         OcclusionMaskChannel: occlusionMaskChannel,
-                        IsBaked: isBaked) { Groups = ReadGroups(br) });
+                        IsBaked: isBaked) { Groups = ReadGroups(br), Hdrp = br.ReadBoolean() ?
+                            new(br.ReadSingle(), br.ReadSingle(), br.ReadBoolean(), br.ReadBoolean(), br.ReadBoolean(), br.ReadInt32()) : null });
                 }
             }
 
@@ -1419,17 +1450,26 @@ namespace AssetStudio.Indexing
                 bool hasRenderSettings = br.ReadBoolean();
                 string activePipeline = br.ReadString();
                 string defaultRenderer = br.ReadString();
+                Scene3DHdrpFrameSettings? hdrp = br.ReadBoolean()
+                    ? new(br.ReadBoolean(), br.ReadBoolean(), br.ReadByte(), br.ReadBoolean(), br.ReadBoolean()) : null;
+                if (hdrp is { DecalBufferCount: not (0 or 3 or 4) } or { Decals: true, DecalBufferCount: 0 })
+                    throw new InvalidDataException("Invalid HDRP decal buffer layout.");
                 var cameras = ReadCameras(br);
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
-                int vectorCount = br.ReadInt32();
-                if (vectorCount < 0 || vectorCount > (br.BaseStream.Length - br.BaseStream.Position) / 17)
-                    throw new InvalidDataException("Invalid scene shader vector count.");
-                var shaderVectors = new Dictionary<string, System.Numerics.Vector4>(StringComparer.Ordinal);
-                for (int i = 0; i < vectorCount; i++)
+                var shaderVectors = ReadShaderVectors(br);
+                Scene3DHeightFog? fog = null;
+                if (br.ReadBoolean())
                 {
-                    if (!shaderVectors.TryAdd(br.ReadString(), ReadVec4(br)))
-                        throw new InvalidDataException("Duplicate scene shader vector.");
+                    var owner = ReadAssetRef(br, fileNames);
+                    int queue = br.ReadInt32();
+                    System.Numerics.Matrix4x4? basis = br.ReadBoolean() ? ReadMat4(br) : null;
+                    int n = br.ReadInt32();
+                    if (n < 0 || n > (br.BaseStream.Length - br.BaseStream.Position) / 52)
+                        throw new InvalidDataException("Invalid scene height fog volume count.");
+                    var volumes = new Scene3DHeightFogVolume[n];
+                    for (int i = 0; i < n; i++) volumes[i] = new(ReadCollider(br), br.ReadSingle(), ReadShaderVectors(br));
+                    fog = new(owner, queue, basis, volumes);
                 }
                 var skyboxMat = ReadAssetRef(br, fileNames);
                 var sunLight = ReadAssetRef(br, fileNames);
@@ -1469,6 +1509,8 @@ namespace AssetStudio.Indexing
                     HasRenderSettings = hasRenderSettings,
                     ActiveRenderPipeline = activePipeline.Length == 0 ? null : activePipeline,
                     DefaultRenderer = defaultRenderer,
+                    HdrpSettings = hdrp,
+                    HeightFog = fog,
                     Cameras = cameras,
                     GroupSelectors = groupSelectors,
                     CameraVolumes = cameraVolumes,
@@ -1865,14 +1907,7 @@ namespace AssetStudio.Indexing
                 bw.Write(volume.Tonemapping is { } mode ? (int)mode : -1);
                 bw.Write(volume.Colliders?.Length ?? -1);
                 if (volume.Colliders == null) continue;
-                foreach (var collider in volume.Colliders)
-                {
-                    WriteVec3(bw, collider.Center);
-                    var q = collider.Rotation;
-                    WriteVec4(bw, new(q.X, q.Y, q.Z, q.W));
-                    WriteVec3(bw, collider.Extents);
-                    bw.Write(collider.Radius);
-                }
+                foreach (var collider in volume.Colliders) WriteCollider(bw, collider);
             }
 
             void WriteOverride(float? value)
@@ -1905,17 +1940,50 @@ namespace AssetStudio.Indexing
                     throw new InvalidDataException("Invalid scene color volume.");
                 var colliders = n >= 0 ? new Scene3DVolumeCollider[n] : null;
                 for (int j = 0; j < n; j++)
-                {
-                    var center = ReadVec3(br);
-                    var q = ReadVec4(br);
-                    colliders![j] = new(center, new(q.X, q.Y, q.Z, q.W), ReadVec3(br), br.ReadSingle());
-                }
+                    colliders![j] = ReadCollider(br);
                 volumes[i] = new(weight, blendDistance, colliders, exposure, contrast, saturation,
                     mode < 0 ? null : (Scene3DTonemapping)mode) { Layer = layer, Groups = groups };
             }
             return new(hdr, grading, volumes);
 
             float? ReadOverride() => br.ReadBoolean() ? br.ReadSingle() : null;
+        }
+
+        private static void WriteCollider(BinaryWriter bw, Scene3DVolumeCollider collider)
+        {
+            WriteVec3(bw, collider.Center);
+            var q = collider.Rotation;
+            WriteVec4(bw, new(q.X, q.Y, q.Z, q.W));
+            WriteVec3(bw, collider.Extents);
+            bw.Write(collider.Radius);
+        }
+
+        private static Scene3DVolumeCollider ReadCollider(BinaryReader br)
+        {
+            var center = ReadVec3(br);
+            var q = ReadVec4(br);
+            return new(center, new(q.X, q.Y, q.Z, q.W), ReadVec3(br), br.ReadSingle());
+        }
+
+        private static void WriteShaderVectors(BinaryWriter bw, IReadOnlyDictionary<string, System.Numerics.Vector4> values)
+        {
+            bw.Write(values.Count);
+            foreach (var (name, value) in values)
+            {
+                bw.Write(name);
+                WriteVec4(bw, value);
+            }
+        }
+
+        private static Dictionary<string, System.Numerics.Vector4> ReadShaderVectors(BinaryReader br)
+        {
+            int count = br.ReadInt32();
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 17)
+                throw new InvalidDataException("Invalid scene shader vector count.");
+            var values = new Dictionary<string, System.Numerics.Vector4>(count, StringComparer.Ordinal);
+            for (int i = 0; i < count; i++)
+                if (!values.TryAdd(br.ReadString(), ReadVec4(br))) throw new InvalidDataException("Duplicate scene shader vector.");
+            return values;
         }
 
         private static void WriteVec3(BinaryWriter bw, System.Numerics.Vector3 v)

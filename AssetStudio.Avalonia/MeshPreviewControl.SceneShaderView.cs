@@ -901,7 +901,8 @@ void main()
                 bool hasAnimatedMesh = animatedMeshes.ContainsKey(item.Index);
                 bool outsideFrustum = filters.EnableFrustumCulling && !frustum.IntersectsAabb(min, max);
                 bool occluded = usePublishedOcclusion && !hasTransformOverride && occlusionSnapshot!.IsOccluded(item.Index);
-                if (!hasAnimatedMesh && (outsideFrustum || occluded))
+                bool followsCamera = snapshot.Environment?.HeightFog is { CameraRelativeBasis: not null } fog && fog.Owns(item);
+                if (!hasAnimatedMesh && !followsCamera && (outsideFrustum || occluded))
                 {
                     // Preserve off-screen and occluded opaque shadow casters within shadow distance so objects
                     // behind, beside, or occluded from the camera continue casting shadows into the visible viewport

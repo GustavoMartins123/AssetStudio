@@ -921,6 +921,9 @@ public static class Scene3DSceneBuilder
 
         List<Scene3DLightInfo>? activeDirectionals = null;
         List<Scene3DLightInfo>? activeOthers = null;
+        bool hdrp = environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+        // HDRP culls punctual lights against the actual render camera before uploading them.
+        int additionalLimit = hdrp ? sceneLights?.Count ?? 0 : MaxAdditionalSceneLights;
         var selections = environment?.SelectGroups(cameraPositionRH is { } eye ? new(-eye.X, eye.Y, eye.Z) : null) ?? [];
 
         if (sceneLights != null)
@@ -961,12 +964,12 @@ public static class Scene3DSceneBuilder
         if (activeDirectionals == null || activeDirectionals.Count == 0)
         {
             IReadOnlyList<Scene3DLightInfo> additional = activeOthers is { Count: > 0 }
-                ? (activeOthers.Count <= MaxAdditionalSceneLights
+                ? (activeOthers.Count <= additionalLimit
                     ? activeOthers.ToArray()
-                    : activeOthers.GetRange(0, MaxAdditionalSceneLights).ToArray())
+                    : activeOthers.GetRange(0, additionalLimit).ToArray())
                 : Array.Empty<Scene3DLightInfo>();
 
-            if (environment?.UsesUniversalPipeline == true)
+            if (environment != null && (environment.UsesUniversalPipeline || hdrp))
             {
                 return new Scene3DEffectiveLighting(System.Numerics.Vector3.UnitY, default,
                     System.Numerics.Vector3.UnitY, default, ComputeEnvironmentAmbientColor(environment),
@@ -1039,7 +1042,7 @@ public static class Scene3DSceneBuilder
 
         int extraDirCount = activeDirectionals.Count - 1;
         int otherCount = activeOthers?.Count ?? 0;
-        int totalAdditional = Math.Min(MaxAdditionalSceneLights, extraDirCount + otherCount);
+        int totalAdditional = Math.Min(additionalLimit, extraDirCount + otherCount);
         IReadOnlyList<Scene3DLightInfo> additionalLights;
         if (totalAdditional > 0)
         {
@@ -1199,15 +1202,14 @@ public static class Scene3DSceneBuilder
 
     internal static IReadOnlyList<Scene3DLightInfo> FinalizeSceneLights(
         List<Scene3DLightInfo>? collectedLights,
-        int maxLights = MaxSceneLights,
-        Scene3DAssetRef? sunLightRef = null)
+        Scene3DEnvironmentInfo? environment)
     {
-        if (collectedLights == null || collectedLights.Count == 0 || maxLights <= 0)
+        if (collectedLights == null || collectedLights.Count == 0)
         {
             return Array.Empty<Scene3DLightInfo>();
         }
 
-        if (sunLightRef is { IsValid: true } sun)
+        if (environment?.SunLight is { IsValid: true } sun)
         {
             string normalizedSunFile = NormalizeSceneFileName(sun.SourceFileName);
             for (int i = 0; i < collectedLights.Count; i++)
@@ -1240,9 +1242,10 @@ public static class Scene3DSceneBuilder
             return cmp != 0 ? cmp : string.CompareOrdinal(a.Name, b.Name);
         });
 
-        // Lights in mutually exclusive groups only compete for slots after camera selection.
-        int count = collectedLights.Exists(light => light.Groups.Length > 0)
-            ? collectedLights.Count : Math.Min(collectedLights.Count, maxLights);
+        // HDRP visibility and mutually exclusive light groups depend on the render camera.
+        int count = environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition ||
+            collectedLights.Exists(light => light.Groups.Length > 0)
+            ? collectedLights.Count : Math.Min(collectedLights.Count, MaxSceneLights);
         var result = new Scene3DLightInfo[count];
         for (int i = 0; i < count; i++)
         {
@@ -1404,7 +1407,7 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        var cameraData = UrpCameraColorReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken);
+        var cameraData = SceneCameraReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken);
         if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.ShaderError == null
             && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
         {
@@ -1450,6 +1453,8 @@ public static class Scene3DSceneBuilder
             OriginalShaderError = cameraData.ShaderError,
             GroupSelectors = cameraData.Selectors,
             ShaderVectors = cameraData.ShaderVectors,
+            HdrpSettings = cameraData.HdrpSettings,
+            HeightFog = cameraData.HeightFog,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
             SunLight = rs != null ? ResolveOptional(rs.assetsFile, rs.m_Sun) : Scene3DAssetRef.Empty,
@@ -2886,7 +2891,7 @@ public static class Scene3DSceneBuilder
             DirectTexturesByIndex = directTexturesByIndex.Count > 0 ? directTexturesByIndex : null,
             Items = items,
             Layers = layers,
-            SceneLights = FinalizeSceneLights(collectedLights, MaxSceneLights, environment?.SunLight),
+            SceneLights = FinalizeSceneLights(collectedLights, environment),
             Environment = environment,
             Lightmaps = lightmaps,
             ReflectionProbes = collectedProbes,

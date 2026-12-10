@@ -12,7 +12,7 @@ namespace AssetStudio
     {
         public int DescriptorSet { get; init; }
     }
-    public enum ShaderPreviewTextureDimension { Texture2D = 2, Texture3D = 3, Cube = 4, Texture2DArray = 5 }
+    public enum ShaderPreviewTextureDimension { Texture2D = 2, Texture3D = 3, Cube = 4, Texture2DArray = 5, TextureCubeArray = 6 }
     public sealed record ShaderPreviewTextureBinding(string Name, int Slot, int SamplerSlot, ShaderPreviewTextureDimension Dimension)
     {
         public bool IsMultiSampled { get; init; }
@@ -51,6 +51,11 @@ namespace AssetStudio
 
     public enum ShaderPreviewBlend { Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor, SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, SrcAlphaSaturate }
     public enum ShaderPreviewBlendOp { Add, Sub, RevSub, Min, Max }
+    public readonly record struct PreviewRenderTargetBlendDesc(bool Blend,
+        ShaderPreviewBlend Source = ShaderPreviewBlend.One, ShaderPreviewBlend Destination = ShaderPreviewBlend.Zero,
+        ShaderPreviewBlend SourceAlpha = ShaderPreviewBlend.One, ShaderPreviewBlend DestinationAlpha = ShaderPreviewBlend.Zero,
+        ShaderPreviewBlendOp Operation = ShaderPreviewBlendOp.Add, ShaderPreviewBlendOp AlphaOperation = ShaderPreviewBlendOp.Add,
+        byte ColorMask = 15);
     public enum ShaderPreviewCull { Off = 1, Front, Back }
     public enum ShaderPreviewDepth { Never = 1, Less, Equal, LEqual, Greater, NotEqual, GEqual, Always, Off }
     public enum ShaderPreviewStencilOp { Keep = 1, Zero, Replace, IncrSat, DecrSat, Invert, IncrWrap, DecrWrap }
@@ -74,6 +79,7 @@ namespace AssetStudio
         public ShaderPreviewBlendOp Operation { get; init; }
         public ShaderPreviewBlendOp AlphaOperation { get; init; }
         public byte ColorMask { get; init; } = 15;
+        public IReadOnlyList<PreviewRenderTargetBlendDesc>? ColorTargetBlends { get; init; }
         public float OffsetFactor { get; init; }
         public int OffsetUnits { get; init; }
         public ShaderPreviewStencil? Stencil { get; init; }

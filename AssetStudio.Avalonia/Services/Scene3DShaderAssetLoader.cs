@@ -221,7 +221,39 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         ArgumentNullException.ThrowIfNull(cache);
         cancellationToken.ThrowIfCancellationRequested();
 
+        bool inferHdrpLightmap = options == null || ReferenceEquals(options, Scene3DShaderPrepareOptions.Default);
         options = Scene3DShaderPrepareOptions.ForEnvironment(options, snapshot.Environment);
+        if (options?.ScenePipeline == Pipelines.RenderPipelineKind.Hdrp && snapshot.Lightmaps.Count > 0)
+        {
+            bool sceneHasShadowmask = false;
+            Scene3DLightmapEntry? itemLightmap = null;
+            for (int i = 0; i < snapshot.Lightmaps.Count; i++)
+            {
+                var lm = snapshot.Lightmaps[i];
+                if (lm.ShadowMask.IsValid)
+                {
+                    sceneHasShadowmask = true;
+                }
+                if (inferHdrpLightmap && item.LightmapIndex >= 0 && lm.Index == item.LightmapIndex)
+                {
+                    itemLightmap = lm;
+                }
+            }
+            if (itemLightmap is { } matchedLm)
+            {
+                options = options with
+                {
+                    EnableLightmap = matchedLm.ColorLightmap.IsValid,
+                    EnableDirLightmap = matchedLm.DirLightmap.IsValid,
+                    EnableShadowmask = matchedLm.ShadowMask.IsValid,
+                    HasSceneShadowmask = sceneHasShadowmask
+                };
+            }
+            else if (sceneHasShadowmask)
+            {
+                options = options with { HasSceneShadowmask = true };
+            }
+        }
         if (item.TerrainDataId.Length != 0)
             options = (options ?? Scene3DShaderPrepareOptions.Default) with { TerrainMesh = snapshot.UniqueMeshes[item.MeshIndex] };
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
@@ -8,12 +9,32 @@ namespace AssetStudio.Analysis;
 internal static class PlayerRenderPipelineSettings
 {
     internal const string UniversalNamespace = "UnityEngine.Rendering.Universal";
+    internal const string Universal = "URP";
+    internal const string UniversalRenderer = "Universal Renderer";
     internal const string Renderer2D = "2D Renderer";
     internal const string HighDefinition = "HDRP";
 
+    internal const string Urp14PipelineAssetTypeHash = "BF362E053D05D8A86558BC2BE3E03493";
+    internal const string UniversalPipelineAssetScriptHash = "4569BF26ECCBF4E40C98378E038BA4D0";
+    internal const string Urp14CameraDataTypeHashA = "A2154A786229879B389EE3FF120FDE58";
+    internal const string Urp14CameraDataTypeHashB = "7A0BDE3AC6D739F92105CFE5613DF2E0";
+    internal const string UniversalCameraDataScriptHash = "7F127FED55657DC181275154E610AC08";
+
+    internal readonly record struct StrippedUniversalPipelineData(
+        PPtr<MonoBehaviour>[] Renderers,
+        int DefaultRendererIndex,
+        bool RequireDepthTexture,
+        bool RequireOpaqueTexture,
+        bool SupportsHdr,
+        int ColorGradingMode);
+
+    internal readonly record struct StrippedUniversalCameraData(
+        bool IsOverlay,
+        int RendererIndex);
+
     internal static string PipelineName(MonoScript script) => (script.m_Namespace, script.m_ClassName) switch
     {
-        (UniversalNamespace, "UniversalRenderPipelineAsset") => "URP",
+        (UniversalNamespace, "UniversalRenderPipelineAsset") => Universal,
         ("UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline", "HDRenderPipelineAsset") => HighDefinition,
         ("UnityEngine.Rendering.LWRP", "LightweightRenderPipelineAsset") => "LWRP",
         _ => $"Custom SRP ({script.m_ClassName})"
@@ -22,7 +43,7 @@ internal static class PlayerRenderPipelineSettings
     internal static string RendererName(MonoScript script) => (script.m_Namespace, script.m_ClassName) switch
     {
         (UniversalNamespace or "UnityEngine.Experimental.Rendering.Universal", "Renderer2DData") => Renderer2D,
-        (UniversalNamespace, "UniversalRendererData" or "ForwardRendererData") => "Universal Renderer",
+        (UniversalNamespace, "UniversalRendererData" or "ForwardRendererData") => UniversalRenderer,
         _ => script.m_ClassName
     };
 
@@ -35,6 +56,154 @@ internal static class PlayerRenderPipelineSettings
         for (int i = 0; i < pointers.Length; i++)
             pointers[i] = Pointer(list[i], asset.assetsFile);
         return (pointers, index);
+    }
+
+    internal static bool TryReadStrippedUniversalPipeline(MonoBehaviour asset, out StrippedUniversalPipelineData data)
+    {
+        data = default;
+        var serializedType = asset.serializedType;
+        string oldHash = Convert.ToHexString(serializedType?.m_OldTypeHash ?? []);
+        if (oldHash != Urp14PipelineAssetTypeHash)
+            return false;
+        if (serializedType?.m_ScriptID is { Length: > 0 } scriptId &&
+            Convert.ToHexString(scriptId) != UniversalPipelineAssetScriptHash)
+            return false;
+
+        var file = asset.assetsFile;
+        var info = GetObjectInfo(asset);
+        using var stream = file.reader.Clone();
+        var reader = new ObjectReader(stream, file, info);
+        reader.Reset();
+        long end = reader.byteStart + reader.byteSize;
+        SkipMonoBehaviourHeader(reader, end, "UniversalRenderPipelineAsset");
+
+        // URP 14 (k_AssetVersion 11) layout verified by release type hash BF362E053D05D8A86558BC2BE3E03493:
+        // +0: k_AssetVersion (4), +4: k_AssetPreviousVersion (4), +8: m_RendererType (4),
+        // +12: obsolete m_RendererData PPtr (12), +24: m_RendererDataList count (4) + 12B * count,
+        // followed by 284 bytes of fixed-size aligned settings starting at m_DefaultRendererIndex.
+        const int headerBeforeRendererList = 3 * sizeof(int) + 12;
+        const int postListFixedBytes = 284;
+        const int colorGradingModeOffset = 212;
+        RequireBytes(reader, end, headerBeforeRendererList + sizeof(int), "UniversalRenderPipelineAsset");
+        reader.Position += headerBeforeRendererList;
+        int rendererCount = reader.ReadInt32();
+        if (rendererCount < 0 || end - reader.Position != (long)rendererCount * 12 + postListFixedBytes)
+            throw new InvalidDataException($"Invalid UniversalRenderPipelineAsset layout in '{file.fileName}'.");
+
+        var renderers = new PPtr<MonoBehaviour>[rendererCount];
+        for (int i = 0; i < rendererCount; i++)
+            renderers[i] = new PPtr<MonoBehaviour>(reader);
+
+        long postListStart = reader.Position;
+        int defaultIndex = reader.ReadInt32();
+        if ((uint)defaultIndex >= (uint)rendererCount)
+            throw new InvalidDataException($"Invalid renderer list or default renderer index on '{asset.m_Name}'.");
+
+        bool requireDepthTexture = ReadAlignedBool(reader, end, "UniversalRenderPipelineAsset");
+        bool requireOpaqueTexture = ReadAlignedBool(reader, end, "UniversalRenderPipelineAsset");
+        reader.Position += 2 * sizeof(int); // m_OpaqueDownsampling, m_SupportsTerrainHoles
+        bool supportsHdr = ReadAlignedBool(reader, end, "UniversalRenderPipelineAsset");
+
+        reader.Position = postListStart + colorGradingModeOffset;
+        int colorGradingMode = reader.ReadInt32();
+        if (colorGradingMode is not (0 or 1))
+            throw new InvalidDataException($"Invalid m_ColorGradingMode on '{asset.m_Name}'.");
+
+        data = new StrippedUniversalPipelineData(
+            renderers,
+            defaultIndex,
+            requireDepthTexture,
+            requireOpaqueTexture,
+            supportsHdr,
+            colorGradingMode);
+        return true;
+    }
+
+    internal static bool TryReadStrippedUniversalCameraData(MonoBehaviour component, out StrippedUniversalCameraData data)
+    {
+        data = default;
+        var serializedType = component.serializedType;
+        string oldHash = Convert.ToHexString(serializedType?.m_OldTypeHash ?? []);
+        if (oldHash is not (Urp14CameraDataTypeHashA or Urp14CameraDataTypeHashB))
+            return false;
+        if (serializedType?.m_ScriptID is { Length: > 0 } scriptId &&
+            Convert.ToHexString(scriptId) != UniversalCameraDataScriptHash)
+            return false;
+
+        var file = component.assetsFile;
+        var info = GetObjectInfo(component);
+        using var stream = file.reader.Clone();
+        var reader = new ObjectReader(stream, file, info);
+        reader.Reset();
+        long end = reader.byteStart + reader.byteSize;
+        SkipMonoBehaviourHeader(reader, end, "UniversalAdditionalCameraData");
+
+        // URP 14 UniversalAdditionalCameraData layout:
+        // +0: m_RenderShadows (4), +4: m_RequiresDepthTextureOption (4), +8: m_RequiresOpaqueTextureOption (4),
+        // +12: m_CameraType (4), +16: m_Cameras count (4) + 12B * count,
+        // followed by 128 bytes of fixed-size fields starting at m_RendererIndex (4).
+        const int postCamerasFixedBytes = 128;
+        RequireBytes(reader, end, 5 * sizeof(int), "UniversalAdditionalCameraData");
+        reader.Position += 3 * sizeof(int);
+        int cameraType = reader.ReadInt32();
+        if (cameraType is not (0 or 1))
+            throw new InvalidDataException($"Invalid m_CameraType in '{file.fileName}' #{component.m_PathID}.");
+        int cameraCount = reader.ReadInt32();
+        if (cameraCount < 0 || end - reader.Position != (long)cameraCount * 12 + postCamerasFixedBytes)
+            throw new InvalidDataException($"Invalid UniversalAdditionalCameraData layout in '{file.fileName}' #{component.m_PathID}.");
+
+        reader.Position += (long)cameraCount * 12;
+        int rendererIndex = reader.ReadInt32();
+        data = new StrippedUniversalCameraData(cameraType == 1, rendererIndex);
+        return true;
+    }
+
+    private static ObjectInfo GetObjectInfo(AssetStudio.Object obj) =>
+        obj.assetsFile.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info)
+            ? info
+            : new ObjectInfo
+            {
+                byteStart = obj.reader.byteStart,
+                byteSize = obj.byteSize,
+                classID = (int)obj.type,
+                m_PathID = obj.m_PathID,
+                serializedType = obj.serializedType
+            };
+
+    private static void SkipMonoBehaviourHeader(ObjectReader reader, long end, string typeName)
+    {
+        if (reader.platform == BuildTarget.NoTarget)
+        {
+            RequireBytes(reader, end, sizeof(uint), typeName);
+            reader.Position += sizeof(uint);
+        }
+        // m_GameObject PPtr (12B), m_Enabled (1B + 3B align = 4B), m_Script PPtr (12B), m_Name length (4B).
+        RequireBytes(reader, end, 12 + 4 + 12 + sizeof(int), typeName);
+        reader.Position += 12 + 4 + 12;
+        int nameLength = reader.ReadInt32();
+        RequireBytes(reader, end, nameLength, typeName);
+        reader.Position += nameLength;
+        reader.AlignStream();
+        if (reader.Position > end)
+            throw new InvalidDataException($"Invalid {typeName} layout in '{reader.assetsFile.fileName}'.");
+    }
+
+    private static bool ReadAlignedBool(ObjectReader reader, long end, string typeName)
+    {
+        RequireBytes(reader, end, 1, typeName);
+        byte value = reader.ReadByte();
+        if (value > 1)
+            throw new InvalidDataException($"Invalid boolean value in {typeName} in '{reader.assetsFile.fileName}'.");
+        reader.AlignStream();
+        if (reader.Position > end)
+            throw new InvalidDataException($"Invalid {typeName} layout in '{reader.assetsFile.fileName}'.");
+        return value != 0;
+    }
+
+    private static void RequireBytes(ObjectReader reader, long end, long bytes, string typeName)
+    {
+        if (bytes < 0 || bytes > end - reader.Position)
+            throw new InvalidDataException($"Invalid {typeName} layout in '{reader.assetsFile.fileName}'.");
     }
 
     private static PPtr<MonoBehaviour> Pointer(object? value, SerializedFile file) =>
@@ -54,7 +223,10 @@ internal static class PlayerRenderPipelineSettings
         return quality is { IsNull: true } ? ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees) : quality;
     }
 
-    private static PPtr<MonoBehaviour>? ReadSettings(SerializedFile file, ClassIDType kind, TypeTreeStore typeTrees)
+    internal static PPtr<MonoBehaviour>? ReadGlobalSettings(SerializedFile file, TypeTreeStore typeTrees, string pipelineType) =>
+        ReadSettings(file, ClassIDType.GraphicsSettings, typeTrees, pipelineType);
+
+    private static PPtr<MonoBehaviour>? ReadSettings(SerializedFile file, ClassIDType kind, TypeTreeStore typeTrees, string? pipelineType = null)
     {
         var info = file.m_Objects.SingleOrDefault(i => i.classID == (int)kind);
         if (info == null) return null;
@@ -66,6 +238,13 @@ internal static class PlayerRenderPipelineSettings
             var fields = TypeTreeHelper.ReadType(tree, reader);
             if (reader.Position != reader.byteStart + reader.byteSize)
                 throw new InvalidDataException($"The {kind} schema does not match the object in '{file.fileName}'.");
+            if (pipelineType != null)
+            {
+                if (fields["m_SRPDefaultSettings"] is not List<KeyValuePair<object, object>> settings) return null;
+                foreach (var pair in settings)
+                    if (Equals(pair.Key, pipelineType)) return Pointer(pair.Value, file);
+                return null;
+            }
             if (kind == ClassIDType.GraphicsSettings)
                 return fields.Contains("m_CustomRenderPipeline") ? Pointer(fields["m_CustomRenderPipeline"], file) : null;
             if (fields["m_CurrentQuality"] is int index && fields["m_QualitySettings"] is IList levels &&
@@ -131,13 +310,32 @@ internal static class PlayerRenderPipelineSettings
         }
         if (kind == ClassIDType.GraphicsSettings && hash is graphics2020 or graphics2021 or "B256A381CA4E71209D4957BC77A56694" or "3B625F7E2F02835439539045922904A4" or "53B5F22312B4845018C5A7FA4251DE6B")
         {
+            if (pipelineType != null && hash != "3B625F7E2F02835439539045922904A4") return null;
             int builtinShaderCount = hash is graphics2020 or graphics2021 ? 8 : 7;
             Skip(builtinShaderCount * 16 + sizeof(int)); // built-in shader settings and m_VideoShadersIncludeMode
             SkipArray(12); // m_AlwaysIncludedShaders
             SkipArray(12); // m_PreloadedShaders
             if (hash != graphics2020) Skip(sizeof(int)); // preloading time limit
             Skip(12); // default sprite material
-            return ReadPointer();
+            var pipeline = ReadPointer();
+            if (pipelineType == null) return pipeline;
+            Skip(16 + 3 * 16); // transparency sorting and TierGraphicsSettings
+            int platforms = ReadCount(4 * sizeof(int));
+            for (int i = 0; i < platforms; i++)
+            {
+                Skip(sizeof(int));
+                for (int tier = 0; tier < 3; tier++) SkipArray(sizeof(uint));
+            }
+            Skip(12); // aligned lighting flags, rendering layer mask and shader logging
+            int count = ReadCount(sizeof(int) + 12);
+            for (int i = 0; i < count; i++)
+            {
+                int byteCount = ReadCount(1);
+                string name = System.Text.Encoding.UTF8.GetString(reader.ReadBytes(byteCount));
+                reader.AlignStream();
+                var value = ReadPointer();
+                if (name == pipelineType) return value;
+            }
         }
         return null;
 
@@ -152,6 +350,14 @@ internal static class PlayerRenderPipelineSettings
             Require(sizeof(int));
             int length = reader.ReadInt32();
             Skip((long)length * stride);
+        }
+
+        int ReadCount(int minimumStride)
+        {
+            Require(sizeof(int));
+            int count = reader.ReadInt32();
+            Require((long)count * minimumStride);
+            return count;
         }
 
         void Skip(long bytes)

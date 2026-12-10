@@ -1315,6 +1315,10 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     internal static GpuTexture UploadTexture(IShaderPreviewDevice device, ShaderPreviewTexture texture, string name, bool mutable = false, bool generateMips = false)
     {
+        if (texture.Dimension == ShaderPreviewTextureDimension.TextureCubeArray && (texture.ArraySize < 6 || texture.ArraySize % 6 != 0))
+        {
+            throw new InvalidDataException($"Cubemap array texture '{name}' requires an array size that is a positive multiple of 6.");
+        }
         int subresourcesCount = texture.MipCount * texture.ArraySize;
         var levels = new PreviewTextureSubresource[subresourcesCount];
         int consumed = 0;
@@ -1427,6 +1431,29 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 throw new NotSupportedException("The depth blit pass has no SV_Depth output.");
             }
         }
+    }
+
+    internal static bool NeedsFragmentInDepthPass(byte[] bytecode)
+    {
+        // Depth-only programs can omit their output signature entirely. The executable
+        // declarations describe depth and coverage even in stripped player bytecode.
+        var program = FindChunk(bytecode, "SHDR"u8, "SHEX"u8);
+        for (int offset = 8; offset < program.Length;)
+        {
+            uint token = ReadUInt(program, offset);
+            uint words = InstructionWords(program, offset, token);
+            uint opcode = token & 0x7ff;
+            if (opcode is Dxbc.DxbcOpcode.Discard or Dxbc.DxbcOpcode.DclUavTyped or Dxbc.DxbcOpcode.DclUavRaw or Dxbc.DxbcOpcode.DclUavStructured)
+                return true;
+            if (opcode is Dxbc.DxbcOpcode.DclOutput or Dxbc.DxbcOpcode.DclOutputSgv or Dxbc.DxbcOpcode.DclOutputSiv)
+            {
+                if (words < 2) throw new InvalidDataException("Invalid DXBC output declaration.");
+                if ((token & 0x80000000u) != 0 || (ReadUInt(program, offset + 4) >> 12 & 255) != (uint)Dxbc.DxbcOperandType.Output)
+                    return true;
+            }
+            offset += checked((int)words * sizeof(uint));
+        }
+        return false;
     }
 
     private void ValidateTessellationStage(ShaderPreviewStage? stage, ShaderPreviewProgramKind kind, ShaderPreviewDraw draw)
@@ -1628,6 +1655,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         ShaderPreviewTextureDimension.Texture3D => 5,
         ShaderPreviewTextureDimension.Cube => 6,
         ShaderPreviewTextureDimension.Texture2DArray => 8,
+        ShaderPreviewTextureDimension.TextureCubeArray => 10,
         _ => throw new InvalidDataException($"Unsupported DXBC texture dimension '{dimension}'.")
     };
 

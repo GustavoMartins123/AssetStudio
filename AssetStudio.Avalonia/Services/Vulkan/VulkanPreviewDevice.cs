@@ -162,6 +162,21 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 Dimension: ShaderPreviewTextureDimension.Cube, ArraySize: 6),
             cubeWhite,
             default);
+        VkPhysicalDeviceFeatures supportedFeatures = default;
+        _context.InstanceApi.GetPhysicalDeviceFeatures(_context.PhysicalDevice, &supportedFeatures);
+        if (supportedFeatures.ImageCubeArray != 0)
+        {
+            Span<PreviewTextureSubresource> cubeSubs =
+            [
+                new(0, 4, 4, 4), new(4, 4, 4, 4), new(8, 4, 4, 4),
+                new(12, 4, 4, 4), new(16, 4, 4, 4), new(20, 4, 4, 4)
+            ];
+            _dummyTextures[ShaderPreviewTextureDimension.TextureCubeArray] = CreateTextureResourceInternal(
+                new PreviewTextureDesc(1, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource,
+                    Dimension: ShaderPreviewTextureDimension.TextureCubeArray, ArraySize: 6),
+                cubeWhite,
+                cubeSubs);
+        }
         _dummyTextures[ShaderPreviewTextureDimension.Texture3D] = CreateTextureResourceInternal(
             new PreviewTextureDesc(1, 1, PreviewTextureFormat.Rgba8Unorm, PreviewTextureUsage.ShaderResource,
                 Dimension: ShaderPreviewTextureDimension.Texture3D, Depth: 1),
@@ -211,7 +226,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         if ((ulong)data.Length <= res.AllocatedSize)
         {
             _context.WriteHostMemory(res.Memory, data);
-            res.ByteSize = data.Length;
+            if (res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize)
+            {
+                int tailLen = checked((int)res.AllocatedSize - data.Length);
+                _context.WriteHostMemory(res.Memory, new byte[tailLen], offset: (ulong)data.Length);
+            }
+            res.ByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+                ? checked((int)res.AllocatedSize)
+                : data.Length;
             return;
         }
 
@@ -319,6 +341,11 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         {
             throw new ArgumentOutOfRangeException(nameof(desc), "Invalid texture dimensions.");
         }
+        if (desc.Dimension == ShaderPreviewTextureDimension.TextureCubeArray && (desc.ArraySize < 6 || desc.ArraySize % 6 != 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(desc),
+                $"TextureCubeArray requires ArraySize >= 6 and divisible by 6 (got {desc.ArraySize}).");
+        }
 
         PreviewTextureFormat effectiveFormat = desc.BgraOrder && desc.Format == PreviewTextureFormat.Rgba8Unorm
             ? PreviewTextureFormat.Bgra8Unorm
@@ -344,11 +371,13 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         uint arrayLayers = desc.Dimension switch
         {
             ShaderPreviewTextureDimension.Cube => 6u,
+            ShaderPreviewTextureDimension.TextureCubeArray => (uint)desc.ArraySize,
             ShaderPreviewTextureDimension.Texture2DArray => (uint)desc.ArraySize,
             _ => 1u
         };
         uint depth = desc.Dimension == ShaderPreviewTextureDimension.Texture3D ? (uint)Math.Max(1, desc.Depth) : 1u;
-        uint createFlags = desc.Dimension == ShaderPreviewTextureDimension.Cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+        uint createFlags = desc.Dimension is ShaderPreviewTextureDimension.Cube or ShaderPreviewTextureDimension.TextureCubeArray
+            ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
 
         _context.QueryFormatFeatures(fmt.VkFormat, out var formatProps);
         uint optFeatures = formatProps.OptimalTilingFeatures;
@@ -405,6 +434,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 ShaderPreviewTextureDimension.Texture3D => VK_IMAGE_VIEW_TYPE_3D,
                 ShaderPreviewTextureDimension.Cube => VK_IMAGE_VIEW_TYPE_CUBE,
+                ShaderPreviewTextureDimension.TextureCubeArray => VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
                 ShaderPreviewTextureDimension.Texture2DArray => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                 _ => VK_IMAGE_VIEW_TYPE_2D
             };
@@ -443,10 +473,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 uint attachViewType = desc.Dimension switch
                 {
                     ShaderPreviewTextureDimension.Texture3D => VK_IMAGE_VIEW_TYPE_3D,
-                    ShaderPreviewTextureDimension.Texture2DArray => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                    ShaderPreviewTextureDimension.Texture2DArray or ShaderPreviewTextureDimension.TextureCubeArray => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                     _ => VK_IMAGE_VIEW_TYPE_2D
                 };
-                uint attachLayers = desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray ? arrayLayers : 1u;
+                uint attachLayers = desc.Dimension is ShaderPreviewTextureDimension.Texture2DArray or ShaderPreviewTextureDimension.TextureCubeArray ? arrayLayers : 1u;
                 attachmentView = CreateImageViewInternal(image, attachViewType, fmt.VkFormat, identity, attachAspect, 0, 1, 0, attachLayers);
             }
             else
@@ -3088,6 +3118,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private static ShaderPreviewTextureDimension ResolveImageDimension((uint Dim, uint Arrayed, uint Sampled) info) => info.Dim switch
     {
         2u => ShaderPreviewTextureDimension.Texture3D,
+        3u when info.Arrayed != 0 => ShaderPreviewTextureDimension.TextureCubeArray,
         3u => ShaderPreviewTextureDimension.Cube,
         1u when info.Arrayed != 0 => ShaderPreviewTextureDimension.Texture2DArray,
         _ => ShaderPreviewTextureDimension.Texture2D

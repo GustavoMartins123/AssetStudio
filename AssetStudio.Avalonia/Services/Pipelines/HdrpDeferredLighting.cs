@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using NumericsMatrix = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -11,10 +12,13 @@ namespace AssetStudio.Avalonia.Services.Pipelines;
 internal static class HdrpDeferredLighting
 {
     internal const string PassName = "HDRP Deferred Lighting";
-    internal const int ConstantVectorCount = 8;
-    private static readonly Lazy<ShaderPreviewStage> Pixel = new(LoadFragment);
+    internal const int ConstantVectorCount = 9;
+    internal static readonly Lazy<ShaderPreviewStage> SceneFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpDeferredSceneLighting.dxbc")));
+    private static readonly Lazy<ShaderPreviewStage> Pixel = new(() => LoadFragment(false));
+    private static readonly Lazy<ShaderPreviewStage> LayeredPixel = new(() => LoadFragment(true));
     private static readonly Lazy<ShaderPreviewTexture> Fgd = new(BuildPreintegratedFgd);
-    internal static ShaderPreviewStage Fragment => Pixel.Value;
+    internal static ShaderPreviewStage Fragment(bool lightLayers) => lightLayers ? LayeredPixel.Value : Pixel.Value;
     internal static ShaderPreviewTexture PreintegratedFgd => Fgd.Value;
 
     internal static NumericsMatrix RelativeView(NumericsMatrix view)
@@ -35,21 +39,32 @@ internal static class HdrpDeferredLighting
         cb[7] = ViewForward(view, projection);
     }
 
-    private static ShaderPreviewStage LoadFragment()
+    private static byte[] ReadBytecode(string resource)
     {
-        using var stream = typeof(HdrpDeferredLighting).Assembly.GetManifestResourceStream("HdrpDeferredLighting.dxbc")
+        using var stream = typeof(HdrpDeferredLighting).Assembly.GetManifestResourceStream(resource)
             ?? throw new InvalidDataException("The HDRP deferred lighting shader is missing.");
         byte[] bytes = new byte[checked((int)stream.Length)];
         stream.ReadExactly(bytes);
+        return bytes;
+    }
+
+    private static ShaderPreviewStage LoadFragment(bool lightLayers)
+    {
+        byte[] bytes = ReadBytecode(lightLayers ? "HdrpDeferredLightingLayers.dxbc" : "HdrpDeferredLighting.dxbc");
         ShaderPreviewParameter[] parameters =
         [
             new("_WorldSpaceLightPos0", 0, 1, 4, false, 1, 0), new("_LightColor0", 0, 1, 4, false, 1, 16),
             new("_ScreenSize", 0, 1, 4, false, 1, 32), new("_InvViewProjMatrix", 0, 4, 4, true, 1, 48),
             new("_ViewForward", 0, 1, 4, false, 1, 112)
         ];
-        ShaderPreviewTextureBinding[] inputs = new ShaderPreviewTextureBinding[4];
-        for (int i = 0; i < inputs.Length; i++)
+        ShaderPreviewTextureBinding[] inputs = new ShaderPreviewTextureBinding[lightLayers ? 5 : 4];
+        for (int i = 0; i < 4; i++)
             inputs[i] = new($"_GBufferTexture{i}", i, -1, ShaderPreviewTextureDimension.Texture2D);
+        if (lightLayers)
+        {
+            inputs[4] = new("_LightLayersTexture", 4, -1, ShaderPreviewTextureDimension.Texture2D);
+            parameters = [.. parameters, new("_DirectionalLightLayerMask", 1, 1, 1, false, 1, 128)];
+        }
         return new(bytes, [new("DeferredLighting", 0, ConstantVectorCount * 16, parameters)], inputs);
     }
 
@@ -60,20 +75,21 @@ internal static class HdrpDeferredLighting
             return operations;
 
         var inputs = new Dictionary<string, ShaderPreviewRenderTarget>(StringComparer.Ordinal);
-        var targets = new ShaderPreviewRenderTarget[4];
+        var fragment = Fragment(draw.Pass.Keywords.Contains("LIGHT_LAYERS"));
+        var targets = new ShaderPreviewRenderTarget[fragment.Textures.Length];
         for (int i = 0; i < targets.Length; i++)
         {
-            var binding = Fragment.Textures[i];
+            var binding = fragment.Textures[i];
             targets[i] = new(binding.Name, size)
             {
-                Format = i < 2 ? PreviewTextureFormat.Rgba8Unorm : PreviewTextureFormat.Rgba16Float,
+                Format = i is 2 or 3 ? PreviewTextureFormat.Rgba16Float : PreviewTextureFormat.Rgba8Unorm,
                 ClearColor = i == 2 ? new NumericsVector4(-2f) : NumericsVector4.Zero
             };
             inputs.Add(binding.Name, targets[i]);
         }
         var state = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.Always, ZWrite = false };
         var resolve = new LegacyShaderPreviewPass(draw.Pass.ShaderName, PassName, "Always", [], state,
-            SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs), Fragment);
+            SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs), fragment);
         return
         [
             draw with { Output = targets[0], AdditionalOutputs = targets[1..], UseSceneDepthForOutput = true },

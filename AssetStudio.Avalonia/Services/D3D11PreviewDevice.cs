@@ -276,13 +276,13 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         {
             throw new InvalidDataException("Structured buffer requires a positive stride dividing the initial data length.");
         }
-        bool dynamicConstant = mutable && kind == PreviewBufferKind.Constant;
+        bool dynamicBuffer = mutable && kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource;
         var desc = new BufferDesc
         {
             ByteWidth = checked((uint)initialData.Length),
-            Usage = dynamicConstant ? 2u : (mutable ? 0u : 1u),
+            Usage = dynamicBuffer ? 2u : (mutable ? 0u : 1u),
             BindFlags = bindFlags,
-            CpuAccess = dynamicConstant ? 0x10000u : 0u,
+            CpuAccess = dynamicBuffer ? 0x10000u : 0u,
             StructureStride = structured ? (uint)structureStride : 0u,
             MiscFlags = structured ? 0x40u : 0u
         };
@@ -294,7 +294,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         }
         nint shaderView = structured ? CreateStructuredView(buffer, (uint)(initialData.Length / structureStride)) : 0;
         int id = _nextHandleId++;
-        _buffers.Add(id, new BufferResource(buffer, shaderView, initialData.Length, dynamicConstant));
+        _buffers.Add(id, new BufferResource(buffer, shaderView, initialData.Length, dynamicBuffer, kind));
         return new GpuBufferHandle(id);
     }
 
@@ -308,17 +308,21 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         {
             if (data.Length > resource.ByteWidth)
             {
-                throw new ArgumentException("Update data exceeds the constant buffer size.", nameof(data));
+                throw new ArgumentException($"Update data ({data.Length} bytes) exceeds the dynamic buffer size ({resource.ByteWidth} bytes).", nameof(data));
+            }
+            if (data.IsEmpty && resource.Kind != PreviewBufferKind.Constant)
+            {
+                return;
             }
             MappedResource mapped = default;
             int hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, MappedResource*, int>)Slot(_context, 14))(
                 _context, resource.Buffer, 0, 4u /* D3D11_MAP_WRITE_DISCARD */, 0, &mapped);
-            Check(hr, "map a dynamic constant buffer");
+            Check(hr, "map a dynamic buffer");
             try
             {
                 if (mapped.Data == null)
                 {
-                    throw new InvalidOperationException("Direct3D 11 returned a null pointer while mapping a dynamic constant buffer.");
+                    throw new InvalidOperationException("Direct3D 11 returned a null pointer while mapping a dynamic buffer.");
                 }
                 if (!data.IsEmpty)
                 {
@@ -327,7 +331,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
                         Buffer.MemoryCopy(bytes, mapped.Data, resource.ByteWidth, data.Length);
                     }
                 }
-                if (data.Length < resource.ByteWidth)
+                if (resource.Kind == PreviewBufferKind.Constant && data.Length < resource.ByteWidth)
                 {
                     new Span<byte>((byte*)mapped.Data + data.Length, resource.ByteWidth - data.Length).Clear();
                 }
@@ -408,6 +412,13 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
                 PreviewTextureUsage.UnorderedAccess | PreviewTextureUsage.CopyDestination)) == 0;
         uint usage = canBeImmutable ? 1u : 0u;
         bool cube = desc.Dimension == ShaderPreviewTextureDimension.Cube;
+        bool cubeArray = desc.Dimension == ShaderPreviewTextureDimension.TextureCubeArray;
+        if (cubeArray && (desc.ArraySize < 6 || desc.ArraySize % 6 != 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(desc),
+                $"TextureCubeArray requires ArraySize >= 6 and divisible by 6 (got {desc.ArraySize}).");
+        }
+        bool isCubeResource = cube || cubeArray;
 
         nint image;
         bool hasKeyedMutex = false;
@@ -426,12 +437,12 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
                         SlicePitch = checked((uint)sub.SlicePitch)
                     };
                 }
-                image = CreateRawTexture(effectiveDesc, dxgiFormat, usage, bindFlags, cube, generateMips: false, levels, out hasKeyedMutex);
+                image = CreateRawTexture(effectiveDesc, dxgiFormat, usage, bindFlags, isCubeResource, generateMips: false, levels, out hasKeyedMutex);
             }
         }
         else
         {
-            image = CreateRawTexture(effectiveDesc, dxgiFormat, usage, bindFlags, cube, generateMips, null, out hasKeyedMutex);
+            image = CreateRawTexture(effectiveDesc, dxgiFormat, usage, bindFlags, isCubeResource, generateMips, null, out hasKeyedMutex);
         }
 
         nint sharedHandle = 0;
@@ -458,6 +469,10 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             else if (cube)
             {
                 shaderView = CreateCubeView(image, dxgiFormat, effectiveDesc.MipLevels);
+            }
+            else if (cubeArray)
+            {
+                shaderView = CreateCubeArrayView(image, dxgiFormat, effectiveDesc.MipLevels, desc.ArraySize / 6);
             }
             else if (desc.Dimension == ShaderPreviewTextureDimension.Texture2DArray)
             {
@@ -1148,7 +1163,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
                 $"Mip slice {mipSlice} is outside the texture mip range [0, {resource.Desc.MipLevels - 1}].");
         }
 
-        int effectiveArraySize = resource.Desc.Dimension == ShaderPreviewTextureDimension.Cube
+        int effectiveArraySize = resource.Desc.Dimension is ShaderPreviewTextureDimension.Cube or ShaderPreviewTextureDimension.TextureCubeArray
             ? Math.Max(6, resource.Desc.ArraySize)
             : Math.Max(1, resource.Desc.ArraySize);
         if (arraySlice >= effectiveArraySize)
@@ -1164,7 +1179,9 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         }
 
         bool isArray = effectiveArraySize > 1 ||
-            resource.Desc.Dimension is ShaderPreviewTextureDimension.Cube or ShaderPreviewTextureDimension.Texture2DArray;
+            resource.Desc.Dimension is ShaderPreviewTextureDimension.Cube
+                or ShaderPreviewTextureDimension.Texture2DArray
+                or ShaderPreviewTextureDimension.TextureCubeArray;
         RenderTargetViewDesc rtvDesc;
         if (isArray)
         {
@@ -1376,6 +1393,20 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     {
         var desc = new ShaderViewDesc { Format = format, Dimension = 9, MipLevels = (uint)mips }; // D3D11_SRV_DIMENSION_TEXTURECUBE
         return CreateView(7, texture, "create a cubemap shader resource view", &desc);
+    }
+    private nint CreateCubeArrayView(nint texture, int format, int mips, int numCubes)
+    {
+        // D3D11_SRV_DIMENSION_TEXTURECUBEARRAY = 10; Reserved0 = First2DArrayFace, Reserved1 = NumCubes.
+        var desc = new ShaderViewDesc
+        {
+            Format = format,
+            Dimension = 10,
+            MostDetailedMip = 0,
+            MipLevels = (uint)Math.Max(1, mips),
+            Reserved0 = 0,
+            Reserved1 = checked((uint)Math.Max(1, numCubes))
+        };
+        return CreateView(7, texture, "create a cubemap array shader resource view", &desc);
     }
     private nint CreateTexture2DArrayView(nint texture, int format, int mips, int arraySize)
     {
@@ -1687,7 +1718,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         public void Dispose() { }
     }
 
-    private readonly record struct BufferResource(nint Buffer, nint ShaderView, int ByteWidth, bool IsDynamic);
+    private readonly record struct BufferResource(nint Buffer, nint ShaderView, int ByteWidth, bool IsDynamic, PreviewBufferKind Kind);
     private readonly record struct ComputeBufferResource(nint Buffer, nint ShaderView, nint UnorderedView);
     private readonly record struct AppendBufferResource(nint Buffer, nint ShaderView, nint AppendView, nint DrawArguments);
     private sealed class TextureResource(nint image, nint shaderView, nint renderView, nint depthView,

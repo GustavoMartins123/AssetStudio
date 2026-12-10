@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Threading;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.ViewModels;
 
 namespace AssetStudio.Avalonia;
@@ -30,9 +31,10 @@ public partial class MainWindow
             return;
         }
 
+        var projectPipelineHint = GetDetectedProjectRenderPipelineHint();
         OpenMaterialShaderPreview(
             $"Shader: {shaderName}",
-            token => PrepareShaderScene(shader, null, token),
+            token => PrepareShaderScene(shader, null, token, projectPipelineHint),
             shaderName: shaderName,
             unityVersion: shader.version,
             isMaterial: false,
@@ -226,11 +228,55 @@ public partial class MainWindow
         }
     }
 
-    private ShaderPreviewScene PrepareShaderScene(Shader shader, Material? material, CancellationToken token)
+    private RenderPipelineKind? GetDetectedProjectRenderPipelineHint()
+    {
+        var sceneEnvironment = ViewModel.Scene3DPreview.CurrentSnapshot?.Environment;
+        if (sceneEnvironment != null)
+        {
+            if (sceneEnvironment.UsesUniversalPipeline)
+            {
+                return RenderPipelineKind.Urp;
+            }
+            if (RenderPipelineDetector.TryParseProjectPipelineHint(sceneEnvironment.ActiveRenderPipeline, out var scenePipeline))
+            {
+                return scenePipeline == RenderPipelineKind.Urp ? RenderPipelineKind.Urp : null;
+            }
+        }
+
+        string? detectedPipeline = FirstNonEmpty(
+            ProjectSession.CurrentAnalysisReport?.RenderPipeline,
+            CurrentProjectAnalysisReport?.RenderPipeline,
+            CurrentProjectAnalysisResult?.Report.RenderPipeline);
+        if (RenderPipelineDetector.TryParseProjectPipelineHint(detectedPipeline, out var projectPipeline)
+            && projectPipeline == RenderPipelineKind.Urp)
+        {
+            return RenderPipelineKind.Urp;
+        }
+
+        return null;
+
+        static string? FirstNonEmpty(params string?[] candidates)
+        {
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(candidates[i]))
+                {
+                    return candidates[i];
+                }
+            }
+            return null;
+        }
+    }
+
+    private ShaderPreviewScene PrepareShaderScene(
+        Shader shader,
+        Material? material,
+        CancellationToken token,
+        RenderPipelineKind? projectPipelineHint = null)
     {
         using var evictionSuspension = assetsManager.LruCache.SuspendEviction();
         return ShaderPreviewService.Prepare(shader, material, EnsureIndexedExternalSourcesLoaded,
-            ResolveSemanticRelationHandleForPreview, token);
+            ResolveSemanticRelationHandleForPreview, token, fallbackPipelineHint: projectPipelineHint);
     }
 
     private T ResolveShaderPreviewReference<T>(PPtr<T> reference, SerializedFile source, CancellationToken token)

@@ -364,7 +364,7 @@ public static class Scene3DStreamingSceneAssembler
                 SkippedLodRendererCount = skippedLodCount,
                 SkippedAuxiliaryRendererCount = skippedAuxCount,
                 UnassignedMeshRendererCount = unassignedMeshRenderers,
-                SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, Scene3DSceneBuilder.MaxSceneLights, environment?.SunLight),
+                SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, environment),
                 Environment = environment,
                 Lightmaps = lightmaps,
                 ReflectionProbes = collectedProbes
@@ -3033,7 +3033,7 @@ public static class Scene3DStreamingSceneAssembler
             DirectTexturesByIndex = null,
             Items = items,
             Layers = layers,
-            SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, Scene3DSceneBuilder.MaxSceneLights, environment?.SunLight),
+            SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, environment),
             Environment = environment,
             Lightmaps = lightmaps,
             ReflectionProbes = collectedProbes,

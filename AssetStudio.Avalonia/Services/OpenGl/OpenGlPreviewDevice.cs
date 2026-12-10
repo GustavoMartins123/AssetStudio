@@ -212,11 +212,23 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         var resource = GetBuffer(buffer);
         uint target = MapBufferTarget(resource.Kind);
         _gl.BindBuffer(target, resource.GlBuffer);
-        if (data.Length == resource.ByteSize)
+        if (data.Length <= resource.ByteSize)
         {
-            fixed (byte* ptr = data)
+            if (!data.IsEmpty)
             {
-                _gl.BufferSubData(target, 0, data.Length, ptr);
+                fixed (byte* ptr = data)
+                {
+                    _gl.BufferSubData(target, 0, data.Length, ptr);
+                }
+            }
+            if (resource.Kind == PreviewBufferKind.Constant && data.Length < resource.ByteSize)
+            {
+                int tailLen = resource.ByteSize - data.Length;
+                byte[] zeros = new byte[tailLen];
+                fixed (byte* zeroPtr = zeros)
+                {
+                    _gl.BufferSubData(target, data.Length, tailLen, zeroPtr);
+                }
             }
         }
         else
@@ -231,13 +243,19 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
         if (resource.CpuShadow != null || (!_profile.SupportsComputeShaders && resource.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource))
         {
-            if (resource.CpuShadow == null || resource.CpuShadow.Length != data.Length)
+            if (resource.CpuShadow == null || resource.CpuShadow.Length < resource.ByteSize)
             {
-                resource.CpuShadow = data.ToArray();
+                var shadow = new byte[resource.ByteSize];
+                data.CopyTo(shadow);
+                resource.CpuShadow = shadow;
             }
             else
             {
                 data.CopyTo(resource.CpuShadow);
+                if (resource.Kind == PreviewBufferKind.Constant && data.Length < resource.CpuShadow.Length)
+                {
+                    resource.CpuShadow.AsSpan(data.Length).Clear();
+                }
             }
         }
     }
@@ -316,6 +334,11 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             throw new ArgumentOutOfRangeException(nameof(desc), "Invalid texture dimensions.");
         }
+        if (desc.Dimension == ShaderPreviewTextureDimension.TextureCubeArray && (desc.ArraySize < 6 || desc.ArraySize % 6 != 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(desc),
+                $"TextureCubeArray requires ArraySize >= 6 and divisible by 6 (got {desc.ArraySize}).");
+        }
 
         GlTextureFormatInfo fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode);
         uint target = ResolveTextureTarget(desc);
@@ -351,7 +374,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
                 _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
                 _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
-                if (target is GlDispatchTable.GL_TEXTURE_3D or GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+                if (target is GlDispatchTable.GL_TEXTURE_3D or GlDispatchTable.GL_TEXTURE_CUBE_MAP or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
                 {
                     _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
                 }
@@ -420,7 +443,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 }
             }
         }
-        else if (target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+        else if (target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
         {
             for (int mip = 0; mip < mips; mip++)
             {
@@ -429,12 +452,12 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 if (fmt.IsCompressed && !needsCpuDecode)
                 {
                     int sliceSize = CompressedSliceBytes(desc.Format, w, h);
-                    _gl.CompressedTexImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, mip, fmt.InternalFormat, w, h, slices, 0,
+                    _gl.CompressedTexImage3D(target, mip, fmt.InternalFormat, w, h, slices, 0,
                         checked(sliceSize * slices), null);
                 }
                 else
                 {
-                    _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, mip, (int)fmt.InternalFormat, w, h, slices, 0,
+                    _gl.TexImage3D(target, mip, (int)fmt.InternalFormat, w, h, slices, 0,
                         fmt.PixelFormat, fmt.PixelType, null);
                 }
 
@@ -444,7 +467,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                     {
                         int subIndex = slice * mips + mip;
                         ReadOnlySpan<byte> sliceData = GetSubresourceSlice(initialData, subresources, subIndex);
-                        Upload2DArraySlice(mip, slice, w, h, desc.Format, fmt, needsCpuDecode, sliceData);
+                        Upload2DArraySlice(target, mip, slice, w, h, desc.Format, fmt, needsCpuDecode, sliceData);
                     }
                 }
             }
@@ -523,7 +546,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private void Upload2DArraySlice(int mip, int slice, int w, int h, PreviewTextureFormat format,
+    private void Upload2DArraySlice(uint target, int mip, int slice, int w, int h, PreviewTextureFormat format,
         GlTextureFormatInfo fmt, bool needsCpuDecode, ReadOnlySpan<byte> data)
     {
         if (data.IsEmpty)
@@ -534,7 +557,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             fixed (byte* ptr = data)
             {
-                _gl.CompressedTexSubImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, mip, 0, 0, slice, w, h, 1,
+                _gl.CompressedTexSubImage3D(target, mip, 0, 0, slice, w, h, 1,
                     fmt.InternalFormat, data.Length, ptr);
             }
         }
@@ -544,7 +567,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             DecodeCompressedBlockSlice(format, data, w, h, decoded);
             fixed (byte* ptr = decoded)
             {
-                _gl.TexSubImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, mip, 0, 0, slice, w, h, 1,
+                _gl.TexSubImage3D(target, mip, 0, 0, slice, w, h, 1,
                     fmt.PixelFormat, fmt.PixelType, ptr);
             }
         }
@@ -552,7 +575,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             fixed (byte* ptr = data)
             {
-                _gl.TexSubImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, mip, 0, 0, slice, w, h, 1,
+                _gl.TexSubImage3D(target, mip, 0, 0, slice, w, h, 1,
                     fmt.PixelFormat, fmt.PixelType, ptr);
             }
         }
@@ -619,9 +642,9 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             fixed (byte* ptr = pixels)
             {
-                if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+                if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
                 {
-                    _gl.TexSubImage3D(GlDispatchTable.GL_TEXTURE_2D_ARRAY, mipLevel, 0, 0, arraySlice, w, h, 1,
+                    _gl.TexSubImage3D(tex.Target, mipLevel, 0, 0, arraySlice, w, h, 1,
                         tex.Format.PixelFormat, tex.Format.PixelType, ptr);
                 }
                 else if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
@@ -1049,7 +1072,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.DrawBuffers(1, &attachment);
         for (int mip = 0; mip < tex.Desc.MipLevels; mip++)
         {
-            if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+            if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
             {
                 for (int slice = 0; slice < tex.Desc.ArraySize; slice++)
                 {
@@ -1345,6 +1368,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             byte layered = tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY
                 or GlDispatchTable.GL_TEXTURE_3D
                 or GlDispatchTable.GL_TEXTURE_CUBE_MAP
+                or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY
                 ? (byte)1
                 : (byte)0;
             uint access = img.IsReadWrite ? GlDispatchTable.GL_READ_WRITE : GlDispatchTable.GL_WRITE_ONLY;
@@ -2077,7 +2101,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 _gl.FramebufferTexture(GlDispatchTable.GL_DRAW_FRAMEBUFFER, attachment, tex.GlTexture, mipLevel);
             }
         }
-        else if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+        else if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
         {
             if (arraySlice >= 0)
             {
@@ -2111,7 +2135,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     private void Attach2DOrMsaa(uint fbo, uint fboTarget, uint attachment, GlTextureResource tex, int mip, int slice)
     {
-        if (tex.Target == GlDispatchTable.GL_TEXTURE_2D_ARRAY)
+        if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
         {
             _gl.FramebufferTextureLayer(fboTarget, attachment, tex.GlTexture, mip, slice);
         }
@@ -2357,6 +2381,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             ShaderPreviewTextureDimension.Texture3D => GlDispatchTable.GL_TEXTURE_3D,
             ShaderPreviewTextureDimension.Cube => GlDispatchTable.GL_TEXTURE_CUBE_MAP,
             ShaderPreviewTextureDimension.Texture2DArray => GlDispatchTable.GL_TEXTURE_2D_ARRAY,
+            ShaderPreviewTextureDimension.TextureCubeArray => GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY,
             _ => throw new ArgumentOutOfRangeException(nameof(desc.Dimension))
         };
     }

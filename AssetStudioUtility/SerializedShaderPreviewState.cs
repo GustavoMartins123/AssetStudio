@@ -7,7 +7,11 @@ namespace AssetStudio
 {
     internal static class SerializedShaderPreviewState
     {
-        internal static ShaderPreviewState Read(SerializedShaderState state, IReadOnlyDictionary<string, NumericsVector4> values)
+        internal static ShaderPreviewState Read(SerializedShaderState state, IReadOnlyDictionary<string, NumericsVector4> values) =>
+            ReadPassState(state, values, colorTargetCount: 1);
+
+        internal static ShaderPreviewState ReadPassState(SerializedShaderState state, IReadOnlyDictionary<string, NumericsVector4> values,
+            int colorTargetCount = 1)
         {
             // Fixed-function Fog { Mode Linear/Exp/Exp2 } blocks are ignored by SM4+/D3D11 programmable shaders;
             // parse them gracefully instead of aborting the pass.
@@ -18,16 +22,16 @@ namespace AssetStudio
                 throw new InvalidDataException("The pass is missing its render-target blend state.");
             }
 
-            // When state.rtSeparateBlend is enabled, RT0 drives the primary ShaderPreviewState fields
-            // cleanly rather than failing the pass.
-            var blend = state.rtBlend[0];
-            var source = Blend(blend.srcBlend, "Blend source");
-            var destination = Blend(blend.destBlend, "Blend destination");
-            var sourceAlpha = Blend(blend.srcBlendAlpha, "Blend source alpha");
-            var destinationAlpha = Blend(blend.destBlendAlpha, "Blend destination alpha");
-            var operation = (ShaderPreviewBlendOp)Integer(blend.blendOp, "BlendOp", 0, 4);
-            var alphaOperation = (ShaderPreviewBlendOp)Integer(blend.blendOpAlpha, "BlendOp alpha", 0, 4);
-            int colorMask = Integer(blend.colMask, "ColorMask", 0, 15);
+            var primary = ReadBlend(state.rtBlend[0]);
+            PreviewRenderTargetBlendDesc[]? targets = null;
+            if (state.rtSeparateBlend && colorTargetCount > 1)
+            {
+                if (colorTargetCount > state.rtBlend.Length)
+                    throw new InvalidDataException("The pass is missing per-target blend states.");
+                targets = new PreviewRenderTargetBlendDesc[colorTargetCount];
+                targets[0] = primary;
+                for (int i = 1; i < targets.Length; i++) targets[i] = ReadBlend(state.rtBlend[i]);
+            }
             var front = ReadFace(state.stencilOpFront);
             var back = ReadFace(state.stencilOpBack);
             var reference = (byte)Integer(state.stencilRef, "Stencil Ref", 0, 255);
@@ -42,22 +46,32 @@ namespace AssetStudio
                 ZWrite = Integer(state.zWrite, "ZWrite", 0, 1) == 1,
                 // Unity introduced SerializedShaderState.zClip in 2017.2; pre-2017.2 passes always enable depth clipping.
                 ZClip = state.zClip == null || Integer(state.zClip, "ZClip", 0, 1) == 1,
-                Blend = source != ShaderPreviewBlend.One || destination != ShaderPreviewBlend.Zero ||
-                        sourceAlpha != ShaderPreviewBlend.One || destinationAlpha != ShaderPreviewBlend.Zero ||
-                        operation != ShaderPreviewBlendOp.Add || alphaOperation != ShaderPreviewBlendOp.Add,
-                Source = source,
-                Destination = destination,
-                SourceAlpha = sourceAlpha,
-                DestinationAlpha = destinationAlpha,
-                Operation = operation,
-                AlphaOperation = alphaOperation,
-                // Unity's ColorWriteMask starts with alpha in bit 0. D3D11 starts with red.
-                ColorMask = (byte)(((colorMask & 8) >> 3) | ((colorMask & 4) >> 1) | ((colorMask & 2) << 1) | ((colorMask & 1) << 3)),
+                Blend = primary.Blend, Source = primary.Source, Destination = primary.Destination,
+                SourceAlpha = primary.SourceAlpha, DestinationAlpha = primary.DestinationAlpha,
+                Operation = primary.Operation, AlphaOperation = primary.AlphaOperation, ColorMask = primary.ColorMask,
+                ColorTargetBlends = targets,
                 OffsetFactor = Value(state.offsetFactor, "Offset factor"),
                 OffsetUnits = Integer(state.offsetUnits, "Offset units", int.MinValue, int.MaxValue),
                 Stencil = stencil,
                 AlphaToMask = Integer(state.alphaToMask, "AlphaToMask", 0, 1) == 1
             };
+
+            PreviewRenderTargetBlendDesc ReadBlend(SerializedShaderRTBlendState blend)
+            {
+                var src = Blend(blend.srcBlend, "Blend source");
+                var dst = Blend(blend.destBlend, "Blend destination");
+                var srcAlpha = Blend(blend.srcBlendAlpha, "Blend source alpha");
+                var dstAlpha = Blend(blend.destBlendAlpha, "Blend destination alpha");
+                var op = (ShaderPreviewBlendOp)Integer(blend.blendOp, "BlendOp", 0, 4);
+                var alphaOp = (ShaderPreviewBlendOp)Integer(blend.blendOpAlpha, "BlendOp alpha", 0, 4);
+                int mask = Integer(blend.colMask, "ColorMask", 0, 15);
+                // Unity stores ARGB in increasing bit order. The GPU API uses RGBA.
+                byte rgba = (byte)(((mask & 8) >> 3) | ((mask & 4) >> 1) | ((mask & 2) << 1) | ((mask & 1) << 3));
+                bool enabled = src != ShaderPreviewBlend.One || dst != ShaderPreviewBlend.Zero ||
+                    srcAlpha != ShaderPreviewBlend.One || dstAlpha != ShaderPreviewBlend.Zero ||
+                    op != ShaderPreviewBlendOp.Add || alphaOp != ShaderPreviewBlendOp.Add;
+                return new(enabled, src, dst, srcAlpha, dstAlpha, op, alphaOp, rgba);
+            }
 
             ShaderPreviewStencilFace ReadFace(SerializedStencilOp face) => new(
                 Depth(FaceValue(state.stencilOp.comp, face.comp, 8), "Stencil Comp"),

@@ -1065,6 +1065,11 @@ internal static class SoftUniformDefaults
             return CreateReflectionProbe(ambientLinear);
         }
 
+        if (dimension == ShaderPreviewTextureDimension.TextureCubeArray)
+        {
+            return CreateReflectionProbeCubeArray(ambientLinear);
+        }
+
         if (dimension == ShaderPreviewTextureDimension.Texture3D)
         {
             return ContainsIgnoreCase(name, "ProbeVolume")
@@ -1161,6 +1166,29 @@ internal static class SoftUniformDefaults
         }
         return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0,
             ArraySize: arraySize, Dimension: ShaderPreviewTextureDimension.Texture2DArray);
+    }
+
+    internal static ShaderPreviewTexture CreateSolidCube(byte[] rgba)
+    {
+        var pixels = new byte[4 * 6];
+        for (int face = 0; face < 6; face++)
+        {
+            rgba.CopyTo(pixels, face * 4);
+        }
+        return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0,
+            ArraySize: 6, Dimension: ShaderPreviewTextureDimension.Cube);
+    }
+
+    internal static ShaderPreviewTexture CreateSolidCubeArray(byte[] rgba, int cubeCount = 1)
+    {
+        int faces = checked(Math.Max(1, cubeCount) * 6);
+        var pixels = new byte[checked(4 * faces)];
+        for (int face = 0; face < faces; face++)
+        {
+            rgba.CopyTo(pixels, face * 4);
+        }
+        return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 1, 1, 1, 0,
+            ArraySize: faces, Dimension: ShaderPreviewTextureDimension.TextureCubeArray);
     }
 
     internal static ShaderPreviewTexture CreateSolid3D(byte[] rgba) =>
@@ -1315,6 +1343,16 @@ internal static class SoftUniformDefaults
             4 => new NumericsVector3(u, -v, 1f),    // +Z
             _ => new NumericsVector3(-u, -v, -1f)   // -Z
         });
+    }
+
+    internal static ShaderPreviewTexture CreateReflectionProbeCubeArray(NumericsVector3 ambient, bool srgb = true)
+    {
+        var cube = CreateReflectionProbe(ambient, srgb);
+        return cube with
+        {
+            Dimension = ShaderPreviewTextureDimension.TextureCubeArray,
+            AssetCacheKey = $"__procedural_spec_cubearray_{srgb}_{ambient.X:F4}_{ambient.Y:F4}_{ambient.Z:F4}"
+        };
     }
 
     internal static ShaderPreviewTexture CreateOctahedralReflectionAtlas(NumericsVector3 ambient, bool srgb = true)

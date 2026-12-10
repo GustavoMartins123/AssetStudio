@@ -139,6 +139,7 @@ internal sealed unsafe class GlDispatchTable
     internal const uint GL_TEXTURE_3D = 0x806F;
     internal const uint GL_TEXTURE_CUBE_MAP = 0x8513;
     internal const uint GL_TEXTURE_CUBE_MAP_POSITIVE_X = 0x8515;
+    internal const uint GL_TEXTURE_CUBE_MAP_ARRAY = 0x9009;
     internal const uint GL_TEXTURE_2D_ARRAY = 0x8C1A;
     internal const uint GL_TEXTURE_2D_MULTISAMPLE = 0x9100;
 

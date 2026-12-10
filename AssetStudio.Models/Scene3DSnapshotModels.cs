@@ -195,6 +195,36 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
     }
 }
 
+public readonly record struct Scene3DHdrpFrameSettings(bool LightLayers, bool Decals, int DecalBufferCount,
+    bool DecalSurfaceGradient = false, bool HighPrecisionDecalNormal = false);
+
+public readonly record struct Scene3DHdrpLight(float Radius, float FadeDistance, bool ApplyRangeAttenuation,
+    bool AffectDiffuse, bool AffectSpecular, int SpotShape);
+
+public sealed record Scene3DHeightFogVolume(Scene3DVolumeCollider Collider, float FadeDistance,
+    IReadOnlyDictionary<string, System.Numerics.Vector4> Values);
+
+public sealed record Scene3DHeightFog(Scene3DAssetRef Owner, int RenderQueue, Matrix4x4? CameraRelativeBasis,
+    Scene3DHeightFogVolume[] Volumes)
+{
+    public bool Owns(Scene3DRenderItem item) => item.GameObjectPathId == Owner.PathId &&
+        string.Equals(item.SourceFileName, Owner.SourceFileName, StringComparison.OrdinalIgnoreCase);
+
+    public (Scene3DHeightFogVolume? Volume, float Weight) SelectVolume(NumericsVector3 eye)
+    {
+        Scene3DHeightFogVolume? selected = null;
+        float nearest = float.PositiveInfinity;
+        foreach (var volume in Volumes)
+        {
+            float distance = volume.Collider.DistanceSquared(eye);
+            if (distance > volume.FadeDistance * volume.FadeDistance || distance >= nearest) continue;
+            selected = volume;
+            nearest = distance;
+        }
+        return (selected, selected == null ? 0 : nearest == 0 ? 1 : 1 - MathF.Sqrt(nearest) / selected.FadeDistance);
+    }
+}
+
 public sealed class Scene3DEnvironmentInfo
 {
     // A URP camera with post-processing disabled has an empty stack.
@@ -206,6 +236,8 @@ public sealed class Scene3DEnvironmentInfo
     public Scene3DCameraVolumeStack? CameraVolumes { get; init; }
     public Scene3DNearestGroupSelector[] GroupSelectors { get; init; } = [];
     public IReadOnlyDictionary<string, System.Numerics.Vector4> ShaderVectors { get; init; } = new Dictionary<string, System.Numerics.Vector4>();
+    public Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
+    public Scene3DHeightFog? HeightFog { get; init; }
 
     public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>
         Array.ConvertAll(GroupSelectors, selector => selector.Select(cameraPositionUnity));
@@ -310,6 +342,7 @@ public sealed record Scene3DLightInfo(
     public bool IsRealtimeContributor => IsEnabled && float.IsFinite(Intensity) && Intensity > 0f
         && Kind is LightType.Directional or LightType.Spot or LightType.Point
         && !(IsBaked && BakingOutputLightmapType == LightBakingOutput.Baked);
+    public Scene3DHdrpLight? Hdrp { get; init; }
 
     public bool IsSubtractive => IsBaked && BakingOutputLightmapType == LightBakingOutput.Mixed
         && MixedLightingMode == LightBakingOutput.Subtractive;

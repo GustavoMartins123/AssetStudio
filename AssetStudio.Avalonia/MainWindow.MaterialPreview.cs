@@ -99,11 +99,12 @@ public partial class MainWindow
                         {
                             return;
                         }
+                        var projectPipelineHint = GetDetectedProjectRenderPipelineHint();
                         OpenMaterialShaderPreview(
                             previewData.InfoText,
                             token => PrepareShaderScene(
                                 ResolveShaderPreviewReference(m_Material.m_Shader, m_Material.assetsFile ??
-                                    throw new InvalidOperationException("The material has no serialized source."), token), m_Material, token),
+                                    throw new InvalidOperationException("The material has no serialized source."), token), m_Material, token, projectPipelineHint),
                             shaderName: previewData.ResolvedShaderName,
                             unityVersion: m_Material.version,
                             isMaterial: true,

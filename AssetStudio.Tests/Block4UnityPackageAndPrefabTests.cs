@@ -454,15 +454,15 @@ namespace AssetStudio.Tests
                 m_OldTypeHash = Convert.FromHexString("0730F39EF0F79864D19173DEABE1150B")
             };
 
-            var fields = UrpCameraColorReader.ReadLocalColliderFields(reader, manager.TypeTreeStore);
+            var fields = SceneCameraReader.ReadLocalColliderFields(reader, manager.TypeTreeStore);
             Assert.Equal((byte)1, fields["m_Enabled"]);
             Assert.Equal(new Vector3(2f, 4f, 6f), Vector("m_Size"));
             Assert.Equal(new Vector3(-1f, 0.5f, 3f), Vector("m_Center"));
             reader.byteSize--;
-            Assert.Throws<InvalidDataException>(() => UrpCameraColorReader.ReadLocalColliderFields(reader, manager.TypeTreeStore));
+            Assert.Throws<InvalidDataException>(() => SceneCameraReader.ReadLocalColliderFields(reader, manager.TypeTreeStore));
             reader.byteSize++;
             reader.serializedType.m_OldTypeHash = new byte[16];
-            Assert.Throws<InvalidDataException>(() => UrpCameraColorReader.ReadLocalColliderFields(reader, manager.TypeTreeStore));
+            Assert.Throws<InvalidDataException>(() => SceneCameraReader.ReadLocalColliderFields(reader, manager.TypeTreeStore));
 
             Vector3 Vector(string name)
             {

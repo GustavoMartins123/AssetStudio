@@ -792,7 +792,14 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     [Fact]
     public void HdrpScenePipeline_SurvivesLayoutCache()
     {
-        var snapshot = new Scene3DPreviewSnapshot { Environment = new() { ActiveRenderPipeline = "HDRP" } };
+        var globals = new Dictionary<string, NumericsVector4> { ["AHF_FogIntensity"] = NumericsVector4.UnitX };
+        var volume = new Scene3DHeightFogVolume(new(NumericsVector3.Zero, System.Numerics.Quaternion.Identity, new(1), 0), 4, globals);
+        var fog = new Scene3DHeightFog(new("scene", 17), 2999, System.Numerics.Matrix4x4.Identity, [volume]);
+        var frame = new Scene3DHdrpFrameSettings(true, true, 4, true, true);
+        var light = new Scene3DLightInfo("Spot", LightType.Spot, new(0, 2, 0), NumericsVector3.One, 2, 5, true)
+            { Hdrp = new(0.5f, 100, true, true, false, 0) };
+        var snapshot = new Scene3DPreviewSnapshot { SceneLights = [light],
+            Environment = new() { ActiveRenderPipeline = "HDRP", HdrpSettings = frame, HeightFog = fog, ShaderVectors = globals } };
         var blob = SQLiteProjectIndexCache.SerializeScene3DLayoutBlob(snapshot, out _);
         var cached = SQLiteProjectIndexCache.DeserializeScene3DLayoutBlob(blob, "scene");
         Assert.NotNull(cached);
@@ -801,6 +808,128 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         Assert.NotNull(options);
         Assert.Equal(RenderPipelineKind.Hdrp, options.ScenePipeline);
         Assert.False(options.UseUniversalPipeline);
+        Assert.Equal(frame, options.HdrpSettings);
+        Assert.Equal(light.Hdrp, Assert.Single(cached.SceneLights).Hdrp);
+        var saved = Assert.IsType<Scene3DHeightFog>(cached.Environment!.HeightFog);
+        Assert.Equal(fog.Owner, saved.Owner);
+        Assert.Equal(fog.RenderQueue, saved.RenderQueue);
+        Assert.Equal(fog.CameraRelativeBasis, saved.CameraRelativeBasis);
+        Assert.Equal(NumericsVector4.UnitX, Assert.Single(saved.Volumes).Values["AHF_FogIntensity"]);
+        Assert.Equal(1, saved.SelectVolume(NumericsVector3.Zero).Weight);
+        Assert.Equal(0.5f, saved.SelectVolume(new(3, 0, 0)).Weight);
+        Assert.Null(saved.SelectVolume(new(6, 0, 0)).Volume);
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void HdrpCameraOverrides_KeepAssetDecalLayoutAndSelectExactLightLayers(int decalTargets)
+    {
+        const ulong decals = 1UL << 12, layers = 1UL << 30;
+        var defaults = new HdrpFrameSettings(new(true, true, decalTargets), decals | layers);
+        var camera = new System.Collections.Hashtable
+        {
+            ["customRenderingSettings"] = true,
+            ["renderingPathCustomFrameSettingsOverrideMask"] = Bits("mask", decals),
+            ["m_RenderingPathCustomFrameSettings"] = Bits("bitDatas", 0)
+        };
+        var frame = defaults.ForCamera(camera);
+        Assert.Equal(new Scene3DHdrpFrameSettings(true, false, decalTargets), frame);
+        var vertex = SrpDxbc.HdrpCameraStage();
+        var pixel = new ShaderPreviewStage(SrpDxbc.BuildHdrpStandardGBufferPs(1), [], []);
+        string layout = $"DECALS_{decalTargets}RT";
+        var pass = new SyntheticPassDef("GBuffer", "GBuffer", [([], vertex)], [([layout], pixel), ([layout, "LIGHT_LAYERS"], pixel)]);
+        var sub = new ShaderPreviewSubShader(new Dictionary<string, string> { ["RenderPipeline"] = "HDRenderPipeline" }, "", [pass]);
+        var reader = new SyntheticShaderPreviewReader("Synthetic HDRP Lit", [sub]);
+        var prepared = HdrpRenderPipelineProvider.PreparePass(reader, sub, pass, new HashSet<string>(), reader.Values, null, frame);
+        Assert.Contains("LIGHT_LAYERS", prepared.Keywords);
+        Assert.Contains(layout, prepared.Keywords);
+        camera["renderingPathCustomFrameSettingsOverrideMask"] = Bits("mask", layers);
+        frame = defaults.ForCamera(camera);
+        Assert.True(frame.Decals);
+        prepared = HdrpRenderPipelineProvider.PreparePass(reader, sub, pass, new HashSet<string>(), reader.Values, null, frame);
+        Assert.DoesNotContain("LIGHT_LAYERS", prepared.Keywords);
+        Assert.Contains(layout, prepared.Keywords);
+
+        static System.Collections.Hashtable Bits(string key, ulong value) => new()
+            { [key] = new System.Collections.Hashtable { ["data1"] = value } };
+    }
+
+    [Fact]
+    public void HdrpSceneDeferredLights_RespectRangeSpotConeAndRenderingLayers()
+    {
+        if (!IsLivePreviewAvailable()) return;
+        var vertex = SrpDxbc.HdrpCameraStage();
+        var pixel = new ShaderPreviewStage(SrpDxbc.BuildHdrpStandardGBufferPs(2), [], []);
+        var pass = new SyntheticPassDef("GBuffer", "GBuffer", [([], vertex)], [(["LIGHT_LAYERS"], pixel)]);
+        var sub = new ShaderPreviewSubShader(new Dictionary<string, string> { ["RenderPipeline"] = "HDRenderPipeline" }, "", [pass]);
+        var reader = new SyntheticShaderPreviewReader("Synthetic HDRP Lit", [sub]);
+        var env = new Scene3DEnvironmentInfo { ActiveRenderPipeline = "HDRP", HdrpSettings = new(true, false, 0) };
+        var material = ShaderPreviewService.PrepareFromReader(reader, sceneOptions: Scene3DShaderPrepareOptions.ForEnvironment(null, env));
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(CreateLivePreviewDevice());
+        renderer.AddMaterial(1, material);
+        renderer.AddMesh(1, [-1,-1,0, 0,0,1, 0,0, 1,-1,0, 0,0,1, 1,0, 0,1,0, 0,0,1, 0.5f,1], [0,1,2, 2,1,0]);
+        var camera = new FreeFlyCameraState { Position = new(0, 0, 3), PitchRadians = 0, YawRadians = MathF.PI };
+        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1), camera.Position);
+        var point = new Scene3DLightInfo("Point", LightType.Point, new(0, 0, 1), NumericsVector3.One, 4, 2, true, RenderingLayerMask: 2);
+        var spot = point with { Kind = LightType.Spot, DirectionRH = -NumericsVector3.UnitZ, SpotAngle = 35, InnerSpotAngle = 25 };
+        Assert.True(Green(point) > 100);
+        Assert.True(Green(spot) > 100);
+        Assert.Equal(0, Green(point with { RenderingLayerMask = 1 }));
+        Assert.Equal(0, Green(point with { Range = 0.4f }));
+        Assert.Equal(0, Green(spot with { DirectionRH = NumericsVector3.UnitZ }));
+        var outside = point with { DirectionOrPositionRH = new(100, 0, 0), Intensity = 50 };
+        Assert.True(Green([.. Enumerable.Repeat(outside, 32), point]) > 100);
+        var differentLayer = point with { RenderingLayerMask = 1, Intensity = 50 };
+        Assert.Equal(Green(point), Green([.. Enumerable.Repeat(differentLayer, 96), point]));
+
+        byte Green(params Scene3DLightInfo[] lights)
+        {
+            var snapshotLights = Scene3DSceneBuilder.FinalizeSceneLights([.. lights], env);
+            var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(snapshotLights, true, env, camera.Position);
+            var result = renderer.Render([new(0, 1, 1, System.Numerics.Matrix4x4.Identity, 3)], view, projection, eye, 64, 64,
+                0, default, Scene3DShaderRenderOptions.UnifiedDefault, lighting, camera.NearPlane, camera.FarPlane);
+            return result.RgbaPixels[(32 * 64 + 32) * 4 + 1];
+        }
+    }
+
+    [Theory]
+    [InlineData("GBuffer", "DepthOnly")]
+    [InlineData("ForwardOnly", "DepthForwardOnly")]
+    public void HdrpEqualDepth_MatchesTheAuthoredDepthPass(string colorMode, string depthMode)
+    {
+        var vertex = SrpDxbc.HdrpCameraStage();
+        var color = new ShaderPreviewStage(SrpDxbc.BuildHdrpStandardGBufferPs(), [], []);
+        var colorPass = new SyntheticPassDef(colorMode, colorMode, [([], vertex)], [([], color)])
+            { State = new() { ZTest = ShaderPreviewDepth.Equal } };
+        var env = new Scene3DEnvironmentInfo { ActiveRenderPipeline = "HDRP", HdrpSettings = new(false, false, 0) };
+        ShaderPreviewScene Prepare(params ShaderPreviewPassDefinition[] passes)
+        {
+            var sub = new ShaderPreviewSubShader(new Dictionary<string, string> { ["RenderPipeline"] = "HDRenderPipeline" }, "", passes);
+            var reader = new SyntheticShaderPreviewReader("Synthetic HDRP depth", [sub]);
+            return ShaderPreviewService.PrepareFromReader(reader, sceneOptions: Scene3DShaderPrepareOptions.ForEnvironment(null, env));
+        }
+        Assert.Contains(depthMode, Assert.Throws<NotSupportedException>(() => Prepare(colorPass)).Message);
+        var keep = new SyntheticPassDef(depthMode, depthMode, [([], vertex)], [([], new(SrpDxbc.DepthPixel(false), [], []))]);
+        var discard = new SyntheticPassDef(depthMode, depthMode, [([], vertex)], [([], new(SrpDxbc.DepthPixel(true), [], []))]);
+        var solid = Prepare(colorPass, keep);
+        var clipped = Prepare(colorPass, discard);
+        Assert.Equal(depthMode, solid.HdrpDepthDraw!.Pass.LightMode);
+        if (!IsLivePreviewAvailable()) return;
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(CreateLivePreviewDevice());
+        renderer.AddMaterial(1, solid);
+        renderer.AddMaterial(2, clipped);
+        renderer.AddMesh(1, [-1,-1,0, 0,0,1, 0,0, 1,-1,0, 0,0,1, 1,0, 0,1,0, 0,0,1, 0.5f,1], [0,1,2, 2,1,0]);
+        var camera = new FreeFlyCameraState { Position = new(0, 0, 3), YawRadians = MathF.PI, PitchRadians = 0 };
+        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1), camera.Position);
+        var light = new Scene3DLightInfo("Point", LightType.Point, new(0, 0, 1), NumericsVector3.One, 4, 2, true);
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([light], true, env, camera.Position);
+        byte Green(int material) => renderer.Render([new(0, material, 1, System.Numerics.Matrix4x4.Identity, 3)],
+            view, projection, eye, 64, 64, 0, default, Scene3DShaderRenderOptions.UnifiedDefault, lighting,
+            camera.NearPlane, camera.FarPlane).RgbaPixels[(32 * 64 + 32) * 4 + 1];
+        Assert.True(Green(1) > 100);
+        Assert.Equal(0, Green(2));
+        Assert.True(Green(1) > 100);
     }
 
     [Fact]
@@ -1114,6 +1243,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         (string[] Keywords, ShaderPreviewStage Stage)[] PixelVariants)
         : ShaderPreviewPassDefinition(PassType.Normal, PassName, Mode, "", [0], [0])
     {
+        public ShaderPreviewState State { get; init; } = new();
         public override bool HasDirect3D11 => VertexVariants.Length > 0 && PixelVariants.Length > 0;
     }
 
@@ -1168,7 +1298,7 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             var vMatch = MatchVariants(def.VertexVariants, v => v.Keywords, enabledKeywords, pass, ShaderPreviewProgramKind.Vertex)[0];
             var pMatch = MatchVariants(def.PixelVariants, p => p.Keywords, enabledKeywords, pass, ShaderPreviewProgramKind.Pixel)[0];
             var mergedKeywords = vMatch.Keywords.Concat(pMatch.Keywords).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-            return new LegacyShaderPreviewPass(Name, def.PassName, def.Mode, mergedKeywords, new ShaderPreviewState(), vMatch.Stage, pMatch.Stage);
+            return new LegacyShaderPreviewPass(Name, def.PassName, def.Mode, mergedKeywords, def.State, vMatch.Stage, pMatch.Stage);
         }
     }
 
@@ -1539,11 +1669,23 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
         }
 
-        public static byte[] BuildHdrpStandardGBufferPs()
+        public static byte[] DepthPixel(bool discard)
+        {
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
+            if (discard) EmitInst(body, DxbcOpcode.Discard, 0, [OpImm1(0)]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpImm4(0, 0, 0, 0)]);
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0,
+                [new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF)],
+                [new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF)], body);
+        }
+
+        public static byte[] BuildHdrpStandardGBufferPs(byte? lightLayers = null)
         {
             var outputs = new List<SigSpec>();
             var body = new List<uint>();
-            for (uint slot = 0; slot < 4; slot++)
+            for (uint slot = 0; slot < (lightLayers.HasValue ? 5 : 4); slot++)
             {
                 outputs.Add(new("SV_Target", slot, DxbcSystemValue.Target, DxbcComponentType.Float32, slot, 0xF));
                 EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, slot, 0xF)]);
@@ -1553,6 +1695,8 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 1, 0xF), OpImm4(0, 0, FloatBits(136f / 255f), FloatBits(0.6f))]);
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 2, 0xF), OpImm4(0, 0, 0, 0)]);
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 3, 0xF), OpImm4(FloatBits(2048), FloatBits(1), FloatBits(1024), 0)]);
+            if (lightLayers is { } mask)
+                EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 4, 0xF), OpImm4(0, 0, 0, FloatBits(mask / 255f))]);
             EmitInst(body, DxbcOpcode.Ret, 0, []);
             return Assemble(DxbcShaderStage.Pixel, 5, 0,
                 [new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF)], outputs, body);

@@ -88,12 +88,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float Intensity,
             bool IsHdr);
 
-        // Skybox cube mesh + compiled skybox material
+        // Skybox cube + sphere meshes + compiled skybox material
         private GpuBufferHandle _skyboxCubeVertices;
         private GpuBufferHandle _skyboxCubeIndices;
+        private GpuBufferHandle _skyboxSphereVertices;
+        private GpuBufferHandle _skyboxSphereIndices;
+        private int _skyboxSphereIndexCount;
         private bool _skyboxCubeInitialized;
         private CompiledSkyboxMaterial? _skyboxMaterial;
-        private readonly Dictionary<LegacyShaderPreviewPass, GpuGraphicsPipelineHandle> _skyboxPipelines = new();
+        private readonly Dictionary<(LegacyShaderPreviewPass Pass, bool UseDepthTest), GpuGraphicsPipelineHandle> _skyboxPipelines = new();
         private long _skyboxMaterialGeneration;
 
         // Live Skybox-to-Cubemap IBL bake (128x128 6-mip Rgba16Float cubemap)
@@ -154,6 +157,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var compiledPasses = new CompiledPass[draws.Length];
                 var materialTextures = new Dictionary<string, ShaderPreviewRenderer.GpuTexture>(StringComparer.Ordinal);
 
+                bool isSrp = skyboxScene.UniversalPipeline || skyboxScene.PipelineKind != RenderPipelineKind.BuiltIn;
                 try
                 {
                     for (int drawIndex = 0; drawIndex < draws.Length; drawIndex++)
@@ -187,7 +191,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             draw.Pass.Vertex,
                             gpu.UnusedVertexParameter,
                             gpu.VertexStructuredDecls,
-                            isSrp: true,
+                            isSrp: isSrp,
                             materialTextures,
                             ownedConstantBuffers,
                             isForwardBase: false);
@@ -198,7 +202,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             draw.Pass.Fragment,
                             unusedVertexParameter: null,
                             gpu.FragmentStructuredDecls,
-                            isSrp: true,
+                            isSrp: isSrp,
                             materialTextures,
                             ownedConstantBuffers,
                             isForwardBase: false);
@@ -342,7 +346,63 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var (vertices, indices) = BuildSkyboxCubeGeometry();
             _skyboxCubeVertices = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex);
             _skyboxCubeIndices = _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index);
+            var (sphereVertices, sphereIndices) = BuildSkyboxSphereGeometry(slices: 24, stacks: 12);
+            _skyboxSphereVertices = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(sphereVertices, PreviewBufferKind.Vertex);
+            _skyboxSphereIndices = _device.CreateBuffer<uint>(sphereIndices, PreviewBufferKind.Index);
+            _skyboxSphereIndexCount = sphereIndices.Length;
             _skyboxCubeInitialized = true;
+        }
+
+        private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildSkyboxSphereGeometry(int slices, int stacks)
+        {
+            int vertCount = (stacks + 1) * (slices + 1);
+            var vertices = new ShaderPreviewRenderer.Vertex[vertCount];
+            var indices = new uint[stacks * slices * 6];
+            int vIdx = 0;
+            for (int stack = 0; stack <= stacks; stack++)
+            {
+                float v = (float)stack / stacks;
+                float phi = v * MathF.PI;
+                float sinPhi = MathF.Sin(phi);
+                float cosPhi = MathF.Cos(phi);
+                for (int slice = 0; slice <= slices; slice++)
+                {
+                    float u = (float)slice / slices;
+                    float theta = u * (2f * MathF.PI);
+                    float sinTheta = MathF.Sin(theta);
+                    float cosTheta = MathF.Cos(theta);
+                    var pos = new NumericsVector3(sinPhi * cosTheta, cosPhi, sinPhi * sinTheta);
+                    var tangent = new NumericsVector3(-sinTheta, 0f, cosTheta);
+                    vertices[vIdx++] = new ShaderPreviewRenderer.Vertex(
+                        new NumericsVector4(pos, 1f),
+                        new NumericsVector4(-pos, 0f),
+                        new NumericsVector4(tangent, 1f),
+                        NumericsVector4.One,
+                        new NumericsVector4(u, 1f - v, 0f, 0f),
+                        BlendWeights: NumericsVector4.UnitX);
+                }
+            }
+
+            int iIdx = 0;
+            int ringStride = slices + 1;
+            for (int stack = 0; stack < stacks; stack++)
+            {
+                for (int slice = 0; slice < slices; slice++)
+                {
+                    uint a = (uint)(stack * ringStride + slice);
+                    uint b = (uint)((stack + 1) * ringStride + slice);
+                    uint c = (uint)((stack + 1) * ringStride + slice + 1);
+                    uint d = (uint)(stack * ringStride + slice + 1);
+                    indices[iIdx++] = a;
+                    indices[iIdx++] = b;
+                    indices[iIdx++] = c;
+                    indices[iIdx++] = a;
+                    indices[iIdx++] = c;
+                    indices[iIdx++] = d;
+                }
+            }
+
+            return (vertices, indices);
         }
 
         private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) BuildSkyboxCubeGeometry()
@@ -392,21 +452,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return (vertices, indices);
         }
 
-        private GpuGraphicsPipelineHandle GetSkyboxPipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu)
+        private GpuGraphicsPipelineHandle GetSkyboxPipeline(LegacyShaderPreviewPass pass, SceneGpuPass gpu, bool useDepthTest)
         {
-            if (_skyboxPipelines.TryGetValue(pass, out var cached))
+            var key = (pass, useDepthTest);
+            if (_skyboxPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
             }
 
-            var state = new ShaderPreviewState
-            {
-                Cull = ShaderPreviewCull.Off,
-                ZTest = ShaderPreviewDepth.Always,
-                ZWrite = false,
-                ZClip = true,
-                Blend = false
-            };
+            var srcState = pass.State;
+            // GetOrCreateGraphicsPipeline adapts standard-Z depth states to Reversed-Z (LEqual -> GEqual).
+            var zTest = useDepthTest ? ShaderPreviewDepth.LEqual : ShaderPreviewDepth.Always;
+            var state = srcState.Blend
+                ? srcState with
+                {
+                    Cull = ShaderPreviewCull.Off,
+                    ZTest = zTest,
+                    ZWrite = false,
+                    ZClip = true
+                }
+                : new ShaderPreviewState
+                {
+                    Cull = ShaderPreviewCull.Off,
+                    ZTest = zTest,
+                    ZWrite = false,
+                    ZClip = true,
+                    Blend = false
+                };
             var pipeline = GetOrCreateGraphicsPipeline(
                 pass.Vertex,
                 pass.Fragment,
@@ -414,7 +486,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 gpu.VertexAttributes,
                 depthOnly: false,
                 frontCounterClockwise: true);
-            _skyboxPipelines.Add(pass, pipeline);
+            _skyboxPipelines.Add(key, pipeline);
             return pipeline;
         }
 
@@ -428,7 +500,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return skyView;
         }
 
-        private static NumericsMatrix4x4 BuildSkyboxProjectionMatrix(in NumericsMatrix4x4 cameraProjection, int width, int height)
+        private static NumericsMatrix4x4 BuildSkyboxProjectionMatrix(
+            in NumericsMatrix4x4 cameraProjection,
+            int width,
+            int height,
+            bool projectToReversedFarPlane)
         {
             const float skyNear = 0.05f;
             const float skyFar = 10f;
@@ -450,10 +526,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var skyProj = NumericsMatrix4x4.Identity;
             skyProj.M11 = m11;
             skyProj.M22 = m22;
-            skyProj.M33 = skyNear / (skyFar - skyNear);
-            skyProj.M34 = -1f;
-            skyProj.M43 = (skyNear * skyFar) / (skyFar - skyNear);
-            skyProj.M44 = 0f;
+            if (projectToReversedFarPlane)
+            {
+                // Project every skybox vertex onto the Reversed-Z far plane (z_ndc = 0.0) so
+                // ZTest = GEqual passes only for background pixels untouched by opaque geometry.
+                skyProj.M33 = 0f;
+                skyProj.M34 = -1f;
+                skyProj.M43 = 0f;
+                skyProj.M44 = 0f;
+            }
+            else
+            {
+                skyProj.M33 = skyNear / (skyFar - skyNear);
+                skyProj.M34 = -1f;
+                skyProj.M43 = (skyNear * skyFar) / (skyFar - skyNear);
+                skyProj.M44 = 0f;
+            }
             return skyProj;
         }
 
@@ -647,8 +735,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.ClearColor(_skyboxRawCubemap, new NumericsVector4(0.08f, 0.10f, 0.14f, 1f), arraySlice: face, mipLevel: 0);
                 if (DrawSkyboxPasses(
                     _skyboxRawCubemap,
+                    default,
+                    faceView,
                     faceView,
                     faceProj,
+                    NumericsVector3.Zero,
                     SkyboxCubemapSize,
                     SkyboxCubemapSize,
                     frameCtx,
@@ -705,7 +796,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _bakedSunColor = frameCtx.MainLightColorLinear;
         }
 
-        private bool DrawRealSkybox(GpuTextureHandle colorTarget, SceneFrameContext frameCtx, CancellationToken token)
+        private bool DrawRealSkybox(
+            GpuTextureHandle colorTarget,
+            GpuTextureHandle depthTarget,
+            SceneFrameContext frameCtx,
+            CancellationToken token)
         {
             if (_skyboxMaterial == null)
             {
@@ -714,11 +809,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             EnsureSkyboxCubeMesh();
             var skyView = BuildSkyboxViewMatrix(in frameCtx.View);
-            var skyProj = BuildSkyboxProjectionMatrix(in frameCtx.RenderProjection, frameCtx.Width, frameCtx.Height);
+            var skyProj = BuildSkyboxProjectionMatrix(
+                in frameCtx.RenderProjection,
+                frameCtx.Width,
+                frameCtx.Height,
+                projectToReversedFarPlane: depthTarget.IsValid);
             return DrawSkyboxPasses(
                 colorTarget,
+                depthTarget,
+                frameCtx.View,
                 skyView,
                 skyProj,
+                frameCtx.Eye,
                 frameCtx.Width,
                 frameCtx.Height,
                 frameCtx,
@@ -729,8 +831,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private bool DrawSkyboxPasses(
             GpuTextureHandle colorTarget,
+            GpuTextureHandle depthTarget,
+            NumericsMatrix4x4 worldView,
             NumericsMatrix4x4 skyView,
             NumericsMatrix4x4 skyProj,
+            NumericsVector3 skyEye,
             int width,
             int height,
             SceneFrameContext frameCtx,
@@ -747,6 +852,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             UpdateSkyboxFrameValues(skyMat, width, height, frameCtx);
             bool anyDrawn = false;
             bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool useDepthTest = depthTarget.IsValid;
 
             // Force unique per-draw CB refresh id for each cubemap face pass.
             long skyFrameId = ++_frameId;
@@ -757,10 +863,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var compiledPass = skyMat.Passes[i];
                 try
                 {
-                    var pipe = GetSkyboxPipeline(compiledPass.Operation.Pass, compiledPass.Gpu);
+                    var pipe = GetSkyboxPipeline(compiledPass.Operation.Pass, compiledPass.Gpu, useDepthTest);
                     _device.SetRenderPass(new PreviewRenderPassDesc(
                         ColorTarget: colorTarget,
-                        DepthTarget: default,
+                        DepthTarget: depthTarget,
                         Pipeline: pipe,
                         ViewportX: 0,
                         ViewportY: 0,
@@ -768,7 +874,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ViewportHeight: height,
                         RenderTargetArraySlice: arraySlice,
                         RenderTargetMipSlice: mipSlice));
-                    _device.SetGeometry(_skyboxCubeVertices, _skyboxCubeIndices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+
+                    int skyboxSide = compiledPass.Operation.SkyboxSide;
+                    if (skyboxSide is >= 0 and < 6)
+                    {
+                        _device.SetGeometry(_skyboxCubeVertices, _skyboxCubeIndices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+                    }
+                    else
+                    {
+                        _device.SetGeometry(_skyboxSphereVertices, _skyboxSphereIndices, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
+                    }
 
                     var dummyDrawCtx = default(DrawContext);
                     BindCompiledStageResourcesRaw(
@@ -777,9 +892,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         compiledPass.Vertex,
                         ShaderPreviewProgramKind.Vertex,
                         compiledPass.Gpu.UnusedVertexParameter,
-                        skyView,
+                        worldView,
                         skyProj,
-                        NumericsVector3.Zero,
+                        skyEye,
                         width,
                         height,
                         frameCtx.Time,
@@ -793,9 +908,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         compiledPass.Fragment,
                         ShaderPreviewProgramKind.Pixel,
                         unusedVertexParameter: null,
-                        skyView,
+                        worldView,
                         skyProj,
-                        NumericsVector3.Zero,
+                        skyEye,
                         width,
                         height,
                         frameCtx.Time,
@@ -806,28 +921,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     var matrixCache = new DrawMatrixCache
                     {
-                        World = NumericsMatrix4x4.Identity,
+                        World = NumericsMatrix4x4.CreateTranslation(skyEye),
+                        InverseWorld = NumericsMatrix4x4.CreateTranslation(-skyEye),
+                        ModelView = skyView,
+                        ModelViewProjection = skyView * skyProj,
+                        HasInverseWorld = true,
+                        HasModelView = true,
+                        HasModelViewProjection = true,
                         IsMirrored = false
                     };
                     if (compiledPass.Vertex.PerDrawBuffers.Length > 0)
                     {
                         UpdateStagePerDrawBuffers(compiledPass.Vertex, ShaderPreviewProgramKind.Vertex,
-                            ref matrixCache, skyView, skyProj, rebindPerDrawCbSlot, frameCtx, ref dummyDrawCtx, isLinear: true);
+                            ref matrixCache, worldView, skyProj, rebindPerDrawCbSlot, frameCtx, ref dummyDrawCtx, isLinear: true);
                     }
                     if (compiledPass.Fragment.PerDrawBuffers.Length > 0)
                     {
                         UpdateStagePerDrawBuffers(compiledPass.Fragment, ShaderPreviewProgramKind.Pixel,
-                            ref matrixCache, skyView, skyProj, rebindPerDrawCbSlot, frameCtx, ref dummyDrawCtx, isLinear: true);
+                            ref matrixCache, worldView, skyProj, rebindPerDrawCbSlot, frameCtx, ref dummyDrawCtx, isLinear: true);
                     }
 
-                    int skyboxSide = compiledPass.Operation.SkyboxSide;
                     if (skyboxSide is >= 0 and < 6)
                     {
                         _device.DrawIndexed(6, skyboxSide * 6);
                     }
                     else
                     {
-                        _device.DrawIndexed(36, 0);
+                        _device.DrawIndexed(_skyboxSphereIndexCount, 0);
                     }
 
                     anyDrawn = true;
@@ -979,6 +1099,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_probeBlitConstants);
             ReleaseBuffer(_skyboxCubeVertices);
             ReleaseBuffer(_skyboxCubeIndices);
+            ReleaseBuffer(_skyboxSphereVertices);
+            ReleaseBuffer(_skyboxSphereIndices);
             ReleaseTexture(_skyboxRawCubemap);
             ReleaseTexture(_bakedSkyboxCubemap);
             ReleaseSampler(_cubemapLinearClampSampler);
@@ -989,6 +1111,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _probeBlitConstants = default;
             _skyboxCubeVertices = default;
             _skyboxCubeIndices = default;
+            _skyboxSphereVertices = default;
+            _skyboxSphereIndices = default;
+            _skyboxSphereIndexCount = 0;
             _skyboxCubeInitialized = false;
             _skyboxRawCubemap = default;
             _bakedSkyboxCubemap = default;

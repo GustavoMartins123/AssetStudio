@@ -36,6 +36,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Services\Pipelines\HdrpDeferredLighting.dxbc" LogicalName="HdrpDeferredLighting.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpDeferredLightingLayers.dxbc" LogicalName="HdrpDeferredLightingLayers.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpDeferredSceneLighting.dxbc" LogicalName="HdrpDeferredSceneLighting.dxbc" />
     <AvaloniaResource Include="Assets\as.ico" />
     <AvaloniaResource Include="Assets\as.png" />
   </ItemGroup>

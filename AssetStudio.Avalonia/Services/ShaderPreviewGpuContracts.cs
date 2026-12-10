@@ -192,6 +192,12 @@ internal readonly record struct GpuAppendBufferHandle(int Id)
     internal bool IsValid => Id != 0;
 }
 
+/// <summary>
+/// Describes a GPU preview texture resource.
+/// <paramref name="ArraySize"/> is the total number of 2D array slices:
+/// <c>6</c> for <see cref="ShaderPreviewTextureDimension.Cube"/>, and
+/// <c>6 * numCubes</c> (a positive multiple of 6) for <see cref="ShaderPreviewTextureDimension.TextureCubeArray"/>.
+/// </summary>
 internal readonly record struct PreviewTextureDesc(
     int Width,
     int Height,
@@ -237,16 +243,6 @@ internal readonly record struct PreviewVertexAttribute(
     int ByteOffset,
     int ComponentCount,
     PreviewVertexAttributeFormat Format = PreviewVertexAttributeFormat.Float);
-
-internal readonly record struct PreviewRenderTargetBlendDesc(
-    bool Blend,
-    ShaderPreviewBlend Source = ShaderPreviewBlend.One,
-    ShaderPreviewBlend Destination = ShaderPreviewBlend.Zero,
-    ShaderPreviewBlend SourceAlpha = ShaderPreviewBlend.One,
-    ShaderPreviewBlend DestinationAlpha = ShaderPreviewBlend.Zero,
-    ShaderPreviewBlendOp Operation = ShaderPreviewBlendOp.Add,
-    ShaderPreviewBlendOp AlphaOperation = ShaderPreviewBlendOp.Add,
-    byte ColorMask = 15);
 
 internal sealed record PreviewGraphicsPipelineDesc(
     ShaderPreviewStage Vertex,
