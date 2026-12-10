@@ -84,7 +84,7 @@ namespace AssetStudio.Tests
                     Assert.Equal(1L, ReadPragmaInt64(writeConn, "foreign_keys"));
                     Assert.Equal(60000L, ReadPragmaInt64(writeConn, "busy_timeout"));
                     Assert.Equal(2L, ReadPragmaInt64(writeConn, "temp_store"));
-                    Assert.Equal(-65536L, ReadPragmaInt64(writeConn, "cache_size"));
+                    Assert.Equal(-8192L, ReadPragmaInt64(writeConn, "cache_size"));
                     Assert.Equal(268435456L, ReadPragmaInt64(writeConn, "mmap_size"));
                 }
 
@@ -93,7 +93,7 @@ namespace AssetStudio.Tests
                     Assert.Equal(1L, ReadPragmaInt64(readConn, "query_only"));
                     Assert.Equal(5000L, ReadPragmaInt64(readConn, "busy_timeout"));
                     Assert.Equal(2L, ReadPragmaInt64(readConn, "temp_store"));
-                    Assert.Equal(-65536L, ReadPragmaInt64(readConn, "cache_size"));
+                    Assert.Equal(-8192L, ReadPragmaInt64(readConn, "cache_size"));
                     Assert.Equal(268435456L, ReadPragmaInt64(readConn, "mmap_size"));
                 }
             }

@@ -226,7 +226,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     throw;
                 }
 
-                _skyboxMaterial = new CompiledSkyboxMaterial(skyboxScene, compiledPasses, frameValues, ownedConstantBuffers);
+                _skyboxMaterial = new CompiledSkyboxMaterial(StripUploadedTexturePixels(skyboxScene), compiledPasses, frameValues, ownedConstantBuffers);
             }
         }
 

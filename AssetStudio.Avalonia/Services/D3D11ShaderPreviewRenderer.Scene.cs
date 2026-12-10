@@ -59,7 +59,8 @@ internal readonly record struct Scene3DShaderRenderOptions(
     bool UseSharedPresent = false,
     bool RequireCpuReadback = true,
     bool UnifiedMode = false,
-    bool ReuseReadbackBuffer = false)
+    bool ReuseReadbackBuffer = false,
+    bool EnableGpuOcclusionCulling = false)
 {
     internal static Scene3DShaderRenderOptions LegacyDefault => new(
         EnableShadows: false,
@@ -68,7 +69,8 @@ internal readonly record struct Scene3DShaderRenderOptions(
         UseSharedPresent: false,
         RequireCpuReadback: true,
         UnifiedMode: false,
-        ReuseReadbackBuffer: false);
+        ReuseReadbackBuffer: false,
+        EnableGpuOcclusionCulling: false);
 
     internal static Scene3DShaderRenderOptions UnifiedDefault => new(
         EnableShadows: true,
@@ -77,7 +79,8 @@ internal readonly record struct Scene3DShaderRenderOptions(
         UseSharedPresent: false,
         RequireCpuReadback: true,
         UnifiedMode: true,
-        ReuseReadbackBuffer: false);
+        ReuseReadbackBuffer: false,
+        EnableGpuOcclusionCulling: false);
 }
 
 internal sealed record Scene3DLightmapGpuEntry(
@@ -1308,6 +1311,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly bool _deviceSupportsSplitStreams;
         private readonly bool _deviceSupportsCbRing;
         private readonly bool _deviceSupportsInstancedDrawing;
+        private readonly bool _deviceSupportsIndirectDrawing;
 
         // Dense slot tables with O(1) direct index fast path and overflow dictionary for out-of-range keys.
         private SceneMaterial?[] _denseMaterials = new SceneMaterial?[256];
@@ -1401,7 +1405,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private PackedUrpAdditionalLights? _cachedPackedAdditionalLinear;
         private long _packedAdditionalGeneration;
         private long _drawSeq;
-        private readonly Dictionary<(ShaderPreviewTexture Texture, bool GenerateMips), ShaderPreviewRenderer.GpuTexture> _texturesByReference = new(TextureUploadRefComparer.Instance);
+        private readonly ConditionalWeakTable<ShaderPreviewTexture, UploadedTextureRefEntry> _texturesByReference = new();
         private readonly Dictionary<SharedTextureKey, ShaderPreviewRenderer.GpuTexture> _sharedTextures = new();
         private readonly List<GpuTextureHandle> _targetTextures = new();
         private readonly List<GpuSamplerHandle> _targetSamplers = new();
@@ -1459,13 +1463,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuBufferHandle _dynamicForwardPlusTileSb;
         private int _dynamicForwardPlusTileSbByteLen;
 
-        private sealed class TextureUploadRefComparer : IEqualityComparer<(ShaderPreviewTexture Texture, bool GenerateMips)>
+        private sealed class UploadedTextureRefEntry
         {
-            public static TextureUploadRefComparer Instance { get; } = new();
-            public bool Equals((ShaderPreviewTexture Texture, bool GenerateMips) x, (ShaderPreviewTexture Texture, bool GenerateMips) y) =>
-                ReferenceEquals(x.Texture, y.Texture) && x.GenerateMips == y.GenerateMips;
-            public int GetHashCode((ShaderPreviewTexture Texture, bool GenerateMips) obj) =>
-                HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Texture), obj.GenerateMips);
+            public bool HasDirect;
+            public ShaderPreviewRenderer.GpuTexture Direct;
+            public bool HasGenerateMips;
+            public ShaderPreviewRenderer.GpuTexture GenerateMips;
         }
 
         private readonly record struct SceneMesh(
@@ -2819,6 +2822,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && ImplementsDeviceMethod(deviceType, nameof(IShaderPreviewDevice.SetConstantBufferRange));
             _deviceSupportsInstancedDrawing = device.Capabilities.SupportsInstancedDrawing
                 && ImplementsDeviceMethod(deviceType, nameof(IShaderPreviewDevice.DrawIndexedInstanced));
+            _deviceSupportsIndirectDrawing = device.Capabilities.SupportsIndirectDrawing
+                && device.Capabilities.SupportsCompute
+                && ImplementsDeviceMethod(deviceType, nameof(IShaderPreviewDevice.DrawIndexedInstancedIndirect))
+                && ImplementsDeviceMethod(deviceType, nameof(IShaderPreviewDevice.CreateIndirectArgumentsBuffer))
+                && ImplementsDeviceMethod(deviceType, nameof(IShaderPreviewDevice.SetTextureMip))
+                && ImplementsDeviceMethod(deviceType, nameof(IShaderPreviewDevice.SetComputeOutputMip));
             Array.Fill(_materialDirectSlots, -1);
             Array.Fill(_meshDirectSlots, -1);
             InitFallbackDenseTables();
@@ -4963,10 +4972,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else if (scene.Values.TryGetValue("_Color", out var c) && c.W > 0f) alphaTestAlphaScale = c.W;
             }
 
-            bool requiresHdrpDepthPrepass = scene.PipelineKind == RenderPipelineKind.Hdrp
+            var strippedScene = StripUploadedTexturePixels(scene);
+            bool requiresHdrpDepthPrepass = strippedScene.PipelineKind == RenderPipelineKind.Hdrp
                 && compiledPasses.Any(static p => p.Operation.Pass.State.ZTest == ShaderPreviewDepth.Equal);
             var material = new SceneMaterial(
-                scene,
+                strippedScene,
                 compiledPasses,
                 shadowCasterPass,
                 shadowCasterFrameValues,
@@ -5061,6 +5071,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ReleaseBuffer(cb);
                     }
                 }
+                InvalidateGpuOcclusionHistory();
             }
         }
 
@@ -5125,6 +5136,156 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseSceneMesh(in previous);
                 }
             }
+            InvalidateGpuOcclusionHistory();
+        }
+
+        public void AddPrepackedMesh(
+            int key,
+            ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+            ShaderPreviewRenderer.ShadingVertex[] stream1,
+            ShaderPreviewRenderer.ExtendedVertex[]? stream2,
+            uint[] indices,
+            NumericsVector3 localMin,
+            NumericsVector3 localMax)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ArgumentNullException.ThrowIfNull(stream0);
+            ArgumentNullException.ThrowIfNull(stream1);
+            ArgumentNullException.ThrowIfNull(indices);
+            if (stream0.Length == 0 || indices.Length < 3)
+            {
+                throw new InvalidDataException("The scene mesh has no triangles.");
+            }
+            if (stream1.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 1 vertex count must match stream 0 vertex count.", nameof(stream1));
+            }
+            if (stream2 != null && stream2.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 2 vertex count must match stream 0 vertex count.", nameof(stream2));
+            }
+
+            if (!float.IsFinite(localMin.X) || !float.IsFinite(localMin.Y) || !float.IsFinite(localMin.Z)
+                || !float.IsFinite(localMax.X) || !float.IsFinite(localMax.Y) || !float.IsFinite(localMax.Z))
+            {
+                localMin = new NumericsVector3(float.PositiveInfinity);
+                localMax = new NumericsVector3(float.NegativeInfinity);
+                for (int i = 0; i < stream0.Length; i++)
+                {
+                    var p = stream0[i].Position;
+                    if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                    {
+                        localMin = NumericsVector3.Min(localMin, p);
+                        localMax = NumericsVector3.Max(localMax, p);
+                    }
+                }
+                if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+                {
+                    localMin = new NumericsVector3(-0.5f);
+                    localMax = new NumericsVector3(0.5f);
+                }
+            }
+
+            using (_device.EnterContextScope())
+            {
+                SceneMesh mesh;
+                if (UsesSplitVertexStreams)
+                {
+                    bool isExtended = stream2 != null;
+                    bool hasUv0Zw = false;
+                    if (isExtended)
+                    {
+                        for (int i = 0; i < stream2!.Length; i++)
+                        {
+                            var uv = stream2[i].Uv0Ext;
+                            if (uv.Z != 0f || uv.W != 0f)
+                            {
+                                hasUv0Zw = true;
+                                break;
+                            }
+                        }
+                    }
+                    var vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
+                    var vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                    var vb2 = isExtended
+                        ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2!, PreviewBufferKind.Vertex)
+                        : default;
+                    var ib = _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index);
+                    mesh = new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, localMin, localMax);
+                }
+                else
+                {
+                    var vertices = UnpackSplitStreamsToMonolithic(stream0, stream1, stream2);
+                    mesh = CreateSceneMesh(vertices, indices, localMin, localMax);
+                }
+
+                bool replacing = TryGetMesh(key, out var previous);
+                SetMeshEntry(key, in mesh);
+                if (replacing)
+                {
+                    ReleaseSceneMesh(in previous);
+                }
+            }
+            InvalidateGpuOcclusionHistory();
+        }
+
+        private static ShaderPreviewRenderer.Vertex[] UnpackSplitStreamsToMonolithic(
+            ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+            ShaderPreviewRenderer.ShadingVertex[] stream1,
+            ShaderPreviewRenderer.ExtendedVertex[]? stream2)
+        {
+            const float inv255 = 1f / 255f;
+            var vertices = new ShaderPreviewRenderer.Vertex[stream0.Length];
+            for (int i = 0; i < stream0.Length; i++)
+            {
+                ref readonly var s0 = ref stream0[i];
+                ref readonly var s1 = ref stream1[i];
+                if (stream2 != null)
+                {
+                    ref readonly var s2 = ref stream2[i];
+                    var bi = s2.BoneIndices;
+                    var blendIndicesBits = new NumericsVector4(
+                        BitConverter.UInt32BitsToSingle(bi.X),
+                        BitConverter.UInt32BitsToSingle(bi.Y),
+                        BitConverter.UInt32BitsToSingle(bi.Z),
+                        BitConverter.UInt32BitsToSingle(bi.W));
+                    var blendIndicesFloat = new NumericsVector4(bi.X, bi.Y, bi.Z, bi.W);
+                    vertices[i] = new ShaderPreviewRenderer.Vertex(
+                        new NumericsVector4(s0.Position, 1f),
+                        new NumericsVector4(s1.Normal, 0f),
+                        s1.Tangent,
+                        s2.ColorHdr,
+                        s2.Uv0Ext,
+                        s2.Uv1Ext,
+                        s2.Uv2,
+                        s2.Uv3,
+                        s2.Uv4,
+                        s2.Uv5,
+                        s2.Uv6,
+                        s2.Uv7,
+                        s2.BoneWeights,
+                        blendIndicesBits,
+                        blendIndicesFloat);
+                }
+                else
+                {
+                    uint rgba = s1.ColorRgba8;
+                    var color = new NumericsVector4(
+                        (rgba & 0xFFu) * inv255,
+                        ((rgba >> 8) & 0xFFu) * inv255,
+                        ((rgba >> 16) & 0xFFu) * inv255,
+                        ((rgba >> 24) & 0xFFu) * inv255);
+                    vertices[i] = new ShaderPreviewRenderer.Vertex(
+                        new NumericsVector4(s0.Position, 1f),
+                        new NumericsVector4(s1.Normal, 0f),
+                        s1.Tangent,
+                        color,
+                        new NumericsVector4(s0.Uv0.X, s0.Uv0.Y, 0f, 0f),
+                        new NumericsVector4(s1.Uv1.X, s1.Uv1.Y, 0f, 0f),
+                        BlendWeights: NumericsVector4.UnitX);
+                }
+            }
+            return vertices;
         }
 
         public void RemoveMesh(int key)
@@ -5136,6 +5297,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     ReleaseSceneMesh(in previous);
                 }
+                InvalidateGpuOcclusionHistory();
             }
         }
 
@@ -5185,14 +5347,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             token.ThrowIfCancellationRequested();
+            _renderCallSeq++;
             LastFrameCbRingMapCount = 0;
             LastFrameCbRingSliceCount = 0;
             LastFrameDrawCallCount = 0;
             LastFrameInstancedDrawCallCount = 0;
             LastFrameInstancedInstanceCount = 0;
+            LastGpuHiZBuildActive = false;
+            LastIndirectDrawCount = 0;
+            LastGpuPhase2RescueDispatched = false;
 
             if (!options.UnifiedMode)
             {
+                InvalidateGpuOcclusionHistory();
                 return RenderLegacyOverlay(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
             }
 
@@ -5725,6 +5892,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     PrepareFallbackSceneFrameCb(frameCtx);
                 }
 
+                bool gpuCullActive = IsGpuOcclusionCullingActive(options);
+                if (gpuCullActive)
+                {
+                    BeginGpuOcclusionFrame(frameCtx);
+                }
+                else
+                {
+                    InvalidateGpuOcclusionHistory();
+                }
+
                 RenderHdrpPrepass(_opaqueLinearScratch, frameCtx, rendered, token);
 
                 // If SSAO is active and an opaque ForwardOnly material reads _AmbientOcclusionTexture,
@@ -5733,8 +5910,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     bool prevFullPrepass = _hdrpDecalFullPrepass;
                     _hdrpDecalFullPrepass = true;
-                    DrawGeometryList(_opaqueLinearScratch, frameCtx, rendered, token, default, depthOnly: true);
-                    DrawGeometryList(_hdrpDeferredScratch, frameCtx, rendered, token, default, depthOnly: true);
+                    if (gpuCullActive)
+                    {
+                        DrawOpaqueListGpuCulled(default, _opaqueLinearScratch, frameCtx, rendered, token, depthOnly: true);
+                        DrawOpaqueListGpuCulled(default, _hdrpDeferredScratch, frameCtx, rendered, token, depthOnly: true);
+                    }
+                    else
+                    {
+                        DrawGeometryList(_opaqueLinearScratch, frameCtx, rendered, token, default, depthOnly: true);
+                        DrawGeometryList(_hdrpDeferredScratch, frameCtx, rendered, token, default, depthOnly: true);
+                    }
                     _hdrpDecalFullPrepass = prevFullPrepass;
                     RenderHdrpSsao(frameCtx);
                 }
@@ -5742,7 +5927,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // 4. Unified Opaque Linear Pass (Real URP/SRP + Native Fallback PBR co-rendered into _hdrTarget + _depthTexture)
                 if (_opaqueLinearScratch.Count > 0)
                 {
-                    DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token);
+                    if (gpuCullActive)
+                    {
+                        DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token);
+                    }
+                    else
+                    {
+                        DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token);
+                    }
                 }
 
                 // Deferred opaque materials share scene depth with forward opaque materials.
@@ -5756,17 +5948,44 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // 5. Built-in Gamma Opaque Pass (+ optional Screen-Space Shadow Collector + ForwardAdd + GPU Merge into _hdrTarget)
                 if (_opaqueGammaScratch.Count > 0)
                 {
-                    if (frameCtx.ShadowActive && anyBuiltInScreenSpaceShadow)
+                    if (gpuCullActive)
                     {
-                        DrawDepthPrePassForBuiltIn(_opaqueGammaScratch, frameCtx, token);
-                        ExecuteScreenSpaceShadowCollector(frameCtx);
-                    }
+                        bool ranBuiltInDepthPrePass = false;
+                        if (frameCtx.ShadowActive && anyBuiltInScreenSpaceShadow)
+                        {
+                            DrawOpaqueListGpuCulled(default, _opaqueGammaScratch, frameCtx, rendered, token, isBuiltInDepthPrePass: true);
+                            BuildHiZPyramid(_depthTexture, _currHiZTexture, frameCtx.Width, frameCtx.Height,
+                                IsReversedZProjection(in frameCtx.RenderProjection));
+                            ExecuteScreenSpaceShadowCollector(frameCtx);
+                            ranBuiltInDepthPrePass = true;
+                        }
 
-                    EnsureBuiltinGammaTarget(width, height);
-                    _device.ClearBindings();
-                    _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
-                    DrawUnifiedList(_builtinGammaTarget, _opaqueGammaScratch, frameCtx, rendered, unifiedTransparentPass: false, token);
-                    ExecuteBuiltinGammaMergePass(_target, width, height);
+                        EnsureBuiltinGammaTarget(width, height);
+                        _device.ClearBindings();
+                        _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
+                        DrawOpaqueListGpuCulled(_builtinGammaTarget, _opaqueGammaScratch, frameCtx, rendered, token,
+                            useCurrentDepthHiZSinglePass: ranBuiltInDepthPrePass);
+                        ExecuteBuiltinGammaMergePass(_target, width, height);
+                    }
+                    else
+                    {
+                        if (frameCtx.ShadowActive && anyBuiltInScreenSpaceShadow)
+                        {
+                            DrawDepthPrePassForBuiltIn(_opaqueGammaScratch, frameCtx, token);
+                            ExecuteScreenSpaceShadowCollector(frameCtx);
+                        }
+
+                        EnsureBuiltinGammaTarget(width, height);
+                        _device.ClearBindings();
+                        _device.ClearColor(_builtinGammaTarget, NumericsVector4.Zero);
+                        DrawUnifiedList(_builtinGammaTarget, _opaqueGammaScratch, frameCtx, rendered, unifiedTransparentPass: false, token);
+                        ExecuteBuiltinGammaMergePass(_target, width, height);
+                    }
+                }
+
+                if (gpuCullActive)
+                {
+                    EndGpuOcclusionOpaquePasses(frameCtx);
                 }
 
                 // 5.5 Render Real Scene Skybox (or gradient backdrop) AFTER opaques with Reversed-Z GEqual + ZWrite=false
@@ -6903,7 +7122,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ref PassBindState bindState,
             SceneFrameContext frameCtx,
             IReadOnlyList<Scene3DLightInfo> additionalLights,
-            bool rebindPerDrawCbSlot)
+            bool rebindPerDrawCbSlot,
+            GpuIndirectBufferHandle indirectArgs = default,
+            int argByteOffset = 0)
         {
             ComputeDrawWorldAabb(in item, out var minW, out var maxW);
             var centerLH = 0.5f * (minW + maxW);
@@ -7049,7 +7270,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref drawCtx, isLinear: false, ref bindState, addDrawSeq);
                 }
 
-                _device.DrawIndexed(mesh.Count);
+                if (indirectArgs.IsValid)
+                {
+                    _device.DrawIndexedInstancedIndirect(indirectArgs, argByteOffset);
+                    LastIndirectDrawCount++;
+                }
+                else
+                {
+                    _device.DrawIndexed(mesh.Count);
+                }
                 LastFrameDrawCallCount++;
             }
         }
@@ -12520,6 +12749,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return 0;
         }
 
+        private static ShaderPreviewScene StripUploadedTexturePixels(ShaderPreviewScene scene)
+        {
+            if (scene.Textures.Count == 0)
+            {
+                return scene;
+            }
+
+            bool anyPixels = false;
+            foreach (var tex in scene.Textures.Values)
+            {
+                if (tex.Pixels.Length > 0)
+                {
+                    anyPixels = true;
+                    break;
+                }
+            }
+            if (!anyPixels)
+            {
+                return scene;
+            }
+
+            var stripped = new Dictionary<string, ShaderPreviewTexture>(scene.Textures.Count, StringComparer.Ordinal);
+            foreach (var (name, tex) in scene.Textures)
+            {
+                stripped[name] = tex.Pixels.Length > 0 ? tex with { Pixels = Array.Empty<byte>() } : tex;
+            }
+            return scene with { Textures = stripped };
+        }
+
         private ShaderPreviewRenderer.GpuTexture GetOrUploadSharedTexture(
             ShaderPreviewTexture texture,
             string name,
@@ -12532,10 +12790,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && !texture.BlockCompressed
                 && texture.Width > 1
                 && texture.Height > 1;
-            var refKey = (texture, effectiveGenMips);
-            if (retainReferenceCache && _texturesByReference.TryGetValue(refKey, out var cachedByRef))
+            UploadedTextureRefEntry? refEntry = null;
+            if (retainReferenceCache && _texturesByReference.TryGetValue(texture, out refEntry))
             {
-                return cachedByRef;
+                if (effectiveGenMips && refEntry.HasGenerateMips)
+                {
+                    return refEntry.GenerateMips;
+                }
+                if (!effectiveGenMips && refEntry.HasDirect)
+                {
+                    return refEntry.Direct;
+                }
             }
 
             var key = SharedTextureKey.Create(texture, effectiveGenMips);
@@ -12547,7 +12812,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (retainReferenceCache)
             {
-                _texturesByReference[refKey] = gpu;
+                refEntry ??= _texturesByReference.GetOrCreateValue(texture);
+                if (effectiveGenMips)
+                {
+                    refEntry.GenerateMips = gpu;
+                    refEntry.HasGenerateMips = true;
+                }
+                else
+                {
+                    refEntry.Direct = gpu;
+                    refEntry.HasDirect = true;
+                }
             }
             return gpu;
         }
@@ -12822,8 +13097,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ? new NumericsVector4(0f, 1f / 255f, 0.5f, 0.5f)
                     : new NumericsVector4(0f, 0f, 0f, 1f / 255f));
             }
-            DrawGeometryList(deferredOpaques, frameCtx, rendered, token, _gbuffer0, _gbuffer1,
-                layers ? _hdrpGBufferExtra : _gbufferExtraTargets);
+            if (IsGpuOcclusionCullingActive(frameCtx.Options))
+            {
+                DrawOpaqueListGpuCulled(_gbuffer0, deferredOpaques, frameCtx, rendered, token,
+                    secondary: _gbuffer1, extra: layers ? _hdrpGBufferExtra : _gbufferExtraTargets);
+            }
+            else
+            {
+                DrawGeometryList(deferredOpaques, frameCtx, rendered, token, _gbuffer0, _gbuffer1,
+                    layers ? _hdrpGBufferExtra : _gbufferExtraTargets);
+            }
         }
 
         private void DrawGeometryList(List<Scene3DShaderDraw> items, SceneFrameContext frameCtx, BitsetReadOnlySet rendered,
@@ -13583,6 +13866,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _depthArrayCopy = default;
             _decalTargets.Clear();
             _targetSamplers.Clear();
+            InvalidateGpuOcclusionHistory();
             _targetWidth = width;
             _targetHeight = height;
             _linearTargets = effectiveLinear;
@@ -13937,6 +14221,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DisposeShadowResources();
                     DisposeEnvironmentResources();
                     DisposeFallbackPbrResources();
+                    DisposeGpuCullingResources();
                     ReleaseGBufferTargets();
                     ReleaseHdrpDBuffer();
                     ReleaseBuffer(_gbufferResolveCb);

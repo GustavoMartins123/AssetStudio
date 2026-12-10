@@ -94,6 +94,8 @@ namespace AssetStudio.Indexing
         public byte LightProbeUsage { get; init; } = 1;
         public uint RenderingLayerMask { get; init; } = 1;
         public bool IsVertexColorMaterial { get; init; }
+        public int LodGroupIndex { get; init; } = -1;
+        public uint LodMask { get; init; }
         public long GameObjectPathId { get; init; }
         public string SourceFileName { get; init; } = string.Empty;
     }
@@ -116,12 +118,13 @@ namespace AssetStudio.Indexing
         public Scene3DEnvironmentInfo? Environment { get; init; }
         public IReadOnlyList<Scene3DLightmapEntry> Lightmaps { get; init; } = Array.Empty<Scene3DLightmapEntry>();
         public IReadOnlyList<Scene3DReflectionProbeInfo> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeInfo>();
+        public IReadOnlyList<Scene3DLodGroupInfo> LodGroups { get; init; } = Array.Empty<Scene3DLodGroupInfo>();
     }
 
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 29;
+        internal const int Scene3DLayoutCacheFormatVersion = 30;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -372,7 +375,27 @@ namespace AssetStudio.Indexing
                         return false;
                     }
 
+                    using var tx = conn.BeginTransaction();
+                    int pipeIdx = sceneKey.IndexOf('|');
+                    string sceneKeyPrefix = pipeIdx >= 0 ? sceneKey[..pipeIdx] : sceneKey;
+                    if (!string.IsNullOrEmpty(sceneKeyPrefix))
+                    {
+                        using var pruneCmd = conn.CreateCommand();
+                        pruneCmd.Transaction = tx;
+                        pruneCmd.CommandText = @"
+                            DELETE FROM Scene3DLayoutCache
+                            WHERE ProjectId = @projectId
+                              AND FormatVersion != @formatVersion
+                              AND (SceneKey = @basePrefix OR SceneKey LIKE @basePrefixLike ESCAPE '\');";
+                        pruneCmd.Parameters.AddWithValue("@projectId", projectId.Value);
+                        pruneCmd.Parameters.AddWithValue("@formatVersion", Scene3DLayoutCacheFormatVersion);
+                        pruneCmd.Parameters.AddWithValue("@basePrefix", sceneKeyPrefix);
+                        pruneCmd.Parameters.AddWithValue("@basePrefixLike", EscapeSqliteLikePattern(sceneKeyPrefix) + "|%");
+                        pruneCmd.ExecuteNonQuery();
+                    }
+
                     using var cmd = conn.CreateCommand();
+                    cmd.Transaction = tx;
                     cmd.CommandText = @"
                         INSERT OR REPLACE INTO Scene3DLayoutCache (
                             ProjectId, SceneKey, RendererCount, ColliderCount, UniqueMeshCount,
@@ -390,6 +413,7 @@ namespace AssetStudio.Indexing
                     cmd.Parameters.Add("@payload", SqliteType.Blob).Value = compressedBlob;
                     cmd.Parameters.AddWithValue("@updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
                     cmd.ExecuteNonQuery();
+                    tx.Commit();
                     NotifyDatabaseMutated(dbPath);
                     return true;
                 }
@@ -906,6 +930,28 @@ namespace AssetStudio.Indexing
                     bw.Write(ut.TerrainMeshIndex);
                 }
 
+                var lodGroups = snapshot.LodGroups;
+                int lodGroupCount = lodGroups?.Count ?? 0;
+                bw.Write(lodGroupCount);
+                if (lodGroups != null && lodGroupCount > 0)
+                {
+                    for (int g = 0; g < lodGroupCount; g++)
+                    {
+                        var lg = lodGroups[g];
+                        WriteVec3(bw, lg.WorldReferencePoint);
+                        bw.Write(lg.WorldSize);
+                        bw.Write(lg.Enabled);
+                        bw.Write(lg.FadeMode);
+                        var heights = lg.ScreenRelativeTransitionHeights ?? Array.Empty<float>();
+                        int heightCount = Math.Min(heights.Length, 64);
+                        bw.Write((byte)heightCount);
+                        for (int h = 0; h < heightCount; h++)
+                        {
+                            bw.Write(heights[h]);
+                        }
+                    }
+                }
+
                 bw.Write(snapshot.Items.Count);
                 for (int i = 0; i < snapshot.Items.Count; i++)
                 {
@@ -964,6 +1010,15 @@ namespace AssetStudio.Indexing
                     bw.Write(item.LightProbeUsage);
                     bw.Write(item.RenderingLayerMask);
                     bw.Write(item.IsVertexColorMaterial);
+                    if (lodGroupCount > 0)
+                    {
+                        int lodGroupIndex = (uint)item.LodGroupIndex < (uint)lodGroupCount ? item.LodGroupIndex : -1;
+                        bw.Write(lodGroupIndex);
+                        if (lodGroupIndex >= 0)
+                        {
+                            bw.Write(item.LodMask);
+                        }
+                    }
                 }
 
                 var lights = snapshot.SceneLights ?? Array.Empty<Scene3DLightInfo>();
@@ -1352,6 +1407,36 @@ namespace AssetStudio.Indexing
                 });
             }
 
+            int lodGroupCount = br.ReadInt32();
+            if (lodGroupCount < 0 || lodGroupCount > 5_000_000 || lodGroupCount > (br.BaseStream.Length - br.BaseStream.Position) / 22)
+            {
+                throw new InvalidDataException("Invalid scene LODGroup count.");
+            }
+
+            Scene3DLodGroupInfo[] lodGroups = lodGroupCount > 0
+                ? new Scene3DLodGroupInfo[lodGroupCount]
+                : Array.Empty<Scene3DLodGroupInfo>();
+            for (int g = 0; g < lodGroupCount; g++)
+            {
+                var worldRef = ReadVec3(br);
+                float worldSize = br.ReadSingle();
+                bool enabled = br.ReadBoolean();
+                int fadeMode = br.ReadInt32();
+                int heightCount = br.ReadByte();
+                if (heightCount > 64 || (long)heightCount * sizeof(float) > br.BaseStream.Length - br.BaseStream.Position)
+                {
+                    throw new InvalidDataException("Invalid LODGroup threshold count.");
+                }
+
+                var heights = heightCount == 0 ? Array.Empty<float>() : new float[heightCount];
+                for (int h = 0; h < heightCount; h++)
+                {
+                    heights[h] = br.ReadSingle();
+                }
+
+                lodGroups[g] = new Scene3DLodGroupInfo(worldRef, worldSize, heights, enabled, fadeMode);
+            }
+
             int itemCount = br.ReadInt32();
             if (itemCount < 0 || itemCount > 5_000_000)
             {
@@ -1403,6 +1488,24 @@ namespace AssetStudio.Indexing
                 byte lightProbeUsage = br.ReadByte();
                 uint renderingLayerMask = br.ReadUInt32();
                 bool isVertexColorMaterial = br.ReadBoolean();
+                int lodGroupIndex = -1;
+                uint lodMask = 0u;
+                if (lodGroupCount > 0)
+                {
+                    lodGroupIndex = br.ReadInt32();
+                    if (lodGroupIndex >= 0)
+                    {
+                        if (lodGroupIndex >= lodGroupCount)
+                        {
+                            throw new InvalidDataException("Invalid item LODGroup index.");
+                        }
+                        lodMask = br.ReadUInt32();
+                    }
+                    else if (lodGroupIndex != -1)
+                    {
+                        throw new InvalidDataException("Invalid item LODGroup index.");
+                    }
+                }
 
                 items.Add(new CachedScene3DInstanceEntry
                 {
@@ -1450,6 +1553,8 @@ namespace AssetStudio.Indexing
                     LightProbeUsage = lightProbeUsage,
                     RenderingLayerMask = renderingLayerMask,
                     IsVertexColorMaterial = isVertexColorMaterial,
+                    LodGroupIndex = lodGroupIndex,
+                    LodMask = lodMask,
                     GameObjectPathId = goPathId,
                     SourceFileName = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty
                 });
@@ -1775,8 +1880,17 @@ namespace AssetStudio.Indexing
                 SceneLights = sceneLights,
                 Environment = environment,
                 Lightmaps = lightmaps,
-                ReflectionProbes = reflectionProbes
+                ReflectionProbes = reflectionProbes,
+                LodGroups = lodGroups
             };
+        }
+
+        private static string EscapeSqliteLikePattern(string literal)
+        {
+            return literal
+                .Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace("%", "\\%", StringComparison.Ordinal)
+                .Replace("_", "\\_", StringComparison.Ordinal);
         }
 
         private static void WritePreparedGeometry(

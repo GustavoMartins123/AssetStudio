@@ -167,11 +167,26 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             PrepareHdrpDecalCuller(frame);
             if (anyDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
             {
+                bool gpuCullActive = IsGpuOcclusionCullingActive(frame.Options);
                 if (_hasHdrpForwardDepthEqual || _hdrpDecalFullPrepass || _hdrpDecalBounds.Count > 0)
                 {
-                    DrawGeometryList(forward, frame, rendered, token, default, depthOnly: true);
+                    if (gpuCullActive)
+                    {
+                        DrawOpaqueListGpuCulled(default, forward, frame, rendered, token, depthOnly: true);
+                    }
+                    else
+                    {
+                        DrawGeometryList(forward, frame, rendered, token, default, depthOnly: true);
+                    }
                 }
-                DrawGeometryList(_hdrpDeferredScratch, frame, rendered, token, default, depthOnly: true);
+                if (gpuCullActive)
+                {
+                    DrawOpaqueListGpuCulled(default, _hdrpDeferredScratch, frame, rendered, token, depthOnly: true);
+                }
+                else
+                {
+                    DrawGeometryList(_hdrpDeferredScratch, frame, rendered, token, default, depthOnly: true);
+                }
             }
             if (!hasMeshDecals) return;
             if (_hdrpDecals.Count > 1) _hdrpDecals.Sort(_decalSortComparison);

@@ -1871,6 +1871,989 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         NumericsVector4 BoneWeights,
         UInt4 BoneIndices);
 
+    internal sealed record PrepackedSplitSceneMesh(
+        PositionUv0Vertex[] Stream0,
+        ShadingVertex[] Stream1,
+        ExtendedVertex[]? Stream2,
+        uint[] Indices,
+        NumericsVector3 LocalMin,
+        NumericsVector3 LocalMax)
+    {
+        internal bool IsExtended => Stream2 != null;
+    }
+
+    internal static PrepackedSplitSceneMesh BuildDirectSplitSceneMesh(
+        AssetStudio.Mesh mesh,
+        int firstSubMesh = 0,
+        int subMeshCount = 0) =>
+        BuildDirectSplitSceneMesh(mesh, firstSubMesh, subMeshCount, positionOverride: null, normalOverride: null);
+
+    internal static PrepackedSplitSceneMesh BuildDirectSplitSceneMesh(
+        AssetStudio.Mesh mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        float[]? positionOverride,
+        float[]? normalOverride)
+    {
+        ArgumentNullException.ThrowIfNull(mesh);
+        mesh.EnsureProcessed();
+        if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Indices == null || mesh.m_Indices.Count < 3)
+        {
+            throw new InvalidDataException("The scene mesh has no triangles.");
+        }
+
+        bool deformedFrame = positionOverride != null;
+        var sourceVertices = positionOverride ?? mesh.m_Vertices;
+        int posStride = positionOverride != null ? 3 : mesh.m_Vertices.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        int vCount = Math.Min(mesh.m_VertexCount, sourceVertices.Length / posStride);
+        if (vCount <= 0)
+        {
+            throw new InvalidDataException("The scene mesh has no triangles.");
+        }
+
+        var sourceNormals = normalOverride ?? mesh.m_Normals;
+        int normStride = normalOverride != null ? 3 : mesh.m_Normals != null && mesh.m_Normals.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        bool hasNormals = sourceNormals != null && sourceNormals.Length >= vCount * normStride;
+
+        int uvStride = mesh.Uv0Stride;
+        int[]? sourceVertexIndices = null;
+        uint[]? indices = null;
+        if (subMeshCount > 0 && mesh.m_SubMeshes is { Length: > 1 })
+        {
+            indices = ExtractMeshSubMeshIndicesUInt(mesh, firstSubMesh, subMeshCount, vCount, filterNonFiniteUv0: uvStride != 0, uvStride);
+            if (indices.Length < 3)
+            {
+                throw new InvalidDataException("The scene mesh has no triangles.");
+            }
+            if (indices.Length < (long)vCount * 3)
+            {
+                sourceVertexIndices = CompactSubMeshIndicesUInt(indices, vCount);
+            }
+        }
+        else
+        {
+            bool hasInvalidUv0 = false;
+            if (uvStride != 0)
+            {
+                for (int v = 0; v < vCount; v++)
+                {
+                    if (!mesh.HasFiniteUv0(v, uvStride))
+                    {
+                        hasInvalidUv0 = true;
+                        break;
+                    }
+                }
+            }
+
+            indices = ExtractMeshSubMeshIndicesUInt(mesh, firstSubMesh, subMeshCount, vCount, hasInvalidUv0, uvStride);
+            if (indices.Length < 3)
+            {
+                throw new InvalidDataException("The scene mesh has no triangles.");
+            }
+        }
+
+        int packedVertexCount = sourceVertexIndices?.Length ?? vCount;
+        if (packedVertexCount == 0 || indices.Length < 3)
+        {
+            throw new InvalidDataException("The scene mesh has no triangles.");
+        }
+
+        int meshVertexCount = mesh.m_VertexCount;
+        var tangents = mesh.m_Tangents;
+        bool hasTangents = tangents != null && meshVertexCount > 0 && tangents.Length >= meshVertexCount * 4;
+        var colors = mesh.m_Colors;
+        bool hasColors = colors != null && meshVertexCount > 0 && colors.Length >= meshVertexCount * 4;
+        var skin = mesh.m_Skin;
+        bool hasSkin = skin is { Length: > 0 };
+
+        var channels = new (float[]? Values, int Stride)[8];
+        if (meshVertexCount > 0)
+        {
+            for (int channel = 0; channel < channels.Length; channel++)
+            {
+                var values = mesh.GetUV(channel);
+                if (values == null || values.Length == 0 || values.Length % meshVertexCount != 0)
+                {
+                    continue;
+                }
+                int stride = values.Length / meshVertexCount;
+                if (stride is < 1 or > 4)
+                {
+                    continue;
+                }
+                channels[channel] = (values, stride);
+            }
+        }
+
+        bool isExtended = CheckRequiresExtendedStream(
+            packedVertexCount,
+            meshVertexCount,
+            sourceVertexIndices,
+            channels,
+            colors,
+            hasColors,
+            skin,
+            hasSkin);
+
+        var stream0 = new PositionUv0Vertex[packedVertexCount];
+        var stream1 = new ShadingVertex[packedVertexCount];
+        var stream2 = isExtended ? new ExtendedVertex[packedVertexCount] : null;
+        bool[]? validAuthoredTangents = hasTangents ? new bool[packedVertexCount] : null;
+        bool anyMissingTangent = !hasTangents;
+        int validNormalCount = 0;
+
+        var localMin = new NumericsVector3(float.PositiveInfinity);
+        var localMax = new NumericsVector3(float.NegativeInfinity);
+
+        var (uv0Values, uv0ChStride) = channels[0];
+        var (uv1Values, uv1ChStride) = channels[1];
+
+        for (int v = 0; v < packedVertexCount; v++)
+        {
+            int srcV = sourceVertexIndices != null ? sourceVertexIndices[v] : v;
+            bool validSource = (uint)srcV < (uint)meshVertexCount;
+
+            int po = srcV * posStride;
+            float vx = sourceVertices[po + 0];
+            float vy = sourceVertices[po + 1];
+            float vz = sourceVertices[po + 2];
+            float rhX = float.IsFinite(vx) ? -vx : 0f;
+            float rhY = float.IsFinite(vy) ? vy : 0f;
+            float rhZ = float.IsFinite(vz) ? vz : 0f;
+            var pos = new NumericsVector3(-rhX, rhY, rhZ);
+            localMin = NumericsVector3.Min(localMin, pos);
+            localMax = NumericsVector3.Max(localMax, pos);
+
+            float rhNx = 0f, rhNy = 1f, rhNz = 0f;
+            if (hasNormals)
+            {
+                int no = srcV * normStride;
+                float nx = sourceNormals![no + 0];
+                float ny = sourceNormals[no + 1];
+                float nz = sourceNormals[no + 2];
+                if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
+                {
+                    float lenSq = nx * nx + ny * ny + nz * nz;
+                    if (lenSq > 1e-8f)
+                    {
+                        float invLen = 1f / MathF.Sqrt(lenSq);
+                        rhNx = -nx * invLen;
+                        rhNy = ny * invLen;
+                        rhNz = nz * invLen;
+                        validNormalCount++;
+                    }
+                }
+            }
+            var normal = new NumericsVector3(-rhNx, rhNy, rhNz);
+
+            var tangent = new NumericsVector4(1f, 0f, 0f, 1f);
+            if (hasTangents && validSource)
+            {
+                int to = srcV * 4;
+                float tx = tangents![to], ty = tangents[to + 1], tz = tangents[to + 2], tw = tangents[to + 3];
+                if (float.IsFinite(tx) && float.IsFinite(ty) && float.IsFinite(tz) && float.IsFinite(tw)
+                    && (tx * tx + ty * ty + tz * tz) > 1e-8f)
+                {
+                    tangent = new NumericsVector4(tx, ty, tz, tw == 0f ? 1f : tw);
+                    validAuthoredTangents![v] = true;
+                }
+                else
+                {
+                    anyMissingTangent = true;
+                }
+            }
+
+            var color = NumericsVector4.One;
+            if (hasColors && validSource)
+            {
+                int co = srcV * 4;
+                float cr = colors![co], cg = colors[co + 1], cb = colors[co + 2], ca = colors[co + 3];
+                if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
+                {
+                    color = new NumericsVector4(cr, cg, cb, ca);
+                }
+            }
+
+            NumericsVector4 uv0 = default;
+            if (uv0Values != null && validSource)
+            {
+                uv0 = ReadUvChannelVector4(uv0Values, uv0ChStride, srcV);
+            }
+            else if (uvStride != 0 && mesh.HasFiniteUv0(srcV, uvStride))
+            {
+                int uo = srcV * uvStride;
+                uv0 = new NumericsVector4(mesh.m_UV0![uo + 0], mesh.m_UV0[uo + 1], 0f, 0f);
+            }
+
+            NumericsVector4 uv1 = uv1Values != null && validSource
+                ? ReadUvChannelVector4(uv1Values, uv1ChStride, srcV)
+                : default;
+
+            stream0[v] = new PositionUv0Vertex(pos, new NumericsVector2(uv0.X, uv0.Y));
+            stream1[v] = new ShadingVertex(normal, tangent, PackColorRgba8(color), new NumericsVector2(uv1.X, uv1.Y));
+
+            if (stream2 != null)
+            {
+                NumericsVector4 uv2 = channels[2].Values != null && validSource ? ReadUvChannelVector4(channels[2].Values!, channels[2].Stride, srcV) : default;
+                NumericsVector4 uv3 = channels[3].Values != null && validSource ? ReadUvChannelVector4(channels[3].Values!, channels[3].Stride, srcV) : default;
+                NumericsVector4 uv4 = channels[4].Values != null && validSource ? ReadUvChannelVector4(channels[4].Values!, channels[4].Stride, srcV) : default;
+                NumericsVector4 uv5 = channels[5].Values != null && validSource ? ReadUvChannelVector4(channels[5].Values!, channels[5].Stride, srcV) : default;
+                NumericsVector4 uv6 = channels[6].Values != null && validSource ? ReadUvChannelVector4(channels[6].Values!, channels[6].Stride, srcV) : default;
+                NumericsVector4 uv7 = channels[7].Values != null && validSource ? ReadUvChannelVector4(channels[7].Values!, channels[7].Stride, srcV) : default;
+
+                ReadSkinAttributes(skin, hasSkin, validSource, srcV, out var weights, out var indicesAsUint, out var indicesAsFloat);
+                UInt4 boneIndices = indicesAsUint != default
+                    ? new UInt4(
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.X),
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.Y),
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.Z),
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.W))
+                    : indicesAsFloat != default
+                        ? new UInt4(
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.X)),
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Y)),
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Z)),
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.W)))
+                        : default;
+
+                stream2[v] = new ExtendedVertex(
+                    color,
+                    uv0,
+                    uv1,
+                    uv2,
+                    uv3,
+                    uv4,
+                    uv5,
+                    uv6,
+                    uv7,
+                    weights,
+                    boneIndices);
+            }
+        }
+
+        if (validNormalCount == 0)
+        {
+            ComputeSmoothNormalsSplit(stream0, stream1, indices);
+        }
+        else if (!deformedFrame)
+        {
+            EnsureTriangleWindingMatchesVertexNormalsSplit(stream0, stream1, indices);
+        }
+
+        if (anyMissingTangent)
+        {
+            SynthesizeUvSpaceTangentsSplit(stream0, stream1, indices, validAuthoredTangents);
+        }
+
+        if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+        {
+            localMin = new NumericsVector3(-0.5f);
+            localMax = new NumericsVector3(0.5f);
+        }
+
+        return new PrepackedSplitSceneMesh(stream0, stream1, stream2, indices, localMin, localMax);
+    }
+
+    internal static PrepackedSplitSceneMesh BuildDirectSplitSceneMeshFromInterleaved(
+        float[] interleavedRightHanded,
+        int[] indicesRightHanded,
+        float[]? uv1 = null)
+    {
+        ArgumentNullException.ThrowIfNull(interleavedRightHanded);
+        ArgumentNullException.ThrowIfNull(indicesRightHanded);
+
+        int vertexCount = interleavedRightHanded.Length / Scene3DMeshGeometryPayload.VertexFloatStride;
+        var indices = new uint[indicesRightHanded.Length / 3 * 3];
+        for (int i = 0; i < indices.Length; i++)
+        {
+            indices[i] = (uint)indicesRightHanded[i];
+        }
+
+        if (vertexCount == 0 || indices.Length < 3)
+        {
+            throw new InvalidDataException("The scene mesh has no triangles.");
+        }
+
+        bool hasUv1 = uv1 != null && uv1.Length >= vertexCount * 2;
+        var stream0 = new PositionUv0Vertex[vertexCount];
+        var stream1 = new ShadingVertex[vertexCount];
+        var localMin = new NumericsVector3(float.PositiveInfinity);
+        var localMax = new NumericsVector3(float.NegativeInfinity);
+
+        for (int v = 0; v < vertexCount; v++)
+        {
+            int o = v * Scene3DMeshGeometryPayload.VertexFloatStride;
+            var pos = new NumericsVector3(-interleavedRightHanded[o], interleavedRightHanded[o + 1], interleavedRightHanded[o + 2]);
+            if (float.IsFinite(pos.X) && float.IsFinite(pos.Y) && float.IsFinite(pos.Z))
+            {
+                localMin = NumericsVector3.Min(localMin, pos);
+                localMax = NumericsVector3.Max(localMax, pos);
+            }
+
+            var n = new NumericsVector3(-interleavedRightHanded[o + 3], interleavedRightHanded[o + 4], interleavedRightHanded[o + 5]);
+            float nLenSq = n.LengthSquared();
+            var normal = float.IsFinite(nLenSq) && nLenSq > 1e-8f ? n / MathF.Sqrt(nLenSq) : NumericsVector3.UnitY;
+            var uv0 = new NumericsVector2(interleavedRightHanded[o + 6], interleavedRightHanded[o + 7]);
+            var uv1Vec = hasUv1 ? new NumericsVector2(uv1![v * 2], uv1[v * 2 + 1]) : default;
+
+            stream0[v] = new PositionUv0Vertex(pos, uv0);
+            stream1[v] = new ShadingVertex(normal, new NumericsVector4(1f, 0f, 0f, 1f), 0xFFFFFFFFu, uv1Vec);
+        }
+
+        var tan1 = new NumericsVector3[vertexCount];
+        var tan2 = new NumericsVector3[vertexCount];
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            uint i0 = indices[i];
+            uint i1 = indices[i + 1];
+            uint i2 = indices[i + 2];
+            if (i0 >= (uint)vertexCount || i1 >= (uint)vertexCount || i2 >= (uint)vertexCount)
+            {
+                continue;
+            }
+
+            var e1 = stream0[i1].Position - stream0[i0].Position;
+            var e2 = stream0[i2].Position - stream0[i0].Position;
+            var dUv1 = stream0[i1].Uv0 - stream0[i0].Uv0;
+            var dUv2 = stream0[i2].Uv0 - stream0[i0].Uv0;
+            float det = dUv1.X * dUv2.Y - dUv2.X * dUv1.Y;
+            if (!float.IsFinite(det) || MathF.Abs(det) <= 1e-8f)
+            {
+                continue;
+            }
+
+            float invDet = 1f / det;
+            var sDir = (e1 * dUv2.Y - e2 * dUv1.Y) * invDet;
+            var tDir = (e2 * dUv1.X - e1 * dUv2.X) * invDet;
+            if (!float.IsFinite(sDir.X) || !float.IsFinite(sDir.Y) || !float.IsFinite(sDir.Z)
+                || !float.IsFinite(tDir.X) || !float.IsFinite(tDir.Y) || !float.IsFinite(tDir.Z))
+            {
+                continue;
+            }
+
+            tan1[i0] += sDir;
+            tan1[i1] += sDir;
+            tan1[i2] += sDir;
+            tan2[i0] += tDir;
+            tan2[i1] += tDir;
+            tan2[i2] += tDir;
+        }
+
+        for (int v = 0; v < vertexCount; v++)
+        {
+            var n = stream1[v].Normal;
+            var t = tan1[v];
+            t -= n * NumericsVector3.Dot(n, t);
+            float tLenSq = t.LengthSquared();
+            float handedness = 1f;
+            if (float.IsFinite(tLenSq) && tLenSq > 1e-8f)
+            {
+                t /= MathF.Sqrt(tLenSq);
+                float hDot = NumericsVector3.Dot(NumericsVector3.Cross(n, t), tan2[v]);
+                handedness = float.IsFinite(hDot) && hDot < 0f ? -1f : 1f;
+            }
+            else
+            {
+                var axis = MathF.Abs(n.X) < 0.9f ? NumericsVector3.UnitX : NumericsVector3.UnitY;
+                t = NumericsVector3.Normalize(NumericsVector3.Cross(n, axis));
+            }
+
+            stream1[v] = stream1[v] with { Tangent = new NumericsVector4(t.X, t.Y, t.Z, handedness) };
+        }
+
+        if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+        {
+            localMin = new NumericsVector3(-0.5f);
+            localMax = new NumericsVector3(0.5f);
+        }
+
+        return new PrepackedSplitSceneMesh(stream0, stream1, Stream2: null, indices, localMin, localMax);
+    }
+
+    internal static PrepackedSplitSceneMesh BuildDirectSplitSceneMesh(ReadOnlySpan<Vertex> vertices, uint[] indices)
+    {
+        ArgumentNullException.ThrowIfNull(indices);
+        if (vertices.Length == 0 || indices.Length < 3)
+        {
+            throw new InvalidDataException("The scene mesh has no triangles.");
+        }
+
+        PackSplitStreams(vertices, out var stream0, out var stream1, out var stream2, out _);
+        var localMin = new NumericsVector3(float.PositiveInfinity);
+        var localMax = new NumericsVector3(float.NegativeInfinity);
+        for (int i = 0; i < stream0.Length; i++)
+        {
+            var p = stream0[i].Position;
+            if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+            {
+                localMin = NumericsVector3.Min(localMin, p);
+                localMax = NumericsVector3.Max(localMax, p);
+            }
+        }
+        if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+        {
+            localMin = new NumericsVector3(-0.5f);
+            localMax = new NumericsVector3(0.5f);
+        }
+
+        return new PrepackedSplitSceneMesh(stream0, stream1, stream2, indices, localMin, localMax);
+    }
+
+    private static NumericsVector4 ReadUvChannelVector4(float[] values, int stride, int vertexIndex)
+    {
+        NumericsVector4 coordinate = default;
+        int baseIdx = vertexIndex * stride;
+        for (int c = 0; c < stride; c++)
+        {
+            float val = values[baseIdx + c];
+            coordinate[c] = float.IsFinite(val) ? val : 0f;
+        }
+        return coordinate;
+    }
+
+    private static void ReadSkinAttributes(
+        AssetStudio.BoneWeights4[]? skin,
+        bool hasSkin,
+        bool validSource,
+        int srcV,
+        out NumericsVector4 weights,
+        out NumericsVector4 indicesAsUint,
+        out NumericsVector4 indicesAsFloat)
+    {
+        weights = NumericsVector4.UnitX;
+        indicesAsUint = default;
+        indicesAsFloat = default;
+        if (hasSkin && validSource && srcV < skin!.Length && skin[srcV] is { } bones
+            && bones.weight != null && bones.boneIndex != null)
+        {
+            int count = Math.Min(4, Math.Min(bones.weight.Length, bones.boneIndex.Length));
+            if (count > 0)
+            {
+                weights = default;
+                for (int c = 0; c < count; c++)
+                {
+                    float bw = bones.weight[c];
+                    weights[c] = float.IsFinite(bw) ? bw : 0f;
+                    int bi = bones.boneIndex[c];
+                    indicesAsFloat[c] = bi;
+                    indicesAsUint[c] = BitConverter.Int32BitsToSingle(bi);
+                }
+            }
+        }
+    }
+
+    private static bool CheckRequiresExtendedStream(
+        int packedVertexCount,
+        int meshVertexCount,
+        int[]? sourceVertexIndices,
+        (float[]? Values, int Stride)[] channels,
+        float[]? colors,
+        bool hasColors,
+        AssetStudio.BoneWeights4[]? skin,
+        bool hasSkin)
+    {
+        bool hasUv2To7 = false;
+        for (int ch = 2; ch < 8; ch++)
+        {
+            if (channels[ch].Values != null)
+            {
+                hasUv2To7 = true;
+                break;
+            }
+        }
+        bool hasUv0Ext = channels[0].Values != null && channels[0].Stride > 2;
+        bool hasUv1Ext = channels[1].Values != null && channels[1].Stride > 2;
+        if (!hasUv2To7 && !hasUv0Ext && !hasUv1Ext && !hasColors && !hasSkin)
+        {
+            return false;
+        }
+
+        for (int v = 0; v < packedVertexCount; v++)
+        {
+            int srcV = sourceVertexIndices != null ? sourceVertexIndices[v] : v;
+            if ((uint)srcV >= (uint)meshVertexCount)
+            {
+                continue;
+            }
+
+            if (hasUv2To7)
+            {
+                for (int ch = 2; ch < 8; ch++)
+                {
+                    var (values, stride) = channels[ch];
+                    if (values == null)
+                    {
+                        continue;
+                    }
+                    int baseIdx = srcV * stride;
+                    for (int c = 0; c < stride; c++)
+                    {
+                        float val = values[baseIdx + c];
+                        if (float.IsFinite(val) && val != 0f)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (hasUv0Ext)
+            {
+                var (values, stride) = channels[0];
+                int baseIdx = srcV * stride;
+                for (int c = 2; c < stride; c++)
+                {
+                    float val = values![baseIdx + c];
+                    if (float.IsFinite(val) && val != 0f)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (hasUv1Ext)
+            {
+                var (values, stride) = channels[1];
+                int baseIdx = srcV * stride;
+                for (int c = 2; c < stride; c++)
+                {
+                    float val = values![baseIdx + c];
+                    if (float.IsFinite(val) && val != 0f)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (hasColors)
+            {
+                int co = srcV * 4;
+                float cr = colors![co], cg = colors[co + 1], cb = colors[co + 2], ca = colors[co + 3];
+                if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
+                {
+                    if (!IsExactRgba8Unorm(new NumericsVector4(cr, cg, cb, ca)))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (hasSkin)
+            {
+                ReadSkinAttributes(skin, hasSkin, validSource: true, srcV, out var weights, out var indicesAsUint, out var indicesAsFloat);
+                if (indicesAsUint != default
+                    || indicesAsFloat != default
+                    || (weights != default && weights != NumericsVector4.UnitX))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static uint[] ExtractMeshSubMeshIndicesUInt(
+        AssetStudio.Mesh mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        int vertexCount,
+        bool filterNonFiniteUv0,
+        int uvStride)
+    {
+        var src = mesh.m_Indices;
+        if (src == null || src.Count < 3)
+        {
+            return Array.Empty<uint>();
+        }
+
+        bool IsValidVertex(ulong idx) =>
+            idx < (ulong)vertexCount && (!filterNonFiniteUv0 || mesh.HasFiniteUv0((int)idx, uvStride));
+
+        if (mesh.m_SubMeshes is { Length: > 0 })
+        {
+            int startSub = subMeshCount > 0 ? Math.Max(0, firstSubMesh) : 0;
+            if (subMeshCount > 0 && startSub >= mesh.m_SubMeshes.Length)
+            {
+                return Array.Empty<uint>();
+            }
+
+            int endSub = subMeshCount > 0
+                ? Math.Min(mesh.m_SubMeshes.Length, startSub + subMeshCount)
+                : mesh.m_SubMeshes.Length;
+
+            int indexCursor = 0;
+            var sliced = new List<uint>(subMeshCount > 0 ? Math.Min(src.Count, 1024) : src.Count);
+            for (int s = 0; s < endSub; s++)
+            {
+                int count = (int)mesh.m_SubMeshes[s].indexCount;
+                uint baseV = mesh.m_SubMeshes[s].baseVertex;
+                if (s >= startSub && count >= 3)
+                {
+                    int limit = Math.Min(src.Count, indexCursor + count);
+                    for (int i = indexCursor; i + 2 < limit; i += 3)
+                    {
+                        ulong i0 = (ulong)src[i + 0] + baseV;
+                        ulong i1 = (ulong)src[i + 1] + baseV;
+                        ulong i2 = (ulong)src[i + 2] + baseV;
+                        if (i0 != i1 && i1 != i2 && i2 != i0
+                            && IsValidVertex(i0) && IsValidVertex(i1) && IsValidVertex(i2))
+                        {
+                            sliced.Add((uint)i0);
+                            sliced.Add((uint)i2);
+                            sliced.Add((uint)i1);
+                        }
+                    }
+                }
+                indexCursor += count;
+            }
+
+            if (subMeshCount > 0 || indexCursor > 0)
+            {
+                return sliced.ToArray();
+            }
+        }
+
+        var all = new List<uint>(src.Count);
+        for (int i = 0; i + 2 < src.Count; i += 3)
+        {
+            ulong i0 = src[i + 0];
+            ulong i1 = src[i + 1];
+            ulong i2 = src[i + 2];
+            if (i0 != i1 && i1 != i2 && i2 != i0
+                && IsValidVertex(i0) && IsValidVertex(i1) && IsValidVertex(i2))
+            {
+                all.Add((uint)i0);
+                all.Add((uint)i2);
+                all.Add((uint)i1);
+            }
+        }
+        return all.ToArray();
+    }
+
+    private static int[]? CompactSubMeshIndicesUInt(uint[] indices, int sourceVertexCount)
+    {
+        int min = (int)indices[0], max = (int)indices[0];
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = (int)indices[i];
+            if (idx < min) min = idx;
+            if (idx > max) max = idx;
+        }
+
+        var remap = new int[max - min + 1];
+        int usedCount = 0;
+        for (int i = 0; i < indices.Length; i++)
+        {
+            ref int slot = ref remap[(int)indices[i] - min];
+            if (slot == 0)
+            {
+                slot = ++usedCount;
+            }
+        }
+
+        if ((long)usedCount * 4 >= (long)sourceVertexCount * 3)
+        {
+            return null;
+        }
+
+        var sourceVertices = new int[usedCount];
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int source = (int)indices[i];
+            int packed = remap[source - min] - 1;
+            indices[i] = (uint)packed;
+            sourceVertices[packed] = source;
+        }
+
+        return sourceVertices;
+    }
+
+    private static void ComputeSmoothNormalsSplit(
+        PositionUv0Vertex[] stream0,
+        ShadingVertex[] stream1,
+        uint[] indices)
+    {
+        int vCount = stream0.Length;
+        for (int v = 0; v < vCount; v++)
+        {
+            stream1[v] = stream1[v] with { Normal = NumericsVector3.Zero };
+        }
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            int ia = (int)indices[i];
+            int ib = (int)indices[i + 1];
+            int ic = (int)indices[i + 2];
+
+            var pa = stream0[ia].Position;
+            var pb = stream0[ib].Position;
+            var pc = stream0[ic].Position;
+
+            float ax = -pa.X, ay = pa.Y, az = pa.Z;
+            float bx = -pb.X, by = pb.Y, bz = pb.Z;
+            float cx = -pc.X, cy = pc.Y, cz = pc.Z;
+
+            float e1x = bx - ax;
+            float e1y = by - ay;
+            float e1z = bz - az;
+            float e2x = cx - ax;
+            float e2y = cy - ay;
+            float e2z = cz - az;
+
+            var faceNormal = new NumericsVector3(
+                e1y * e2z - e1z * e2y,
+                e1z * e2x - e1x * e2z,
+                e1x * e2y - e1y * e2x);
+
+            stream1[ia] = stream1[ia] with { Normal = stream1[ia].Normal + faceNormal };
+            stream1[ib] = stream1[ib] with { Normal = stream1[ib].Normal + faceNormal };
+            stream1[ic] = stream1[ic] with { Normal = stream1[ic].Normal + faceNormal };
+        }
+
+        for (int v = 0; v < vCount; v++)
+        {
+            var n = stream1[v].Normal;
+            float len = MathF.Sqrt(n.X * n.X + n.Y * n.Y + n.Z * n.Z);
+            var unityNormal = len > 1e-6f
+                ? new NumericsVector3(-(n.X / len), n.Y / len, n.Z / len)
+                : new NumericsVector3(-0f, 1f, 0f);
+            stream1[v] = stream1[v] with { Normal = unityNormal };
+        }
+    }
+
+    private static void EnsureTriangleWindingMatchesVertexNormalsSplit(
+        PositionUv0Vertex[] stream0,
+        ShadingVertex[] stream1,
+        uint[] indices)
+    {
+        int vertCount = stream0.Length;
+        int validTriCount = 0;
+        int posCount = 0;
+        int strictAntiParallelCount = 0;
+
+        float cxSum = 0f, cySum = 0f, czSum = 0f;
+        int sampledPos = 0;
+        for (int v = 0; v < vertCount; v++)
+        {
+            var p = stream0[v].Position;
+            float px = -p.X;
+            float py = p.Y;
+            float pz = p.Z;
+            if (float.IsFinite(px) && float.IsFinite(py) && float.IsFinite(pz))
+            {
+                cxSum += px;
+                cySum += py;
+                czSum += pz;
+                sampledPos++;
+            }
+        }
+        if (sampledPos < 4)
+        {
+            return;
+        }
+
+        float invSampled = 1f / sampledPos;
+        float centX = cxSum * invSampled;
+        float centY = cySum * invSampled;
+        float centZ = czSum * invSampled;
+
+        bool hasPosX = false, hasNegX = false;
+        bool hasPosY = false, hasNegY = false;
+        bool hasPosZ = false, hasNegZ = false;
+        double signedVolume6 = 0.0;
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            uint i0 = indices[i];
+            uint i1 = indices[i + 1];
+            uint i2 = indices[i + 2];
+            if (i0 >= (uint)vertCount || i1 >= (uint)vertCount || i2 >= (uint)vertCount)
+            {
+                continue;
+            }
+
+            var pa = stream0[i0].Position;
+            var pb = stream0[i1].Position;
+            var pc = stream0[i2].Position;
+
+            float ax = -pa.X - centX;
+            float ay = pa.Y - centY;
+            float az = pa.Z - centZ;
+            float bx = -pb.X - centX;
+            float by = pb.Y - centY;
+            float bz = pb.Z - centZ;
+            float cxp = -pc.X - centX;
+            float cyp = pc.Y - centY;
+            float czp = pc.Z - centZ;
+
+            float e1x = bx - ax;
+            float e1y = by - ay;
+            float e1z = bz - az;
+
+            float e2x = cxp - ax;
+            float e2y = cyp - ay;
+            float e2z = czp - az;
+
+            float crx = e1y * e2z - e1z * e2y;
+            float cry = e1z * e2x - e1x * e2z;
+            float crz = e1x * e2y - e1y * e2x;
+            float crossLenSq = crx * crx + cry * cry + crz * crz;
+            if (crossLenSq <= 1e-12f)
+            {
+                continue;
+            }
+
+            signedVolume6 += (double)ax * ((double)by * czp - (double)bz * cyp)
+                + (double)ay * ((double)bz * cxp - (double)bx * czp)
+                + (double)az * ((double)bx * cyp - (double)by * cxp);
+
+            var na = stream1[i0].Normal;
+            var nb = stream1[i1].Normal;
+            var nc = stream1[i2].Normal;
+            float nx = (-na.X) + (-nb.X) + (-nc.X);
+            float ny = na.Y + nb.Y + nc.Y;
+            float nz = na.Z + nb.Z + nc.Z;
+            float normLenSq = nx * nx + ny * ny + nz * nz;
+            if (normLenSq <= 1e-12f)
+            {
+                continue;
+            }
+
+            validTriCount++;
+            float invNormLen = 1f / MathF.Sqrt(normLenSq);
+            float unx = nx * invNormLen;
+            float uny = ny * invNormLen;
+            float unz = nz * invNormLen;
+            if (unx > 0.25f) hasPosX = true;
+            if (unx < -0.25f) hasNegX = true;
+            if (uny > 0.25f) hasPosY = true;
+            if (uny < -0.25f) hasNegY = true;
+            if (unz > 0.25f) hasPosZ = true;
+            if (unz < -0.25f) hasNegZ = true;
+
+            float dot = crx * nx + cry * ny + crz * nz;
+            if (dot > 1e-9f)
+            {
+                posCount++;
+                return;
+            }
+
+            float cosAngle = dot / MathF.Sqrt(crossLenSq * normLenSq);
+            if (cosAngle < -0.95f)
+            {
+                strictAntiParallelCount++;
+            }
+        }
+
+        if (validTriCount >= 12
+            && posCount == 0
+            && strictAntiParallelCount == validTriCount
+            && hasPosX && hasNegX && hasPosY && hasNegY && hasPosZ && hasNegZ
+            && signedVolume6 < -1e-4)
+        {
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                (indices[i + 1], indices[i + 2]) = (indices[i + 2], indices[i + 1]);
+            }
+        }
+    }
+
+    private static void SynthesizeUvSpaceTangentsSplit(
+        PositionUv0Vertex[] stream0,
+        ShadingVertex[] stream1,
+        ReadOnlySpan<uint> indices,
+        bool[]? preserveAuthored = null)
+    {
+        int vertexCount = stream0.Length;
+        if (vertexCount == 0)
+        {
+            return;
+        }
+
+        var tan1 = new NumericsVector3[vertexCount];
+        var tan2 = new NumericsVector3[vertexCount];
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            uint ui0 = indices[i];
+            uint ui1 = indices[i + 1];
+            uint ui2 = indices[i + 2];
+            if (ui0 >= (uint)vertexCount || ui1 >= (uint)vertexCount || ui2 >= (uint)vertexCount)
+            {
+                continue;
+            }
+
+            int i0 = (int)ui0;
+            int i1 = (int)ui1;
+            int i2 = (int)ui2;
+
+            var p0 = stream0[i0].Position;
+            var p1 = stream0[i1].Position;
+            var p2 = stream0[i2].Position;
+            var w0 = stream0[i0].Uv0;
+            var w1 = stream0[i1].Uv0;
+            var w2 = stream0[i2].Uv0;
+
+            float x1 = p1.X - p0.X, y1 = p1.Y - p0.Y, z1 = p1.Z - p0.Z;
+            float x2 = p2.X - p0.X, y2 = p2.Y - p0.Y, z2 = p2.Z - p0.Z;
+            float s1 = w1.X - w0.X, t1 = w1.Y - w0.Y;
+            float s2 = w2.X - w0.X, t2 = w2.Y - w0.Y;
+
+            float det = s1 * t2 - s2 * t1;
+            if (!float.IsFinite(det) || MathF.Abs(det) <= 1e-12f)
+            {
+                continue;
+            }
+
+            float r = 1f / det;
+            var sdir = new NumericsVector3((t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r);
+            var tdir = new NumericsVector3((s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r, (s1 * z2 - s2 * z1) * r);
+            if (!float.IsFinite(sdir.X) || !float.IsFinite(sdir.Y) || !float.IsFinite(sdir.Z)
+                || !float.IsFinite(tdir.X) || !float.IsFinite(tdir.Y) || !float.IsFinite(tdir.Z))
+            {
+                continue;
+            }
+
+            tan1[i0] += sdir;
+            tan1[i1] += sdir;
+            tan1[i2] += sdir;
+            tan2[i0] += tdir;
+            tan2[i1] += tdir;
+            tan2[i2] += tdir;
+        }
+
+        for (int v = 0; v < vertexCount; v++)
+        {
+            if (preserveAuthored != null && preserveAuthored[v])
+            {
+                continue;
+            }
+
+            var n = stream1[v].Normal;
+            float nLenSq = n.LengthSquared();
+            n = float.IsFinite(nLenSq) && nLenSq > 1e-12f ? n / MathF.Sqrt(nLenSq) : NumericsVector3.UnitY;
+
+            var t = tan1[v] - n * NumericsVector3.Dot(n, tan1[v]);
+            float tLenSq = t.LengthSquared();
+            NumericsVector4 synthesized;
+            if (float.IsFinite(tLenSq) && tLenSq > 1e-10f)
+            {
+                t /= MathF.Sqrt(tLenSq);
+                float handedness = NumericsVector3.Dot(NumericsVector3.Cross(n, t), tan2[v]) < 0f ? -1f : 1f;
+                synthesized = new NumericsVector4(t, handedness);
+            }
+            else
+            {
+                var refAxis = MathF.Abs(n.Y) < 0.99f ? NumericsVector3.UnitY : NumericsVector3.UnitX;
+                t = NumericsVector3.Normalize(NumericsVector3.Cross(refAxis, n));
+                synthesized = new NumericsVector4(t, 1f);
+            }
+
+            stream1[v] = stream1[v] with { Tangent = synthesized };
+        }
+    }
+
     internal static GpuBufferHandle CreateDefaultVertexStreamBuffer(IShaderPreviewDevice device)
     {
         ArgumentNullException.ThrowIfNull(device);

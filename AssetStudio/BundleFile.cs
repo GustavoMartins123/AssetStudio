@@ -372,7 +372,7 @@ namespace AssetStudio
                         {
                             break;
                         }
-                        if (lazyBlockDecompression && !serializedFilesOnly && TryReadFilesLazyBlocks(reader))
+                        if (lazyBlockDecompression && TryReadFilesLazyBlocks(reader, serializedFilesOnly))
                         {
                             break;
                         }
@@ -1774,7 +1774,7 @@ namespace AssetStudio
             return true;
         }
 
-        private bool TryReadFilesLazyBlocks(FileReader reader)
+        private bool TryReadFilesLazyBlocks(FileReader reader, bool serializedFilesOnly = false)
         {
             if (m_DirectoryInfo == null || m_DirectoryInfo.Length == 0 || m_BlocksInfo == null || m_BlocksInfo.Length == 0)
             {
@@ -1820,11 +1820,27 @@ namespace AssetStudio
             for (int i = 0; i < m_BlocksInfo.Length; i++)
             {
                 var block = m_BlocksInfo[i];
+                if (TuanjieDetector.HasUnityCnBlockEncryptionFlag(block.flags))
+                {
+                    return false;
+                }
                 var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
                 if (compressionType == CompressionType.Lz4 || compressionType == CompressionType.Lz4HC)
                 {
                     ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
                 }
+            }
+
+            var nodesToWrap = serializedFilesOnly ? SelectSerializedDirectoryNodes() : m_DirectoryInfo;
+            if (nodesToWrap.Length == 0)
+            {
+                fileList = Array.Empty<StreamFile>();
+                BlocksStream = null;
+                UsedLazyBlockDecompression = true;
+                UsedPartialDecompression = true;
+                UsedParallelDecompression = false;
+                DecompressedBlockCount = 0;
+                return true;
             }
 
             UnityFsBlockStream lazyStream;
@@ -1889,10 +1905,10 @@ namespace AssetStudio
 
             try
             {
-                var lazyFiles = new StreamFile[m_DirectoryInfo.Length];
-                for (int i = 0; i < m_DirectoryInfo.Length; i++)
+                var lazyFiles = new StreamFile[nodesToWrap.Length];
+                for (int i = 0; i < nodesToWrap.Length; i++)
                 {
-                    var node = m_DirectoryInfo[i];
+                    var node = nodesToWrap[i];
                     lazyFiles[i] = new StreamFile
                     {
                         path = node.path,
@@ -1914,6 +1930,34 @@ namespace AssetStudio
                 lazyStream.Dispose();
                 throw;
             }
+        }
+
+        private Node[] SelectSerializedDirectoryNodes()
+        {
+            bool anyFlag4 = false;
+            for (int i = 0; i < m_DirectoryInfo.Length; i++)
+            {
+                if ((m_DirectoryInfo[i].flags & 4u) != 0)
+                {
+                    anyFlag4 = true;
+                    break;
+                }
+            }
+
+            var selected = new List<Node>(m_DirectoryInfo.Length);
+            for (int i = 0; i < m_DirectoryInfo.Length; i++)
+            {
+                var node = m_DirectoryInfo[i];
+                bool include = anyFlag4
+                    ? (node.flags & 4u) != 0
+                    : !IsStreamingResourceNodePath(node.path);
+                if (include)
+                {
+                    selected.Add(node);
+                }
+            }
+
+            return selected.Count == m_DirectoryInfo.Length ? m_DirectoryInfo : selected.ToArray();
         }
 
         private static int FindBlockIndexForOffset(long[] uncompressedOffsets, StorageBlock[] blocksInfo, long targetOffset)

@@ -721,19 +721,36 @@ namespace AssetStudio
                 _count = 0;
                 _generation++;
 
+                _originIds = new int[DefaultInitialCapacity];
+                _pathIds = new long[DefaultInitialCapacity];
+                _byteStarts = new long[DefaultInitialCapacity];
+                _byteSizes = new long[DefaultInitialCapacity];
+                _classIds = new int[DefaultInitialCapacity];
+                _nameIds = new int[DefaultInitialCapacity];
+                _containerDirIds = new int[DefaultInitialCapacity];
+                _containerLeafIds = new int[DefaultInitialCapacity];
+                _containerPriorities = new byte[DefaultInitialCapacity];
+
                 _origins.Clear();
+                _origins.TrimExcess();
                 _origins.Add(SourceOriginRecord.Empty);
                 _keyOriginIdByPrefix.Clear();
+                _keyOriginIdByPrefix.TrimExcess();
                 _originIdByTuple.Clear();
+                _originIdByTuple.TrimExcess();
                 _lastOrigin = SourceOriginRecord.Empty;
 
                 _stringPool.Clear();
                 _indexByKey.Clear();
+                _indexByKey.TrimExcess();
 
                 _indicesByOriginId.Clear();
+                _indicesByOriginId.TrimExcess();
                 _indicesByOriginId.Add(new List<int>(0));
                 _originIdsByFileName.Clear();
+                _originIdsByFileName.TrimExcess();
 
+                _pendingQueue = new int[DefaultInitialCapacity];
                 _pendingHead = 0;
                 _pendingTail = 0;
                 _pendingCount = 0;
@@ -1338,6 +1355,70 @@ namespace AssetStudio
             }
         }
 
+        /// <summary>
+        /// Releases cached <see cref="Object"/> references belonging to <paramref name="assetsFile"/>
+        /// while preserving index records and <see cref="SerializedFile"/> bindings for future re-hydration.
+        /// </summary>
+        public int ClearRealObjectsForSourceFile(SerializedFile? assetsFile)
+        {
+            if (assetsFile == null)
+            {
+                return 0;
+            }
+
+            int clearedCount = 0;
+            List<IAssetHandleTag>? tagsToClear = null;
+            lock (_syncRoot)
+            {
+                if (_realObjectsByIndex == null || _realObjectsByIndex.Count == 0)
+                {
+                    return 0;
+                }
+
+                List<int>? indicesToRemove = null;
+                foreach (var pair in _realObjectsByIndex)
+                {
+                    if (ReferenceEquals(pair.Value?.assetsFile, assetsFile))
+                    {
+                        (indicesToRemove ??= new List<int>()).Add(pair.Key);
+                    }
+                }
+
+                if (indicesToRemove == null)
+                {
+                    return 0;
+                }
+
+                clearedCount = indicesToRemove.Count;
+                for (int i = 0; i < indicesToRemove.Count; i++)
+                {
+                    int index = indicesToRemove[i];
+                    _realObjectsByIndex.Remove(index);
+                    if (_tagsByIndex != null
+                        && _tagsByIndex.TryGetValue(index, out object? tagObj)
+                        && tagObj is IAssetHandleTag tag)
+                    {
+                        (tagsToClear ??= new List<IAssetHandleTag>()).Add(tag);
+                    }
+                }
+
+                if (_realObjectsByIndex.Count == 0)
+                {
+                    _realObjectsByIndex = null;
+                }
+            }
+
+            if (tagsToClear != null)
+            {
+                for (int i = 0; i < tagsToClear.Count; i++)
+                {
+                    tagsToClear[i].ClearAsset();
+                }
+            }
+
+            return clearedCount;
+        }
+
         // Private helpers (caller holds _syncRoot)
 
         private int UpsertCustomOrParsedUniqueIdUnlocked(
@@ -1900,10 +1981,21 @@ namespace AssetStudio
                 }
             }
 
+            private const int DefaultClearStringCapacity = 256;
+            private const int DefaultClearByteCapacity = 4096;
+
             public void Clear()
             {
+                int strCap = NextPowerOfTwo(DefaultClearStringCapacity);
+                _bytes = new byte[DefaultClearByteCapacity];
                 _byteCount = 0;
+                _offsets = new int[strCap];
+                _lengths = new int[strCap];
+                _hashes = new int[strCap];
+                _next = new int[strCap];
+                _buckets = new int[strCap];
                 Array.Fill(_buckets, -1);
+
                 _offsets[0] = 0;
                 _lengths[0] = 0;
                 _hashes[0] = 0;

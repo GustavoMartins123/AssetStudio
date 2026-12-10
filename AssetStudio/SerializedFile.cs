@@ -221,8 +221,12 @@ namespace AssetStudio
             int objectCount = reader.ReadInt32();
             ValidateObjectTable(objectCount, metadataEnd, limits?.MaxObjectCount ?? assetsManager?.ReaderLimits.MaxObjectCount ?? AssetReaderLimits.DefaultMaxObjectCount);
             m_Objects = new List<ObjectInfo>(objectCount);
-            Objects = new List<Object>(objectCount);
-            ObjectsDic = new Dictionary<long, Object>(objectCount);
+            bool deferObjectCollections = assetsManager == null
+                || assetsManager.LazyLoading
+                || !assetsManager.AutoLoadExternalDependencies
+                || objectOffsetFields != null;
+            Objects = deferObjectCollections ? new List<Object>(0) : new List<Object>(objectCount);
+            ObjectsDic = deferObjectCollections ? new Dictionary<long, Object>(0) : new Dictionary<long, Object>(objectCount);
             ObjectInfoDic = new Dictionary<long, ObjectInfo>(objectCount);
             for (int i = 0; i < objectCount; i++)
             {
@@ -788,6 +792,24 @@ namespace AssetStudio
             {
                 Objects.Remove(obj);
                 ObjectsDic.Remove(obj.m_PathID);
+            }
+        }
+
+        /// <summary>
+        /// Clears all materialized objects from <see cref="Objects"/> and <see cref="ObjectsDic"/>
+        /// and trims their backing buffers back to zero while keeping metadata (<see cref="m_Objects"/>)
+        /// and <see cref="reader"/> intact for subsequent on-demand materialization.
+        /// </summary>
+        public int ClearMaterializedObjects()
+        {
+            lock (objectCollectionLock)
+            {
+                int cleared = Math.Max(Objects.Count, ObjectsDic.Count);
+                Objects.Clear();
+                Objects.TrimExcess();
+                ObjectsDic.Clear();
+                ObjectsDic.TrimExcess();
+                return cleared;
             }
         }
 

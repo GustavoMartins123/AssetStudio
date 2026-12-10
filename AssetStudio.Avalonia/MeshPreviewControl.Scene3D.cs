@@ -588,6 +588,8 @@ void main()
         private readonly Scene3DFrustumEvaluationCache sceneFrustumEvalCache = new();
         private readonly List<(int Slot, Scene3DLiveTransformOverride Override)> sceneOverrideMatchesScratch = new(16);
         private ulong[] sceneOverrideBitsetScratch = Array.Empty<ulong>();
+        private uint[] sceneActiveLodMasksScratch = Array.Empty<uint>();
+        private uint[] sceneShaderActiveLodMasksScratch = Array.Empty<uint>();
         private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOpaqueCullableBuckets = new();
         private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOpaqueDoubleSidedBuckets = new();
         private readonly Dictionary<SceneBatchKey, List<Scene3DRenderItem>> sceneOverlayBuckets = new();
@@ -657,6 +659,7 @@ void main()
         private int lastReportedFrustumCulled = -1;
         private int lastReportedOcclusionCulled = -1;
         private int lastReportedFilterCulled = -1;
+        private int lastReportedLodCulled = -1;
         private int scene3DLoadCounter;
 
         private sealed class Orbit
@@ -700,6 +703,72 @@ void main()
 
         internal static bool ShouldWaitForSceneShaderFrame(Scene3DPreviewViewModel vm, bool unifiedPresented) =>
             vm.IsShaderViewEnabled && !unifiedPresented;
+
+        internal static bool ShouldRunCpuOcclusionCulling(
+            bool isUnifiedSingle,
+            bool isShaderViewEnabled,
+            Scene3DDisplayMode displayMode,
+            bool enableOcclusionCulling)
+        {
+            if (isUnifiedSingle || !enableOcclusionCulling)
+            {
+                return false;
+            }
+
+            if (isShaderViewEnabled && IsSceneShaderCompositeAllowed(displayMode))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static ReadOnlySpan<uint> EvaluateSceneActiveLodMasks(
+            Scene3DCullingAccelerator accelerator,
+            in System.Numerics.Matrix4x4 projection,
+            System.Numerics.Vector3 cameraPos,
+            bool enableLodGroups,
+            ref uint[] scratch)
+        {
+            int lodCount = accelerator.LodGroupCount;
+            if (lodCount <= 0)
+            {
+                return ReadOnlySpan<uint>.Empty;
+            }
+
+            if (scratch.Length < lodCount)
+            {
+                scratch = new uint[Math.Max(lodCount, 64)];
+            }
+
+            Scene3DCullingAccelerator.ExtractLodProjectionParameters(in projection, out float fovYRad, out bool isOrtho, out float orthoSize);
+            var span = scratch.AsSpan(0, lodCount);
+            accelerator.EvaluateActiveLodMasks(cameraPos, fovYRad, isOrtho, orthoSize, enableLodGroups, lodBias: 1f, span);
+            return span;
+        }
+
+        private void ReleasePreviousSceneStateBeforeSwap(Scene3DPreviewSnapshot? nextSnapshot)
+        {
+            var previousSnapshot = activeSceneSnapshot;
+            if (previousSnapshot != null && !ReferenceEquals(previousSnapshot, nextSnapshot))
+            {
+                previousSnapshot.ReleaseRetainedUnityAssets();
+                previousSnapshot.ReleasePreparedMeshGeometries();
+            }
+
+            sceneOccludedIndicesScratch.Clear();
+            sceneFrustumVisibleScratch.Clear();
+            sceneFrustumEvalCache.ClearAndTrim();
+            sceneOverrideMatchesScratch.Clear();
+            ClearSceneShaderViewCaches();
+            sceneOpaqueCullableBuckets.Clear();
+            sceneOpaqueDoubleSidedBuckets.Clear();
+            sceneOverlayBuckets.Clear();
+            sceneOpaqueCullableSpansScratch.Clear();
+            sceneOpaqueDoubleSidedSpansScratch.Clear();
+            sceneOverlaySpansScratch.Clear();
+            System.Threading.Volatile.Write(ref uploadedScene3DShaderFrame, null);
+        }
 
         internal void RequestDeferredGlFallbackSyncIfNeeded()
         {
@@ -1221,13 +1290,14 @@ void main()
             float height = (float)Bounds.Height;
             System.Numerics.Matrix4x4 sysView;
             System.Numerics.Matrix4x4 sysProj;
+            System.Numerics.Vector3 activeCamPos;
             if (isUnifiedSingle)
             {
-                ComputeUnifiedOrbitMatrices(width / height, out sysView, out sysProj, out _);
+                ComputeUnifiedOrbitMatrices(width / height, out sysView, out sysProj, out activeCamPos);
             }
             else
             {
-                ComputeActiveScene3DMatrices(vm!, width / height, out sysView, out sysProj, out _);
+                ComputeActiveScene3DMatrices(vm!, width / height, out sysView, out sysProj, out activeCamPos);
             }
             var sysViewProj = sysView * sysProj;
 
@@ -1244,6 +1314,15 @@ void main()
                 ? new SceneOccluderArrayDictionary(occludersSnapshot)
                 : null;
 
+            uint[]? pickLodMasks = null;
+            var pickAccelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            if (pickAccelerator.HasLodGroups)
+            {
+                pickLodMasks = new uint[pickAccelerator.LodGroupCount];
+                Scene3DCullingAccelerator.ExtractLodProjectionParameters(in sysProj, out float pickFovY, out bool pickIsOrtho, out float pickOrthoSize);
+                pickAccelerator.EvaluateActiveLodMasks(activeCamPos, pickFovY, pickIsOrtho, pickOrthoSize, filters == null || filters.EnableLodGroups, lodBias: 1f, pickLodMasks);
+            }
+
             Scene3DLiveTransformOverride[] transformOverrides;
             lock (scene3DUploadLock)
             {
@@ -1256,7 +1335,8 @@ void main()
                 snapshot,
                 visibilityFilter: item =>
                     (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
-                    && (filters == null || Scene3DSceneBuilder.PassesFilter(item, filters)),
+                    && (filters == null || Scene3DSceneBuilder.PassesFilter(item, filters))
+                    && (pickLodMasks == null || Scene3DCullingAccelerator.PassesLodMask(item, pickLodMasks)),
                 occluderMeshesByMeshIndex: occluders,
                 worldMatrixOverride: transformOverrides.Length > 0
                     ? item => FindTransformOverrideForItem(item, transformOverrides)?.WorldMatrix
@@ -1372,6 +1452,7 @@ void main()
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
             ApplyMaterialResetState(resetMaterialOverrides: true);
+            ReleasePreviousSceneStateBeforeSwap(snapshot);
 
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = viewModel;
@@ -1390,6 +1471,7 @@ void main()
             lastReportedFrustumCulled = -1;
             lastReportedOcclusionCulled = -1;
             lastReportedFilterCulled = -1;
+            lastReportedLodCulled = -1;
 
             ApplySceneCameraFocus(snapshot, viewModel);
             SyncScene3DSettingsFromViewModel();
@@ -1465,6 +1547,7 @@ void main()
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
             ApplyMaterialResetState(resetMaterialOverrides: true);
+            ReleasePreviousSceneStateBeforeSwap(snapshot);
 
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = viewModel;
@@ -1483,6 +1566,7 @@ void main()
             lastReportedFrustumCulled = -1;
             lastReportedOcclusionCulled = -1;
             lastReportedFilterCulled = -1;
+            lastReportedLodCulled = -1;
 
             ApplySceneCameraFocus(snapshot, viewModel);
             SyncScene3DSettingsFromViewModel();
@@ -1572,6 +1656,7 @@ void main()
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
             ApplyMaterialResetState(resetMaterialOverrides: !preserveCamera);
+            ReleasePreviousSceneStateBeforeSwap(snapshot);
 
             activeSceneSnapshot = snapshot;
             activeSceneViewModel = null;
@@ -2092,6 +2177,9 @@ void main()
             sceneFrustumEvalCache.ClearAndTrim();
             sceneOverrideMatchesScratch.Clear();
             sceneOverrideBitsetScratch = Array.Empty<ulong>();
+            sceneActiveLodMasksScratch = Array.Empty<uint>();
+            sceneShaderActiveLodMasksScratch = Array.Empty<uint>();
+            lastReportedLodCulled = -1;
             ClearSceneShaderViewCaches();
             sceneOpaqueCullableBuckets.Clear();
             sceneOpaqueDoubleSidedBuckets.Clear();
@@ -2847,6 +2935,7 @@ void main()
             int culledFrustum = 0;
             int culledOcclusion = 0;
             int culledFilter = 0;
+            int culledLod = 0;
 
             SyncSessionMaterialGpuTextures();
             MaterialLivePreviewOverride? liveOverride;
@@ -2859,6 +2948,13 @@ void main()
             var sessionSlots = sessionMaterialSlotsFrame;
 
             var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            var activeLodMasks = EvaluateSceneActiveLodMasks(
+                accelerator,
+                in sysProj,
+                activeCamPos,
+                filters == null || filters.EnableLodGroups,
+                ref sceneActiveLodMasksScratch);
+            bool hasLodMasks = !activeLodMasks.IsEmpty;
             bool includeInactive = filters == null || filters.ShowInactiveObjects;
             int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
             bool useFrustum = frustum.HasValue;
@@ -2997,6 +3093,12 @@ void main()
                         continue;
                     }
 
+                    if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
+                    {
+                        culledLod++;
+                        continue;
+                    }
+
                     if (useFrustum && !sceneFrustumEvalCache.IsSlotInsideFrustum(slot))
                     {
                         culledFrustum++;
@@ -3037,6 +3139,12 @@ void main()
                         continue;
                     }
 
+                    if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
+                    {
+                        culledLod++;
+                        continue;
+                    }
+
                     if (frustum.HasValue && !frustum.Value.IntersectsAabb(effectiveMin, effectiveMax))
                     {
                         culledFrustum++;
@@ -3049,7 +3157,12 @@ void main()
                 Scene3DCullingAccelerator.ClearOverrideBitset(sceneOverrideMatchesScratch, sceneOverrideBitsetScratch);
             }
 
-            bool runOcclusion = !isUnifiedSingle && vm!.EnableOcclusionCulling && sceneFrustumVisibleScratch.Count > 0;
+            bool runOcclusion = ShouldRunCpuOcclusionCulling(
+                isUnifiedSingle,
+                vm?.IsShaderViewEnabled == true,
+                ResolveCurrentScene3DDisplayMode(),
+                vm?.EnableOcclusionCulling == true)
+                && sceneFrustumVisibleScratch.Count > 0;
             if (runOcclusion)
             {
                 int currentMeshVersion = System.Threading.Volatile.Read(ref sceneOccluderMeshVersion);
@@ -3318,17 +3431,19 @@ void main()
                 && (telemetryVisible != lastReportedVisible
                     || culledFrustum != lastReportedFrustumCulled
                     || culledOcclusion != lastReportedOcclusionCulled
-                    || culledFilter != lastReportedFilterCulled))
+                    || culledFilter != lastReportedFilterCulled
+                    || culledLod != lastReportedLodCulled))
             {
                 lastReportedVisible = telemetryVisible;
                 lastReportedFrustumCulled = culledFrustum;
                 lastReportedOcclusionCulled = culledOcclusion;
                 lastReportedFilterCulled = culledFilter;
+                lastReportedLodCulled = culledLod;
                 var camPosCopy = activeCamPos;
                 var vmCopy = vm;
                 Dispatcher.UIThread.Post(() =>
                 {
-                    vmCopy.UpdateTelemetry(telemetryVisible, culledFrustum, culledFilter, culledOcclusion);
+                    vmCopy.UpdateTelemetry(telemetryVisible, culledFrustum, culledFilter, culledOcclusion, culledLod);
                     vmCopy.UpdateCameraReadout(camPosCopy);
                 }, DispatcherPriority.Background);
             }

@@ -1100,9 +1100,11 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.FullReady, itemHasReadyMaterialRequiringFullMesh: true));
         Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.Unsupported, itemHasReadyMaterialRequiringFullMesh: true));
 
-        // Background shader prep throttles concurrency to 1 while streaming is active, scaling up to 4 once streaming finishes.
-        Assert.Equal(1, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 16));
-        Assert.Equal(4, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: false, processorCount: 16));
+        // Background shader prep scales to half-cores [2..8] while streaming and up to 8 once streaming finishes.
+        Assert.Equal(8, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 16));
+        Assert.Equal(4, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 8));
+        Assert.Equal(2, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 2));
+        Assert.Equal(8, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: false, processorCount: 16));
         Assert.Equal(2, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: false, processorCount: 2));
 
         // Status bar reports visible real draw count alongside unique ready materials and fallback count consistently.

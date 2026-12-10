@@ -76,7 +76,7 @@ namespace AssetStudio.Tests
                         Assert.Equal(1L, ReadPragmaInt64(lease.Connection, "query_only"));
                         Assert.Equal(5000L, ReadPragmaInt64(lease.Connection, "busy_timeout"));
                         Assert.Equal(2L, ReadPragmaInt64(lease.Connection, "temp_store"));
-                        Assert.Equal(-65536L, ReadPragmaInt64(lease.Connection, "cache_size"));
+                        Assert.Equal(-8192L, ReadPragmaInt64(lease.Connection, "cache_size"));
                         Assert.Equal(268435456L, ReadPragmaInt64(lease.Connection, "mmap_size"));
 
                         using var writeAttempt = lease.Connection.CreateCommand();

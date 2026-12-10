@@ -338,7 +338,8 @@ public static class Scene3DEphemeralBundleReader
         TypeTreeStore? externalTypeTreeStore = null,
         bool serializedFilesOnly = false,
         bool lazyBlockDecompression = true,
-        long nonLazyLowMemoryThresholdBytes = DefaultNonLazyLowMemoryThresholdBytes)
+        long nonLazyLowMemoryThresholdBytes = DefaultNonLazyLowMemoryThresholdBytes,
+        bool lazyFallbackWhenPartialSkipped = true)
     {
         if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
         {
@@ -384,7 +385,8 @@ public static class Scene3DEphemeralBundleReader
                             specifyUnityVersion,
                             serializedFilesOnly,
                             lazyBlockDecompression,
-                            nonLazyLowMemoryThresholdBytes);
+                            nonLazyLowMemoryThresholdBytes,
+                            lazyFallbackWhenPartialSkipped);
                     }
                     finally
                     {
@@ -451,15 +453,19 @@ public static class Scene3DEphemeralBundleReader
         string? specifyUnityVersion,
         bool serializedFilesOnly,
         bool lazyBlockDecompression,
-        long nonLazyLowMemoryThresholdBytes)
+        long nonLazyLowMemoryThresholdBytes,
+        bool lazyFallbackWhenPartialSkipped)
     {
+        bool effectiveLazyBlockDecompression = serializedFilesOnly
+            ? (lazyBlockDecompression || lazyFallbackWhenPartialSkipped)
+            : lazyBlockDecompression;
         var bundleFile = new BundleFile(
             reader,
             decompressionCache: null,
             allowParallelDecompression: false,
             lowMemoryThresholdOverride: nonLazyLowMemoryThresholdBytes,
             serializedFilesOnly: serializedFilesOnly,
-            lazyBlockDecompression: !serializedFilesOnly && lazyBlockDecompression);
+            lazyBlockDecompression: effectiveLazyBlockDecompression);
 
         if (TypeTreeStore.IsTypeTreeArchive(bundleFile))
         {
@@ -564,7 +570,8 @@ public static class Scene3DEphemeralBundleReader
                 specifyUnityVersion,
                 serializedFilesOnly,
                 lazyBlockDecompression,
-                nonLazyLowMemoryThresholdBytes);
+                nonLazyLowMemoryThresholdBytes,
+                lazyFallbackWhenPartialSkipped);
         }
     }
 

@@ -38,7 +38,17 @@ public partial class MainWindow
         InitializeScene3DSessionEditHooks();
         InitializeScene3DAnimationHooks();
         InitializeScene3DShaderViewHooks();
-        ViewModel.Scene3DPreview.FiltersChanged += () => GLPreviewControl.SyncScene3DSettingsFromViewModel();
+        ViewModel.Scene3DPreview.FiltersChanged += () =>
+        {
+            GLPreviewControl.SyncScene3DSettingsFromViewModel();
+            if (!_deferScene3DShaderViewStartDuringSceneLoad
+                && ViewModel.Scene3DPreview.IsSceneModeActive
+                && ViewModel.Scene3DPreview.IsShaderViewEnabled
+                && !IsWindowClosingOrClosed)
+            {
+                TickScene3DShaderView();
+            }
+        };
         ViewModel.Scene3DPreview.ResetCameraRequested += () => GLPreviewControl.ResetSceneFreeCamera();
         ViewModel.Scene3DPreview.CameraChanged += () => GLPreviewControl.ApplySelectedSceneCamera();
         ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
@@ -1026,15 +1036,23 @@ public partial class MainWindow
 
             Volatile.Write(ref previewFinishedLoading, true);
             ResetScene3DSessionEdits();
-            ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
-            useStreamingGpuUpload |= ViewModel.Scene3DPreview.IsShaderViewEnabled;
-            if (useStreamingGpuUpload)
+            BeginScene3DShaderViewSceneTransition();
+            try
             {
-                GLPreviewControl.LoadFullScene3DStreaming(snapshot, ViewModel.Scene3DPreview);
+                ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
+                useStreamingGpuUpload |= ViewModel.Scene3DPreview.IsShaderViewEnabled;
+                if (useStreamingGpuUpload)
+                {
+                    GLPreviewControl.LoadFullScene3DStreaming(snapshot, ViewModel.Scene3DPreview);
+                }
+                else
+                {
+                    GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
+                }
             }
-            else
+            finally
             {
-                GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
+                EndScene3DShaderViewSceneTransition();
             }
             GLPreviewControl.Focus();
 

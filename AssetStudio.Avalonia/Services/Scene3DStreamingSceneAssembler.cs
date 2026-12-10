@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.ViewModels;
 
@@ -117,6 +118,8 @@ public static class Scene3DStreamingSceneAssembler
         public byte ReflectionProbeUsage = 1;
         public byte LightProbeUsage = 1;
         public uint RenderingLayerMask = 1;
+        public int LodGroupIndex = -1;
+        public uint LodMask;
         public long GameObjectPathId;
         public string SourceFileName = string.Empty;
     }
@@ -215,6 +218,7 @@ public static class Scene3DStreamingSceneAssembler
         var pendingMeshColliders = new List<PendingMeshColliderRecord>(64);
         var collectedLights = new List<Scene3DLightInfo>(32);
         var collectedProbes = new List<Scene3DReflectionProbeInfo>(8);
+        IReadOnlyList<Scene3DLodGroupInfo>? extractedLodGroups = null;
         Scene3DEnvironmentInfo? environment = null;
         var lightmaps = new List<Scene3DLightmapEntry>();
         var stringPool = new Scene3DStringPool(512);
@@ -323,106 +327,26 @@ public static class Scene3DStreamingSceneAssembler
         }
 
         // =====================================================================
-        // PASS 1: Scene Graph Only (1 scene file, serializedFilesOnly: true -> ZERO .resS read!)
+        // PASS 1: Scene Graph Only (1 scene file, serializedFilesOnly: true + lazy blocks -> ZERO .resS read!)
         // =====================================================================
         progressCallback?.Invoke(8, 100, $"Reading scene graph '{sceneTitle}'...");
 
-        if (alreadyLoadedRoots != null && alreadyLoadedRoots.Count > 0)
+        Scene3DEphemeralBundleScope? sceneScope = null;
+        try
         {
-            var loadedSceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
-            for (int i = 0; i < alreadyLoadedRoots.Count; i++)
+            if (alreadyLoadedRoots != null && alreadyLoadedRoots.Count > 0)
             {
-                if (alreadyLoadedRoots[i]?.assetsFile != null)
+                var loadedSceneFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < alreadyLoadedRoots.Count; i++)
                 {
-                    loadedSceneFiles.Add(alreadyLoadedRoots[i].assetsFile);
-                }
-            }
-
-            ExtractSceneGraphFromRoots(
-                alreadyLoadedRoots,
-                mainAssetsManager,
-                pendingRenderers,
-                terrains,
-                pendingPrimitiveColliders,
-                pendingMeshColliders,
-                collectedLights,
-                collectedProbes,
-                ResolveSceneAssetRef,
-                loadedSceneFiles,
-                resolveDiskPathByFileName,
-                stringPool,
-                ref skippedLodCount,
-                ref skippedAuxCount,
-                ref unassignedMeshRenderers,
-                cancellationToken);
-
-            Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
-                loadedSceneFiles,
-                ResolveSceneAssetRef,
-                collectedLights,
-                out environment,
-                out lightmaps,
-                resolveDiskPathByFileName,
-                mainAssetsManager.TypeTreeStore,
-                cancellationToken,
-                collectedProbes,
-                ResolveSceneMaterialMeta);
-        }
-        else if (descriptor != null)
-        {
-            var sceneDiskPath = ResolveExistingDiskPath(descriptor.OriginalPath)
-                ?? resolveDiskPathByFileName(descriptor.SerializedFileName);
-            if (string.IsNullOrWhiteSpace(sceneDiskPath) || !File.Exists(sceneDiskPath))
-            {
-                return null;
-            }
-
-            using var sceneScope = Scene3DEphemeralBundleReader.Open(
-                sceneDiskPath,
-                projectRoot: mainAssetsManager.ProjectRoot,
-                specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
-                externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
-                serializedFilesOnly: true,
-                lazyBlockDecompression: false);
-            if (sceneScope == null || sceneScope.SerializedFiles.Count == 0)
-            {
-                return null;
-            }
-
-            var sceneGraphTypes = CreateWaveASceneGraphTypes();
-
-            var preferredSf = sceneScope.FindSerializedFile(descriptor.SerializedFileName);
-            var targetFiles = SelectTargetSceneFiles(sceneScope.SerializedFiles, preferredSf);
-
-            var roots = new List<GameObject>(128);
-            var materializedFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
-            for (int f = 0; f < targetFiles.Count; f++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var sf = targetFiles[f];
-                sceneScope.MaterializeTypes(sf, sceneGraphTypes, cancellationToken);
-                materializedFiles.Add(sf);
-
-                if (!entireScene && targetSubtreeGameObjectPathId != 0)
-                {
-                    if (sf.TryGetObject(targetSubtreeGameObjectPathId, out var targetObj) && targetObj is GameObject targetGo)
+                    if (alreadyLoadedRoots[i]?.assetsFile != null)
                     {
-                        SceneGlbExportService.EnsureGameObjectComponentsLinked(targetGo);
-                        roots.Add(targetGo);
-                        break;
+                        loadedSceneFiles.Add(alreadyLoadedRoots[i].assetsFile);
                     }
                 }
-                else
-                {
-                    var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(sf, includeInactive: true);
-                    roots.AddRange(sfRoots);
-                }
-            }
 
-            if (roots.Count > 0)
-            {
                 ExtractSceneGraphFromRoots(
-                    roots,
+                    alreadyLoadedRoots,
                     mainAssetsManager,
                     pendingRenderers,
                     terrains,
@@ -430,132 +354,232 @@ public static class Scene3DStreamingSceneAssembler
                     pendingMeshColliders,
                     collectedLights,
                     collectedProbes,
+                    out extractedLodGroups,
                     ResolveSceneAssetRef,
-                    materializedFiles,
+                    loadedSceneFiles,
                     resolveDiskPathByFileName,
                     stringPool,
                     ref skippedLodCount,
                     ref skippedAuxCount,
                     ref unassignedMeshRenderers,
-                    cancellationToken);
+                    cancellationToken,
+                    preopenedSceneScope: null);
+
+                Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
+                    loadedSceneFiles,
+                    ResolveSceneAssetRef,
+                    collectedLights,
+                    out environment,
+                    out lightmaps,
+                    resolveDiskPathByFileName,
+                    mainAssetsManager.TypeTreeStore,
+                    cancellationToken,
+                    collectedProbes,
+                    ResolveSceneMaterialMeta);
             }
-
-            // Extract singleton RenderSettings + LightmapSettings BEFORE sceneScope.Dispose()!
-            Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
-                materializedFiles,
-                ResolveSceneAssetRef,
-                collectedLights,
-                out environment,
-                out lightmaps,
-                resolveDiskPathByFileName,
-                mainAssetsManager.TypeTreeStore,
-                cancellationToken,
-                collectedProbes,
-                ResolveSceneMaterialMeta);
-            // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects, Transforms & Lights BEFORE Pass 2!
-        }
-
-        if (terrains.Count == 0 && pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
-        {
-            return new Scene3DPreviewSnapshot
+            else if (descriptor != null)
             {
-                SceneTitle = sceneTitle,
-                SkippedLodRendererCount = skippedLodCount,
-                SkippedAuxiliaryRendererCount = skippedAuxCount,
-                UnassignedMeshRendererCount = unassignedMeshRenderers,
-                SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, environment),
-                Environment = environment,
-                Lightmaps = lightmaps,
-                ReflectionProbes = collectedProbes
-            };
-        }
-
-        // =====================================================================
-        // PASS 2: Referenced Materials & Shaders Only (1 bundle at a time, serializedFilesOnly: true)
-        // =====================================================================
-        var referencedMatKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
-        foreach (var tile in terrains)
-            if (tile.Material.IsValid) referencedMatKeys.Add(tile.Material);
-        for (int i = 0; i < pendingRenderers.Count; i++)
-        {
-            var mats = pendingRenderers[i].MaterialRefs;
-            for (int m = 0; m < mats.Length; m++)
-            {
-                if (mats[m].IsValid)
+                var sceneDiskPath = ResolveExistingDiskPath(descriptor.OriginalPath)
+                    ?? resolveDiskPathByFileName(descriptor.SerializedFileName);
+                if (string.IsNullOrWhiteSpace(sceneDiskPath) || !File.Exists(sceneDiskPath))
                 {
-                    referencedMatKeys.Add(mats[m]);
+                    return null;
+                }
+
+                sceneScope = Scene3DEphemeralBundleReader.Open(
+                    sceneDiskPath,
+                    projectRoot: mainAssetsManager.ProjectRoot,
+                    specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
+                    externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
+                    serializedFilesOnly: true,
+                    lazyBlockDecompression: true,
+                    lazyFallbackWhenPartialSkipped: true);
+                if (sceneScope == null || sceneScope.SerializedFiles.Count == 0)
+                {
+                    return null;
+                }
+
+                var sceneGraphTypes = CreateWaveASceneGraphTypes();
+
+                var preferredSf = sceneScope.FindSerializedFile(descriptor.SerializedFileName);
+                var targetFiles = SelectTargetSceneFiles(sceneScope.SerializedFiles, preferredSf);
+
+                var roots = new List<GameObject>(128);
+                var materializedFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+                for (int f = 0; f < targetFiles.Count; f++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var sf = targetFiles[f];
+                    sceneScope.MaterializeTypes(sf, sceneGraphTypes, cancellationToken);
+                    materializedFiles.Add(sf);
+
+                    if (!entireScene && targetSubtreeGameObjectPathId != 0)
+                    {
+                        if (sf.TryGetObject(targetSubtreeGameObjectPathId, out var targetObj) && targetObj is GameObject targetGo)
+                        {
+                            SceneGlbExportService.EnsureGameObjectComponentsLinked(targetGo);
+                            roots.Add(targetGo);
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        var sfRoots = SceneGlbExportService.CollectRootGameObjectsFromSerializedFile(sf, includeInactive: true);
+                        roots.AddRange(sfRoots);
+                    }
+                }
+
+                if (roots.Count > 0)
+                {
+                    ExtractSceneGraphFromRoots(
+                        roots,
+                        mainAssetsManager,
+                        pendingRenderers,
+                        terrains,
+                        pendingPrimitiveColliders,
+                        pendingMeshColliders,
+                        collectedLights,
+                        collectedProbes,
+                        out extractedLodGroups,
+                        ResolveSceneAssetRef,
+                        materializedFiles,
+                        resolveDiskPathByFileName,
+                        stringPool,
+                        ref skippedLodCount,
+                        ref skippedAuxCount,
+                        ref unassignedMeshRenderers,
+                        cancellationToken,
+                        preopenedSceneScope: sceneScope);
+                }
+
+                // Extract singleton RenderSettings + LightmapSettings + Cameras/Volumes/Decals reusing Pass 1's already-open sceneScope!
+                Scene3DSceneBuilder.ExtractSceneEnvironmentAndLightmaps(
+                    materializedFiles,
+                    ResolveSceneAssetRef,
+                    collectedLights,
+                    out environment,
+                    out lightmaps,
+                    resolveDiskPathByFileName,
+                    mainAssetsManager.TypeTreeStore,
+                    cancellationToken,
+                    collectedProbes,
+                    ResolveSceneMaterialMeta,
+                    alreadyOpenScope: sceneScope);
+
+                // Release all materialized Pass-1 GameObjects, Transforms, Renderers, Lights & LODGroups BEFORE Pass 2+3
+                // while keeping sceneScope's FileReaders & ObjectInfoDic alive for zero-reopen in-scene Material/Shader/Mesh reads!
+                for (int i = 0; i < sceneScope.SerializedFiles.Count; i++)
+                {
+                    sceneScope.SerializedFiles[i].ClearMaterializedObjects();
                 }
             }
-        }
 
-        progressCallback?.Invoke(25, 100, $"Reading {referencedMatKeys.Count:N0} referenced material(s) (streaming 1 bundle at a time)...");
-        var resolvedSurfaces = ResolveMaterialsEphemerally(
-            mainAssetsManager,
-            referencedMatKeys,
-            resolveDiskPathByFileName,
-            shouldPreserveMaterialTextureAlpha,
-            sqliteCache,
-            cacheFolder,
-            cacheSignature,
-            cancellationToken,
-            progressCallback);
-
-        // =====================================================================
-        // PASS 3: Referenced Mesh Metadata & Bounds (1 bundle at a time; headers-only unless collider/missing AABB)
-        // =====================================================================
-        var referencedMeshKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
-        var meshColliderKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
-        for (int i = 0; i < pendingRenderers.Count; i++)
-        {
-            if (pendingRenderers[i].MeshRef.IsValid)
+            if (terrains.Count == 0 && pendingRenderers.Count == 0 && pendingPrimitiveColliders.Count == 0 && pendingMeshColliders.Count == 0)
             {
-                referencedMeshKeys.Add(pendingRenderers[i].MeshRef);
+                return new Scene3DPreviewSnapshot
+                {
+                    SceneTitle = sceneTitle,
+                    SkippedLodRendererCount = skippedLodCount,
+                    SkippedAuxiliaryRendererCount = skippedAuxCount,
+                    UnassignedMeshRendererCount = unassignedMeshRenderers,
+                    SceneLights = Scene3DSceneBuilder.FinalizeSceneLights(collectedLights, environment),
+                    Environment = environment,
+                    Lightmaps = lightmaps,
+                    ReflectionProbes = collectedProbes,
+                    LodGroups = extractedLodGroups is { Count: > 0 } ? extractedLodGroups : null
+                };
             }
-        }
-        for (int i = 0; i < pendingMeshColliders.Count; i++)
-        {
-            if (pendingMeshColliders[i].MeshRef.IsValid)
+
+            // =====================================================================
+            // UNIFIED PARALLEL LAZY PASS 2 + PASS 3:
+            // Referenced Materials, Shaders & Mesh Metadata (1 lazy open per physical bundle;
+            // reuses Pass 1's sceneScope directly for in-scene assets and header-only Mesh AABBs!)
+            // =====================================================================
+            var referencedMatKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+            foreach (var tile in terrains)
+                if (tile.Material.IsValid) referencedMatKeys.Add(tile.Material);
+            for (int i = 0; i < pendingRenderers.Count; i++)
             {
-                referencedMeshKeys.Add(pendingMeshColliders[i].MeshRef);
-                meshColliderKeys.Add(pendingMeshColliders[i].MeshRef);
+                var mats = pendingRenderers[i].MaterialRefs;
+                for (int m = 0; m < mats.Length; m++)
+                {
+                    if (mats[m].IsValid)
+                    {
+                        referencedMatKeys.Add(mats[m]);
+                    }
+                }
             }
+
+            var referencedMeshKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+            var meshColliderKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+            for (int i = 0; i < pendingRenderers.Count; i++)
+            {
+                if (pendingRenderers[i].MeshRef.IsValid)
+                {
+                    referencedMeshKeys.Add(pendingRenderers[i].MeshRef);
+                }
+            }
+            for (int i = 0; i < pendingMeshColliders.Count; i++)
+            {
+                if (pendingMeshColliders[i].MeshRef.IsValid)
+                {
+                    referencedMeshKeys.Add(pendingMeshColliders[i].MeshRef);
+                    meshColliderKeys.Add(pendingMeshColliders[i].MeshRef);
+                }
+            }
+
+            progressCallback?.Invoke(25, 100, $"Reading {referencedMatKeys.Count:N0} material(s) & {referencedMeshKeys.Count:N0} unique mesh(es) in parallel...");
+            ResolveMaterialsShadersAndMeshMetadataEphemerally(
+                mainAssetsManager,
+                referencedMatKeys,
+                referencedMeshKeys,
+                meshColliderKeys,
+                sceneScope,
+                resolveDiskPathByFileName,
+                shouldPreserveMaterialTextureAlpha,
+                sqliteCache,
+                cacheFolder,
+                cacheSignature,
+                out var resolvedSurfaces,
+                out var meshMetaByKey,
+                out var meshColliderGeomByKey,
+                cancellationToken,
+                progressCallback);
+
+            // Dispose Pass-1 sceneScope before Pass 4 snapshot assembly so its stream buffers are freed promptly.
+            sceneScope?.Dispose();
+            sceneScope = null;
+
+            // =====================================================================
+            // PASS 4: Assemble zero-retention Scene3DPreviewSnapshot
+            // =====================================================================
+            progressCallback?.Invoke(88, 100, $"Assembling {pendingRenderers.Count:N0} scene instance(s)...");
+            return AssembleSnapshotFromResolvedRecords(
+                mainAssetsManager,
+                sceneTitle,
+                pendingRenderers,
+                terrains,
+                resolveDiskPathByFileName,
+                pendingPrimitiveColliders,
+                pendingMeshColliders,
+                collectedLights,
+                collectedProbes,
+                extractedLodGroups,
+                environment,
+                lightmaps,
+                resolvedSurfaces,
+                meshMetaByKey,
+                meshColliderGeomByKey,
+                stringPool,
+                skippedLodCount,
+                skippedAuxCount,
+                unassignedMeshRenderers,
+                cancellationToken);
         }
-
-        progressCallback?.Invoke(55, 100, $"Reading metadata for {referencedMeshKeys.Count:N0} unique mesh(es) (1 bundle at a time)...");
-        ResolveMeshMetadataAndCollidersEphemerally(
-            mainAssetsManager,
-            referencedMeshKeys,
-            meshColliderKeys,
-            resolveDiskPathByFileName,
-            out var meshMetaByKey,
-            out var meshColliderGeomByKey,
-            cancellationToken,
-            progressCallback);
-
-        // =====================================================================
-        // PASS 4: Assemble zero-retention Scene3DPreviewSnapshot
-        // =====================================================================
-        progressCallback?.Invoke(88, 100, $"Assembling {pendingRenderers.Count:N0} scene instance(s)...");
-        return AssembleSnapshotFromResolvedRecords(
-            mainAssetsManager,
-            sceneTitle,
-            pendingRenderers,
-            terrains,
-            resolveDiskPathByFileName,
-            pendingPrimitiveColliders,
-            pendingMeshColliders,
-            collectedLights,
-            collectedProbes,
-            environment,
-            lightmaps,
-            resolvedSurfaces,
-            meshMetaByKey,
-            meshColliderGeomByKey,
-            stringPool,
-            skippedLodCount,
-            skippedAuxCount,
-            unassignedMeshRenderers,
-            cancellationToken);
+        finally
+        {
+            sceneScope?.Dispose();
+        }
     }
 
     internal static HashSet<ClassIDType> CreateWaveASceneGraphTypes()
@@ -832,6 +856,7 @@ public static class Scene3DStreamingSceneAssembler
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
         List<Scene3DReflectionProbeInfo> collectedProbes,
+        out IReadOnlyList<Scene3DLodGroupInfo> extractedLodGroups,
         Func<SerializedFile?, int, long, Scene3DAssetRef> resolveAssetRef,
         HashSet<SerializedFile> discoveredSceneFiles,
         Func<string, string?> resolveDiskPathByFileName,
@@ -839,7 +864,8 @@ public static class Scene3DStreamingSceneAssembler
         ref int skippedLodCount,
         ref int skippedAuxCount,
         ref int unassignedMeshRenderers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Scene3DEphemeralBundleScope? preopenedSceneScope = null)
     {
         var collected = new List<GameObject>(Math.Max(roots.Count * 8, 64));
         var visited = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
@@ -931,11 +957,8 @@ public static class Scene3DStreamingSceneAssembler
             mainAssetsManager,
             spriteRefs,
             resolveDiskPathByFileName,
-            cancellationToken);
-
-        var lodExclusions = hasAnyLodGroup
-            ? ModelConverter.ComputeLodGroupExclusions(roots, targetLodLevel: 0, includeInactive: true)
-            : null;
+            cancellationToken,
+            preopenedSceneScope);
 
         var worldMatrixCache = new Dictionary<Transform, Matrix4x4>(Math.Max(64, collected.Count / 2), ReferenceEqualityComparer.Instance);
         var hierarchyPathCache = new Dictionary<Transform, string>(Math.Max(64, collected.Count / 3), ReferenceEqualityComparer.Instance);
@@ -943,6 +966,17 @@ public static class Scene3DStreamingSceneAssembler
         var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
         var pptrCache = new Dictionary<PPtrCacheKey, AssetRefKey>(256);
         var singleMaterialArrayCache = new Dictionary<AssetRefKey, AssetRefKey[]>(64, AssetRefKeyComparer.Instance);
+
+        var lodExtraction = hasAnyLodGroup
+            ? Scene3DSceneBuilder.ExtractSceneLodGroups(
+                collected,
+                worldMatrixCache,
+                visitingScratch,
+                traverseChildren: false,
+                cancellationToken: cancellationToken)
+            : Scene3DLodGroupExtractionResult.Empty;
+        extractedLodGroups = lodExtraction.LodGroups;
+        _ = skippedLodCount;
 
         AssetRefKey ResolvePPtrCached(SerializedFile? ownerSf, int fileId, long pathId, ClassIDType expectedType)
         {
@@ -1082,12 +1116,15 @@ public static class Scene3DStreamingSceneAssembler
                 {
                     unassignedMeshRenderers++;
                 }
-                else if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
-                {
-                    skippedLodCount++;
-                }
                 else
                 {
+                    int spriteLodGroupIndex = -1;
+                    uint spriteLodMask = 0u;
+                    if (lodExtraction.HasLodGroups)
+                    {
+                        lodExtraction.TryGetRendererLod(renderer, out spriteLodGroupIndex, out spriteLodMask);
+                    }
+
                     Sprite? sprite = null;
                     if (!spriteRenderer.m_Sprite.TryGet(out sprite) || sprite == null)
                     {
@@ -1156,6 +1193,8 @@ public static class Scene3DStreamingSceneAssembler
                             ReflectionProbeUsage = spriteRenderer.m_ReflectionProbeUsage,
                             LightProbeUsage = spriteRenderer.m_LightProbeUsage,
                             RenderingLayerMask = spriteRenderer.m_RenderingLayerMask,
+                            LodGroupIndex = spriteLodGroupIndex,
+                            LodMask = spriteLodMask,
                             GameObjectPathId = go.m_PathID,
                             SourceFileName = sourceFile
                         });
@@ -1168,12 +1207,15 @@ public static class Scene3DStreamingSceneAssembler
                 {
                     unassignedMeshRenderers++;
                 }
-                else if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
-                {
-                    skippedLodCount++;
-                }
                 else
                 {
+                    int lodGroupIndex = -1;
+                    uint lodMask = 0u;
+                    if (lodExtraction.HasLodGroups)
+                    {
+                        lodExtraction.TryGetRendererLod(renderer, out lodGroupIndex, out lodMask);
+                    }
+
                     var meshRef = ResolveRendererMeshRefCached(go, renderer, ResolvePPtrCached);
                     if (meshRef.IsValid)
                     {
@@ -1217,6 +1259,8 @@ public static class Scene3DStreamingSceneAssembler
                             ReflectionProbeUsage = renderer.m_ReflectionProbeUsage,
                             LightProbeUsage = renderer.m_LightProbeUsage,
                             RenderingLayerMask = renderer.m_RenderingLayerMask,
+                            LodGroupIndex = lodGroupIndex,
+                            LodMask = lodMask,
                             GameObjectPathId = go.m_PathID,
                             SourceFileName = sourceFile
                         });
@@ -1276,204 +1320,956 @@ public static class Scene3DStreamingSceneAssembler
         }
     }
 
-    private static Dictionary<AssetRefKey, Scene3DResolvedSurface> ResolveMaterialsEphemerally(
+    private sealed class CombinedBundleWork
+    {
+        public required string DiskPath { get; init; }
+        public required string NormalizedPath { get; init; }
+        public List<AssetRefKey> MaterialKeys { get; } = new(4);
+        public List<AssetRefKey> MeshKeys { get; } = new(8);
+        public bool HasColliderMesh { get; set; }
+    }
+
+    private sealed class CombinedBundleWaveResult
+    {
+        public List<(AssetRefKey Key, RawMaterialData Raw)>? Materials;
+        public List<(AssetRefKey Key, RawShaderData Raw)>? Shaders;
+        public List<AssetRefKey>? ExternalParentRefs;
+        public List<AssetRefKey>? ExternalShaderRefs;
+        public List<(AssetRefKey Key, MeshMetaRecord Meta)>? MeshMetas;
+        public List<(AssetRefKey Key, ColliderMeshGeometry Geom)>? ColliderGeoms;
+    }
+
+    private static string NormalizeBundleDiskPath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
+    private static bool AreSameBundleDiskPath(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(a, b, comparison);
+    }
+
+    private static int CompareAssetRefKeyDeterministic(AssetRefKey a, AssetRefKey b)
+    {
+        int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FileName ?? string.Empty, b.FileName ?? string.Empty);
+        if (cmp != 0) return cmp;
+        cmp = a.PathId.CompareTo(b.PathId);
+        if (cmp != 0) return cmp;
+        return StringComparer.OrdinalIgnoreCase.Compare(a.OriginalPath ?? string.Empty, b.OriginalPath ?? string.Empty);
+    }
+
+    private static bool IsRefInOpenScope(
+        Scene3DEphemeralBundleScope scope,
+        string scopeNormalizedDiskPath,
+        AssetRefKey key,
+        ClassIDType expectedClassId)
+    {
+        if (!key.IsValid)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(key.OriginalPath)
+            && !AreSameBundleDiskPath(NormalizeBundleDiskPath(key.OriginalPath), scopeNormalizedDiskPath))
+        {
+            return false;
+        }
+
+        var sf = scope.FindSerializedFile(key.FileName);
+        if (sf?.ObjectInfoDic != null
+            && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info)
+            && info != null
+            && info.classID == (int)expectedClassId)
+        {
+            return true;
+        }
+
+        for (int i = 0; i < scope.SerializedFiles.Count; i++)
+        {
+            var candidate = scope.SerializedFiles[i];
+            if (ReferenceEquals(candidate, sf))
+            {
+                continue;
+            }
+            if (candidate.ObjectInfoDic != null
+                && candidate.ObjectInfoDic.TryGetValue(key.PathId, out var candInfo)
+                && candInfo != null
+                && candInfo.classID == (int)expectedClassId
+                && (string.IsNullOrWhiteSpace(key.FileName)
+                    || string.Equals(candidate.fileName, key.FileName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(AssetIndexArena.NormalizeSerializedFileName(candidate.fileName), AssetIndexArena.NormalizeSerializedFileName(key.FileName), StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static SerializedFile? FindMeshSerializedFileInScope(Scene3DEphemeralBundleScope scope, AssetRefKey key)
+    {
+        var preferred = scope.FindSerializedFile(key.FileName);
+        if (preferred?.ObjectInfoDic != null
+            && preferred.ObjectInfoDic.TryGetValue(key.PathId, out var prefInfo)
+            && prefInfo != null
+            && prefInfo.classID == (int)ClassIDType.Mesh)
+        {
+            return preferred;
+        }
+
+        for (int i = 0; i < scope.SerializedFiles.Count; i++)
+        {
+            var candidate = scope.SerializedFiles[i];
+            if (ReferenceEquals(candidate, preferred))
+            {
+                continue;
+            }
+
+            if (candidate.ObjectInfoDic != null
+                && candidate.ObjectInfoDic.TryGetValue(key.PathId, out var info)
+                && info != null
+                && info.classID == (int)ClassIDType.Mesh)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static MeshMetaRecord ToMeshMetaRecord(FastMeshHeaderBounds fastBounds) => new()
+    {
+        Name = fastBounds.Name,
+        SubMeshCount = fastBounds.SubMeshCount,
+        SubMeshBounds = fastBounds.SubMeshBounds,
+        FullMin = fastBounds.FullMin,
+        FullMax = fastBounds.FullMax,
+        HasValidFullBounds = true
+    };
+
+    private static void ResolveMaterialsShadersAndMeshMetadataEphemerally(
         AssetsManager mainAssetsManager,
         HashSet<AssetRefKey> rootMaterialKeys,
+        HashSet<AssetRefKey> meshKeys,
+        HashSet<AssetRefKey> meshColliderKeys,
+        Scene3DEphemeralBundleScope? preopenedSceneScope,
         Func<string, string?> resolveDiskPathByFileName,
         Func<Material?, string?, bool> shouldPreserveMaterialTextureAlpha,
         SQLiteProjectIndexCache? sqliteCache,
         string? cacheFolder,
         string? cacheSignature,
+        out Dictionary<AssetRefKey, Scene3DResolvedSurface> resolvedSurfaces,
+        out Dictionary<AssetRefKey, MeshMetaRecord> meshMetaByKey,
+        out Dictionary<AssetRefKey, ColliderMeshGeometry> meshColliderGeomByKey,
         CancellationToken cancellationToken,
         Action<int, int, string>? progressCallback)
     {
-        var resolvedSurfaces = new Dictionary<AssetRefKey, Scene3DResolvedSurface>(rootMaterialKeys.Count, AssetRefKeyComparer.Instance);
-        if (rootMaterialKeys.Count == 0)
+        resolvedSurfaces = new Dictionary<AssetRefKey, Scene3DResolvedSurface>(rootMaterialKeys.Count, AssetRefKeyComparer.Instance);
+        meshMetaByKey = new Dictionary<AssetRefKey, MeshMetaRecord>(meshKeys.Count, AssetRefKeyComparer.Instance);
+        meshColliderGeomByKey = new Dictionary<AssetRefKey, ColliderMeshGeometry>(meshColliderKeys.Count, AssetRefKeyComparer.Instance);
+
+        if (rootMaterialKeys.Count == 0 && meshKeys.Count == 0)
         {
-            return resolvedSurfaces;
+            return;
+        }
+
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        string? preopenedSceneNormalizedPath = preopenedSceneScope != null && !string.IsNullOrWhiteSpace(preopenedSceneScope.DiskPath)
+            ? NormalizeBundleDiskPath(preopenedSceneScope.DiskPath)
+            : null;
+        int maxParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8);
+        var callbackLock = new object();
+
+        bool SafeShouldPreserveAlpha(Material? mat, string? shaderName)
+        {
+            lock (callbackLock)
+            {
+                return shouldPreserveMaterialTextureAlpha(mat, shaderName);
+            }
         }
 
         var rawMaterials = new Dictionary<AssetRefKey, RawMaterialData>(rootMaterialKeys.Count, AssetRefKeyComparer.Instance);
-        var frontier = new HashSet<AssetRefKey>(rootMaterialKeys, AssetRefKeyComparer.Instance);
-        var attempted = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+        var rawShaders = new Dictionary<AssetRefKey, RawShaderData>(Math.Max(16, rootMaterialKeys.Count / 4), AssetRefKeyComparer.Instance);
+        var attemptedMaterials = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+        var nextMaterialFrontier = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+        var pendingShaderKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
 
-        // Wave A: read referenced Materials + m_Parent Material Variant chains (up to depth 8), 1 bundle at a time (serializedFilesOnly: true)
-        for (int depth = 0; depth < 8 && frontier.Count > 0; depth++)
+        // Build deterministic per-bundle combined work units for the initial pass (Materials + Mesh Metadata in ONE open per bundle).
+        var workByPath = new Dictionary<string, CombinedBundleWork>(pathComparer);
+        var noDiskMatKeys = new List<AssetRefKey>();
+        var noDiskMeshKeys = new List<AssetRefKey>();
+
+        var sortedRootMats = new List<AssetRefKey>(rootMaterialKeys);
+        sortedRootMats.Sort(CompareAssetRefKeyDeterministic);
+        for (int i = 0; i < sortedRootMats.Count; i++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var nextFrontier = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
-            var byDiskPath = new Dictionary<string, List<AssetRefKey>>(StringComparer.OrdinalIgnoreCase);
-            var noDiskKeys = new List<AssetRefKey>();
-
-            foreach (var key in frontier)
+            var key = sortedRootMats[i];
+            if (!attemptedMaterials.Add(key)) continue;
+            var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
+            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
             {
-                if (!attempted.Add(key)) continue;
-                var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
-                if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                string norm = NormalizeBundleDiskPath(diskPath);
+                if (!workByPath.TryGetValue(norm, out var work))
                 {
-                    if (!byDiskPath.TryGetValue(diskPath, out var list))
-                    {
-                        list = new List<AssetRefKey>(4);
-                        byDiskPath[diskPath] = list;
-                    }
-                    list.Add(key);
+                    work = new CombinedBundleWork { DiskPath = diskPath, NormalizedPath = norm };
+                    workByPath[norm] = work;
                 }
-                else
+                work.MaterialKeys.Add(key);
+            }
+            else
+            {
+                noDiskMatKeys.Add(key);
+            }
+        }
+
+        var sortedMeshes = new List<AssetRefKey>(meshKeys);
+        sortedMeshes.Sort(CompareAssetRefKeyDeterministic);
+        for (int i = 0; i < sortedMeshes.Count; i++)
+        {
+            var key = sortedMeshes[i];
+            var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
+            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+            {
+                string norm = NormalizeBundleDiskPath(diskPath);
+                if (!workByPath.TryGetValue(norm, out var work))
                 {
-                    noDiskKeys.Add(key);
+                    work = new CombinedBundleWork { DiskPath = diskPath, NormalizedPath = norm };
+                    workByPath[norm] = work;
+                }
+                work.MeshKeys.Add(key);
+                if (meshColliderKeys.Contains(key))
+                {
+                    work.HasColliderMesh = true;
+                }
+            }
+            else
+            {
+                noDiskMeshKeys.Add(key);
+            }
+        }
+
+        var bundleWorkList = new List<CombinedBundleWork>(workByPath.Values);
+        bundleWorkList.Sort((a, b) => pathComparer.Compare(a.NormalizedPath, b.NormalizedPath));
+
+        if (bundleWorkList.Count > 0)
+        {
+            var results = new CombinedBundleWaveResult[bundleWorkList.Count];
+            int completedBundles = 0;
+
+            void ProcessCombinedBundle(int index)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var work = bundleWorkList[index];
+                var slot = new CombinedBundleWaveResult();
+                results[index] = slot;
+
+                bool canReuseSceneScope = preopenedSceneScope != null
+                    && preopenedSceneNormalizedPath != null
+                    && AreSameBundleDiskPath(work.NormalizedPath, preopenedSceneNormalizedPath)
+                    && !work.HasColliderMesh;
+
+                Scene3DEphemeralBundleScope? scope = canReuseSceneScope
+                    ? preopenedSceneScope
+                    : Scene3DEphemeralBundleReader.Open(
+                        work.DiskPath,
+                        projectRoot: mainAssetsManager.ProjectRoot,
+                        specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
+                        externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
+                        serializedFilesOnly: !work.HasColliderMesh,
+                        lazyBlockDecompression: true,
+                        lazyFallbackWhenPartialSkipped: true);
+
+                List<AssetRefKey>? needsVertexBoundsFallback = null;
+                if (scope != null)
+                {
+                    var reusableMeshReaders = work.MeshKeys.Count > 0
+                        ? new Dictionary<SerializedFile, FileReader>(ReferenceEqualityComparer.Instance)
+                        : null;
+                    try
+                    {
+                        // 1) Materials + same-bundle variant parents (depth <= 8) + same-bundle shaders
+                        if (work.MaterialKeys.Count > 0)
+                        {
+                            slot.Materials = new List<(AssetRefKey, RawMaterialData)>(work.MaterialKeys.Count);
+                            var localAttemptedMats = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+                            var localReadShaders = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+                            var matQueue = new Queue<(AssetRefKey Key, int Depth)>(work.MaterialKeys.Count);
+                            for (int i = 0; i < work.MaterialKeys.Count; i++)
+                            {
+                                var mk = work.MaterialKeys[i];
+                                if (localAttemptedMats.Add(mk))
+                                {
+                                    matQueue.Enqueue((mk, 0));
+                                }
+                            }
+
+                            while (matQueue.Count > 0)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                var (key, depth) = matQueue.Dequeue();
+                                var mat = scope.MaterializeObject<Material>(key.FileName, key.PathId, cacheInSerializedFile: false);
+                                if (mat == null) continue;
+
+                                var raw = ExtractRawMaterialData(mat, mainAssetsManager, SafeShouldPreserveAlpha);
+                                slot.Materials.Add((key, raw));
+
+                                if (raw.ParentRef.IsValid && depth < 7)
+                                {
+                                    if (IsRefInOpenScope(scope, work.NormalizedPath, raw.ParentRef, ClassIDType.Material))
+                                    {
+                                        if (localAttemptedMats.Add(raw.ParentRef))
+                                        {
+                                            matQueue.Enqueue((raw.ParentRef, depth + 1));
+                                        }
+                                    }
+                                    else
+                                    {
+                                        slot.ExternalParentRefs ??= new List<AssetRefKey>(4);
+                                        slot.ExternalParentRefs.Add(raw.ParentRef);
+                                    }
+                                }
+
+                                if (raw.ShaderRef.IsValid)
+                                {
+                                    if (IsRefInOpenScope(scope, work.NormalizedPath, raw.ShaderRef, ClassIDType.Shader))
+                                    {
+                                        if (localReadShaders.Add(raw.ShaderRef))
+                                        {
+                                            var shader = scope.MaterializeObject<Shader>(raw.ShaderRef.FileName, raw.ShaderRef.PathId, cacheInSerializedFile: false);
+                                            if (shader != null)
+                                            {
+                                                slot.Shaders ??= new List<(AssetRefKey, RawShaderData)>(4);
+                                                slot.Shaders.Add((raw.ShaderRef, ExtractRawShaderData(shader)));
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        slot.ExternalShaderRefs ??= new List<AssetRefKey>(4);
+                                        slot.ExternalShaderRefs.Add(raw.ShaderRef);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2) Mesh metadata via header-only TryReadFastMeshHeaderBounds (full Mesh ONLY for colliders / missing AABB)
+                        if (work.MeshKeys.Count > 0)
+                        {
+                            slot.MeshMetas = new List<(AssetRefKey, MeshMetaRecord)>(work.MeshKeys.Count);
+                            for (int i = 0; i < work.MeshKeys.Count; i++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                var key = work.MeshKeys[i];
+                                bool isCollider = meshColliderKeys.Contains(key);
+
+                                if (!isCollider)
+                                {
+                                    var targetSf = FindMeshSerializedFileInScope(scope, key);
+                                    if (targetSf != null)
+                                    {
+                                        FileReader? reusableReader = null;
+                                        if (targetSf.reader != null && reusableMeshReaders != null
+                                            && !reusableMeshReaders.TryGetValue(targetSf, out reusableReader))
+                                        {
+                                            reusableReader = targetSf.reader.Clone();
+                                            reusableMeshReaders[targetSf] = reusableReader;
+                                        }
+
+                                        if (Scene3DShaderAssetSession.TryReadFastMeshHeaderBounds(
+                                                targetSf,
+                                                key.PathId,
+                                                out var fastBounds,
+                                                reusableReader,
+                                                allowFullMeshFallback: false)
+                                            && fastBounds != null)
+                                        {
+                                            slot.MeshMetas.Add((key, ToMeshMetaRecord(fastBounds)));
+                                            continue;
+                                        }
+
+                                        if (work.HasColliderMesh)
+                                        {
+                                            var fullMesh = scope.MaterializeObject<Mesh>(key.FileName, key.PathId, cacheInSerializedFile: false);
+                                            if (fullMesh != null)
+                                            {
+                                                var meta = ExtractMeshMetaFromHeader(fullMesh, allowVertexFallback: true);
+                                                if (meta != null)
+                                                {
+                                                    slot.MeshMetas.Add((key, meta));
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            needsVertexBoundsFallback ??= new List<AssetRefKey>(4);
+                                            needsVertexBoundsFallback.Add(key);
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                // Collider mesh requires full vertex/index geometry (bundle opened with serializedFilesOnly: false, lazyBlockDecompression: true)
+                                var colliderMesh = scope.MaterializeObject<Mesh>(key.FileName, key.PathId, cacheInSerializedFile: false);
+                                if (colliderMesh == null) continue;
+
+                                var colMeta = ExtractMeshMetaFromHeader(colliderMesh, allowVertexFallback: true);
+                                if (colMeta != null)
+                                {
+                                    slot.MeshMetas.Add((key, colMeta));
+                                }
+
+                                var colGeom = ColliderMeshConverter.BuildMeshColliderMesh($"{colliderMesh.m_Name}_Collider_Mesh", colliderMesh, isTrigger: false);
+                                if (colGeom != null && colGeom.Positions.Length > 0 && colGeom.TriangleIndices.Length >= 3)
+                                {
+                                    slot.ColliderGeoms ??= new List<(AssetRefKey, ColliderMeshGeometry)>(4);
+                                    slot.ColliderGeoms.Add((key, colGeom));
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (reusableMeshReaders != null)
+                        {
+                            foreach (var r in reusableMeshReaders.Values)
+                            {
+                                try { r.Dispose(); } catch { }
+                            }
+                        }
+                        if (!canReuseSceneScope)
+                        {
+                            scope.Dispose();
+                        }
+                    }
+                }
+
+                // Rare fallback: only if a non-collider mesh had missing/empty SubMesh localAABBs, read its vertex blocks lazily.
+                if (needsVertexBoundsFallback is { Count: > 0 })
+                {
+                    using var lazyScope = Scene3DEphemeralBundleReader.Open(
+                        work.DiskPath,
+                        projectRoot: mainAssetsManager.ProjectRoot,
+                        specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
+                        externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
+                        serializedFilesOnly: false,
+                        lazyBlockDecompression: true);
+                    if (lazyScope != null)
+                    {
+                        slot.MeshMetas ??= new List<(AssetRefKey, MeshMetaRecord)>(needsVertexBoundsFallback.Count);
+                        for (int i = 0; i < needsVertexBoundsFallback.Count; i++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var key = needsVertexBoundsFallback[i];
+                            var mesh = lazyScope.MaterializeObject<Mesh>(key.FileName, key.PathId, cacheInSerializedFile: false);
+                            if (mesh == null) continue;
+                            var meta = ExtractMeshMetaFromHeader(mesh, allowVertexFallback: true);
+                            if (meta != null)
+                            {
+                                slot.MeshMetas.Add((key, meta));
+                            }
+                        }
+                    }
+                }
+
+                int done = Interlocked.Increment(ref completedBundles);
+                if (progressCallback != null && ((done & 7) == 0 || done == bundleWorkList.Count))
+                {
+                    lock (callbackLock)
+                    {
+                        progressCallback(
+                            26 + (int)(54.0 * done / bundleWorkList.Count),
+                            100,
+                            $"Reading material & mesh headers ({done}/{bundleWorkList.Count} bundles)...");
+                    }
                 }
             }
 
-            int bundleIdx = 0;
-            foreach (var group in byDiskPath)
+            if (bundleWorkList.Count == 1)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                bundleIdx++;
-                if (depth == 0 && (bundleIdx & 7) == 0 && byDiskPath.Count > 0)
-                {
-                    progressCallback?.Invoke(26 + (int)(18.0 * bundleIdx / byDiskPath.Count), 100,
-                        $"Reading material bundles ({bundleIdx}/{byDiskPath.Count})...");
-                }
+                ProcessCombinedBundle(0);
+            }
+            else
+            {
+                Parallel.For(
+                    0,
+                    bundleWorkList.Count,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = Math.Min(maxParallelism, bundleWorkList.Count),
+                        CancellationToken = cancellationToken
+                    },
+                    ProcessCombinedBundle);
+            }
 
-                using var scope = Scene3DEphemeralBundleReader.Open(
-                    group.Key,
-                    projectRoot: mainAssetsManager.ProjectRoot,
-                    specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
-                    externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
-                    serializedFilesOnly: true,
-                    lazyBlockDecompression: false);
-                if (scope == null)
+            // Deterministic merge in sorted bundle order (0..N-1)
+            for (int i = 0; i < results.Length; i++)
+            {
+                var slot = results[i];
+                if (slot == null) continue;
+                if (slot.Materials != null)
                 {
+                    for (int j = 0; j < slot.Materials.Count; j++)
+                    {
+                        var (k, raw) = slot.Materials[j];
+                        rawMaterials[k] = raw;
+                        attemptedMaterials.Add(k);
+                    }
+                }
+                if (slot.Shaders != null)
+                {
+                    for (int j = 0; j < slot.Shaders.Count; j++)
+                    {
+                        var (k, raw) = slot.Shaders[j];
+                        rawShaders.TryAdd(k, raw);
+                    }
+                }
+                if (slot.ExternalParentRefs != null)
+                {
+                    for (int j = 0; j < slot.ExternalParentRefs.Count; j++)
+                    {
+                        nextMaterialFrontier.Add(slot.ExternalParentRefs[j]);
+                    }
+                }
+                if (slot.ExternalShaderRefs != null)
+                {
+                    for (int j = 0; j < slot.ExternalShaderRefs.Count; j++)
+                    {
+                        pendingShaderKeys.Add(slot.ExternalShaderRefs[j]);
+                    }
+                }
+                if (slot.MeshMetas != null)
+                {
+                    for (int j = 0; j < slot.MeshMetas.Count; j++)
+                    {
+                        var (k, meta) = slot.MeshMetas[j];
+                        meshMetaByKey[k] = meta;
+                    }
+                }
+                if (slot.ColliderGeoms != null)
+                {
+                    for (int j = 0; j < slot.ColliderGeoms.Count; j++)
+                    {
+                        var (k, geom) = slot.ColliderGeoms[j];
+                        meshColliderGeomByKey[k] = geom;
+                    }
+                }
+            }
+        }
+
+        // In-memory fallback for non-disk materials from the initial pass
+        for (int i = 0; i < noDiskMatKeys.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = noDiskMatKeys[i];
+            var mat = TryReadInMemoryObject<Material>(mainAssetsManager, key, ClassIDType.Material);
+            if (mat != null)
+            {
+                var raw = ExtractRawMaterialData(mat, mainAssetsManager, shouldPreserveMaterialTextureAlpha);
+                rawMaterials[key] = raw;
+                if (raw.ParentRef.IsValid)
+                {
+                    nextMaterialFrontier.Add(raw.ParentRef);
+                }
+                if (raw.ShaderRef.IsValid)
+                {
+                    pendingShaderKeys.Add(raw.ShaderRef);
+                }
+            }
+        }
+
+        // In-memory fallback for non-disk meshes
+        for (int i = 0; i < noDiskMeshKeys.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = noDiskMeshKeys[i];
+            if (mainAssetsManager.TryFindSerializedFile(key.FileName, key.OriginalPath, out var sf) && sf != null)
+            {
+                bool isCollider = meshColliderKeys.Contains(key);
+                if (!isCollider
+                    && Scene3DShaderAssetSession.TryReadFastMeshHeaderBounds(sf, key.PathId, out var fastBounds, reusableReader: null, allowFullMeshFallback: true)
+                    && fastBounds != null)
+                {
+                    meshMetaByKey[key] = ToMeshMetaRecord(fastBounds);
                     continue;
                 }
 
-                var keys = group.Value;
-                for (int i = 0; i < keys.Count; i++)
+                var mesh = TryReadInMemoryObject<Mesh>(mainAssetsManager, key, ClassIDType.Mesh);
+                if (mesh != null)
                 {
-                    var key = keys[i];
-                    var mat = scope.MaterializeObject<Material>(key.FileName, key.PathId, cacheInSerializedFile: false);
-                    if (mat == null) continue;
-
-                    var raw = ExtractRawMaterialData(mat, mainAssetsManager, shouldPreserveMaterialTextureAlpha);
-                    rawMaterials[key] = raw;
-                    if (raw.ParentRef.IsValid && !attempted.Contains(raw.ParentRef))
+                    var meta = ExtractMeshMetaFromHeader(mesh, allowVertexFallback: true);
+                    if (meta != null) meshMetaByKey[key] = meta;
+                    if (isCollider)
                     {
-                        nextFrontier.Add(raw.ParentRef);
+                        var colGeom = ColliderMeshConverter.BuildMeshColliderMesh($"{mesh.m_Name}_Collider_Mesh", mesh, isTrigger: false);
+                        if (colGeom != null && colGeom.Positions.Length > 0 && colGeom.TriangleIndices.Length >= 3)
+                        {
+                            meshColliderGeomByKey[key] = colGeom;
+                        }
                     }
                 }
             }
+        }
 
-            // Fallback for already-in-memory files with no disk path
-            for (int i = 0; i < noDiskKeys.Count; i++)
+        // Wave A (cross-bundle continuations): resolve remaining Material Variant parent chains (depths 1..7) in parallel
+        for (int depth = 1; depth < 8 && nextMaterialFrontier.Count > 0; depth++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var frontierList = new List<AssetRefKey>(nextMaterialFrontier.Count);
+            foreach (var key in nextMaterialFrontier)
             {
-                var key = noDiskKeys[i];
-                if (mainAssetsManager.TryFindSerializedFile(key.FileName, key.OriginalPath, out var sf) && sf != null)
+                if (!attemptedMaterials.Contains(key) && !rawMaterials.ContainsKey(key))
                 {
-                    Material? mat = null;
-                    if (sf.TryGetObject(key.PathId, out var existing) && existing is Material existingMat)
-                    {
-                        mat = existingMat;
-                    }
-                    else if (sf.reader != null
-                        && sf.ObjectInfoDic != null
-                        && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info)
-                        && (ClassIDType)info.classID == ClassIDType.Material)
-                    {
-                        using var localReader = sf.reader.Clone();
-                        mat = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Material;
-                    }
+                    frontierList.Add(key);
+                }
+            }
+            nextMaterialFrontier.Clear();
+            if (frontierList.Count == 0) break;
 
-                    if (mat != null)
+            frontierList.Sort(CompareAssetRefKeyDeterministic);
+            var matsByPath = new Dictionary<string, (string DiskPath, List<AssetRefKey> Keys)>(pathComparer);
+            var waveNoDiskMats = new List<AssetRefKey>();
+
+            for (int i = 0; i < frontierList.Count; i++)
+            {
+                var key = frontierList[i];
+                if (!attemptedMaterials.Add(key)) continue;
+                var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
+                if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                {
+                    string norm = NormalizeBundleDiskPath(diskPath);
+                    if (!matsByPath.TryGetValue(norm, out var entry))
                     {
-                        var raw = ExtractRawMaterialData(mat, mainAssetsManager, shouldPreserveMaterialTextureAlpha);
-                        rawMaterials[key] = raw;
-                        if (raw.ParentRef.IsValid && !attempted.Contains(raw.ParentRef))
+                        entry = (diskPath, new List<AssetRefKey>(4));
+                        matsByPath[norm] = entry;
+                    }
+                    entry.Keys.Add(key);
+                }
+                else
+                {
+                    waveNoDiskMats.Add(key);
+                }
+            }
+
+            if (matsByPath.Count > 0)
+            {
+                var orderedGroups = new List<(string NormPath, string DiskPath, List<AssetRefKey> Keys)>(matsByPath.Count);
+                foreach (var kvp in matsByPath)
+                {
+                    orderedGroups.Add((kvp.Key, kvp.Value.DiskPath, kvp.Value.Keys));
+                }
+                orderedGroups.Sort((a, b) => pathComparer.Compare(a.NormPath, b.NormPath));
+
+                var waveResults = new CombinedBundleWaveResult[orderedGroups.Count];
+                int currentDepth = depth;
+
+                void ProcessVariantGroup(int idx)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var (normPath, diskPath, keys) = orderedGroups[idx];
+                    var slot = new CombinedBundleWaveResult
+                    {
+                        Materials = new List<(AssetRefKey, RawMaterialData)>(keys.Count)
+                    };
+                    waveResults[idx] = slot;
+
+                    bool reuseScene = preopenedSceneScope != null
+                        && preopenedSceneNormalizedPath != null
+                        && AreSameBundleDiskPath(normPath, preopenedSceneNormalizedPath);
+                    var scope = reuseScene
+                        ? preopenedSceneScope
+                        : Scene3DEphemeralBundleReader.Open(
+                            diskPath,
+                            projectRoot: mainAssetsManager.ProjectRoot,
+                            specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
+                            externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
+                            serializedFilesOnly: true,
+                            lazyBlockDecompression: true,
+                            lazyFallbackWhenPartialSkipped: true);
+                    if (scope == null) return;
+
+                    try
+                    {
+                        var localAttempted = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+                        var localShaders = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+                        var queue = new Queue<(AssetRefKey Key, int Depth)>(keys.Count);
+                        for (int i = 0; i < keys.Count; i++)
                         {
-                            nextFrontier.Add(raw.ParentRef);
+                            if (localAttempted.Add(keys[i]))
+                            {
+                                queue.Enqueue((keys[i], currentDepth));
+                            }
+                        }
+
+                        while (queue.Count > 0)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var (key, d) = queue.Dequeue();
+                            var mat = scope.MaterializeObject<Material>(key.FileName, key.PathId, cacheInSerializedFile: false);
+                            if (mat == null) continue;
+
+                            var raw = ExtractRawMaterialData(mat, mainAssetsManager, SafeShouldPreserveAlpha);
+                            slot.Materials.Add((key, raw));
+
+                            if (raw.ParentRef.IsValid && d < 7)
+                            {
+                                if (IsRefInOpenScope(scope, normPath, raw.ParentRef, ClassIDType.Material))
+                                {
+                                    if (localAttempted.Add(raw.ParentRef))
+                                    {
+                                        queue.Enqueue((raw.ParentRef, d + 1));
+                                    }
+                                }
+                                else
+                                {
+                                    slot.ExternalParentRefs ??= new List<AssetRefKey>(2);
+                                    slot.ExternalParentRefs.Add(raw.ParentRef);
+                                }
+                            }
+
+                            if (raw.ShaderRef.IsValid)
+                            {
+                                if (IsRefInOpenScope(scope, normPath, raw.ShaderRef, ClassIDType.Shader))
+                                {
+                                    if (localShaders.Add(raw.ShaderRef))
+                                    {
+                                        var sh = scope.MaterializeObject<Shader>(raw.ShaderRef.FileName, raw.ShaderRef.PathId, cacheInSerializedFile: false);
+                                        if (sh != null)
+                                        {
+                                            slot.Shaders ??= new List<(AssetRefKey, RawShaderData)>(2);
+                                            slot.Shaders.Add((raw.ShaderRef, ExtractRawShaderData(sh)));
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    slot.ExternalShaderRefs ??= new List<AssetRefKey>(2);
+                                    slot.ExternalShaderRefs.Add(raw.ShaderRef);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (!reuseScene)
+                        {
+                            scope.Dispose();
+                        }
+                    }
+                }
+
+                if (orderedGroups.Count == 1)
+                {
+                    ProcessVariantGroup(0);
+                }
+                else
+                {
+                    Parallel.For(
+                        0,
+                        orderedGroups.Count,
+                        new ParallelOptions
+                        {
+                            MaxDegreeOfParallelism = Math.Min(maxParallelism, orderedGroups.Count),
+                            CancellationToken = cancellationToken
+                        },
+                        ProcessVariantGroup);
+                }
+
+                for (int i = 0; i < waveResults.Length; i++)
+                {
+                    var slot = waveResults[i];
+                    if (slot == null) continue;
+                    if (slot.Materials != null)
+                    {
+                        for (int j = 0; j < slot.Materials.Count; j++)
+                        {
+                            var (k, raw) = slot.Materials[j];
+                            rawMaterials[k] = raw;
+                            attemptedMaterials.Add(k);
+                        }
+                    }
+                    if (slot.Shaders != null)
+                    {
+                        for (int j = 0; j < slot.Shaders.Count; j++)
+                        {
+                            rawShaders.TryAdd(slot.Shaders[j].Key, slot.Shaders[j].Raw);
+                        }
+                    }
+                    if (slot.ExternalParentRefs != null)
+                    {
+                        for (int j = 0; j < slot.ExternalParentRefs.Count; j++)
+                        {
+                            nextMaterialFrontier.Add(slot.ExternalParentRefs[j]);
+                        }
+                    }
+                    if (slot.ExternalShaderRefs != null)
+                    {
+                        for (int j = 0; j < slot.ExternalShaderRefs.Count; j++)
+                        {
+                            pendingShaderKeys.Add(slot.ExternalShaderRefs[j]);
                         }
                     }
                 }
             }
 
-            frontier = nextFrontier;
+            for (int i = 0; i < waveNoDiskMats.Count; i++)
+            {
+                var key = waveNoDiskMats[i];
+                var mat = TryReadInMemoryObject<Material>(mainAssetsManager, key, ClassIDType.Material);
+                if (mat != null)
+                {
+                    var raw = ExtractRawMaterialData(mat, mainAssetsManager, shouldPreserveMaterialTextureAlpha);
+                    rawMaterials[key] = raw;
+                    if (raw.ParentRef.IsValid) nextMaterialFrontier.Add(raw.ParentRef);
+                    if (raw.ShaderRef.IsValid) pendingShaderKeys.Add(raw.ShaderRef);
+                }
+            }
         }
 
-        // Wave B: read unique referenced Shaders (1 bundle at a time, serializedFilesOnly: true) for RenderType/Queue/blend tags
-        var shaderKeys = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+        // Final shader pass: read any remaining external Shaders not already read in the initial or variant passes (parallel, lazy)
         foreach (var raw in rawMaterials.Values)
         {
-            if (raw.ShaderRef.IsValid)
+            if (raw.ShaderRef.IsValid && !rawShaders.ContainsKey(raw.ShaderRef))
             {
-                shaderKeys.Add(raw.ShaderRef);
+                pendingShaderKeys.Add(raw.ShaderRef);
             }
         }
 
-        var rawShaders = new Dictionary<AssetRefKey, RawShaderData>(shaderKeys.Count, AssetRefKeyComparer.Instance);
-        if (shaderKeys.Count > 0)
+        if (pendingShaderKeys.Count > 0)
         {
-            var shadersByDisk = new Dictionary<string, List<AssetRefKey>>(StringComparer.OrdinalIgnoreCase);
-            var noDiskShaderKeys = new List<AssetRefKey>();
-            foreach (var sk in shaderKeys)
+            var remainingShaders = new List<AssetRefKey>(pendingShaderKeys.Count);
+            foreach (var sk in pendingShaderKeys)
             {
-                var diskPath = sk.OriginalPath ?? resolveDiskPathByFileName(sk.FileName);
-                if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
+                if (!rawShaders.ContainsKey(sk))
                 {
-                    if (!shadersByDisk.TryGetValue(diskPath, out var list))
-                    {
-                        list = new List<AssetRefKey>(4);
-                        shadersByDisk[diskPath] = list;
-                    }
-                    list.Add(sk);
-                }
-                else
-                {
-                    noDiskShaderKeys.Add(sk);
+                    remainingShaders.Add(sk);
                 }
             }
 
-            foreach (var group in shadersByDisk)
+            if (remainingShaders.Count > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                using var scope = Scene3DEphemeralBundleReader.Open(
-                    group.Key,
-                    projectRoot: mainAssetsManager.ProjectRoot,
-                    specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
-                    externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
-                    serializedFilesOnly: true,
-                    lazyBlockDecompression: false);
-                if (scope == null) continue;
+                remainingShaders.Sort(CompareAssetRefKeyDeterministic);
+                var shadersByPath = new Dictionary<string, (string DiskPath, List<AssetRefKey> Keys)>(pathComparer);
+                var noDiskShaderKeys = new List<AssetRefKey>();
 
-                for (int i = 0; i < group.Value.Count; i++)
+                for (int i = 0; i < remainingShaders.Count; i++)
                 {
-                    var sk = group.Value[i];
-                    var shader = scope.MaterializeObject<Shader>(sk.FileName, sk.PathId, cacheInSerializedFile: false);
-                    if (shader != null)
+                    var sk = remainingShaders[i];
+                    var diskPath = sk.OriginalPath ?? resolveDiskPathByFileName(sk.FileName);
+                    if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
                     {
-                        rawShaders[sk] = ExtractRawShaderData(shader);
+                        string norm = NormalizeBundleDiskPath(diskPath);
+                        if (!shadersByPath.TryGetValue(norm, out var entry))
+                        {
+                            entry = (diskPath, new List<AssetRefKey>(4));
+                            shadersByPath[norm] = entry;
+                        }
+                        entry.Keys.Add(sk);
+                    }
+                    else
+                    {
+                        noDiskShaderKeys.Add(sk);
                     }
                 }
-            }
 
-            // Fallback for already-in-memory files with no disk path
-            for (int i = 0; i < noDiskShaderKeys.Count; i++)
-            {
-                var sk = noDiskShaderKeys[i];
-                if (mainAssetsManager.TryFindSerializedFile(sk.FileName, sk.OriginalPath, out var sf) && sf != null)
+                if (shadersByPath.Count > 0)
                 {
-                    Shader? shader = null;
-                    if (sf.TryGetObject(sk.PathId, out var existing) && existing is Shader existingShader)
+                    var orderedShaderGroups = new List<(string NormPath, string DiskPath, List<AssetRefKey> Keys)>(shadersByPath.Count);
+                    foreach (var kvp in shadersByPath)
                     {
-                        shader = existingShader;
+                        orderedShaderGroups.Add((kvp.Key, kvp.Value.DiskPath, kvp.Value.Keys));
                     }
-                    else if (sf.reader != null
-                        && sf.ObjectInfoDic != null
-                        && sf.ObjectInfoDic.TryGetValue(sk.PathId, out var info)
-                        && (ClassIDType)info.classID == ClassIDType.Shader)
+                    orderedShaderGroups.Sort((a, b) => pathComparer.Compare(a.NormPath, b.NormPath));
+
+                    var shaderResults = new List<(AssetRefKey Key, RawShaderData Raw)>?[orderedShaderGroups.Count];
+
+                    void ProcessShaderGroup(int idx)
                     {
-                        using var localReader = sf.reader.Clone();
-                        shader = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Shader;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var (normPath, diskPath, keys) = orderedShaderGroups[idx];
+                        bool reuseScene = preopenedSceneScope != null
+                            && preopenedSceneNormalizedPath != null
+                            && AreSameBundleDiskPath(normPath, preopenedSceneNormalizedPath);
+                        var scope = reuseScene
+                            ? preopenedSceneScope
+                            : Scene3DEphemeralBundleReader.Open(
+                                diskPath,
+                                projectRoot: mainAssetsManager.ProjectRoot,
+                                specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
+                                externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
+                                serializedFilesOnly: true,
+                                lazyBlockDecompression: true,
+                                lazyFallbackWhenPartialSkipped: true);
+                        if (scope == null) return;
+
+                        try
+                        {
+                            var localList = new List<(AssetRefKey, RawShaderData)>(keys.Count);
+                            for (int i = 0; i < keys.Count; i++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                var sk = keys[i];
+                                var shader = scope.MaterializeObject<Shader>(sk.FileName, sk.PathId, cacheInSerializedFile: false);
+                                if (shader != null)
+                                {
+                                    localList.Add((sk, ExtractRawShaderData(shader)));
+                                }
+                            }
+                            shaderResults[idx] = localList;
+                        }
+                        finally
+                        {
+                            if (!reuseScene)
+                            {
+                                scope.Dispose();
+                            }
+                        }
                     }
 
+                    if (orderedShaderGroups.Count == 1)
+                    {
+                        ProcessShaderGroup(0);
+                    }
+                    else
+                    {
+                        Parallel.For(
+                            0,
+                            orderedShaderGroups.Count,
+                            new ParallelOptions
+                            {
+                                MaxDegreeOfParallelism = Math.Min(maxParallelism, orderedShaderGroups.Count),
+                                CancellationToken = cancellationToken
+                            },
+                            ProcessShaderGroup);
+                    }
+
+                    for (int i = 0; i < shaderResults.Length; i++)
+                    {
+                        var list = shaderResults[i];
+                        if (list == null) continue;
+                        for (int j = 0; j < list.Count; j++)
+                        {
+                            rawShaders[list[j].Key] = list[j].Raw;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < noDiskShaderKeys.Count; i++)
+                {
+                    var sk = noDiskShaderKeys[i];
+                    var shader = TryReadInMemoryObject<Shader>(mainAssetsManager, sk, ClassIDType.Shader);
                     if (shader != null)
                     {
                         rawShaders[sk] = ExtractRawShaderData(shader);
@@ -1482,10 +2278,11 @@ public static class Scene3DStreamingSceneAssembler
             }
         }
 
-        // Resolve each root Material key in pure CPU memory using merged variant properties + SQLite fallback
-        foreach (var rootKey in rootMaterialKeys)
+        // Resolve each root Material key deterministically in pure CPU memory using merged variant properties + SQLite fallback
+        for (int i = 0; i < sortedRootMats.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var rootKey = sortedRootMats[i];
             if (rawMaterials.ContainsKey(rootKey))
             {
                 var surface = ResolveSurfaceFromRawMaterialChain(
@@ -1516,8 +2313,34 @@ public static class Scene3DStreamingSceneAssembler
                 resolvedSurfaces[rootKey] = fallbackSurface;
             }
         }
+    }
 
-        return resolvedSurfaces;
+    private static T? TryReadInMemoryObject<T>(
+        AssetsManager mainAssetsManager,
+        AssetRefKey key,
+        ClassIDType expectedClassId)
+        where T : AssetStudio.Object
+    {
+        if (!mainAssetsManager.TryFindSerializedFile(key.FileName, key.OriginalPath, out var sf) || sf == null)
+        {
+            return null;
+        }
+
+        if (sf.TryGetObject(key.PathId, out var existing) && existing is T existingTyped)
+        {
+            return existingTyped;
+        }
+
+        if (sf.reader != null
+            && sf.ObjectInfoDic != null
+            && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info)
+            && (ClassIDType)info.classID == expectedClassId)
+        {
+            using var localReader = sf.reader.Clone();
+            return AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as T;
+        }
+
+        return null;
     }
 
     private static RawMaterialData ExtractRawMaterialData(
@@ -2311,173 +3134,12 @@ public static class Scene3DStreamingSceneAssembler
             MaterialPathId: materialPathId);
     }
 
-    private static void ResolveMeshMetadataAndCollidersEphemerally(
-        AssetsManager mainAssetsManager,
-        HashSet<AssetRefKey> meshKeys,
-        HashSet<AssetRefKey> meshColliderKeys,
-        Func<string, string?> resolveDiskPathByFileName,
-        out Dictionary<AssetRefKey, MeshMetaRecord> meshMetaByKey,
-        out Dictionary<AssetRefKey, ColliderMeshGeometry> meshColliderGeomByKey,
-        CancellationToken cancellationToken,
-        Action<int, int, string>? progressCallback)
-    {
-        meshMetaByKey = new Dictionary<AssetRefKey, MeshMetaRecord>(meshKeys.Count, AssetRefKeyComparer.Instance);
-        meshColliderGeomByKey = new Dictionary<AssetRefKey, ColliderMeshGeometry>(meshColliderKeys.Count, AssetRefKeyComparer.Instance);
-        if (meshKeys.Count == 0) return;
-
-        var byDiskPath = new Dictionary<string, List<AssetRefKey>>(StringComparer.OrdinalIgnoreCase);
-        var noDiskKeys = new List<AssetRefKey>();
-
-        foreach (var key in meshKeys)
-        {
-            var diskPath = key.OriginalPath ?? resolveDiskPathByFileName(key.FileName);
-            if (!string.IsNullOrWhiteSpace(diskPath) && File.Exists(diskPath))
-            {
-                if (!byDiskPath.TryGetValue(diskPath, out var list))
-                {
-                    list = new List<AssetRefKey>(8);
-                    byDiskPath[diskPath] = list;
-                }
-                list.Add(key);
-            }
-            else
-            {
-                noDiskKeys.Add(key);
-            }
-        }
-
-        int bundleIdx = 0;
-        foreach (var group in byDiskPath)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            bundleIdx++;
-            if ((bundleIdx & 7) == 0 && byDiskPath.Count > 0)
-            {
-                progressCallback?.Invoke(56 + (int)(28.0 * bundleIdx / byDiskPath.Count), 100,
-                    $"Reading mesh headers ({bundleIdx}/{byDiskPath.Count} bundles)...");
-            }
-
-            var keys = group.Value;
-            bool bundleHasCollider = false;
-            for (int i = 0; i < keys.Count; i++)
-            {
-                if (meshColliderKeys.Contains(keys[i]))
-                {
-                    bundleHasCollider = true;
-                    break;
-                }
-            }
-
-            // When no MeshCollider is in this bundle, read ONLY serialized headers (ZERO .resS decompression!)
-            List<AssetRefKey>? needsVertexBoundsFallback = null;
-            using (var scope = Scene3DEphemeralBundleReader.Open(
-                group.Key,
-                projectRoot: mainAssetsManager.ProjectRoot,
-                specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
-                externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
-                serializedFilesOnly: !bundleHasCollider,
-                lazyBlockDecompression: bundleHasCollider))
-            {
-                if (scope == null) continue;
-
-                for (int i = 0; i < keys.Count; i++)
-                {
-                    var key = keys[i];
-                    var mesh = scope.MaterializeObject<Mesh>(key.FileName, key.PathId, cacheInSerializedFile: false);
-                    if (mesh == null) continue;
-
-                    bool isCollider = meshColliderKeys.Contains(key);
-                    var meta = ExtractMeshMetaFromHeader(mesh, allowVertexFallback: bundleHasCollider);
-                    if (meta != null)
-                    {
-                        meshMetaByKey[key] = meta;
-                    }
-                    else if (!bundleHasCollider)
-                    {
-                        needsVertexBoundsFallback ??= new List<AssetRefKey>(4);
-                        needsVertexBoundsFallback.Add(key);
-                    }
-
-                    if (isCollider)
-                    {
-                        var colGeom = ColliderMeshConverter.BuildMeshColliderMesh($"{mesh.m_Name}_Collider_Mesh", mesh, isTrigger: false);
-                        if (colGeom != null && colGeom.Positions.Length > 0 && colGeom.TriangleIndices.Length >= 3)
-                        {
-                            meshColliderGeomByKey[key] = colGeom;
-                        }
-                    }
-                }
-            }
-
-            // Rare fallback: only if a mesh had missing/empty SubMesh localAABBs, read ONLY its vertex blocks lazily.
-            if (needsVertexBoundsFallback != null && needsVertexBoundsFallback.Count > 0)
-            {
-                using var lazyScope = Scene3DEphemeralBundleReader.Open(
-                    group.Key,
-                    projectRoot: mainAssetsManager.ProjectRoot,
-                    specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
-                    externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
-                    serializedFilesOnly: false,
-                    lazyBlockDecompression: true);
-                if (lazyScope != null)
-                {
-                    for (int i = 0; i < needsVertexBoundsFallback.Count; i++)
-                    {
-                        var key = needsVertexBoundsFallback[i];
-                        var mesh = lazyScope.MaterializeObject<Mesh>(key.FileName, key.PathId, cacheInSerializedFile: false);
-                        if (mesh == null) continue;
-                        var meta = ExtractMeshMetaFromHeader(mesh, allowVertexFallback: true);
-                        if (meta != null)
-                        {
-                            meshMetaByKey[key] = meta;
-                        }
-                    }
-                }
-            }
-        }
-
-        // In-memory fallback for non-disk files
-        for (int i = 0; i < noDiskKeys.Count; i++)
-        {
-            var key = noDiskKeys[i];
-            if (mainAssetsManager.TryFindSerializedFile(key.FileName, key.OriginalPath, out var sf) && sf != null)
-            {
-                Mesh? mesh = null;
-                if (sf.TryGetObject(key.PathId, out var existing) && existing is Mesh existingMesh)
-                {
-                    mesh = existingMesh;
-                }
-                else if (sf.reader != null
-                    && sf.ObjectInfoDic != null
-                    && sf.ObjectInfoDic.TryGetValue(key.PathId, out var info)
-                    && (ClassIDType)info.classID == ClassIDType.Mesh)
-                {
-                    using var localReader = sf.reader.Clone();
-                    mesh = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info)) as Mesh;
-                }
-
-                if (mesh != null)
-                {
-                    var meta = ExtractMeshMetaFromHeader(mesh, allowVertexFallback: true);
-                    if (meta != null) meshMetaByKey[key] = meta;
-                    if (meshColliderKeys.Contains(key))
-                    {
-                        var colGeom = ColliderMeshConverter.BuildMeshColliderMesh($"{mesh.m_Name}_Collider_Mesh", mesh, isTrigger: false);
-                        if (colGeom != null && colGeom.Positions.Length > 0 && colGeom.TriangleIndices.Length >= 3)
-                        {
-                            meshColliderGeomByKey[key] = colGeom;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     private static Dictionary<AssetRefKey, Sprite> ResolveSpritesEphemerally(
         AssetsManager mainAssetsManager,
         HashSet<AssetRefKey> spriteKeys,
         Func<string, string?> resolveDiskPathByFileName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Scene3DEphemeralBundleScope? preopenedSceneScope = null)
     {
         var resolved = new Dictionary<AssetRefKey, Sprite>(
             spriteKeys.Count,
@@ -2487,6 +3149,9 @@ public static class Scene3DStreamingSceneAssembler
             return resolved;
         }
 
+        string? preopenedNormPath = preopenedSceneScope != null && !string.IsNullOrWhiteSpace(preopenedSceneScope.DiskPath)
+            ? NormalizeBundleDiskPath(preopenedSceneScope.DiskPath)
+            : null;
         var byDiskPath = new Dictionary<string, List<AssetRefKey>>(StringComparer.OrdinalIgnoreCase);
         var noDiskKeys = new List<AssetRefKey>();
         foreach (var key in spriteKeys)
@@ -2510,28 +3175,44 @@ public static class Scene3DStreamingSceneAssembler
         foreach (var group in byDiskPath)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var scope = Scene3DEphemeralBundleReader.Open(
-                group.Key,
-                projectRoot: mainAssetsManager.ProjectRoot,
-                specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
-                externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
-                serializedFilesOnly: true,
-                lazyBlockDecompression: false);
+            bool reuseScene = preopenedSceneScope != null
+                && preopenedNormPath != null
+                && AreSameBundleDiskPath(NormalizeBundleDiskPath(group.Key), preopenedNormPath);
+            var scope = reuseScene
+                ? preopenedSceneScope
+                : Scene3DEphemeralBundleReader.Open(
+                    group.Key,
+                    projectRoot: mainAssetsManager.ProjectRoot,
+                    specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
+                    externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
+                    serializedFilesOnly: true,
+                    lazyBlockDecompression: true,
+                    lazyFallbackWhenPartialSkipped: true);
             if (scope == null)
             {
                 continue;
             }
 
-            foreach (var key in group.Value)
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var sprite = scope.MaterializeObject<Sprite>(
-                    key.FileName,
-                    key.PathId,
-                    cacheInSerializedFile: false);
-                if (sprite != null)
+                foreach (var key in group.Value)
                 {
-                    resolved[key] = sprite;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var sprite = scope.MaterializeObject<Sprite>(
+                        key.FileName,
+                        key.PathId,
+                        cacheInSerializedFile: false);
+                    if (sprite != null)
+                    {
+                        resolved[key] = sprite;
+                    }
+                }
+            }
+            finally
+            {
+                if (!reuseScene)
+                {
+                    scope.Dispose();
                 }
             }
         }
@@ -2666,6 +3347,7 @@ public static class Scene3DStreamingSceneAssembler
         List<PendingMeshColliderRecord> pendingMeshColliders,
         List<Scene3DLightInfo> collectedLights,
         List<Scene3DReflectionProbeInfo> collectedProbes,
+        IReadOnlyList<Scene3DLodGroupInfo>? lodGroups,
         Scene3DEnvironmentInfo? environment,
         List<Scene3DLightmapEntry> lightmaps,
         Dictionary<AssetRefKey, Scene3DResolvedSurface> resolvedSurfaces,
@@ -2846,6 +3528,8 @@ public static class Scene3DStreamingSceneAssembler
                     ReflectionProbeUsage = rec.ReflectionProbeUsage,
                     LightProbeUsage = rec.LightProbeUsage,
                     RenderingLayerMask = rec.RenderingLayerMask,
+                    LodGroupIndex = rec.LodGroupIndex,
+                    LodMask = rec.LodMask,
                     GameObjectPathId = rec.GameObjectPathId,
                     SourceFileName = rec.SourceFileName
                 });
@@ -3035,6 +3719,8 @@ public static class Scene3DStreamingSceneAssembler
                     LightProbeUsage = rec.LightProbeUsage,
                     RenderingLayerMask = rec.RenderingLayerMask,
                     IsVertexColorMaterial = surface.IsVertexColorMaterial,
+                    LodGroupIndex = rec.LodGroupIndex,
+                    LodMask = rec.LodMask,
                     GameObjectPathId = rec.GameObjectPathId,
                     SourceFileName = rec.SourceFileName
                 });
@@ -3051,6 +3737,7 @@ public static class Scene3DStreamingSceneAssembler
         if (terrains.Count > 0)
         {
             using var assets = new Scene3DShaderAssetSession(mainAssetsManager, resolveDiskPathByFileName);
+            using var terrainScope = assets.BeginTerrainDataCacheScope();
             var terrainGeometry = new Scene3DTerrainGeometry();
             foreach (var tile in terrains)
             {
@@ -3191,6 +3878,7 @@ public static class Scene3DStreamingSceneAssembler
             Environment = environment,
             Lightmaps = lightmaps,
             ReflectionProbes = collectedProbes,
+            LodGroups = lodGroups is { Count: > 0 } ? lodGroups : null,
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,

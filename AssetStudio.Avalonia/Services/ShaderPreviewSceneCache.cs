@@ -2,37 +2,208 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using K4os.Compression.LZ4;
 
 namespace AssetStudio.Avalonia.Services;
 
 /// <summary>
-/// Thread-safe, bounded LRU cache for parsed <see cref="ShaderPreviewReader"/> programs
-/// and decoded <see cref="ShaderPreviewTexture"/> payloads shared across Scene 3D materials.
+/// Thread-safe, byte-bounded LRU cache for parsed <see cref="ShaderPreviewReader"/> programs
+/// and LZ4-compressed <see cref="ShaderPreviewTexture"/> payloads shared across Scene 3D materials.
 /// </summary>
 internal sealed class ShaderPreviewSceneCache
 {
-    internal const int DefaultMaxReaderEntries = 256;
-    internal const int DefaultMaxTextureEntries = 512;
-    internal const long DefaultMaxTextureBytes = 256L * 1024 * 1024;
+    internal const int DefaultMaxReaderEntries = 128;
+    internal const long DefaultMaxReaderBytes = 64L * 1024 * 1024;
+    internal const int DefaultMaxTextureEntries = 1024;
+    internal const long DefaultMaxTextureBytes = 128L * 1024 * 1024;
+    internal const int MinLz4CompressionBytes = 256;
+    internal const int Lz4MaxCompressedRatioPercent = 92;
 
     internal static ShaderPreviewSceneCache Shared { get; } = new();
 
     internal readonly record struct ReaderCacheKey(string SerializedFileName, long PathID);
     internal readonly record struct TextureCacheKey(string SerializedFileName, long PathID, bool LinearColorSpace);
 
-    private readonly struct ReaderEntry(ReaderCacheKey key, ShaderPreviewReader reader)
+    private readonly struct ReaderEntry(ReaderCacheKey key, ShaderPreviewReader reader, long byteSize)
     {
         public ReaderCacheKey Key { get; } = key;
         public ShaderPreviewReader Reader { get; } = reader;
+        public long ByteSize { get; } = byteSize;
     }
 
-    private readonly struct TextureEntry(TextureCacheKey key, ShaderPreviewTexture texture, long byteSize)
+    private readonly struct TextureEntry
     {
-        public TextureCacheKey Key { get; } = key;
-        public ShaderPreviewTexture Texture { get; } = texture;
-        public long ByteSize { get; } = byteSize;
+        private TextureEntry(
+            TextureCacheKey key,
+            ShaderPreviewTexture? rawTexture,
+            byte[]? compressedPixels,
+            int rawPixelByteLength,
+            long storedByteSize,
+            int width,
+            int height,
+            int mipCount,
+            PreviewTextureFormat format,
+            int bytesPerBlock,
+            bool blockCompressed,
+            int filter,
+            int wrap,
+            int anisotropy,
+            float mipBias,
+            int arraySize,
+            bool comparison,
+            int volumeDepth,
+            ShaderPreviewTextureDimension dimension,
+            bool srgb,
+            int wrapV,
+            int wrapW,
+            string? assetCacheKey)
+        {
+            Key = key;
+            RawTexture = rawTexture;
+            CompressedPixels = compressedPixels;
+            RawPixelByteLength = rawPixelByteLength;
+            StoredByteSize = storedByteSize;
+            Width = width;
+            Height = height;
+            MipCount = mipCount;
+            Format = format;
+            BytesPerBlock = bytesPerBlock;
+            BlockCompressed = blockCompressed;
+            Filter = filter;
+            Wrap = wrap;
+            Anisotropy = anisotropy;
+            MipBias = mipBias;
+            ArraySize = arraySize;
+            Comparison = comparison;
+            VolumeDepth = volumeDepth;
+            Dimension = dimension;
+            Srgb = srgb;
+            WrapV = wrapV;
+            WrapW = wrapW;
+            AssetCacheKey = assetCacheKey;
+        }
+
+        public TextureCacheKey Key { get; }
+        public ShaderPreviewTexture? RawTexture { get; }
+        public byte[]? CompressedPixels { get; }
+        public int RawPixelByteLength { get; }
+        public long StoredByteSize { get; }
+        public bool IsCompressed => CompressedPixels != null;
+
+        public int Width { get; }
+        public int Height { get; }
+        public int MipCount { get; }
+        public PreviewTextureFormat Format { get; }
+        public int BytesPerBlock { get; }
+        public bool BlockCompressed { get; }
+        public int Filter { get; }
+        public int Wrap { get; }
+        public int Anisotropy { get; }
+        public float MipBias { get; }
+        public int ArraySize { get; }
+        public bool Comparison { get; }
+        public int VolumeDepth { get; }
+        public ShaderPreviewTextureDimension Dimension { get; }
+        public bool Srgb { get; }
+        public int WrapV { get; }
+        public int WrapW { get; }
+        public string? AssetCacheKey { get; }
+
+        public static TextureEntry CreateRaw(TextureCacheKey key, ShaderPreviewTexture texture, int rawLength) =>
+            new(
+                key,
+                rawTexture: texture,
+                compressedPixels: null,
+                rawPixelByteLength: rawLength,
+                storedByteSize: rawLength,
+                texture.Width,
+                texture.Height,
+                texture.MipCount,
+                texture.Format,
+                texture.BytesPerBlock,
+                texture.BlockCompressed,
+                texture.Filter,
+                texture.Wrap,
+                texture.Anisotropy,
+                texture.MipBias,
+                texture.ArraySize,
+                texture.Comparison,
+                texture.VolumeDepth,
+                texture.Dimension,
+                texture.Srgb,
+                texture.WrapV,
+                texture.WrapW,
+                texture.AssetCacheKey);
+
+        public static TextureEntry CreateCompressed(TextureCacheKey key, ShaderPreviewTexture texture, byte[] compressedPixels, int rawLength) =>
+            new(
+                key,
+                rawTexture: null,
+                compressedPixels: compressedPixels,
+                rawPixelByteLength: rawLength,
+                storedByteSize: compressedPixels.LongLength,
+                texture.Width,
+                texture.Height,
+                texture.MipCount,
+                texture.Format,
+                texture.BytesPerBlock,
+                texture.BlockCompressed,
+                texture.Filter,
+                texture.Wrap,
+                texture.Anisotropy,
+                texture.MipBias,
+                texture.ArraySize,
+                texture.Comparison,
+                texture.VolumeDepth,
+                texture.Dimension,
+                texture.Srgb,
+                texture.WrapV,
+                texture.WrapW,
+                texture.AssetCacheKey);
+
+        public ShaderPreviewTexture Materialize()
+        {
+            if (CompressedPixels == null)
+            {
+                return RawTexture!;
+            }
+
+            var pixels = RawPixelByteLength == 0 ? Array.Empty<byte>() : new byte[RawPixelByteLength];
+            if (RawPixelByteLength > 0)
+            {
+                int decoded = LZ4Codec.Decode(CompressedPixels, 0, CompressedPixels.Length, pixels, 0, pixels.Length);
+                if (decoded != pixels.Length)
+                {
+                    throw new InvalidDataException($"Cached LZ4 texture payload decoded {decoded} bytes, expected {pixels.Length}.");
+                }
+            }
+
+            return new ShaderPreviewTexture(
+                Width,
+                Height,
+                MipCount,
+                Format,
+                BytesPerBlock,
+                BlockCompressed,
+                pixels,
+                Filter,
+                Wrap,
+                Anisotropy,
+                MipBias,
+                ArraySize,
+                Comparison,
+                VolumeDepth,
+                Dimension,
+                Srgb,
+                WrapV,
+                WrapW)
+            {
+                AssetCacheKey = AssetCacheKey
+            };
+        }
     }
 
     private readonly object _readerLock = new();
@@ -40,6 +211,8 @@ internal sealed class ShaderPreviewSceneCache
     private readonly LinkedList<ReaderEntry> _readerLru = new();
     private readonly ConcurrentDictionary<ReaderCacheKey, Lazy<ShaderPreviewReader>> _inFlightReaders = new();
     private readonly int _maxReaderEntries;
+    private readonly long _maxReaderBytes;
+    private long _readerBytes;
     private long _readerClearGeneration;
 
     private readonly object _textureLock = new();
@@ -49,20 +222,26 @@ internal sealed class ShaderPreviewSceneCache
     private readonly int _maxTextureEntries;
     private readonly long _maxTextureBytes;
     private long _textureBytes;
+    private long _textureUncompressedBytes;
+    private int _compressedTextureCount;
+    private int _rawTextureCount;
     private long _textureClearGeneration;
 
     internal ShaderPreviewSceneCache(
         int maxReaderEntries = DefaultMaxReaderEntries,
         int maxTextureEntries = DefaultMaxTextureEntries,
-        long maxTextureBytes = DefaultMaxTextureBytes)
+        long maxTextureBytes = DefaultMaxTextureBytes,
+        long maxReaderBytes = DefaultMaxReaderBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReaderEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTextureEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTextureBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReaderBytes);
 
         _maxReaderEntries = maxReaderEntries;
         _maxTextureEntries = maxTextureEntries;
         _maxTextureBytes = maxTextureBytes;
+        _maxReaderBytes = maxReaderBytes;
     }
 
     internal int ReaderCount
@@ -76,6 +255,19 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
+    internal long ReaderBytes
+    {
+        get
+        {
+            lock (_readerLock)
+            {
+                return _readerBytes;
+            }
+        }
+    }
+
+    internal long MaxReaderBytes => _maxReaderBytes;
+
     internal int TextureCount
     {
         get
@@ -87,6 +279,7 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
+    /// <summary>Total bytes currently stored in RAM by the texture cache (compressed + raw fallback).</summary>
     internal long TextureBytes
     {
         get
@@ -96,6 +289,56 @@ internal sealed class ShaderPreviewSceneCache
                 return _textureBytes;
             }
         }
+    }
+
+    /// <summary>Alias for <see cref="TextureBytes"/> representing actual stored cache bytes.</summary>
+    internal long TextureCompressedBytes => TextureBytes;
+
+    /// <summary>Total logical uncompressed pixel bytes represented by all entries currently in the texture cache.</summary>
+    internal long TextureUncompressedBytes
+    {
+        get
+        {
+            lock (_textureLock)
+            {
+                return _textureUncompressedBytes;
+            }
+        }
+    }
+
+    internal int CompressedTextureCount
+    {
+        get
+        {
+            lock (_textureLock)
+            {
+                return _compressedTextureCount;
+            }
+        }
+    }
+
+    internal int RawTextureCount
+    {
+        get
+        {
+            lock (_textureLock)
+            {
+                return _rawTextureCount;
+            }
+        }
+    }
+
+    internal long MaxTextureBytes => _maxTextureBytes;
+
+    internal static long EstimateReaderMemoryBytes(ShaderPreviewReader? reader)
+    {
+        if (reader == null)
+        {
+            return 0L;
+        }
+
+        long estimated = reader.EstimatedMemoryBytes;
+        return estimated > 0L ? estimated : 1024L;
     }
 
     internal static string BuildSerializedFileKey(SerializedFile? file)
@@ -168,6 +411,13 @@ internal sealed class ShaderPreviewSceneCache
             {
                 Promote(_readerLru, node);
                 reader = node.Value.Reader;
+                long currentBytes = EstimateReaderMemoryBytes(reader);
+                if (currentBytes != node.Value.ByteSize)
+                {
+                    _readerBytes += currentBytes - node.Value.ByteSize;
+                    node.Value = new ReaderEntry(key, reader, currentBytes);
+                    EvictReadersToBudgetLocked(keepNode: node);
+                }
                 return true;
             }
         }
@@ -218,20 +468,45 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
-    internal bool TryGetTexture(TextureCacheKey key, out ShaderPreviewTexture? texture)
+    internal bool TryGetTexture(TextureCacheKey key, out ShaderPreviewTexture? texture) =>
+        TryGetTextureCore(key, requiredDimension: null, out texture);
+
+    private bool TryGetTextureCore(
+        TextureCacheKey key,
+        ShaderPreviewTextureDimension? requiredDimension,
+        out ShaderPreviewTexture? texture)
     {
+        TextureEntry entry;
+        bool found;
         lock (_textureLock)
         {
             if (_textures.TryGetValue(key, out var node))
             {
+                if (requiredDimension.HasValue && node.Value.Dimension != requiredDimension.Value)
+                {
+                    texture = null;
+                    return false;
+                }
+
                 Promote(_textureLru, node);
-                texture = node.Value.Texture;
-                return true;
+                entry = node.Value;
+                found = true;
+            }
+            else
+            {
+                entry = default;
+                found = false;
             }
         }
 
-        texture = null;
-        return false;
+        if (!found)
+        {
+            texture = null;
+            return false;
+        }
+
+        texture = entry.Materialize();
+        return true;
     }
 
     internal ShaderPreviewTexture GetOrAddTexture(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace)
@@ -244,7 +519,7 @@ internal sealed class ShaderPreviewSceneCache
             return ShaderPreviewService.ReadTextureUncached(asset, dimension, linearColorSpace, assetCacheKey: null);
         }
 
-        if (TryGetTexture(key, out var cached) && cached != null && cached.Dimension == dimension)
+        if (TryGetTextureCore(key, dimension, out var cached) && cached != null)
         {
             return cached;
         }
@@ -294,6 +569,7 @@ internal sealed class ShaderPreviewSceneCache
             Interlocked.Increment(ref _readerClearGeneration);
             _readers.Clear();
             _readerLru.Clear();
+            _readerBytes = 0;
         }
         _inFlightReaders.Clear();
 
@@ -303,12 +579,23 @@ internal sealed class ShaderPreviewSceneCache
             _textures.Clear();
             _textureLru.Clear();
             _textureBytes = 0;
+            _textureUncompressedBytes = 0;
+            _compressedTextureCount = 0;
+            _rawTextureCount = 0;
         }
         _inFlightTextures.Clear();
+
+        SerializedShaderPreview.ClearSharedSegmentCache();
     }
 
     private void StoreReader(ReaderCacheKey key, ShaderPreviewReader reader, long expectedGeneration)
     {
+        long byteSize = EstimateReaderMemoryBytes(reader);
+        if (byteSize > _maxReaderBytes)
+        {
+            return;
+        }
+
         lock (_readerLock)
         {
             if (Volatile.Read(ref _readerClearGeneration) != expectedGeneration)
@@ -318,26 +605,84 @@ internal sealed class ShaderPreviewSceneCache
 
             if (_readers.TryGetValue(key, out var existing))
             {
+                _readerBytes -= existing.Value.ByteSize;
                 _readerLru.Remove(existing);
                 _readers.Remove(key);
             }
 
-            var node = new LinkedListNode<ReaderEntry>(new ReaderEntry(key, reader));
+            var node = new LinkedListNode<ReaderEntry>(new ReaderEntry(key, reader, byteSize));
             _readerLru.AddFirst(node);
             _readers.Add(key, node);
+            _readerBytes += byteSize;
 
-            while (_readers.Count > _maxReaderEntries && _readerLru.Last is { } oldest)
+            EvictReadersToBudgetLocked(keepNode: node);
+        }
+    }
+
+    private void EvictReadersToBudgetLocked(LinkedListNode<ReaderEntry>? keepNode)
+    {
+        while ((_readers.Count > _maxReaderEntries || _readerBytes > _maxReaderBytes) && _readerLru.Last is { } oldest)
+        {
+            if (ReferenceEquals(oldest, keepNode) && _readers.Count <= 1)
             {
-                _readerLru.RemoveLast();
-                _readers.Remove(oldest.Value.Key);
+                break;
+            }
+
+            if (ReferenceEquals(oldest, keepNode))
+            {
+                if (oldest.Previous is { } prior)
+                {
+                    _readerLru.Remove(prior);
+                    _readers.Remove(prior.Value.Key);
+                    _readerBytes -= prior.Value.ByteSize;
+                    continue;
+                }
+                break;
+            }
+
+            _readerLru.RemoveLast();
+            _readers.Remove(oldest.Value.Key);
+            _readerBytes -= oldest.Value.ByteSize;
+        }
+    }
+
+    private static TextureEntry CreateTextureEntry(TextureCacheKey key, ShaderPreviewTexture texture)
+    {
+        var rawPixels = texture.Pixels ?? Array.Empty<byte>();
+        int rawLength = rawPixels.Length;
+
+        if (rawLength >= MinLz4CompressionBytes)
+        {
+            int maxEncoded = LZ4Codec.MaximumOutputSize(rawLength);
+            byte[] rented = BigArrayPool<byte>.Shared.Rent(maxEncoded);
+            try
+            {
+                int encodedLen = LZ4Codec.Encode(rawPixels, 0, rawLength, rented, 0, maxEncoded, LZ4Level.L00_FAST);
+                if (encodedLen > 0 && (long)encodedLen * 100L < (long)rawLength * Lz4MaxCompressedRatioPercent)
+                {
+                    var compressed = new byte[encodedLen];
+                    Buffer.BlockCopy(rented, 0, compressed, 0, encodedLen);
+                    return TextureEntry.CreateCompressed(key, texture, compressed, rawLength);
+                }
+            }
+            finally
+            {
+                BigArrayPool<byte>.Shared.Return(rented);
             }
         }
+
+        return TextureEntry.CreateRaw(key, texture, rawLength);
     }
 
     private void StoreTexture(TextureCacheKey key, ShaderPreviewTexture texture, long expectedGeneration)
     {
-        long byteSize = Math.Max(0L, texture.Pixels?.LongLength ?? 0L);
-        if (byteSize > _maxTextureBytes)
+        if (Volatile.Read(ref _textureClearGeneration) != expectedGeneration)
+        {
+            return;
+        }
+
+        var entry = CreateTextureEntry(key, texture);
+        if (entry.StoredByteSize > _maxTextureBytes)
         {
             return;
         }
@@ -351,22 +696,50 @@ internal sealed class ShaderPreviewSceneCache
 
             if (_textures.TryGetValue(key, out var existing))
             {
-                _textureBytes -= existing.Value.ByteSize;
+                RemoveTextureEntryStatsLocked(existing.Value);
                 _textureLru.Remove(existing);
                 _textures.Remove(key);
             }
 
-            var node = new LinkedListNode<TextureEntry>(new TextureEntry(key, texture, byteSize));
+            var node = new LinkedListNode<TextureEntry>(entry);
             _textureLru.AddFirst(node);
             _textures.Add(key, node);
-            _textureBytes += byteSize;
+            AddTextureEntryStatsLocked(entry);
 
             while ((_textures.Count > _maxTextureEntries || _textureBytes > _maxTextureBytes) && _textureLru.Last is { } oldest)
             {
                 _textureLru.RemoveLast();
                 _textures.Remove(oldest.Value.Key);
-                _textureBytes -= oldest.Value.ByteSize;
+                RemoveTextureEntryStatsLocked(oldest.Value);
             }
+        }
+    }
+
+    private void AddTextureEntryStatsLocked(in TextureEntry entry)
+    {
+        _textureBytes += entry.StoredByteSize;
+        _textureUncompressedBytes += entry.RawPixelByteLength;
+        if (entry.IsCompressed)
+        {
+            _compressedTextureCount++;
+        }
+        else
+        {
+            _rawTextureCount++;
+        }
+    }
+
+    private void RemoveTextureEntryStatsLocked(in TextureEntry entry)
+    {
+        _textureBytes -= entry.StoredByteSize;
+        _textureUncompressedBytes -= entry.RawPixelByteLength;
+        if (entry.IsCompressed)
+        {
+            _compressedTextureCount--;
+        }
+        else
+        {
+            _rawTextureCount--;
         }
     }
 

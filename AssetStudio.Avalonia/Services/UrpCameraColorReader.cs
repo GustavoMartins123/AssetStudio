@@ -21,13 +21,18 @@ internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCamer
 /// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
 internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token,
     Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null,
-    Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null) : IDisposable
+    Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null,
+    Scene3DEphemeralBundleScope? alreadyOpenScope = null,
+    IEnumerable<SerializedFile?>? alreadyOpenFiles = null) : IDisposable
 {
     private const string Universal = "UnityEngine.Rendering.Universal";
     private const string Rendering = "UnityEngine.Rendering";
     private const ushort MainCameraTag = 5;
 
     private readonly Dictionary<string, Scene3DEphemeralBundleScope> scopes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Scene3DEphemeralBundleScope> preopenedScopes = BuildPreopenedScopes(alreadyOpenScope);
+    private readonly List<SerializedFile> preopenedFiles = BuildPreopenedFiles(alreadyOpenScope, alreadyOpenFiles);
+    private readonly List<AssetsManager> preopenedManagers = BuildPreopenedManagers(alreadyOpenScope, alreadyOpenFiles);
     private readonly Dictionary<SerializedFile, FileReader> readers = new();
     private readonly Dictionary<(SerializedFile, long), MonoScript> scripts = new();
     private readonly Dictionary<MonoScript, (Scene3DLightGroupLayout? Groups, Scene3DShaderVectorBinding[] Vectors)> layouts = new();
@@ -44,14 +49,21 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         TypeTreeStore? projectTypeTrees, List<Scene3DLightInfo> sceneLights, CancellationToken token,
         List<Scene3DReflectionProbeInfo>? reflectionProbes = null,
         Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null,
-        Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null)
+        Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null,
+        Scene3DEphemeralBundleScope? alreadyOpenScope = null,
+        IEnumerable<SerializedFile?>? alreadyOpenFiles = null)
     {
-        var files = sceneFiles.OfType<SerializedFile>().Distinct()
+        var allSceneFiles = sceneFiles.OfType<SerializedFile>().Distinct().ToArray();
+        var files = allSceneFiles
             .Where(f => f.m_Types?.Any(t => (ClassIDType)t.classID is ClassIDType.GameObject or ClassIDType.RenderSettings) == true).ToArray();
         if (files.Length == 0)
             return new([], null, [], []);
         var schemas = projectTypeTrees ?? files[0].assetsManager.TypeTreeStore;
-        using var reader = new SceneCameraReader(resolveDiskPath, schemas, token, resolveAssetRef, resolveMaterialMeta);
+        IEnumerable<SerializedFile?> combinedOpenFiles = alreadyOpenFiles != null
+            ? allSceneFiles.Concat(alreadyOpenFiles)
+            : allSceneFiles;
+        using var reader = new SceneCameraReader(
+            resolveDiskPath, schemas, token, resolveAssetRef, resolveMaterialMeta, alreadyOpenScope, combinedOpenFiles);
         var sources = reader.ReadCameras(files);
         var cameras = sources.Select(s => s.Info).ToArray();
         try
@@ -662,18 +674,159 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
     {
         if (owner.assetsManager.TryFindSerializedFile(name, path, out var loaded))
             return loaded;
+        if (TryFindPreopenedSerializedFile(name, path, out var preopened))
+            return preopened;
         path ??= resolveDiskPath?.Invoke(name);
         if (string.IsNullOrEmpty(path))
             throw new InvalidDataException($"Cannot locate '{name}' referenced by '{owner.fileName}'.");
-        if (!scopes.TryGetValue(path, out var scope))
+        if (TryFindPreopenedSerializedFile(name, path, out preopened))
+            return preopened;
+        string normalizedPath = NormalizeDiskPath(path);
+        if (preopenedScopes.TryGetValue(normalizedPath, out var preopenedScope))
+            return FindSerializedFileInScope(preopenedScope, name, path);
+        if (!scopes.TryGetValue(normalizedPath, out var scope))
         {
-            scope = Scene3DEphemeralBundleReader.Open(path, owner.assetsManager.ProjectRoot, owner.assetsManager.SpecifyUnityVersion,
-                typeTrees, serializedFilesOnly: true)
+            scope = Scene3DEphemeralBundleReader.Open(
+                path,
+                owner.assetsManager.ProjectRoot,
+                owner.assetsManager.SpecifyUnityVersion,
+                typeTrees,
+                serializedFilesOnly: true,
+                lazyBlockDecompression: true,
+                lazyFallbackWhenPartialSkipped: true)
                 ?? throw new InvalidDataException($"Cannot open the render pipeline dependency '{name}'.");
-            scopes.Add(path, scope);
+            scopes.Add(normalizedPath, scope);
         }
-        return scope.SerializedFiles.SingleOrDefault(f => string.Equals(f.fileName, name, StringComparison.OrdinalIgnoreCase))
-            ?? throw new InvalidDataException($"Missing serialized file '{name}' in '{path}'.");
+        return FindSerializedFileInScope(scope, name, path);
+    }
+
+    private bool TryFindPreopenedSerializedFile(string name, string? path, out SerializedFile result)
+    {
+        string? leaf = string.IsNullOrEmpty(name) ? null : Path.GetFileName(name);
+        if (!string.IsNullOrEmpty(path))
+        {
+            for (int i = 0; i < preopenedFiles.Count; i++)
+            {
+                var candidate = preopenedFiles[i];
+                if ((string.IsNullOrEmpty(leaf) || string.Equals(candidate.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                    && (IsSameDiskPath(candidate.originalPath, path) || IsSameDiskPath(candidate.fullName, path)))
+                {
+                    result = candidate;
+                    return true;
+                }
+            }
+        }
+        else if (!string.IsNullOrEmpty(name))
+        {
+            for (int i = 0; i < preopenedFiles.Count; i++)
+            {
+                var candidate = preopenedFiles[i];
+                if (string.Equals(candidate.fileName, name, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrEmpty(leaf) && string.Equals(candidate.fileName, leaf, StringComparison.OrdinalIgnoreCase)))
+                {
+                    result = candidate;
+                    return true;
+                }
+            }
+        }
+
+        for (int i = 0; i < preopenedManagers.Count; i++)
+        {
+            if (preopenedManagers[i].TryFindSerializedFile(name, path, out var found))
+            {
+                result = found;
+                return true;
+            }
+        }
+
+        result = null!;
+        return false;
+    }
+
+    private static SerializedFile FindSerializedFileInScope(Scene3DEphemeralBundleScope scope, string name, string path) =>
+        scope.SerializedFiles.SingleOrDefault(f => string.Equals(f.fileName, name, StringComparison.OrdinalIgnoreCase))
+        ?? throw new InvalidDataException($"Missing serialized file '{name}' in '{path}'.");
+
+    private static Dictionary<string, Scene3DEphemeralBundleScope> BuildPreopenedScopes(Scene3DEphemeralBundleScope? alreadyOpenScope)
+    {
+        var map = new Dictionary<string, Scene3DEphemeralBundleScope>(StringComparer.OrdinalIgnoreCase);
+        if (alreadyOpenScope != null && !string.IsNullOrWhiteSpace(alreadyOpenScope.DiskPath))
+        {
+            map[NormalizeDiskPath(alreadyOpenScope.DiskPath)] = alreadyOpenScope;
+        }
+        return map;
+    }
+
+    private static List<SerializedFile> BuildPreopenedFiles(
+        Scene3DEphemeralBundleScope? alreadyOpenScope,
+        IEnumerable<SerializedFile?>? alreadyOpenFiles)
+    {
+        var files = new List<SerializedFile>();
+        var seen = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        if (alreadyOpenScope != null)
+        {
+            for (int i = 0; i < alreadyOpenScope.SerializedFiles.Count; i++)
+            {
+                var sf = alreadyOpenScope.SerializedFiles[i];
+                if (sf != null && seen.Add(sf))
+                    files.Add(sf);
+            }
+        }
+        if (alreadyOpenFiles != null)
+        {
+            foreach (var sf in alreadyOpenFiles)
+            {
+                if (sf != null && seen.Add(sf))
+                    files.Add(sf);
+            }
+        }
+        return files;
+    }
+
+    private static List<AssetsManager> BuildPreopenedManagers(
+        Scene3DEphemeralBundleScope? alreadyOpenScope,
+        IEnumerable<SerializedFile?>? alreadyOpenFiles)
+    {
+        var managers = new List<AssetsManager>();
+        var seen = new HashSet<AssetsManager>(ReferenceEqualityComparer.Instance);
+        void AddFrom(SerializedFile? sf)
+        {
+            if (sf?.assetsManager != null && seen.Add(sf.assetsManager))
+                managers.Add(sf.assetsManager);
+        }
+        if (alreadyOpenScope != null)
+        {
+            for (int i = 0; i < alreadyOpenScope.SerializedFiles.Count; i++)
+                AddFrom(alreadyOpenScope.SerializedFiles[i]);
+        }
+        if (alreadyOpenFiles != null)
+        {
+            foreach (var sf in alreadyOpenFiles)
+                AddFrom(sf);
+        }
+        return managers;
+    }
+
+    private static string NormalizeDiskPath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
+    private static bool IsSameDiskPath(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
+            return false;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(a, b, comparison))
+            return true;
+        return string.Equals(NormalizeDiskPath(a), NormalizeDiskPath(b), comparison);
     }
 
     private T ObjectAt<T>(SerializedFile file, long id) where T : AssetStudio.Object

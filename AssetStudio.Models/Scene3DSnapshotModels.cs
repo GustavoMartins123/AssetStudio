@@ -1065,9 +1065,18 @@ public sealed class Scene3DRenderItem
     public uint RenderingLayerMask { get; init; } = 1;
     public bool IsVertexColorMaterial { get; init; }
     public bool IsShadowsOnly => CastShadows == Renderer.ShadowCastingModeShadowsOnly;
+    public int LodGroupIndex { get; init; } = -1;
+    public uint LodMask { get; init; }
     public long GameObjectPathId { get; init; }
     public string SourceFileName { get; init; } = string.Empty;
 }
+
+public sealed record Scene3DLodGroupInfo(
+    System.Numerics.Vector3 WorldReferencePoint,
+    float WorldSize,
+    float[] ScreenRelativeTransitionHeights,
+    bool Enabled,
+    int FadeMode);
 
 public sealed record Scene3DPickHit(
     Scene3DRenderItem Item,
@@ -1095,6 +1104,7 @@ public sealed class Scene3DPreviewSnapshot
     public Scene3DEnvironmentInfo? Environment { get; init; }
     public IReadOnlyList<Scene3DLightmapEntry> Lightmaps { get; init; } = Array.Empty<Scene3DLightmapEntry>();
     public IReadOnlyList<Scene3DReflectionProbeInfo> ReflectionProbes { get; init; } = Array.Empty<Scene3DReflectionProbeInfo>();
+    public IReadOnlyList<Scene3DLodGroupInfo>? LodGroups { get; init; }
     public System.Numerics.Vector3 BoundsMin { get; init; }
     public System.Numerics.Vector3 BoundsMax { get; init; }
     /// <summary>

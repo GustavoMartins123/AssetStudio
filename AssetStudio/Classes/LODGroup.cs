@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
+using System.Runtime.CompilerServices;
 
 namespace AssetStudio
 {
@@ -17,6 +18,109 @@ namespace AssetStudio
     {
         private const int MaxReasonableLodLevels = 64;
         private const int MaxReasonableRenderersPerLod = 65_536;
+        private const int TypeTreeAlignFlag = 0x4000;
+
+        private sealed class LodGroupBinarySchema
+        {
+            public static readonly LodGroupBinarySchema Invalid = new(
+                isStandard: false,
+                typeTree: null,
+                nodeCount: 0,
+                expect64BitPathId: true,
+                hasFadeMode: false,
+                hasAnimateCrossFading: false,
+                alignAfterAnimateCrossFading: false,
+                hasLastLodIsBillboard: false,
+                alignAfterLastLodIsBillboard: false,
+                hasFadeTransitionWidth: false,
+                hasEnabled: false,
+                alignAfterEnabled: false);
+
+            public static readonly LodGroupBinarySchema DefaultUnity4 = new(
+                isStandard: true,
+                typeTree: null,
+                nodeCount: 0,
+                expect64BitPathId: false,
+                hasFadeMode: false,
+                hasAnimateCrossFading: false,
+                alignAfterAnimateCrossFading: false,
+                hasLastLodIsBillboard: false,
+                alignAfterLastLodIsBillboard: false,
+                hasFadeTransitionWidth: false,
+                hasEnabled: true,
+                alignAfterEnabled: true);
+
+            public static readonly LodGroupBinarySchema DefaultUnity5To2018_2 = new(
+                isStandard: true,
+                typeTree: null,
+                nodeCount: 0,
+                expect64BitPathId: true,
+                hasFadeMode: true,
+                hasAnimateCrossFading: true,
+                alignAfterAnimateCrossFading: true,
+                hasLastLodIsBillboard: false,
+                alignAfterLastLodIsBillboard: false,
+                hasFadeTransitionWidth: true,
+                hasEnabled: true,
+                alignAfterEnabled: true);
+
+            public static readonly LodGroupBinarySchema DefaultUnity2018_3Plus = new(
+                isStandard: true,
+                typeTree: null,
+                nodeCount: 0,
+                expect64BitPathId: true,
+                hasFadeMode: true,
+                hasAnimateCrossFading: true,
+                alignAfterAnimateCrossFading: false,
+                hasLastLodIsBillboard: true,
+                alignAfterLastLodIsBillboard: true,
+                hasFadeTransitionWidth: true,
+                hasEnabled: true,
+                alignAfterEnabled: true);
+
+            public readonly bool IsStandard;
+            public readonly TypeTree? TypeTree;
+            public readonly int NodeCount;
+            public readonly bool Expect64BitPathId;
+            public readonly bool HasFadeMode;
+            public readonly bool HasAnimateCrossFading;
+            public readonly bool AlignAfterAnimateCrossFading;
+            public readonly bool HasLastLodIsBillboard;
+            public readonly bool AlignAfterLastLodIsBillboard;
+            public readonly bool HasFadeTransitionWidth;
+            public readonly bool HasEnabled;
+            public readonly bool AlignAfterEnabled;
+
+            public LodGroupBinarySchema(
+                bool isStandard,
+                TypeTree? typeTree,
+                int nodeCount,
+                bool expect64BitPathId,
+                bool hasFadeMode,
+                bool hasAnimateCrossFading,
+                bool alignAfterAnimateCrossFading,
+                bool hasLastLodIsBillboard,
+                bool alignAfterLastLodIsBillboard,
+                bool hasFadeTransitionWidth,
+                bool hasEnabled,
+                bool alignAfterEnabled)
+            {
+                IsStandard = isStandard;
+                TypeTree = typeTree;
+                NodeCount = nodeCount;
+                Expect64BitPathId = expect64BitPathId;
+                HasFadeMode = hasFadeMode;
+                HasAnimateCrossFading = hasAnimateCrossFading;
+                AlignAfterAnimateCrossFading = alignAfterAnimateCrossFading;
+                HasLastLodIsBillboard = hasLastLodIsBillboard;
+                AlignAfterLastLodIsBillboard = alignAfterLastLodIsBillboard;
+                HasFadeTransitionWidth = hasFadeTransitionWidth;
+                HasEnabled = hasEnabled;
+                AlignAfterEnabled = alignAfterEnabled;
+            }
+        }
+
+        private static readonly ConditionalWeakTable<SerializedType, LodGroupBinarySchema> BinarySchemaCache = new();
 
         public Vector3 m_LocalReferencePoint;
         public float m_Size;
@@ -26,31 +130,81 @@ namespace AssetStudio
         public LOD[] m_LODs = Array.Empty<LOD>();
         public bool m_Enabled = true;
         public bool IsTruncated { get; private set; }
+        internal bool UsedFastBinaryReader { get; private set; }
 
         public LODGroup(ObjectReader reader) : base(reader)
         {
-            if (TryReadFromTypeTree(reader))
+            var typeTree = serializedType?.m_Type;
+            if (typeTree?.m_Nodes != null && typeTree.m_Nodes.Count > 0)
             {
-                return;
+                var schema = GetOrValidateBinarySchema(serializedType!, typeTree);
+                bool readerUses64BitPathId = reader.m_Version >= SerializedFileFormatVersion.Unknown_14;
+                if (schema.IsStandard
+                    && platform != BuildTarget.NoTarget
+                    && schema.Expect64BitPathId == readerUses64BitPathId)
+                {
+                    UsedFastBinaryReader = true;
+                    ReadBinary(reader, schema);
+                    return;
+                }
+
+                if (TryReadFromTypeTree(reader))
+                {
+                    return;
+                }
             }
 
+            UsedFastBinaryReader = true;
+            ReadBinary(reader, ResolveVersionBinarySchema());
+        }
+
+        private LodGroupBinarySchema ResolveVersionBinarySchema()
+        {
+            bool isUnity5OrUp = version != null && version.Length > 0 && version[0] >= 5;
+            if (!isUnity5OrUp)
+            {
+                return LodGroupBinarySchema.DefaultUnity4;
+            }
+
+            bool hasLastLodBillboard = version![0] > 2018
+                || (version[0] == 2018 && version.Length > 1 && version[1] >= 3);
+            return hasLastLodBillboard
+                ? LodGroupBinarySchema.DefaultUnity2018_3Plus
+                : LodGroupBinarySchema.DefaultUnity5To2018_2;
+        }
+
+        private void ReadBinary(ObjectReader reader, LodGroupBinarySchema schema)
+        {
             try
             {
                 EnsureRemainingBytes(reader, 16); // Vector3 (12) + float (4)
                 m_LocalReferencePoint = reader.ReadVector3();
                 m_Size = reader.ReadSingle();
 
-                bool isUnity5OrUp = version != null && version.Length > 0 && version[0] >= 5;
-                if (isUnity5OrUp)
+                if (schema.HasFadeMode)
                 {
-                    EnsureRemainingBytes(reader, 8); // m_FadeMode (4) + bool(s) + align (4)
+                    EnsureRemainingBytes(reader, 4);
                     m_FadeMode = reader.ReadInt32();
+                }
+
+                if (schema.HasAnimateCrossFading)
+                {
+                    EnsureRemainingBytes(reader, 1);
                     m_AnimateCrossFading = reader.ReadBoolean();
-                    if (version![0] > 2018 || (version[0] == 2018 && version.Length > 1 && version[1] >= 3))
+                    if (schema.AlignAfterAnimateCrossFading)
                     {
-                        m_LastLODIsBillboard = reader.ReadBoolean();
+                        reader.AlignStream();
                     }
-                    reader.AlignStream();
+                }
+
+                if (schema.HasLastLodIsBillboard)
+                {
+                    EnsureRemainingBytes(reader, 1);
+                    m_LastLODIsBillboard = reader.ReadBoolean();
+                    if (schema.AlignAfterLastLodIsBillboard)
+                    {
+                        reader.AlignStream();
+                    }
                 }
 
                 EnsureRemainingBytes(reader, 4);
@@ -60,18 +214,18 @@ namespace AssetStudio
                     throw new OverflowException($"Invalid LODGroup.m_LODs length: {lodCount}.");
                 }
 
-                int minLodBytes = isUnity5OrUp ? 12 : 8; // screenRelativeHeight + [fadeTransitionWidth] + renderersCount
+                int minLodBytes = schema.HasFadeTransitionWidth ? 12 : 8; // screenRelativeHeight + [fadeTransitionWidth] + renderersCount
                 reader.CheckArrayLength(lodCount, minLodBytes);
 
                 int pptrBytes = reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
-                var lods = new LOD[lodCount];
+                var lods = lodCount == 0 ? Array.Empty<LOD>() : new LOD[lodCount];
                 for (int i = 0; i < lodCount; i++)
                 {
                     EnsureRemainingBytes(reader, minLodBytes);
                     var lod = new LOD
                     {
                         screenRelativeHeight = reader.ReadSingle(),
-                        fadeTransitionWidth = isUnity5OrUp ? reader.ReadSingle() : 0f
+                        fadeTransitionWidth = schema.HasFadeTransitionWidth ? reader.ReadSingle() : 0f
                     };
 
                     int rendererCount = reader.ReadInt32();
@@ -96,10 +250,13 @@ namespace AssetStudio
 
                 m_LODs = lods;
 
-                if (RemainingObjectBytes(reader) >= 1)
+                if (schema.HasEnabled && RemainingObjectBytes(reader) >= 1)
                 {
                     m_Enabled = reader.ReadBoolean();
-                    reader.AlignStream();
+                    if (schema.AlignAfterEnabled)
+                    {
+                        reader.AlignStream();
+                    }
                 }
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
@@ -109,6 +266,330 @@ namespace AssetStudio
                 Logger.Warning($"LODGroup (PathID {m_PathID}): failed to read LOD levels ({ex.GetType().Name}: {ex.Message}).");
             }
         }
+
+        private static LodGroupBinarySchema GetOrValidateBinarySchema(SerializedType serializedType, TypeTree typeTree)
+        {
+            if (BinarySchemaCache.TryGetValue(serializedType, out var cached)
+                && ReferenceEquals(cached.TypeTree, typeTree)
+                && cached.NodeCount == typeTree.m_Nodes.Count)
+            {
+                return cached;
+            }
+
+            var validated = ValidateTypeTreeSchema(typeTree);
+            BinarySchemaCache.AddOrUpdate(serializedType, validated);
+            return validated;
+        }
+
+        private static LodGroupBinarySchema ValidateTypeTreeSchema(TypeTree typeTree)
+        {
+            var nodes = typeTree.m_Nodes;
+            if (nodes == null || nodes.Count < 2 || nodes[0].m_Level != 0)
+            {
+                return LodGroupBinarySchema.Invalid;
+            }
+
+            var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+            int idx = 1;
+            int end = nodes.Count;
+
+            // 1. m_GameObject (PPtr<GameObject>) - consumed by Component base constructor
+            if (idx >= end || nodes[idx].m_Level != 1 || nodes[idx].m_Name != "m_GameObject"
+                || !TryValidatePPtr(nodes, nextSibling, idx, out bool expect64BitPathId))
+            {
+                return new LodGroupBinarySchema(false, typeTree, nodes.Count, true, false, false, false, false, false, false, false, false);
+            }
+            idx = nextSibling[idx];
+
+            // 2. m_LocalReferencePoint (Vector3f)
+            if (idx >= end || nodes[idx].m_Level != 1 || nodes[idx].m_Name != "m_LocalReferencePoint"
+                || !TryValidateVector3(nodes, nextSibling, idx))
+            {
+                return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+            }
+            idx = nextSibling[idx];
+
+            // 3. m_Size (float)
+            if (idx >= end || nodes[idx].m_Level != 1 || nodes[idx].m_Name != "m_Size"
+                || !IsFloatType(nodes[idx].m_Type) || nextSibling[idx] != idx + 1)
+            {
+                return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+            }
+            idx = nextSibling[idx];
+
+            // 4. Optional m_FadeMode (int)
+            bool hasFadeMode = false;
+            if (idx < end && nodes[idx].m_Level == 1 && nodes[idx].m_Name == "m_FadeMode")
+            {
+                if (!IsInt32Type(nodes[idx].m_Type) || nextSibling[idx] != idx + 1)
+                {
+                    return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+                }
+                hasFadeMode = true;
+                idx = nextSibling[idx];
+            }
+
+            // 5. Optional m_AnimateCrossFading (bool)
+            bool hasAnimateCrossFading = false;
+            bool alignAfterAnimateCrossFading = false;
+            if (idx < end && nodes[idx].m_Level == 1 && nodes[idx].m_Name == "m_AnimateCrossFading")
+            {
+                if (!IsBoolType(nodes[idx].m_Type) || nextSibling[idx] != idx + 1)
+                {
+                    return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+                }
+                hasAnimateCrossFading = true;
+                alignAfterAnimateCrossFading = (nodes[idx].m_MetaFlag & TypeTreeAlignFlag) != 0;
+                idx = nextSibling[idx];
+            }
+
+            // 6. Optional m_LastLODIsBillboard (bool)
+            bool hasLastLodIsBillboard = false;
+            bool alignAfterLastLodIsBillboard = false;
+            if (idx < end && nodes[idx].m_Level == 1 && nodes[idx].m_Name == "m_LastLODIsBillboard")
+            {
+                if (!IsBoolType(nodes[idx].m_Type) || nextSibling[idx] != idx + 1)
+                {
+                    return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+                }
+                hasLastLodIsBillboard = true;
+                alignAfterLastLodIsBillboard = (nodes[idx].m_MetaFlag & TypeTreeAlignFlag) != 0;
+                idx = nextSibling[idx];
+            }
+
+            // Ensure bool block ends 4-byte aligned before m_LODs vector.
+            if (hasLastLodIsBillboard)
+            {
+                if (!alignAfterLastLodIsBillboard)
+                {
+                    return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+                }
+            }
+            else if (hasAnimateCrossFading && !alignAfterAnimateCrossFading)
+            {
+                return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+            }
+
+            // 7. m_LODs (vector<LOD>)
+            if (idx >= end || nodes[idx].m_Level != 1 || nodes[idx].m_Name != "m_LODs"
+                || !TryValidateLodsVector(nodes, nextSibling, idx, expect64BitPathId, out bool hasFadeTransitionWidth))
+            {
+                return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+            }
+            idx = nextSibling[idx];
+
+            // 8. Optional m_Enabled (bool)
+            bool hasEnabled = false;
+            bool alignAfterEnabled = false;
+            if (idx < end && nodes[idx].m_Level == 1 && nodes[idx].m_Name == "m_Enabled")
+            {
+                if (!IsBoolType(nodes[idx].m_Type) || nextSibling[idx] != idx + 1)
+                {
+                    return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+                }
+                hasEnabled = true;
+                alignAfterEnabled = (nodes[idx].m_MetaFlag & TypeTreeAlignFlag) != 0;
+                idx = nextSibling[idx];
+            }
+
+            // Any extra trailing fields must fall back to TypeTree parsing.
+            if (idx != end)
+            {
+                return new LodGroupBinarySchema(false, typeTree, nodes.Count, expect64BitPathId, false, false, false, false, false, false, false, false);
+            }
+
+            return new LodGroupBinarySchema(
+                isStandard: true,
+                typeTree: typeTree,
+                nodeCount: nodes.Count,
+                expect64BitPathId: expect64BitPathId,
+                hasFadeMode: hasFadeMode,
+                hasAnimateCrossFading: hasAnimateCrossFading,
+                alignAfterAnimateCrossFading: alignAfterAnimateCrossFading,
+                hasLastLodIsBillboard: hasLastLodIsBillboard,
+                alignAfterLastLodIsBillboard: alignAfterLastLodIsBillboard,
+                hasFadeTransitionWidth: hasFadeTransitionWidth,
+                hasEnabled: hasEnabled,
+                alignAfterEnabled: alignAfterEnabled);
+        }
+
+        private static bool TryValidateLodsVector(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int vectorIdx,
+            bool expect64BitPathId,
+            out bool hasFadeTransitionWidth)
+        {
+            hasFadeTransitionWidth = false;
+            int vecEnd = nextSibling[vectorIdx];
+            int arrayIdx = vectorIdx + 1;
+            if (arrayIdx >= vecEnd || nextSibling[arrayIdx] != vecEnd)
+            {
+                return false;
+            }
+
+            var arrayNode = nodes[arrayIdx];
+            if (arrayNode.m_Type != "Array" && (arrayNode.m_TypeFlags & 1) == 0)
+            {
+                return false;
+            }
+
+            int sizeIdx = arrayIdx + 1;
+            if (sizeIdx >= vecEnd || nodes[sizeIdx].m_Name != "size"
+                || !IsInt32Type(nodes[sizeIdx].m_Type) || nextSibling[sizeIdx] != sizeIdx + 1)
+            {
+                return false;
+            }
+
+            int dataIdx = nextSibling[sizeIdx];
+            if (dataIdx >= vecEnd || nextSibling[dataIdx] != vecEnd)
+            {
+                return false;
+            }
+
+            // Inside LOD struct: screenRelativeHeight, [fadeTransitionWidth], renderers
+            int fieldIdx = dataIdx + 1;
+            int dataEnd = nextSibling[dataIdx];
+            int fieldLevel = nodes[dataIdx].m_Level + 1;
+
+            if (fieldIdx >= dataEnd || nodes[fieldIdx].m_Level != fieldLevel
+                || nodes[fieldIdx].m_Name != "screenRelativeHeight"
+                || !IsFloatType(nodes[fieldIdx].m_Type) || nextSibling[fieldIdx] != fieldIdx + 1)
+            {
+                return false;
+            }
+            fieldIdx = nextSibling[fieldIdx];
+
+            if (fieldIdx < dataEnd && nodes[fieldIdx].m_Level == fieldLevel
+                && nodes[fieldIdx].m_Name == "fadeTransitionWidth")
+            {
+                if (!IsFloatType(nodes[fieldIdx].m_Type) || nextSibling[fieldIdx] != fieldIdx + 1)
+                {
+                    return false;
+                }
+                hasFadeTransitionWidth = true;
+                fieldIdx = nextSibling[fieldIdx];
+            }
+
+            if (fieldIdx >= dataEnd || nodes[fieldIdx].m_Level != fieldLevel
+                || nodes[fieldIdx].m_Name != "renderers"
+                || !TryValidateRenderersVector(nodes, nextSibling, fieldIdx, expect64BitPathId))
+            {
+                return false;
+            }
+            fieldIdx = nextSibling[fieldIdx];
+
+            return fieldIdx == dataEnd;
+        }
+
+        private static bool TryValidateRenderersVector(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            int vectorIdx,
+            bool expect64BitPathId)
+        {
+            int vecEnd = nextSibling[vectorIdx];
+            int arrayIdx = vectorIdx + 1;
+            if (arrayIdx >= vecEnd || nextSibling[arrayIdx] != vecEnd)
+            {
+                return false;
+            }
+
+            var arrayNode = nodes[arrayIdx];
+            if (arrayNode.m_Type != "Array" && (arrayNode.m_TypeFlags & 1) == 0)
+            {
+                return false;
+            }
+
+            int sizeIdx = arrayIdx + 1;
+            if (sizeIdx >= vecEnd || nodes[sizeIdx].m_Name != "size"
+                || !IsInt32Type(nodes[sizeIdx].m_Type) || nextSibling[sizeIdx] != sizeIdx + 1)
+            {
+                return false;
+            }
+
+            int dataIdx = nextSibling[sizeIdx];
+            if (dataIdx >= vecEnd || nextSibling[dataIdx] != vecEnd)
+            {
+                return false;
+            }
+
+            // Standard Unity wraps PPtr<Renderer> inside LODRenderer { PPtr<Renderer> renderer },
+            // while older or flattened schemas may place PPtr<Renderer> directly as data.
+            if (TryValidatePPtr(nodes, nextSibling, dataIdx, out bool directPathId64))
+            {
+                return directPathId64 == expect64BitPathId;
+            }
+
+            int childIdx = dataIdx + 1;
+            int dataEnd = nextSibling[dataIdx];
+            if (childIdx >= dataEnd || nextSibling[childIdx] != dataEnd
+                || nodes[childIdx].m_Name != "renderer")
+            {
+                return false;
+            }
+
+            return TryValidatePPtr(nodes, nextSibling, childIdx, out bool wrappedPathId64)
+                && wrappedPathId64 == expect64BitPathId;
+        }
+
+        private static bool TryValidatePPtr(List<TypeTreeNode> nodes, int[] nextSibling, int pptrIdx, out bool is64BitPathId)
+        {
+            is64BitPathId = false;
+            int pptrEnd = nextSibling[pptrIdx];
+            int fileIdIdx = pptrIdx + 1;
+            if (fileIdIdx >= pptrEnd || nodes[fileIdIdx].m_Name != "m_FileID"
+                || !IsInt32Type(nodes[fileIdIdx].m_Type) || nextSibling[fileIdIdx] != fileIdIdx + 1)
+            {
+                return false;
+            }
+
+            int pathIdIdx = nextSibling[fileIdIdx];
+            if (pathIdIdx >= pptrEnd || nodes[pathIdIdx].m_Name != "m_PathID"
+                || nextSibling[pathIdIdx] != pptrEnd || nextSibling[pathIdIdx] != pathIdIdx + 1)
+            {
+                return false;
+            }
+
+            string pathIdType = nodes[pathIdIdx].m_Type;
+            if (IsInt64Type(pathIdType))
+            {
+                is64BitPathId = true;
+                return true;
+            }
+            if (IsInt32Type(pathIdType))
+            {
+                is64BitPathId = false;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryValidateVector3(List<TypeTreeNode> nodes, int[] nextSibling, int vecIdx)
+        {
+            int vecEnd = nextSibling[vecIdx];
+            int xIdx = vecIdx + 1;
+            if (xIdx >= vecEnd || nodes[xIdx].m_Name != "x" || !IsFloatType(nodes[xIdx].m_Type) || nextSibling[xIdx] != xIdx + 1)
+            {
+                return false;
+            }
+
+            int yIdx = nextSibling[xIdx];
+            if (yIdx >= vecEnd || nodes[yIdx].m_Name != "y" || !IsFloatType(nodes[yIdx].m_Type) || nextSibling[yIdx] != yIdx + 1)
+            {
+                return false;
+            }
+
+            int zIdx = nextSibling[yIdx];
+            return zIdx < vecEnd && nodes[zIdx].m_Name == "z" && IsFloatType(nodes[zIdx].m_Type)
+                && nextSibling[zIdx] == vecEnd && nextSibling[zIdx] == zIdx + 1;
+        }
+
+        private static bool IsFloatType(string type) => type == "float";
+        private static bool IsBoolType(string type) => type == "bool";
+        private static bool IsInt32Type(string type) => type is "int" or "SInt32" or "unsigned int" or "UInt32";
+        private static bool IsInt64Type(string type) => type is "SInt64" or "long long" or "UInt64" or "unsigned long long";
 
         private bool TryReadFromTypeTree(ObjectReader reader)
         {

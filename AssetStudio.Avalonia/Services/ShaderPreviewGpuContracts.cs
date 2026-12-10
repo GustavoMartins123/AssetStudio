@@ -173,7 +173,8 @@ internal sealed record PreviewDeviceCapabilities(
     bool SupportsConstantBufferRange = false,
     int ConstantBufferOffsetAlignment = 256,
     bool SupportsMapNoOverwriteCb = false,
-    bool SupportsInstancedDrawing = false);
+    bool SupportsInstancedDrawing = false,
+    bool SupportsIndirectDrawing = false);
 
 internal readonly record struct GpuBufferHandle(int Id)
 {
@@ -208,6 +209,11 @@ internal readonly record struct GpuComputeBufferHandle(int Id)
 internal readonly record struct GpuAppendBufferHandle(int Id)
 {
     internal bool IsValid => Id != 0;
+}
+
+public readonly record struct GpuIndirectBufferHandle(int Id)
+{
+    public bool IsValid => Id != 0;
 }
 
 /// <summary>
@@ -354,6 +360,8 @@ internal interface IShaderPreviewDevice : IDisposable
     IDisposable EnterContextScope();
 
     GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0);
+    GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize) =>
+        throw new NotSupportedException($"{BackendName} does not support GPU-writable constant buffers.");
     void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data);
     void DestroyBuffer(GpuBufferHandle buffer) { }
     nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false) =>
@@ -362,7 +370,13 @@ internal interface IShaderPreviewDevice : IDisposable
         throw new NotSupportedException($"{BackendName} does not support unmapping dynamic buffers.");
 
     GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride);
+    void DestroyComputeBuffer(GpuComputeBufferHandle buffer) { }
     GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride);
+    GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount) =>
+        throw new NotSupportedException($"{BackendName} does not support indirect draw argument buffers.");
+    void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data) =>
+        throw new NotSupportedException($"{BackendName} does not support updating indirect draw argument buffers.");
+    void DestroyIndirectArgumentsBuffer(GpuIndirectBufferHandle handle) { }
 
     GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default);
@@ -416,6 +430,8 @@ internal interface IShaderPreviewDevice : IDisposable
         throw new NotSupportedException($"{BackendName} does not support constant buffer range offsets.");
     }
     void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture);
+    void SetTextureMip(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture, int mipLevel) =>
+        throw new NotSupportedException($"{BackendName} does not support per-mip texture bindings.");
     void SetTextures(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuTextureHandle> textures)
     {
         for (int i = 0; i < textures.Length; i++)
@@ -427,8 +443,14 @@ internal interface IShaderPreviewDevice : IDisposable
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer);
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer);
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer);
+    void SetIndirectArgumentsBuffer(ShaderPreviewProgramKind stage, int slot, GpuIndirectBufferHandle argsBuffer) =>
+        throw new NotSupportedException($"{BackendName} does not support indirect argument shader resource bindings.");
     void SetComputeOutput(int slot, GpuComputeBufferHandle buffer);
     void SetComputeOutput(int slot, GpuTextureHandle texture);
+    void SetComputeOutputMip(int slot, GpuTextureHandle texture, int mipLevel) =>
+        throw new NotSupportedException($"{BackendName} does not support per-mip compute output bindings.");
+    void SetComputeOutputIndirect(int slot, GpuIndirectBufferHandle argsBuffer) =>
+        throw new NotSupportedException($"{BackendName} does not support indirect argument compute output bindings.");
 
     void DrawIndexed(int indexCount, int startIndex = 0);
     void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
@@ -444,6 +466,8 @@ internal interface IShaderPreviewDevice : IDisposable
         }
         throw new NotSupportedException($"{BackendName} does not support instanced indexed drawing.");
     }
+    void DrawIndexedInstancedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset) =>
+        throw new NotSupportedException($"{BackendName} does not support indirect indexed drawing.");
     void DrawVertices(int vertexCount);
     void DrawAppendPoints(GpuAppendBufferHandle appendBuffer);
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
@@ -451,6 +475,8 @@ internal interface IShaderPreviewDevice : IDisposable
     void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample);
     void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice,
         GpuTextureHandle destination, int destinationMip, int destinationSlice);
+    void CopyBufferRegion(GpuComputeBufferHandle srcBuffer, int srcByteOffset, GpuBufferHandle dstBuffer, int dstByteOffset, int byteCount) =>
+        throw new NotSupportedException($"{BackendName} does not support GPU buffer region copies.");
 
     void RequireMultisampling(PreviewTextureFormat format, int sampleCount);
     void RequireVertexRenderTargetArrayIndex();

@@ -340,6 +340,64 @@ internal static partial class ShaderPreviewService
             isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass);
     }
 
+    internal static bool CanPrepareForScene3DWithCachedReader(
+        ShaderPreviewReader reader,
+        int[]? unityVersion,
+        Scene3DShaderPrepareOptions? sceneOptions)
+    {
+        if (reader == null
+            || sceneOptions?.TerrainMesh != null
+            || unityVersion is [2019, 3, ..]
+            || reader is LegacyShaderPreview)
+        {
+            return false;
+        }
+
+        if (SerializedCameraShaderPreview.Find(reader.Name) != null
+            || SplashShadowPreview.IsShadowEffect(reader.Name)
+            || LegacyLightEffectsPreview.IsLightEffect(reader.Name))
+        {
+            return false;
+        }
+
+        for (int s = 0; s < reader.SubShaders.Count; s++)
+        {
+            var passes = reader.SubShaders[s].Passes;
+            for (int p = 0; p < passes.Count; p++)
+            {
+                if (passes[p].Type == PassType.Use)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    internal static ShaderPreviewScene PrepareForScene3DWithReader(
+        ShaderPreviewReader reader,
+        Material material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null,
+        ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        ArgumentNullException.ThrowIfNull(material);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        return PrepareCore(shader: null, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache,
+            sceneOptions ?? Scene3DShaderPrepareOptions.Default, forceLinearSkybox: false,
+            isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass);
+    }
+
     internal static ShaderPreviewScene PrepareHdrpDecalProjectorForScene3D(Shader shader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,

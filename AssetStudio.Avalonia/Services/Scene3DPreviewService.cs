@@ -876,7 +876,86 @@ public sealed record Scene3DFilterOptions(
     bool ShowInactiveObjects,
     bool EnableFrustumCulling,
     IReadOnlySet<int>? VisibleLayers,
-    bool EnableOcclusionCulling = true);
+    bool EnableOcclusionCulling = true,
+    bool EnableLodGroups = true);
+
+internal sealed class Scene3DLodGroupExtractionResult
+{
+    public static readonly Scene3DLodGroupExtractionResult Empty = new(
+        Array.Empty<Scene3DLodGroupInfo>(),
+        new Dictionary<Renderer, (int LodGroupIndex, uint LodMask)>(ReferenceEqualityComparer.Instance),
+        new Dictionary<(string FileName, long PathId), (int LodGroupIndex, uint LodMask)>());
+
+    private readonly Dictionary<Renderer, (int LodGroupIndex, uint LodMask)> _byRenderer;
+    private readonly Dictionary<(string FileName, long PathId), (int LodGroupIndex, uint LodMask)> _byRendererKey;
+
+    public Scene3DLodGroupExtractionResult(
+        IReadOnlyList<Scene3DLodGroupInfo> lodGroups,
+        Dictionary<Renderer, (int LodGroupIndex, uint LodMask)> byRenderer,
+        Dictionary<(string FileName, long PathId), (int LodGroupIndex, uint LodMask)> byRendererKey)
+    {
+        LodGroups = lodGroups;
+        _byRenderer = byRenderer;
+        _byRendererKey = byRendererKey;
+    }
+
+    public IReadOnlyList<Scene3DLodGroupInfo> LodGroups { get; }
+    public bool HasLodGroups => LodGroups.Count > 0;
+
+    public bool TryGetRendererLod(Renderer? renderer, out int lodGroupIndex, out uint lodMask)
+    {
+        if (renderer != null)
+        {
+            if (_byRenderer.TryGetValue(renderer, out var byRef))
+            {
+                lodGroupIndex = byRef.LodGroupIndex;
+                lodMask = byRef.LodMask;
+                return true;
+            }
+
+            if (renderer.m_PathID != 0
+                && TryGetRendererLod(renderer.assetsFile?.fileName, renderer.m_PathID, out lodGroupIndex, out lodMask))
+            {
+                return true;
+            }
+        }
+
+        lodGroupIndex = -1;
+        lodMask = 0u;
+        return false;
+    }
+
+    public bool TryGetRendererLod(string? sourceFileName, long rendererPathId, out int lodGroupIndex, out uint lodMask)
+    {
+        if (rendererPathId != 0 && _byRendererKey.Count > 0)
+        {
+            var fileKey = NormalizeFileKey(sourceFileName);
+            if (_byRendererKey.TryGetValue((fileKey, rendererPathId), out var entry))
+            {
+                lodGroupIndex = entry.LodGroupIndex;
+                lodMask = entry.LodMask;
+                return true;
+            }
+        }
+
+        lodGroupIndex = -1;
+        lodMask = 0u;
+        return false;
+    }
+
+    internal static string NormalizeFileKey(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = fileName.Trim();
+        int slash = trimmed.LastIndexOfAny(new[] { '/', '\\' });
+        string leaf = slash >= 0 ? trimmed[(slash + 1)..] : trimmed;
+        return leaf.ToLowerInvariant();
+    }
+}
 
 public sealed record Scene3DVisibilityResult(
     IReadOnlyList<Scene3DRenderItem> VisibleItems,
@@ -1516,7 +1595,8 @@ public static class Scene3DSceneBuilder
         TypeTreeStore? projectTypeTrees = null,
         CancellationToken cancellationToken = default,
         List<Scene3DReflectionProbeInfo>? reflectionProbes = null,
-        Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null)
+        Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null,
+        Scene3DEphemeralBundleScope? alreadyOpenScope = null)
     {
         environment = null;
         lightmaps = new List<Scene3DLightmapEntry>();
@@ -1561,7 +1641,7 @@ public static class Scene3DSceneBuilder
         }
 
         var cameraData = SceneCameraReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken,
-            reflectionProbes, resolveRef, resolveMaterialMeta);
+            reflectionProbes, resolveRef, resolveMaterialMeta, alreadyOpenScope: alreadyOpenScope);
         if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
             && cameraData.HdrpDecalProjectors is not { Length: > 0 }
             && cameraData.ShaderError == null && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
@@ -1881,7 +1961,7 @@ public static class Scene3DSceneBuilder
             meshResolver: null,
             materialResolver: null,
             colliderMeshResolver: null,
-            lodExclusions: null,
+            lodExtraction: null,
             alreadyLinked: false,
             cancellationToken: default,
             progressCallback: null,
@@ -1901,12 +1981,9 @@ public static class Scene3DSceneBuilder
     {
         ArgumentNullException.ThrowIfNull(roots);
 
-        // Reuse SceneGlbExporter's exact component hydration & LOD0 exclusion pass!
         var collected = new List<GameObject>(Math.Max(roots.Count * 8, 64));
         var visited = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
         var stack = new Stack<GameObject>(Math.Max(roots.Count, 64));
-        bool hasAnyLodGroup = false;
-        var seenFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
 
         for (int i = roots.Count - 1; i >= 0; i--)
         {
@@ -1928,22 +2005,6 @@ public static class Scene3DSceneBuilder
             SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
             collected.Add(go);
 
-            if (!hasAnyLodGroup && go.assetsFile != null && seenFiles.Add(go.assetsFile))
-            {
-                var sf = go.assetsFile;
-                if (sf.Objects != null)
-                {
-                    for (int oi = 0; oi < sf.Objects.Count; oi++)
-                    {
-                        if (sf.Objects[oi] is LODGroup)
-                        {
-                            hasAnyLodGroup = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
             var transform = ResolveTransform(go);
             if (transform?.m_Children == null) continue;
             for (int c = transform.m_Children.Length - 1; c >= 0; c--)
@@ -1960,16 +2021,13 @@ public static class Scene3DSceneBuilder
         }
 
         progressCallback?.Invoke(15, 100, $"Traversing {collected.Count:N0} objects...");
-        var lodExclusions = hasAnyLodGroup
-            ? ModelConverter.ComputeLodGroupExclusions(roots, targetLodLevel: 0, includeInactive: true)
-            : null;
         return BuildFromGameObjectsCore(
             collected,
             sceneTitle,
             meshResolver,
             materialResolver,
             colliderMeshResolver,
-            lodExclusions,
+            lodExtraction: null,
             alreadyLinked: true,
             cancellationToken,
             progressCallback,
@@ -1988,11 +2046,357 @@ public static class Scene3DSceneBuilder
             meshResolver,
             materialResolver: null,
             colliderMeshResolver,
-            lodExclusions: null,
+            lodExtraction: null,
             alreadyLinked: false,
             cancellationToken,
             progressCallback: null,
             surfaceResolver: null);
+
+    /// <summary>
+    /// Extracts Unity <see cref="LODGroup"/> definitions (both enabled and disabled) and builds
+    /// per-renderer <c>(LodGroupIndex, LodMask)</c> memberships for preview-only runtime LOD switching
+    /// without discarding any LOD tier at load time.
+    /// </summary>
+    internal static Scene3DLodGroupExtractionResult ExtractSceneLodGroups(
+        IReadOnlyList<GameObject> gameObjects,
+        Dictionary<Transform, Matrix4x4>? worldMatrixCache = null,
+        HashSet<Transform>? visitingScratch = null,
+        bool traverseChildren = true,
+        CancellationToken cancellationToken = default)
+    {
+        if (gameObjects == null || gameObjects.Count == 0)
+        {
+            return Scene3DLodGroupExtractionResult.Empty;
+        }
+
+        List<Scene3DLodGroupInfo>? lodGroups = null;
+        Dictionary<Renderer, (int LodGroupIndex, uint LodMask)>? byRenderer = null;
+        Dictionary<(string FileName, long PathId), (int LodGroupIndex, uint LodMask)>? byRendererKey = null;
+        HashSet<LODGroup>? seenLodGroups = null;
+        Dictionary<Transform, Matrix4x4>? matrixCache = worldMatrixCache;
+        HashSet<Transform>? visitSet = visitingScratch;
+
+        void RegisterRenderer(
+            Renderer? rend,
+            (string FileName, long PathId) key,
+            int groupIndex,
+            uint tierBit,
+            bool currentGroupEnabled)
+        {
+            if (rend != null)
+            {
+                byRenderer ??= new Dictionary<Renderer, (int, uint)>(ReferenceEqualityComparer.Instance);
+                if (byRenderer.TryGetValue(rend, out var existing))
+                {
+                    if (existing.LodGroupIndex == groupIndex)
+                    {
+                        byRenderer[rend] = (groupIndex, existing.LodMask | tierBit);
+                    }
+                    else if (!lodGroups![existing.LodGroupIndex].Enabled && currentGroupEnabled)
+                    {
+                        byRenderer[rend] = (groupIndex, tierBit);
+                    }
+                }
+                else
+                {
+                    byRenderer[rend] = (groupIndex, tierBit);
+                }
+            }
+
+            if (key.PathId != 0)
+            {
+                byRendererKey ??= new Dictionary<(string, long), (int, uint)>();
+                if (byRendererKey.TryGetValue(key, out var existingKey))
+                {
+                    if (existingKey.LodGroupIndex == groupIndex)
+                    {
+                        byRendererKey[key] = (groupIndex, existingKey.LodMask | tierBit);
+                    }
+                    else if (!lodGroups![existingKey.LodGroupIndex].Enabled && currentGroupEnabled)
+                    {
+                        byRendererKey[key] = (groupIndex, tierBit);
+                    }
+                }
+                else
+                {
+                    byRendererKey[key] = (groupIndex, tierBit);
+                }
+            }
+        }
+
+        void ProcessGameObject(GameObject go)
+        {
+            var components = go.m_Components;
+            if (components == null || components.Length == 0)
+            {
+                return;
+            }
+
+            if (components.Length == 1 && go.m_Transform != null && components[0].m_PathID == go.m_Transform.m_PathID)
+            {
+                return;
+            }
+
+            for (int c = 0; c < components.Length; c++)
+            {
+                var compPtr = components[c];
+                if (compPtr == null || compPtr.IsNull)
+                {
+                    continue;
+                }
+
+                LODGroup? lodGroup = null;
+                if (compPtr.TryGet(out var comp))
+                {
+                    lodGroup = comp as LODGroup;
+                }
+                else if (compPtr.m_FileID == 0 && go.assetsFile != null
+                    && go.assetsFile.TryGetObject(compPtr.m_PathID, out var fallbackObj))
+                {
+                    lodGroup = fallbackObj as LODGroup;
+                }
+
+                if (lodGroup == null || lodGroup.m_LODs == null || lodGroup.m_LODs.Length == 0)
+                {
+                    continue;
+                }
+
+                seenLodGroups ??= new HashSet<LODGroup>(ReferenceEqualityComparer.Instance);
+                if (!seenLodGroups.Add(lodGroup))
+                {
+                    continue;
+                }
+
+                int tierCount = Math.Min(lodGroup.m_LODs.Length, 32);
+                var thresholds = new float[tierCount];
+                bool anyRendererReferenced = false;
+                for (int k = 0; k < tierCount; k++)
+                {
+                    var lod = lodGroup.m_LODs[k];
+                    thresholds[k] = lod != null && float.IsFinite(lod.screenRelativeHeight)
+                        ? MathF.Max(0f, lod.screenRelativeHeight)
+                        : 0f;
+                    if (!anyRendererReferenced && lod?.renderers != null)
+                    {
+                        for (int r = 0; r < lod.renderers.Length; r++)
+                        {
+                            var ptr = lod.renderers[r];
+                            if (ptr != null && !ptr.IsNull)
+                            {
+                                anyRendererReferenced = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!anyRendererReferenced)
+                {
+                    continue;
+                }
+
+                matrixCache ??= new Dictionary<Transform, Matrix4x4>(64, ReferenceEqualityComparer.Instance);
+                visitSet ??= new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+
+                Transform? tr = ResolveTransform(go);
+                Matrix4x4 worldLH = tr != null
+                    ? ResolveWorldMatrix(tr, matrixCache, visitSet)
+                    : Matrix4x4.Identity;
+
+                var localRefLH = new System.Numerics.Vector3(
+                    float.IsFinite(lodGroup.m_LocalReferencePoint.X) ? lodGroup.m_LocalReferencePoint.X : 0f,
+                    float.IsFinite(lodGroup.m_LocalReferencePoint.Y) ? lodGroup.m_LocalReferencePoint.Y : 0f,
+                    float.IsFinite(lodGroup.m_LocalReferencePoint.Z) ? lodGroup.m_LocalReferencePoint.Z : 0f);
+                var worldRefLH = System.Numerics.Vector3.Transform(localRefLH, worldLH);
+                var worldRefRH = new System.Numerics.Vector3(-worldRefLH.X, worldRefLH.Y, worldRefLH.Z);
+
+                float sx = MathF.Sqrt(worldLH.M11 * worldLH.M11 + worldLH.M12 * worldLH.M12 + worldLH.M13 * worldLH.M13);
+                float sy = MathF.Sqrt(worldLH.M21 * worldLH.M21 + worldLH.M22 * worldLH.M22 + worldLH.M23 * worldLH.M23);
+                float sz = MathF.Sqrt(worldLH.M31 * worldLH.M31 + worldLH.M32 * worldLH.M32 + worldLH.M33 * worldLH.M33);
+                float maxScale = MathF.Max(sx, MathF.Max(sy, sz));
+                if (!float.IsFinite(maxScale) || maxScale < 0f)
+                {
+                    maxScale = 1f;
+                }
+
+                float localSize = float.IsFinite(lodGroup.m_Size) && lodGroup.m_Size > 0f ? lodGroup.m_Size : 0f;
+                float worldSize = localSize * maxScale;
+
+                lodGroups ??= new List<Scene3DLodGroupInfo>(16);
+                int groupIndex = lodGroups.Count;
+                lodGroups.Add(new Scene3DLodGroupInfo(
+                    WorldReferencePoint: worldRefRH,
+                    WorldSize: worldSize,
+                    ScreenRelativeTransitionHeights: thresholds,
+                    Enabled: lodGroup.m_Enabled,
+                    FadeMode: lodGroup.m_FadeMode));
+
+                for (int k = 0; k < tierCount; k++)
+                {
+                    var lod = lodGroup.m_LODs[k];
+                    if (lod?.renderers == null || lod.renderers.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    uint tierBit = 1u << k;
+                    for (int r = 0; r < lod.renderers.Length; r++)
+                    {
+                        var rendPtr = lod.renderers[r];
+                        if (rendPtr == null || rendPtr.IsNull)
+                        {
+                            continue;
+                        }
+
+                        var rend = TryResolveLodRenderer(lodGroup, rendPtr);
+                        (string FileName, long PathId) key;
+                        if (rend != null && rend.m_PathID != 0)
+                        {
+                            key = (Scene3DLodGroupExtractionResult.NormalizeFileKey(rend.assetsFile?.fileName), rend.m_PathID);
+                        }
+                        else if (rendPtr.m_PathID != 0)
+                        {
+                            key = (ResolveLodPPtrFileKey(lodGroup.assetsFile, rendPtr.m_FileID), rendPtr.m_PathID);
+                        }
+                        else
+                        {
+                            key = default;
+                        }
+
+                        RegisterRenderer(rend, key, groupIndex, tierBit, lodGroup.m_Enabled);
+                    }
+                }
+            }
+        }
+
+        if (!traverseChildren)
+        {
+            for (int i = 0; i < gameObjects.Count; i++)
+            {
+                if ((i & 511) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                var go = gameObjects[i];
+                if (go != null)
+                {
+                    ProcessGameObject(go);
+                }
+            }
+        }
+        else
+        {
+            var visited = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+            var stack = new Stack<GameObject>(Math.Max(gameObjects.Count, 32));
+            for (int i = gameObjects.Count - 1; i >= 0; i--)
+            {
+                var go = gameObjects[i];
+                if (go != null && visited.Add(go))
+                {
+                    stack.Push(go);
+                }
+            }
+
+            int processed = 0;
+            while (stack.Count > 0)
+            {
+                if ((processed++ & 511) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                var go = stack.Pop();
+                ProcessGameObject(go);
+
+                var tr = ResolveTransform(go);
+                if (tr?.m_Children == null)
+                {
+                    continue;
+                }
+
+                for (int c = tr.m_Children.Length - 1; c >= 0; c--)
+                {
+                    var childPtr = tr.m_Children[c];
+                    if (childPtr != null && !childPtr.IsNull
+                        && childPtr.TryGet(out var childTr)
+                        && childTr?.m_GameObject != null
+                        && childTr.m_GameObject.TryGet(out var childGo)
+                        && childGo != null
+                        && visited.Add(childGo))
+                    {
+                        stack.Push(childGo);
+                    }
+                }
+            }
+        }
+
+        if (lodGroups == null || lodGroups.Count == 0)
+        {
+            return Scene3DLodGroupExtractionResult.Empty;
+        }
+
+        return new Scene3DLodGroupExtractionResult(
+            lodGroups,
+            byRenderer ?? new Dictionary<Renderer, (int, uint)>(ReferenceEqualityComparer.Instance),
+            byRendererKey ?? new Dictionary<(string, long), (int, uint)>());
+    }
+
+    private static Renderer? TryResolveLodRenderer(LODGroup lodGroup, PPtr<Renderer> rendPtr)
+    {
+        if (rendPtr.TryGet(out var resolved) && resolved != null)
+        {
+            return resolved;
+        }
+
+        if (rendPtr.m_PathID == 0)
+        {
+            return null;
+        }
+
+        if (rendPtr.m_FileID == 0 && lodGroup.assetsFile != null
+            && lodGroup.assetsFile.TryGetObject(rendPtr.m_PathID, out var localObj)
+            && localObj is Renderer localRend)
+        {
+            return localRend;
+        }
+
+        var manager = lodGroup.assetsFile?.assetsManager;
+        if (manager != null)
+        {
+            var files = manager.assetsFileList;
+            for (int i = 0; i < files.Count; i++)
+            {
+                if (files[i].TryGetObject(rendPtr.m_PathID, out var obj) && obj is Renderer found)
+                {
+                    return found;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string ResolveLodPPtrFileKey(SerializedFile? ownerFile, int fileId)
+    {
+        if (ownerFile == null)
+        {
+            return string.Empty;
+        }
+
+        if (fileId == 0)
+        {
+            return Scene3DLodGroupExtractionResult.NormalizeFileKey(ownerFile.fileName);
+        }
+
+        int extIndex = fileId - 1;
+        if (ownerFile.m_Externals != null && (uint)extIndex < (uint)ownerFile.m_Externals.Count)
+        {
+            return Scene3DLodGroupExtractionResult.NormalizeFileKey(ownerFile.m_Externals[extIndex].fileName);
+        }
+
+        return string.Empty;
+    }
 
     /// <summary>
     /// Builds a memory-less <see cref="Scene3DPreviewSnapshot"/> directly from a persisted SQLite
@@ -2134,6 +2538,7 @@ public static class Scene3DSceneBuilder
             Environment = layout.Environment,
             Lightmaps = layout.Lightmaps ?? Array.Empty<Scene3DLightmapEntry>(),
             ReflectionProbes = layout.ReflectionProbes ?? Array.Empty<Scene3DReflectionProbeInfo>(),
+            LodGroups = layout.LodGroups is { Count: > 0 } ? layout.LodGroups : null,
             BoundsMin = layout.BoundsMin,
             BoundsMax = layout.BoundsMax,
             FocusBoundsMin = layout.FocusBoundsMin,
@@ -2247,6 +2652,8 @@ public static class Scene3DSceneBuilder
             LightProbeUsage = entry.LightProbeUsage,
             RenderingLayerMask = entry.RenderingLayerMask,
             IsVertexColorMaterial = entry.IsVertexColorMaterial,
+            LodGroupIndex = entry.LodGroupIndex,
+            LodMask = entry.LodMask,
             GameObjectPathId = entry.GameObjectPathId,
             SourceFileName = entry.SourceFileName
         };
@@ -2421,6 +2828,7 @@ public static class Scene3DSceneBuilder
             Environment = layout.Environment,
             Lightmaps = layout.Lightmaps ?? Array.Empty<Scene3DLightmapEntry>(),
             ReflectionProbes = layout.ReflectionProbes ?? Array.Empty<Scene3DReflectionProbeInfo>(),
+            LodGroups = layout.LodGroups is { Count: > 0 } ? layout.LodGroups : null,
             BoundsMin = layout.BoundsMin,
             BoundsMax = layout.BoundsMax,
             FocusBoundsMin = layout.FocusBoundsMin,
@@ -2446,7 +2854,7 @@ public static class Scene3DSceneBuilder
         Func<Renderer, Mesh?>? meshResolver,
         Func<Renderer, Mesh, int, Material?>? materialResolver,
         Func<PPtr<Mesh>, Mesh?>? colliderMeshResolver,
-        LodGroupExclusionResult? lodExclusions,
+        Scene3DLodGroupExtractionResult? lodExtraction,
         bool alreadyLinked,
         CancellationToken cancellationToken,
         Action<int, int, string>? progressCallback,
@@ -2479,6 +2887,13 @@ public static class Scene3DSceneBuilder
                 if (sf != null) seenSceneFiles.Add(sf);
             }
         }
+
+        lodExtraction ??= ExtractSceneLodGroups(
+            gameObjects,
+            worldMatrixCache,
+            visitingScratch,
+            traverseChildren: false,
+            cancellationToken: cancellationToken);
 
         int secondaryTextureCount = 0;
 
@@ -2648,12 +3063,14 @@ public static class Scene3DSceneBuilder
 
             if (renderer is SpriteRenderer spriteRenderer)
             {
-                if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
+                if (spriteRenderer.m_Sprite.TryGet(out var sprite) && sprite != null)
                 {
-                    skippedLodCount++;
-                }
-                else if (spriteRenderer.m_Sprite.TryGet(out var sprite) && sprite != null)
-                {
+                    int spriteLodGroupIndex = -1;
+                    uint spriteLodMask = 0u;
+                    if (lodExtraction.HasLodGroups)
+                    {
+                        lodExtraction.TryGetRendererLod(renderer, out spriteLodGroupIndex, out spriteLodMask);
+                    }
                     Texture2D? spriteTexture = null;
                     string textureId = string.Empty;
                     var spriteTexturePtr = sprite.m_RD.texture;
@@ -2755,6 +3172,8 @@ public static class Scene3DSceneBuilder
                             ReflectionProbeUsage = spriteRenderer.m_ReflectionProbeUsage,
                             LightProbeUsage = spriteRenderer.m_LightProbeUsage,
                             RenderingLayerMask = spriteRenderer.m_RenderingLayerMask,
+                            LodGroupIndex = spriteLodGroupIndex,
+                            LodMask = spriteLodMask,
                             GameObjectPathId = go.m_PathID,
                             SourceFileName = sourceFile
                         });
@@ -2774,11 +3193,12 @@ public static class Scene3DSceneBuilder
                     unassignedMeshRenderers++;
                     goto CollectColliders;
                 }
-                // Skip non-LOD0 renderers (same LODGroup filter as SceneGlbExporter)
-                if (lodExclusions != null && lodExclusions.IsExcluded(renderer))
+
+                int rendererLodGroupIndex = -1;
+                uint rendererLodMask = 0u;
+                if (lodExtraction.HasLodGroups)
                 {
-                    skippedLodCount++;
-                    goto CollectColliders;
+                    lodExtraction.TryGetRendererLod(renderer, out rendererLodGroupIndex, out rendererLodMask);
                 }
 
                 bool isShadowsOnly = renderer.m_CastShadows == Renderer.ShadowCastingModeShadowsOnly;
@@ -2968,6 +3388,8 @@ public static class Scene3DSceneBuilder
                             LightProbeUsage = renderer.m_LightProbeUsage,
                             RenderingLayerMask = renderer.m_RenderingLayerMask,
                             IsVertexColorMaterial = surface.IsVertexColorMaterial,
+                            LodGroupIndex = rendererLodGroupIndex,
+                            LodMask = rendererLodMask,
                             GameObjectPathId = go.m_PathID,
                             SourceFileName = sourceFile
                         });
@@ -3075,6 +3497,7 @@ public static class Scene3DSceneBuilder
             Environment = environment,
             Lightmaps = lightmaps,
             ReflectionProbes = collectedProbes,
+            LodGroups = lodExtraction.LodGroups.Count > 0 ? lodExtraction.LodGroups : null,
             BoundsMin = sceneMin,
             BoundsMax = sceneMax,
             FocusBoundsMin = focusMin,

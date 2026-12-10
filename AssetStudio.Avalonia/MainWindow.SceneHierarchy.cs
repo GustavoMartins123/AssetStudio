@@ -23,6 +23,7 @@ public partial class MainWindow
     private readonly SemaphoreSlim _lazySceneLoadGate = new(1, 1);
     private readonly object _inFlightLazySceneLoadsLock = new();
     private readonly Dictionary<GameObjectNode, Task> _inFlightLazySceneLoads = new(ReferenceEqualityComparer.Instance);
+    private readonly HydratedLazySceneLru _hydratedLazySceneLru = new(HydratedLazySceneLru.DefaultMaxHydratedScenes);
     private CancellationTokenSource? _lazySceneHierarchyCts;
     private long _containersIndexSessionId = -1;
     private int _containersIndexAssetCount = -1;
@@ -176,6 +177,7 @@ public partial class MainWindow
         {
             _inFlightLazySceneLoads.Clear();
         }
+        _hydratedLazySceneLru.Clear();
         Interlocked.Increment(ref _containerPreviewRequestId);
     }
 
@@ -323,6 +325,7 @@ public partial class MainWindow
                 }
 
                 SceneHierarchy.SetLazySceneRoots(lazyRoots, realGeometryCount);
+                _hydratedLazySceneLru.RetainOnly(new HashSet<GameObjectNode>(lazyRoots, ReferenceEqualityComparer.Instance));
                 SceneHierarchy.CanRefresh = assetsManager.ProjectIndex.Count > 0 || lazyRoots.Count > 0;
                 if (!ReferenceEquals(SceneTreeView.ItemsSource, SceneHierarchy.VisibleNodes))
                 {
@@ -573,6 +576,8 @@ public partial class MainWindow
                         sceneTreeNodes.Add(sceneRootNode);
                     }
 
+                    TrackAndEnforceHydratedLazySceneCap(sceneRootNode, expansionResult.LoadedSceneFiles);
+
                     SceneHierarchy.InvalidateSearchCache();
                     StatusStripUpdate(string.Create(
                         CultureInfo.InvariantCulture,
@@ -592,6 +597,7 @@ public partial class MainWindow
                         }
                     });
                     sceneRootNode.IsSceneLoaded = true;
+                    TrackAndEnforceHydratedLazySceneCap(sceneRootNode, expansionResult.LoadedSceneFiles);
                     StatusStripUpdate($"Scene '{descriptor.Name}': {expansionResult.ErrorMessage}");
                 }
 
@@ -988,6 +994,15 @@ public partial class MainWindow
             return;
         }
 
+        if (assetsManager.LazyLoading)
+        {
+            var selectedSceneRoot = SceneGlbExportService.FindSceneRootNode(selectedNode);
+            if (selectedSceneRoot.IsLazySceneRoot && selectedSceneRoot.IsSceneLoaded)
+            {
+                _hydratedLazySceneLru.Touch(selectedSceneRoot);
+            }
+        }
+
         if (selectedNode.IsLazySceneRoot && !selectedNode.IsSceneLoaded)
         {
             var hint = selectedNode.IsSceneLoading
@@ -1250,12 +1265,20 @@ public partial class MainWindow
                 // Transparently hydrate lightweight SQLite-cached GameObjectNode on demand when clicked.
                 if (node.GameObject == null && node.CachedGameObjectPathId != 0)
                 {
-                    SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
+                    var hydratedGo = SceneHierarchyBuilderService.TryHydrateCachedGameObjectNode(
                         assetsManager,
                         node,
                         resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
                         beforeLoadFile: RemovePendingFileFromProgressiveQueue,
                         cancellationToken: token);
+                    if (hydratedGo?.assetsFile != null)
+                    {
+                        var hydratedSceneRoot = SceneGlbExportService.FindSceneRootNode(node);
+                        if (hydratedSceneRoot.IsLazySceneRoot && hydratedSceneRoot.IsSceneLoaded)
+                        {
+                            _hydratedLazySceneLru.AttachFiles(hydratedSceneRoot, new[] { hydratedGo.assetsFile });
+                        }
+                    }
                 }
 
                 Dictionary<string, AssetReferenceItem>? semanticLookup = null;
@@ -1354,6 +1377,485 @@ public partial class MainWindow
     private void LinkAssetItemsToSceneNodes(Dictionary<GameObject, GameObjectNode> treeNodeDictionary, Dictionary<Object, AssetItem> objectAssetItemDic)
     {
         LinkAssetItemsToSceneNodesBackground(assetsManager.assetsFileList, treeNodeDictionary, objectAssetItemDic);
+    }
+
+    private void TrackAndEnforceHydratedLazySceneCap(GameObjectNode sceneRootNode, IReadOnlyList<SerializedFile>? loadedFiles)
+    {
+        if (!assetsManager.LazyLoading || sceneRootNode == null || !sceneRootNode.IsLazySceneRoot)
+        {
+            return;
+        }
+
+        var associatedFiles = CollectLoadedSerializedFilesForDescriptor(sceneRootNode.LazyScene, loadedFiles);
+        _hydratedLazySceneLru.RecordHydrated(sceneRootNode, associatedFiles);
+
+        if (_hydratedLazySceneLru.Count <= _hydratedLazySceneLru.MaxHydratedScenes)
+        {
+            return;
+        }
+
+        var protectedFiles = BuildProtectedSceneHierarchyFileNames();
+        var protectedRoot = GetSelectedSceneRootForProtection();
+        var activePreviewTitle = ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading
+            ? (ViewModel.Scene3DPreview.CurrentSnapshot?.SceneTitle ?? _scene3DShaderSnapshot?.SceneTitle)
+            : null;
+
+        bool IsSceneProtected(GameObjectNode candidateRoot)
+        {
+            if (ReferenceEquals(candidateRoot, sceneRootNode) || ReferenceEquals(candidateRoot, protectedRoot))
+            {
+                return true;
+            }
+
+            lock (_inFlightLazySceneLoadsLock)
+            {
+                if (_inFlightLazySceneLoads.ContainsKey(candidateRoot))
+                {
+                    return true;
+                }
+            }
+
+            var desc = candidateRoot.LazyScene;
+            if (desc != null)
+            {
+                if (!string.IsNullOrWhiteSpace(activePreviewTitle)
+                    && string.Equals(desc.Name, activePreviewTitle, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(desc.SerializedFileName)
+                    && protectedFiles.Contains(desc.SerializedFileName))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        var evicted = _hydratedLazySceneLru.EvictExcess(IsSceneProtected, out var filesHeldByKeptScenes);
+        if (evicted.Count == 0)
+        {
+            return;
+        }
+
+        // Enrich evicted scene entries with any SerializedFiles hydrated lazily after initial SQLite expansion.
+        var enrichedEvicted = new List<HydratedLazySceneLru.EvictedLazyScene>(evicted.Count);
+        for (int i = 0; i < evicted.Count; i++)
+        {
+            var entry = evicted[i];
+            var allFiles = CollectLoadedSerializedFilesForDescriptor(entry.SceneRoot.LazyScene, entry.AssociatedFiles);
+            enrichedEvicted.Add(new HydratedLazySceneLru.EvictedLazyScene(entry.SceneRoot, allFiles));
+        }
+
+        bool IsFileProtected(SerializedFile sf)
+        {
+            if (!string.IsNullOrWhiteSpace(sf.fileName) && protectedFiles.Contains(sf.fileName))
+            {
+                return true;
+            }
+
+            return ReferenceEquals(sf, currentPreviewTexture?.assetsFile)
+                || ReferenceEquals(sf, currentPreviewSprite?.assetsFile)
+                || ReferenceEquals(sf, currentPreviewMesh?.assetsFile)
+                || ReferenceEquals(sf, currentPreviewAvatar?.assetsFile)
+                || ReferenceEquals(sf, currentPreviewAnimationClip?.assetsFile)
+                || ReferenceEquals(sf, currentPreviewVideoClip?.assetsFile);
+        }
+
+        HydratedLazySceneLru.DehydrateEvictedScenes(
+            enrichedEvicted,
+            assetsManager,
+            filesHeldByKeptScenes,
+            IsFileProtected,
+            onNodeDehydrated: root => sceneTreeNodes.Remove(root));
+    }
+
+    private GameObjectNode? GetSelectedSceneRootForProtection()
+    {
+        var selected = SceneTreeView?.SelectedItem as GameObjectNode ?? SceneHierarchy.SelectedNode;
+        while (selected != null && selected.IsPlaceholder)
+        {
+            selected = selected.Parent;
+        }
+
+        return selected != null ? SceneGlbExportService.FindSceneRootNode(selected) : null;
+    }
+
+    private HashSet<string> BuildProtectedSceneHierarchyFileNames()
+    {
+        var protectedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectSnapshotFileNames(ViewModel.Scene3DPreview.CurrentSnapshot, protectedFileNames);
+        CollectSnapshotFileNames(_scene3DShaderSnapshot, protectedFileNames);
+        return protectedFileNames;
+    }
+
+    private static void CollectSnapshotFileNames(Scene3DPreviewSnapshot? snapshot, HashSet<string> target)
+    {
+        if (snapshot == null)
+        {
+            return;
+        }
+
+        var meshes = snapshot.UniqueMeshes;
+        for (int i = 0; i < meshes.Count; i++)
+        {
+            var fileName = meshes[i]?.MeshSourceFileName;
+            if (!string.IsNullOrWhiteSpace(fileName))
+            {
+                target.Add(fileName);
+            }
+        }
+
+        var textures = snapshot.UniqueTextures;
+        for (int i = 0; i < textures.Count; i++)
+        {
+            var uniqueId = textures[i]?.AssetUniqueId;
+            if (!string.IsNullOrWhiteSpace(uniqueId))
+            {
+                int hashIdx = uniqueId.IndexOf('#');
+                var fileName = hashIdx > 0 ? uniqueId.Substring(0, hashIdx) : uniqueId;
+                if (!string.IsNullOrWhiteSpace(fileName))
+                {
+                    target.Add(fileName);
+                }
+            }
+        }
+
+        var items = snapshot.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null) continue;
+            if (!string.IsNullOrWhiteSpace(item.SourceFileName))
+            {
+                target.Add(item.SourceFileName);
+            }
+            if (!string.IsNullOrWhiteSpace(item.MaterialSourceFileName))
+            {
+                target.Add(item.MaterialSourceFileName);
+            }
+            if (!string.IsNullOrWhiteSpace(item.MeshSourceFileName))
+            {
+                target.Add(item.MeshSourceFileName);
+            }
+        }
+    }
+
+    private List<SerializedFile> CollectLoadedSerializedFilesForDescriptor(
+        LazySceneDescriptor? descriptor,
+        IReadOnlyList<SerializedFile>? explicitFiles)
+    {
+        var result = new List<SerializedFile>(4);
+        var seen = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+
+        if (explicitFiles != null)
+        {
+            for (int i = 0; i < explicitFiles.Count; i++)
+            {
+                var sf = explicitFiles[i];
+                if (sf != null && seen.Add(sf))
+                {
+                    result.Add(sf);
+                }
+            }
+        }
+
+        if (descriptor == null)
+        {
+            return result;
+        }
+
+        var expectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(descriptor.SerializedFileName))
+        {
+            expectedNames.Add(descriptor.SerializedFileName);
+        }
+        if (descriptor.CompanionStageFiles != null)
+        {
+            for (int i = 0; i < descriptor.CompanionStageFiles.Count; i++)
+            {
+                var compName = descriptor.CompanionStageFiles[i].SerializedFileName;
+                if (!string.IsNullOrWhiteSpace(compName))
+                {
+                    expectedNames.Add(compName);
+                }
+            }
+        }
+
+        SerializedFile[] loadedSnapshot;
+        lock (assetsManager.loadLock)
+        {
+            loadedSnapshot = assetsManager.assetsFileList.ToArray();
+        }
+
+        for (int i = 0; i < loadedSnapshot.Length; i++)
+        {
+            var sf = loadedSnapshot[i];
+            if (sf == null) continue;
+
+            bool matched = (!string.IsNullOrWhiteSpace(sf.fileName) && expectedNames.Contains(sf.fileName))
+                || (!string.IsNullOrWhiteSpace(descriptor.OriginalPath)
+                    && (string.Equals(sf.originalPath, descriptor.OriginalPath, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(sf.fullName, descriptor.OriginalPath, StringComparison.OrdinalIgnoreCase)));
+
+            if (matched && seen.Add(sf))
+            {
+                result.Add(sf);
+            }
+        }
+
+        return result;
+    }
+}
+
+/// <summary>
+/// Bounded LRU tracker for hydrated lazy scenes in the Scene Hierarchy tree.
+/// When the number of expanded scenes exceeds <see cref="MaxHydratedScenes"/>, the oldest
+/// non-protected scenes are dehydrated back to their lazy placeholder node and their
+/// non-shared <see cref="SerializedFile"/> materialized object caches are trimmed cleanly.
+/// </summary>
+internal sealed class HydratedLazySceneLru
+{
+    internal const int DefaultMaxHydratedScenes = 3;
+
+    internal readonly record struct EvictedLazyScene(
+        GameObjectNode SceneRoot,
+        IReadOnlyList<SerializedFile> AssociatedFiles);
+
+    private sealed class Entry(GameObjectNode sceneRoot)
+    {
+        public GameObjectNode SceneRoot { get; } = sceneRoot;
+        public HashSet<SerializedFile> AssociatedFiles { get; } = new(ReferenceEqualityComparer.Instance);
+    }
+
+    private readonly object _gate = new();
+    private readonly LinkedList<Entry> _lru = new();
+    private readonly Dictionary<GameObjectNode, LinkedListNode<Entry>> _entries = new(ReferenceEqualityComparer.Instance);
+    private readonly int _maxHydratedScenes;
+
+    internal HydratedLazySceneLru(int maxHydratedScenes = DefaultMaxHydratedScenes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxHydratedScenes);
+        _maxHydratedScenes = maxHydratedScenes;
+    }
+
+    internal int MaxHydratedScenes => _maxHydratedScenes;
+
+    internal int Count
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _entries.Count;
+            }
+        }
+    }
+
+    internal void RecordHydrated(GameObjectNode sceneRoot, IEnumerable<SerializedFile>? loadedFiles = null)
+    {
+        ArgumentNullException.ThrowIfNull(sceneRoot);
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue(sceneRoot, out var node))
+            {
+                node = new LinkedListNode<Entry>(new Entry(sceneRoot));
+                _lru.AddFirst(node);
+                _entries.Add(sceneRoot, node);
+            }
+            else if (!ReferenceEquals(_lru.First, node))
+            {
+                _lru.Remove(node);
+                _lru.AddFirst(node);
+            }
+
+            if (loadedFiles != null)
+            {
+                foreach (var sf in loadedFiles)
+                {
+                    if (sf != null)
+                    {
+                        node.Value.AssociatedFiles.Add(sf);
+                    }
+                }
+            }
+        }
+    }
+
+    internal void AttachFiles(GameObjectNode sceneRoot, IEnumerable<SerializedFile>? files)
+    {
+        if (sceneRoot == null || files == null)
+        {
+            return;
+        }
+
+        RecordHydrated(sceneRoot, files);
+    }
+
+    internal void Touch(GameObjectNode sceneRoot)
+    {
+        if (sceneRoot == null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_entries.TryGetValue(sceneRoot, out var node) && !ReferenceEquals(_lru.First, node))
+            {
+                _lru.Remove(node);
+                _lru.AddFirst(node);
+            }
+        }
+    }
+
+    internal void RetainOnly(ISet<GameObjectNode> validRoots)
+    {
+        ArgumentNullException.ThrowIfNull(validRoots);
+        lock (_gate)
+        {
+            var current = _lru.First;
+            while (current != null)
+            {
+                var next = current.Next;
+                if (!validRoots.Contains(current.Value.SceneRoot))
+                {
+                    _lru.Remove(current);
+                    _entries.Remove(current.Value.SceneRoot);
+                }
+                current = next;
+            }
+        }
+    }
+
+    internal void Clear()
+    {
+        lock (_gate)
+        {
+            _lru.Clear();
+            _entries.Clear();
+        }
+    }
+
+    internal List<EvictedLazyScene> EvictExcess(
+        Func<GameObjectNode, bool>? isSceneProtected,
+        out HashSet<SerializedFile> filesHeldByKeptScenes)
+    {
+        var evicted = new List<EvictedLazyScene>();
+        filesHeldByKeptScenes = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+
+        lock (_gate)
+        {
+            var cursor = _lru.Last;
+            while (_entries.Count > _maxHydratedScenes && cursor != null)
+            {
+                var prev = cursor.Previous;
+                var entry = cursor.Value;
+                if (isSceneProtected == null || !isSceneProtected(entry.SceneRoot))
+                {
+                    _lru.Remove(cursor);
+                    _entries.Remove(entry.SceneRoot);
+                    evicted.Add(new EvictedLazyScene(
+                        entry.SceneRoot,
+                        entry.AssociatedFiles.Count == 0
+                            ? Array.Empty<SerializedFile>()
+                            : entry.AssociatedFiles.ToArray()));
+                }
+                cursor = prev;
+            }
+
+            foreach (var kept in _lru)
+            {
+                foreach (var sf in kept.AssociatedFiles)
+                {
+                    filesHeldByKeptScenes.Add(sf);
+                }
+            }
+        }
+
+        return evicted;
+    }
+
+    internal static int DehydrateEvictedScenes(
+        IReadOnlyList<EvictedLazyScene> evictedScenes,
+        AssetsManager? assetsManager,
+        ISet<SerializedFile>? filesHeldByKeptScenes,
+        Func<SerializedFile, bool>? isFileProtected = null,
+        Action<GameObjectNode>? onNodeDehydrated = null)
+    {
+        if (evictedScenes == null || evictedScenes.Count == 0)
+        {
+            return 0;
+        }
+
+        var filesToTrim = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < evictedScenes.Count; i++)
+        {
+            var evicted = evictedScenes[i];
+            var root = evicted.SceneRoot;
+            if (root != null)
+            {
+                root.IsSceneLoading = false;
+                root.IsSceneLoaded = false;
+                root.IsExpanded = false;
+                root.ReplaceChildren(new[]
+                {
+                    new GameObjectNode
+                    {
+                        Name = SceneHierarchyBuilderService.LazyExpandPlaceholderText,
+                        IsPlaceholder = true
+                    }
+                });
+                if (root.LazyScene != null)
+                {
+                    root.Subtitle = root.LazyScene.FormatStatsSubtitle();
+                }
+                onNodeDehydrated?.Invoke(root);
+            }
+
+            if (evicted.AssociatedFiles != null)
+            {
+                for (int f = 0; f < evicted.AssociatedFiles.Count; f++)
+                {
+                    var sf = evicted.AssociatedFiles[f];
+                    if (sf != null)
+                    {
+                        filesToTrim.Add(sf);
+                    }
+                }
+            }
+        }
+
+        int trimmedFileCount = 0;
+        foreach (var sf in filesToTrim)
+        {
+            if (filesHeldByKeptScenes != null && filesHeldByKeptScenes.Contains(sf))
+            {
+                continue;
+            }
+            if (isFileProtected != null && isFileProtected(sf))
+            {
+                continue;
+            }
+            if (!string.IsNullOrWhiteSpace(sf.fileName)
+                && assetsManager?.ShouldKeepFileCallback?.Invoke(sf.fileName) == true)
+            {
+                continue;
+            }
+
+            assetsManager?.ProjectIndex?.Arena?.ClearRealObjectsForSourceFile(sf);
+            sf.ClearMaterializedObjects();
+            trimmedFileCount++;
+        }
+
+        if (trimmedFileCount > 0)
+        {
+            assetsManager?.LruCache?.RemoveUnloaded();
+        }
+
+        return trimmedFileCount;
     }
 }
 

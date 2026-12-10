@@ -42,12 +42,12 @@ namespace AssetStudio.Indexing
         private const int WriteBusyTimeoutSeconds = 60;
         private const int ReadBusyTimeoutSeconds = 5;
         private const int DefaultPageSizeBytes = 8192;
-        private const int ConnectionCacheSizeKiB = -65536;
+        private const int ConnectionCacheSizeKiB = -8192;
         private const long ConnectionMmapSizeBytes = 268435456;
         private const int SqliteErrorGeneric = 1;
         private const int SqliteErrorCantOpen = 14;
         private const int SqliteErrorNotADb = 26;
-        internal static readonly int MaxIdleReadConnectionsPerDatabase = Math.Clamp(Environment.ProcessorCount, 4, 16);
+        internal static readonly int MaxIdleReadConnectionsPerDatabase = 4;
         private static readonly object WriteGate = new object();
         private static readonly ConcurrentDictionary<string, long> s_dbWriteGenerations =
             new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);

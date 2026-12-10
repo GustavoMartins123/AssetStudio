@@ -37,7 +37,8 @@ namespace AssetStudio.Avalonia
         MaterialLivePreviewOverride? LiveMaterialOverride = null,
         IReadOnlyDictionary<Scene3DEditKey, MaterialLivePreviewOverride>? SessionMaterialOverrides = null,
         IReadOnlyDictionary<int, MaterialLiveTexturePayload>? SessionTextureOverrides = null,
-        bool Uses2DRenderer = false);
+        bool Uses2DRenderer = false,
+        bool EnableGpuOcclusionCulling = false);
 
     public partial class MeshPreviewControl
     {
@@ -392,6 +393,8 @@ void main()
         private bool lastObservedShaderEnableShadows = true;
         private bool lastObservedShaderEnableSkybox = true;
         private bool lastObservedShaderEnableSceneFog = true;
+        private bool lastObservedShaderEnableLodGroups = true;
+        private bool lastObservedShaderEnableOcclusionCulling = true;
         private long lastSceneCameraMoveTimestamp;
         private long lastSceneCameraLiveNotifyTimestamp;
         private volatile bool isSceneCameraPointerDragging;
@@ -464,6 +467,7 @@ void main()
         {
             pendingScene3DShaderFrame = null;
             pendingScene3DShaderViewProj = null;
+            Volatile.Write(ref uploadedScene3DShaderFrame, null);
             pendingReleaseSceneShaderTextures = true;
         }
 
@@ -613,6 +617,18 @@ void main()
                 if (vm.EnableSceneFog != lastObservedShaderEnableSceneFog)
                 {
                     lastObservedShaderEnableSceneFog = vm.EnableSceneFog;
+                    changed = true;
+                }
+
+                if (vm.EnableLodGroups != lastObservedShaderEnableLodGroups)
+                {
+                    lastObservedShaderEnableLodGroups = vm.EnableLodGroups;
+                    changed = true;
+                }
+
+                if (vm.EnableOcclusionCulling != lastObservedShaderEnableOcclusionCulling)
+                {
+                    lastObservedShaderEnableOcclusionCulling = vm.EnableOcclusionCulling;
                     changed = true;
                 }
             }
@@ -912,6 +928,13 @@ void main()
                     Volatile.Read(ref sceneOccluderMeshVersion));
 
             var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            var activeLodMasks = EvaluateSceneActiveLodMasks(
+                accelerator,
+                in projection,
+                eye,
+                filters.EnableLodGroups,
+                ref sceneShaderActiveLodMasksScratch);
+            bool hasLodMasks = !activeLodMasks.IsEmpty;
             bool includeInactive = filters.ShowInactiveObjects;
             int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
             bool enableFrustum = filters.EnableFrustumCulling;
@@ -979,6 +1002,11 @@ void main()
                         }
 
                         if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                        {
+                            continue;
+                        }
+
+                        if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
                         {
                             continue;
                         }
@@ -1073,6 +1101,11 @@ void main()
                             continue;
                         }
 
+                        if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
+                        {
+                            continue;
+                        }
+
                         var fogItem = snapshotItems[origIndexSpan[slot]];
                         if (hasLiveEditFilters && IsItemLiveEditedForShaderView(fogItem, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
                         {
@@ -1113,6 +1146,11 @@ void main()
                                 continue;
                             }
 
+                            if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
+                            {
+                                continue;
+                            }
+
                             var animItem = snapshotItems[origIndexSpan[slot]];
                             if (hasLiveEditFilters && IsItemLiveEditedForShaderView(animItem, liveMaterial, sessionMaterialKeys, sessionTextureIndices))
                             {
@@ -1144,6 +1182,11 @@ void main()
 
                         uint flags = flagsSpan[slot];
                         if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                        {
+                            continue;
+                        }
+
+                        if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
                         {
                             continue;
                         }
@@ -1203,6 +1246,11 @@ void main()
                         }
 
                         if (!accelerator.MatchesLayerFilter(slot, visibleLayerMask, hasOutOfRangeLayers, filters.VisibleLayers))
+                        {
+                            continue;
+                        }
+
+                        if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
                         {
                             continue;
                         }
@@ -1283,6 +1331,11 @@ void main()
                     var (slot, transformOverride) = sceneOverrideMatchesScratch[mi];
                     var item = snapshotItems[origIndexSpan[slot]];
                     if (item.IsCollider)
+                    {
+                        continue;
+                    }
+
+                    if (hasLodMasks && !accelerator.PassesLodMask(slot, activeLodMasks))
                     {
                         continue;
                     }
@@ -1372,7 +1425,8 @@ void main()
                 LiveMaterialOverride: liveMaterial,
                 SessionMaterialOverrides: sessionMaterialOverrides,
                 SessionTextureOverrides: sessionTextureOverrides,
-                Uses2DRenderer: vm.Uses2DRenderer);
+                Uses2DRenderer: vm.Uses2DRenderer,
+                EnableGpuOcclusionCulling: filters.EnableOcclusionCulling);
         }
 
         private static bool PassesShadowCasterFilterWithOverride(

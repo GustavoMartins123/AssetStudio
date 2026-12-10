@@ -22,6 +22,7 @@ namespace AssetStudio
         public abstract IReadOnlySet<string> PropertyKeywords { get; }
         public virtual IReadOnlyList<string> DefaultKeywords => [];
         public abstract IReadOnlyList<ShaderPreviewSubShader> SubShaders { get; }
+        public virtual long EstimatedMemoryBytes => 0;
 
         public static bool SupportsVersion(int[] version) =>
             version is not null && (IsLegacyVersion(version) || SupportsSerializedVersion(version));
