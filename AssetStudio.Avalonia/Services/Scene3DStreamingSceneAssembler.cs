@@ -270,7 +270,8 @@ public static class Scene3DStreamingSceneAssembler
                 out lightmaps,
                 resolveDiskPathByFileName,
                 mainAssetsManager.TypeTreeStore,
-                cancellationToken);
+                cancellationToken,
+                collectedProbes);
         }
         else if (descriptor != null)
         {
@@ -352,7 +353,8 @@ public static class Scene3DStreamingSceneAssembler
                 out lightmaps,
                 resolveDiskPathByFileName,
                 mainAssetsManager.TypeTreeStore,
-                cancellationToken);
+                cancellationToken,
+                collectedProbes);
             // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects, Transforms & Lights BEFORE Pass 2!
         }
 

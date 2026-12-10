@@ -652,7 +652,7 @@ internal static partial class ShaderPreviewService
                     : enabled;
                 var pass = hdrpColorPass != null
                     ? WithReaderLock(owner, () => HdrpRenderPipelineProvider.PreparePass(
-                        owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions))
+                        owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions, renderQueue))
                     : PrepareColorPassWithFallback(
                         owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
                         forceLinearSkybox ? null : sceneOptions,
@@ -1016,14 +1016,17 @@ internal static partial class ShaderPreviewService
             bool needsDepth = color.State.ZTest == ShaderPreviewDepth.Equal;
             if (needsDepth || sceneOptions.HdrpSettings is { Decals: true })
             {
-                string depthMode = color.LightMode == "ForwardOnly" ? "DepthForwardOnly" : "DepthOnly";
-                var depth = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
-                    p.Pass.LightMode.Equals(depthMode, StringComparison.OrdinalIgnoreCase) &&
-                    !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
+                bool isForwardOnly = color.LightMode.Equals("ForwardOnly", StringComparison.OrdinalIgnoreCase);
+                string depthMode = isForwardOnly ? "DepthForwardOnly" : "DepthOnly";
+                var depth = FindDepthPass(depthMode);
+                if (depth.Pass == null && isForwardOnly)
+                {
+                    depth = FindDepthPass("DepthOnly");
+                }
                 if (depth.Pass != null)
                 {
                     var pass = WithReaderLock(depth.Reader, () => HdrpRenderPipelineProvider.PreparePass(
-                        depth.Reader, depth.Sub, depth.Pass, enabled, values, effectivePassPredicate, sceneOptions.HdrpSettings, sceneOptions));
+                        depth.Reader, depth.Sub, depth.Pass, enabled, values, effectivePassPredicate, sceneOptions.HdrpSettings, sceneOptions, renderQueue));
                     hdrpDepthDraw = new(pass, lights[0]);
                     PrepareInputs(hdrpDepthDraw, output: null);
                 }
@@ -1031,6 +1034,11 @@ internal static partial class ShaderPreviewService
                 {
                     throw new NotSupportedException($"HDRP pass '{color.PassName}' tests for equal depth and requires '{depthMode}'.");
                 }
+
+                (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass) FindDepthPass(string mode) =>
+                    passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+                        p.Pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase) &&
+                        !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
             }
         }
         if (sceneOptions != null && !forceLinearSkybox

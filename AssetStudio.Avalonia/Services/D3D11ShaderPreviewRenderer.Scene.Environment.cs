@@ -114,6 +114,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         // Environment reflection, ReflectionProbes, and Lightmaps
         private CustomEnvReflectionEntry? _customEnvReflection;
         private readonly List<CompiledReflectionProbe> _reflectionProbes = new();
+        private Scene3DReflectionProbeInfo[] _hdrpProbeInfos = [];
         private readonly Dictionary<int, CompiledLightmap> _lightmaps = new();
         private ShaderPreviewRenderer.GpuTexture _defaultEnvSpecCube;
 
@@ -264,12 +265,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             using (_device.EnterContextScope())
             {
                 InvalidateProbeAtlas();
+                ClearHdrpPrefilteredProbes();
                 _reflectionProbes.Clear();
+                _hdrpProbeInfos = [];
                 if (probes is null or { Count: 0 })
                 {
                     return;
                 }
 
+                var hdrpProbeList = new List<Scene3DReflectionProbeInfo>(probes.Count);
                 for (int i = 0; i < probes.Count; i++)
                 {
                     var probe = probes[i];
@@ -306,8 +310,56 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         hdrLinear,
                         hdrGamma,
                         hdrFallback));
+
+                    hdrpProbeList.Add(BuildHdrpProbeInfoForEntry(probe, i));
                 }
+
+                _hdrpProbeInfos = hdrpProbeList.ToArray();
             }
+        }
+
+        private static Scene3DReflectionProbeInfo BuildHdrpProbeInfoForEntry(Scene3DReflectionProbeGpuEntry probe, int index)
+        {
+            if (probe.SourceProbeInfo is { } source)
+            {
+                return source;
+            }
+
+            var boxCenterUnity = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
+            var boxSize = NumericsVector3.Abs(probe.BoxMaxUnity - probe.BoxMinUnity);
+            var boxOffsetUnity = boxCenterUnity - probe.WorldPositionUnity;
+            var worldPosRh = new NumericsVector3(-probe.WorldPositionUnity.X, probe.WorldPositionUnity.Y, probe.WorldPositionUnity.Z);
+            var boxOffsetRh = new NumericsVector3(-boxOffsetUnity.X, boxOffsetUnity.Y, boxOffsetUnity.Z);
+            var rot = probe.WorldToProbeRotationUnity.LengthSquared() > 1e-8f
+                ? new System.Numerics.Quaternion(
+                    probe.WorldToProbeRotationUnity.X,
+                    probe.WorldToProbeRotationUnity.Y,
+                    probe.WorldToProbeRotationUnity.Z,
+                    probe.WorldToProbeRotationUnity.W)
+                : System.Numerics.Quaternion.Identity;
+            var syntheticRef = new Scene3DAssetRef("gpu_probe", index + 1);
+            return new Scene3DReflectionProbeInfo(
+                Name: $"Probe_{index}",
+                WorldPositionRH: worldPosRh,
+                BoxSize: boxSize,
+                BoxOffsetRH: boxOffsetRh,
+                Intensity: probe.Intensity,
+                BlendDistance: probe.BlendDistance,
+                BoxProjection: probe.BoxProjection,
+                Importance: probe.Importance,
+                IsHdr: probe.IsHdr,
+                Mode: 0,
+                IsEnabled: true,
+                BakedTexture: syntheticRef,
+                CustomBakedTexture: Scene3DAssetRef.Empty)
+            {
+                WorldToProbeRotationUnity = rot,
+                LightLayerMask = probe.LightLayerMask,
+                ProbeWeight = probe.ProbeWeight,
+                IsSphereInfluence = probe.IsSphereInfluence,
+                SphereRadius = probe.SphereRadius,
+                IsHdrpProbe = probe.IsHdrpProbe
+            };
         }
 
         public void SetLightmaps(IReadOnlyList<Scene3DLightmapGpuEntry>? lightmaps)
@@ -638,6 +690,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ? Math.Clamp(env.ReflectionIntensity, 0f, 8f)
                 : 1f;
             frameCtx.ReflectionIntensity = envReflIntensity;
+
+            if (frameCtx.IsHdrpScene)
+            {
+                ResolveHdrpFrameEnvironment(frameCtx, token);
+                return;
+            }
 
             // Environment Reflection Priority:
             // 1. Custom / Generated baked cubemap set via SetEnvironmentReflection
@@ -1126,6 +1184,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _defaultEnvSpecCube = default;
             _skyboxPipelines.Clear();
             _reflectionProbes.Clear();
+            _hdrpProbeInfos = [];
             _lightmaps.Clear();
         }
     }

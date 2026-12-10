@@ -218,18 +218,58 @@ namespace AssetStudio
                 throw new InvalidDataException($"Pass '{pass.DisplayName}' has an incomplete Direct3D 11 hull/domain program pair.");
             }
 
-            var vertex = SelectStage(ShaderPreviewProgramKind.Vertex);
-            var pixel = SelectStage(ShaderPreviewProgramKind.Pixel);
+            Variant? vertex = null;
+            ShaderPreviewStage? vertexStage = null;
+            string[]? vertexKeywords = null;
+            NotSupportedException? vertexError = null;
+            try
+            {
+                vertex = SelectStage(ShaderPreviewProgramKind.Vertex);
+                vertexKeywords = vertex.Keywords;
+            }
+            catch (NotSupportedException ex)
+            {
+                vertexError = ex;
+            }
+
+            Variant pixel;
+            if (vertexError != null)
+            {
+                try
+                {
+                    pixel = SelectStage(ShaderPreviewProgramKind.Pixel);
+                }
+                catch (NotSupportedException)
+                {
+                    throw vertexError;
+                }
+            }
+            else
+            {
+                pixel = SelectStage(ShaderPreviewProgramKind.Pixel);
+            }
+
             var hull = definition.Hull.Length == 0 ? null : SelectStage(ShaderPreviewProgramKind.Hull);
             var domain = definition.Domain.Length == 0 ? null : SelectStage(ShaderPreviewProgramKind.Domain);
             var geometry = definition.Geometry.Length != 0 ? SelectStage(ShaderPreviewProgramKind.Geometry) : null;
-            Variant?[] stages = [vertex, hull, domain, geometry, pixel];
-            var keywords = stages.OfType<Variant>().SelectMany(stage => stage.Keywords)
-                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            if (vertex == null)
+            {
+                if (!TrySelectInvariantVertexStage(definition, enabledKeywords, out vertex, out vertexStage, out vertexKeywords))
+                {
+                    throw vertexError!;
+                }
+            }
+
+            IEnumerable<string> stageKeywords = vertexKeywords!
+                .Concat(pixel.Keywords)
+                .Concat(hull?.Keywords ?? [])
+                .Concat(domain?.Keywords ?? [])
+                .Concat(geometry?.Keywords ?? []);
+            var keywords = stageKeywords.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             return new LegacyShaderPreviewPass(Name, pass.Name, pass.LightMode, keywords,
                 SerializedShaderPreviewState.ReadPassState(definition.Source.m_State, values,
                     pass.LightMode == "DBufferMesh" ? (keywords.Contains("DECALS_4RT") ? 4 : 3) : 1),
-                ReadStage(vertex, definition.Names), ReadStage(pixel, definition.Names))
+                vertexStage ?? ReadStage(vertex, definition.Names), ReadStage(pixel, definition.Names))
             {
                 Geometry = geometry == null ? null : ReadStage(geometry, definition.Names),
                 Hull = hull == null ? null : ReadStage(hull, definition.Names),
@@ -261,6 +301,193 @@ namespace AssetStudio
                 }
                 return eligible[0];
             }
+        }
+
+        private bool TrySelectInvariantVertexStage(
+            Pass definition,
+            IReadOnlySet<string> enabledKeywords,
+            out Variant selected,
+            out ShaderPreviewStage? stage,
+            out string[]? reportedKeywords)
+        {
+            selected = null!;
+            stage = null;
+            reportedKeywords = null;
+
+            var allVertex = definition.Vertex;
+            if (allVertex.Length == 0)
+            {
+                return false;
+            }
+
+            var tierCandidates = allVertex.Where(variant => variant.Tier is 0 or PreviewHardwareTier).ToArray();
+            if (tierCandidates.Length == 0)
+            {
+                int bestTier = allVertex.Max(variant => variant.Tier);
+                tierCandidates = allVertex.Where(variant => variant.Tier == bestTier).ToArray();
+            }
+
+            var expected = new HashSet<string>(allVertex.SelectMany(variant => variant.Keywords), StringComparer.Ordinal);
+            expected.IntersectWith(enabledKeywords);
+
+            int minExtra = int.MaxValue;
+            var minimal = new List<Variant>();
+            for (int i = 0; i < tierCandidates.Length; i++)
+            {
+                var candidate = tierCandidates[i];
+                if (!expected.IsSubsetOf(candidate.Keywords))
+                {
+                    continue;
+                }
+
+                int extraCount = 0;
+                bool excluded = false;
+                for (int k = 0; k < candidate.Keywords.Length; k++)
+                {
+                    string kw = candidate.Keywords[k];
+                    if (expected.Contains(kw))
+                    {
+                        continue;
+                    }
+                    if (IsExcludedVertexFallbackKeyword(kw))
+                    {
+                        excluded = true;
+                        break;
+                    }
+                    extraCount++;
+                }
+
+                if (excluded || extraCount <= 0)
+                {
+                    continue;
+                }
+
+                if (extraCount < minExtra)
+                {
+                    minExtra = extraCount;
+                    minimal.Clear();
+                    minimal.Add(candidate);
+                }
+                else if (extraCount == minExtra)
+                {
+                    minimal.Add(candidate);
+                }
+            }
+
+            if (minimal.Count < 2)
+            {
+                return false;
+            }
+
+            // Require at least two distinct extra-keyword combinations whose compiled vertex bytecode and
+            // parameter layout are byte-for-byte identical, proving the vertex stage does not branch on them.
+            var distinctKeywordSets = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < minimal.Count; i++)
+            {
+                distinctKeywordSets.Add(string.Join('\0', minimal[i].Keywords.Order(StringComparer.Ordinal)));
+            }
+            if (distinctKeywordSets.Count < 2)
+            {
+                return false;
+            }
+
+            var uniquePrograms = minimal
+                .DistinctBy(variant => (variant.BlobIndex, variant.ParameterIndex, variant.ProgramType, variant.LegacyProgram))
+                .ToArray();
+
+            ShaderPreviewStage firstStage;
+            try
+            {
+                firstStage = ReadStage(uniquePrograms[0], definition.Names);
+            }
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+            {
+                return false;
+            }
+
+            for (int i = 1; i < uniquePrograms.Length; i++)
+            {
+                ShaderPreviewStage otherStage;
+                try
+                {
+                    otherStage = ReadStage(uniquePrograms[i], definition.Names);
+                }
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                {
+                    return false;
+                }
+
+                if (!AreStagesIdentical(firstStage, otherStage))
+                {
+                    return false;
+                }
+            }
+
+            selected = uniquePrograms[0];
+            stage = firstStage;
+            reportedKeywords = expected.Order(StringComparer.Ordinal).ToArray();
+            return true;
+        }
+
+        private static bool IsExcludedVertexFallbackKeyword(string keyword) =>
+            keyword is "INSTANCING_ON" or "DOTS_INSTANCING_ON" or "PROCEDURAL_INSTANCING_ON" or "UNITY_SINGLE_PASS_STEREO"
+            || keyword.StartsWith("STEREO_", StringComparison.Ordinal);
+
+        internal static bool AreStagesIdentical(ShaderPreviewStage a, ShaderPreviewStage b)
+        {
+            if (!a.Bytecode.AsSpan().SequenceEqual(b.Bytecode) ||
+                a.Buffers.Length != b.Buffers.Length ||
+                a.Textures.Length != b.Textures.Length ||
+                a.StructuredBuffers.Length != b.StructuredBuffers.Length ||
+                a.InlineSamplers.Length != b.InlineSamplers.Length ||
+                a.Uavs.Length != b.Uavs.Length ||
+                a.SpecializationConstants.Length != b.SpecializationConstants.Length)
+            {
+                return false;
+            }
+
+            var buffersA = a.Buffers.OrderBy(buf => buf.Slot).ThenBy(buf => buf.DescriptorSet).ThenBy(buf => buf.Name, StringComparer.Ordinal).ToArray();
+            var buffersB = b.Buffers.OrderBy(buf => buf.Slot).ThenBy(buf => buf.DescriptorSet).ThenBy(buf => buf.Name, StringComparer.Ordinal).ToArray();
+            for (int i = 0; i < buffersA.Length; i++)
+            {
+                var ba = buffersA[i];
+                var bb = buffersB[i];
+                if (ba.Slot != bb.Slot || ba.Size != bb.Size || ba.DescriptorSet != bb.DescriptorSet ||
+                    !string.Equals(ba.Name, bb.Name, StringComparison.Ordinal) ||
+                    ba.Parameters.Length != bb.Parameters.Length)
+                {
+                    return false;
+                }
+                var paramsA = ba.Parameters.OrderBy(p => p.Offset).ThenBy(p => p.Name, StringComparer.Ordinal);
+                var paramsB = bb.Parameters.OrderBy(p => p.Offset).ThenBy(p => p.Name, StringComparer.Ordinal);
+                if (!paramsA.SequenceEqual(paramsB))
+                {
+                    return false;
+                }
+            }
+
+            if (!a.Textures.OrderBy(t => t.Slot).ThenBy(t => t.DescriptorSet).ThenBy(t => t.Name, StringComparer.Ordinal)
+                .SequenceEqual(b.Textures.OrderBy(t => t.Slot).ThenBy(t => t.DescriptorSet).ThenBy(t => t.Name, StringComparer.Ordinal)))
+            {
+                return false;
+            }
+            if (!a.StructuredBuffers.OrderBy(s => s.Slot).ThenBy(s => s.DescriptorSet).ThenBy(s => s.Name, StringComparer.Ordinal)
+                .SequenceEqual(b.StructuredBuffers.OrderBy(s => s.Slot).ThenBy(s => s.DescriptorSet).ThenBy(s => s.Name, StringComparer.Ordinal)))
+            {
+                return false;
+            }
+            if (!a.InlineSamplers.OrderBy(s => s.Slot).ThenBy(s => s.Filter).ThenBy(s => s.WrapU).ThenBy(s => s.WrapV).ThenBy(s => s.WrapW).ThenBy(s => s.CompareMode)
+                .SequenceEqual(b.InlineSamplers.OrderBy(s => s.Slot).ThenBy(s => s.Filter).ThenBy(s => s.WrapU).ThenBy(s => s.WrapV).ThenBy(s => s.WrapW).ThenBy(s => s.CompareMode)))
+            {
+                return false;
+            }
+            if (!a.Uavs.OrderBy(u => u.Slot).ThenBy(u => u.DescriptorSet).ThenBy(u => u.OriginalSlot).ThenBy(u => u.Name, StringComparer.Ordinal)
+                .SequenceEqual(b.Uavs.OrderBy(u => u.Slot).ThenBy(u => u.DescriptorSet).ThenBy(u => u.OriginalSlot).ThenBy(u => u.Name, StringComparer.Ordinal)))
+            {
+                return false;
+            }
+            return a.SpecializationConstants.OrderBy(c => c.Slot).ThenBy(c => c.EncodedData).ThenBy(c => c.Name, StringComparer.Ordinal)
+                .SequenceEqual(b.SpecializationConstants.OrderBy(c => c.Slot).ThenBy(c => c.EncodedData).ThenBy(c => c.Name, StringComparer.Ordinal));
         }
 
         private ProgramTable ReadProgramTable()

@@ -198,6 +198,234 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
 public readonly record struct Scene3DHdrpFrameSettings(bool LightLayers, bool Decals, int DecalBufferCount,
     bool DecalSurfaceGradient = false, bool HighPrecisionDecalNormal = false);
 
+public enum Scene3DHdrpSkyType
+{
+    None = 0,
+    Hdri = 1,
+    Procedural = 2,
+    Gradient = 3,
+    PhysicallyBased = 4
+}
+
+public enum Scene3DHdrpSkyAmbientMode
+{
+    Static = 0,
+    Dynamic = 1
+}
+
+public enum Scene3DHdrpSkyIntensityMode
+{
+    Exposure = 0,
+    Lux = 1,
+    Multiplier = 2
+}
+
+public enum Scene3DHdrpPhysicallyBasedSkyModel
+{
+    EarthSimple = 0,
+    EarthAdvanced = 1,
+    Custom = 2
+}
+
+public enum Scene3DHdrpExposureMode
+{
+    Fixed = 0,
+    Automatic = 1,
+    CurveMapping = 2,
+    UsePhysicalCamera = 3,
+    AutomaticHistogram = 4
+}
+
+public enum Scene3DHdrpTonemappingMode
+{
+    None = 0,
+    Neutral = 1,
+    Aces = 2,
+    Custom = 3,
+    External = 4
+}
+
+public enum Scene3DHdrpClearColorMode
+{
+    Sky = 0,
+    Color = 1,
+    None = 2
+}
+
+public readonly record struct Scene3DHdrpCameraData(
+    Scene3DHdrpClearColorMode ClearColorMode,
+    System.Numerics.Vector4 BackgroundColorHdr,
+    uint VolumeLayerMask,
+    System.Numerics.Vector3? VolumeAnchorOverrideUnity = null,
+    uint ProbeLayerMask = uint.MaxValue);
+
+public readonly record struct Scene3DHdrpSkyBaseOverride(
+    float? Rotation = null,
+    Scene3DHdrpSkyIntensityMode? IntensityMode = null,
+    float? Exposure = null,
+    float? Multiplier = null,
+    float? UpperHemisphereLuxValue = null,
+    float? DesiredLuxValue = null)
+{
+    public bool HasAnyOverride =>
+        Rotation.HasValue
+        || IntensityMode.HasValue
+        || Exposure.HasValue
+        || Multiplier.HasValue
+        || UpperHemisphereLuxValue.HasValue
+        || DesiredLuxValue.HasValue;
+}
+
+public sealed record Scene3DHdrpVisualEnvironmentOverride(
+    Scene3DHdrpSkyType? SkyType = null,
+    Scene3DHdrpSkyAmbientMode? SkyAmbientMode = null)
+{
+    public bool HasAnyOverride => SkyType.HasValue || SkyAmbientMode.HasValue;
+}
+
+public sealed record Scene3DHdrpHdriSkyOverride(
+    Scene3DHdrpSkyBaseOverride Sky = default,
+    Scene3DAssetRef? Cubemap = null)
+{
+    public bool HasAnyOverride => Sky.HasAnyOverride || Cubemap.HasValue;
+}
+
+public sealed record Scene3DHdrpPhysicallyBasedSkyOverride(
+    Scene3DHdrpSkyBaseOverride Sky = default,
+    Scene3DHdrpPhysicallyBasedSkyModel? ModelType = null,
+    float? AirDensityR = null,
+    float? AirDensityG = null,
+    float? AirDensityB = null,
+    System.Numerics.Vector3? AirTint = null,
+    float? AerosolDensity = null,
+    System.Numerics.Vector3? AerosolTint = null,
+    float? AerosolAnisotropy = null,
+    System.Numerics.Vector3? GroundTint = null,
+    System.Numerics.Vector3? HorizonTint = null,
+    System.Numerics.Vector3? ZenithTint = null,
+    float? HorizonZenithShift = null,
+    float? ColorSaturation = null,
+    float? SpaceEmissionMultiplier = null,
+    float? GroundEmissionMultiplier = null)
+{
+    public bool HasAnyOverride =>
+        Sky.HasAnyOverride
+        || ModelType.HasValue
+        || AirDensityR.HasValue
+        || AirDensityG.HasValue
+        || AirDensityB.HasValue
+        || AirTint.HasValue
+        || AerosolDensity.HasValue
+        || AerosolTint.HasValue
+        || AerosolAnisotropy.HasValue
+        || GroundTint.HasValue
+        || HorizonTint.HasValue
+        || ZenithTint.HasValue
+        || HorizonZenithShift.HasValue
+        || ColorSaturation.HasValue
+        || SpaceEmissionMultiplier.HasValue
+        || GroundEmissionMultiplier.HasValue;
+}
+
+public sealed record Scene3DHdrpGradientSkyOverride(
+    Scene3DHdrpSkyBaseOverride Sky = default,
+    System.Numerics.Vector3? Top = null,
+    System.Numerics.Vector3? Middle = null,
+    System.Numerics.Vector3? Bottom = null,
+    float? GradientDiffusion = null)
+{
+    public bool HasAnyOverride =>
+        Sky.HasAnyOverride
+        || Top.HasValue
+        || Middle.HasValue
+        || Bottom.HasValue
+        || GradientDiffusion.HasValue;
+}
+
+public sealed record Scene3DHdrpIndirectLightingOverride(
+    float? IndirectDiffuseMultiplier = null,
+    uint? IndirectDiffuseLayers = null,
+    float? ReflectionLightingMultiplier = null,
+    uint? ReflectionLayers = null,
+    float? ReflectionProbeIntensityMultiplier = null)
+{
+    public bool HasAnyOverride =>
+        IndirectDiffuseMultiplier.HasValue
+        || IndirectDiffuseLayers.HasValue
+        || ReflectionLightingMultiplier.HasValue
+        || ReflectionLayers.HasValue
+        || ReflectionProbeIntensityMultiplier.HasValue;
+}
+
+public sealed record Scene3DHdrpExposureOverride(
+    Scene3DHdrpExposureMode? Mode = null,
+    float? FixedExposure = null,
+    float? Compensation = null,
+    float? LimitMin = null,
+    float? LimitMax = null)
+{
+    public bool HasAnyOverride =>
+        Mode.HasValue
+        || FixedExposure.HasValue
+        || Compensation.HasValue
+        || LimitMin.HasValue
+        || LimitMax.HasValue;
+}
+
+public sealed record Scene3DHdrpTonemappingOverride(
+    Scene3DHdrpTonemappingMode? Mode = null)
+{
+    public bool HasAnyOverride => Mode.HasValue;
+}
+
+public sealed record Scene3DHdrpColorAdjustmentsOverride(
+    float? PostExposure = null,
+    float? Contrast = null,
+    System.Numerics.Vector3? ColorFilter = null,
+    float? HueShift = null,
+    float? Saturation = null)
+{
+    public bool HasAnyOverride =>
+        PostExposure.HasValue
+        || Contrast.HasValue
+        || ColorFilter.HasValue
+        || HueShift.HasValue
+        || Saturation.HasValue;
+}
+
+public sealed record Scene3DHdrpVolume(
+    bool IsGlobal,
+    float Priority,
+    float Weight,
+    float BlendDistance,
+    int Layer,
+    Scene3DVolumeCollider[]? Colliders = null,
+    Scene3DHdrpVisualEnvironmentOverride? VisualEnvironment = null,
+    Scene3DHdrpHdriSkyOverride? HdriSky = null,
+    Scene3DHdrpPhysicallyBasedSkyOverride? PhysicallyBasedSky = null,
+    Scene3DHdrpGradientSkyOverride? GradientSky = null,
+    Scene3DHdrpIndirectLightingOverride? IndirectLighting = null,
+    Scene3DHdrpExposureOverride? Exposure = null,
+    Scene3DHdrpTonemappingOverride? Tonemapping = null,
+    Scene3DHdrpColorAdjustmentsOverride? ColorAdjustments = null)
+{
+    public bool HasAnyOverride =>
+        VisualEnvironment is { HasAnyOverride: true }
+        || HdriSky is { HasAnyOverride: true }
+        || PhysicallyBasedSky is { HasAnyOverride: true }
+        || GradientSky is { HasAnyOverride: true }
+        || IndirectLighting is { HasAnyOverride: true }
+        || Exposure is { HasAnyOverride: true }
+        || Tonemapping is { HasAnyOverride: true }
+        || ColorAdjustments is { HasAnyOverride: true };
+}
+
+public sealed record Scene3DHdrpVolumeStack(
+    Scene3DHdrpVolume? DefaultProfile,
+    IReadOnlyList<Scene3DHdrpVolume> Volumes,
+    int LensAttenuationMode = 0,
+    uint DefaultVolumeLayerMask = 1u);
+
 public readonly record struct Scene3DHdrpLight(float Radius, float FadeDistance, bool ApplyRangeAttenuation,
     bool AffectDiffuse, bool AffectSpecular, int SpotShape);
 
@@ -237,6 +465,7 @@ public sealed class Scene3DEnvironmentInfo
     public Scene3DNearestGroupSelector[] GroupSelectors { get; init; } = [];
     public IReadOnlyDictionary<string, System.Numerics.Vector4> ShaderVectors { get; init; } = new Dictionary<string, System.Numerics.Vector4>();
     public Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
+    public Scene3DHdrpVolumeStack? HdrpVolumes { get; init; }
     public Scene3DHeightFog? HeightFog { get; init; }
 
     public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>
@@ -301,6 +530,13 @@ public sealed record Scene3DReflectionProbeInfo(
     Scene3DAssetRef CustomBakedTexture)
 {
     public System.Numerics.Quaternion WorldToProbeRotationUnity { get; init; } = System.Numerics.Quaternion.Identity;
+    public uint LightLayerMask { get; init; } = uint.MaxValue;
+    public float ProbeWeight { get; init; } = 1f;
+    public bool IsSphereInfluence { get; init; }
+    public float SphereRadius { get; init; }
+    public bool IsHdrpProbe { get; init; }
+    public string SourceFileName { get; init; } = string.Empty;
+    public long GameObjectPathId { get; init; }
 
     public Scene3DAssetRef EffectiveTexture =>
         Mode == 2 && CustomBakedTexture.IsValid

@@ -14,6 +14,7 @@ public sealed record Scene3DCameraInfo(Scene3DAssetRef Source, string Name, Vec3
     uint CullingMask, bool IsActive, bool IsMain, bool IsOverlay, Scene3DPhysicalLens? Lens, Scene3DCameraGrading? Grading)
 {
     public string Renderer { get; init; } = string.Empty;
+    public Scene3DHdrpCameraData? Hdrp { get; init; }
     public Matrix View => Matrix.CreateLookTo(PositionRH, ForwardRH, UpRH);
 
     public static Matrix OrthographicProjection(float aspect, float size, float near, float far)

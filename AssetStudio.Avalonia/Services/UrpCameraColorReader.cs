@@ -15,10 +15,11 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCameraVolumeStack? Volumes,
     Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors, string? ShaderError = null,
     string DefaultRenderer = "", string? ActiveRenderPipeline = null, Scene3DHdrpFrameSettings? HdrpSettings = null,
-    Scene3DHeightFog? HeightFog = null);
+    Scene3DHeightFog? HeightFog = null, Scene3DHdrpVolumeStack? HdrpVolumes = null);
 
 /// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
-internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token) : IDisposable
+internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token,
+    Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null) : IDisposable
 {
     private const string Universal = "UnityEngine.Rendering.Universal";
     private const string Rendering = "UnityEngine.Rendering";
@@ -38,19 +39,21 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
 
     internal static SceneCameraData Read(
         IEnumerable<SerializedFile?> sceneFiles, Func<string, string?>? resolveDiskPath,
-        TypeTreeStore? projectTypeTrees, List<Scene3DLightInfo> sceneLights, CancellationToken token)
+        TypeTreeStore? projectTypeTrees, List<Scene3DLightInfo> sceneLights, CancellationToken token,
+        List<Scene3DReflectionProbeInfo>? reflectionProbes = null,
+        Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null)
     {
         var files = sceneFiles.OfType<SerializedFile>().Distinct()
             .Where(f => f.m_Types?.Any(t => (ClassIDType)t.classID is ClassIDType.GameObject or ClassIDType.RenderSettings) == true).ToArray();
         if (files.Length == 0)
             return new([], null, [], []);
         var schemas = projectTypeTrees ?? files[0].assetsManager.TypeTreeStore;
-        using var reader = new SceneCameraReader(resolveDiskPath, schemas, token);
+        using var reader = new SceneCameraReader(resolveDiskPath, schemas, token, resolveAssetRef);
         var sources = reader.ReadCameras(files);
         var cameras = sources.Select(s => s.Info).ToArray();
         try
         {
-            return reader.ReadSceneRendering(files, sources, cameras, sceneLights);
+            return reader.ReadSceneRendering(files, sources, cameras, sceneLights, reflectionProbes);
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException or AssemblyResolutionException)
         {
@@ -60,7 +63,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
     }
 
     private SceneCameraData ReadSceneRendering(SerializedFile[] files, List<CameraSource> sources,
-        Scene3DCameraInfo[] cameras, List<Scene3DLightInfo> sceneLights)
+        Scene3DCameraInfo[] cameras, List<Scene3DLightInfo> sceneLights, List<Scene3DReflectionProbeInfo>? reflectionProbes)
     {
         // The player's active quality level selects the render pipeline even for an additive scene
         // without a camera. A camera component alone can also be left over from a different pipeline.
@@ -77,7 +80,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             pipelineAsset = Resolve(settings, pipeline);
             var pipelineScript = Script(pipelineAsset);
             if (PlayerRenderPipelineSettings.PipelineName(pipelineScript) == PlayerRenderPipelineSettings.HighDefinition)
-                return ReadHdrpScene(files, sources, cameras, sceneLights, settings, pipelineAsset, pipelineScript);
+                return ReadHdrpScene(files, sources, cameras, sceneLights, reflectionProbes, settings, pipelineAsset, pipelineScript);
             if (pipelineScript is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
                 return new(cameras, null, [], [], ActiveRenderPipeline: PlayerRenderPipelineSettings.PipelineName(pipelineScript));
             try

@@ -52,6 +52,10 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
                 throw new NotSupportedException($"'{shaderName}' requires the HDRP emissive decal pass.");
             return decal;
         }
+        if (passes.FirstOrDefault(pass => IsMode(pass, "ForwardOnly")) is { } forwardOnly)
+        {
+            return forwardOnly;
+        }
         bool opaque = values.TryGetValue("_SurfaceType", out var surface) ? surface.X == 0 : renderQueue <= 2500;
         if (opaque && passes.FirstOrDefault(pass => IsMode(pass, "GBuffer")) is { } gbuffer)
         {
@@ -62,8 +66,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
                 throw new NotSupportedException($"'{shaderName}' uses HDRP clear coat lighting.");
             return gbuffer;
         }
-        return passes.FirstOrDefault(pass => IsMode(pass, "ForwardOnly"))
-            ?? passes.FirstOrDefault(pass => IsMode(pass, "Forward"))
+        return passes.FirstOrDefault(pass => IsMode(pass, "Forward"))
             ?? passes.FirstOrDefault(IsDefaultUnlit)
             ?? throw new NotSupportedException($"'{shaderName}' has no executable HDRP forward color pass.");
     }
@@ -102,7 +105,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     internal static LegacyShaderPreviewPass PreparePass(ShaderPreviewReader reader, ShaderPreviewSubShader sub,
         ShaderPreviewPassDefinition pass, IReadOnlySet<string> materialKeywords, IReadOnlyDictionary<string, NumericsVector4> values,
         Func<LegacyShaderPreviewPass, bool>? compatible, Scene3DHdrpFrameSettings? frame = null,
-        Scene3DShaderPrepareOptions? sceneOptions = null)
+        Scene3DShaderPrepareOptions? sceneOptions = null, int renderQueue = 2000)
     {
         var declared = reader.GetDeclaredKeywords(pass);
         var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
@@ -134,42 +137,42 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             || pass.LightMode.Equals("DepthForwardOnly", StringComparison.OrdinalIgnoreCase);
         bool isDecalMesh = pass.LightMode.Equals("DBufferMesh", StringComparison.OrdinalIgnoreCase);
 
+        bool transparent = active.Contains("_SURFACE_TYPE_TRANSPARENT")
+            || (values.TryGetValue("_SurfaceType", out var surface) && surface.X != 0)
+            || renderQueue > 2500;
         if (isForward || isForwardOnly)
         {
-            bool transparent = active.Contains("_SURFACE_TYPE_TRANSPARENT")
-                || (values.TryGetValue("_SurfaceType", out var surface) && surface.X != 0);
-            if (isForward || transparent)
-            {
-                if (declared.Contains("USE_CLUSTERED_LIGHTLIST")) active.Add("USE_CLUSTERED_LIGHTLIST");
-                else if (declared.Contains("USE_FPTL_LIGHTLIST")) active.Add("USE_FPTL_LIGHTLIST");
-            }
-            else
-            {
-                if (declared.Contains("USE_FPTL_LIGHTLIST")) active.Add("USE_FPTL_LIGHTLIST");
-                else if (declared.Contains("USE_CLUSTERED_LIGHTLIST")) active.Add("USE_CLUSTERED_LIGHTLIST");
-            }
-
             AddFirstDeclared(active, declared, HdrpShadowQualityKeywords);
             AddFirstDeclared(active, declared, HdrpAreaShadowQualityKeywords);
         }
 
+        string?[] lightListCandidates = BuildLightListCandidates(declared, isForward, isForwardOnly, transparent);
         string?[] screenSpaceShadowCandidates = BuildScreenSpaceShadowCandidates(declared, isForward || isForwardOnly);
+        string?[] depthWriteCandidates = BuildDepthWriteCandidates(declared, isDepthOnly, active);
         string[][] lightmapCandidates = BuildLightmapCandidates(declared, sceneOptions, isDepthOnly || isDecalMesh);
 
         Exception? firstError = null;
-        foreach (string? ssShadow in screenSpaceShadowCandidates)
+        foreach (string? lightList in lightListCandidates)
         {
-            foreach (string[] lmCombo in lightmapCandidates)
+            foreach (string? ssShadow in screenSpaceShadowCandidates)
             {
-                var candidate = new HashSet<string>(active, StringComparer.Ordinal);
-                if (ssShadow != null) candidate.Add(ssShadow);
-                for (int i = 0; i < lmCombo.Length; i++) candidate.Add(lmCombo[i]);
-
-                if (TryPrepareExact(reader, sub, pass, candidate, values, compatible, out var prepared, out var error))
+                foreach (string? depthWrite in depthWriteCandidates)
                 {
-                    return prepared!;
+                    foreach (string[] lmCombo in lightmapCandidates)
+                    {
+                        var candidate = new HashSet<string>(active, StringComparer.Ordinal);
+                        if (lightList != null) candidate.Add(lightList);
+                        if (ssShadow != null) candidate.Add(ssShadow);
+                        if (depthWrite != null) candidate.Add(depthWrite);
+                        for (int i = 0; i < lmCombo.Length; i++) candidate.Add(lmCombo[i]);
+
+                        if (TryPrepareExact(reader, sub, pass, candidate, values, compatible, out var prepared, out var error))
+                        {
+                            return prepared!;
+                        }
+                        firstError ??= error;
+                    }
                 }
-                firstError ??= error;
             }
         }
 
@@ -177,15 +180,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         // Unity player builds strip those shading-only keywords from depth-only variants even when GBuffer enables them.
         if (isDepthOnly && !active.Contains("WRITE_NORMAL_BUFFER"))
         {
-            if (TryPrepareWithoutKeywords(reader, sub, pass, active, values, compatible, HdrpMaskMapKeywords, out var withoutMask))
+            if (TryPrepareWithoutKeywords(reader, sub, pass, active, depthWriteCandidates, values, compatible, HdrpMaskMapKeywords, out var withoutMask))
             {
                 return withoutMask!;
             }
-            if (TryPrepareWithoutKeywords(reader, sub, pass, active, values, compatible, HdrpDetailMapKeywords, out var withoutDetail))
+            if (TryPrepareWithoutKeywords(reader, sub, pass, active, depthWriteCandidates, values, compatible, HdrpDetailMapKeywords, out var withoutDetail))
             {
                 return withoutDetail!;
             }
-            if (TryPrepareWithoutKeywords(reader, sub, pass, active, values, compatible, [.. HdrpMaskMapKeywords, .. HdrpDetailMapKeywords], out var withoutBoth))
+            if (TryPrepareWithoutKeywords(reader, sub, pass, active, depthWriteCandidates, values, compatible, [.. HdrpMaskMapKeywords, .. HdrpDetailMapKeywords], out var withoutBoth))
             {
                 return withoutBoth!;
             }
@@ -195,8 +198,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     }
 
     private static bool TryPrepareWithoutKeywords(ShaderPreviewReader reader, ShaderPreviewSubShader sub, ShaderPreviewPassDefinition pass,
-        HashSet<string> active, IReadOnlyDictionary<string, NumericsVector4> values, Func<LegacyShaderPreviewPass, bool>? compatible,
-        string[] stripKeywords, out LegacyShaderPreviewPass? result)
+        HashSet<string> active, string?[] depthWriteCandidates, IReadOnlyDictionary<string, NumericsVector4> values,
+        Func<LegacyShaderPreviewPass, bool>? compatible, string[] stripKeywords, out LegacyShaderPreviewPass? result)
     {
         var stripped = new HashSet<string>(active, StringComparer.Ordinal);
         bool removedAny = false;
@@ -204,9 +207,16 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         {
             removedAny |= stripped.Remove(kw);
         }
-        if (removedAny && TryPrepareExact(reader, sub, pass, stripped, values, compatible, out result, out _))
+        if (removedAny)
         {
-            return true;
+            foreach (string? depthWrite in depthWriteCandidates)
+            {
+                var candidate = depthWrite == null ? stripped : new HashSet<string>(stripped, StringComparer.Ordinal) { depthWrite };
+                if (TryPrepareExact(reader, sub, pass, candidate, values, compatible, out result, out _))
+                {
+                    return true;
+                }
+            }
         }
         result = null;
         return false;
@@ -249,6 +259,33 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         }
     }
 
+    private static string?[] BuildLightListCandidates(IReadOnlySet<string> declared, bool isForward, bool isForwardOnly, bool transparent)
+    {
+        if (!(isForward || isForwardOnly)) return [null];
+        bool hasClustered = declared.Contains("USE_CLUSTERED_LIGHTLIST");
+        bool hasFptl = declared.Contains("USE_FPTL_LIGHTLIST");
+        if (isForward || transparent)
+        {
+            if (hasClustered && hasFptl) return ["USE_CLUSTERED_LIGHTLIST", "USE_FPTL_LIGHTLIST"];
+            if (hasClustered) return ["USE_CLUSTERED_LIGHTLIST"];
+            if (hasFptl) return ["USE_FPTL_LIGHTLIST"];
+            return [null];
+        }
+        if (hasFptl && hasClustered) return ["USE_FPTL_LIGHTLIST", "USE_CLUSTERED_LIGHTLIST"];
+        if (hasFptl) return ["USE_FPTL_LIGHTLIST"];
+        if (hasClustered) return ["USE_CLUSTERED_LIGHTLIST"];
+        return [null];
+    }
+
+    private static string?[] BuildDepthWriteCandidates(IReadOnlySet<string> declared, bool isDepthOnly, IReadOnlySet<string> active)
+    {
+        if (isDepthOnly && declared.Contains("WRITE_DECAL_BUFFER") && !active.Contains("WRITE_DECAL_BUFFER"))
+        {
+            return [null, "WRITE_DECAL_BUFFER"];
+        }
+        return [null];
+    }
+
     private static string?[] BuildScreenSpaceShadowCandidates(IReadOnlySet<string> declared, bool isForwardPass)
     {
         if (!isForwardPass) return [null];
@@ -262,13 +299,19 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
 
     private static string[][] BuildLightmapCandidates(IReadOnlySet<string> declared, Scene3DShaderPrepareOptions? options, bool skipLightmaps)
     {
-        if (skipLightmaps || options == null) return [[]];
+        if (skipLightmaps) return [[]];
+
+        bool hasSm = declared.Contains("SHADOWS_SHADOWMASK");
+        if (options == null)
+        {
+            return hasSm ? [[], ["SHADOWS_SHADOWMASK"]] : [[]];
+        }
 
         bool allowLm = options.EnableLightmap && declared.Contains("LIGHTMAP_ON");
         bool allowDir = allowLm && options.EnableDirLightmap && declared.Contains("DIRLIGHTMAP_COMBINED");
-        bool allowSm = (options.EnableShadowmask || options.HasSceneShadowmask) && declared.Contains("SHADOWS_SHADOWMASK");
+        bool allowSm = (options.EnableShadowmask || options.HasSceneShadowmask) && hasSm;
 
-        var combos = new List<string[]>(6);
+        var combos = new List<string[]>(7);
         if (allowLm)
         {
             if (allowDir && allowSm) combos.Add(["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "SHADOWS_SHADOWMASK"]);
@@ -277,10 +320,12 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             combos.Add(["LIGHTMAP_ON"]);
             if (allowSm) combos.Add(["SHADOWS_SHADOWMASK"]);
             combos.Add([]);
+            // Distance Shadowmask builds strip non-shadowmask variants globally; unity_ShadowMask defaults to white.
+            if (hasSm && !allowSm) combos.Add(["SHADOWS_SHADOWMASK"]);
         }
-        else if (allowSm)
+        else if (hasSm)
         {
-            // Non-lightmapped renderers in Distance Shadowmask scenes use global SHADOWS_SHADOWMASK if the non-shadowmask variant was stripped.
+            // Additive sub-scenes without local lightmaps may still use player builds that stripped non-shadowmask variants.
             combos.Add([]);
             combos.Add(["SHADOWS_SHADOWMASK"]);
         }
@@ -483,6 +528,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_DeExposureMultiplier":
             case "_OffScreenDownsampleFactor":
             case "_GlobalTessellationFactorMultiplier":
+            case "_IndirectDiffuseLightingMultiplier":
             case "_ReflectionLightingMultiplier":
             case "_DirectionalTransmissionMultiplier":
             case "_SpecularOcclusionBlend":

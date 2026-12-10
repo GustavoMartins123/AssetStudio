@@ -91,6 +91,12 @@ internal sealed record Scene3DReflectionProbeGpuEntry(
     TextureFormat SourceFormat = TextureFormat.BC6H)
 {
     public NumericsVector4 WorldToProbeRotationUnity { get; init; } = NumericsVector4.UnitW;
+    public uint LightLayerMask { get; init; } = uint.MaxValue;
+    public float ProbeWeight { get; init; } = 1f;
+    public bool IsSphereInfluence { get; init; }
+    public float SphereRadius { get; init; }
+    public bool IsHdrpProbe { get; init; }
+    public Scene3DReflectionProbeInfo? SourceProbeInfo { get; init; }
 }
 
 internal sealed record FallbackPbrMaterialData(
@@ -1713,7 +1719,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             FpParams1,
             FpParams2,
             HeightFog,
-            HdrpDirectionalLightCount
+            HdrpDirectionalLightCount,
+            HdrpIndirectDiffuseMultiplier,
+            HdrpIndirectDiffuseLayers,
+            HdrpReflectionMultiplier,
+            HdrpReflectionLayers,
+            HdrpEnvLightSkyEnabled,
+            HdrpEnableSkyReflection
         }
 
         private enum DynamicTextureKind : byte
@@ -1732,7 +1744,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             DecalColor,
             DecalNormal,
             CameraDepthArray,
-            HdrpDBuffer0, HdrpDBuffer1, HdrpDBuffer2, HdrpDBuffer3
+            HdrpDBuffer0, HdrpDBuffer1, HdrpDBuffer2, HdrpDBuffer3,
+            HdrpExposure,
+            HdrpSkyCubeArray,
+            HdrpSkyCube
         }
 
         [Flags]
@@ -1979,6 +1994,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public PackedUrpAdditionalLights PackedAdditionalLinear = EmptyUrpLights;
             public bool HasDynamicAdditionalLights;
             public uint HdrpDirectionalLightCount;
+            public bool IsHdrpScene;
+            public bool HasHdrpVolumeState;
+            public EvaluatedHdrpVolumeState HdrpVolumeState;
+            public float HdrpExposureMultiplier = 1f;
+            public float HdrpInverseExposureMultiplier = 1f;
+            public bool HasHdrpSky;
+            public GpuTextureHandle HdrpSkyCube;
+            public GpuTextureHandle HdrpSkyCubeArray;
+            public GpuTextureHandle HdrpDeferredIblCube;
+            public float HdrpDeferredIblMaxMip;
+            public float HdrpDeferredIblIntensity;
+            public uint HdrpDeferredIblLayers = 255u;
 
             public NumericsVector4 FogParamsLinear;
             public NumericsVector4 FogColorLinear;
@@ -2802,7 +2829,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.InvViewProj = NumericsMatrix4x4.Invert(ctx.ViewProj, out var invVp) ? invVp : NumericsMatrix4x4.Identity;
             ctx.Eye = eye;
             ctx.SceneLighting = sceneLighting;
-            ctx.HeightFog = sceneLighting?.Environment?.HeightFog?.SelectVolume(eye) ?? default;
+            ctx.HeightFog = options.EnableFog ? (sceneLighting?.Environment?.HeightFog?.SelectVolume(eye) ?? default) : default;
             ctx.Options = options;
             ctx.ShadowActive = false;
             ctx.ScreenSpaceShadowReady = false;
@@ -2880,13 +2907,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 UploadForwardPlusStructuredBuffers(ctx.PackedAdditionalLinear);
             }
 
-            if (anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+            bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+            ctx.IsHdrpScene = isHdrp;
+            if (isHdrp)
             {
                 PrepareHdrpDirectionalLights(ctx);
             }
             else
             {
                 ctx.HdrpDirectionalLightCount = 0;
+                ctx.HasHdrpVolumeState = false;
+                ctx.HdrpExposureMultiplier = 1f;
+                ctx.HdrpInverseExposureMultiplier = 1f;
+                ctx.HasHdrpSky = false;
+                ctx.HdrpDeferredIblCube = default;
+                ctx.HdrpDeferredIblIntensity = 0f;
             }
 
             // Resolve Fog, L2 SH, Environment Reflection, and bake Skybox Cubemap IBL if needed.
@@ -3103,6 +3138,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             continue;
                         }
 
+                        if (d.HeightFog != null)
+                        {
+                            if (!options.EnableFog)
+                            {
+                                continue;
+                            }
+                            if (d.HeightFog.CameraRelativeBasis is { } fogBasis)
+                            {
+                                d = PlaceHeightFog(in d, fogBasis, eye, far);
+                            }
+                        }
+
                         _visibleScratch.Add(d);
                         anyForwardPlusMaterial |= mat.UsesForwardPlusBuffers;
                         anyHdrpMaterial |= mat.Scene.PipelineKind == RenderPipelineKind.Hdrp;
@@ -3110,7 +3157,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         needsProbeAtlas |= mat.UsesProbeAtlas;
                         _hasHdrpDepthEqual |= !mat.Transparent && mat.RequiresHdrpDepthPrepass;
                         _hdrpDecalSettings ??= mat.HdrpDBufferSettings;
-                        if (d.HeightFog?.CameraRelativeBasis is { } fogBasis) d = PlaceHeightFog(in d, fogBasis, eye, far);
                         if (mat.IsHdrpMeshDecal)
                             _hdrpDecals.Add(d);
                         else if (mat.Transparent)
@@ -3160,15 +3206,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (drawSkyboxEarly)
                 {
                     bool skyRendered = false;
-                    if (options.EnableSkybox && _skyboxMaterial != null)
+                    if (frameCtx.IsHdrpScene)
                     {
-                        skyRendered = DrawRealSkybox(_target, default, frameCtx, token);
+                        skyRendered = DrawHdrpSkyBackdrop(_target, default, frameCtx);
                     }
-                    if (!skyRendered && sceneLighting?.Environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
+                    else
                     {
-                        DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true, depthTarget: default);
+                        if (options.EnableSkybox && _skyboxMaterial != null)
+                        {
+                            skyRendered = DrawRealSkybox(_target, default, frameCtx, token);
+                        }
+                        if (!skyRendered)
+                        {
+                            DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true, depthTarget: default);
+                            skyRendered = true;
+                        }
                     }
-                    else if (!skyRendered)
+                    if (!skyRendered)
                     {
                         _device.ClearColor(_target, new NumericsVector4(0f, 0f, 0f, 1f));
                     }
@@ -3218,14 +3272,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // so hardware early-Z rejects every pixel covered by opaque geometry.
                 if (!drawSkyboxEarly)
                 {
-                    bool skyRendered = false;
-                    if (options.EnableSkybox && _skyboxMaterial != null)
+                    if (frameCtx.IsHdrpScene)
                     {
-                        skyRendered = DrawRealSkybox(_target, _depthTexture, frameCtx, token);
+                        DrawHdrpSkyBackdrop(_target, _depthTexture, frameCtx);
                     }
-                    if (!skyRendered && sceneLighting?.Environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
+                    else
                     {
-                        DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true, depthTarget: _depthTexture);
+                        bool skyRendered = false;
+                        if (options.EnableSkybox && _skyboxMaterial != null)
+                        {
+                            skyRendered = DrawRealSkybox(_target, _depthTexture, frameCtx, token);
+                        }
+                        if (!skyRendered)
+                        {
+                            DrawSkyBackdrop(view, renderProjection, width, height, sceneLighting, linearOutput: true, depthTarget: _depthTexture);
+                        }
                     }
                 }
 
@@ -3244,15 +3305,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 // Resolve the camera color after transparents into the shared or readback present target.
-                byte[] presentPixels = ExecuteGpuAcesTonemapAndPresent(
-                    _target,
-                    width,
-                    height,
-                    frameId,
-                    options,
-                    sceneLighting?.Environment?.EvaluateCameraColor(eye, sceneLighting.Camera),
-                    out nint sharedHandle,
-                    out int presentSlotIndex);
+                byte[] presentPixels = frameCtx.HasHdrpVolumeState
+                    ? ExecuteGpuHdrpTonemapAndPresent(
+                        _target,
+                        width,
+                        height,
+                        frameId,
+                        options,
+                        in frameCtx.HdrpVolumeState,
+                        out nint sharedHandle,
+                        out int presentSlotIndex)
+                    : ExecuteGpuAcesTonemapAndPresent(
+                        _target,
+                        width,
+                        height,
+                        frameId,
+                        options,
+                        sceneLighting?.Environment?.EvaluateCameraColor(eye, sceneLighting.Camera),
+                        out sharedHandle,
+                        out presentSlotIndex);
 
                 return new Scene3DShaderFrame(
                     Width: width,
@@ -3767,7 +3838,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     var d = draws[i];
                     if (!d.IsFallbackPbr && _materials.TryGetValue(d.MaterialKey, out var mat) && _meshes.ContainsKey(d.MeshKey))
                     {
-                        if (d.HeightFog?.CameraRelativeBasis is { } fogBasis) d = PlaceHeightFog(in d, fogBasis, eye, far);
+                        if (d.HeightFog != null)
+                        {
+                            if (!options.EnableFog)
+                            {
+                                continue;
+                            }
+                            if (d.HeightFog.CameraRelativeBasis is { } fogBasis)
+                            {
+                                d = PlaceHeightFog(in d, fogBasis, eye, far);
+                            }
+                        }
                         _visibleScratch.Add(d);
                         anyHdrpMaterial |= mat.Scene.PipelineKind == RenderPipelineKind.Hdrp;
                         depthViews |= mat.DepthViews;
@@ -3811,7 +3892,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.ViewProj = view * renderProjection;
                 frameCtx.Eye = eye;
                 frameCtx.SceneLighting = sceneLighting;
-                frameCtx.HeightFog = sceneLighting?.Environment?.HeightFog?.SelectVolume(eye) ?? default;
+                frameCtx.HeightFog = options.EnableFog ? (sceneLighting?.Environment?.HeightFog?.SelectVolume(eye) ?? default) : default;
                 frameCtx.Options = options;
                 frameCtx.ShadowActive = false;
                 frameCtx.ScreenSpaceShadowReady = false;
@@ -3830,13 +3911,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ? SanitizeColor(sceneLighting.AmbientColor, maxChannel: 2f)
                     : new NumericsVector3(0.28f, 0.30f, 0.34f);
 
-                if (anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+                bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+                frameCtx.IsHdrpScene = isHdrp;
+                if (isHdrp)
                 {
                     PrepareHdrpDirectionalLights(frameCtx);
+                    ResolveHdrpFrameEnvironment(frameCtx, token);
                 }
                 else
                 {
                     frameCtx.HdrpDirectionalLightCount = 0;
+                    frameCtx.HasHdrpVolumeState = false;
+                    frameCtx.HdrpExposureMultiplier = 1f;
+                    frameCtx.HdrpInverseExposureMultiplier = 1f;
+                    frameCtx.HasHdrpSky = false;
+                    frameCtx.HdrpDeferredIblCube = default;
+                    frameCtx.HdrpDeferredIblIntensity = 0f;
                 }
 
                 _device.ClearBindings();
@@ -5210,6 +5300,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     return drawCtx.Lightmap is { ShadowMask.Image.IsValid: true } lmMask
                         ? lmMask.ShadowMask
                         : tex.StaticTexture;
+                case DynamicTextureKind.HdrpExposure:
+                    return _hdrpExposureTexture.IsValid
+                        ? new(_hdrpExposureTexture, _hdrpPointClampSampler)
+                        : tex.StaticTexture;
+                case DynamicTextureKind.HdrpSkyCubeArray:
+                    return frameCtx.HdrpSkyCubeArray.IsValid
+                        ? new(frameCtx.HdrpSkyCubeArray, _cubemapLinearClampSampler)
+                        : tex.StaticTexture;
+                case DynamicTextureKind.HdrpSkyCube:
+                    return frameCtx.HdrpSkyCube.IsValid
+                        ? new(frameCtx.HdrpSkyCube, _cubemapLinearClampSampler)
+                        : tex.StaticTexture;
                 default:
                     return tex.StaticTexture;
             }
@@ -5233,6 +5335,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     case FramePatchKind.HeightFog:
                     {
                         string name = p.Name!;
+                        if (!frameCtx.Options.EnableFog && name == "AHF_FogIntensity")
+                        {
+                            WriteVectorRaw(dest, p.Offset, p.Columns, NumericsVector4.Zero);
+                            break;
+                        }
                         var value = frameCtx.SceneLighting!.Environment!.ShaderVectors[name];
                         if (frameCtx.HeightFog.Volume?.Values.TryGetValue(name, out var local) == true)
                             value = NumericsVector4.Lerp(value, local, frameCtx.HeightFog.Weight);
@@ -5350,6 +5457,54 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             WriteUInt32VectorRaw(dest, p.Offset, p.Columns, frameCtx.HdrpDirectionalLightCount);
                         }
                         break;
+                    case FramePatchKind.HdrpIndirectDiffuseMultiplier:
+                    {
+                        float mult = frameCtx.HasHdrpVolumeState
+                            ? frameCtx.HdrpVolumeState.IndirectLighting.IndirectDiffuseMultiplier
+                            : 1f;
+                        WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(mult, 0f, 0f, 0f));
+                        break;
+                    }
+                    case FramePatchKind.HdrpIndirectDiffuseLayers:
+                    {
+                        uint layers = frameCtx.HasHdrpVolumeState
+                            ? frameCtx.HdrpVolumeState.IndirectLighting.IndirectDiffuseLayers
+                            : 255u;
+                        if (p.ParamType is 0 or 3) WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(layers, 0f, 0f, 0f));
+                        else WriteUInt32VectorRaw(dest, p.Offset, p.Columns, layers);
+                        break;
+                    }
+                    case FramePatchKind.HdrpReflectionMultiplier:
+                    {
+                        float mult = frameCtx.HasHdrpVolumeState
+                            ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionLightingMultiplier
+                            : 1f;
+                        WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(mult, 0f, 0f, 0f));
+                        break;
+                    }
+                    case FramePatchKind.HdrpReflectionLayers:
+                    {
+                        uint layers = frameCtx.HasHdrpVolumeState
+                            ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionLayers
+                            : 255u;
+                        if (p.ParamType is 0 or 3) WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(layers, 0f, 0f, 0f));
+                        else WriteUInt32VectorRaw(dest, p.Offset, p.Columns, layers);
+                        break;
+                    }
+                    case FramePatchKind.HdrpEnvLightSkyEnabled:
+                    {
+                        uint enabled = frameCtx.HasHdrpSky ? 1u : 0u;
+                        if (p.ParamType is 0 or 3) WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(enabled, 0f, 0f, 0f));
+                        else WriteUInt32VectorRaw(dest, p.Offset, p.Columns, enabled);
+                        break;
+                    }
+                    case FramePatchKind.HdrpEnableSkyReflection:
+                    {
+                        uint enabled = frameCtx.HasHdrpSky ? 1u : 0u;
+                        if (p.ParamType is 0 or 3) WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(enabled, 0f, 0f, 0f));
+                        else WriteUInt32VectorRaw(dest, p.Offset, p.Columns, enabled);
+                        break;
+                    }
                 }
             }
         }
@@ -6680,7 +6835,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         materialTextures.Add(name, gpuTex);
                     }
 
-                    var dynKind = ClassifyDynamicTexture(name, binding.Dimension);
+                    var dynKind = ClassifyDynamicTexture(name, binding.Dimension, scene.PipelineKind);
                     if (dynKind is DynamicTextureKind.SpecCube0 or DynamicTextureKind.Lightmap
                         or DynamicTextureKind.LightmapDir or DynamicTextureKind.ShadowMask)
                     {
@@ -6781,8 +6936,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 usesForwardPlusBuffers);
         }
 
-        private static DynamicTextureKind ClassifyDynamicTexture(string name, ShaderPreviewTextureDimension dimension)
+        private static DynamicTextureKind ClassifyDynamicTexture(
+            string name,
+            ShaderPreviewTextureDimension dimension,
+            RenderPipelineKind pipelineKind)
         {
+            if (pipelineKind == RenderPipelineKind.Hdrp)
+            {
+                if (dimension == ShaderPreviewTextureDimension.Texture2D
+                    && name is "_ExposureTexture" or "_PrevExposureTexture")
+                {
+                    return DynamicTextureKind.HdrpExposure;
+                }
+                if (dimension == ShaderPreviewTextureDimension.TextureCubeArray
+                    && name is "_SkyTexture" or "_EnvCubemapTextures")
+                {
+                    return DynamicTextureKind.HdrpSkyCubeArray;
+                }
+                if (dimension == ShaderPreviewTextureDimension.Cube && name == "_SkyTexture")
+                {
+                    return DynamicTextureKind.HdrpSkyCube;
+                }
+            }
+
             if (dimension == ShaderPreviewTextureDimension.Cube)
             {
                 return name switch
@@ -7117,6 +7293,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 case "_DirectionalLightCount" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
                     kind = FramePatchKind.HdrpDirectionalLightCount;
                     return true;
+                case "_IndirectDiffuseLightingMultiplier" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpIndirectDiffuseMultiplier;
+                    return true;
+                case "_IndirectDiffuseLightingLayers" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpIndirectDiffuseLayers;
+                    return true;
+                case "_ReflectionLightingMultiplier" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpReflectionMultiplier;
+                    return true;
+                case "_ReflectionLightingLayers" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpReflectionLayers;
+                    return true;
+                case "_EnvLightSkyEnabled" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpEnvLightSkyEnabled;
+                    return true;
+                case "_EnableSkyReflection" when scene.PipelineKind == RenderPipelineKind.Hdrp && param.ArraySize == 1:
+                    kind = FramePatchKind.HdrpEnableSkyReflection;
+                    return true;
                 default:
                     return false;
             }
@@ -7270,6 +7464,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 or "_FrustumPlanes"
                 or "_ShadowFrustumPlanes"
                 or "_DirectionalLightCount"
+                or "_IndirectDiffuseLightingMultiplier"
+                or "_IndirectDiffuseLightingLayers"
+                or "_ReflectionLightingMultiplier"
+                or "_ReflectionLightingLayers"
+                or "_EnvLightSkyEnabled"
+                or "_EnableSkyReflection"
                 or "_NumTileFtplX"
                 or "_NumTileFtplY"
                 or "_NumTileClusteredX"
@@ -7773,7 +7973,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 lightColor = lighting.MainLightInfo is { Kind: LightType.Directional, IsRealtimeContributor: true } sun
                     ? SrgbVectorToLinear(sun.EffectiveColorRgb) * sun.Intensity : NumericsVector3.Zero;
             }
-            Span<NumericsVector4> cb = stackalloc NumericsVector4[HdrpDeferredLighting.ConstantVectorCount];
+            Span<NumericsVector4> cb = stackalloc NumericsVector4[HdrpDeferredLighting.SceneConstantVectorCount];
             cb[0] = new(frame.MainLightDirLH, 0);
             cb[1] = new(lightColor, 1);
             HdrpDeferredLighting.WriteCamera(cb, frame.View, frame.RenderProjection, frame.Width, frame.Height);
@@ -7783,19 +7983,32 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             uint lightMask = frame.SceneLighting?.MainLightInfo?.RenderingLayerMask ?? 255u;
             uint tileWords = PrepareHdrpLightTiles(frame);
             cb[8] = new(Bits(lightMask & 255u), Bits(tileWords), Bits(layers ? 1u : 0u), Bits(HdrpLobes(frame.SceneLighting?.MainLightInfo?.Hdrp)));
+            bool hasIbl = frame.HdrpDeferredIblCube.IsValid && frame.HdrpDeferredIblIntensity > 0f;
+            cb[9] = new(
+                frame.HdrpExposureMultiplier,
+                hasIbl ? frame.HdrpDeferredIblIntensity : 0f,
+                hasIbl ? frame.HdrpDeferredIblMaxMip : 0f,
+                Bits(frame.HdrpDeferredIblLayers & 255u));
             if (!_hdrpResolveCb.IsValid)
                 _hdrpResolveCb = _device.CreateBuffer<NumericsVector4>(cb, PreviewBufferKind.Constant, mutable: true);
             else
                 _device.UpdateBuffer<NumericsVector4>(_hdrpResolveCb, cb);
+            EnsureCubemapBakeResources();
+            var envCube = hasIbl ? frame.HdrpDeferredIblCube : EnsureHdrpBlackCube();
             ReadOnlySpan<GpuTextureHandle> inputs = [_gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3, _depthTexture, _hdrpLightLayerTarget];
             ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> lights = [(6, _hdrpLightBuffer), (7, _hdrpTileBuffer)];
             DrawDeferredResolve(frame, _hdrpResolvePipeline, _hdrpResolveCb, layers ? inputs : inputs[..5],
-                structuredInputs: tileWords == 0 ? [] : lights);
+                sampler: _cubemapLinearClampSampler,
+                structuredInputs: tileWords == 0 ? [] : lights,
+                extraTextureSlot: 8,
+                extraTexture: envCube);
         }
 
         private void DrawDeferredResolve(SceneFrameContext frame, GpuGraphicsPipelineHandle pipeline, GpuBufferHandle constants,
             ReadOnlySpan<GpuTextureHandle> inputs, GpuSamplerHandle sampler = default,
-            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structuredInputs = default)
+            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structuredInputs = default,
+            int extraTextureSlot = -1,
+            GpuTextureHandle extraTexture = default)
         {
             _device.ClearBindings();
             _device.SetRenderPass(new PreviewRenderPassDesc(
@@ -7810,6 +8023,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, constants);
             for (int slot = 0; slot < inputs.Length; slot++)
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, slot, inputs[slot]);
+            if (extraTextureSlot >= 0 && extraTexture.IsValid)
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, extraTextureSlot, extraTexture);
             foreach (var (slot, buffer) in structuredInputs)
                 _device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, slot, buffer);
             if (sampler.IsValid)
@@ -8303,6 +8518,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseBuffer(_hdrpLightBuffer);
                     ReleaseBuffer(_hdrpTileBuffer);
                     ReleaseHdrpDirectionalLights();
+                    DisposeHdrpSkyAndPostResources();
                     ReleaseSampler(_gbufferResolveSampler);
 
                     foreach (var entry in _dynamicAdditionalLightsByStride.Values)

@@ -809,5 +809,1100 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 keepFragmentForDepthOnly: compiled.DepthNeedsFragment, geometry: pass.Geometry, hull: pass.Hull, domain: pass.Domain);
             return cached;
         }
+
+        // --- HDRP 14 Volume Sky, Dynamic Exposure, IBL & Color Grading ---
+
+        private const int HdrpProcSkySize = 64;
+        private const int HdrpSkyStripFaceSize = 16;
+
+        private readonly record struct HdrpSkyCacheKey(
+            Scene3DHdrpSkyType SkyType,
+            long SkyCubemapsGeneration,
+            string HdriCubemapId,
+            EvaluatedHdrpSkyBase SkyBase,
+            EvaluatedHdrpPhysicallyBasedSky PhysicallyBased,
+            EvaluatedHdrpGradientSky Gradient,
+            Vec3 SunDirLH,
+            Vec3 SunColorLinear);
+
+        private readonly Dictionary<string, ShaderPreviewRenderer.GpuTexture> _hdrpSkyCubemaps = new(StringComparer.OrdinalIgnoreCase);
+        private long _hdrpSkyCubemapsGeneration;
+        private GpuTextureHandle _hdrpExposureTexture;
+        private GpuSamplerHandle _hdrpPointClampSampler;
+        private float _hdrpExposureLastValue = float.NaN;
+        private GpuTextureHandle _hdrpBlackCube;
+
+        private GpuTextureHandle _hdrpSkyProcRawCube;
+        private GpuTextureHandle _hdrpSkyHdriRawCube;
+        private GpuTextureHandle _hdrpSkyCube;
+        private GpuTextureHandle _hdrpSkyCubeArray;
+        private GpuTextureHandle _hdrpSkyStripTarget;
+        private GpuGraphicsPipelineHandle _hdrpSkyCopyPipeline;
+        private GpuGraphicsPipelineHandle _hdrpSkyStripPipeline;
+        private GpuGraphicsPipelineHandle _hdrpSkyBackdropPipeline;
+        private GpuGraphicsPipelineHandle _hdrpSkyBackdropDepthPipeline;
+        private GpuBufferHandle _hdrpSkyCopyCb;
+        private GpuBufferHandle _hdrpSkyStripCb;
+        private GpuBufferHandle _hdrpSkyBackdropCb;
+        private bool _hdrpSkyResourcesInitialized;
+        private HdrpSkyCacheKey _hdrpSkyCacheKey;
+        private bool _hdrpSkyBaked;
+        private UnityShaderShVectors _hdrpSkySh;
+        private Half[]? _hdrpSkyCpuFaceScratch;
+        private readonly Dictionary<GpuTextureHandle, GpuTextureHandle> _hdrpPrefilteredProbes = new();
+
+        private GpuGraphicsPipelineHandle _hdrpTonemapResolvePipeline;
+        private GpuBufferHandle _hdrpCameraColorBuffer;
+        private HdrpCameraColorCb _hdrpCameraColorLast;
+        private bool _hdrpTonemapInitialized;
+
+        public void SetHdrpSkyCubemaps(IReadOnlyDictionary<string, ShaderPreviewTexture>? cubemaps)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            using (_device.EnterContextScope())
+            {
+                _hdrpSkyCubemaps.Clear();
+                if (cubemaps != null)
+                {
+                    foreach (var (key, texture) in cubemaps)
+                    {
+                        if (string.IsNullOrWhiteSpace(key) || texture == null || texture.Dimension != ShaderPreviewTextureDimension.Cube)
+                        {
+                            continue;
+                        }
+
+                        var gpuTex = GetOrUploadSharedTexture(texture, $"__hdrp_sky_{key}");
+                        _hdrpSkyCubemaps[key] = gpuTex;
+                    }
+                }
+
+                _hdrpSkyCubemapsGeneration++;
+                _hdrpSkyBaked = false;
+            }
+        }
+
+        public void AddHdrpSkyCubemap(string assetUniqueId, ShaderPreviewTexture cubemap)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (string.IsNullOrWhiteSpace(assetUniqueId) || cubemap == null || cubemap.Dimension != ShaderPreviewTextureDimension.Cube)
+            {
+                return;
+            }
+
+            using (_device.EnterContextScope())
+            {
+                var gpuTex = GetOrUploadSharedTexture(cubemap, $"__hdrp_sky_{assetUniqueId}");
+                _hdrpSkyCubemaps[assetUniqueId] = gpuTex;
+                _hdrpSkyCubemapsGeneration++;
+                _hdrpSkyBaked = false;
+            }
+        }
+
+        private void EnsureHdrpExposureTexture()
+        {
+            if (_hdrpExposureTexture.IsValid)
+            {
+                return;
+            }
+
+            Span<float> initial = [1f, 1f, 1f, 1f];
+            var sub = new PreviewTextureSubresource(0, 16, 16, 16);
+            _hdrpExposureTexture = _device.CreateTexture(
+                new PreviewTextureDesc(
+                    Width: 1,
+                    Height: 1,
+                    Format: PreviewTextureFormat.Rgba32Float,
+                    Usage: PreviewTextureUsage.ShaderResource,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Mutable: true),
+                MemoryMarshal.AsBytes(initial),
+                [sub]);
+            _hdrpPointClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
+            _hdrpExposureLastValue = 1f;
+        }
+
+        private void UpdateHdrpExposureTexture(float exposure, float inverseExposure)
+        {
+            EnsureHdrpExposureTexture();
+            if (exposure == _hdrpExposureLastValue)
+            {
+                return;
+            }
+
+            Span<float> data = [exposure, inverseExposure, 1f, 1f];
+            _device.UpdateTexture2D(_hdrpExposureTexture, MemoryMarshal.AsBytes(data), rowPitch: 16);
+            _hdrpExposureLastValue = exposure;
+        }
+
+        private GpuTextureHandle EnsureHdrpBlackCube()
+        {
+            if (_hdrpBlackCube.IsValid)
+            {
+                return _hdrpBlackCube;
+            }
+
+            var blackCube = SoftUniformDefaults.CreateSolidCube([0, 0, 0, 255]);
+            _hdrpBlackCube = GetOrUploadSharedTexture(blackCube, "__hdrp_black_cube").Image;
+            return _hdrpBlackCube;
+        }
+
+        private void EnsureHdrpSkyResources()
+        {
+            EnsureCubemapBakeResources();
+            if (_hdrpSkyResourcesInitialized)
+            {
+                return;
+            }
+
+            _hdrpSkyProcRawCube = _device.CreateTexture(new PreviewTextureDesc(
+                Width: HdrpProcSkySize,
+                Height: HdrpProcSkySize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube,
+                MipLevels: 1,
+                ArraySize: 6,
+                Mutable: true));
+
+            _hdrpSkyHdriRawCube = _device.CreateTexture(new PreviewTextureDesc(
+                Width: SkyboxCubemapSize,
+                Height: SkyboxCubemapSize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube,
+                MipLevels: 1,
+                ArraySize: 6));
+
+            _hdrpSkyCube = _device.CreateTexture(new PreviewTextureDesc(
+                Width: SkyboxCubemapSize,
+                Height: SkyboxCubemapSize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube,
+                MipLevels: SkyboxCubemapMips,
+                ArraySize: 6));
+
+            _hdrpSkyCubeArray = _device.CreateTexture(new PreviewTextureDesc(
+                Width: SkyboxCubemapSize,
+                Height: SkyboxCubemapSize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.TextureCubeArray,
+                MipLevels: SkyboxCubemapMips,
+                ArraySize: 6));
+
+            _hdrpSkyStripTarget = _device.CreateTexture(new PreviewTextureDesc(
+                Width: HdrpSkyStripFaceSize * 6,
+                Height: HdrpSkyStripFaceSize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
+                MipLevels: 1,
+                ArraySize: 1));
+
+            var fullscreenAlways = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false,
+                Blend = false
+            };
+            var fullscreenReversedFar = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.GEqual,
+                ZWrite = false,
+                Blend = false
+            };
+
+            _hdrpSkyCopyPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.CubemapPrefilterVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpSkyCopyPs),
+                State: fullscreenAlways,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+            _hdrpSkyStripPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpSkyStripPs),
+                State: fullscreenAlways,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+            _hdrpSkyBackdropPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpSkyBackdropPs),
+                State: fullscreenAlways,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+            _hdrpSkyBackdropDepthPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpSkyBackdropPs),
+                State: fullscreenReversedFar,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+            _hdrpSkyCopyCb = _device.CreateBuffer<HdrpSkyCopyCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpSkyStripCb = _device.CreateBuffer<HdrpSkyStripCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpSkyBackdropCb = _device.CreateBuffer<HdrpSkyBackdropCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpSkyResourcesInitialized = true;
+        }
+
+        private void ResolveHdrpFrameEnvironment(SceneFrameContext frameCtx, CancellationToken token)
+        {
+            var env = frameCtx.SceneLighting?.Environment;
+            if (env?.HdrpVolumes is { } volumeStack)
+            {
+                var evaluated = HdrpVolumeSettings.Evaluate(volumeStack, frameCtx.Eye, frameCtx.SceneLighting?.Camera);
+                frameCtx.HasHdrpVolumeState = true;
+                frameCtx.HdrpVolumeState = evaluated;
+                frameCtx.HdrpExposureMultiplier = evaluated.Exposure.ExposureMultiplier;
+                frameCtx.HdrpInverseExposureMultiplier = evaluated.Exposure.InverseExposureMultiplier;
+            }
+            else
+            {
+                frameCtx.HasHdrpVolumeState = false;
+                frameCtx.HdrpVolumeState = default;
+                frameCtx.HdrpExposureMultiplier = 1f;
+                frameCtx.HdrpInverseExposureMultiplier = 1f;
+            }
+
+            UpdateHdrpExposureTexture(frameCtx.HdrpExposureMultiplier, frameCtx.HdrpInverseExposureMultiplier);
+
+            frameCtx.HasHdrpSky = false;
+            frameCtx.HdrpSkyCube = default;
+            frameCtx.HdrpSkyCubeArray = default;
+            frameCtx.HdrpDeferredIblCube = default;
+            frameCtx.HdrpDeferredIblMaxMip = 0f;
+            frameCtx.HdrpDeferredIblIntensity = 0f;
+            frameCtx.HdrpDeferredIblLayers = frameCtx.HasHdrpVolumeState
+                ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionLayers
+                : 255u;
+
+            if (frameCtx.HasHdrpVolumeState && frameCtx.HdrpVolumeState.SkyType != Scene3DHdrpSkyType.None)
+            {
+                EnsureHdrpSkyBaked(frameCtx, token);
+                if (_hdrpSkyBaked)
+                {
+                    frameCtx.HasHdrpSky = true;
+                    frameCtx.HdrpSkyCube = _hdrpSkyCube;
+                    frameCtx.HdrpSkyCubeArray = _hdrpSkyCubeArray;
+                    frameCtx.AmbientSh = _hdrpSkySh;
+                }
+                else
+                {
+                    frameCtx.AmbientSh = default;
+                }
+            }
+            else if (frameCtx.HasHdrpVolumeState)
+            {
+                frameCtx.AmbientSh = default;
+            }
+
+            // Select best active HDRP Reflection Probe at camera position, falling back smoothly to the active HDRP Sky cubemap.
+            float reflectionMult = frameCtx.HasHdrpVolumeState
+                ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionLightingMultiplier
+                : 1f;
+            float probeMult = frameCtx.HasHdrpVolumeState
+                ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionProbeIntensityMultiplier
+                : 1f;
+            uint probeLayerMask = frameCtx.SceneLighting?.Camera?.Hdrp?.ProbeLayerMask ?? uint.MaxValue;
+
+            if (_hdrpProbeInfos.Length > 0
+                && HdrpVolumeSettings.TrySelectBestReflectionProbe(_hdrpProbeInfos, frameCtx.Eye, out var bestProbe, probeLayerMask)
+                && (uint)bestProbe.ProbeIndex < (uint)_reflectionProbes.Count)
+            {
+                var compiled = _reflectionProbes[bestProbe.ProbeIndex];
+                var (probeCube, maxMip) = GetOrPrefilterHdrpReflectionProbe(compiled, token);
+                float probeIntensity = float.IsFinite(bestProbe.Probe.Intensity) ? MathF.Max(0f, bestProbe.Probe.Intensity) : 1f;
+                frameCtx.HdrpDeferredIblCube = probeCube;
+                frameCtx.HdrpDeferredIblMaxMip = maxMip;
+                frameCtx.HdrpDeferredIblIntensity = reflectionMult * probeIntensity * probeMult;
+                frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(probeCube, _cubemapLinearClampSampler);
+                frameCtx.DefaultSpecCubeHdrLinear = new Vec4(frameCtx.HdrpDeferredIblIntensity, 1f, 0f, 0f);
+                frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
+                frameCtx.DefaultSpecCubeHdrFallback = new Vec4(frameCtx.HdrpDeferredIblIntensity, 0f, 0f, 0f);
+            }
+            else if (frameCtx.HasHdrpSky)
+            {
+                frameCtx.HdrpDeferredIblCube = frameCtx.HdrpSkyCube;
+                frameCtx.HdrpDeferredIblMaxMip = SkyboxCubemapMips - 1;
+                frameCtx.HdrpDeferredIblIntensity = reflectionMult;
+                frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(frameCtx.HdrpSkyCube, _cubemapLinearClampSampler);
+                frameCtx.DefaultSpecCubeHdrLinear = new Vec4(reflectionMult, 1f, 0f, 0f);
+                frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
+                frameCtx.DefaultSpecCubeHdrFallback = new Vec4(reflectionMult, 0f, 0f, 0f);
+            }
+        }
+
+        private (GpuTextureHandle Cube, float MaxMip) GetOrPrefilterHdrpReflectionProbe(
+            CompiledReflectionProbe probe,
+            CancellationToken token)
+        {
+            if (probe.MipCount > 1)
+            {
+                EnsureCubemapBakeResources();
+                return (probe.Cubemap.Image, MathF.Max(0f, probe.MipCount - 1));
+            }
+
+            if (_hdrpPrefilteredProbes.TryGetValue(probe.Cubemap.Image, out var cached))
+            {
+                return (cached, SkyboxCubemapMips - 1);
+            }
+
+            EnsureCubemapBakeResources();
+            int targetSize = Math.Clamp(probe.FaceSize > 0 ? probe.FaceSize : SkyboxCubemapSize, 32, SkyboxCubemapSize);
+            var prefiltered = _device.CreateTexture(new PreviewTextureDesc(
+                Width: targetSize,
+                Height: targetSize,
+                Format: PreviewTextureFormat.Rgba16Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                Dimension: ShaderPreviewTextureDimension.Cube,
+                MipLevels: SkyboxCubemapMips,
+                ArraySize: 6));
+
+            PrefilterCubemapToTarget(probe.Cubemap.Image, probe.FaceSize > 0 ? probe.FaceSize : targetSize, prefiltered, targetSize, token);
+            _device.ClearBindings();
+            _hdrpPrefilteredProbes[probe.Cubemap.Image] = prefiltered;
+            return (prefiltered, SkyboxCubemapMips - 1);
+        }
+
+        private void ClearHdrpPrefilteredProbes()
+        {
+            foreach (var tex in _hdrpPrefilteredProbes.Values)
+            {
+                ReleaseTexture(tex);
+            }
+            _hdrpPrefilteredProbes.Clear();
+        }
+
+        private void EnsureHdrpSkyBaked(SceneFrameContext frameCtx, CancellationToken token)
+        {
+            var state = frameCtx.HdrpVolumeState;
+            string hdriId = state.SkyType == Scene3DHdrpSkyType.Hdri ? state.HdriSky.Cubemap.EffectiveUniqueId : string.Empty;
+            var sunDir = state.SkyType == Scene3DHdrpSkyType.PhysicallyBased ? frameCtx.MainLightDirLH : default;
+            var sunColor = state.SkyType == Scene3DHdrpSkyType.PhysicallyBased ? frameCtx.MainLightColorLinear : default;
+
+            var key = new HdrpSkyCacheKey(
+                state.SkyType,
+                state.SkyType == Scene3DHdrpSkyType.Hdri ? _hdrpSkyCubemapsGeneration : 0L,
+                hdriId,
+                state.ActiveSky,
+                state.SkyType == Scene3DHdrpSkyType.PhysicallyBased ? state.PhysicallyBasedSky : default,
+                state.SkyType == Scene3DHdrpSkyType.Gradient ? state.GradientSky : default,
+                sunDir,
+                sunColor);
+
+            if (_hdrpSkyBaked && _hdrpSkyCacheKey == key)
+            {
+                return;
+            }
+
+            if (state.SkyType == Scene3DHdrpSkyType.Hdri)
+            {
+                if (!TryResolveHdrpSkyCubemap(state.HdriSky.Cubemap, out var sourceCube))
+                {
+                    _hdrpSkyBaked = false;
+                    return;
+                }
+
+                EnsureHdrpSkyResources();
+                float rotRad = state.HdriSky.Sky.Rotation * (MathF.PI / 180f);
+                var (sinRot, cosRot) = MathF.SinCos(rotRad);
+                float intensity = MathF.Max(0f, state.HdriSky.Sky.IntensityMultiplier);
+
+                for (int face = 0; face < 6; face++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var cb = new HdrpSkyCopyCb
+                    {
+                        FaceIndex = (uint)face,
+                        CosRot = cosRot,
+                        SinRot = sinRot,
+                        Intensity = intensity
+                    };
+                    _device.UpdateBuffer<HdrpSkyCopyCb>(_hdrpSkyCopyCb, [cb]);
+                    _device.SetRenderPass(new PreviewRenderPassDesc(
+                        ColorTarget: _hdrpSkyHdriRawCube,
+                        DepthTarget: default,
+                        Pipeline: _hdrpSkyCopyPipeline,
+                        ViewportX: 0,
+                        ViewportY: 0,
+                        ViewportWidth: SkyboxCubemapSize,
+                        ViewportHeight: SkyboxCubemapSize,
+                        RenderTargetArraySlice: face,
+                        RenderTargetMipSlice: 0));
+                    _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpSkyCopyCb.Slot, _hdrpSkyCopyCb);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, sourceCube.Image);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _cubemapLinearClampSampler);
+                    _device.DrawVertices(3);
+                }
+
+                _device.ClearBindings();
+                PrefilterCubemapToTarget(_hdrpSkyHdriRawCube, SkyboxCubemapSize, _hdrpSkyCube, SkyboxCubemapSize, token);
+                PrefilterCubemapToTarget(_hdrpSkyHdriRawCube, SkyboxCubemapSize, _hdrpSkyCubeArray, SkyboxCubemapSize, token);
+                _device.ClearBindings();
+
+                // Project 6-face strip (16x16 per face at mip 1) to exact L2 SH once on sky change.
+                var stripCb = new HdrpSkyStripCb { SampleMip = 1f };
+                _device.UpdateBuffer<HdrpSkyStripCb>(_hdrpSkyStripCb, [stripCb]);
+                _device.SetRenderPass(new PreviewRenderPassDesc(
+                    ColorTarget: _hdrpSkyStripTarget,
+                    DepthTarget: default,
+                    Pipeline: _hdrpSkyStripPipeline,
+                    ViewportX: 0,
+                    ViewportY: 0,
+                    ViewportWidth: HdrpSkyStripFaceSize * 6,
+                    ViewportHeight: HdrpSkyStripFaceSize));
+                _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpSkyStripCb.Slot, _hdrpSkyStripCb);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _hdrpSkyCube);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _cubemapLinearClampSampler);
+                _device.DrawVertices(3);
+                _device.ClearBindings();
+
+                var stripPixels = ReadRawHdrPixelsView(_hdrpSkyStripTarget, HdrpSkyStripFaceSize * 6, HdrpSkyStripFaceSize);
+                _hdrpSkySh = IntegrateCubemapStripToSh(stripPixels, HdrpSkyStripFaceSize);
+                _hdrpSkyCacheKey = key;
+                _hdrpSkyBaked = true;
+                return;
+            }
+
+            if (state.SkyType is Scene3DHdrpSkyType.Gradient or Scene3DHdrpSkyType.PhysicallyBased)
+            {
+                EnsureHdrpSkyResources();
+                _hdrpSkyCpuFaceScratch ??= new Half[HdrpProcSkySize * HdrpProcSkySize * 4];
+                _hdrpSkySh = BuildProceduralHdrpSkyCubemapAndSh(state, sunDir, sunColor, _hdrpSkyCpuFaceScratch);
+
+                PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpSkyCube, SkyboxCubemapSize, token);
+                PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpSkyCubeArray, SkyboxCubemapSize, token);
+                _device.ClearBindings();
+
+                _hdrpSkyCacheKey = key;
+                _hdrpSkyBaked = true;
+                return;
+            }
+
+            _hdrpSkyBaked = false;
+        }
+
+        private bool TryResolveHdrpSkyCubemap(Scene3DAssetRef cubemapRef, out ShaderPreviewRenderer.GpuTexture gpuTex)
+        {
+            if (cubemapRef.IsValid)
+            {
+                if (_hdrpSkyCubemaps.TryGetValue(cubemapRef.EffectiveUniqueId, out gpuTex))
+                {
+                    return true;
+                }
+
+                string fallbackKey = $"{cubemapRef.SourceFileName}#{cubemapRef.PathId}";
+                if (_hdrpSkyCubemaps.TryGetValue(fallbackKey, out gpuTex))
+                {
+                    return true;
+                }
+            }
+
+            gpuTex = default;
+            return false;
+        }
+
+        private void PrefilterCubemapToTarget(
+            GpuTextureHandle sourceCube,
+            int sourceSize,
+            GpuTextureHandle destinationCube,
+            int destinationSize,
+            CancellationToken token)
+        {
+            for (int mip = 0; mip < SkyboxCubemapMips; mip++)
+            {
+                int mipSize = Math.Max(1, destinationSize >> mip);
+                float roughness = mip == 0 ? 0f : mip / (float)(SkyboxCubemapMips - 1);
+                uint sampleCount = mip == 0 ? 1u : 32u;
+
+                for (int face = 0; face < 6; face++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var cb = CubemapPrefilterCb.CreateDefault((uint)face, roughness, sourceSize, sampleCount);
+                    _device.UpdateBuffer<CubemapPrefilterCb>(_cubemapPrefilterCb, [cb]);
+
+                    _device.SetRenderPass(new PreviewRenderPassDesc(
+                        ColorTarget: destinationCube,
+                        DepthTarget: default,
+                        Pipeline: _cubemapPrefilterPipeline,
+                        ViewportX: 0,
+                        ViewportY: 0,
+                        ViewportWidth: mipSize,
+                        ViewportHeight: mipSize,
+                        RenderTargetArraySlice: face,
+                        RenderTargetMipSlice: mip));
+                    _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, CubemapPrefilterCb.Slot, _cubemapPrefilterCb);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.CubemapPrefilterSourceSlot, sourceCube);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.CubemapPrefilterSamplerSlot, _cubemapLinearClampSampler);
+                    _device.DrawVertices(3);
+                }
+            }
+        }
+
+        private UnityShaderShVectors BuildProceduralHdrpSkyCubemapAndSh(
+            in EvaluatedHdrpVolumeState state,
+            Vec3 sunDirLH,
+            Vec3 sunColorLinear,
+            Half[] faceBuffer)
+        {
+            bool isGradient = state.SkyType == Scene3DHdrpSkyType.Gradient;
+            float rotRad = state.ActiveSky.Rotation * (MathF.PI / 180f);
+            var (sinRot, cosRot) = MathF.SinCos(rotRad);
+            float intensity = MathF.Max(0f, state.SkyIntensityMultiplier);
+
+            // GradientSky parameters (serialized linear HDR colors in HDRP)
+            var gradTop = Vec3.Max(state.GradientSky.Top, Vec3.Zero);
+            var gradMid = Vec3.Max(state.GradientSky.Middle, Vec3.Zero);
+            var gradBot = Vec3.Max(state.GradientSky.Bottom, Vec3.Zero);
+            float gradDiff = MathF.Max(state.GradientSky.GradientDiffusion, 1e-4f);
+
+            // PhysicallyBasedSky parameters (tints serialized sRGB -> convert to linear)
+            var pbs = state.PhysicallyBasedSky;
+            var airTint = SrgbVectorToLinear(pbs.AirTint);
+            var aerosolTint = SrgbVectorToLinear(pbs.AerosolTint);
+            var groundTint = SrgbVectorToLinear(pbs.GroundTint);
+            var horizonTint = SrgbVectorToLinear(pbs.HorizonTint);
+            var zenithTint = SrgbVectorToLinear(pbs.ZenithTint);
+
+            var betaR = new Vec3(
+                MathF.Max(pbs.AirDensityR, 0f),
+                MathF.Max(pbs.AirDensityG, 0f),
+                MathF.Max(pbs.AirDensityB, 0f)) * airTint;
+            var betaM = new Vec3(MathF.Max(pbs.AerosolDensity, 0f)) * aerosolTint * 0.08f;
+            float g = Math.Clamp(pbs.AerosolAnisotropy, -0.95f, 0.95f);
+            float g2 = g * g;
+            float horizonShiftPower = MathF.Pow(2f, Math.Clamp(pbs.HorizonZenithShift, -1f, 1f) * 2f);
+            float saturation = Math.Clamp(pbs.ColorSaturation, 0f, 2f);
+
+            Vec3 effSunDir;
+            Vec3 effSunColor;
+            if (sunColorLinear.LengthSquared() > 1e-4f && sunDirLH.LengthSquared() > 1e-6f)
+            {
+                effSunDir = Vec3.Normalize(sunDirLH);
+                if (effSunDir.Y < 0.04f)
+                {
+                    effSunDir = Vec3.Normalize(new Vec3(effSunDir.X, 0.04f, effSunDir.Z));
+                }
+                effSunColor = Vec3.Clamp(sunColorLinear, new Vec3(0.15f), new Vec3(12f));
+            }
+            else
+            {
+                effSunDir = Vec3.Normalize(new Vec3(0.3f, 0.35f, 0.88f));
+                effSunColor = new Vec3(0.45f, 0.52f, 0.65f);
+            }
+
+            float sunAirmassR = SphericalAirmass(effSunDir.Y, 120f);
+            float sunAirmassM = SphericalAirmass(effSunDir.Y, 80f);
+            var sunTrans = ExpVec3(-(betaR * sunAirmassR + betaM * sunAirmassM));
+            var horizonAvg = EvaluatePhysicallyBasedUpper(
+                dirY: 0.02f,
+                cosTheta: 0f,
+                betaR, betaM, g, g2, effSunColor, sunTrans, horizonTint, zenithTint, horizonShiftPower, intensity);
+            var groundColor = (effSunColor * MathF.Max(effSunDir.Y, 0.1f) * 0.35f + horizonAvg * 0.5f) * groundTint * intensity;
+
+            Span<double> shR = stackalloc double[9];
+            Span<double> shG = stackalloc double[9];
+            Span<double> shB = stackalloc double[9];
+            double weightSum = 0.0;
+
+            const float invSize = 1f / HdrpProcSkySize;
+            int rowPitch = HdrpProcSkySize * 8;
+
+            for (int face = 0; face < 6; face++)
+            {
+                int o = 0;
+                for (int y = 0; y < HdrpProcSkySize; y++)
+                {
+                    float vc = 1f - 2f * ((y + 0.5f) * invSize);
+                    for (int x = 0; x < HdrpProcSkySize; x++)
+                    {
+                        float uc = 2f * ((x + 0.5f) * invSize) - 1f;
+                        var dir = CubemapFaceUvToDir(face, uc, vc);
+                        var rotDir = new Vec3(dir.X * cosRot - dir.Z * sinRot, dir.Y, dir.X * sinRot + dir.Z * cosRot);
+
+                        Vec3 rgb;
+                        if (isGradient)
+                        {
+                            if (rotDir.Y >= 0f)
+                            {
+                                float t = MathF.Pow(Math.Clamp(rotDir.Y, 0f, 1f), gradDiff);
+                                rgb = Vec3.Lerp(gradMid, gradTop, t) * intensity;
+                            }
+                            else
+                            {
+                                float t = MathF.Pow(Math.Clamp(-rotDir.Y, 0f, 1f), gradDiff);
+                                rgb = Vec3.Lerp(gradMid, gradBot, t) * intensity;
+                            }
+                        }
+                        else
+                        {
+                            float cosTheta = Math.Clamp(Vec3.Dot(rotDir, effSunDir), -1f, 1f);
+                            var upper = EvaluatePhysicallyBasedUpper(
+                                MathF.Max(rotDir.Y, 0f),
+                                cosTheta,
+                                betaR, betaM, g, g2, effSunColor, sunTrans, horizonTint, zenithTint, horizonShiftPower, intensity);
+                            if (rotDir.Y >= 0f)
+                            {
+                                rgb = upper;
+                            }
+                            else
+                            {
+                                float gt = Math.Clamp(-rotDir.Y / 0.12f, 0f, 1f);
+                                gt = gt * gt * (3f - 2f * gt);
+                                rgb = Vec3.Lerp(upper, groundColor, gt);
+                            }
+
+                            if (MathF.Abs(saturation - 1f) > 1e-4f)
+                            {
+                                float luma = rgb.X * 0.2126729f + rgb.Y * 0.7151522f + rgb.Z * 0.0721750f;
+                                rgb = Vec3.Max(new Vec3(luma) + (rgb - new Vec3(luma)) * saturation, Vec3.Zero);
+                            }
+                        }
+
+                        rgb = SanitizeHdrColor(rgb);
+                        faceBuffer[o++] = (Half)rgb.X;
+                        faceBuffer[o++] = (Half)rgb.Y;
+                        faceBuffer[o++] = (Half)rgb.Z;
+                        faceBuffer[o++] = (Half)1f;
+
+                        double w = 1.0 / Math.Pow(1.0 + uc * uc + vc * vc, 1.5);
+                        AccumulateShSample(dir, rgb, w, shR, shG, shB);
+                        weightSum += w;
+                    }
+                }
+
+                _device.UpdateTexture2D(
+                    _hdrpSkyProcRawCube,
+                    MemoryMarshal.AsBytes(faceBuffer.AsSpan()),
+                    rowPitch,
+                    arraySlice: face,
+                    mipLevel: 0);
+            }
+
+            return FinalizeSh(shR, shG, shB, weightSum);
+
+            static float SphericalAirmass(float y, float rOverH)
+            {
+                float ry = rOverH * MathF.Max(y, 0f);
+                return MathF.Sqrt(ry * ry + 2f * rOverH + 1f) - ry;
+            }
+
+            static Vec3 ExpVec3(Vec3 v) => new(MathF.Exp(v.X), MathF.Exp(v.Y), MathF.Exp(v.Z));
+
+            static Vec3 EvaluatePhysicallyBasedUpper(
+                float dirY,
+                float cosTheta,
+                Vec3 betaR,
+                Vec3 betaM,
+                float g,
+                float g2,
+                Vec3 sunColor,
+                Vec3 sunTrans,
+                Vec3 horizonTint,
+                Vec3 zenithTint,
+                float shiftPower,
+                float intensity)
+            {
+                float airR = SphericalAirmass(dirY, 120f);
+                float airM = SphericalAirmass(dirY, 80f);
+                var tauR = betaR * airR;
+                var tauM = betaM * airM;
+                var transmittance = ExpVec3(-(tauR + tauM));
+
+                float phaseR = (3f / (16f * MathF.PI)) * (1f + cosTheta * cosTheta);
+                float mieDenom = MathF.Max(1f + g2 - 2f * g * cosTheta, 1e-4f);
+                float phaseM = (1f - g2) / (4f * MathF.PI * mieDenom * MathF.Sqrt(mieDenom));
+
+                var sigmaT = Vec3.Max(tauR + tauM, new Vec3(1e-4f));
+                var singleScatter = sunColor * sunTrans * ((tauR * phaseR + tauM * phaseM) / sigmaT) * (Vec3.One - transmittance);
+                var multiScatter = sunColor * (sunTrans * 0.12f + new Vec3(0.04f)) * (Vec3.One - ExpVec3(-(tauR * 0.85f + tauM * 0.5f)));
+                var sky = (singleScatter * 3.5f + multiScatter) * intensity;
+
+                float zenithT = MathF.Pow(Math.Clamp(dirY, 0f, 1f), shiftPower);
+                var tint = Vec3.Lerp(horizonTint, zenithTint, zenithT);
+                return sky * tint;
+            }
+        }
+
+        private static UnityShaderShVectors IntegrateCubemapStripToSh(ReadOnlySpan<Half> stripRgba, int faceSize)
+        {
+            int stripWidth = faceSize * 6;
+            if (stripRgba.Length < stripWidth * faceSize * 4)
+            {
+                return default;
+            }
+
+            Span<double> shR = stackalloc double[9];
+            Span<double> shG = stackalloc double[9];
+            Span<double> shB = stackalloc double[9];
+            double weightSum = 0.0;
+            float invSize = 1f / faceSize;
+
+            for (int y = 0; y < faceSize; y++)
+            {
+                float vc = 1f - 2f * ((y + 0.5f) * invSize);
+                int rowOffset = y * stripWidth;
+                for (int face = 0; face < 6; face++)
+                {
+                    int faceBase = (rowOffset + face * faceSize) * 4;
+                    for (int x = 0; x < faceSize; x++)
+                    {
+                        float uc = 2f * ((x + 0.5f) * invSize) - 1f;
+                        int idx = faceBase + x * 4;
+                        var rgb = SanitizeHdrColor(new Vec3((float)stripRgba[idx], (float)stripRgba[idx + 1], (float)stripRgba[idx + 2]));
+                        var dir = CubemapFaceUvToDir(face, uc, vc);
+                        double w = 1.0 / Math.Pow(1.0 + uc * uc + vc * vc, 1.5);
+                        AccumulateShSample(dir, rgb, w, shR, shG, shB);
+                        weightSum += w;
+                    }
+                }
+            }
+
+            return FinalizeSh(shR, shG, shB, weightSum);
+        }
+
+        private static Vec3 CubemapFaceUvToDir(int face, float uc, float vc)
+        {
+            var raw = face switch
+            {
+                0 => new Vec3(1f, vc, -uc),
+                1 => new Vec3(-1f, vc, uc),
+                2 => new Vec3(uc, 1f, -vc),
+                3 => new Vec3(uc, -1f, vc),
+                4 => new Vec3(uc, vc, 1f),
+                _ => new Vec3(-uc, vc, -1f)
+            };
+            return Vec3.Normalize(raw);
+        }
+
+        private static Vec3 SanitizeHdrColor(Vec3 rgb) => new(
+            float.IsFinite(rgb.X) ? Math.Clamp(rgb.X, 0f, 65504f) : 0f,
+            float.IsFinite(rgb.Y) ? Math.Clamp(rgb.Y, 0f, 65504f) : 0f,
+            float.IsFinite(rgb.Z) ? Math.Clamp(rgb.Z, 0f, 65504f) : 0f);
+
+        private static void AccumulateShSample(
+            Vec3 dir,
+            Vec3 rgb,
+            double weight,
+            Span<double> shR,
+            Span<double> shG,
+            Span<double> shB)
+        {
+            double x = dir.X;
+            double y = dir.Y;
+            double z = dir.Z;
+
+            Span<double> basis =
+            [
+                SphericalHarmonicsL2.C0,
+                SphericalHarmonicsL2.C1 * y,
+                SphericalHarmonicsL2.C1 * z,
+                SphericalHarmonicsL2.C1 * x,
+                SphericalHarmonicsL2.C2 * (x * y),
+                SphericalHarmonicsL2.C2 * (y * z),
+                SphericalHarmonicsL2.C3 * (3.0 * z * z - 1.0),
+                SphericalHarmonicsL2.C2 * (x * z),
+                SphericalHarmonicsL2.C4 * (x * x - y * y)
+            ];
+
+            double wr = rgb.X * weight;
+            double wg = rgb.Y * weight;
+            double wb = rgb.Z * weight;
+            for (int i = 0; i < 9; i++)
+            {
+                double b = basis[i];
+                shR[i] += wr * b;
+                shG[i] += wg * b;
+                shB[i] += wb * b;
+            }
+        }
+
+        private static UnityShaderShVectors FinalizeSh(
+            ReadOnlySpan<double> shR,
+            ReadOnlySpan<double> shG,
+            ReadOnlySpan<double> shB,
+            double weightSum)
+        {
+            if (weightSum <= 1e-9)
+            {
+                return default;
+            }
+
+            double norm = 4.0 * Math.PI / weightSum;
+            // Lambertian cosine-lobe convolution divided by PI, multiplied by real SH basis constants for Unity shader packing.
+            ReadOnlySpan<double> scale =
+            [
+                norm * 1.0 * SphericalHarmonicsL2.C0,
+                norm * (2.0 / 3.0) * SphericalHarmonicsL2.C1,
+                norm * (2.0 / 3.0) * SphericalHarmonicsL2.C1,
+                norm * (2.0 / 3.0) * SphericalHarmonicsL2.C1,
+                norm * 0.25 * SphericalHarmonicsL2.C2,
+                norm * 0.25 * SphericalHarmonicsL2.C2,
+                norm * 0.25 * SphericalHarmonicsL2.C3,
+                norm * 0.25 * SphericalHarmonicsL2.C2,
+                norm * 0.25 * SphericalHarmonicsL2.C4
+            ];
+
+            Span<float> packed = stackalloc float[SphericalHarmonicsL2.CoefficientCount];
+            for (int i = 0; i < 9; i++)
+            {
+                double s = scale[i];
+                packed[i] = (float)(shR[i] * s);
+                packed[9 + i] = (float)(shG[i] * s);
+                packed[18 + i] = (float)(shB[i] * s);
+            }
+
+            return SphericalHarmonicsL2.ToUnityShaderVectors(packed);
+        }
+
+        private bool DrawHdrpSkyBackdrop(
+            GpuTextureHandle colorTarget,
+            GpuTextureHandle depthTarget,
+            SceneFrameContext frameCtx)
+        {
+            if (!frameCtx.Options.EnableSkybox || !frameCtx.HasHdrpVolumeState)
+            {
+                return false;
+            }
+
+            var camHdrp = frameCtx.SceneLighting?.Camera?.Hdrp;
+            var clearMode = camHdrp?.ClearColorMode ?? Scene3DHdrpClearColorMode.Sky;
+            if (clearMode == Scene3DHdrpClearColorMode.None)
+            {
+                return false;
+            }
+
+            bool solidColor = clearMode == Scene3DHdrpClearColorMode.Color;
+            if (!solidColor && !frameCtx.HasHdrpSky)
+            {
+                return false;
+            }
+
+            EnsureHdrpSkyResources();
+            var relView = HdrpDeferredLighting.RelativeView(frameCtx.View);
+            if (!System.Numerics.Matrix4x4.Invert(relView * frameCtx.RenderProjection, out var invVp))
+            {
+                invVp = System.Numerics.Matrix4x4.Identity;
+            }
+
+            var viewForward = HdrpDeferredLighting.ViewForward(frameCtx.View, frameCtx.RenderProjection);
+            var cb = new HdrpSkyBackdropCb
+            {
+                InvViewProj = invVp,
+                SkyParams = new Vec4(frameCtx.HdrpExposureMultiplier, solidColor ? 1f : 0f, viewForward.W, 0f),
+                BackgroundColorHdr = camHdrp?.BackgroundColorHdr ?? Vec4.Zero,
+                OrthoForward = new Vec4(-viewForward.X, -viewForward.Y, -viewForward.Z, 0f)
+            };
+            _device.UpdateBuffer<HdrpSkyBackdropCb>(_hdrpSkyBackdropCb, [cb]);
+
+            var skyCube = frameCtx.HdrpSkyCube.IsValid ? frameCtx.HdrpSkyCube : EnsureHdrpBlackCube();
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: colorTarget,
+                DepthTarget: depthTarget,
+                Pipeline: depthTarget.IsValid ? _hdrpSkyBackdropDepthPipeline : _hdrpSkyBackdropPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: frameCtx.Width,
+                ViewportHeight: frameCtx.Height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpSkyBackdropCb.Slot, _hdrpSkyBackdropCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, skyCube);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _cubemapLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            return true;
+        }
+
+        private void EnsureHdrpTonemapPipeline()
+        {
+            if (_hdrpTonemapInitialized)
+            {
+                return;
+            }
+
+            EnsureFullscreenPostPipelines();
+            _hdrpTonemapResolvePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpTonemapResolvePs),
+                State: new ShaderPreviewState
+                {
+                    Cull = ShaderPreviewCull.Off,
+                    ZTest = ShaderPreviewDepth.Always,
+                    ZWrite = false,
+                    Blend = false
+                },
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+            _hdrpCameraColorBuffer = _device.CreateBuffer<HdrpCameraColorCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpCameraColorLast = new HdrpCameraColorCb
+            {
+                CameraColor = new Vec4(float.NaN),
+                ColorFilterAndHue = new Vec4(float.NaN)
+            };
+            _hdrpTonemapInitialized = true;
+        }
+
+        private byte[] ExecuteGpuHdrpTonemapAndPresent(
+            GpuTextureHandle hdrTarget,
+            int width,
+            int height,
+            long frameId,
+            Scene3DShaderRenderOptions options,
+            in EvaluatedHdrpVolumeState state,
+            out nint sharedHandle,
+            out int presentSlotIndex)
+        {
+            EnsureHdrpTonemapPipeline();
+
+            var cameraColor = state.ToCameraColor(hdrGrading: true);
+            var filter = state.ColorAdjustments.ColorFilter;
+            float hue = float.IsFinite(state.ColorAdjustments.HueShift) ? state.ColorAdjustments.HueShift / 360f : 0f;
+            var cb = new HdrpCameraColorCb
+            {
+                CameraColor = cameraColor.ShaderParameters,
+                ColorFilterAndHue = new Vec4(
+                    float.IsFinite(filter.X) ? MathF.Max(0f, filter.X) : 1f,
+                    float.IsFinite(filter.Y) ? MathF.Max(0f, filter.Y) : 1f,
+                    float.IsFinite(filter.Z) ? MathF.Max(0f, filter.Z) : 1f,
+                    hue)
+            };
+
+            if (cb.CameraColor != _hdrpCameraColorLast.CameraColor || cb.ColorFilterAndHue != _hdrpCameraColorLast.ColorFilterAndHue)
+            {
+                _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
+                _hdrpCameraColorLast = cb;
+            }
+
+            bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
+
+            sharedHandle = 0;
+            presentSlotIndex = -1;
+
+            if (_presentIsShared)
+            {
+                int slot = _nextPresentSlot;
+                GpuTextureHandle targetSlot = _presentSlots[slot];
+                bool acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
+                if (!acquired)
+                {
+                    slot ^= 1;
+                    targetSlot = _presentSlots[slot];
+                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
+                }
+                if (!acquired)
+                {
+                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 16);
+                }
+
+                if (acquired)
+                {
+                    _nextPresentSlot = slot ^ 1;
+                    try
+                    {
+                        RunHdrpTonemapPass(hdrTarget, targetSlot, width, height);
+                        sharedHandle = _presentSlotHandles[slot];
+                        presentSlotIndex = slot;
+
+                        if (options.RequireCpuReadback)
+                        {
+                            byte[] bgra = _device.ReadPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm);
+                            SwizzleBgraToRgbaInPlace(bgra);
+                            return bgra;
+                        }
+
+                        return Array.Empty<byte>();
+                    }
+                    finally
+                    {
+                        _device.ReleaseSharedTexture(targetSlot);
+                        _device.Flush();
+                    }
+                }
+            }
+
+            if (!_presentReadbackTarget.IsValid || _presentWidth != width || _presentHeight != height)
+            {
+                ReleaseTexture(_presentReadbackTarget);
+                _presentReadbackTarget = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: width,
+                    Height: height,
+                    Format: PreviewTextureFormat.Rgba8Unorm,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            }
+
+            RunHdrpTonemapPass(hdrTarget, _presentReadbackTarget, width, height);
+            return (options.RequireCpuReadback || options.UseSharedPresent)
+                ? _device.ReadPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm)
+                : Array.Empty<byte>();
+        }
+
+        private void RunHdrpTonemapPass(GpuTextureHandle hdrSource, GpuTextureHandle presentDestination, int width, int height)
+        {
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: presentDestination,
+                DepthTarget: default,
+                Pipeline: _hdrpTonemapResolvePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: width,
+                ViewportHeight: height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, hdrSource);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpCameraColorCb.Slot, _hdrpCameraColorBuffer);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+        }
+
+        private void DisposeHdrpSkyAndPostResources()
+        {
+            ClearHdrpPrefilteredProbes();
+            _hdrpSkyCubemaps.Clear();
+            ReleaseTexture(_hdrpExposureTexture);
+            ReleaseSampler(_hdrpPointClampSampler);
+            ReleaseTexture(_hdrpSkyProcRawCube);
+            ReleaseTexture(_hdrpSkyHdriRawCube);
+            ReleaseTexture(_hdrpSkyCube);
+            ReleaseTexture(_hdrpSkyCubeArray);
+            ReleaseTexture(_hdrpSkyStripTarget);
+            ReleaseBuffer(_hdrpSkyCopyCb);
+            ReleaseBuffer(_hdrpSkyStripCb);
+            ReleaseBuffer(_hdrpSkyBackdropCb);
+            ReleaseBuffer(_hdrpCameraColorBuffer);
+
+            _hdrpExposureTexture = default;
+            _hdrpPointClampSampler = default;
+            _hdrpExposureLastValue = float.NaN;
+            _hdrpBlackCube = default;
+            _hdrpSkyProcRawCube = default;
+            _hdrpSkyHdriRawCube = default;
+            _hdrpSkyCube = default;
+            _hdrpSkyCubeArray = default;
+            _hdrpSkyStripTarget = default;
+            _hdrpSkyCopyPipeline = default;
+            _hdrpSkyStripPipeline = default;
+            _hdrpSkyBackdropPipeline = default;
+            _hdrpSkyBackdropDepthPipeline = default;
+            _hdrpSkyCopyCb = default;
+            _hdrpSkyStripCb = default;
+            _hdrpSkyBackdropCb = default;
+            _hdrpSkyResourcesInitialized = false;
+            _hdrpSkyBaked = false;
+            _hdrpSkyCpuFaceScratch = null;
+            _hdrpTonemapResolvePipeline = default;
+            _hdrpCameraColorBuffer = default;
+            _hdrpTonemapInitialized = false;
+        }
     }
 }

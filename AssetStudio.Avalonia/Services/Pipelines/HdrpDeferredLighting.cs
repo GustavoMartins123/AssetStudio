@@ -13,6 +13,7 @@ internal static class HdrpDeferredLighting
 {
     internal const string PassName = "HDRP Deferred Lighting";
     internal const int ConstantVectorCount = 9;
+    internal const int SceneConstantVectorCount = 10;
     internal static readonly Lazy<ShaderPreviewStage> SceneFragment = new(() =>
         SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpDeferredSceneLighting.dxbc")));
     private static readonly Lazy<ShaderPreviewStage> Pixel = new(() => LoadFragment(false));

@@ -18,6 +18,8 @@ struct SceneLight
 };
 StructuredBuffer<SceneLight> _Lights : register(t6);
 StructuredBuffer<uint> _LightTileMasks : register(t7);
+TextureCube<float4> _EnvironmentCube : register(t8);
+SamplerState _EnvironmentSampler : register(s0);
 #elif defined(LIGHT_LAYERS)
 Texture2D<float4> _LightLayersTexture : register(t4);
 #endif
@@ -34,6 +36,10 @@ cbuffer DeferredLighting : register(b0)
     uint _LightTileWords;
     uint _UseLightLayers;
     uint _DirectionalLobes;
+    float _ExposureMultiplier;
+    float _SpecularIblIntensity;
+    float _SpecularIblMaxMip;
+    uint _ReflectionLightingLayers;
 #elif defined(LIGHT_LAYERS)
     uint _DirectionalLightLayerMask;
 #endif
@@ -81,7 +87,9 @@ float4 main(float4 screen : SV_Position) : SV_Target
     int3 pixel = int3(screen.xy, 0);
     float4 specular = _GBufferTexture2.Load(pixel);
     if (specular.r < 0.0) discard;
-    float3 diffuse = _GBufferTexture0.Load(pixel).rgb;
+    float4 gbuffer0 = _GBufferTexture0.Load(pixel);
+    float3 diffuse = gbuffer0.rgb;
+    float specularOcclusion = gbuffer0.a;
     float4 normalRoughness = _GBufferTexture1.Load(pixel);
     float3 result = _GBufferTexture3.Load(pixel).rgb;
     if (result.r == 2048.0 && result.b == 1024.0) result = 0.0;
@@ -102,8 +110,9 @@ float4 main(float4 screen : SV_Position) : SV_Target
     float3 V = _ViewForward.w > 0 ? _ViewForward.xyz : -normalize(positionRWS);
     float3 N = DecodeNormal(normalRoughness.rgb);
     float3 f0 = specular.rgb * (specular.rgb * (specular.rgb * 0.305306011 + 0.682171111) + 0.012522878);
+    float3 direct = 0.0;
     if ((layers & sunLayers) && any(_LightColor0.rgb))
-        result += _LightColor0.rgb * DirectLighting(N, V, _WorldSpaceLightPos0.xyz, diffuse, f0, normalRoughness.a, sunLobes);
+        direct += _LightColor0.rgb * DirectLighting(N, V, _WorldSpaceLightPos0.xyz, diffuse, f0, normalRoughness.a, sunLobes);
 #ifdef SCENE_LIGHTING
     const uint tileSize = 16;
     uint2 grid = ((uint2)_ScreenSize.xy + tileSize - 1) / tileSize;
@@ -134,9 +143,26 @@ float4 main(float4 screen : SV_Position) : SV_Target
                 float a = min(invFalloff, 100.0) * window * angle;
                 attenuation = a * a;
             }
-            result += light.colorLayers.rgb * attenuation * DirectLighting(N, V, L, diffuse, f0, normalRoughness.a, asuint(light.attenuation.w));
+            direct += light.colorLayers.rgb * attenuation * DirectLighting(N, V, L, diffuse, f0, normalRoughness.a, asuint(light.attenuation.w));
         }
     }
+    float3 specularIbl = 0.0;
+    if (_SpecularIblIntensity > 0.0 && (!_UseLightLayers || (layers & _ReflectionLightingLayers) != 0u))
+    {
+        float perceptualRoughness = saturate(normalRoughness.a);
+        float nv = max(0.0001, saturate(dot(N, V)));
+        float3 R = reflect(-V, N);
+        float mip = perceptualRoughness * (1.7 - 0.7 * perceptualRoughness) * _SpecularIblMaxMip;
+        float3 envRadiance = max(_EnvironmentCube.SampleLevel(_EnvironmentSampler, R, mip).rgb, 0.0);
+        float3 oneMinusRough = 1.0 - perceptualRoughness;
+        float3 fresnelRough = f0 + (max(oneMinusRough, f0) - f0) * Pow5(1.0 - nv);
+        float roughness = max(0.002, perceptualRoughness * perceptualRoughness);
+        float envScale = 1.0 / (roughness * roughness + 1.0);
+        specularIbl = envRadiance * fresnelRough * envScale * specularOcclusion * _SpecularIblIntensity;
+    }
+    result += (direct + specularIbl) * _ExposureMultiplier;
+#else
+    result += direct;
 #endif
     return float4(result, 1);
 }

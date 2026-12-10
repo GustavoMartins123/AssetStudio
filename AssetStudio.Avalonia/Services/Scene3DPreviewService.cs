@@ -1351,7 +1351,9 @@ public static class Scene3DSceneBuilder
             BakedTexture: bakedTex,
             CustomBakedTexture: customBakedTex)
         {
-            WorldToProbeRotationUnity = worldToProbeRotationUnity
+            WorldToProbeRotationUnity = worldToProbeRotationUnity,
+            SourceFileName = NormalizeSceneFileName(probe.assetsFile?.fileName),
+            GameObjectPathId = probe.m_GameObject is { IsNull: false, m_FileID: 0 } ? probe.m_GameObject.m_PathID : 0L
         };
     }
 
@@ -1363,7 +1365,8 @@ public static class Scene3DSceneBuilder
         out List<Scene3DLightmapEntry> lightmaps,
         Func<string, string?>? resolveDiskPath = null,
         TypeTreeStore? projectTypeTrees = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        List<Scene3DReflectionProbeInfo>? reflectionProbes = null)
     {
         environment = null;
         lightmaps = new List<Scene3DLightmapEntry>();
@@ -1407,9 +1410,10 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        var cameraData = SceneCameraReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken);
-        if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.ShaderError == null
-            && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
+        var cameraData = SceneCameraReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken,
+            reflectionProbes, resolveRef);
+        if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
+            && cameraData.ShaderError == null && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
         {
             return;
         }
@@ -1454,6 +1458,7 @@ public static class Scene3DSceneBuilder
             GroupSelectors = cameraData.Selectors,
             ShaderVectors = cameraData.ShaderVectors,
             HdrpSettings = cameraData.HdrpSettings,
+            HdrpVolumes = cameraData.HdrpVolumes,
             HeightFog = cameraData.HeightFog,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,
@@ -2881,7 +2886,8 @@ public static class Scene3DSceneBuilder
             collectedLights,
             out var environment,
             out var lightmaps,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            reflectionProbes: collectedProbes);
 
         return new Scene3DPreviewSnapshot
         {

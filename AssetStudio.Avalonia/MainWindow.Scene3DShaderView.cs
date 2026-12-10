@@ -1528,11 +1528,18 @@ public partial class MainWindow
         int realDrawCount = 0;
         int fallbackDrawCount = 0;
         var probes = drawState.ReflectionProbes;
+        var environment = request.Snapshot.Environment;
+        bool shadowsSupported = AreShadowsSupportedForEnvironment(environment);
 
         for (int i = 0; i < items.Count; i++)
         {
             var visible = items[i];
             var item = visible.Item;
+
+            if (ShouldSkipHeightFogItem(environment, item, enableFog, out var itemHeightFog))
+            {
+                continue;
+            }
 
             int meshKey;
             if (drawState.UploadedAnimatedMeshes.Contains(item.Index))
@@ -1555,6 +1562,10 @@ public partial class MainWindow
             int selectedMaterialKey;
             bool isFallbackPbr;
             bool isShadowOnly = item.IsShadowsOnly || visible.IsShadowOnlyCapture;
+            if (!shadowsSupported && isShadowOnly)
+            {
+                continue;
+            }
             bool isLiveEdited = !isShadowOnly
                 && request.LiveEditedItemIndices != null
                 && request.LiveEditedItemIndices.Contains(item.Index);
@@ -1638,7 +1649,7 @@ public partial class MainWindow
                 WorldBoundsExtentUnity: worldBoundsExtentUnity,
                 ShadowPassOnly: visible.IsShadowOnlyCapture,
                 RenderingLayerMask: item.RenderingLayerMask,
-                HeightFog: request.Snapshot.Environment?.HeightFog is { } fog && fog.Owns(item) ? fog : null));
+                HeightFog: itemHeightFog));
 
             if (!isShadowOnly)
             {
@@ -1659,7 +1670,7 @@ public partial class MainWindow
 
         bool useSharedPresent = allowSharedPresent && renderer.SupportsSharedPresent;
         var renderOptions = new Scene3DShaderRenderOptions(
-            EnableShadows: enableShadows,
+            EnableShadows: enableShadows && shadowsSupported,
             EnableSkybox: enableSkybox,
             EnableFog: enableFog,
             UseSharedPresent: useSharedPresent,
@@ -1858,6 +1869,71 @@ public partial class MainWindow
                     catch (Exception ex)
                     {
                         LogScene3DShaderWarningOnce("env:skybox", ex.Message, $"Scene skybox could not be prepared: {ex.Message}");
+                    }
+                }
+
+                // 1b. HDRP Volume Sky (HDRISky cubemaps + PhysicallyBasedSky / GradientSky)
+                if (env?.HdrpVolumes is { } hdrpVolumes)
+                {
+                    prepToken.ThrowIfCancellationRequested();
+                    var hdrpSkyCubemaps = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
+
+                    void TryLoadHdrpSkyCubemap(Scene3DAssetRef? maybeRef)
+                    {
+                        if (maybeRef is not { IsValid: true } cubeRef)
+                        {
+                            return;
+                        }
+
+                        string key = cubeRef.EffectiveUniqueId;
+                        if (string.IsNullOrWhiteSpace(key) || hdrpSkyCubemaps.ContainsKey(key))
+                        {
+                            return;
+                        }
+
+                        prepToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            var cubeTex = session.TryPrepareTexture(cubeRef, linearColorSpace: true, cache, prepToken, out _);
+                            if (cubeTex is { Dimension: ShaderPreviewTextureDimension.Cube })
+                            {
+                                hdrpSkyCubemaps[key] = cubeTex;
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                        {
+                            fatalError = ex.Message;
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            LogScene3DShaderWarningOnce($"env:hdrpsky:{key}", ex.Message, $"HDRP sky cubemap skipped: {ex.Message}");
+                        }
+                    }
+
+                    TryLoadHdrpSkyCubemap(hdrpVolumes.DefaultProfile?.HdriSky?.Cubemap);
+                    if (hdrpVolumes.Volumes != null)
+                    {
+                        for (int i = 0; i < hdrpVolumes.Volumes.Count; i++)
+                        {
+                            TryLoadHdrpSkyCubemap(hdrpVolumes.Volumes[i]?.HdriSky?.Cubemap);
+                        }
+                    }
+
+                    await worker.EnqueueUploadAsync(r => r.SetHdrpSkyCubemaps(hdrpSkyCubemaps), prepToken).ConfigureAwait(false);
+                    if (hdrpSkyCubemaps.Count > 0)
+                    {
+                        anyEnvUploaded = true;
+                    }
+
+                    if (HasHdrpVolumeSky(env))
+                    {
+                        hasSkybox = true;
+                        anyEnvUploaded = true;
                     }
                 }
 
@@ -4239,8 +4315,42 @@ public partial class MainWindow
             Cubemap: cubemap,
             SourceFormat: sourceFormat)
         {
-            WorldToProbeRotationUnity = new System.Numerics.Vector4(q.X, q.Y, q.Z, q.W)
+            WorldToProbeRotationUnity = new System.Numerics.Vector4(q.X, q.Y, q.Z, q.W),
+            LightLayerMask = probe.LightLayerMask,
+            ProbeWeight = probe.ProbeWeight,
+            IsSphereInfluence = probe.IsSphereInfluence,
+            SphereRadius = probe.SphereRadius,
+            IsHdrpProbe = probe.IsHdrpProbe,
+            SourceProbeInfo = probe
         };
+    }
+
+    internal static bool HasHdrpVolumeSky(Scene3DEnvironmentInfo? environment)
+    {
+        var stack = environment?.HdrpVolumes;
+        if (stack == null)
+        {
+            return false;
+        }
+
+        var defaultState = Services.Pipelines.HdrpVolumeSettings.Evaluate(stack, System.Numerics.Vector3.Zero, (Scene3DCameraInfo?)null);
+        if (defaultState.SkyType != Scene3DHdrpSkyType.None)
+        {
+            return true;
+        }
+
+        if (stack.Volumes != null)
+        {
+            for (int i = 0; i < stack.Volumes.Count; i++)
+            {
+                if (stack.Volumes[i]?.VisualEnvironment?.SkyType is { } skyType && skyType != Scene3DHdrpSkyType.None)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     internal static int SelectReflectionProbeIndex(
@@ -4531,6 +4641,19 @@ public partial class MainWindow
         return flipped;
     }
 
+    internal static bool AreShadowsSupportedForEnvironment(Scene3DEnvironmentInfo? environment) =>
+        environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition;
+
+    internal static bool ShouldSkipHeightFogItem(
+        Scene3DEnvironmentInfo? environment,
+        Scene3DRenderItem item,
+        bool enableFog,
+        out Scene3DHeightFog? heightFog)
+    {
+        heightFog = environment?.HeightFog is { } fog && fog.Owns(item) ? fog : null;
+        return heightFog != null && !enableFog;
+    }
+
     internal static string FormatScene3DShaderStatusText(
         int realReadyMaterialCount,
         int fallbackMaterialCount,
@@ -4613,11 +4736,13 @@ public partial class MainWindow
             ? _scene3DShaderLastFallbackDrawCount
             : 0;
         bool loadingMore = pending > 0 || _scene3DShaderPreparing || _scene3DShaderHasMoreToPrepare;
+        bool shadowsActive = ViewModel.Scene3DPreview.EnableShadows
+            && AreShadowsSupportedForEnvironment(_scene3DShaderSnapshot?.Environment);
         ViewModel.Scene3DPreview.ShaderViewStatusText = FormatScene3DShaderStatusText(
             realDrawCount,
             fallbackCount,
             loadingMore,
-            ViewModel.Scene3DPreview.EnableShadows,
+            shadowsActive,
             _scene3DShaderHasSkybox,
             ViewModel.Scene3DPreview.EnableSkybox,
             realReadyUniqueMaterialCount: ready, unavailableMaterialCount: unavailable);
