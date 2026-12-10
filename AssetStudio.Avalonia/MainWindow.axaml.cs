@@ -181,7 +181,8 @@ public partial class MainWindow : Window
                     Dispatcher.UIThread.Post(action, DispatcherPriority.Background);
                 }
             },
-            updateState: (global::Avalonia.Application.Current as App)?.UpdateViewModel);
+            updateState: (global::Avalonia.Application.Current as App)?.UpdateViewModel,
+            unexpectedErrors: UnexpectedErrorDialog.Errors);
         DataContext = ViewModel;
 
         this.projectContext = projectContext;

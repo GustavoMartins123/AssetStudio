@@ -531,9 +531,20 @@
             </Grid>
         </Border>
 
-        <Grid DockPanel.Dock="Bottom" ColumnDefinitions="*, Auto" Height="24" Margin="2,0">
+        <Grid DockPanel.Dock="Bottom" ColumnDefinitions="*, Auto, Auto" Height="24" Margin="2,0">
             <ProgressBar x:Name="progressBar" Grid.Column="0" Height="20" Minimum="0" Maximum="100" Value="{Binding LoadingProgress}" />
             <TextBlock x:Name="statusLabel" Grid.Column="1" VerticalAlignment="Center" Margin="6,0,4,0" Text="{Binding StatusText}" />
+            <Button x:Name="UnexpectedErrorsStatusButton"
+                    Grid.Column="2"
+                    Content="{Binding UnexpectedErrors.StatusText}"
+                    Command="{Binding UnexpectedErrors.ShowReportCommand}"
+                    IsVisible="{Binding UnexpectedErrors.HasErrors}"
+                    Foreground="{DynamicResource AppWarningAccentBrush}"
+                    ToolTip.Tip="Show the unexpected error report"
+                    VerticalAlignment="Center"
+                    Margin="4,0,2,0"
+                    Padding="8,1"
+                    FontSize="11" />
         </Grid>
 
         <Grid ColumnDefinitions="7*, 5, 3*">

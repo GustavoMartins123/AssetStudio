@@ -10,6 +10,8 @@ namespace AssetStudio.Avalonia;
 
 public partial class UnexpectedErrorWindow : Window
 {
+    private readonly Func<string, Task> _copyToClipboard;
+
     public UnexpectedErrorWindow()
         : this(new UnexpectedErrorViewModel(UnexpectedErrorEnvironment.Current(), Array.Empty<string>()))
     {
@@ -20,7 +22,8 @@ public partial class UnexpectedErrorWindow : Window
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
         InitializeComponent();
 
-        ViewModel.CopyToClipboardAsync ??= CopyTextToClipboardAsync;
+        _copyToClipboard = CopyTextToClipboardAsync;
+        ViewModel.CopyToClipboardAsync ??= _copyToClipboard;
         ViewModel.OpenFile ??= OpenFileWithShell;
         ViewModel.RequestClose += OnRequestClose;
 
@@ -32,6 +35,11 @@ public partial class UnexpectedErrorWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         ViewModel.RequestClose -= OnRequestClose;
+        if (ReferenceEquals(ViewModel.CopyToClipboardAsync, _copyToClipboard))
+        {
+            ViewModel.CopyToClipboardAsync = null;
+        }
+
         base.OnClosed(e);
     }
 

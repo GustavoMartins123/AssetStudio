@@ -10,7 +10,17 @@ namespace AssetStudio.Avalonia;
 
 internal static class UnexpectedErrorDialog
 {
+    private static UnexpectedErrorSession? _session;
     private static UnexpectedErrorWindow? _activeWindow;
+
+    public static UnexpectedErrorViewModel Errors => Session.Errors;
+
+    private static UnexpectedErrorSession Session => _session ??= new UnexpectedErrorSession(
+        new UnexpectedErrorViewModel(
+            UnexpectedErrorEnvironment.Current(),
+            UnexpectedErrorReport.CurrentPersonalNames()),
+        OpenWindow,
+        ActivateWindow);
 
     public static void Show(string source, Exception? exception, string? logPath)
     {
@@ -23,7 +33,7 @@ internal static class UnexpectedErrorDialog
         {
             try
             {
-                ShowOnUiThread(entry, logPath);
+                Session.Report(entry, logPath);
             }
             catch (Exception ex)
             {
@@ -32,47 +42,59 @@ internal static class UnexpectedErrorDialog
         });
     }
 
-    private static void ShowOnUiThread(UnexpectedErrorEntry entry, string? logPath)
+    private static bool OpenWindow(UnexpectedErrorViewModel errors)
     {
-        if (_activeWindow != null)
-        {
-            _activeWindow.ViewModel.AddError(entry, logPath);
-            return;
-        }
-
         if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
         {
-            return;
+            return false;
         }
 
-        var viewModel = new UnexpectedErrorViewModel(
-            UnexpectedErrorEnvironment.Current(),
-            UnexpectedErrorReport.CurrentPersonalNames());
-        viewModel.AddError(entry, logPath);
-
         var owner = ResolveOwner(desktop);
-        var window = new UnexpectedErrorWindow(viewModel)
+        var window = new UnexpectedErrorWindow(errors)
         {
             WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen
+        };
+
+        var closedByUser = true;
+        window.Closing += (_, e) =>
+        {
+            closedByUser = e.CloseReason is not (WindowCloseReason.OwnerWindowClosing
+                or WindowCloseReason.ApplicationShutdown
+                or WindowCloseReason.OSShutdown);
         };
         window.Closed += (_, _) =>
         {
             if (ReferenceEquals(_activeWindow, window))
             {
                 _activeWindow = null;
+                Session.WindowClosed(closedByUser);
             }
         };
 
-        if (owner != null)
+        _activeWindow = window;
+        try
         {
-            _ = window.ShowDialog(owner);
+            if (owner != null)
+            {
+                window.Show(owner);
+            }
+            else
+            {
+                window.Show();
+            }
         }
-        else
+        catch
         {
-            window.Show();
+            _activeWindow = null;
+            throw;
         }
 
-        _activeWindow = window;
+        return true;
+    }
+
+    private static void ActivateWindow()
+    {
+        _activeWindow?.Activate();
     }
 
     private static Window? ResolveOwner(IClassicDesktopStyleApplicationLifetime desktop)

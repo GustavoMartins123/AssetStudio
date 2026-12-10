@@ -258,10 +258,23 @@
             </Border>
         </Grid>
 
-        <TextBlock x:Name="StatusText"
-                   Grid.Row="3"
-                   Text="{Binding StatusText}"
-                   Opacity="0.72"
-                   TextTrimming="CharacterEllipsis" />
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <TextBlock x:Name="StatusText"
+                       Grid.Column="0"
+                       Text="{Binding StatusText}"
+                       Opacity="0.72"
+                       VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" />
+            <Button x:Name="UnexpectedErrorsStatusButton"
+                    Grid.Column="1"
+                    Content="{Binding UnexpectedErrors.StatusText}"
+                    Command="{Binding UnexpectedErrors.ShowReportCommand}"
+                    IsVisible="{Binding UnexpectedErrors.HasErrors}"
+                    Foreground="{DynamicResource AppWarningAccentBrush}"
+                    ToolTip.Tip="Show the unexpected error report"
+                    VerticalAlignment="Center"
+                    Padding="8,1"
+                    FontSize="11" />
+        </Grid>
     </Grid>
 </Window>

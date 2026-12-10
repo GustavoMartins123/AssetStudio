@@ -16,6 +16,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly RelayCommand _openLogCommand;
         private readonly AsyncRelayCommand _copyReportCommand;
         private readonly RelayCommand _closeCommand;
+        private readonly RelayCommand _showReportCommand;
         private int _errorCount;
         private int _omittedCount;
         private bool _removePersonalPaths = true;
@@ -30,10 +31,13 @@ namespace AssetStudio.Avalonia.ViewModels
             _openLogCommand = new RelayCommand(OpenLog, () => HasLogPath);
             _copyReportCommand = new AsyncRelayCommand(CopyReportAsync);
             _closeCommand = new RelayCommand(() => RequestClose?.Invoke());
+            _showReportCommand = new RelayCommand(() => ShowReportRequested?.Invoke(), () => HasErrors);
             RebuildReport();
         }
 
         public event Action? RequestClose;
+
+        public event Action? ShowReportRequested;
 
         public Func<string, Task>? CopyToClipboardAsync { get; set; }
 
@@ -46,6 +50,14 @@ namespace AssetStudio.Avalonia.ViewModels
             : "AssetStudio ran into an unexpected error and kept running, but the last action may not have finished. The crash log could not be written.";
 
         public int ErrorCount => _errorCount;
+
+        public bool HasErrors => _errorCount > 0;
+
+        public string StatusText => _errorCount == 1 ? "1 unexpected error" : $"{_errorCount} unexpected errors";
+
+        public string OmittedErrorsText => UnexpectedErrorReport.OmittedErrorsNote(_omittedCount);
+
+        public bool HasOmittedErrors => _omittedCount > 0;
 
         public bool RemovePersonalPaths
         {
@@ -75,12 +87,17 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public ICommand CloseCommand => _closeCommand;
 
+        public ICommand ShowReportCommand => _showReportCommand;
+
+        public string FullReportText => UnexpectedErrorReport.WithOmittedErrorsNote(ReportText, _omittedCount);
+
         public void AddError(UnexpectedErrorEntry entry, string? logPath)
         {
             ArgumentNullException.ThrowIfNull(entry);
 
             _errorCount++;
-            if (_entries.Count < MaxListedErrors)
+            var listed = _entries.Count < MaxListedErrors;
+            if (listed)
             {
                 _entries.Add(entry);
             }
@@ -100,13 +117,31 @@ namespace AssetStudio.Avalonia.ViewModels
 
             OnPropertyChanged(nameof(ErrorCount));
             OnPropertyChanged(nameof(Title));
-            RebuildReport();
+            OnPropertyChanged(nameof(StatusText));
+            if (_errorCount == 1)
+            {
+                OnPropertyChanged(nameof(HasErrors));
+                _showReportCommand.NotifyCanExecuteChanged();
+            }
+
+            if (listed)
+            {
+                RebuildReport();
+                return;
+            }
+
+            OnPropertyChanged(nameof(OmittedErrorsText));
+            OnPropertyChanged(nameof(FullReportText));
+            if (_omittedCount == 1)
+            {
+                OnPropertyChanged(nameof(HasOmittedErrors));
+            }
         }
 
         public Task CopyReportAsync()
         {
             var copy = CopyToClipboardAsync;
-            return copy == null ? Task.CompletedTask : copy(ReportText);
+            return copy == null ? Task.CompletedTask : copy(FullReportText);
         }
 
         private void OpenLog()
@@ -120,7 +155,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RebuildReport()
         {
-            ReportText = UnexpectedErrorReport.Build(_environment, _entries, _omittedCount, _removePersonalPaths, _personalNames);
+            ReportText = UnexpectedErrorReport.BuildListedErrors(_environment, _entries, _removePersonalPaths, _personalNames);
+            OnPropertyChanged(nameof(FullReportText));
         }
     }
 }

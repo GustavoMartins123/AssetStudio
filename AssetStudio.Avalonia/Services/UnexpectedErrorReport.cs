@@ -33,11 +33,20 @@ public static class UnexpectedErrorReport
         bool removePersonalPaths,
         IReadOnlyList<string>? personalNames)
     {
+        return WithOmittedErrorsNote(
+            BuildListedErrors(environment, entries, removePersonalPaths, personalNames),
+            omittedCount);
+    }
+
+    public static string BuildListedErrors(
+        UnexpectedErrorEnvironment environment,
+        IReadOnlyList<UnexpectedErrorEntry> entries,
+        bool removePersonalPaths,
+        IReadOnlyList<string>? personalNames)
+    {
         ArgumentNullException.ThrowIfNull(environment);
         ArgumentNullException.ThrowIfNull(entries);
 
-        var omitted = Math.Max(0, omittedCount);
-        var total = entries.Count + omitted;
         var sb = new StringBuilder();
         sb.AppendLine("AssetStudio error report");
         sb.Append("Version: ").AppendLine(environment.AppVersion);
@@ -48,24 +57,34 @@ public static class UnexpectedErrorReport
         {
             var entry = entries[i];
             sb.AppendLine();
-            sb.Append("Error ").Append((i + 1).ToString(CultureInfo.InvariantCulture))
-                .Append(" of ").AppendLine(total.ToString(CultureInfo.InvariantCulture));
+            sb.Append("Error ").AppendLine((i + 1).ToString(CultureInfo.InvariantCulture));
             sb.Append("Time: ").AppendLine(entry.OccurredAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
             sb.Append("Source: ").AppendLine(entry.Source);
             sb.AppendLine(entry.Details);
         }
 
-        if (omitted > 0)
-        {
-            sb.AppendLine();
-            sb.Append(omitted.ToString(CultureInfo.InvariantCulture))
-                .AppendLine(omitted == 1
-                    ? " more error was written to the crash log and is not included here."
-                    : " more errors were written to the crash log and are not included here.");
-        }
-
         var text = sb.ToString();
         return removePersonalPaths ? RemovePersonalPaths(text, personalNames) : text;
+    }
+
+    public static string OmittedErrorsNote(int omittedCount)
+    {
+        if (omittedCount <= 0)
+        {
+            return string.Empty;
+        }
+
+        return omittedCount.ToString(CultureInfo.InvariantCulture) + (omittedCount == 1
+            ? " more error was written to the crash log and is not included here."
+            : " more errors were written to the crash log and are not included here.");
+    }
+
+    public static string WithOmittedErrorsNote(string listedErrors, int omittedCount)
+    {
+        var note = OmittedErrorsNote(omittedCount);
+        return note.Length == 0
+            ? listedErrors
+            : listedErrors + Environment.NewLine + note + Environment.NewLine;
     }
 
     public static IReadOnlyList<string> CurrentPersonalNames()

@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using AssetStudio.Avalonia;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Analysis;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -365,12 +366,14 @@ namespace AssetStudio.Avalonia.ViewModels
             Func<Task<string?>>? pickIl2CppDumperPathAsync = null,
             Action<string, string>? showError = null,
             Action<ProjectLaunchContext?>? launchProject = null,
-            AppUpdateViewModel? updateState = null)
+            AppUpdateViewModel? updateState = null,
+            UnexpectedErrorViewModel? unexpectedErrors = null)
         {
             _store = store ?? ProjectManagerStore.Shared;
             _dispatchToUi = dispatchToUi ?? (static action => action());
             _ownsUpdateState = updateState == null;
             UpdateState = updateState ?? new AppUpdateViewModel();
+            UnexpectedErrors = unexpectedErrors ?? new UnexpectedErrorViewModel(UnexpectedErrorEnvironment.Current(), Array.Empty<string>());
 
             EditProjectAsync = editProjectAsync;
             ConfirmDeleteAsync = confirmDeleteAsync;
@@ -399,6 +402,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public ProjectManagerStore Store => _store;
 
         public AppUpdateViewModel UpdateState { get; }
+
+        public UnexpectedErrorViewModel UnexpectedErrors { get; }
 
         public ObservableCollection<ProjectEntryViewModel> Projects { get; }
 

@@ -13,7 +13,7 @@
         WindowStartupLocation="CenterOwner"
         CanResize="True">
 
-    <Grid Margin="18" RowDefinitions="Auto,*,Auto,Auto" RowSpacing="12">
+    <Grid Margin="18" RowDefinitions="Auto,*,Auto,Auto,Auto" RowSpacing="12">
         <StackPanel Grid.Row="0" Spacing="4">
             <TextBlock Text="{Binding Title}"
                        FontSize="18"
@@ -35,12 +35,20 @@
                  ScrollViewer.VerticalScrollBarVisibility="Auto"
                  ScrollViewer.HorizontalScrollBarVisibility="Auto" />
 
+        <TextBlock x:Name="OmittedErrorsText"
+                   Grid.Row="2"
+                   Text="{Binding OmittedErrorsText}"
+                   IsVisible="{Binding HasOmittedErrors}"
+                   Opacity="0.82"
+                   FontSize="12"
+                   TextWrapping="Wrap" />
+
         <CheckBox x:Name="RemovePersonalPathsCheckBox"
-                  Grid.Row="2"
+                  Grid.Row="3"
                   Content="Remove personal paths from the report"
                   IsChecked="{Binding RemovePersonalPaths, Mode=TwoWay}" />
 
-        <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+        <Grid Grid.Row="4" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
                 <Button x:Name="OpenLogButton"
                         Content="Open log"

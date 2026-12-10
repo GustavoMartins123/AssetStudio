@@ -1,7 +1,7 @@
+using AssetStudio.Avalonia.Services;
 using Avalonia;
 using System;
 using System.IO;
-using System.Text;
 using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia;
@@ -53,41 +53,18 @@ class Program
         };
     }
 
+    private static readonly CrashLogWriter CrashLog = new(new[]
+    {
+        Path.Combine(AppContext.BaseDirectory, "crash.log"),
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AssetStudio",
+            "crash.log")
+    });
+
     internal static string? WriteCrashLog(string title, Exception? exception)
     {
-        var sb = new StringBuilder();
-        sb.AppendLine("AssetStudio Avalonia crash report");
-        sb.AppendLine($"Created at: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-        sb.AppendLine(title);
-        sb.AppendLine(exception?.ToString() ?? "No managed exception object was available.");
-        sb.AppendLine(new string('=', 80));
-        var content = sb.ToString();
-
-        try
-        {
-            var path = Path.Combine(AppContext.BaseDirectory, "crash.log");
-            File.AppendAllText(path, content);
-            return path;
-        }
-        catch
-        {
-        }
-
-        try
-        {
-            var fallbackDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AssetStudio");
-            Directory.CreateDirectory(fallbackDir);
-            var path = Path.Combine(fallbackDir, "crash.log");
-            File.AppendAllText(path, content);
-            return path;
-        }
-        catch
-        {
-        }
-
-        return null;
+        return CrashLog.Write(title, exception);
     }
 
     // Avalonia configuration, don't remove; also used by visual designer.

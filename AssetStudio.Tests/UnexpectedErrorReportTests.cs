@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Text;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
@@ -92,11 +94,11 @@ namespace AssetStudio.Tests
             Assert.Contains("Version: 9.9.9-dev+abc1234", report, StringComparison.Ordinal);
             Assert.Contains("System: Test OS 1.0 (X64)", report, StringComparison.Ordinal);
             Assert.Contains("Runtime: .NET 10.0.0", report, StringComparison.Ordinal);
-            Assert.Contains("Error 1 of 2", report, StringComparison.Ordinal);
+            Assert.Contains("Error 1" + Environment.NewLine, report, StringComparison.Ordinal);
             Assert.Contains("Time: 2026-12-09 22:14:03", report, StringComparison.Ordinal);
             Assert.Contains("Source: Dispatcher unhandled exception", report, StringComparison.Ordinal);
             Assert.Contains("System.InvalidOperationException: first", report, StringComparison.Ordinal);
-            Assert.Contains("Error 2 of 2", report, StringComparison.Ordinal);
+            Assert.Contains("Error 2" + Environment.NewLine, report, StringComparison.Ordinal);
             Assert.Contains("System.NullReferenceException: second", report, StringComparison.Ordinal);
             Assert.DoesNotContain("not included here", report, StringComparison.Ordinal);
         }
@@ -111,7 +113,7 @@ namespace AssetStudio.Tests
 
             var report = UnexpectedErrorReport.Build(TestEnvironment, entries, omittedCount: 3, removePersonalPaths: false, TestNames);
 
-            Assert.Contains("Error 1 of 4", report, StringComparison.Ordinal);
+            Assert.Contains("Error 1" + Environment.NewLine, report, StringComparison.Ordinal);
             Assert.Contains("3 more errors were written to the crash log and are not included here.", report, StringComparison.Ordinal);
         }
 
@@ -193,7 +195,85 @@ namespace AssetStudio.Tests
             Assert.Equal($"Unexpected errors ({UnexpectedErrorViewModel.MaxListedErrors + 5})", vm.Title);
             Assert.Contains($"error number {UnexpectedErrorViewModel.MaxListedErrors}.", vm.ReportText, StringComparison.Ordinal);
             Assert.DoesNotContain($"error number {UnexpectedErrorViewModel.MaxListedErrors + 1}.", vm.ReportText, StringComparison.Ordinal);
-            Assert.Contains("5 more errors were written to the crash log and are not included here.", vm.ReportText, StringComparison.Ordinal);
+            Assert.True(vm.HasOmittedErrors);
+            Assert.Equal("5 more errors were written to the crash log and are not included here.", vm.OmittedErrorsText);
+            Assert.EndsWith("5 more errors were written to the crash log and are not included here." + Environment.NewLine, vm.FullReportText, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void ViewModel_ThousandErrorsPastTheListedLimitOnlyUpdateTheCounters()
+        {
+            var vm = CreateViewModel();
+            for (var i = 1; i <= UnexpectedErrorViewModel.MaxListedErrors; i++)
+            {
+                vm.AddError(CreateEntry(LongErrorDetails(i)), @"C:\Logs\crash.log");
+            }
+
+            var listedReport = vm.ReportText;
+            var changed = new List<string?>();
+            vm.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+            var stopwatch = Stopwatch.StartNew();
+            for (var i = 1; i <= 1000; i++)
+            {
+                vm.AddError(CreateEntry(LongErrorDetails(0)), @"C:\Logs\crash.log");
+            }
+
+            stopwatch.Stop();
+
+            Assert.True(stopwatch.ElapsedMilliseconds < 1000, $"1000 errors past the listed limit took {stopwatch.ElapsedMilliseconds} ms.");
+            Assert.Same(listedReport, vm.ReportText);
+            Assert.DoesNotContain(nameof(UnexpectedErrorViewModel.ReportText), changed);
+            Assert.Equal(UnexpectedErrorViewModel.MaxListedErrors + 1000, vm.ErrorCount);
+            Assert.Equal($"Unexpected errors ({UnexpectedErrorViewModel.MaxListedErrors + 1000})", vm.Title);
+            Assert.Equal($"{UnexpectedErrorViewModel.MaxListedErrors + 1000} unexpected errors", vm.StatusText);
+            Assert.Equal("1000 more errors were written to the crash log and are not included here.", vm.OmittedErrorsText);
+        }
+
+        [Fact]
+        public async Task ViewModel_CopyReportIncludesTheCountOfErrorsLeftOut()
+        {
+            var vm = CreateViewModel();
+            for (var i = 1; i <= UnexpectedErrorViewModel.MaxListedErrors + 1; i++)
+            {
+                vm.AddError(CreateEntry($"System.Exception: error number {i}."), logPath: null);
+            }
+
+            string? copied = null;
+            vm.CopyToClipboardAsync = text =>
+            {
+                copied = text;
+                return Task.CompletedTask;
+            };
+
+            await vm.CopyReportAsync();
+
+            Assert.NotNull(copied);
+            Assert.StartsWith(vm.ReportText, copied, StringComparison.Ordinal);
+            Assert.EndsWith("1 more error was written to the crash log and is not included here." + Environment.NewLine, copied, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void ViewModel_StatusCounterAppearsWithTheFirstErrorAndOpensTheReport()
+        {
+            var vm = CreateViewModel();
+            var showRequests = 0;
+            vm.ShowReportRequested += () => showRequests++;
+
+            Assert.False(vm.HasErrors);
+            Assert.False(vm.ShowReportCommand.CanExecute(null));
+
+            vm.AddError(CreateEntry("System.Exception: boom"), logPath: null);
+
+            Assert.True(vm.HasErrors);
+            Assert.Equal("1 unexpected error", vm.StatusText);
+            Assert.True(vm.ShowReportCommand.CanExecute(null));
+
+            vm.AddError(CreateEntry("System.Exception: boom again"), logPath: null);
+            vm.ShowReportCommand.Execute(null);
+
+            Assert.Equal("2 unexpected errors", vm.StatusText);
+            Assert.Equal(1, showRequests);
         }
 
         [Fact]
@@ -211,6 +291,20 @@ namespace AssetStudio.Tests
         private static UnexpectedErrorViewModel CreateViewModel()
         {
             return new UnexpectedErrorViewModel(TestEnvironment, TestNames);
+        }
+
+        private static string LongErrorDetails(int number)
+        {
+            var sb = new StringBuilder();
+            sb.Append("System.InvalidOperationException: error number ").Append(number).AppendLine(".");
+            for (var frame = 0; frame < 70; frame++)
+            {
+                sb.Append("   at Demo.Rendering.Layer").Append(frame).Append(".Render(DrawingContext context) in D:\\build\\src\\Demo Project\\Rendering\\Layer")
+                    .Append(frame).Append(".cs:line ").Append(100 + frame).AppendLine();
+                sb.Append("   at Demo.Rendering.Compositor.Pass").Append(frame).AppendLine("(Visual visual, Rect bounds, Matrix transform, Boolean clip)");
+            }
+
+            return sb.ToString();
         }
 
         private static UnexpectedErrorEntry CreateEntry(string details)

@@ -299,7 +299,8 @@ namespace AssetStudio.Avalonia.ViewModels
             WindowOptionsViewModel? options = null,
             IDialogService? dialogService = null,
             Action<Action>? dispatchToUi = null,
-            AppUpdateViewModel? updateState = null)
+            AppUpdateViewModel? updateState = null,
+            UnexpectedErrorViewModel? unexpectedErrors = null)
         {
             var effectiveDispatch = dispatchToUi ?? (static action => action());
             _loadingService = loadingService ?? new AssetLoadingService();
@@ -318,6 +319,7 @@ namespace AssetStudio.Avalonia.ViewModels
             MediaPlayback = mediaPlayback ?? new MediaPlaybackViewModel(effectiveDispatch);
             Options = options ?? new WindowOptionsViewModel();
             UpdateState = updateState ?? new AppUpdateViewModel();
+            UnexpectedErrors = unexpectedErrors ?? new UnexpectedErrorViewModel(UnexpectedErrorEnvironment.Current(), Array.Empty<string>());
             CommandHandlers = new MainWindowCommandHandlers();
 
             PreviewSession.IsPreviewEnabled = Options.EnablePreview;
@@ -561,6 +563,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public WindowOptionsViewModel Options { get; }
 
         public AppUpdateViewModel UpdateState { get; }
+
+        public UnexpectedErrorViewModel UnexpectedErrors { get; }
 
         public AsyncRelayCommand LoadFileCommand { get; }
         public AsyncRelayCommand LoadFolderCommand { get; }

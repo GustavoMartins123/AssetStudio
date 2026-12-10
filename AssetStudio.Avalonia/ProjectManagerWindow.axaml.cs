@@ -31,7 +31,8 @@ public partial class ProjectManagerWindow : Window
             new ProjectManagerViewModel(
                 store: ProjectManagerStore.Shared,
                 dispatchToUi: action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background),
-                updateState: (Application.Current as App)?.UpdateViewModel),
+                updateState: (Application.Current as App)?.UpdateViewModel,
+                unexpectedErrors: UnexpectedErrorDialog.Errors),
             initialSelectedProjectId,
             autoRefresh)
     {
