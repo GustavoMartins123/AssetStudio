@@ -147,15 +147,21 @@ public sealed class ProjectManagerStore
         PropertyNameCaseInsensitive = true,
         Converters = { new JsonStringEnumConverter() }
     };
+    public const int CurrentSchemaVersion = 3;
+    public const int MinCompatibleReaderSchemaVersion = 2;
+
     private static readonly string[] ImageExtensions = { ".png", ".jpg", ".jpeg", ".ico", ".bmp", ".webp" };
 
     public static ProjectManagerStore Shared { get; } = new();
 
+    private readonly string _baseDirectory;
     private readonly string _dbPath;
     private readonly string _iconsDirectory;
+    private readonly string _migrationBackupsDirectory;
     private readonly SQLiteProjectIndexCache _indexCache;
     private readonly ProjectAnalysisService _analysisService;
     private readonly Task _initTask;
+    private SqliteAtomicMigrationResult? _lastMigrationResult;
 
     public ProjectManagerStore()
         : this(
@@ -178,21 +184,55 @@ public sealed class ProjectManagerStore
             throw new ArgumentException("Base directory must not be empty.", nameof(baseDirectory));
         }
 
-        Directory.CreateDirectory(baseDirectory);
-        _iconsDirectory = Path.Combine(baseDirectory, "Icons");
+        _baseDirectory = Path.GetFullPath(baseDirectory);
+        Directory.CreateDirectory(_baseDirectory);
+        _iconsDirectory = Path.Combine(_baseDirectory, "Icons");
         Directory.CreateDirectory(_iconsDirectory);
-        _dbPath = Path.Combine(baseDirectory, "projects.db");
-        _indexCache = indexCache ?? new SQLiteProjectIndexCache(Path.Combine(baseDirectory, "IndexCache"));
-        _analysisService = analysisService ?? new ProjectAnalysisService(Path.Combine(baseDirectory, "ProjectAnalysis"));
+        _migrationBackupsDirectory = Path.Combine(_baseDirectory, "MigrationBackups");
+        _dbPath = Path.Combine(_baseDirectory, "projects.db");
+        _indexCache = indexCache ?? new SQLiteProjectIndexCache(Path.Combine(_baseDirectory, "IndexCache"));
+        _analysisService = analysisService ?? new ProjectAnalysisService(Path.Combine(_baseDirectory, "ProjectAnalysis"));
 
         _initTask = Task.Run(InitializeDatabase);
     }
 
     internal ProjectAnalysisService AnalysisService => _analysisService;
 
+    public SqliteAtomicMigrationResult? LastMigrationResult
+    {
+        get
+        {
+            EnsureInitialized();
+            return _lastMigrationResult;
+        }
+    }
+
+    public string MigrationBackupsDirectory => _migrationBackupsDirectory;
+
     private void EnsureInitialized()
     {
-        _initTask.Wait();
+        _initTask.GetAwaiter().GetResult();
+    }
+
+    public void PrepareForApplicationShutdown()
+    {
+        try
+        {
+            EnsureInitialized();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _indexCache.PrepareForShutdown();
+        }
+        catch
+        {
+        }
+
+        SqliteAtomicMigrationRunner.CheckpointWalAndClearPools(_dbPath, busyTimeoutSeconds: 5);
     }
 
     public string DatabasePath => _dbPath;
@@ -214,12 +254,121 @@ public sealed class ProjectManagerStore
 
     private void InitializeDatabase()
     {
-        using var conn = CreateConnection(skipCheck: true);
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+        var options = new SqliteAtomicMigrationOptions
+        {
+            DatabasePath = _dbPath,
+            DatabaseKind = "ProjectManager",
+            TargetSchemaVersion = CurrentSchemaVersion,
+            MinCompatibleReaderVersion = MinCompatibleReaderSchemaVersion,
+            BackupDirectory = _migrationBackupsDirectory,
+            MaxRetainedBackups = 5,
+            FutureVersionPolicy = SqliteFutureSchemaPolicy.BackupAndThrow,
+            ValidateForeignKeysAfterDisabledMigration = true,
+            ReadCurrentVersion = ReadProjectManagerSchemaVersion,
+            ReadMinCompatibleReaderVersion = ReadProjectManagerMinCompatibleReaderVersion,
+            InitializeFreshSchema = static (conn, tx) =>
+            {
+                CreateBaselineTables(conn, tx);
+                EnsureManagedProjectsGameExecutableColumn(conn, tx);
+                CreateV3SchemaMetadataAndIndexes(conn, tx);
+            },
+            WriteVersionMetadata = WriteProjectManagerVersionMetadata,
+            Steps = new[]
+            {
+                new SqliteAtomicMigrationStep(
+                    FromVersion: 1,
+                    ToVersion: 2,
+                    Description: "Add GameExecutablePath column to ManagedProjects",
+                    Apply: static (conn, tx) =>
+                    {
+                        CreateBaselineTables(conn, tx);
+                        EnsureManagedProjectsGameExecutableColumn(conn, tx);
+                    }),
+                new SqliteAtomicMigrationStep(
+                    FromVersion: 2,
+                    ToVersion: 3,
+                    Description: "Add SchemaMeta table and ManagedProjectSettings key index",
+                    Apply: static (conn, tx) =>
+                    {
+                        CreateBaselineTables(conn, tx);
+                        EnsureManagedProjectsGameExecutableColumn(conn, tx);
+                        CreateV3SchemaMetadataAndIndexes(conn, tx);
+                    })
+            }
+        };
 
+        _lastMigrationResult = SqliteAtomicMigrationRunner.MigrateIfNeeded(options);
+    }
+
+    private static int? ReadProjectManagerSchemaVersion(SqliteConnection conn)
+    {
+        using (var tableCountCmd = conn.CreateCommand())
+        {
+            tableCountCmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';";
+            if (Convert.ToInt32(tableCountCmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+            {
+                return null;
+            }
+        }
+
+        if (TableExists(conn, "SchemaMeta"))
+        {
+            using var metaCmd = conn.CreateCommand();
+            metaCmd.CommandText = "SELECT Value FROM SchemaMeta WHERE Key = 'SchemaVersion' LIMIT 1;";
+            var raw = metaCmd.ExecuteScalar()?.ToString();
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0)
+            {
+                return parsed;
+            }
+        }
+
+        if (TableExists(conn, "ManagedProjects"))
+        {
+            return HasTableColumn(conn, "ManagedProjects", "GameExecutablePath") ? 2 : 1;
+        }
+
+        using var uvCmd = conn.CreateCommand();
+        uvCmd.CommandText = "PRAGMA user_version;";
+        var userVer = Convert.ToInt32(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        return userVer > 0 ? userVer : 1;
+    }
+
+    private static int? ReadProjectManagerMinCompatibleReaderVersion(SqliteConnection conn)
+    {
+        if (!TableExists(conn, "SchemaMeta"))
+        {
+            return null;
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT Value FROM SchemaMeta WHERE Key = 'MinCompatibleReaderVersion' LIMIT 1;";
+        var raw = cmd.ExecuteScalar()?.ToString();
+        return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+    }
+
+    private static void WriteProjectManagerVersionMetadata(SqliteConnection conn, SqliteTransaction tx, int version, int minCompatibleReaderVersion)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+            CREATE TABLE IF NOT EXISTS SchemaMeta (
+                Key TEXT PRIMARY KEY,
+                Value TEXT NOT NULL,
+                UpdatedAtUtc TEXT NOT NULL
+            );
+            INSERT OR REPLACE INTO SchemaMeta (Key, Value, UpdatedAtUtc) VALUES ('SchemaVersion', @ver, @now);
+            INSERT OR REPLACE INTO SchemaMeta (Key, Value, UpdatedAtUtc) VALUES ('MinCompatibleReaderVersion', @minVer, @now);";
+        cmd.Parameters.AddWithValue("@ver", version.ToString(CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue("@minVer", minCompatibleReaderVersion.ToString(CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue("@now", ToDb(DateTime.UtcNow));
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void CreateBaselineTables(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
             CREATE TABLE IF NOT EXISTS ManagedProjects (
                 Id TEXT PRIMARY KEY,
                 Name TEXT NOT NULL,
@@ -276,29 +425,54 @@ public sealed class ProjectManagerStore
             CREATE INDEX IF NOT EXISTS idx_managed_projects_last_accessed ON ManagedProjects(LastAccessedAtUtc);
         ";
         cmd.ExecuteNonQuery();
-        EnsureManagedProjectsGameExecutableColumn(conn);
     }
 
-    private static void EnsureManagedProjectsGameExecutableColumn(SqliteConnection conn)
+    private static void CreateV3SchemaMetadataAndIndexes(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+            CREATE TABLE IF NOT EXISTS SchemaMeta (
+                Key TEXT PRIMARY KEY,
+                Value TEXT NOT NULL,
+                UpdatedAtUtc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_managed_project_settings_key ON ManagedProjectSettings(Key);";
+        cmd.ExecuteNonQuery();
+    }
+
+    private static bool TableExists(SqliteConnection conn, string tableName, SqliteTransaction? tx = null)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = @name;";
+        cmd.Parameters.AddWithValue("@name", tableName);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
+    }
+
+    private static bool HasTableColumn(SqliteConnection conn, string tableName, string columnName, SqliteTransaction? tx = null)
     {
         using var pragmaCmd = conn.CreateCommand();
-        pragmaCmd.CommandText = "PRAGMA table_info(ManagedProjects);";
-        bool hasColumn = false;
-        using (var reader = pragmaCmd.ExecuteReader())
+        pragmaCmd.Transaction = tx;
+        pragmaCmd.CommandText = $"PRAGMA table_info({tableName});";
+        using var reader = pragmaCmd.ExecuteReader();
+        while (reader.Read())
         {
-            while (reader.Read())
+            if (reader.FieldCount > 1 && string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
             {
-                if (reader.FieldCount > 1 && string.Equals(reader.GetString(1), "GameExecutablePath", StringComparison.OrdinalIgnoreCase))
-                {
-                    hasColumn = true;
-                    break;
-                }
+                return true;
             }
         }
 
-        if (!hasColumn)
+        return false;
+    }
+
+    private static void EnsureManagedProjectsGameExecutableColumn(SqliteConnection conn, SqliteTransaction? tx = null)
+    {
+        if (!HasTableColumn(conn, "ManagedProjects", "GameExecutablePath", tx))
         {
             using var alterCmd = conn.CreateCommand();
+            alterCmd.Transaction = tx;
             alterCmd.CommandText = "ALTER TABLE ManagedProjects ADD COLUMN GameExecutablePath TEXT NOT NULL DEFAULT '';";
             alterCmd.ExecuteNonQuery();
         }

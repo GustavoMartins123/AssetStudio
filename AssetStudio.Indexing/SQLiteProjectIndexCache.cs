@@ -1410,6 +1410,22 @@ namespace AssetStudio.Indexing
             InvalidateReadConnectionPool(dbPath: null);
         }
 
+        public void PrepareForShutdown()
+        {
+            string[] trackedDbs;
+            lock (_initLock)
+            {
+                trackedDbs = new string[_initializedDbs.Count];
+                _initializedDbs.CopyTo(trackedDbs);
+            }
+
+            ReleaseReadConnections();
+            foreach (var dbPath in trackedDbs)
+            {
+                SqliteAtomicMigrationRunner.CheckpointWalAndClearPools(dbPath, busyTimeoutSeconds: 5);
+            }
+        }
+
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -1546,7 +1562,24 @@ namespace AssetStudio.Indexing
                             }
 
                             var isNewOrEmptyDb = !File.Exists(dbPath) || new FileInfo(dbPath).Length == 0;
-                            using (var conn = CreateConnectionByDbPath(dbPath, initializePageSize: isNewOrEmptyDb))
+                            var migrationResult = MigrateAndEnsureSchemaAtomically(
+                                dbPath,
+                                _cacheDir,
+                                _caseSensitivePaths,
+                                isNewOrEmptyDb ? DefaultPageSizeBytes : 0,
+                                WriteBusyTimeoutSeconds);
+
+                            if (migrationResult.Outcome is SqliteMigrationOutcome.Migrated
+                                or SqliteMigrationOutcome.RebuiltLegacy
+                                or SqliteMigrationOutcome.RebuiltFromFutureVersion)
+                            {
+                                InvalidateProjectIdCacheForDb(dbPath);
+                                NotifyDatabaseMutated(dbPath);
+                                InvalidateReadConnectionPool(dbPath);
+                                MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
+                            }
+
+                            using (var conn = CreateConnectionByDbPath(dbPath, initializePageSize: false))
                             {
                                 using (var pragma = conn.CreateCommand())
                                 {
@@ -1557,15 +1590,6 @@ namespace AssetStudio.Indexing
                                     pragma.ExecuteNonQuery();
                                 }
 
-                                if (TryUpgradeOrRebuildSchema(conn, _caseSensitivePaths))
-                                {
-                                    InvalidateProjectIdCacheForDb(dbPath);
-                                    NotifyDatabaseMutated(dbPath);
-                                    InvalidateReadConnectionPool(dbPath);
-                                    MmapProjectIndexSidecar.DeleteSidecarFiles(dbPath);
-                                }
-
-                                CreateSchema(conn, _caseSensitivePaths);
                                 TryOptimizeDatabase(conn, "database initialization");
                             }
 
@@ -1577,6 +1601,13 @@ namespace AssetStudio.Indexing
                                 dbPath,
                                 $"SQLite database corruption detected during initialization (code {ex.SqliteErrorCode}): {ex.Message}",
                                 ex);
+                        }
+                        catch (SqliteAtomicMigrationException migrationEx) when (migrationEx.InnerException is SqliteException sqliteEx && IsSqliteCorruptionException(sqliteEx) && attempt == 0)
+                        {
+                            RecoverCorruptDatabaseLocked(
+                                dbPath,
+                                $"SQLite database corruption detected during schema migration (code {sqliteEx.SqliteErrorCode}): {sqliteEx.Message}",
+                                sqliteEx);
                         }
                     }
 

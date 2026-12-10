@@ -23,6 +23,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? OpenDecryptionSettingsAsync { get; set; }
         public Func<Task>? ShowExportOptionsAsync { get; set; }
         public Func<Task>? ClearProjectCacheAsync { get; set; }
+        public Func<Task>? CheckForUpdatesAsync { get; set; }
+        public Func<Task>? ShowAboutDialogAsync { get; set; }
 
         public Func<Task>? ExportAllObjectsSplitAsync { get; set; }
         public Func<Task>? ExportSelectedObjectsSplitAsync { get; set; }
@@ -149,6 +151,8 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenDecryptionSettingsAsync = null;
             ShowExportOptionsAsync = null;
             ClearProjectCacheAsync = null;
+            CheckForUpdatesAsync = null;
+            ShowAboutDialogAsync = null;
 
             ExportAllObjectsSplitAsync = null;
             ExportSelectedObjectsSplitAsync = null;
@@ -267,6 +271,7 @@ namespace AssetStudio.Avalonia.ViewModels
     {
         private readonly AssetLoadingService _loadingService;
         private readonly IDialogService _dialogService;
+        private readonly bool _ownsUpdateState;
         private bool _disposed;
         private string _statusText = "Ready";
         private double _loadingProgress;
@@ -293,11 +298,13 @@ namespace AssetStudio.Avalonia.ViewModels
             MediaPlaybackViewModel? mediaPlayback = null,
             WindowOptionsViewModel? options = null,
             IDialogService? dialogService = null,
-            Action<Action>? dispatchToUi = null)
+            Action<Action>? dispatchToUi = null,
+            AppUpdateViewModel? updateState = null)
         {
             var effectiveDispatch = dispatchToUi ?? (static action => action());
             _loadingService = loadingService ?? new AssetLoadingService();
             _dialogService = dialogService ?? NoOpDialogService.Instance;
+            _ownsUpdateState = updateState == null;
 
             AssetList = assetList ?? new AssetListViewModel(effectiveDispatch);
             IndexingProgress = indexingProgress ?? new IndexingProgressViewModel();
@@ -310,6 +317,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ProjectSession = projectSession ?? new ProjectSessionViewModel(effectiveDispatch);
             MediaPlayback = mediaPlayback ?? new MediaPlaybackViewModel(effectiveDispatch);
             Options = options ?? new WindowOptionsViewModel();
+            UpdateState = updateState ?? new AppUpdateViewModel();
             CommandHandlers = new MainWindowCommandHandlers();
 
             PreviewSession.IsPreviewEnabled = Options.EnablePreview;
@@ -340,6 +348,8 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenDecryptionSettingsCommand = new AsyncRelayCommand(ExecuteOpenDecryptionSettingsAsync, onException: HandleCommandException);
             ShowExportOptionsCommand = new AsyncRelayCommand(ExecuteShowExportOptionsAsync, onException: HandleCommandException);
             ClearProjectCacheCommand = new AsyncRelayCommand(ExecuteClearProjectCacheAsync, onException: HandleCommandException);
+            CheckForUpdatesCommand = new AsyncRelayCommand(ExecuteCheckForUpdatesAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            ShowAboutDialogCommand = new AsyncRelayCommand(ExecuteShowAboutDialogAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllObjectsSplitCommand = new AsyncRelayCommand(ExecuteExportAllObjectsSplitAsync, onException: HandleCommandException);
             ExportSelectedObjectsSplitCommand = new AsyncRelayCommand(ExecuteExportSelectedObjectsSplitAsync, onException: HandleCommandException);
@@ -550,6 +560,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public WindowOptionsViewModel Options { get; }
 
+        public AppUpdateViewModel UpdateState { get; }
+
         public AsyncRelayCommand LoadFileCommand { get; }
         public AsyncRelayCommand LoadFolderCommand { get; }
         public AsyncRelayCommand LoadFolderEagerCommand { get; }
@@ -562,6 +574,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand OpenDecryptionSettingsCommand { get; }
         public AsyncRelayCommand ShowExportOptionsCommand { get; }
         public AsyncRelayCommand ClearProjectCacheCommand { get; }
+        public AsyncRelayCommand CheckForUpdatesCommand { get; }
+        public AsyncRelayCommand ShowAboutDialogCommand { get; }
 
         public AsyncRelayCommand ExportAllObjectsSplitCommand { get; }
         public AsyncRelayCommand ExportSelectedObjectsSplitCommand { get; }
@@ -2382,6 +2396,10 @@ namespace AssetStudio.Avalonia.ViewModels
             SceneHierarchy.Reset();
             ProjectSession.ResetSession();
             MediaPlayback.Reset();
+            if (_ownsUpdateState)
+            {
+                UpdateState.Dispose();
+            }
             StatusText = "Ready";
             LoadingProgress = 0;
             IsIndexingActive = false;
@@ -2420,6 +2438,32 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenGlobalSearchDialogCommand.NotifyCanExecuteChanged();
             QuerySelectedAssetGraphUsageCommand.NotifyCanExecuteChanged();
             OpenModdingHubCommand.NotifyCanExecuteChanged();
+            CheckForUpdatesCommand.NotifyCanExecuteChanged();
+            ShowAboutDialogCommand.NotifyCanExecuteChanged();
+        }
+
+        private async Task ExecuteCheckForUpdatesAsync()
+        {
+            if (CommandHandlers.CheckForUpdatesAsync != null)
+            {
+                await CommandHandlers.CheckForUpdatesAsync().ConfigureAwait(false);
+                return;
+            }
+
+            await UpdateState.OpenUpdateDialogCommand.ExecuteAsync().ConfigureAwait(false);
+        }
+
+        private async Task ExecuteShowAboutDialogAsync()
+        {
+            if (CommandHandlers.ShowAboutDialogAsync != null)
+            {
+                await CommandHandlers.ShowAboutDialogAsync().ConfigureAwait(false);
+                return;
+            }
+
+            await _dialogService.ShowMessageAsync(
+                "About AssetStudio",
+                $"AssetStudio {AppVersionInfo.PrefixedDisplayVersion}\nhttps://github.com/GustavoMartins123/AssetStudio").ConfigureAwait(false);
         }
 
         private sealed class NoOpDialogService : IDialogService

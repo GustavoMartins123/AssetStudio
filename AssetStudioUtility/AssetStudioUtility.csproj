@@ -20,4 +20,9 @@
     <ProjectReference Include="..\Texture2DDecoderWrapper\Texture2DDecoderWrapper.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AssetStudio.Avalonia" />
+    <InternalsVisibleTo Include="AssetStudio.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -19,10 +19,18 @@ internal sealed class Scene3DTerrainLayerBindings(int layerCount)
 
 internal sealed partial class Scene3DShaderAssetSession
 {
+    internal static readonly ShaderPreviewTexture ImplicitSingleLayerControlMap = new(
+        1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 0, 0, 0], 0, 1, 1, 0)
+    {
+        AssetCacheKey = "__terrain_single_layer_control_1x1"
+    };
+
     private T ReadTerrainReference<T>(SerializedFile owner, PPtr<T> ptr, ClassIDType type, CancellationToken token)
         where T : AssetStudio.Object
     {
         token.ThrowIfCancellationRequested();
+        if (ptr == null || ptr.IsNull)
+            throw new InvalidDataException($"Terrain reference to {type} is empty.");
         var key = Scene3DStreamingSceneAssembler.ResolvePPtrRef(owner, ptr.m_FileID, ptr.m_PathID, _mainAssetsManager, type);
         string? path = key.OriginalPath ?? (key.IsValid ? ResolveDiskPathForSerializedFileName(key.FileName) : null);
         var asset = File.Exists(path)
@@ -38,25 +46,33 @@ internal sealed partial class Scene3DShaderAssetSession
         return TerrainMeshConverter.CompositePaint(data, layers, (file, ptr) => ReadTerrainReference(file, ptr, ClassIDType.Texture2D, token), maxSize, token);
     }
 
-    private ShaderPreviewScene PrepareTerrainMaterial(Shader shader, Material material, Scene3DShaderPrepareOptions options,
+    internal ShaderPreviewScene PrepareTerrainMaterial(Shader shader, Material material, Scene3DShaderPrepareOptions options,
         ShaderPreviewSceneCache cache, Func<Shader, Material?, Scene3DShaderPrepareOptions?, ShaderPreviewScene> prepare,
         CancellationToken token)
     {
-        var reader = cache.GetOrAddReader(shader);
-        bool hdrp = reader.Name == HdrpTerrainLit.ShaderName;
-        if (!hdrp && (options.ScenePipeline == RenderPipelineKind.Hdrp || !reader.TextureDefaults.ContainsKey("_Control")))
+        string shaderName = ShaderPreviewReader.ReadName(shader);
+        bool hdrp = shaderName == HdrpTerrainLit.ShaderName;
+        bool lacksControlProperty = false;
+        if (!hdrp)
+        {
+            if (shader.m_ParsedForm?.m_PropInfo?.m_Props is { Length: > 0 } props)
+                lacksControlProperty = !props.Any(p => p.m_Name == "_Control");
+            else if (shader.m_ParsedForm?.m_SubShaders is { Length: > 0 } || shader.m_Script is { Length: > 0 })
+                lacksControlProperty = !cache.GetOrAddReader(shader).TextureDefaults.ContainsKey("_Control");
+        }
+        if (!hdrp && (options.ScenePipeline == RenderPipelineKind.Hdrp || lacksControlProperty))
             return prepare(shader, material, options);
         var mesh = options.TerrainMesh!;
         var data = mesh.SourceTerrain ?? ReadTerrainData(mesh.MeshSourceFileName, mesh.MeshOriginalPath, mesh.MeshPathId, token);
         var layers = TerrainMeshConverter.ReadPaintLayers(data, (file, ptr) => ReadTerrainReference(file, ptr, ClassIDType.TerrainLayer, token));
         var controls = data.m_SplatDatabase.m_AlphaTextures;
-        if (controls.Count == 0 || controls.Count != (layers.Length + 3) / 4)
-            throw new InvalidDataException($"Terrain '{data.m_Name}' declares {layers.Length} layers and {controls.Count} control maps.");
+        bool implicitSingleLayer = TerrainMeshConverter.ValidateControlMapsAndUseImplicitSingleLayer(data, layers);
+        int groupCount = implicitSingleLayer ? 1 : controls.Count;
 
         if (hdrp && layers.Length > 8)
             throw new NotSupportedException($"HDRP Terrain Lit supports at most eight layers. Terrain '{data.m_Name}' declares {layers.Length}.");
         var scene = prepare(shader, material, options with { TerrainLayers = BindGroup(0) });
-        if (hdrp || controls.Count == 1) return scene;
+        if (hdrp || groupCount == 1) return scene;
         string? addName = shader.m_ParsedForm?.m_Dependencies.FirstOrDefault(d => d.from == "AddPassShader")?.to;
         if (string.IsNullOrEmpty(addName))
             throw new NotSupportedException($"Terrain shader '{scene.ShaderName}' does not declare an additional layer pass.");
@@ -67,7 +83,7 @@ internal sealed partial class Scene3DShaderAssetSession
 
         var draws = scene.Operations.ToList();
         var textures = new Dictionary<string, ShaderPreviewTexture>(scene.Textures, StringComparer.Ordinal);
-        for (int group = 1; group < controls.Count; group++)
+        for (int group = 1; group < groupCount; group++)
         {
             var bindings = BindGroup(group);
             var extra = prepare(addShader, null, options with { TerrainLayers = bindings });
@@ -99,11 +115,13 @@ internal sealed partial class Scene3DShaderAssetSession
         {
             var bindings = new Scene3DTerrainLayerBindings(layers.Length);
             var values = bindings.Values;
-            int groupCount = hdrp ? controls.Count : 1;
-            for (int i = 0; i < groupCount; i++)
+            int passControlCount = hdrp ? groupCount : 1;
+            for (int i = 0; i < passControlCount; i++)
             {
                 string name = hdrp ? $"_Control{i}" : "_Control";
-                var map = ReadTexture(data.assetsFile, controls[group + i], false);
+                var map = implicitSingleLayer
+                    ? ImplicitSingleLayerControlMap
+                    : ReadTexture(data.assetsFile, controls[group + i], false);
                 bindings.Textures.Add(name, map);
                 values[name + "_TexelSize"] = new(1f / map.Width, 1f / map.Height, map.Width, map.Height);
             }
@@ -113,16 +131,16 @@ internal sealed partial class Scene3DShaderAssetSession
                 values["_NumLayersCount"] = new(layers.Length);
             }
             var size = data.m_Heightmap.TerrainSize;
-            for (int slot = 0; slot < groupCount * 4 && group * 4 + slot < layers.Length; slot++)
+            for (int slot = 0; slot < passControlCount * 4 && group * 4 + slot < layers.Length; slot++)
             {
-                if (layers[group * 4 + slot] is not { } layer)
+                int layerIndex = group * 4 + slot;
+                if (layers[layerIndex] is not { } layer)
                 {
                     if (hdrp) throw new InvalidDataException($"Terrain '{data.m_Name}' has no TerrainLayer in slot {slot}.");
                     continue;
                 }
+                TerrainMeshConverter.ValidateLayerTiling(data, layer, layerIndex);
                 var tile = layer.TileSize;
-                if (!(tile.X > 0 && tile.Y > 0))
-                    throw new InvalidDataException($"Invalid tile size on terrain '{data.m_Name}', layer {group * 4 + slot}.");
                 bindings.Textures[$"_Splat{slot}"] = ReadTexture(layer.File, layer.Diffuse, hdrp || options.UseUniversalPipeline);
                 values[$"_Splat{slot}_ST"] = new(size.X / tile.X, size.Z / tile.Y, layer.TileOffset.X / tile.X, layer.TileOffset.Y / tile.Y);
                 values[$"_Metallic{slot}"] = new(layer.Metallic);

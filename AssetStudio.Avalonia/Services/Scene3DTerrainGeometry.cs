@@ -85,7 +85,8 @@ internal sealed class Scene3DTerrainGeometry
         if (range.Start == range.End) return 0;
         var first = meshes[range.Start];
         var splats = data.m_SplatDatabase;
-        bool painted = splats.m_TerrainLayers.Any(layer => !layer.IsNull) || splats.m_Splats.Count > 0;
+        bool painted = splats.m_TerrainLayers.Any(layer => !layer.IsNull)
+            || (splats.m_TerrainLayers.Count == 0 && splats.m_Splats.Any(splat => splat?.texture is { IsNull: false }));
         int albedo = -1, normal = -1, mask = -1, emission = -1;
         if (painted)
         {

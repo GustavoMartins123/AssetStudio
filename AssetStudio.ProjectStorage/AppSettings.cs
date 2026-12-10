@@ -39,6 +39,11 @@ public sealed class AppSettings
         set => (ExportOptions ??= new ExportOptionsState()).CombineMeshes = value;
     }
     public string SelectedTheme { get; set; } = "Default";
+    public bool CheckForUpdatesOnStartup { get; set; } = true;
+    public bool AutoDownloadUpdates { get; set; } = false;
+    public bool IncludePrereleaseUpdates { get; set; } = false;
+    public string SkippedUpdateVersion { get; set; } = string.Empty;
+    public DateTime? LastUpdateCheckUtc { get; set; }
 
     public static AppSettings Load()
     {
@@ -70,7 +75,34 @@ public sealed class AppSettings
             {
                 Directory.CreateDirectory(directory);
             }
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+
+            var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+            var tempPath = SettingsPath + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(fs))
+                {
+                    writer.Write(json);
+                    writer.Flush();
+                    fs.Flush(flushToDisk: true);
+                }
+
+                File.Move(tempPath, SettingsPath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
         catch
         {
