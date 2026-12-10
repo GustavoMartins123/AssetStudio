@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
@@ -206,8 +207,69 @@ namespace AssetStudio.Tests
             Assert.False(File.Exists(UnreadableFilesSidecar.GetPath(dbPath)));
 
             File.WriteAllText(UnreadableFilesSidecar.GetPath(dbPath), "{ not json");
-            Assert.Empty(UnreadableFilesSidecar.Load(dbPath));
+            Assert.Throws<JsonException>(() => UnreadableFilesSidecar.Load(dbPath));
         }
+
+        [Fact]
+        public void ConcurrentHistoryReadsSeeCompleteSnapshotsAndEachSavePublishesItsUpdate()
+        {
+            var dbPath = Path.Combine(_workDirectory, "project.db");
+            var previous = Enumerable.Range(0, 128).Select(i => HistoryRecord($"prior-{i}.bundle")).ToArray();
+            var current = Enumerable.Range(0, 128).Select(i => HistoryRecord($"current-{i}.bundle")).ToArray();
+            UnreadableFilesSidecar.Save(dbPath, previous);
+
+            Parallel.Invoke(
+                () =>
+                {
+                    for (var i = 0; i < 32; i++)
+                    {
+                        var snapshot = UnreadableFilesSidecar.Load(dbPath);
+                        Assert.True(previous.SequenceEqual(snapshot) || current.SequenceEqual(snapshot));
+                    }
+                },
+                () =>
+                {
+                    for (var i = 0; i < 8; i++)
+                    {
+                        UnreadableFilesSidecar.Save(dbPath, previous);
+                        Assert.Equal(previous, UnreadableFilesSidecar.Load(dbPath));
+                        UnreadableFilesSidecar.Save(dbPath, current);
+                        Assert.Equal(current, UnreadableFilesSidecar.Load(dbPath));
+                    }
+                });
+        }
+
+        [Fact]
+        public void WindowsHistoryLockReportsFailedReplaceAndDeleteUntilItIsReleased()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return;
+            }
+
+            var dbPath = Path.Combine(_workDirectory, "project.db");
+            var previous = new[] { HistoryRecord("prior.bundle") };
+            var current = new[] { HistoryRecord("current.bundle") };
+            UnreadableFilesSidecar.Save(dbPath, previous);
+
+            using (var reader = new FileStream(UnreadableFilesSidecar.GetPath(dbPath), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var replaceError = Record.Exception(() => UnreadableFilesSidecar.Save(dbPath, current));
+                Assert.True(replaceError is IOException or UnauthorizedAccessException, replaceError?.ToString());
+
+                var deleteError = Record.Exception(() => UnreadableFilesSidecar.Save(dbPath, Array.Empty<UnreadableFileRecord>()));
+                Assert.True(deleteError is IOException or UnauthorizedAccessException, deleteError?.ToString());
+
+                Assert.Equal(previous, UnreadableFilesSidecar.Load(dbPath));
+                Assert.Empty(Directory.EnumerateFiles(_workDirectory, "*.tmp"));
+            }
+
+            UnreadableFilesSidecar.Save(dbPath, current);
+            Assert.Equal(current, UnreadableFilesSidecar.Load(dbPath));
+        }
+
+        private static UnreadableFileRecord HistoryRecord(string name) =>
+            new(name, AssetDiagnosticCode.ReadFailed, "read failed", name, 42, 1);
 
         [Fact]
         public void ClearingTheProjectCache_AlsoRemovesTheSavedUnreadableFiles()

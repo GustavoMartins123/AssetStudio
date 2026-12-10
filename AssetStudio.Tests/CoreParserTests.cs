@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Xunit;
@@ -250,6 +251,146 @@ namespace AssetStudio.Tests
             using var decompressedReader = ImportHelper.DecompressBrotli(inputReader);
             var result = decompressedReader.ReadBytes((int)decompressedReader.BaseStream.Length);
             Assert.Equal(original, result);
+        }
+
+        [Fact]
+        public void ImportHelper_DefaultDecompressionLimitMatchesTheImporter()
+        {
+            Assert.Equal(AssetReaderLimits.Default.MaxNestedContainerExtractedBytes, ImportHelper.MaxDecompressedSize);
+        }
+
+        [Theory]
+        [InlineData(FileType.GZipFile)]
+        [InlineData(FileType.BrotliFile)]
+        public void CompressedUnityAsset_HelpersAndImporterPreserveBytesAndEnforceExplicitLimits(FileType wrapper)
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "AssetStudio_WrappedUnity_" + Guid.NewGuid().ToString("N"));
+            var temporaryDirectory = Path.Combine(directory, "decompressed");
+            Directory.CreateDirectory(temporaryDirectory);
+
+            var previousLimit = ImportHelper.MaxDecompressedSize;
+            var previousLowMemoryMode = BundleFile.LowMemoryMode;
+            var previousThreshold = BundleFile.LowMemoryThreshold;
+            var previousTemporaryDirectory = BundleFile.TemporaryDirectory;
+            try
+            {
+                const long spillThreshold = 160 * 1024;
+                const string assetName = "WrappedText";
+                var script = string.Concat(Enumerable.Range(0, 24_000).Select(static i => $"{i:D5}: Unity sample\n"));
+                var original = SyntheticSerializedFile.BuildTextAssets([(23, assetName, script)], out _);
+                var path = Path.Combine(directory, "sample.unityweb");
+                using (var output = File.Create(path))
+                {
+                    if (wrapper == FileType.GZipFile)
+                    {
+                        using var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true);
+                        gzip.Write(original);
+                    }
+                    else
+                    {
+                        WriteUnityBrotli(output, original);
+                    }
+                }
+                Func<FileReader, FileReader> decompress = wrapper == FileType.GZipFile
+                    ? ImportHelper.DecompressGZip
+                    : ImportHelper.DecompressBrotli;
+
+                BundleFile.LowMemoryMode = true;
+                BundleFile.LowMemoryThreshold = spillThreshold;
+                BundleFile.TemporaryDirectory = temporaryDirectory;
+                ImportHelper.MaxDecompressedSize = original.LongLength;
+
+                using (var input = new FileReader(path))
+                {
+                    Assert.Equal(wrapper, input.FileType);
+                    using var helper = decompress(input);
+                    Assert.Equal(FileType.AssetsFile, helper.FileType);
+                    Assert.Equal(0, helper.Position);
+                    Assert.Equal(original.LongLength, helper.BaseStream.Length);
+                    var stream = Assert.IsType<FileStream>(helper.BaseStream);
+                    Assert.Equal(temporaryDirectory, Path.GetDirectoryName(stream.Name));
+                    Assert.Equal(original, helper.ReadBytes(original.Length));
+                }
+                Assert.Empty(Directory.EnumerateFiles(temporaryDirectory));
+
+                using (var manager = new AssetsManager
+                {
+                    AutoLoadCatalogDependencies = false,
+                    ReaderLimits = new AssetReaderLimits { MaxNestedContainerExtractedBytes = original.LongLength }
+                })
+                {
+                    Assert.Equal(AssetOperationStatus.Succeeded, manager.LoadFilesWithResult([path]).Status);
+                    var file = Assert.Single(manager.assetsFileList);
+                    var stream = Assert.IsType<FileStream>(file.reader.BaseStream);
+                    Assert.Equal(temporaryDirectory, Path.GetDirectoryName(stream.Name));
+                    var asset = Assert.IsType<TextAsset>(Assert.Single(file.Objects));
+                    Assert.Equal(23, asset.m_PathID);
+                    Assert.Equal(assetName, asset.m_Name);
+                    Assert.Equal(script, Encoding.UTF8.GetString(asset.m_Script));
+                    file.reader.Position = 0;
+                    Assert.Equal(original, file.reader.ReadBytes(original.Length));
+                }
+                Assert.Empty(Directory.EnumerateFiles(temporaryDirectory));
+
+                ImportHelper.MaxDecompressedSize = original.LongLength - 1;
+                using (var input = new FileReader(path))
+                {
+                    var error = Assert.Throws<InvalidDataException>(() =>
+                    {
+                        using var helper = decompress(input);
+                    });
+                    Assert.True(AssetLimitViolation.TryExtract(error, out var code, out var stage, out var filePath, out _));
+                    Assert.Equal(AssetDiagnosticCode.NestedVolumeExceeded, code);
+                    Assert.Equal(AssetOperationStage.Decompression, stage);
+                    Assert.Equal(path, filePath);
+                }
+                Assert.Empty(Directory.EnumerateFiles(temporaryDirectory));
+
+                using var limited = new AssetsManager
+                {
+                    AutoLoadCatalogDependencies = false,
+                    ReaderLimits = new AssetReaderLimits { MaxNestedContainerExtractedBytes = original.LongLength - 1 }
+                };
+                var result = limited.LoadFilesWithResult([path]);
+                Assert.Equal(AssetOperationStatus.Failed, result.Status);
+                Assert.Empty(limited.assetsFileList);
+                var diagnostic = Assert.Single(result.Diagnostics, d => d.Code == AssetDiagnosticCode.NestedVolumeExceeded);
+                Assert.Equal(AssetOperationStage.Decompression, diagnostic.Stage);
+                Assert.Equal(path, diagnostic.FilePath);
+                Assert.Empty(Directory.EnumerateFiles(temporaryDirectory));
+            }
+            finally
+            {
+                ImportHelper.MaxDecompressedSize = previousLimit;
+                BundleFile.LowMemoryMode = previousLowMemoryMode;
+                BundleFile.LowMemoryThreshold = previousThreshold;
+                BundleFile.TemporaryDirectory = previousTemporaryDirectory;
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+
+        private static void WriteUnityBrotli(Stream output, ReadOnlySpan<byte> payload)
+        {
+            // A metadata block emits no payload bytes and places Unity's marker at offset 0x20.
+            Span<byte> metadata = stackalloc byte[38];
+            metadata.Clear();
+            metadata[0] = 0xAC; // WBITS=16, non-final metadata block
+            metadata[1] = 0x11; // Remaining length bits for 36 metadata bytes
+            "brotli"u8.CopyTo(metadata[0x20..]);
+            output.Write(metadata);
+
+            const int maxBlockLength = 65_536;
+            Span<byte> header = stackalloc byte[4];
+            while (!payload.IsEmpty)
+            {
+                int length = Math.Min(payload.Length, maxBlockLength);
+                // Non-final metablock with a 16-bit length-minus-one field and ISUNCOMPRESSED set.
+                BinaryPrimitives.WriteUInt32LittleEndian(header, ((uint)(length - 1) << 3) | (1u << 19));
+                output.Write(header[..3]);
+                output.Write(payload[..length]);
+                payload = payload[length..];
+            }
+            output.WriteByte(3); // ISLAST and ISLASTEMPTY
         }
 
         [Fact]

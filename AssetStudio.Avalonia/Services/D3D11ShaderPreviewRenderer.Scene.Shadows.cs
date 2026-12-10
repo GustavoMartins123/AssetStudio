@@ -1669,6 +1669,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["unity_LightShadowBias"] = frameCtx.ShadowBiasBuiltIn;
         }
 
+        private ulong HashShadowCaster(ulong h, in Scene3DShaderDraw item)
+        {
+            const ulong prime = 1099511628211UL;
+            ulong materialRevision = item.IsFallbackPbr
+                ? GetFallbackMaterialByKey(item.MaterialKey).ShadowRevision
+                : GetMaterialByKey(item.MaterialKey).ShadowRevision;
+            h = (h ^ unchecked((uint)item.ItemIndex)) * prime;
+            h = (h ^ materialRevision) * prime;
+            h = (h ^ GetMeshByKey(item.MeshKey).ShadowRevision) * prime;
+            h = (h ^ item.CastShadows) * prime;
+            var world = item.WorldUnity;
+            var floats = MemoryMarshal.Cast<NumericsMatrix4x4, uint>(MemoryMarshal.CreateReadOnlySpan(in world, 1));
+            for (int f = 0; f < floats.Length; f++)
+            {
+                h = (h ^ floats[f]) * prime;
+            }
+            return h;
+        }
+
         private void ComputeDrawWorldAabb(in Scene3DShaderDraw draw, out NumericsVector3 minW, out NumericsVector3 maxW)
         {
             if (draw.WorldBoundsExtentUnity != default

@@ -249,8 +249,6 @@ namespace AssetStudio
         private const uint UnicodeStringFlag = 0x80000000u;
         private const uint DynamicStringFlag = 0x40000000u;
         private const uint ClearStringFlagsMask = 0x3FFFFFFFu;
-        private const int MaxParentDirectoryWalkDepth = 4;
-        private const int MaxFallbackHeaderProbeBundles = 48;
 
         private static readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, long Length, ParsedAddressablesCatalog Catalog)> CatalogCache =
             new ConcurrentDictionary<string, (DateTime, long, ParsedAddressablesCatalog)>(StringComparer.OrdinalIgnoreCase);
@@ -267,7 +265,14 @@ namespace AssetStudio
         public static List<string> ResolveDependencies(
             IEnumerable<string> inputFilePaths,
             int maxDependencies = DefaultMaxDependencyBundles,
-            string? projectRoot = null)
+            string? projectRoot = null) =>
+            ResolveDependencies(inputFilePaths, maxDependencies, projectRoot, checkCancellation: null);
+
+        private static List<string> ResolveDependencies(
+            IEnumerable<string> inputFilePaths,
+            int maxDependencies,
+            string? projectRoot,
+            Action? checkCancellation)
         {
             var result = new List<string>();
             if (inputFilePaths == null || maxDependencies <= 0)
@@ -281,6 +286,7 @@ namespace AssetStudio
 
             foreach (var rawPath in inputFilePaths)
             {
+                checkCancellation?.Invoke();
                 if (string.IsNullOrWhiteSpace(rawPath))
                 {
                     continue;
@@ -312,22 +318,25 @@ namespace AssetStudio
                 return result;
             }
 
-            var catalogs = LoadCatalogsForFiles(initialPaths, projectRoot);
+            var catalogs = LoadCatalogsForFiles(initialPaths, projectRoot, checkCancellation);
             var queue = new Queue<string>(initialPaths);
 
             while (queue.Count > 0 && result.Count < maxDependencies)
             {
+                checkCancellation?.Invoke();
                 var currentPath = queue.Dequeue();
                 var currentDir = Path.GetDirectoryName(currentPath) ?? string.Empty;
                 var currentFileName = Path.GetFileName(currentPath);
 
                 foreach (var catalog in catalogs)
                 {
+                    checkCancellation?.Invoke();
                     var matchingNodes = FindMatchingNodes(catalog, currentPath, currentFileName, currentDir);
                     foreach (var node in matchingNodes)
                     {
                         foreach (var depInternalId in node.DirectDependencyInternalIds)
                         {
+                            checkCancellation?.Invoke();
                             if (result.Count >= maxDependencies)
                             {
                                 break;
@@ -373,6 +382,7 @@ namespace AssetStudio
                 {
                     foreach (var manifestDepPath in ResolveManifestDependencies(currentPath, currentDir))
                     {
+                        checkCancellation?.Invoke();
                         if (result.Count >= maxDependencies)
                         {
                             break;
@@ -405,7 +415,17 @@ namespace AssetStudio
             IReadOnlyList<SerializedFile> loadedSerializedFiles,
             ISet<string> loadedSerializedFileNames,
             int maxDependencies = DefaultMaxDependencyBundles,
-            string? projectRoot = null)
+            string? projectRoot = null) =>
+            ResolveDependenciesForLoadedFiles(
+                initialFilePaths, loadedSerializedFiles, loadedSerializedFileNames, maxDependencies, projectRoot, checkCancellation: null);
+
+        internal static List<string> ResolveDependenciesForLoadedFiles(
+            IReadOnlyList<string> initialFilePaths,
+            IReadOnlyList<SerializedFile> loadedSerializedFiles,
+            ISet<string> loadedSerializedFileNames,
+            int maxDependencies,
+            string? projectRoot,
+            Action? checkCancellation)
         {
             var finalToLoad = new List<string>();
             if (initialFilePaths == null || initialFilePaths.Count == 0 || maxDependencies <= 0)
@@ -417,6 +437,7 @@ namespace AssetStudio
             var visitedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var path in initialFilePaths)
             {
+                checkCancellation?.Invoke();
                 if (string.IsNullOrWhiteSpace(path))
                 {
                     continue;
@@ -437,8 +458,8 @@ namespace AssetStudio
                 }
             }
 
-            var unresolvedExternals = CollectUnresolvedExternalNames(loadedSerializedFiles, loadedSerializedFileNames);
-            var catalogCandidates = ResolveDependencies(initialFilePaths, maxDependencies, projectRoot);
+            var unresolvedExternals = CollectUnresolvedExternalNames(loadedSerializedFiles, loadedSerializedFileNames, checkCancellation);
+            var catalogCandidates = ResolveDependencies(initialFilePaths, maxDependencies, projectRoot, checkCancellation);
 
             if (catalogCandidates.Count > 0)
             {
@@ -451,6 +472,7 @@ namespace AssetStudio
 
                     foreach (var candidatePath in catalogCandidates)
                     {
+                        checkCancellation?.Invoke();
                         if (DoesBundleMatchAnyExternal(candidatePath, unresolvedExternals, out var readCabNodes))
                         {
                             directExternalMatches.Add(candidatePath);
@@ -472,7 +494,7 @@ namespace AssetStudio
                             break;
                         }
 
-                        AddUniqueCandidate(match, visitedPaths, visitedFileNames, finalToLoad);
+                        TryAddUniqueCandidate(match, visitedPaths, visitedFileNames, finalToLoad);
                     }
 
                     foreach (var candidatePath in nonExternalCandidates)
@@ -491,7 +513,7 @@ namespace AssetStudio
                             continue;
                         }
 
-                        AddUniqueCandidate(candidatePath, visitedPaths, visitedFileNames, finalToLoad);
+                        TryAddUniqueCandidate(candidatePath, visitedPaths, visitedFileNames, finalToLoad);
                     }
                 }
                 else
@@ -503,7 +525,7 @@ namespace AssetStudio
                             break;
                         }
 
-                        AddUniqueCandidate(candidatePath, visitedPaths, visitedFileNames, finalToLoad);
+                        TryAddUniqueCandidate(candidatePath, visitedPaths, visitedFileNames, finalToLoad);
                     }
                 }
             }
@@ -512,36 +534,18 @@ namespace AssetStudio
             if (unresolvedExternals.Count > 0 && finalToLoad.Count < maxDependencies)
             {
                 var remainingExternals = new HashSet<string>(unresolvedExternals, StringComparer.OrdinalIgnoreCase);
-                foreach (var loadedCandidate in finalToLoad)
-                {
-                    if (TryReadUnityFsDirectoryNodeNames(loadedCandidate, out var nodeNames))
-                    {
-                        foreach (var nodeName in nodeNames)
-                        {
-                            remainingExternals.Remove(nodeName);
-                        }
-                    }
-                }
+                RemoveResolvedExternals(finalToLoad, remainingExternals, checkCancellation);
 
                 if (remainingExternals.Count > 0)
                 {
-                    var fallbackMatches = ResolveFallbackExternalDependencies(
+                    finalToLoad.AddRange(ResolveFallbackExternalDependencies(
                         initialFilePaths,
                         remainingExternals,
-                        visitedPaths: null,
-                        visitedFileNames: null,
+                        visitedPaths,
+                        visitedFileNames,
                         maxDependencies - finalToLoad.Count,
-                        projectRoot);
-
-                    foreach (var match in fallbackMatches)
-                    {
-                        if (finalToLoad.Count >= maxDependencies)
-                        {
-                            break;
-                        }
-
-                        AddUniqueCandidate(match, visitedPaths, visitedFileNames, finalToLoad);
-                    }
+                        projectRoot,
+                        checkCancellation));
                 }
             }
 
@@ -554,7 +558,18 @@ namespace AssetStudio
             ISet<string>? visitedPaths = null,
             ISet<string>? visitedFileNames = null,
             int maxResults = DefaultMaxDependencyBundles,
-            string? projectRoot = null)
+            string? projectRoot = null) =>
+            ResolveFallbackExternalDependencies(
+                referenceBundlePaths, unresolvedExternalNames, visitedPaths, visitedFileNames, maxResults, projectRoot, checkCancellation: null);
+
+        private static List<string> ResolveFallbackExternalDependencies(
+            IEnumerable<string> referenceBundlePaths,
+            ISet<string> unresolvedExternalNames,
+            ISet<string>? visitedPaths,
+            ISet<string>? visitedFileNames,
+            int maxResults,
+            string? projectRoot,
+            Action? checkCancellation)
         {
             var results = new List<string>();
             if (referenceBundlePaths == null || unresolvedExternalNames == null || unresolvedExternalNames.Count == 0 || maxResults <= 0)
@@ -565,137 +580,164 @@ namespace AssetStudio
             visitedPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             visitedFileNames ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            var refPaths = referenceBundlePaths
-                .Where(static p => !string.IsNullOrWhiteSpace(p))
-                .Select(static p =>
+            var refPaths = new List<string>();
+            var referencePaths = new HashSet<string>(SafePathValidator.PathComparer);
+            foreach (var path in referenceBundlePaths)
+            {
+                checkCancellation?.Invoke();
+                if (string.IsNullOrWhiteSpace(path))
                 {
-                    try { return Path.GetFullPath(p); }
-                    catch { return string.Empty; }
-                })
-                .Where(static p => !string.IsNullOrEmpty(p))
-                .ToList();
+                    continue;
+                }
+
+                try
+                {
+                    var fullPath = Path.GetFullPath(path);
+                    if (referencePaths.Add(fullPath))
+                    {
+                        refPaths.Add(fullPath);
+                    }
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+                {
+                }
+            }
 
             if (refPaths.Count == 0)
             {
                 return results;
             }
 
-            var firstDir = Path.GetDirectoryName(refPaths[0]) ?? string.Empty;
+            var remaining = new HashSet<string>(unresolvedExternalNames, StringComparer.OrdinalIgnoreCase);
+            bool SearchComplete() => remaining.Count == 0 || results.Count >= maxResults;
+            bool TrySelectBundle(string path) =>
+                results.Contains(path, SafePathValidator.PathComparer)
+                || (!referencePaths.Contains(path) && TryAddUniqueCandidate(path, visitedPaths, visitedFileNames, results));
 
-            // 1. Check catalog BundleName / PrimaryKey map if a catalog exists
-            var catalogs = LoadCatalogsForFiles(refPaths, projectRoot);
+            var firstDir = Path.GetDirectoryName(refPaths[0]) ?? string.Empty;
+            var catalogs = LoadCatalogsForFiles(refPaths, projectRoot, checkCancellation);
             foreach (var catalog in catalogs)
             {
-                foreach (var externalName in unresolvedExternalNames)
+                foreach (var externalName in remaining.ToArray())
                 {
-                    if (results.Count >= maxResults)
-                    {
-                        return results;
-                    }
-
+                    checkCancellation?.Invoke();
                     var strippedCab = StripCabPrefix(externalName);
                     if (catalog.ByBundleKey.TryGetValue(externalName, out var nodes)
                         || (!string.IsNullOrEmpty(strippedCab) && catalog.ByBundleKey.TryGetValue(strippedCab, out nodes)))
                     {
                         foreach (var node in nodes)
                         {
+                            checkCancellation?.Invoke();
                             var resolved = TryResolveLocalBundlePath(catalog, node.InternalId, firstDir);
-                            if (!string.IsNullOrEmpty(resolved))
+                            if (!string.IsNullOrEmpty(resolved) && TrySelectBundle(resolved))
                             {
-                                AddUniqueCandidate(resolved, visitedPaths, visitedFileNames, results);
-                                if (results.Count >= maxResults)
-                                {
-                                    return results;
-                                }
+                                remaining.Remove(externalName);
+                                break;
                             }
                         }
                     }
-                }
-            }
 
-            // 2. Check sibling files in the same directory by filename / hash match, then bounded header probe
-            var directories = refPaths
-                .Select(static p => Path.GetDirectoryName(p) ?? string.Empty)
-                .Where(static d => !string.IsNullOrEmpty(d) && Directory.Exists(d))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            foreach (var dir in directories)
-            {
-                string[] siblingFiles;
-                try
-                {
-                    siblingFiles = Directory.GetFiles(dir);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                // Fast filename / hash token match (O(1) disk reads)
-                foreach (var ext in unresolvedExternalNames)
-                {
-                    if (results.Count >= maxResults)
+                    if (SearchComplete())
                     {
                         return results;
                     }
+                }
+            }
 
-                    var stripped = StripCabPrefix(ext);
-                    foreach (var sibling in siblingFiles)
+            var directories = refPaths
+                .Select(static p => Path.GetDirectoryName(p) ?? string.Empty)
+                .Where(static d => !string.IsNullOrEmpty(d) && Directory.Exists(d))
+                .Distinct(SafePathValidator.PathComparer)
+                .ToList();
+
+            void SearchSiblings(Action<string> examine)
+            {
+                foreach (var directory in directories)
+                {
+                    try
                     {
-                        if (!IsLikelyBundleFile(sibling))
+                        foreach (var sibling in Directory.EnumerateFiles(directory))
                         {
-                            continue;
-                        }
-
-                        var siblingName = Path.GetFileName(sibling);
-                        var siblingNoExt = Path.GetFileNameWithoutExtension(sibling);
-                        if (string.Equals(siblingName, ext, StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(siblingNoExt, ext, StringComparison.OrdinalIgnoreCase)
-                            || (!string.IsNullOrEmpty(stripped) && stripped.Length >= 16
-                                && siblingName.Contains(stripped, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            AddUniqueCandidate(sibling, visitedPaths, visitedFileNames, results);
-                            if (results.Count >= maxResults)
+                            checkCancellation?.Invoke();
+                            if (!IsLikelyBundleFile(sibling)
+                                || referencePaths.Contains(sibling)
+                                || visitedPaths.Contains(sibling)
+                                || visitedFileNames.Contains(Path.GetFileName(sibling)))
                             {
-                                return results;
+                                continue;
+                            }
+
+                            examine(sibling);
+                            if (SearchComplete())
+                            {
+                                return;
                             }
                         }
                     }
-                }
-
-                // Bounded UnityFS directory-node header probe when directory has a modest number of bundles
-                // (never does an O(N) brute-force scan across thousands of bundles)
-                var bundleSiblings = siblingFiles.Where(IsLikelyBundleFile).ToArray();
-                if (bundleSiblings.Length <= MaxFallbackHeaderProbeBundles)
-                {
-                    foreach (var sibling in bundleSiblings)
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
-                        if (results.Count >= maxResults)
-                        {
-                            return results;
-                        }
-
-                        var fullSibling = Path.GetFullPath(sibling);
-                        if (visitedPaths.Contains(fullSibling))
-                        {
-                            continue;
-                        }
-
-                        if (DoesBundleMatchAnyExternal(fullSibling, unresolvedExternalNames, out _))
-                        {
-                            AddUniqueCandidate(fullSibling, visitedPaths, visitedFileNames, results);
-                        }
                     }
                 }
             }
 
+            // Resolve filenames and embedded hash tokens before reading bundle headers.
+            var hashTokens = remaining
+                .Select(static name => (Name: name, Token: StripCabPrefix(name)))
+                .Where(static entry => entry.Token.Length >= 16)
+                .ToArray();
+            SearchSiblings(sibling =>
+            {
+                var fileName = Path.GetFileName(sibling);
+                var stem = Path.GetFileNameWithoutExtension(sibling);
+                var matches = remaining.Contains(fileName) || remaining.Contains(stem)
+                    || hashTokens.Any(entry => remaining.Contains(entry.Name)
+                        && fileName.Contains(entry.Token, StringComparison.OrdinalIgnoreCase));
+                if (!matches || !TrySelectBundle(sibling))
+                {
+                    return;
+                }
+
+                remaining.Remove(fileName);
+                remaining.Remove(stem);
+                foreach (var (name, token) in hashTokens)
+                {
+                    if (fileName.Contains(token, StringComparison.OrdinalIgnoreCase))
+                    {
+                        remaining.Remove(name);
+                    }
+                }
+            });
+
+            if (SearchComplete())
+            {
+                return results;
+            }
+
+            RemoveResolvedExternals(results, remaining, checkCancellation);
+            if (!SearchComplete())
+            {
+                SearchSiblings(sibling =>
+                {
+                    if (TryReadUnityFsDirectoryNodeNames(sibling, out var nodeNames, cacheResult: false)
+                        && nodeNames.Any(name => NodeMatchesExternal(name, remaining))
+                        && TrySelectBundle(sibling))
+                    {
+                        RemoveResolvedNodeNames(nodeNames, remaining);
+                    }
+                });
+            }
             return results;
         }
 
         public static HashSet<string> CollectUnresolvedExternalNames(
             IEnumerable<SerializedFile> loadedFiles,
-            ISet<string>? loadedFileNames = null)
+            ISet<string>? loadedFileNames = null) =>
+            CollectUnresolvedExternalNames(loadedFiles, loadedFileNames, checkCancellation: null);
+
+        private static HashSet<string> CollectUnresolvedExternalNames(
+            IEnumerable<SerializedFile> loadedFiles,
+            ISet<string>? loadedFileNames,
+            Action? checkCancellation)
         {
             var unresolved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (loadedFiles == null)
@@ -708,6 +750,7 @@ namespace AssetStudio
             {
                 foreach (var name in loadedFileNames)
                 {
+                    checkCancellation?.Invoke();
                     if (!string.IsNullOrWhiteSpace(name))
                     {
                         knownLoaded.Add(name);
@@ -718,6 +761,7 @@ namespace AssetStudio
             var filesList = loadedFiles as IList<SerializedFile> ?? loadedFiles.ToList();
             foreach (var file in filesList)
             {
+                checkCancellation?.Invoke();
                 if (file == null)
                 {
                     continue;
@@ -731,6 +775,7 @@ namespace AssetStudio
 
             foreach (var file in filesList)
             {
+                checkCancellation?.Invoke();
                 if (file?.m_Externals == null)
                 {
                     continue;
@@ -738,6 +783,7 @@ namespace AssetStudio
 
                 foreach (var external in file.m_Externals)
                 {
+                    checkCancellation?.Invoke();
                     if (external == null)
                     {
                         continue;
@@ -761,7 +807,10 @@ namespace AssetStudio
             return unresolved;
         }
 
-        public static bool TryReadUnityFsDirectoryNodeNames(string bundlePath, out string[] nodeNames)
+        public static bool TryReadUnityFsDirectoryNodeNames(string bundlePath, out string[] nodeNames) =>
+            TryReadUnityFsDirectoryNodeNames(bundlePath, out nodeNames, cacheResult: true);
+
+        private static bool TryReadUnityFsDirectoryNodeNames(string bundlePath, out string[] nodeNames, bool cacheResult)
         {
             nodeNames = Array.Empty<string>();
             if (string.IsNullOrWhiteSpace(bundlePath) || !File.Exists(bundlePath))
@@ -781,16 +830,16 @@ namespace AssetStudio
                 return false;
             }
 
-            if (BundleNodeCache.TryGetValue(fullPath, out var cached)
-                && cached.LastWriteUtc == fi.LastWriteTimeUtc
-                && cached.Length == fi.Length)
-            {
-                nodeNames = cached.NodeNames;
-                return nodeNames.Length > 0;
-            }
-
             try
             {
+                if (BundleNodeCache.TryGetValue(fullPath, out var cached)
+                    && cached.LastWriteUtc == fi.LastWriteTimeUtc
+                    && cached.Length == fi.Length)
+                {
+                    nodeNames = cached.NodeNames;
+                    return nodeNames.Length > 0;
+                }
+
                 using var reader = new FileReader(fullPath);
                 if (reader.FileType != FileType.BundleFile)
                 {
@@ -932,7 +981,10 @@ namespace AssetStudio
                 }
 
                 nodeNames = names.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                BundleNodeCache[fullPath] = (fi.LastWriteTimeUtc, fi.Length, nodeNames);
+                if (cacheResult)
+                {
+                    BundleNodeCache[fullPath] = (fi.LastWriteTimeUtc, fi.Length, nodeNames);
+                }
                 return nodeNames.Length > 0;
             }
             catch
@@ -941,11 +993,41 @@ namespace AssetStudio
             }
         }
 
-        public static List<string> FindCatalogPathsForFiles(IEnumerable<string> filePaths, string? projectRoot = null)
+        public static List<string> FindCatalogPathsForFiles(IEnumerable<string> filePaths, string? projectRoot = null) =>
+            FindCatalogPathsForFiles(filePaths, projectRoot, checkCancellation: null);
+
+        private static List<string> FindCatalogPathsForFiles(
+            IEnumerable<string> filePaths,
+            string? projectRoot,
+            Action? checkCancellation)
         {
             var found = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = new HashSet<string>(SafePathValidator.PathComparer);
+            var visitedHierarchies = new HashSet<string>(SafePathValidator.PathComparer);
+            var visitedCatalogDirectories = new HashSet<string>(SafePathValidator.PathComparer);
+            string? root = null;
+            if (!string.IsNullOrWhiteSpace(projectRoot))
+            {
+                try
+                {
+                    root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectRoot));
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+                {
+                    return found;
+                }
+            }
+
+            bool CanProbeDirectory(string directory) => Directory.Exists(directory)
+                && (root == null || SafePathValidator.TryValidateNoSymlinkEscape(root, directory, out _, allowEqualToRoot: true));
+
+            void ProbeCatalogDirectory(string directory)
+            {
+                if (visitedCatalogDirectories.Add(directory) && CanProbeDirectory(directory))
+                {
+                    ProbeSingleDirectoryForCatalogs(directory, found, seen, root, checkCancellation);
+                }
+            }
 
             void ProbeDirectoryHierarchy(string? startPath)
             {
@@ -957,59 +1039,52 @@ namespace AssetStudio
                 string? currentDir;
                 try
                 {
-                    var full = Path.GetFullPath(startPath);
+                    var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(startPath));
                     currentDir = Directory.Exists(full) ? full : Path.GetDirectoryName(full);
                 }
-                catch
+                catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
                 {
                     return;
                 }
 
-                for (int depth = 0; depth <= MaxParentDirectoryWalkDepth && !string.IsNullOrEmpty(currentDir); depth++)
+                if (currentDir == null
+                    || (root != null && !SafePathValidator.IsPathWithinRoot(root, currentDir, allowEqualToRoot: true)))
                 {
-                    if (visitedDirs.Add(currentDir))
+                    return;
+                }
+
+                var startingDirectory = true;
+                while (currentDir != null && visitedHierarchies.Add(currentDir))
+                {
+                    checkCancellation?.Invoke();
+                    ProbeCatalogDirectory(currentDir);
+                    ProbeCatalogDirectory(Path.Combine(currentDir, "StreamingAssets", "aa"));
+
+                    var atProjectRoot = SafePathValidator.PathComparer.Equals(currentDir, root);
+                    // A game directory can contain platform folders alongside its *_Data directory.
+                    if ((startingDirectory || atProjectRoot) && CanProbeDirectory(currentDir))
                     {
-                        ProbeSingleDirectoryForCatalogs(currentDir, found, seen);
-
-                        var aaDir = Path.Combine(currentDir, "StreamingAssets", "aa");
-                        if (Directory.Exists(aaDir) && visitedDirs.Add(aaDir))
+                        try
                         {
-                            ProbeSingleDirectoryForCatalogs(aaDir, found, seen);
+                            foreach (var dataDir in Directory.EnumerateDirectories(currentDir, "*_Data", SearchOption.TopDirectoryOnly))
+                            {
+                                checkCancellation?.Invoke();
+                                ProbeCatalogDirectory(dataDir);
+                                ProbeCatalogDirectory(Path.Combine(dataDir, "StreamingAssets", "aa"));
+                            }
                         }
-
-                        // When opening a Unity game's root folder (parent of *_Data), also probe *_Data/StreamingAssets/aa.
-                        if (depth == 0)
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                         {
-                            try
-                            {
-                                foreach (var dataDir in Directory.EnumerateDirectories(currentDir, "*_Data", SearchOption.TopDirectoryOnly))
-                                {
-                                    if (visitedDirs.Add(dataDir))
-                                    {
-                                        ProbeSingleDirectoryForCatalogs(dataDir, found, seen);
-                                    }
-
-                                    var dataAaDir = Path.Combine(dataDir, "StreamingAssets", "aa");
-                                    if (Directory.Exists(dataAaDir) && visitedDirs.Add(dataAaDir))
-                                    {
-                                        ProbeSingleDirectoryForCatalogs(dataAaDir, found, seen);
-                                    }
-                                }
-                            }
-                            catch
-                            {
-                            }
                         }
                     }
 
-                    try
-                    {
-                        currentDir = Path.GetDirectoryName(currentDir);
-                    }
-                    catch
+                    if (atProjectRoot)
                     {
                         break;
                     }
+
+                    startingDirectory = false;
+                    currentDir = Path.GetDirectoryName(currentDir);
                 }
             }
 
@@ -1017,13 +1092,14 @@ namespace AssetStudio
             {
                 foreach (var file in filePaths)
                 {
+                    checkCancellation?.Invoke();
                     ProbeDirectoryHierarchy(file);
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(projectRoot))
+            if (root != null)
             {
-                ProbeDirectoryHierarchy(projectRoot);
+                ProbeDirectoryHierarchy(root);
             }
 
             return found;
@@ -1032,54 +1108,62 @@ namespace AssetStudio
         private static void ProbeSingleDirectoryForCatalogs(
             string directory,
             List<string> found,
-            HashSet<string> seen)
+            HashSet<string> seen,
+            string? projectRoot,
+            Action? checkCancellation)
         {
-            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            void AddCatalog(string candidate)
             {
-                return;
+                checkCancellation?.Invoke();
+                if (seen.Add(candidate)
+                    && (projectRoot == null || SafePathValidator.TryValidateNoSymlinkEscape(projectRoot, candidate, out _)))
+                {
+                    found.Add(candidate);
+                }
             }
 
             var jsonExact = Path.Combine(directory, "catalog.json");
-            if (File.Exists(jsonExact) && seen.Add(jsonExact))
+            if (File.Exists(jsonExact))
             {
-                found.Add(jsonExact);
+                AddCatalog(jsonExact);
             }
 
             var binExact = Path.Combine(directory, "catalog.bin");
-            if (File.Exists(binExact) && seen.Add(binExact))
+            if (File.Exists(binExact))
             {
-                found.Add(binExact);
+                AddCatalog(binExact);
             }
 
             try
             {
                 foreach (var candidate in Directory.EnumerateFiles(directory, "catalog*.json", SearchOption.TopDirectoryOnly))
                 {
-                    if (seen.Add(candidate))
-                    {
-                        found.Add(candidate);
-                    }
+                    AddCatalog(candidate);
                 }
 
                 foreach (var candidate in Directory.EnumerateFiles(directory, "catalog*.bin", SearchOption.TopDirectoryOnly))
                 {
-                    if (seen.Add(candidate))
-                    {
-                        found.Add(candidate);
-                    }
+                    AddCatalog(candidate);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
             }
         }
 
-        public static List<ParsedAddressablesCatalog> LoadCatalogsForFiles(IEnumerable<string> filePaths, string? projectRoot = null)
+        public static List<ParsedAddressablesCatalog> LoadCatalogsForFiles(IEnumerable<string> filePaths, string? projectRoot = null) =>
+            LoadCatalogsForFiles(filePaths, projectRoot, checkCancellation: null);
+
+        private static List<ParsedAddressablesCatalog> LoadCatalogsForFiles(
+            IEnumerable<string> filePaths,
+            string? projectRoot,
+            Action? checkCancellation)
         {
-            var catalogPaths = FindCatalogPathsForFiles(filePaths, projectRoot);
+            var catalogPaths = FindCatalogPathsForFiles(filePaths, projectRoot, checkCancellation);
             var parsedList = new List<ParsedAddressablesCatalog>(catalogPaths.Count);
             foreach (var catalogPath in catalogPaths)
             {
+                checkCancellation?.Invoke();
                 if (TryLoadCatalog(catalogPath, out var parsed) && parsed != null)
                 {
                     parsedList.Add(parsed);
@@ -2316,26 +2400,47 @@ namespace AssetStudio
             if (TryReadUnityFsDirectoryNodeNames(bundlePath, out var nodeNames))
             {
                 readCabNodes = true;
-                for (int i = 0; i < nodeNames.Length; i++)
-                {
-                    var nodeName = nodeNames[i];
-                    if (unresolvedExternals.Contains(nodeName))
-                    {
-                        return true;
-                    }
-
-                    var stripped = StripCabPrefix(nodeName);
-                    if (!string.IsNullOrEmpty(stripped) && unresolvedExternals.Contains(stripped))
-                    {
-                        return true;
-                    }
-                }
+                return nodeNames.Any(name => NodeMatchesExternal(name, unresolvedExternals));
             }
 
             return false;
         }
 
-        private static void AddUniqueCandidate(
+        private static bool NodeMatchesExternal(string nodeName, ISet<string> externalNames) =>
+            externalNames.Contains(nodeName) || externalNames.Contains(StripCabPrefix(nodeName));
+
+        private static void RemoveResolvedNodeNames(IEnumerable<string> nodeNames, HashSet<string> remaining)
+        {
+            foreach (var nodeName in nodeNames)
+            {
+                remaining.Remove(nodeName);
+                remaining.Remove(StripCabPrefix(nodeName));
+            }
+        }
+
+        private static void RemoveResolvedExternals(
+            IEnumerable<string> candidates,
+            HashSet<string> remaining,
+            Action? checkCancellation)
+        {
+            foreach (var candidate in candidates)
+            {
+                checkCancellation?.Invoke();
+                if (remaining.Count == 0)
+                {
+                    break;
+                }
+
+                remaining.Remove(Path.GetFileName(candidate));
+                remaining.Remove(Path.GetFileNameWithoutExtension(candidate));
+                if (remaining.Count > 0 && TryReadUnityFsDirectoryNodeNames(candidate, out var nodeNames))
+                {
+                    RemoveResolvedNodeNames(nodeNames, remaining);
+                }
+            }
+        }
+
+        private static bool TryAddUniqueCandidate(
             string candidatePath,
             ISet<string> visitedPaths,
             ISet<string> visitedFileNames,
@@ -2343,7 +2448,7 @@ namespace AssetStudio
         {
             if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
             {
-                return;
+                return false;
             }
 
             string fullPath;
@@ -2353,14 +2458,14 @@ namespace AssetStudio
             }
             catch
             {
-                return;
+                return false;
             }
 
             var fileName = Path.GetFileName(fullPath);
             if (visitedPaths.Contains(fullPath)
                 || (!string.IsNullOrEmpty(fileName) && visitedFileNames.Contains(fileName)))
             {
-                return;
+                return false;
             }
 
             visitedPaths.Add(fullPath);
@@ -2370,6 +2475,7 @@ namespace AssetStudio
             }
 
             targetList.Add(fullPath);
+            return true;
         }
 
         private static bool TryGetFileLength(string path, out long length)

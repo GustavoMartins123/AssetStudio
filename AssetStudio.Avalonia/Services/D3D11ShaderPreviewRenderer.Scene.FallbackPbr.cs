@@ -36,6 +36,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool Transparent { get; } = transparent;
             public int RenderQueue { get; } = renderQueue;
             public int DenseSlot { get; set; }
+            public ulong ShadowRevision { get; set; }
         }
 
         private FallbackSceneMaterial?[] _denseFallbackMaterials = new FallbackSceneMaterial?[64];
@@ -135,6 +136,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void SetFallbackMaterialEntry(int key, FallbackSceneMaterial material)
         {
+            material.ShadowRevision = ++_shadowResourceRevision;
             if (TryGetFallbackMaterialSlot(key, out int existingSlot))
             {
                 material.DenseSlot = existingSlot;

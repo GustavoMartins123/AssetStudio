@@ -453,6 +453,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         renderer.AddMaterial(1, deferredMat);
         renderer.AddMaterial(2, forwardMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
+        AddUnitQuadMesh(renderer, meshKey: 2);
 
         // Camera at (0, 0, +6) looking along -Z toward origin.
         var camera = new FreeFlyCameraState
@@ -505,20 +506,21 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         [
             new(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(1.8f, 2.2f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.8f, 0f, 0f), ViewDepth: 6f, CastShadows: 0),
             new(1, MaterialKey: 2, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(1.8f, 2.2f, 1f) * NumericsMatrix4x4.CreateTranslation( 1.8f, 0f, 0f), ViewDepth: 6f, CastShadows: 0),
-            new(2, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.6f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.4f, 0.6f, 2.0f), ViewDepth: 4f, CastShadows: Renderer.ShadowCastingModeShadowsOnly),
-            new(3, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.6f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation( 1.4f, 0.6f, 2.0f), ViewDepth: 4f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
+            new(2, MaterialKey: 1, MeshKey: 2, WorldUnity: NumericsMatrix4x4.CreateScale(0.6f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.4f, 0.6f, 2.0f), ViewDepth: 4f, CastShadows: Renderer.ShadowCastingModeShadowsOnly),
+            new(3, MaterialKey: 1, MeshKey: 2, WorldUnity: NumericsMatrix4x4.CreateScale(0.6f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation( 1.4f, 0.6f, 2.0f), ViewDepth: 4f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
         ];
 
+        Scene3DShaderFrame RenderFrame(D3D11ShaderPreviewRenderer.SceneRenderer target, bool shadows = true) =>
+            target.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None,
+                Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = shadows, EnableSkybox = false },
+                lighting, camera.NearPlane, camera.FarPlane);
+
         countingDevice.ResetCounts();
-        var withShadows = renderer.Render(draws, view, projection, eye, size, size, 0f,
-            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false },
-            lighting, camera.NearPlane, camera.FarPlane);
+        var withShadows = RenderFrame(renderer);
         int shadowPassDepthDraws = countingDevice.DepthOnlyDrawCount;
 
         countingDevice.ResetCounts();
-        var withoutShadows = renderer.Render(draws, view, projection, eye, size, size, 0f,
-            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false },
-            lighting, camera.NearPlane, camera.FarPlane);
+        var withoutShadows = RenderFrame(renderer, shadows: false);
         int disabledDepthDraws = countingDevice.DepthOnlyDrawCount;
 
         Assert.True(shadowPassDepthDraws > 0, "Expected HDRP directional CSM shadow pass to execute depth draws.");
@@ -546,6 +548,35 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.True(fwdLit.R > fwdShad.R + 60, $"ForwardOnly shadowed pixel should be darkened vs lit: shad={fwdShad}, lit={fwdLit}");
         Assert.True(fwdShad.B > fwdShad.R + 40, $"ForwardOnly shadowed pixel should reflect blue ShadowTintLinear: {fwdShad}");
         Assert.True(fwdOff.R > fwdShad.R + 60, $"Disabling shadows should restore full ForwardOnly radiance: off={fwdOff}, shad={fwdShad}");
+
+        var cachedQuad = RenderFrame(renderer);
+        int cachedQuadDifference = CountDifferingPixels(withShadows.RgbaPixels, cachedQuad.RgbaPixels);
+        Assert.Equal(0, cachedQuadDifference);
+        Assert.Equal(0, renderer.LastFrameHdrpShadowCascadeRedraws);
+        Assert.True(renderer.LastFrameHdrpShadowCascadeCacheHits > 0);
+
+        AddUnitQuadMesh(renderer, meshKey: 2, singleTriangle: true);
+        var replacedMesh = RenderFrame(renderer);
+        int replacementRedraws = renderer.LastFrameHdrpShadowCascadeRedraws;
+
+        using var control = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        control.AddMaterial(1, deferredMat);
+        control.AddMaterial(2, forwardMat);
+        AddUnitQuadMesh(control, meshKey: 1);
+        AddUnitQuadMesh(control, meshKey: 2, singleTriangle: true);
+        var freshTriangle = RenderFrame(control);
+
+        int changedPixels = CountDifferingPixels(withShadows.RgbaPixels, freshTriangle.RgbaPixels);
+        int replacementDifference = CountDifferingPixels(replacedMesh.RgbaPixels, freshTriangle.RgbaPixels);
+        _output.WriteLine($"HDRP directional shadow pixels: cached quad {cachedQuadDifference}, quad vs fresh triangle {changedPixels}, replaced mesh vs fresh triangle {replacementDifference}.");
+        Assert.True(changedPixels > 0);
+        Assert.Equal(0, replacementDifference);
+        Assert.True(replacementRedraws > 0);
+
+        var cachedTriangle = RenderFrame(renderer);
+        Assert.Equal(0, CountDifferingPixels(freshTriangle.RgbaPixels, cachedTriangle.RgbaPixels));
+        Assert.Equal(0, renderer.LastFrameHdrpShadowCascadeRedraws);
+        Assert.True(renderer.LastFrameHdrpShadowCascadeCacheHits > 0);
     }
 
     [Fact]
@@ -585,6 +616,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
         renderer.AddMaterial(1, deferredMat);
         AddUnitQuadMesh(renderer, meshKey: 1);
+        AddUnitQuadMesh(renderer, meshKey: 2);
 
         var camera = new FreeFlyCameraState
         {
@@ -602,8 +634,13 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Scene3DShaderDraw[] draws =
         [
             new(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(3.5f, 3.5f, 1f), ViewDepth: 5.5f, CastShadows: 0),
-            new(1, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.45f, 0.45f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 1.8f), ViewDepth: 3.7f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
+            new(1, MaterialKey: 1, MeshKey: 2, WorldUnity: NumericsMatrix4x4.CreateScale(0.45f, 0.45f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 1.8f), ViewDepth: 3.7f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
         ];
+
+        Scene3DShaderFrame RenderFrame(D3D11ShaderPreviewRenderer.SceneRenderer target, Scene3DEffectiveLighting lighting, bool shadows = true) =>
+            target.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None,
+                Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = shadows, EnableSkybox = false },
+                lighting, camera.NearPlane, camera.FarPlane);
 
         // Part A: Spot Light shadow via _ShadowmapAtlas (1 tile)
         var spotLight = new Scene3DLightInfo(
@@ -637,12 +674,8 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var spotLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
             Scene3DSceneBuilder.FinalizeSceneLights([spotLight], env), true, env, camera.Position);
 
-        var spotOn = renderer.Render(draws, view, projection, eye, size, size, 0f,
-            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false },
-            spotLighting, camera.NearPlane, camera.FarPlane);
-        var spotOff = renderer.Render(draws, view, projection, eye, size, size, 0f,
-            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false },
-            spotLighting, camera.NearPlane, camera.FarPlane);
+        var spotOn = RenderFrame(renderer, spotLighting);
+        var spotOff = RenderFrame(renderer, spotLighting, shadows: false);
 
         var (centerX, centerY) = ProjectWorldToPixel(new NumericsVector3(0f, 0f, 0f), view, projection, size, size);
         var (sideX, sideY) = ProjectWorldToPixel(new NumericsVector3(1.4f, 0f, 0f), view, projection, size, size);
@@ -683,12 +716,8 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var pointLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
             Scene3DSceneBuilder.FinalizeSceneLights([pointLight], env), true, env, camera.Position);
 
-        var pointOn = renderer.Render(draws, view, projection, eye, size, size, 0f,
-            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false },
-            pointLighting, camera.NearPlane, camera.FarPlane);
-        var pointOff = renderer.Render(draws, view, projection, eye, size, size, 0f,
-            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false },
-            pointLighting, camera.NearPlane, camera.FarPlane);
+        var pointOn = RenderFrame(renderer, pointLighting);
+        var pointOff = RenderFrame(renderer, pointLighting, shadows: false);
 
         var pointShad = ReadPixel(pointOn.RgbaPixels, size, centerX, centerY);
         var pointLit = ReadPixel(pointOn.RgbaPixels, size, sideX, sideY);
@@ -697,6 +726,27 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
 
         Assert.True(pointLit.R > pointShad.R + 60, $"Point light cubemap shadow center must be darkened vs lit side: shad={pointShad}, lit={pointLit}");
         Assert.True(pointUnshad.R > pointShad.R + 60, $"Disabling shadows must restore point light center brightness: off={pointUnshad}, shad={pointShad}");
+
+        var cachedPoint = RenderFrame(renderer, pointLighting);
+        Assert.Equal(0, CountDifferingPixels(pointOn.RgbaPixels, cachedPoint.RgbaPixels));
+        Assert.Equal(0, renderer.LastFrameHdrpShadowDrawCount);
+
+        AddUnitQuadMesh(renderer, meshKey: 2, singleTriangle: true);
+        var replacedMesh = RenderFrame(renderer, pointLighting);
+        int replacementDraws = renderer.LastFrameHdrpShadowDrawCount;
+
+        using var control = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        control.AddMaterial(1, deferredMat);
+        AddUnitQuadMesh(control, meshKey: 1);
+        AddUnitQuadMesh(control, meshKey: 2, singleTriangle: true);
+        var freshTriangle = RenderFrame(control, pointLighting);
+
+        int changedPixels = CountDifferingPixels(pointOn.RgbaPixels, freshTriangle.RgbaPixels);
+        int replacementDifference = CountDifferingPixels(replacedMesh.RgbaPixels, freshTriangle.RgbaPixels);
+        _output.WriteLine($"HDRP punctual shadow pixels: quad vs fresh triangle {changedPixels}, replaced mesh vs fresh triangle {replacementDifference}.");
+        Assert.True(changedPixels > 0);
+        Assert.Equal(0, replacementDifference);
+        Assert.True(replacementDraws > 0);
     }
 
     [Fact]
@@ -1688,6 +1738,18 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.True(CountDifferingPixels(frame12Shrunk.RgbaPixels, frame80Regrown.RgbaPixels) > 1000);
         Assert.True(CountDifferingPixels(frame80Regrown.RgbaPixels, frame130Resized.RgbaPixels) > 500);
         Assert.Equal(0, CountDifferingPixels(frame96A.RgbaPixels, frame96Final.RgbaPixels));
+
+        var frame96Cached = RenderLights(renderer, cameraA, 96);
+        var frameUnlit = RenderLights(renderer, cameraA, 0);
+        var frame96Restored = RenderLights(renderer, cameraA, 96);
+
+        int cachedDifference = CountDifferingPixels(frame96A.RgbaPixels, frame96Cached.RgbaPixels);
+        int removedDifference = CountDifferingPixels(frame96A.RgbaPixels, frameUnlit.RgbaPixels);
+        int restoredDifference = CountDifferingPixels(frame96A.RgbaPixels, frame96Restored.RgbaPixels);
+        _output.WriteLine($"HDRP fixed-camera light pixels: cached 96 {cachedDifference}, 96 to 0 {removedDifference}, 96 to 0 to 96 {restoredDifference}.");
+        Assert.Equal(0, cachedDifference);
+        Assert.True(removedDifference > 0);
+        Assert.Equal(0, restoredDifference);
 
         // Cross-check the shrunk (12) and regrown (80) dynamic-slice frames against a fresh SceneRenderer (0px corruption).
         using var referenceRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
@@ -4333,17 +4395,18 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         var opts = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false, EnableFog = false };
         var quad = NumericsMatrix4x4.CreateScale(3f, 3f, 1f);
 
-        (byte R, byte G, byte B, byte A) EvalMat(int key)
+        (byte R, byte G, byte B, byte A) EvalMat(int key, Scene3DEffectiveLighting frameLighting, bool shadows = true)
         {
-            var frame = renderer.Render([new(0, key, 1, quad, 4f)], view, proj, eye, size, size, 0f, CancellationToken.None, opts, lighting, cam.NearPlane, cam.FarPlane);
+            var frame = renderer.Render([new(0, key, 1, quad, 4f)], view, proj, eye, size, size, 0f, CancellationToken.None,
+                opts with { EnableShadows = shadows }, frameLighting, cam.NearPlane, cam.FarPlane);
             return ReadPixel(frame.RgbaPixels, size, size / 2, size / 2);
         }
 
-        var px236 = EvalMat(1);
-        var px176 = EvalMat(2);
-        var pxShadow104 = EvalMat(3);
-        var pxHdShadow240 = EvalMat(4);
-        var pxLight224 = EvalMat(5);
+        var px236 = EvalMat(1, lighting);
+        var px176 = EvalMat(2, lighting);
+        var pxShadow104 = EvalMat(3, lighting);
+        var pxHdShadow240 = EvalMat(4, lighting);
+        var pxLight224 = EvalMat(5, lighting);
 
         _output.WriteLine($"HDRP Strides: dir236={px236}, dir176={px176}, dirShadow104={pxShadow104}, hdShadow240={pxHdShadow240}, light224={pxLight224}");
 
@@ -4352,6 +4415,14 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.True(pxShadow104.R > 0, $"104B HDRP14/17 HDDirectionalShadowData should carry non-zero fadeScale at offset 96, got {pxShadow104}.");
         Assert.True(pxHdShadow240.R > 200 && pxHdShadow240.G > 200, $"240B HDRP17 HDShadowDatas should carry shadowMapSize at offset 96, got {pxHdShadow240}.");
         Assert.True(pxLight224.G > 200 && pxLight224.B > 180 && pxLight224.R < 60, $"224B Forward _LightDatas should carry cyan point light color at offset 96, got {pxLight224}.");
+
+        var directionalOnly = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, cam.Position);
+        var initial = EvalMat(5, lighting, shadows: false);
+        var empty = EvalMat(5, directionalOnly, shadows: false);
+        var restored = EvalMat(5, lighting, shadows: false);
+        Assert.Equal(pxLight224, initial);
+        Assert.Equal((0, 0, 0), ((int)empty.R, (int)empty.G, (int)empty.B));
+        Assert.Equal(initial, restored);
     }
 
     // -------------------------------------------------------------------------
@@ -5083,7 +5154,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             Srgb: false);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, bool singleTriangle = false)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [
@@ -5092,7 +5163,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             new(new( 1f,  1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(1f, 1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX),
             new(new(-1f,  1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(0f, 1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX)
         ];
-        uint[] indices = [0, 1, 2, 0, 2, 3];
+        uint[] indices = singleTriangle ? [0, 1, 2] : [0, 1, 2, 0, 2, 3];
         renderer.AddMesh(meshKey, vertices, indices);
     }
 

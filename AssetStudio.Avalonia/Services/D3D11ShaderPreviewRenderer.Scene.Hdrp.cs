@@ -1443,6 +1443,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (frame.SceneLighting is not { UseSceneLights: true, AdditionalLights.Count: > 0 } lighting)
             {
+                _hdrpTileCamera = default;
+                if (_hdrpVisibleLightCount != 0)
+                {
+                    _hdrpLightTileVersion++;
+                }
                 _hdrpVisibleLightCount = 0;
                 _hdrpVisibleTileCount = 0;
                 _hdrpTileWords = 0;
@@ -5454,22 +5459,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             var clamped = Vec3.Clamp(center, min, max);
             return Vec3.DistanceSquared(clamped, center) <= radiusSq;
-        }
-
-        private static ulong HashShadowCaster(ulong h, in Scene3DShaderDraw item)
-        {
-            const ulong prime = 1099511628211UL;
-            h = (h ^ unchecked((uint)item.ItemIndex)) * prime;
-            h = (h ^ unchecked((uint)item.MaterialKey)) * prime;
-            h = (h ^ unchecked((uint)item.MeshKey)) * prime;
-            h = (h ^ item.CastShadows) * prime;
-            var w = item.WorldUnity;
-            var floats = MemoryMarshal.Cast<Mat4, uint>(MemoryMarshal.CreateReadOnlySpan(in w, 1));
-            for (int f = 0; f < floats.Length; f++)
-            {
-                h = (h ^ floats[f]) * prime;
-            }
-            return h;
         }
 
         // --- HDRP 14 DecalProjector Pipeline (_DecalPrepassTexture + DBufferProjector + ForwardEmissive) ---

@@ -15,7 +15,7 @@ public sealed class CrashLogWriter
     private const string TimestampFormat = "yyyy-MM-dd HH:mm:ss";
     private const string MissingExceptionText = "No managed exception object was available.";
 
-    private readonly IReadOnlyList<string> _candidatePaths;
+    private readonly string _path;
     private readonly Func<DateTime> _now;
     private readonly Dictionary<string, LoggedError> _loggedErrors = new(StringComparer.Ordinal);
     private readonly object _sync = new();
@@ -23,11 +23,17 @@ public sealed class CrashLogWriter
     public CrashLogWriter(IReadOnlyList<string> candidatePaths, Func<DateTime>? now = null)
     {
         ArgumentNullException.ThrowIfNull(candidatePaths);
-        _candidatePaths = candidatePaths;
+        if (candidatePaths.Count != 1)
+        {
+            throw new ArgumentException("Specify exactly one crash log path.", nameof(candidatePaths));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(candidatePaths[0], nameof(candidatePaths));
+        _path = candidatePaths[0];
         _now = now ?? (static () => DateTime.Now);
     }
 
-    public string? Write(string title, Exception? exception)
+    public string Write(string title, Exception? exception)
     {
         var details = exception?.ToString() ?? MissingExceptionText;
         var fingerprint = Fingerprint(title, details);
@@ -35,24 +41,31 @@ public sealed class CrashLogWriter
         lock (_sync)
         {
             var now = _now();
-            if (_loggedErrors.TryGetValue(fingerprint, out var logged))
+            var directory = Path.GetDirectoryName(_path);
+            if (!string.IsNullOrEmpty(directory))
             {
-                var repeatPath = Append(FormatRepeat(title, exception, now, logged.Occurrences + 1, logged.FirstLoggedAt));
-                if (repeatPath != null)
+                Directory.CreateDirectory(directory);
+            }
+
+            using var stream = new FileStream(_path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+            var offset = stream.Length;
+            if (_loggedErrors.TryGetValue(fingerprint, out var logged) && ContainsFullReport(stream, offset, logged))
+            {
+                var repeat = FormatRepeat(title, exception, now, logged.Occurrences + 1, logged.FirstLoggedAt);
+                Append(stream, offset, Encoding.UTF8.GetBytes(repeat));
+                logged.Occurrences++;
+            }
+            else
+            {
+                var report = Encoding.UTF8.GetBytes(FormatFull(title, details, now));
+                Append(stream, offset, report);
+                if (logged != null || _loggedErrors.Count < MaxRememberedErrors)
                 {
-                    logged.Occurrences++;
+                    _loggedErrors[fingerprint] = new LoggedError(now, offset, report.Length, SHA256.HashData(report));
                 }
-
-                return repeatPath;
             }
 
-            var path = Append(FormatFull(title, details, now));
-            if (path != null && _loggedErrors.Count < MaxRememberedErrors)
-            {
-                _loggedErrors[fingerprint] = new LoggedError(now);
-            }
-
-            return path;
+            return _path;
         }
     }
 
@@ -100,38 +113,61 @@ public sealed class CrashLogWriter
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
 
-    private string? Append(string content)
+    private static bool ContainsFullReport(FileStream stream, long length, LoggedError logged)
     {
-        foreach (var path in _candidatePaths)
+        if (logged.ReportOffset > length - logged.ReportLength)
         {
-            try
-            {
-                var directory = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
-
-                File.AppendAllText(path, content);
-                return path;
-            }
-            catch
-            {
-            }
+            return false;
         }
 
-        return null;
+        // Check the original report in the file opened for append. A replacement
+        // can have the same length and timestamps as the former file.
+        stream.Position = logged.ReportOffset;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[4096];
+        var remaining = logged.ReportLength;
+        while (remaining > 0)
+        {
+            var bytesRead = stream.Read(buffer[..Math.Min(remaining, buffer.Length)]);
+            if (bytesRead == 0)
+            {
+                return false;
+            }
+
+            hash.AppendData(buffer[..bytesRead]);
+            remaining -= bytesRead;
+        }
+
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        hash.GetHashAndReset(digest);
+        return digest.SequenceEqual(logged.ReportHash);
+    }
+
+    private static void Append(FileStream stream, long offset, byte[] contents)
+    {
+        stream.Position = offset;
+        stream.Write(contents);
+        stream.Flush();
     }
 
     private sealed class LoggedError
     {
-        public LoggedError(DateTime firstLoggedAt)
+        public LoggedError(DateTime firstLoggedAt, long reportOffset, int reportLength, byte[] reportHash)
         {
             FirstLoggedAt = firstLoggedAt;
+            ReportOffset = reportOffset;
+            ReportLength = reportLength;
+            ReportHash = reportHash;
             Occurrences = 1;
         }
 
         public DateTime FirstLoggedAt { get; }
+
+        public long ReportOffset { get; }
+
+        public int ReportLength { get; }
+
+        public byte[] ReportHash { get; }
 
         public int Occurrences { get; set; }
     }

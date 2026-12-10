@@ -821,6 +821,32 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void RuntimeDetection_FindsBothStreamingAssetsAndDlcCatalogs()
+        {
+            var tempRoot = CreateTempDirectory("addressables_aa_and_dlc");
+            try
+            {
+                var standardDirectory = Path.Combine(tempRoot, "Game_Data", "StreamingAssets", "aa");
+                var dlcDirectory = Path.Combine(tempRoot, "DLC");
+                Directory.CreateDirectory(standardDirectory);
+                Directory.CreateDirectory(dlcDirectory);
+                var standardCatalog = Path.Combine(standardDirectory, "catalog.json");
+                var dlcCatalog = Path.Combine(dlcDirectory, "catalog_extra.json");
+                const string catalogJson = "{\"m_ProviderIds\":[],\"m_InternalIds\":[]}";
+                File.WriteAllText(standardCatalog, catalogJson);
+                File.WriteAllText(dlcCatalog, catalogJson);
+
+                var detection = new ProjectRuntimeDetector().Detect(tempRoot);
+                Assert.True(detection.HasAddressables);
+                Assert.Equal(new[] { dlcCatalog, standardCatalog }, detection.AddressablesCatalogPaths);
+            }
+            finally
+            {
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
         public void RuntimeDetection_KeepsAnExampleOfEachKindOfVfsFile_EvenAfterManyOfOneKind()
         {
             var tempRoot = CreateTempDirectory("vfs_every_kind");

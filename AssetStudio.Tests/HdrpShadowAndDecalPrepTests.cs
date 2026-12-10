@@ -520,28 +520,63 @@ public sealed class HdrpShadowAndDecalPrepTests
             ShaderPreviewService.PrepareHdrpDecalProjectorFromReader(reader, nonEmissiveMat, sceneOptions: noDecalsOptions, isPassCompatible: static _ => true));
     }
 
+    [Theory]
+    [InlineData("DBufferProjector")]
+    [InlineData("DecalProjectorForwardEmissive")]
+    public void PrepareHdrpDecalProjector_RequiresMaterialLodCrossfadeKeyword(string lodPassMode)
+    {
+        const string lodCrossfade = "LOD_FADE_CROSSFADE";
+        bool projectorUsesLodCrossfade = lodPassMode == "DBufferProjector";
+        string[] projectorKeywords = projectorUsesLodCrossfade ? ["DECALS_4RT", lodCrossfade] : ["DECALS_4RT"];
+        string[] emissiveKeywords = projectorUsesLodCrossfade ? [] : [lodCrossfade];
+        var projector = new SyntheticPassDef("DBufferProjector", "DBufferProjector",
+            [([], MinimalStage)], [(projectorKeywords, MinimalStage)]);
+        var emissive = new SyntheticPassDef("DecalProjectorForwardEmissive", "DecalProjectorForwardEmissive",
+            [([], MinimalStage)], [(emissiveKeywords, MinimalStage)]);
+        var reader = new SyntheticShaderPreviewReader("Synthetic/HdrpDecalProjectorLod", [CreateHdrpSubShader(projector, emissive)]);
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: false, Decals: true, DecalBufferCount: 4)
+        });
+
+        ShaderPreviewScene Prepare(string[] keywords) => ShaderPreviewService.PrepareHdrpDecalProjectorFromReader(
+            reader, CreateMaterial(keywords: keywords, floats: [new("_AffectEmission", 1f)]),
+            sceneOptions: options, isPassCompatible: static _ => true);
+
+        var error = Assert.Throws<NotSupportedException>(() => Prepare([]));
+        Assert.Contains(lodPassMode, error.Message);
+        var scene = Prepare([lodCrossfade]);
+        var draw = projectorUsesLodCrossfade
+            ? Assert.IsType<ShaderPreviewDraw>(Assert.Single(scene.Operations))
+            : Assert.IsType<ShaderPreviewDraw>(scene.HdrpDecalEmissiveDraw);
+        Assert.Contains(lodCrossfade, draw.Pass.Keywords);
+    }
+
     // -------------------------------------------------------------------------
-    // 5. DepthOnly + WRITE_DECAL_BUFFER (including LOD_FADE_CROSSFADE fallback)
+    // 5. DepthOnly + WRITE_DECAL_BUFFER
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void HdrpDepthPrepass_PreparesWriteDecalBufferAlongsideFastDepthDrawAndHandlesLodFadeCrossfade()
+    public void HdrpDepthPrepass_PreparesWriteDecalBufferWithMaterialLodCrossfadeAndRejectsMissingVariant()
     {
         var gbufferPass = new SyntheticPassDef("GBuffer", "GBuffer", [([], MinimalStage)], [(["DECALS_4RT"], MinimalStage)]);
         var lodFadeCb = new ShaderPreviewBuffer("UnityPerDraw", Slot: 1, Size: 16, [new("unity_LODFade", 0, 1, 4, false, 1, 0)]);
         var wdbPs = new ShaderPreviewStage([0x44, 0x58, 0x42, 0x43], [lodFadeCb], []);
 
-        // DepthOnly compiles non-WDB without LOD_FADE_CROSSFADE, while WDB requires LOD_FADE_CROSSFADE.
+        // The fast depth pass exists with and without crossfade. Writing the decal buffer requires crossfade in this shader.
         var depthOnly = new SyntheticPassDef(
             "DepthOnly",
             "DepthOnly",
             [
                 ([], MinimalStage),
+                (["LOD_FADE_CROSSFADE"], MinimalStage),
                 (["LOD_FADE_CROSSFADE", "WRITE_DECAL_BUFFER"], MinimalStage)
             ],
             [
                 ([], MinimalStage),
                 (["_MASKMAP"], MinimalStage),
+                (["LOD_FADE_CROSSFADE"], MinimalStage),
                 (["LOD_FADE_CROSSFADE", "WRITE_DECAL_BUFFER"], wdbPs)
             ]);
 
@@ -552,8 +587,12 @@ public sealed class HdrpShadowAndDecalPrepTests
         };
         var options = Scene3DShaderPrepareOptions.ForEnvironment(null, env);
         var reader = new SyntheticShaderPreviewReader("Synthetic/HdrpOpaqueWdb", [CreateHdrpSubShader(gbufferPass, depthOnly)]);
-        var mat = CreateMaterial(keywords: ["_MASKMAP"]);
+        var error = Assert.Throws<NotSupportedException>(() => ShaderPreviewService.PrepareFromReader(
+            reader, CreateMaterial(keywords: ["_MASKMAP"]), sceneOptions: options, isPassCompatible: static _ => true));
+        Assert.Contains("DepthOnly", error.Message);
+        Assert.Contains("WRITE_DECAL_BUFFER", error.Message);
 
+        var mat = CreateMaterial(keywords: ["_MASKMAP", "LOD_FADE_CROSSFADE"]);
         var scene = ShaderPreviewService.PrepareFromReader(reader, mat, sceneOptions: options, isPassCompatible: static _ => true);
 
         Assert.NotNull(scene.HdrpDepthDraw);

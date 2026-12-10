@@ -639,6 +639,7 @@ public partial class MainWindow : Window
         ApplyManualCoverageToUi(readableCount, encryptedCount, barriers);
         StatusStripUpdate($"{statusPrefix}...");
         assetsManager.Clear();
+        assetsManager.ProjectRoot = appSettings.ProjectRoot;
         assetsManager.LazyLoading = false;
         assetsManager.DecompressionCache = null;
         ApplyUnityVersionOption();

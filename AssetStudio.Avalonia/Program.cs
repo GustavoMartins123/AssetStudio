@@ -53,18 +53,30 @@ class Program
         };
     }
 
-    private static readonly CrashLogWriter CrashLog = new(new[]
+    private static readonly Lazy<CrashLogWriter> CrashLog = new(static () =>
     {
-        Path.Combine(AppContext.BaseDirectory, "crash.log"),
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AssetStudio",
-            "crash.log")
+        var directory = Environment.GetFolderPath(
+            Environment.SpecialFolder.LocalApplicationData,
+            Environment.SpecialFolderOption.DoNotVerify);
+        if (!Path.IsPathFullyQualified(directory))
+        {
+            throw new IOException("The local application data directory is unavailable.");
+        }
+
+        return new CrashLogWriter(new[] { Path.Combine(directory, "AssetStudio", "crash.log") });
     });
 
     internal static string? WriteCrashLog(string title, Exception? exception)
     {
-        return CrashLog.Write(title, exception);
+        try
+        {
+            return CrashLog.Value.Write(title, exception);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Could not write the AssetStudio crash log: {ex.Message}");
+            return null;
+        }
     }
 
     // Avalonia configuration, don't remove; also used by visual designer.

@@ -183,6 +183,18 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void ViewModel_SummaryReportsFailureAfterAPreviousCrashLogWrite()
+        {
+            var vm = CreateViewModel();
+            vm.AddError(CreateEntry("System.Exception: first"), @"C:\Logs\crash.log");
+            vm.AddError(CreateEntry("System.Exception: second"), logPath: null);
+
+            Assert.False(vm.HasLogPath);
+            Assert.False(vm.OpenLogCommand.CanExecute(null));
+            Assert.Contains("could not be written", vm.Summary, StringComparison.Ordinal);
+        }
+
+        [Fact]
         public void ViewModel_GroupsRepeatedErrorsAndListsOnlyTheFirstTwenty()
         {
             var vm = CreateViewModel();

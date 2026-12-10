@@ -107,7 +107,7 @@ namespace AssetStudio
         }
 
         internal SerializedFile(FileReader reader, AssetsManager assetsManager, bool requireKnownFormat,
-            Dictionary<long, long>? objectOffsetFields = null)
+            Dictionary<long, long>? objectOffsetFields = null, AssetReaderLimits? limits = null)
         {
             this.assetsManager = assetsManager;
             this.reader = reader;
@@ -167,6 +167,11 @@ namespace AssetStudio
                 48L + header.m_MetadataSize > header.m_DataOffset)
                 throw new InvalidDataException($"Unity format 28 metadata overlaps the object data in {fileName}.");
 
+            // Old files end with metadata. From format 9 onward its size excludes the header and data alignment.
+            long metadataEnd = header.m_Version < SerializedFileFormatVersion.Unknown_9
+                ? header.m_FileSize
+                : Math.Min(reader.Position + header.m_MetadataSize, header.m_DataOffset);
+
             // ReadMetadata
             if (m_FileEndianess == 0)
             {
@@ -214,7 +219,7 @@ namespace AssetStudio
 
             // Read Objects
             int objectCount = reader.ReadInt32();
-            ValidateCount(objectCount, 16, "object");
+            ValidateObjectTable(objectCount, metadataEnd, limits?.MaxObjectCount ?? assetsManager?.ReaderLimits.MaxObjectCount ?? AssetReaderLimits.DefaultMaxObjectCount);
             m_Objects = new List<ObjectInfo>(objectCount);
             Objects = new List<Object>(objectCount);
             ObjectsDic = new Dictionary<long, Object>(objectCount);
@@ -362,6 +367,34 @@ namespace AssetStudio
                 version = parsedVersion;
                 EngineVariant = TuanjieDetector.DetectVariant(stringVersion);
             }
+        }
+
+        private void ValidateObjectTable(int count, long metadataEnd, int maxObjects)
+        {
+            if (count > maxObjects)
+                throw AssetLimitViolation.Create(AssetDiagnosticCode.LimitExceeded, AssetOperationStage.Read,
+                    $"SerializedFile '{fileName}' contains {count} objects, exceeding configured MaxObjectCount ({maxObjects}).");
+
+            var version = header.m_Version;
+            int pathIdBytes = bigIDEnabled != 0 || version >= SerializedFileFormatVersion.Unknown_14 ? 8 : 4;
+            int offsetBytes = version >= SerializedFileFormatVersion.LargeFilesSupport ? 8 : 4;
+            int entryBytes = pathIdBytes + offsetBytes + 8; // byteSize and typeID
+            if (version < SerializedFileFormatVersion.RefactoredClassId) entryBytes += 2;
+            if (version < SerializedFileFormatVersion.RefactorTypeData) entryBytes += 2;
+            if (version is SerializedFileFormatVersion.SupportsStrippedObject or SerializedFileFormatVersion.RefactoredClassId) entryBytes++;
+
+            long position = reader.Position;
+            long required = (long)count * entryBytes;
+            if (count > 0 && version >= SerializedFileFormatVersion.Unknown_14)
+            {
+                // The path ID at the start of each entry is aligned to four bytes.
+                required += (4 - position % 4) % 4;
+                required += (long)(count - 1) * ((4 - entryBytes % 4) % 4);
+            }
+
+            long remaining = Math.Min(reader.BaseStream.Length, metadataEnd) - position;
+            if (count < 0 || required > remaining)
+                throw new InvalidDataException($"Invalid object count {count} in {fileName}: only {remaining} bytes remain for the object table.");
         }
 
         private void ValidateCount(int count, int minBytesPerItem, string name)

@@ -132,6 +132,81 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void BundleFile_PublicConstructorAndBlockOffsetOverloadsKeepTheirOriginalSignatures()
+        {
+            var constructor = typeof(BundleFile).GetConstructor([
+                typeof(FileReader), typeof(DecompressedBundleCache), typeof(bool), typeof(long?),
+                typeof(bool), typeof(bool), typeof(AssetReaderLimits), typeof(MemoryBudgetTracker)]);
+            Assert.NotNull(constructor);
+            var blockOffsets = typeof(BundleFile).GetMethod(nameof(BundleFile.TryBuildBlockOffsets), [
+                typeof(BundleFile.StorageBlock[]), typeof(long[]).MakeByRefType(), typeof(long[]).MakeByRefType(),
+                typeof(long).MakeByRefType(), typeof(long).MakeByRefType()]);
+            Assert.NotNull(blockOffsets);
+
+            const uint size = 0x80000000;
+            BundleFile.StorageBlock[] blocks = [new() { compressedSize = size, uncompressedSize = size }];
+            Assert.False(BundleFile.TryBuildBlockOffsets(blocks, out _, out _, out _, out _));
+            Assert.True(BundleFile.TryBuildBlockOffsets(blocks, out _, out _, out long compressed,
+                out long uncompressed, allowUncompressedBlocksOver2GiB: true));
+            Assert.Equal((long)size, compressed);
+            Assert.Equal((long)size, uncompressed);
+        }
+
+        [Fact]
+        public void BundleFile_FindFollowingSegments_ReachesPast4097Bundles()
+        {
+            const int bundleCount = 4098;
+            byte[] payload = [1, 2, 3];
+            byte[] bundleBytes = BuildUnityFsV6Bundle([new("resource.bin", payload)],
+                CompressionType.None, CompressionType.None, blocksInfoAtEnd: false, splitBlockSize: 16);
+            using var combined = new MemoryStream(bundleCount * bundleBytes.Length);
+            for (int i = 0; i < bundleCount; i++)
+            {
+                combined.Write(bundleBytes);
+            }
+
+            using var reader = new FileReader("many-bundles.bundle", combined);
+            using var first = new BundleFile(reader);
+            long previousPosition = reader.Position;
+            var following = BundleFile.FindFollowingSegments(reader.BaseStream, first);
+            Assert.Equal(bundleCount - 1, following.Count);
+            Assert.Equal(previousPosition, reader.Position);
+
+            var last = following[^1];
+            Assert.Equal(new BundleFile.BundleSegment(bundleCount - 1, (bundleCount - 1L) * bundleBytes.Length, bundleBytes.Length), last);
+            using var lastReader = BundleFile.OpenSegmentReader(reader, last);
+            using var bundle = new BundleFile(lastReader);
+            AssertStreamFile(Assert.Single(bundle.fileList), "resource.bin", "resource.bin", payload);
+        }
+
+        [Fact]
+        public void BundleFile_FindFollowingSegments_UsesEachBundlesTailAndRejectsATruncatedSegment()
+        {
+            byte[] firstPayload = [1, 2, 3];
+            byte[] secondPayload = [4, 5, 6, 7];
+            byte[] firstBytes = BuildUnityFsV6Bundle([new("first.bin", firstPayload)],
+                CompressionType.None, CompressionType.None, blocksInfoAtEnd: true, splitBlockSize: 16);
+            byte[] secondBytes = BuildUnityFsV6Bundle([new("second.bin", secondPayload)],
+                CompressionType.None, CompressionType.None, blocksInfoAtEnd: true, splitBlockSize: 16);
+            // Place the signature across the scanner's first 256-byte read.
+            byte[] padding = new byte[253];
+            using var combined = new MemoryStream();
+            combined.Write(firstBytes);
+            combined.Write(padding);
+            combined.Write(secondBytes);
+            combined.Write(firstBytes.AsSpan(0, firstBytes.Length - 1));
+            using var reader = new FileReader("bundles-with-tables-at-end.bundle", combined);
+            using var first = new BundleFile(reader);
+            AssertStreamFile(Assert.Single(first.fileList), "first.bin", "first.bin", firstPayload);
+
+            var following = Assert.Single(BundleFile.FindFollowingSegments(reader.BaseStream, first));
+            Assert.Equal(firstBytes.Length + (long)padding.Length, following.Offset);
+            using var secondReader = BundleFile.OpenSegmentReader(reader, following);
+            using var second = new BundleFile(secondReader);
+            AssertStreamFile(Assert.Single(second.fileList), "second.bin", "second.bin", secondPayload);
+        }
+
+        [Fact]
         public void BundleFile_TruncatedCompressedBlock_ThrowsEndOfStreamInsteadOfReturningDirtyPoolMemory_RegressionSEC06()
         {
             // Pre-pollute BigArrayPool with recognizable sentinel bytes to ensure truncated reads fail

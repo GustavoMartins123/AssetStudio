@@ -1324,6 +1324,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Stack<int> _freeMeshSlots = new();
         private int _meshSlotHighWater;
         private int _meshCount;
+        private ulong _shadowResourceRevision;
 
         private readonly BitsetReadOnlySet[] _renderedSetRing = [new(), new(), new(), new()];
         private int _renderedSetRingCursor;
@@ -1477,7 +1478,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuBufferHandle Indices,
             int Count,
             NumericsVector3 LocalMin,
-            NumericsVector3 LocalMax);
+            NumericsVector3 LocalMax)
+        {
+            public ulong ShadowRevision { get; init; }
+        }
 
         private readonly record struct SceneGpuPass(
             GpuGraphicsPipelineHandle Pipeline,
@@ -2741,6 +2745,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             public ShaderPreviewScene Scene { get; }
             public int DenseSlot { get; set; }
+            public ulong ShadowRevision { get; set; }
             public int PrimaryPipelineSortId { get; }
             public ShaderPreviewCull PrimaryCull { get; }
             public bool PrimaryTwoSided { get; }
@@ -2910,6 +2915,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void SetMaterialEntry(int key, SceneMaterial material)
         {
+            material.ShadowRevision = ++_shadowResourceRevision;
             if (TryGetMaterialSlot(key, out int existingSlot))
             {
                 material.DenseSlot = existingSlot;
@@ -3004,9 +3010,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void SetMeshEntry(int key, in SceneMesh mesh)
         {
+            var entry = mesh with { ShadowRevision = ++_shadowResourceRevision };
             if (TryGetMeshSlot(key, out int existingSlot))
             {
-                _denseMeshes[existingSlot] = mesh;
+                _denseMeshes[existingSlot] = entry;
                 _denseMeshOccupied[existingSlot] = true;
                 return;
             }
@@ -3018,7 +3025,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Array.Resize(ref _denseMeshes, newLen);
                 Array.Resize(ref _denseMeshOccupied, newLen);
             }
-            _denseMeshes[slot] = mesh;
+            _denseMeshes[slot] = entry;
             _denseMeshOccupied[slot] = true;
             if ((uint)key < DirectTableLimit)
             {
@@ -5110,12 +5117,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             using (_device.EnterContextScope())
             {
-                if (TryGetMesh(key, out var previous))
+                var mesh = CreateSceneMesh(vertices, indices, min, max);
+                bool replacing = TryGetMesh(key, out var previous);
+                SetMeshEntry(key, in mesh);
+                if (replacing)
                 {
                     ReleaseSceneMesh(in previous);
                 }
-
-                SetMeshEntry(key, CreateSceneMesh(vertices, indices, min, max));
             }
         }
 

@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -78,6 +79,7 @@ namespace AssetStudio
 
         public string SpecifyUnityVersion = string.Empty;
         public string? ProjectRoot;
+        private string? inferredFileProjectRoot;
         public List<SerializedFile> assetsFileList = new List<SerializedFile>();
         public ConcurrentBag<Stream> bundleStreams = new ConcurrentBag<Stream>();
         public ProjectIndex ProjectIndex = new ProjectIndex();
@@ -240,7 +242,7 @@ namespace AssetStudio
 
             public void EnsureRoomFor(long bytes, string sourcePath)
             {
-                if (bytes > 0 && Interlocked.Read(ref _extractedBytes) + bytes > _limit)
+                if (bytes > 0 && bytes > _limit - Interlocked.Read(ref _extractedBytes))
                 {
                     throw Exceeded(sourcePath);
                 }
@@ -795,7 +797,7 @@ namespace AssetStudio
             {
                 if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
                 {
-                    ProjectRoot = path;
+                    ProjectRoot = inferredFileProjectRoot = path;
                 }
             }
 
@@ -865,7 +867,7 @@ namespace AssetStudio
             var path = Path.GetDirectoryName(Path.GetFullPath(nonEmptyFiles[0]));
             if (string.IsNullOrEmpty(ProjectRoot))
             {
-                ProjectRoot = path;
+                ProjectRoot = inferredFileProjectRoot = path;
             }
 
             var dirComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -923,7 +925,7 @@ namespace AssetStudio
             {
                 if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
                 {
-                    ProjectRoot = path;
+                    ProjectRoot = inferredFileProjectRoot = path;
                 }
             }
             // In Lazy preview loads for non-split files, skip scanning the entire bundle directory for *.split0
@@ -999,6 +1001,7 @@ namespace AssetStudio
                 if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
                 {
                     ProjectRoot = Path.GetFullPath(path);
+                    inferredFileProjectRoot = null;
                 }
             }
             MergeSplitAssets(path, true);
@@ -1063,6 +1066,7 @@ namespace AssetStudio
                 if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
                 {
                     ProjectRoot = fullFolderPath;
+                    inferredFileProjectRoot = null;
                 }
             }
 
@@ -1571,14 +1575,19 @@ namespace AssetStudio
             var currentSeedFiles = initialFiles;
             int totalAutoLoaded = 0;
             const int maxWaves = 4;
+            Action checkCancellation = () => ThrowIfCanceledOrSuperseded(context);
 
             for (int wave = 0; wave < maxWaves && totalAutoLoaded < maxDeps && !ShouldStopLoading && !IsCanceledOrSuperseded(context); wave++)
             {
                 int remainingBudget = maxDeps - totalAutoLoaded;
                 HashSet<string> loadedFileNames;
+                string? catalogProjectRoot;
                 lock (loadLock)
                 {
                     loadedFileNames = assetsFileList.Select(file => file.fileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    // File opens infer ProjectRoot for version detection. Catalog searches use the configured boundary.
+                    var root = ProjectRoot;
+                    catalogProjectRoot = ReferenceEquals(root, inferredFileProjectRoot) ? null : root;
                 }
                 foreach (var skippedExternal in context.SkippedExternalFiles.Keys)
                 {
@@ -1589,9 +1598,10 @@ namespace AssetStudio
                     context.LoadedAssetsFiles.ToArray(),
                     loadedFileNames,
                     remainingBudget,
-                    ProjectRoot);
+                    catalogProjectRoot,
+                    checkCancellation);
 
-                if (resolvedDeps.Count == 0)
+                if (resolvedDeps.Count == 0 || ShouldStopLoading)
                 {
                     break;
                 }
@@ -1599,6 +1609,7 @@ namespace AssetStudio
                 var enqueuedWave = new List<string>(resolvedDeps.Count);
                 foreach (var depPath in resolvedDeps)
                 {
+                    checkCancellation();
                     if (totalAutoLoaded + enqueuedWave.Count >= maxDeps)
                     {
                         break;
@@ -1680,9 +1691,9 @@ namespace AssetStudio
                 ?? MemoryBudgetPolicy.DefaultMaxDecompressionMemoryBytes;
         }
 
-        private static bool ShouldExtractToTemporaryFile(long size, LoadContext context, long inMemoryLimit)
+        private static bool ShouldExtractToTemporaryFile(long size, LoadContext? context, long inMemoryLimit)
         {
-            return BundleFile.ShouldUseTemporaryStream(size) || context.InMemoryExtractedBytes + size > inMemoryLimit;
+            return BundleFile.ShouldUseTemporaryStream(size) || size > inMemoryLimit - (context?.InMemoryExtractedBytes ?? 0);
         }
 
         private static void EnsureContainerNestingDepth(int containerDepth, string sourcePath, LoadContext context)
@@ -1697,54 +1708,73 @@ namespace AssetStudio
             }
         }
 
+        internal static FileReader DecompressContainerStream(FileReader reader, bool isBrotli, long maxDecompressedBytes)
+        {
+            using var input = reader;
+            return DecompressContainerStream(reader, isBrotli,
+                ContainerExtractionBudget.For(reader), MemoryBudgetPolicy.DefaultMaxDecompressionMemoryBytes,
+                maxDecompressedBytes: maxDecompressedBytes);
+        }
+
         private FileReader DecompressContainerStreamWithLimits(FileReader reader, bool isBrotli, LoadContext context, int nextContainerDepth)
         {
-            using (reader)
+            using var input = reader;
+            EnsureContainerNestingDepth(nextContainerDepth, reader.FullPath, context);
+            ThrowIfCanceledOrSuperseded(context);
+            return DecompressContainerStream(reader, isBrotli, currentExtractionBudget.Value, GetInMemoryExtractionLimit(),
+                context, () => ThrowIfCanceledOrSuperseded(context));
+        }
+
+        private static FileReader DecompressContainerStream(
+            FileReader reader,
+            bool isBrotli,
+            ContainerExtractionBudget? extractionBudget,
+            long inMemoryLimit,
+            LoadContext? context = null,
+            Action? checkCancellation = null,
+            long maxDecompressedBytes = long.MaxValue)
+        {
+            using Stream decompressor = isBrotli
+                ? new BrotliStream(reader.BaseStream, CompressionMode.Decompress, leaveOpen: true)
+                : new GZipStream(reader.BaseStream, CompressionMode.Decompress, leaveOpen: true);
+            var stream = CopyContainerEntryWithLimits(
+                decompressor,
+                reader.FullPath,
+                isBrotli ? "brotli" : "gzip",
+                reader.BaseStream.CanSeek ? reader.BaseStream.Length : 4096L,
+                extractionBudget,
+                inMemoryLimit,
+                context,
+                checkCancellation,
+                maxDecompressedBytes: maxDecompressedBytes);
+            try
             {
-                EnsureContainerNestingDepth(nextContainerDepth, reader.FullPath, context);
-                ThrowIfCanceledOrSuperseded(context);
-                Stream decompressor = isBrotli
-                    ? new BrotliStream(reader.BaseStream, CompressionMode.Decompress)
-                    : new GZipStream(reader.BaseStream, CompressionMode.Decompress);
-                using (decompressor)
-                {
-                    var stream = CopyContainerEntryWithLimits(
-                        decompressor,
-                        reader.FullPath,
-                        isBrotli ? "brotli" : "gzip",
-                        reader.BaseStream.CanSeek ? reader.BaseStream.Length : 4096L,
-                        context,
-                        countTowardNestedVolume: true);
-                    try
-                    {
-                        return new FileReader(reader.FullPath, stream);
-                    }
-                    catch
-                    {
-                        stream.Dispose();
-                        throw;
-                    }
-                }
+                return new FileReader(reader.FullPath, stream);
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
             }
         }
 
-        private Stream CopyContainerEntryWithLimits(
+        private static Stream CopyContainerEntryWithLimits(
             Stream source,
             string sourcePath,
             string kind,
             long sizeHintBytes,
-            LoadContext context,
-            bool countTowardNestedVolume,
-            long declaredLength = 0)
+            ContainerExtractionBudget? extractionBudget,
+            long inMemoryLimit,
+            LoadContext? context,
+            Action? checkCancellation,
+            long declaredLength = 0,
+            long maxDecompressedBytes = long.MaxValue)
         {
-            var extractionBudget = currentExtractionBudget.Value;
             extractionBudget?.EnsureRoomFor(declaredLength, sourcePath);
-            long inMemoryLimit = GetInMemoryExtractionLimit();
-
-            long remainingNestedBudget = countTowardNestedVolume
-                ? context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes
-                : long.MaxValue;
-            if (countTowardNestedVolume && remainingNestedBudget <= 0)
+            long remainingNestedBudget = context == null
+                ? long.MaxValue
+                : context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes;
+            if (context != null && remainingNestedBudget <= 0)
             {
                 throw AssetLimitViolation.Create(
                     AssetDiagnosticCode.NestedVolumeExceeded,
@@ -1754,10 +1784,7 @@ namespace AssetStudio
             }
 
             long cappedHint = Math.Min(Math.Max(sizeHintBytes, 4096L), 16L * 1024 * 1024);
-            if (countTowardNestedVolume)
-            {
-                cappedHint = Math.Min(cappedHint, Math.Max(4096L, remainingNestedBudget));
-            }
+            cappedHint = Math.Min(cappedHint, Math.Max(4096L, Math.Min(remainingNestedBudget, maxDecompressedBytes)));
 
             Stream output = declaredLength > 0 && ShouldExtractToTemporaryFile(declaredLength, context, inMemoryLimit)
                 ? BundleFile.CreateTemporaryStream(sourcePath, kind, declaredLength)
@@ -1769,13 +1796,18 @@ namespace AssetStudio
                 int bytesRead;
                 while ((bytesRead = source.Read(buffer, 0, buffer.Length)) > 0)
                 {
-                    ThrowIfCanceledOrSuperseded(context);
-                    totalWritten += bytesRead;
+                    checkCancellation?.Invoke();
                     extractionBudget?.Add(bytesRead, sourcePath);
-                    if (countTowardNestedVolume)
+                    context?.AddNestedExtractedBytesOrThrow(bytesRead, sourcePath, AssetOperationStage.Decompression);
+                    if (bytesRead > maxDecompressedBytes - totalWritten)
                     {
-                        context.AddNestedExtractedBytesOrThrow(bytesRead, sourcePath, AssetOperationStage.Decompression);
+                        throw AssetLimitViolation.Create(
+                            AssetDiagnosticCode.NestedVolumeExceeded,
+                            AssetOperationStage.Decompression,
+                            $"Decompressed {kind} stream '{Path.GetFileName(sourcePath)}' exceeds its configured limit of {maxDecompressedBytes} bytes.",
+                            sourcePath);
                     }
+                    totalWritten += bytesRead;
 
                     if (output is MemoryStream && ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
                     {
@@ -1800,7 +1832,7 @@ namespace AssetStudio
                 output.Position = 0;
                 if (output is MemoryStream)
                 {
-                    context.AddInMemoryExtractedBytes(totalWritten);
+                    context?.AddInMemoryExtractedBytes(totalWritten);
                 }
 
                 return output;
@@ -1933,16 +1965,8 @@ namespace AssetStudio
                 try
                 {
                     ThrowIfCanceledOrSuperseded(context);
-                    var assetsFile = new SerializedFile(reader, this, context.StrictInput);
+                    var assetsFile = new SerializedFile(reader, this, context.StrictInput, limits: context.Limits);
                     parsedVersion = assetsFile.unityVersion;
-                    if (assetsFile.m_Objects.Count > context.Limits.MaxObjectCount)
-                    {
-                        throw AssetLimitViolation.Create(
-                            AssetDiagnosticCode.LimitExceeded,
-                            AssetOperationStage.Read,
-                            $"SerializedFile '{assetsFile.fileName}' contains {assetsFile.m_Objects.Count} objects, exceeding configured MaxObjectCount ({context.Limits.MaxObjectCount}).",
-                            assetsFile.originalPath ?? assetsFile.fullName);
-                    }
                     if (!context.StrictInput)
                         CheckStrippedVersion(assetsFile);
                     parsedVersion = assetsFile.unityVersion;
@@ -2147,7 +2171,7 @@ namespace AssetStudio
                 try
                 {
                     ThrowIfCanceledOrSuperseded(context);
-                    var assetsFile = new SerializedFile(reader, this, context.StrictInput);
+                    var assetsFile = new SerializedFile(reader, this, context.StrictInput, limits: context.Limits);
                     if (!string.IsNullOrEmpty(originalPath))
                     {
                         assetsFile.originalPath = originalPath;
@@ -2158,14 +2182,6 @@ namespace AssetStudio
                         assetsFile.SetVersion(unityVersion);
                     }
                     parsedVersion = string.IsNullOrWhiteSpace(assetsFile.unityVersion) ? unityVersion : assetsFile.unityVersion;
-                    if (assetsFile.m_Objects.Count > context.Limits.MaxObjectCount)
-                    {
-                        throw AssetLimitViolation.Create(
-                            AssetDiagnosticCode.LimitExceeded,
-                            AssetOperationStage.Read,
-                            $"SerializedFile '{assetsFile.fileName}' contains {assetsFile.m_Objects.Count} objects, exceeding configured MaxObjectCount ({context.Limits.MaxObjectCount}).",
-                            originalPath ?? reader.FullPath);
-                    }
                     if (!context.StrictInput)
                         CheckStrippedVersion(assetsFile);
                     parsedVersion = assetsFile.unityVersion;
@@ -2435,7 +2451,7 @@ namespace AssetStudio
         /// </summary>
         private void LoadFollowingBundleSegments(FileReader reader, BundleFile firstBundle, LoadContext context, string physicalPath, int containerDepth)
         {
-            foreach (var segment in BundleFile.FindFollowingSegments(reader.BaseStream, firstBundle))
+            foreach (var segment in BundleFile.FindFollowingSegments(reader.BaseStream, firstBundle, context.CancellationToken))
             {
                 ThrowIfCanceledOrSuperseded(context);
                 Logger.Info($"Found additional bundle {segment.Index} at offset 0x{segment.Offset:X} ({segment.Size} bytes) in {reader.FileName}");
@@ -2545,24 +2561,31 @@ namespace AssetStudio
                 var zipEntryBaseDir = Path.Combine(readerDir, reader.FileName);
                 using (ZipArchive archive = new ZipArchive(reader.BaseStream, ZipArchiveMode.Read))
                 {
-                    List<string> splitFiles = new List<string>();
-                    // register all files before parsing the assets so that the external references can be found
-                    // and find split files
+                    // Android packages keep Unity files under "assets/". Apply the filter to split parts as well.
+                    bool androidUnityPackage = IsAndroidUnityPackage(archive);
+                    bool ShouldLoadEntry(ZipArchiveEntry entry) =>
+                        !string.IsNullOrEmpty(entry.Name) && (!androidUnityPackage || IsInAndroidAssetsFolder(entry.FullName));
+
+                    var splitFiles = new Dictionary<string, List<(int Index, ZipArchiveEntry Entry)>>(StringComparer.Ordinal);
+                    // Register logical filenames before parsing assets so external references can be resolved.
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
-                        if (string.IsNullOrEmpty(entry.Name))
+                        ThrowIfCanceledOrSuperseded(context);
+                        if (!ShouldLoadEntry(entry))
                         {
                             continue;
                         }
-                        if (entry.Name.Contains(".split"))
+                        if (TryParseZipSplitPart(entry.Name, out int suffixStart, out int partIndex))
                         {
-                            string baseName = Path.GetFileNameWithoutExtension(entry.Name);
-                            string basePath = Path.Combine(Path.GetDirectoryName(entry.FullName) ?? string.Empty, baseName);
-                            if (!splitFiles.Contains(basePath))
+                            // Keep the archive's path separators and case when identifying a split file.
+                            string basePath = entry.FullName[..^(entry.Name.Length - suffixStart)];
+                            if (!splitFiles.TryGetValue(basePath, out var parts))
                             {
-                                splitFiles.Add(basePath);
-                                context.ImportFilesHash.TryAdd(baseName, 0);
+                                parts = new List<(int Index, ZipArchiveEntry Entry)>();
+                                splitFiles.Add(basePath, parts);
+                                context.ImportFilesHash.TryAdd(entry.Name[..suffixStart], 0);
                             }
+                            parts.Add((partIndex, entry));
                         }
                         else
                         {
@@ -2570,8 +2593,7 @@ namespace AssetStudio
                         }
                     }
 
-                    // merge split files and load the result
-                    foreach (string basePath in splitFiles)
+                    foreach (var (basePath, parts) in splitFiles)
                     {
                         ThrowIfCanceledOrSuperseded(context);
                         if (currentExtractionBudget.Value?.IsExhausted == true)
@@ -2581,25 +2603,26 @@ namespace AssetStudio
                         Stream? splitStream = null;
                         try
                         {
-                            var safeSplitPath = BuildSafeContainerPath(readerDir, basePath);
+                            string safeSplitPath = BuildSafeContainerPath(zipEntryBaseDir, basePath);
+                            parts.Sort(static (left, right) => left.Index.CompareTo(right.Index));
                             long totalSize = 0;
-                            int i = 0;
-                            while (true)
+                            for (int i = 0; i < parts.Count; i++)
                             {
-                                string path = $"{basePath}.split{i++}";
-                                ZipArchiveEntry? entry = archive.GetEntry(path);
-                                if (entry == null)
-                                    break;
-                                totalSize += entry.Length;
+                                var (index, part) = parts[i];
+                                if (index != i)
+                                {
+                                    throw new InvalidDataException($"ZIP split file '{basePath}' has missing or duplicate parts.");
+                                }
+                                totalSize = checked(totalSize + part.Length);
                             }
 
                             long remainingBudget = context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes;
-                            if (remainingBudget <= 0)
+                            if (remainingBudget <= 0 || totalSize > remainingBudget)
                             {
                                 throw AssetLimitViolation.Create(
                                     AssetDiagnosticCode.NestedVolumeExceeded,
                                     AssetOperationStage.Decompression,
-                                    $"Cumulative extracted volume from nested containers ({context.NestedExtractedBytes} bytes) exceeds configured limit ({context.Limits.MaxNestedContainerExtractedBytes} bytes) while reading '{safeSplitPath}'.",
+                                    $"Extracting '{safeSplitPath}' would exceed the configured nested container limit of {context.Limits.MaxNestedContainerExtractedBytes} bytes.",
                                     safeSplitPath);
                             }
 
@@ -2620,40 +2643,45 @@ namespace AssetStudio
                             var copyBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(81920);
                             try
                             {
-                                i = 0;
-                                while (true)
+                                foreach (var (_, part) in parts)
                                 {
-                                    string path = $"{basePath}.split{i++}";
-                                    ZipArchiveEntry? entry = archive.GetEntry(path);
-                                    if (entry == null)
-                                        break;
-                                    using (Stream entryStream = entry.Open())
+                                    ThrowIfCanceledOrSuperseded(context);
+                                    using Stream entryStream = part.Open();
+                                    long declaredPartLength = part.Length;
+                                    long partBytesWritten = 0;
+                                    int bytesRead;
+                                    while ((bytesRead = entryStream.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
                                     {
-                                        int bytesRead;
-                                        while ((bytesRead = entryStream.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
+                                        ThrowIfCanceledOrSuperseded(context);
+                                        partBytesWritten += bytesRead;
+                                        totalWritten = checked(totalWritten + bytesRead);
+                                        extractionBudget?.Add(bytesRead, safeSplitPath);
+                                        context.AddNestedExtractedBytesOrThrow(bytesRead, safeSplitPath, AssetOperationStage.Decompression);
+                                        if (partBytesWritten > declaredPartLength)
                                         {
-                                            ThrowIfCanceledOrSuperseded(context);
-                                            totalWritten += bytesRead;
-                                            extractionBudget?.Add(bytesRead, safeSplitPath);
-                                            context.AddNestedExtractedBytesOrThrow(bytesRead, safeSplitPath, AssetOperationStage.Decompression);
-                                            if (splitStream is MemoryStream && ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
-                                            {
-                                                var tempStream = BundleFile.CreateTemporaryStream(safeSplitPath, "split", Math.Max(totalSize, totalWritten));
-                                                try
-                                                {
-                                                    splitStream.Position = 0;
-                                                    splitStream.CopyTo(tempStream);
-                                                }
-                                                catch
-                                                {
-                                                    tempStream.Dispose();
-                                                    throw;
-                                                }
-                                                splitStream.Dispose();
-                                                splitStream = tempStream;
-                                            }
-                                            splitStream.Write(copyBuffer, 0, bytesRead);
+                                            throw new InvalidDataException($"ZIP split part '{part.FullName}' exceeds its declared length.");
                                         }
+                                        if (splitStream is MemoryStream && ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
+                                        {
+                                            var tempStream = BundleFile.CreateTemporaryStream(safeSplitPath, "split", Math.Max(totalSize, totalWritten));
+                                            try
+                                            {
+                                                splitStream.Position = 0;
+                                                splitStream.CopyTo(tempStream);
+                                            }
+                                            catch
+                                            {
+                                                tempStream.Dispose();
+                                                throw;
+                                            }
+                                            splitStream.Dispose();
+                                            splitStream = tempStream;
+                                        }
+                                        splitStream.Write(copyBuffer, 0, bytesRead);
+                                    }
+                                    if (partBytesWritten != declaredPartLength)
+                                    {
+                                        throw new EndOfStreamException($"ZIP split part '{part.FullName}' ended before its declared length.");
                                     }
                                 }
                             }
@@ -2669,7 +2697,7 @@ namespace AssetStudio
                             splitStream.Seek(0, SeekOrigin.Begin);
                             FileReader entryReader = new FileReader(safeSplitPath, splitStream);
                             splitStream = null; // ownership transferred to entryReader
-                            LoadFile(entryReader, context, containerDepth);
+                            LoadZipEntry(entryReader, entryReader.FileName, basePath, context, containerDepth);
                         }
                         catch (OperationCanceledException)
                         {
@@ -2682,7 +2710,7 @@ namespace AssetStudio
                             context.ReportLoadError($"Error while reading zip split file {basePath}", limitEx, filePath: limitPath ?? reader.FullPath, defaultStage: limitStage);
                             if (limitCode == AssetDiagnosticCode.NestedVolumeExceeded)
                             {
-                                break;
+                                return;
                             }
                         }
                         catch (Exception e)
@@ -2692,11 +2720,7 @@ namespace AssetStudio
                         }
                     }
 
-                    // Load archive entries. Android packages keep everything Unity reads under an "assets/"
-                    // folder, so classes.dex, lib/*.so, res/ and META-INF/ are skipped instead of being decompressed
-                    // and held as resources. Entries stored without compression (how Android builds keep bundles,
-                    // serialized files and .resS) are read in place as a window over the package, with no copy.
-                    bool androidUnityPackage = IsAndroidUnityPackage(archive);
+                    // Stored entries use a window over the package when available.
                     var storedEntries = CanReadStoredEntriesInPlace(reader.BaseStream) ? ZipStoredEntryIndex.TryCreate(reader.BaseStream) : null;
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
@@ -2705,11 +2729,7 @@ namespace AssetStudio
                         {
                             break;
                         }
-                        if (string.IsNullOrEmpty(entry.Name))
-                        {
-                            continue;
-                        }
-                        if (androidUnityPackage && !IsInAndroidAssetsFolder(entry.FullName))
+                        if (!ShouldLoadEntry(entry) || TryParseZipSplitPart(entry.Name, out _, out _))
                         {
                             continue;
                         }
@@ -2727,21 +2747,16 @@ namespace AssetStudio
                             {
                                 using (Stream entryStream = entry.Open())
                                 {
-                                    streamReader = CopyContainerEntryWithLimits(entryStream, dummyPath, "zipentry", Math.Max(0L, entry.Length), context, countTowardNestedVolume: true, declaredLength: Math.Max(0L, entry.Length));
+                                    long entryLength = Math.Max(0L, entry.Length);
+                                    streamReader = CopyContainerEntryWithLimits(entryStream, dummyPath, "zipentry", entryLength,
+                                        currentExtractionBudget.Value, GetInMemoryExtractionLimit(), context,
+                                        () => ThrowIfCanceledOrSuperseded(context), declaredLength: entryLength);
                                 }
                             }
 
                             FileReader entryReader = new FileReader(dummyPath, streamReader);
                             streamReader = null; // ownership transferred to entryReader
-                            if (entryReader.FileType == FileType.ResourceFile)
-                            {
-                                entryReader.Position = 0;
-                                RegisterResourceFileReader(entryReader, context, entry.Name, entry.FullName, entryReader.FullPath);
-                            }
-                            else
-                            {
-                                LoadFile(entryReader, context, containerDepth);
-                            }
+                            LoadZipEntry(entryReader, entry.Name, entry.FullName, context, containerDepth);
                         }
                         catch (OperationCanceledException)
                         {
@@ -2777,6 +2792,34 @@ namespace AssetStudio
             finally
             {
                 reader.Dispose();
+            }
+        }
+
+        private static bool TryParseZipSplitPart(string entryName, out int suffixStart, out int partIndex)
+        {
+            const string splitSuffix = ".split";
+            suffixStart = entryName.LastIndexOf(splitSuffix, StringComparison.Ordinal);
+            partIndex = 0;
+            if (suffixStart <= 0)
+            {
+                return false;
+            }
+
+            var suffix = entryName.AsSpan(suffixStart + splitSuffix.Length);
+            return !suffix.IsEmpty && (suffix.Length == 1 || suffix[0] != '0')
+                && int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out partIndex);
+        }
+
+        private void LoadZipEntry(FileReader reader, string entryName, string entryPath, LoadContext context, int containerDepth)
+        {
+            if (reader.FileType == FileType.ResourceFile)
+            {
+                reader.Position = 0;
+                RegisterResourceFileReader(reader, context, entryName, entryPath, reader.FullPath);
+            }
+            else
+            {
+                LoadFile(reader, context, containerDepth);
             }
         }
 
@@ -3818,6 +3861,7 @@ namespace AssetStudio
             {
                 LazyLoading = false;
                 ProjectRoot = null;
+                inferredFileProjectRoot = null;
                 LruCache.Clear();
                 ProjectIndex.Clear();
 
@@ -4080,7 +4124,7 @@ namespace AssetStudio
                         {
                             if (string.IsNullOrEmpty(ProjectRoot))
                             {
-                                ProjectRoot = dir;
+                                ProjectRoot = inferredFileProjectRoot = dir;
                             }
                         }
                     }

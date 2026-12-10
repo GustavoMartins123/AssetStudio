@@ -765,26 +765,23 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void BundleFile_UncompressedBlocksInfoSizeExceedingSafetyCap_ThrowsInvalidDataException()
+        public void BundleFile_StoredBlocksInfoWithMismatchedSizes_ThrowsInvalidDataException()
         {
-            uint oversizedUncompressed = (uint)BundleFile.MaxUncompressedBlocksInfoSize + 1u;
-            Assert.True(oversizedUncompressed < (uint)int.MaxValue);
-
             using var headerStream = new MemoryStream();
             WriteNullTerminatedUtf8(headerStream, "UnityFS");
             WriteUInt32BE(headerStream, 6u);
             WriteNullTerminatedUtf8(headerStream, "5.x.x");
             WriteNullTerminatedUtf8(headerStream, "2022.3.10f1");
-            WriteInt64BE(headerStream, 256L);
+            WriteInt64BE(headerStream, headerStream.Position + 20 + 64);
             WriteUInt32BE(headerStream, 32u);
-            WriteUInt32BE(headerStream, oversizedUncompressed);
+            WriteUInt32BE(headerStream, 64u);
             WriteUInt32BE(headerStream, (uint)ArchiveFlags.BlocksAndDirectoryInfoCombined);
             headerStream.Write(new byte[64]);
 
             using var ms = new MemoryStream(headerStream.ToArray());
-            using var reader = new FileReader("oversized_blocks_info.bundle", ms);
+            using var reader = new FileReader("inconsistent_stored_blocks_info.bundle", ms);
             var ex = Assert.Throws<InvalidDataException>(() => new BundleFile(reader));
-            Assert.Contains("safety limit", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Invalid UnityFS blocks info sizes", ex.Message, StringComparison.OrdinalIgnoreCase);
         }
 
         [Fact]

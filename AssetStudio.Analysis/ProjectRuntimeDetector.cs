@@ -212,8 +212,8 @@ public sealed class ProjectRuntimeDetector
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        // 6. Detect Addressables catalogs (bounded scan)
-        var catalogs = DetectAddressablesCatalogs(fullRoot, dataDirectories, cancellationToken);
+        // 6. Detect Addressables catalogs throughout the selected project.
+        var catalogs = DetectAddressablesCatalogs(fullRoot, cancellationToken);
         result.AddressablesCatalogPaths.AddRange(catalogs);
         result.HasAddressables = catalogs.Count > 0;
         foreach (var catalog in catalogs)
@@ -742,11 +742,10 @@ public sealed class ProjectRuntimeDetector
 
     private static List<string> DetectAddressablesCatalogs(
         string fullRoot,
-        IReadOnlyList<string> dataDirectories,
         CancellationToken cancellationToken)
     {
         var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
-        var catalogs = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var catalogs = new ConcurrentDictionary<string, byte>(pathComparer);
         var visitedDirectories = new ConcurrentDictionary<string, byte>(pathComparer);
         var parallelOptions = new ParallelOptions
         {
@@ -817,39 +816,17 @@ public sealed class ProjectRuntimeDetector
             }
         }
 
-        void CollectInDirectory(string rootDir)
+        var pending = new List<string> { fullRoot };
+        while (pending.Count > 0)
         {
-            if (!Directory.Exists(rootDir))
+            pending.Sort(pathComparer);
+            var links = new ConcurrentBag<string>();
+            foreach (var start in pending)
             {
-                return;
+                WalkTree(start, ResolveRealDirectoryPath(start), links);
             }
 
-            var pending = new List<string> { Path.GetFullPath(rootDir) };
-            while (pending.Count > 0)
-            {
-                pending.Sort(pathComparer);
-                var links = new ConcurrentBag<string>();
-                foreach (var start in pending)
-                {
-                    WalkTree(start, ResolveRealDirectoryPath(start), links);
-                }
-
-                pending = links.ToList();
-            }
-        }
-
-        foreach (var dataDir in dataDirectories)
-        {
-            CollectInDirectory(Path.Combine(dataDir, "StreamingAssets", "aa"));
-            CollectInDirectory(Path.Combine(dataDir, "StreamingAssets"));
-        }
-
-        CollectInDirectory(Path.Combine(fullRoot, "StreamingAssets", "aa"));
-        CollectInDirectory(Path.Combine(fullRoot, "aa"));
-
-        if (catalogs.IsEmpty)
-        {
-            CollectInDirectory(fullRoot);
+            pending = links.ToList();
         }
 
         var result = catalogs.Keys.ToList();

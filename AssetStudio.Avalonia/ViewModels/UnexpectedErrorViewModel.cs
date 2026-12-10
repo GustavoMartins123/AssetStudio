@@ -106,7 +106,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 _omittedCount++;
             }
 
-            if (!string.IsNullOrEmpty(logPath) && !string.Equals(_logPath, logPath, StringComparison.Ordinal))
+            if (!string.Equals(_logPath, logPath, StringComparison.Ordinal))
             {
                 _logPath = logPath;
                 OnPropertyChanged(nameof(LogPath));

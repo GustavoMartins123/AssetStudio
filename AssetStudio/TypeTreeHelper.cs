@@ -148,9 +148,6 @@ namespace AssetStudio
                 ? currentReaderLimits.MaxTypeTreeDepth
                 : MaxRecursionDepth;
 
-        private static int GetActiveMaxCollectionElements() =>
-            GetActiveLimits().MaxCollectionElements;
-
         private static int GetActiveMaxEmptyStructElements() =>
             GetActiveLimits().MaxEmptyStructElements;
 
@@ -692,7 +689,7 @@ namespace AssetStudio
                         append = false;
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
-                        ValidateCollectionCount(reader, size, 1, "TypelessData");
+                        ValidateCollectionCount(reader, size, 1, "TypelessData", packed: true);
                         AdvanceObjectBytes(reader, size);
                         i = nextSibling[i] - 1;
                         sb.Append('\t', level).Append(varTypeStr).Append(' ').Append(varNameStr).Append("\r\n");
@@ -1062,8 +1059,8 @@ namespace AssetStudio
                     {
                         CheckObjectBytesAvailable(reader, 4);
                         var size = reader.ReadInt32();
-                        ValidateCollectionCount(reader, size, 1, "TypelessData");
-                        value = reader.ReadBytes(size);
+                        ValidateCollectionCount(reader, size, 1, "TypelessData", packed: true);
+                        value = reader.ReadUInt8Array(size);
                         i = nextSibling[i] - 1;
                         break;
                     }
@@ -1204,7 +1201,16 @@ namespace AssetStudio
                                 throw new InvalidDataException("Invalid Array TypeTree node layout.");
                             }
                             long minElemBytes = size > 0 ? GetMinimumSubtreeByteSize(m_Nodes, nextSibling, elemIndex) : 0;
-                            ValidateCollectionCount(reader, size, minElemBytes, "Array");
+                            bool packed = size > GetActiveLimits().MaxCollectionElements
+                                && (m_Nodes[elemIndex].m_MetaFlag & 0x4000) == 0
+                                && TryGetFixedPrimitiveByteSize(m_Nodes[elemIndex], out _);
+                            ValidateCollectionCount(reader, size, minElemBytes, "Array", packed);
+                            if (packed)
+                            {
+                                ValidateDepth(depth + 1);
+                                value = ReadPackedPrimitiveArray(reader, m_Nodes[elemIndex], size);
+                                break;
+                            }
                             var list = new List<object>(Math.Min(size, MaxInitialCollectionCapacity));
                             for (int j = 0; j < size; j++)
                             {
@@ -1282,13 +1288,14 @@ namespace AssetStudio
             }
         }
 
-        private static void ValidateCollectionCount(ObjectReader reader, int size, long minBytesPerElement, string kind)
+        private static void ValidateCollectionCount(ObjectReader reader, int size, long minBytesPerElement, string kind, bool packed = false)
         {
             if (size < 0 || size > Array.MaxLength)
             {
                 throw new InvalidDataException($"Invalid {kind} count: {size}.");
             }
-            int maxElements = GetActiveMaxCollectionElements();
+            var limits = GetActiveLimits();
+            int maxElements = packed ? limits.MaxPackedCollectionElements : limits.MaxCollectionElements;
             if (size > maxElements)
             {
                 throw AssetLimitViolation.Create(
@@ -1319,6 +1326,27 @@ namespace AssetStudio
                         $"Zero-byte {kind} element count {size} exceeds safety limit ({maxEmpty}).");
                 }
             }
+        }
+
+        private static IList ReadPackedPrimitiveArray(ObjectReader reader, TypeTreeNode element, int count)
+        {
+            return element.m_Type switch
+            {
+                // Keep vector<UInt8> a JSON array of numbers. TypelessData uses byte[].
+                "UInt8" => new System.Collections.ObjectModel.Collection<byte>(reader.ReadUInt8Array(count)),
+                "SInt8" => reader.ReadArray(reader.ReadSByte, count),
+                "bool" => reader.ReadBooleanArray(count),
+                "char" => reader.ReadArray(() => ReadCharValue(reader, element.m_ByteSize), count),
+                "short" or "SInt16" => reader.ReadInt16Array(count),
+                "UInt16" or "unsigned short" => reader.ReadUInt16Array(count),
+                "int" or "SInt32" => reader.ReadInt32Array(count),
+                "UInt32" or "unsigned int" or "Type*" => reader.ReadUInt32Array(count),
+                "long long" or "SInt64" => reader.ReadInt64Array(count),
+                "UInt64" or "unsigned long long" or "FileSize" => reader.ReadUInt64Array(count),
+                "float" => reader.ReadSingleArray(count),
+                "double" => reader.ReadDoubleArray(count),
+                _ => throw new InvalidDataException($"Unsupported packed element type '{element.m_Type}'.")
+            };
         }
 
         private static long GetMinimumSubtreeByteSize(List<TypeTreeNode> nodes, int[] nextSibling, int index)
@@ -1558,7 +1586,7 @@ namespace AssetStudio
                         {
                             CheckObjectBytesAvailable(reader, 4);
                             int size = reader.ReadInt32();
-                            ValidateCollectionCount(reader, size, 1, "TypelessData");
+                            ValidateCollectionCount(reader, size, 1, "TypelessData", packed: true);
                             AdvanceObjectBytes(reader, size);
                             index = nextSibling[index] - 1;
                             break;
@@ -1687,7 +1715,7 @@ namespace AssetStudio
                                     && (nodes[elemIndex].m_MetaFlag & 0x4000) == 0
                                     && TryGetFixedPrimitiveByteSize(nodes[elemIndex], out int elemBytes))
                                 {
-                                    ValidateCollectionCount(reader, size, elemBytes, "Array");
+                                    ValidateCollectionCount(reader, size, elemBytes, "Array", packed: true);
                                     AdvanceObjectBytes(reader, (long)size * elemBytes);
                                 }
                                 else

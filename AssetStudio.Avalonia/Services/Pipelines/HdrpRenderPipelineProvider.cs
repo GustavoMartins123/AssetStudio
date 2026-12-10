@@ -513,20 +513,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         active.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
         active.ExceptWith(HdrpInstancingStripKeywords);
 
-        try
-        {
-            return PreparePass(reader, sub, pass, active, values, compatible, frame);
-        }
-        catch (Exception firstError) when (firstError is NotSupportedException or InvalidDataException)
-        {
-            var declared = reader.GetDeclaredKeywords(pass);
-            if (declared.Contains("LOD_FADE_CROSSFADE") && !active.Contains("LOD_FADE_CROSSFADE"))
-            {
-                active.Add("LOD_FADE_CROSSFADE");
-                return PreparePass(reader, sub, pass, active, values, compatible, frame);
-            }
-            throw;
-        }
+        return PreparePass(reader, sub, pass, active, values, compatible, frame);
     }
 
     internal static LegacyShaderPreviewPass PrepareDecalProjectorEmissivePass(
@@ -536,28 +523,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         IReadOnlySet<string> materialKeywords,
         IReadOnlyDictionary<string, NumericsVector4> values,
         Func<LegacyShaderPreviewPass, bool>? compatible,
-        Scene3DHdrpFrameSettings? frame = null)
-    {
-        var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
-        active.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
-        active.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
-        active.ExceptWith(HdrpInstancingStripKeywords);
-
-        try
-        {
-            return PreparePass(reader, sub, pass, active, values, compatible, frame);
-        }
-        catch (Exception firstError) when (firstError is NotSupportedException or InvalidDataException)
-        {
-            var declared = reader.GetDeclaredKeywords(pass);
-            if (declared.Contains("LOD_FADE_CROSSFADE") && !active.Contains("LOD_FADE_CROSSFADE"))
-            {
-                active.Add("LOD_FADE_CROSSFADE");
-                return PreparePass(reader, sub, pass, active, values, compatible, frame);
-            }
-            throw;
-        }
-    }
+        Scene3DHdrpFrameSettings? frame = null) =>
+        PrepareDecalProjectorPass(reader, sub, pass, materialKeywords, values, compatible, frame);
 
     internal static LegacyShaderPreviewPass? TryPrepareDecalBufferDepthPass(
         ShaderPreviewReader reader,
@@ -570,65 +537,30 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         Scene3DShaderPrepareOptions? sceneOptions = null,
         int renderQueue = 2000)
     {
+        const string decalOnly = "WRITE_DECAL_BUFFER";
+        const string decalAndLayer = "WRITE_DECAL_BUFFER_AND_RENDERING_LAYER";
         var declared = reader.GetDeclaredKeywords(pass);
-        bool hasDecalOnly = declared.Contains("WRITE_DECAL_BUFFER");
-        bool hasDecalAndLayer = declared.Contains("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
+        bool hasDecalOnly = declared.Contains(decalOnly);
+        bool hasDecalAndLayer = declared.Contains(decalAndLayer);
         if (!hasDecalOnly && !hasDecalAndLayer)
         {
             return null;
         }
 
-        var writeKeywords = new List<string>(2);
-        if (frame is { LightLayers: true } && hasDecalAndLayer)
+        string writeKeyword = hasDecalAndLayer && (!hasDecalOnly || frame is { LightLayers: true })
+            ? decalAndLayer
+            : decalOnly;
+        var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
+        active.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
+        active.ExceptWith(HdrpInstancingStripKeywords);
+        active.Add(writeKeyword);
+
+        var prepared = PreparePass(reader, sub, pass, active, values, compatible, frame, sceneOptions, renderQueue);
+        if (!prepared.Keywords.Contains(writeKeyword))
         {
-            writeKeywords.Add("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
-            if (hasDecalOnly) writeKeywords.Add("WRITE_DECAL_BUFFER");
+            throw new NotSupportedException($"HDRP depth pass '{pass.DisplayName}' has no matching D3D11 variant with '{writeKeyword}'.");
         }
-        else
-        {
-            if (hasDecalOnly) writeKeywords.Add("WRITE_DECAL_BUFFER");
-            if (hasDecalAndLayer) writeKeywords.Add("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
-        }
-
-        foreach (string writeKeyword in writeKeywords)
-        {
-            var active = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
-            active.ExceptWith(RenderPipelineKeywordMatcher.SevereIncompatibleKeywords);
-            active.ExceptWith(HdrpInstancingStripKeywords);
-            active.Add(writeKeyword);
-
-            try
-            {
-                var prepared = PreparePass(reader, sub, pass, active, values, compatible, frame, sceneOptions, renderQueue);
-                if (prepared.Keywords.Contains(writeKeyword))
-                {
-                    return prepared;
-                }
-            }
-            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
-            {
-                // Fall through to optional LOD_FADE_CROSSFADE variant retry below.
-            }
-
-            if (declared.Contains("LOD_FADE_CROSSFADE") && !active.Contains("LOD_FADE_CROSSFADE"))
-            {
-                active.Add("LOD_FADE_CROSSFADE");
-                try
-                {
-                    var prepared = PreparePass(reader, sub, pass, active, values, compatible, frame, sceneOptions, renderQueue);
-                    if (prepared.Keywords.Contains(writeKeyword))
-                    {
-                        return prepared;
-                    }
-                }
-                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
-                {
-                    // Try next decal buffer depth keyword if available.
-                }
-            }
-        }
-
-        return null;
+        return prepared;
     }
 
     private static bool TryPrepareWithoutKeywords(ShaderPreviewReader reader, ShaderPreviewSubShader sub, ShaderPreviewPassDefinition pass,

@@ -468,6 +468,42 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void TypeTreeLargePackedFieldsRespectObjectBoundsAndExplicitLimits()
+        {
+            const int count = 4097 * 4097;
+            var payload = new byte[4 + count * sizeof(short)];
+            BinaryPrimitives.WriteInt32LittleEndian(payload, count);
+            BinaryPrimitives.WriteInt16LittleEndian(payload.AsSpan(payload.Length - 2), -419);
+            var file = CreateSyntheticSerializedFileHolder(payload, out var info);
+            using var reader = new ObjectReader(file.reader, file, info);
+            var tree = BuildIntArrayTypeTree();
+            tree.m_Nodes[^1].m_Type = "SInt16";
+
+            var heights = Assert.IsType<short[]>(TypeTreeHelper.ReadType(tree, reader)["m_Items"]);
+            Assert.Equal(count, heights.Length);
+            Assert.Equal(-419, heights[^1]);
+            Assert.Equal(payload.Length, reader.Position - reader.byteStart);
+            int index = 0;
+            reader.Reset();
+            TypeTreeHelper.SkipNode(tree.m_Nodes, TypeTreeHelper.GetNextSiblingTable(tree.m_Nodes), reader, ref index,
+                AssetReaderLimits.Default.With(maxObjectCount: 3));
+            Assert.Equal(payload.Length, reader.Position - reader.byteStart);
+
+            var explicitCount = new AssetReaderLimits(maxCollectionElements: AssetReaderLimits.DefaultMaxCollectionElements);
+            Assert.Throws<InvalidDataException>(() => TypeTreeHelper.ReadType(tree, reader, explicitCount));
+            var blob = new TypeTree { m_Nodes = new() { new("Root", "Base", 0, false), new("TypelessData", "blob", 1, false) } };
+            BinaryPrimitives.WriteInt32LittleEndian(payload, payload.Length - 4);
+            var blobFile = CreateSyntheticSerializedFileHolder(payload, out var blobInfo);
+            using var blobReader = new ObjectReader(blobFile.reader, blobFile, blobInfo);
+            var bytes = Assert.IsType<byte[]>(TypeTreeHelper.ReadType(blob, blobReader)["blob"]);
+            Assert.True(payload.AsSpan(4).SequenceEqual(bytes));
+            Assert.Throws<InvalidDataException>(() => TypeTreeHelper.ReadType(blob, blobReader, explicitCount));
+            blobInfo.byteSize--;
+            using var shorter = new ObjectReader(blobFile.reader, blobFile, blobInfo);
+            Assert.Throws<EndOfStreamException>(() => TypeTreeHelper.ReadType(blob, shorter));
+        }
+
+        [Fact]
         public void ReaderLimits_AssetsManager_EnforcesMaxObjectCount()
         {
             var tempDir = CreateTempDir("max_object_count");
@@ -486,6 +522,8 @@ namespace AssetStudio.Tests
 
                 using (var strict = new AssetsManager { ReaderLimits = new AssetReaderLimits { MaxObjectCount = 2 } })
                 {
+                    using var direct = new FileReader(assetsPath);
+                    Assert.Throws<InvalidDataException>(() => new SerializedFile(direct, strict));
                     var result = strict.LoadFilesWithResult(new[] { assetsPath });
                     Assert.Equal(AssetOperationStatus.Failed, result.Status);
                     Assert.Empty(strict.assetsFileList);

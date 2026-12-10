@@ -239,7 +239,7 @@ namespace AssetStudio
         private readonly long _maxBlockDecompressedBytes = DefaultMaxBlockDecompressedBytes;
         private readonly long _maxBundleTotalDecompressedBytes = DefaultMaxBundleTotalDecompressedBytes;
         private readonly int _maxTypeTreeDepth = DefaultMaxTypeTreeDepth;
-        private readonly int _maxCollectionElements = DefaultMaxCollectionElements;
+        private readonly int? _maxCollectionElements;
         private readonly int _maxEmptyStructElements = DefaultMaxEmptyStructElements;
         private readonly int _maxObjectCount = DefaultMaxObjectCount;
         private readonly int _maxContainerNestingDepth = DefaultMaxContainerNestingDepth;
@@ -270,9 +270,13 @@ namespace AssetStudio
 
         public int MaxCollectionElements
         {
-            get => _maxCollectionElements;
+            get => _maxCollectionElements ?? DefaultMaxCollectionElements;
             init => _maxCollectionElements = ValidatePositive(value, nameof(MaxCollectionElements));
         }
+
+        // A contiguous payload is bounded by the serialized object. An explicitly
+        // configured count still applies to both packed and expanded collections.
+        internal int MaxPackedCollectionElements => _maxCollectionElements ?? Array.MaxLength;
 
         public int MaxEmptyStructElements
         {
@@ -303,10 +307,20 @@ namespace AssetStudio
         }
 
         public AssetReaderLimits(
+            long maxBlockDecompressedBytes, long maxBundleTotalDecompressedBytes,
+            int maxTypeTreeDepth, int maxCollectionElements, int maxEmptyStructElements,
+            int maxObjectCount, int maxContainerNestingDepth, long maxNestedContainerExtractedBytes)
+            : this(maxBlockDecompressedBytes, maxBundleTotalDecompressedBytes, maxTypeTreeDepth,
+                   (int?)maxCollectionElements, maxEmptyStructElements, maxObjectCount,
+                   maxContainerNestingDepth, maxNestedContainerExtractedBytes)
+        {
+        }
+
+        public AssetReaderLimits(
             long maxBlockDecompressedBytes = DefaultMaxBlockDecompressedBytes,
             long maxBundleTotalDecompressedBytes = DefaultMaxBundleTotalDecompressedBytes,
             int maxTypeTreeDepth = DefaultMaxTypeTreeDepth,
-            int maxCollectionElements = DefaultMaxCollectionElements,
+            int? maxCollectionElements = null,
             int maxEmptyStructElements = DefaultMaxEmptyStructElements,
             int maxObjectCount = DefaultMaxObjectCount,
             int maxContainerNestingDepth = DefaultMaxContainerNestingDepth,
@@ -315,7 +329,8 @@ namespace AssetStudio
             MaxBlockDecompressedBytes = maxBlockDecompressedBytes;
             MaxBundleTotalDecompressedBytes = maxBundleTotalDecompressedBytes;
             MaxTypeTreeDepth = maxTypeTreeDepth;
-            MaxCollectionElements = maxCollectionElements;
+            if (maxCollectionElements.HasValue)
+                MaxCollectionElements = maxCollectionElements.Value;
             MaxEmptyStructElements = maxEmptyStructElements;
             MaxObjectCount = maxObjectCount;
             MaxContainerNestingDepth = maxContainerNestingDepth;
@@ -332,17 +347,15 @@ namespace AssetStudio
             int? maxContainerNestingDepth = null,
             long? maxNestedContainerExtractedBytes = null)
         {
-            return new AssetReaderLimits
-            {
-                MaxBlockDecompressedBytes = maxBlockDecompressedBytes ?? MaxBlockDecompressedBytes,
-                MaxBundleTotalDecompressedBytes = maxBundleTotalDecompressedBytes ?? MaxBundleTotalDecompressedBytes,
-                MaxTypeTreeDepth = maxTypeTreeDepth ?? MaxTypeTreeDepth,
-                MaxCollectionElements = maxCollectionElements ?? MaxCollectionElements,
-                MaxEmptyStructElements = maxEmptyStructElements ?? MaxEmptyStructElements,
-                MaxObjectCount = maxObjectCount ?? MaxObjectCount,
-                MaxContainerNestingDepth = maxContainerNestingDepth ?? MaxContainerNestingDepth,
-                MaxNestedContainerExtractedBytes = maxNestedContainerExtractedBytes ?? MaxNestedContainerExtractedBytes
-            };
+            return new AssetReaderLimits(
+                maxBlockDecompressedBytes ?? MaxBlockDecompressedBytes,
+                maxBundleTotalDecompressedBytes ?? MaxBundleTotalDecompressedBytes,
+                maxTypeTreeDepth ?? MaxTypeTreeDepth,
+                maxCollectionElements ?? _maxCollectionElements,
+                maxEmptyStructElements ?? MaxEmptyStructElements,
+                maxObjectCount ?? MaxObjectCount,
+                maxContainerNestingDepth ?? MaxContainerNestingDepth,
+                maxNestedContainerExtractedBytes ?? MaxNestedContainerExtractedBytes);
         }
 
         private static long ValidatePositive(long value, string paramName)

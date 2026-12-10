@@ -44,6 +44,7 @@ namespace AssetStudio
         private readonly long cipherRangeEnd;
 
         private readonly Aes? aes;
+        private readonly ICryptoTransform? ctrEncryptor;
         private readonly byte[] scratchIn = new byte[AesBlockSize * 2];
         private readonly byte[] scratchOut = new byte[AesBlockSize];
         private readonly byte[] ctrBlock = new byte[AesBlockSize];
@@ -107,6 +108,11 @@ namespace AssetStudio
                 aes.Key = this.key;
                 aes.Padding = PaddingMode.None;
                 aes.Mode = CipherMode.ECB;
+                if (algorithm == StreamCipherAlgorithm.AesCtr)
+                {
+                    // ECB treats each counter independently, including after a seek.
+                    ctrEncryptor = aes.CreateEncryptor();
+                }
             }
 
             logicalLength = ComputeLogicalLength();
@@ -463,7 +469,7 @@ namespace AssetStudio
 
         private int ReadAesCtrRange(long logicalOffset, Span<byte> destination)
         {
-            if (aes == null)
+            if (ctrEncryptor == null)
             {
                 return 0;
             }
@@ -483,7 +489,7 @@ namespace AssetStudio
                 int offsetInBlock = (int)(cur % AesBlockSize);
 
                 BuildCounterBlock(blockIndex, ctrBlock);
-                aes.EncryptEcb(ctrBlock, scratchOut, PaddingMode.None);
+                ctrEncryptor.TransformBlock(ctrBlock, 0, AesBlockSize, scratchOut, 0);
 
                 int count = Math.Min(AesBlockSize - offsetInBlock, rawRead - processed);
                 for (int i = 0; i < count; i++)
@@ -649,6 +655,7 @@ namespace AssetStudio
         {
             if (disposing)
             {
+                ctrEncryptor?.Dispose();
                 aes?.Dispose();
                 if (!LeaveBaseStreamOpen)
                 {

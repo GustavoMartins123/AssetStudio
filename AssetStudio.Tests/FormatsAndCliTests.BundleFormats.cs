@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using Xunit;
@@ -94,7 +95,7 @@ namespace AssetStudio.Tests
                         "2021.3.16f1",
                         new[] { (PathId: 30L, ClassId: (int)ClassIDType.TextAsset, Data: BuildTextAssetBinary(assetName, text), IncludeTextAssetTypeTree: true) });
                     return zstd
-                        ? BuildUnityFsBundle(cab, serialized, 700, CustomZstdCompressionId, CompressZstd)
+                        ? BuildUnityFsBundle(cab, serialized, 700, CustomZstdCompressionId, CompressZstd, bundleVersion: 7, padDataStart: true)
                         : BuildUnityFsBundle(cab, serialized, 700);
                 }
 
@@ -271,6 +272,76 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Theory]
+        [InlineData("")]
+        [InlineData("StreamingAssets/")]
+        public void AssetsManager_ZipSplitResourcesAreReassembledOnceWithinExtractionLimits(string entryDirectory)
+        {
+            var tempDir = CreateTempDirectory("SplitZipResources");
+            try
+            {
+                const int partLength = 1024 * 1024;
+                var firstPart = new byte[partLength];
+                var secondPart = new byte[partLength];
+                firstPart[0] = 1;
+                firstPart[^1] = 2;
+                secondPart[0] = 3;
+                secondPart[^1] = 4;
+                var serialized = BuildSerializedFileWithObjects(
+                    "2021.3.16f1",
+                    new[] { (PathId: 30L, ClassId: (int)ClassIDType.TextAsset, Data: BuildTextAssetBinary("Ui", "from split zip"), IncludeTextAssetTypeTree: true) });
+
+                var zipPath = Path.Combine(tempDir, "split.zip");
+                using (var archive = new ZipArchive(File.Create(zipPath), ZipArchiveMode.Create))
+                {
+                    void WriteEntry(string name, byte[] payload)
+                    {
+                        using var entryStream = archive.CreateEntry(entryDirectory + name, CompressionLevel.Optimal).Open();
+                        entryStream.Write(payload);
+                    }
+
+                    WriteEntry("audio.resS.split1", secondPart);
+                    WriteEntry("ui.assets", serialized);
+                    WriteEntry("audio.resS.split0", firstPart);
+                }
+
+                // The archive's expansion allowance fits one extraction of each part.
+                long expansionAllowance = new FileInfo(zipPath).Length * 1032;
+                Assert.InRange(expansionAllowance, 2L * partLength + serialized.Length, 4L * partLength - 1);
+
+                using var manager = new AssetsManager();
+                var result = manager.LoadFilesWithResult([zipPath]);
+                Assert.Equal(AssetOperationStatus.Succeeded, result.Status);
+                Assert.DoesNotContain(result.Diagnostics, diagnostic => diagnostic.Code == AssetDiagnosticCode.NestedVolumeExceeded);
+                var textAsset = Assert.Single(manager.assetsFileList.SelectMany(f => f.Objects).OfType<TextAsset>());
+                Assert.Equal("from split zip", Encoding.UTF8.GetString(textAsset.m_Script));
+                var resource = manager.resourceFileReaders[entryDirectory + "audio.resS"];
+                Assert.Equal(2L * partLength, resource.BaseStream.Length);
+                Assert.Equal((byte)1, resource.ReadByte());
+                resource.BaseStream.Position = partLength - 1;
+                Assert.Equal((byte)2, resource.ReadByte());
+                Assert.Equal((byte)3, resource.ReadByte());
+                resource.BaseStream.Position = resource.BaseStream.Length - 1;
+                Assert.Equal((byte)4, resource.ReadByte());
+                Assert.DoesNotContain(manager.resourceFileReaders.Keys,
+                    key => key.EndsWith(".split0", StringComparison.Ordinal) || key.EndsWith(".split1", StringComparison.Ordinal));
+
+                using var limitedManager = new AssetsManager
+                {
+                    ReaderLimits = AssetReaderLimits.Default.With(maxNestedContainerExtractedBytes: 2L * partLength - 1)
+                };
+                var limitedResult = limitedManager.LoadFilesWithResult([zipPath]);
+                Assert.Equal(AssetOperationStatus.Failed, limitedResult.Status);
+                Assert.Single(limitedResult.Diagnostics, diagnostic => diagnostic.Code == AssetDiagnosticCode.NestedVolumeExceeded);
+                Assert.Empty(limitedManager.assetsFileList);
+                Assert.Empty(limitedManager.resourceFileReaders);
+            }
+            finally
+            {
+                TryDeleteTempDirectory(tempDir);
+            }
+        }
+
         [Fact]
         public void ZipStoredEntryIndex_LocatesStoredDataExactly_AndRejectsNonZip()
         {
@@ -327,7 +398,9 @@ namespace AssetStudio.Tests
             int blockCompressionId = 0,
             Func<byte[], byte[]>? compressBlock = null,
             int blocksInfoCompressionId = 0,
-            Func<byte[], byte[]>? compressBlocksInfo = null)
+            Func<byte[], byte[]>? compressBlocksInfo = null,
+            uint bundleVersion = 6,
+            bool padDataStart = false)
         {
             var blocks = new List<(byte[] Data, int UncompressedSize)>();
             for (var offset = 0; offset < nodePayload.Length; offset += blockSize)
@@ -368,11 +441,15 @@ namespace AssetStudio.Tests
 
             var storedBlocksInfo = compressBlocksInfo != null ? compressBlocksInfo(blocksInfo) : blocksInfo;
             var flags = (uint)ArchiveFlags.BlocksAndDirectoryInfoCombined | (uint)(compressBlocksInfo != null ? blocksInfoCompressionId : 0);
+            if (padDataStart)
+            {
+                flags |= (uint)ArchiveFlags.BlockInfoNeedPaddingAtStart;
+            }
 
             using var output = new MemoryStream();
             Span<byte> buf = stackalloc byte[8];
             output.Write(Encoding.ASCII.GetBytes("UnityFS\0"));
-            BinaryPrimitives.WriteUInt32BigEndian(buf, 6u);
+            BinaryPrimitives.WriteUInt32BigEndian(buf, bundleVersion);
             output.Write(buf.Slice(0, 4));
             output.Write(Encoding.ASCII.GetBytes("5.x.x\0"));
             output.Write(Encoding.ASCII.GetBytes("2021.3.16f1\0"));
@@ -384,7 +461,15 @@ namespace AssetStudio.Tests
             output.Write(buf.Slice(0, 4));
             BinaryPrimitives.WriteUInt32BigEndian(buf, flags);
             output.Write(buf.Slice(0, 4));
+            if (bundleVersion >= 7)
+            {
+                output.Write(new byte[(int)((16 - output.Position % 16) % 16)]);
+            }
             output.Write(storedBlocksInfo);
+            if (padDataStart)
+            {
+                output.Write(new byte[(int)((16 - output.Position % 16) % 16)]);
+            }
             foreach (var (data, _) in blocks)
             {
                 output.Write(data);

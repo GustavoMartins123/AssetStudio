@@ -1,10 +1,8 @@
 using System;
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -13,7 +11,8 @@ namespace AssetStudio
 {
     public static class ImportHelper
     {
-        public static long MaxDecompressedSize { get; set; } = 4L * 1024 * 1024 * 1024; // 4 GiB safety cap
+        /// <summary>Additional decompressed size limit for a standalone GZip or Brotli read.</summary>
+        public static long MaxDecompressedSize { get; set; } = AssetReaderLimits.DefaultMaxNestedContainerExtractedBytes;
 
         private static readonly StringComparer PathKeyComparer = OperatingSystem.IsWindows()
             ? StringComparer.OrdinalIgnoreCase
@@ -343,80 +342,11 @@ namespace AssetStudio
             return selectFilesList.Distinct(PathKeyComparer).ToArray();
         }
 
-        public static FileReader DecompressGZip(FileReader reader)
-        {
-            using (reader)
-            {
-                using (var gs = new GZipStream(reader.BaseStream, CompressionMode.Decompress))
-                {
-                    var stream = CopyDecompressedWithLimits(gs, reader.FullPath, "gzip", reader.BaseStream.Length);
-                    return new FileReader(reader.FullPath, stream);
-                }
-            }
-        }
+        public static FileReader DecompressGZip(FileReader reader) =>
+            AssetsManager.DecompressContainerStream(reader, isBrotli: false, maxDecompressedBytes: MaxDecompressedSize);
 
-        public static FileReader DecompressBrotli(FileReader reader)
-        {
-            using (reader)
-            {
-                using (var brotliStream = new BrotliStream(reader.BaseStream, CompressionMode.Decompress))
-                {
-                    var stream = CopyDecompressedWithLimits(brotliStream, reader.FullPath, "brotli", reader.BaseStream.Length);
-                    return new FileReader(reader.FullPath, stream);
-                }
-            }
-        }
-
-        internal static Stream CopyDecompressedWithLimits(Stream source, string sourcePath, string kind, long compressedHintBytes)
-        {
-            var initialCapacity = (int)Math.Min(Math.Max(compressedHintBytes, 4096L), 16L * 1024 * 1024);
-            Stream output = new MemoryStream(initialCapacity);
-            var buffer = ArrayPool<byte>.Shared.Rent(81920);
-            try
-            {
-                long totalWritten = 0;
-                int bytesRead;
-                while ((bytesRead = source.Read(buffer, 0, buffer.Length)) > 0)
-                {
-                    totalWritten += bytesRead;
-                    if (totalWritten > MaxDecompressedSize)
-                    {
-                        throw new InvalidDataException($"Decompressed {kind} stream '{Path.GetFileName(sourcePath)}' exceeds safety limit of {MaxDecompressedSize} bytes.");
-                    }
-
-                    if (output is MemoryStream && BundleFile.ShouldUseTemporaryStream(totalWritten))
-                    {
-                        var tempStream = BundleFile.CreateTemporaryStream(sourcePath, kind);
-                        try
-                        {
-                            output.Position = 0;
-                            output.CopyTo(tempStream);
-                        }
-                        catch
-                        {
-                            tempStream.Dispose();
-                            throw;
-                        }
-                        output.Dispose();
-                        output = tempStream;
-                    }
-
-                    output.Write(buffer, 0, bytesRead);
-                }
-
-                output.Position = 0;
-                return output;
-            }
-            catch
-            {
-                output.Dispose();
-                throw;
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
-        }
+        public static FileReader DecompressBrotli(FileReader reader) =>
+            AssetsManager.DecompressContainerStream(reader, isBrotli: true, maxDecompressedBytes: MaxDecompressedSize);
 
         public static string[] GetFilesSafe(string path, string searchPattern, bool recursive)
         {

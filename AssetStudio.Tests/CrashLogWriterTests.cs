@@ -122,17 +122,70 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void WritesToTheNextLocationWhenTheFirstCannotBeWritten()
+        public void RepeatedErrorStartsWithFullDetailsAfterRotation()
         {
-            var blockedPath = Path.Combine(workDirectory, "blocked");
-            Directory.CreateDirectory(blockedPath);
-            var fallbackPath = Path.Combine(workDirectory, "fallback", "crash.log");
-            var writer = new CrashLogWriter(new[] { blockedPath, fallbackPath }, () => now);
+            var logPath = Path.Combine(workDirectory, "crash.log");
+            var rotatedPath = Path.Combine(workDirectory, "crash.old.log");
+            var writer = CreateWriter(logPath);
+            var exception = Thrown("same failure");
 
-            var written = writer.Write("Dispatcher unhandled exception", Thrown("failure"));
+            writer.Write("Dispatcher unhandled exception", exception);
+            File.Move(logPath, rotatedPath);
+            now = now.AddSeconds(5);
+            writer.Write("Dispatcher unhandled exception", exception);
+            now = now.AddSeconds(5);
+            writer.Write("Dispatcher unhandled exception", exception);
 
-            Assert.Equal(fallbackPath, written);
-            Assert.Contains(FullReportHeader, File.ReadAllText(fallbackPath), StringComparison.Ordinal);
+            Assert.Contains(exception.ToString(), File.ReadAllText(rotatedPath), StringComparison.Ordinal);
+            var currentLog = File.ReadAllText(logPath);
+            Assert.Equal(1, Count(currentLog, FullReportHeader));
+            Assert.Contains(exception.ToString(), currentLog, StringComparison.Ordinal);
+            Assert.Contains("repeated (occurrence 2, full details logged at 2026-12-10 10:00:05)", currentLog, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void RepeatedErrorWritesFullDetailsWhenOriginalTextWasReplaced(bool replaceFile)
+        {
+            var logPath = Path.Combine(workDirectory, "crash.log");
+            var writer = CreateWriter(logPath);
+            var exception = Thrown("same failure");
+            writer.Write("Dispatcher unhandled exception", exception);
+
+            var originalTimestamp = File.GetLastWriteTimeUtc(logPath);
+            var replacement = File.ReadAllText(logPath).Replace("same failure", "some failure", StringComparison.Ordinal);
+            if (replaceFile)
+            {
+                var replacementPath = Path.Combine(workDirectory, "replacement.log");
+                File.WriteAllText(replacementPath, replacement);
+                File.Move(replacementPath, logPath, overwrite: true);
+            }
+            else
+            {
+                File.WriteAllText(logPath, replacement);
+            }
+            File.SetLastWriteTimeUtc(logPath, originalTimestamp);
+
+            writer.Write("Dispatcher unhandled exception", exception);
+
+            Assert.Contains(exception.ToString(), File.ReadAllText(logPath), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void BlockedCrashLogPathReportsFailureAndKeepsTheNextReportInFull()
+        {
+            var logPath = Path.Combine(workDirectory, "crash.log");
+            Directory.CreateDirectory(logPath);
+            var writer = CreateWriter(logPath);
+            var exception = Thrown("failure");
+
+            var writeError = Record.Exception(() => writer.Write("Dispatcher unhandled exception", exception));
+            Assert.True(writeError is IOException or UnauthorizedAccessException, writeError?.ToString());
+            Directory.Delete(logPath);
+
+            Assert.Equal(logPath, writer.Write("Dispatcher unhandled exception", exception));
+            Assert.Contains(exception.ToString(), File.ReadAllText(logPath), StringComparison.Ordinal);
         }
 
         [Fact]

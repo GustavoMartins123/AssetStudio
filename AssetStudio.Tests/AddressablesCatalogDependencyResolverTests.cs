@@ -256,6 +256,138 @@ namespace AssetStudio.Tests
             Assert.False(vm2.AutoLoadCatalogDependencies);
         }
 
+        [Theory]
+        [InlineData(4)]
+        [InlineData(5)]
+        [InlineData(12)]
+        public void SingleFileLoad_ResolvesCatalogAtAnyAncestorWithinTheProject(int ancestorCount)
+        {
+            var tempRoot = CreateTempDirectory("ancestor_catalog");
+            try
+            {
+                var bundleDir = tempRoot;
+                for (int i = 0; i < ancestorCount; i++)
+                {
+                    bundleDir = Path.Combine(bundleDir, $"level-{i}");
+                }
+                Directory.CreateDirectory(bundleDir);
+                const string sourceCab = "CAB-10101010101010101010101010101010";
+                const string dependencyCab = "CAB-20202020202020202020202020202020";
+                var source = Path.Combine(bundleDir, "source.bundle");
+                var dependency = Path.Combine(tempRoot, "materials.bundle");
+                File.WriteAllBytes(source, BuildMinimalUnityFsBundle(sourceCab));
+                File.WriteAllBytes(dependency, BuildMinimalUnityFsBundle(dependencyCab));
+
+                var catalogPath = Path.Combine(tempRoot, "catalog.json");
+                File.WriteAllText(catalogPath, BuildAddressablesV1CatalogJson(
+                    internalIds: new[]
+                    {
+                        Path.GetRelativePath(tempRoot, source).Replace('\\', '/'),
+                        Path.GetFileName(dependency),
+                        "Assets/Source.prefab"
+                    },
+                    prefixes: Array.Empty<string>(),
+                    buckets: new[] { new[] { 0, 1 } },
+                    entries: new (int, int, int, string?)[]
+                    {
+                        (0, 0, -1, sourceCab),
+                        (1, 0, -1, dependencyCab),
+                        (2, 1, 0, null)
+                    }));
+
+                Assert.Contains(catalogPath, AddressablesCatalogDependencyResolver.FindCatalogPathsForFiles(new[] { source }));
+                using (var manager = new AssetsManager { AutoLoadExternalDependencies = false })
+                {
+                    manager.LoadFiles(source);
+                    Assert.Equal(2, manager.assetsFileList.Count);
+                    Assert.Contains(manager.assetsFileList, file => file.fileName == dependencyCab);
+                }
+
+                using (var manager = new AssetsManager { ProjectRoot = bundleDir, AutoLoadExternalDependencies = false })
+                {
+                    manager.LoadFiles(source);
+                    Assert.Equal(sourceCab, Assert.Single(manager.assetsFileList).fileName);
+                }
+            }
+            finally
+            {
+                AddressablesCatalogDependencyResolver.ClearCache();
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Theory]
+        [InlineData(48)]
+        [InlineData(49)]
+        [InlineData(80)]
+        public void SingleFileLoad_ResolvesCabAtTheEndOfACrowdedBundleDirectory(int eligibleFiles)
+        {
+            var bundleDir = CreateTempDirectory("crowded_cab");
+            try
+            {
+                const string sourceCab = "CAB-00001111222233334444555566667777";
+                const string dependencyCab = "CAB-11223344556677889900112233445566";
+                var source = Path.Combine(bundleDir, "source.bundle");
+                File.WriteAllBytes(source, BuildMinimalUnityFsBundle(sourceCab, new[] { $"archive:/{dependencyCab}/{dependencyCab}" }));
+                var filler = BuildMinimalUnityFsBundle("CAB-00112233445566778899aabbccddeeff");
+                for (int i = 1; i < eligibleFiles; i++)
+                {
+                    File.WriteAllBytes(Path.Combine(bundleDir, $"item-{i:D3}.bundle"), filler);
+                }
+
+                var dependency = Directory.EnumerateFiles(bundleDir, "item-*.bundle").Last();
+                File.WriteAllBytes(dependency, BuildMinimalUnityFsBundle(dependencyCab));
+                Assert.Equal(dependency, Assert.Single(AddressablesCatalogDependencyResolver.ResolveFallbackExternalDependencies(
+                    new[] { source }, new HashSet<string> { dependencyCab })));
+
+                using var manager = new AssetsManager { AutoLoadExternalDependencies = false };
+                manager.LoadFiles(source);
+                Assert.Equal(2, manager.assetsFileList.Count);
+                Assert.Contains(manager.assetsFileList, file => file.fileName == dependencyCab);
+            }
+            finally
+            {
+                AddressablesCatalogDependencyResolver.ClearCache();
+                TryDeleteDirectory(bundleDir);
+            }
+        }
+
+        [Fact]
+        public void ExternalResolution_ExpandsCabSearchWithinTheRequestedResultLimit()
+        {
+            var bundleDir = CreateTempDirectory("cab_result_limit");
+            try
+            {
+                const string name = "materials.bundle";
+                const string hashedCab = "CAB-20202020202020202020202020202020";
+                const string cab = "CAB-30303030303030303030303030303030";
+                var source = Path.Combine(bundleDir, "source.bundle");
+                var named = Path.Combine(bundleDir, name);
+                var hashed = Path.Combine(bundleDir, "hash_20202020202020202020202020202020.bundle");
+                var cabMatch = Path.Combine(bundleDir, "textures.bundle");
+                var filler = BuildMinimalUnityFsBundle("CAB-10101010101010101010101010101010");
+                File.WriteAllBytes(source, filler);
+                File.WriteAllBytes(named, filler);
+                File.WriteAllBytes(hashed, filler);
+                File.WriteAllBytes(cabMatch, BuildMinimalUnityFsBundle(cab));
+                var externals = new HashSet<string> { name, hashedCab, cab };
+
+                var limited = AddressablesCatalogDependencyResolver.ResolveFallbackExternalDependencies(
+                    new[] { source }, externals, maxResults: 2);
+                Assert.Equal(new[] { hashed, named }.OrderBy(static path => path), limited.OrderBy(static path => path));
+                var resolved = AddressablesCatalogDependencyResolver.ResolveFallbackExternalDependencies(
+                    new[] { source }, externals, maxResults: 3);
+                Assert.Equal(3, resolved.Count);
+                Assert.Equal(cabMatch, resolved[^1]);
+                Assert.Equal(3, externals.Count);
+            }
+            finally
+            {
+                AddressablesCatalogDependencyResolver.ClearCache();
+                TryDeleteDirectory(bundleDir);
+            }
+        }
+
         [Fact]
         public void FallbackResolution_WithoutCatalog_ResolvesManifestAndCabSiblingBundles()
         {

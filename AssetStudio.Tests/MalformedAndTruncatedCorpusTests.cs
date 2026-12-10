@@ -536,6 +536,33 @@ namespace AssetStudio.Tests
             AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v23_meta.assets", cutV23MidMeta);
         }
 
+        [Theory]
+        [InlineData(15u)]
+        [InlineData(16u)]
+        [InlineData(22u)]
+        public void SerializedFile_ObjectTableMustFitDeclaredMetadataIncludingEntryAlignment(uint version)
+        {
+            byte[] bytes = version == 22
+                ? SyntheticSerializedFile.BuildTextAssets([(1, "First", "a"), (2, "Second", "b")], out _)
+                : BuildFormat15Or16TextAssets(version);
+            using var manager = new AssetsManager();
+            using (var valid = new FileReader("complete.assets", new MemoryStream(bytes)))
+            {
+                var file = new SerializedFile(valid, manager);
+                Assert.Equal(2, file.m_Objects.Count);
+            }
+
+            // Leave all physical bytes intact and declare the metadata to end one byte before the last entry ends.
+            int metadataSizeOffset = version == 22 ? 20 : 0;
+            uint bytesAfterTable = version == 22 ? 13u : 9u;
+            var sizeField = bytes.AsSpan(metadataSizeOffset, sizeof(uint));
+            BinaryPrimitives.WriteUInt32BigEndian(sizeField, BinaryPrimitives.ReadUInt32BigEndian(sizeField) - bytesAfterTable - 1);
+
+            using var invalid = new FileReader("short-metadata.assets", new MemoryStream(bytes));
+            var error = Assert.Throws<InvalidDataException>(() => new SerializedFile(invalid, manager));
+            Assert.Contains("Invalid object count 2", error.Message);
+        }
+
         [Fact]
         public void SerializedFile_InvalidDataOffsetPastEof_IsGuardedAtProbeAndObjectRead()
         {
@@ -1590,6 +1617,54 @@ namespace AssetStudio.Tests
         private static int FindUnityFsHeaderEndOffset(byte[] bundle)
         {
             return FindUnityFsSizeFieldOffset(bundle) + 8 + 4 + 4 + 4;
+        }
+
+        private static byte[] BuildFormat15Or16TextAssets(uint version)
+        {
+            const int headerSize = 20;
+            const int payloadSize = 8; // Empty m_Name and m_Script.
+            using var file = new MemoryStream();
+            using var writer = new BinaryWriter(file, Encoding.UTF8, leaveOpen: true);
+            writer.Write(new byte[headerSize]);
+            writer.Write("5.4.0f1\0"u8);
+            writer.Write((int)BuildTarget.StandaloneWindows64);
+            writer.Write(false); // TypeTrees disabled.
+            writer.Write(1);
+            writer.Write((int)ClassIDType.TextAsset);
+            if (version == 16)
+            {
+                writer.Write(false); // Type is not stripped.
+            }
+            writer.Write(new byte[16]); // Type hash.
+            writer.Write(2);
+            for (int i = 0; i < 2; i++)
+            {
+                AlignStream(writer, file, 4);
+                writer.Write(i + 1L);
+                writer.Write(i * payloadSize);
+                writer.Write(payloadSize);
+                writer.Write(version == 15 ? (int)ClassIDType.TextAsset : 0);
+                if (version == 15)
+                {
+                    writer.Write((ushort)ClassIDType.TextAsset);
+                }
+                writer.Write((short)-1); // Script index.
+                writer.Write(false); // Object is not stripped.
+            }
+            writer.Write(0); // Script types.
+            writer.Write(0); // Externals.
+            writer.Write((byte)0); // User information.
+            uint metadataSize = (uint)(file.Position - headerSize);
+            AlignStream(writer, file, 16);
+            uint dataOffset = (uint)file.Position;
+            writer.Write(new byte[2 * payloadSize]);
+
+            byte[] bytes = file.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(bytes, metadataSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(4), (uint)bytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8), version);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(12), dataOffset);
+            return bytes;
         }
 
         private static byte[] BuildFormat22TwoTextAssetsWithCorruptSecondObjectRange(

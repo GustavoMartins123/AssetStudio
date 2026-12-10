@@ -3,11 +3,13 @@ using K4os.Compression.LZ4;
 using Microsoft.Win32.SafeHandles;
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Globalization;
 using System.Runtime.ExceptionServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AssetStudio
@@ -161,8 +163,21 @@ namespace AssetStudio
             bool serializedFilesOnly,
             bool lazyBlockDecompression,
             AssetReaderLimits? limits,
+            MemoryBudgetTracker? memoryBudget)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, limits, memoryBudget, readLargeBundlesInPlace: false)
+        {
+        }
+
+        public BundleFile(
+            FileReader reader,
+            DecompressedBundleCache? decompressionCache,
+            bool allowParallelDecompression,
+            long? lowMemoryThresholdOverride,
+            bool serializedFilesOnly,
+            bool lazyBlockDecompression,
+            AssetReaderLimits? limits,
             MemoryBudgetTracker? memoryBudget,
-            bool readLargeBundlesInPlace = false)
+            bool readLargeBundlesInPlace)
             : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits, memoryBudget: memoryBudget, readLargeBundlesInPlace: readLargeBundlesInPlace)
         {
         }
@@ -1236,154 +1251,161 @@ namespace AssetStudio
 
         private void ReadBlocksInfoAndDirectory(EndianBinaryReader reader)
         {
+            const int minTableSize = 24; // Hash and two counts.
+            const int minNodeEntrySize = 21; // Offset, length, flags and a path terminator.
+            const int blockEntryMemoryBytes = 64; // StorageBlock object and its array reference.
+            const int nodeEntryMemoryBytes = 96; // Node, reference and fixed string overhead.
+            const int tableOverheadBytes = 512;
+            const int maxSharedPoolBufferBytes = 1024 * 1024;
+
             if (TuanjieDetector.HasUnityCnEncryptionFlags(m_Header.flags))
             {
                 throw new NotSupportedException($"UnityFS bundle uses Tuanjie/UnityCN encryption flags (0x{(uint)m_Header.flags:X}) and requires a matching decryption key or adapter.");
             }
             int entrySize = StorageBlockEntrySize(m_Header.version);
-            byte[] blocksInfoBytes;
+            var compressionType = (CompressionType)(m_Header.flags & ArchiveFlags.CompressionTypeMask);
+            bool lz4 = compressionType is CompressionType.Lz4 or CompressionType.Lz4HC;
+            bool stored = compressionType == CompressionType.None;
+            bool budgeted = stored || lz4;
+            var memoryPolicy = memoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
+            long metadataBudget = memoryPolicy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
             if (m_Header.version >= 7)
             {
                 reader.AlignStream(16);
             }
-            if (m_Header.compressedBlocksInfoSize > int.MaxValue || m_Header.compressedBlocksInfoSize > reader.BaseStream.Length)
+            if (m_Header.compressedBlocksInfoSize > Array.MaxLength || m_Header.compressedBlocksInfoSize > reader.BaseStream.Length)
             {
                 throw new InvalidDataException($"Invalid compressed blocks info size {m_Header.compressedBlocksInfoSize} (file length {reader.BaseStream.Length}).");
             }
-            long maxBlocksInfoSize = Math.Min(MaxUncompressedBlocksInfoSize, readerLimits.MaxBlockDecompressedBytes);
+            long maxBlocksInfoSize = Math.Min(readerLimits.MaxBlockDecompressedBytes,
+                budgeted ? Math.Min(Array.MaxLength, metadataBudget) : MaxUncompressedBlocksInfoSize);
             if (m_Header.uncompressedBlocksInfoSize > maxBlocksInfoSize)
             {
-                throw AssetLimitViolation.Create(
-                    AssetDiagnosticCode.DecompressLimitExceeded,
-                    AssetOperationStage.Decompression,
-                    $"Invalid uncompressed blocks info size {m_Header.uncompressedBlocksInfoSize} (exceeds safety limit of {maxBlocksInfoSize} bytes).",
-                    (reader as FileReader)?.FullPath,
-                    reader.BaseStream.CanSeek ? reader.Position : null);
+                throw MetadataLimit($"Invalid uncompressed blocks info size {m_Header.uncompressedBlocksInfoSize} (exceeds safety limit of {maxBlocksInfoSize} bytes).");
             }
-            var compressedBlocksInfoSize = (int)m_Header.compressedBlocksInfoSize;
-            using var blocksInfoBuffer = RentScratchBuffer(compressedBlocksInfoSize, MemoryBudgetCategory.ReadBufferPool);
-            blocksInfoBytes = blocksInfoBuffer != null ? blocksInfoBuffer.Array : Array.Empty<byte>();
-            if ((m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
+            int compressedSize = (int)m_Header.compressedBlocksInfoSize;
+            int uncompressedSize = (int)m_Header.uncompressedBlocksInfoSize;
+            bool blocksInfoAtEnd = (m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0;
+            long headerEnd = reader.Position;
+            long blocksInfoOffset = headerEnd;
+            if (blocksInfoAtEnd)
             {
-                var position = reader.Position;
-                reader.Position = reader.BaseStream.Length - compressedBlocksInfoSize;
-                if (compressedBlocksInfoSize > 0)
+                // The stream can contain further UnityFS bundles after this one.
+                if (m_Header.size > reader.BaseStream.Length)
                 {
-                    ReadExact(reader, blocksInfoBytes, compressedBlocksInfoSize);
+                    throw new EndOfStreamException($"Bundle size {m_Header.size} exceeds the available stream length.");
                 }
-                reader.Position = position;
+                if (m_Header.size < headerEnd || compressedSize > m_Header.size - headerEnd)
+                {
+                    throw new InvalidDataException("Blocks info at the end of the UnityFS bundle overlaps its header.");
+                }
+                blocksInfoOffset = m_Header.size - compressedSize;
             }
-            else //0x40 BlocksAndDirectoryInfoCombined
+            else if (compressedSize > reader.BaseStream.Length - headerEnd)
             {
-                if (compressedBlocksInfoSize > reader.BaseStream.Length - reader.Position)
-                {
-                    throw new EndOfStreamException($"Compressed blocks info size {compressedBlocksInfoSize} exceeds remaining bundle stream.");
-                }
-                if (compressedBlocksInfoSize > 0)
-                {
-                    ReadExact(reader, blocksInfoBytes, compressedBlocksInfoSize);
-                }
+                throw new EndOfStreamException($"Compressed blocks info size {compressedSize} exceeds remaining bundle stream.");
+            }
+            else if (m_Header.size < headerEnd || compressedSize > m_Header.size - headerEnd)
+            {
+                throw new InvalidDataException("Compressed blocks info extends beyond the declared UnityFS bundle.");
+            }
+            if (uncompressedSize < minTableSize || (stored && compressedSize != uncompressedSize))
+            {
+                throw new InvalidDataException($"Invalid UnityFS blocks info sizes (compressed {compressedSize}, uncompressed {uncompressedSize}).");
             }
 
-            PooledByteBuffer? uncompressedInfoBuffer = null;
-            try
+            long tableBufferBytes = compressedSize + (lz4 ? (long)uncompressedSize : 0);
+            if (lz4)
             {
-                MemoryStream blocksInfoUncompresseddStream;
-                var uncompressedSize = m_Header.uncompressedBlocksInfoSize;
-                var compressionType = (CompressionType)(m_Header.flags & ArchiveFlags.CompressionTypeMask);
-                switch (compressionType)
-                {
-                    case CompressionType.None:
-                        {
-                            blocksInfoUncompresseddStream = new MemoryStream(blocksInfoBytes, 0, compressedBlocksInfoSize, writable: false);
-                            break;
-                        }
-                    case CompressionType.Lzma:
-                        {
-                            int initialCapacity = (int)Math.Min(uncompressedSize, Math.Max((long)compressedBlocksInfoSize * 8L, 64L * 1024L));
-                            blocksInfoUncompresseddStream = new MemoryStream(initialCapacity);
-                            using (var blocksInfoCompressedStream = new MemoryStream(blocksInfoBytes, 0, compressedBlocksInfoSize, writable: false))
-                            {
-                                SevenZipHelper.StreamDecompress(blocksInfoCompressedStream, blocksInfoUncompresseddStream, m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
-                            }
-                            blocksInfoUncompresseddStream.Position = 0;
-                            break;
-                        }
-                    case CompressionType.Lz4:
-                    case CompressionType.Lz4HC:
-                        {
-                            ValidateLz4BlockBounds(m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
-                            uncompressedInfoBuffer = RentScratchBuffer((int)uncompressedSize, MemoryBudgetCategory.Decompression, allowBlocking: false);
-                            var uncompressedBytes = uncompressedInfoBuffer != null ? uncompressedInfoBuffer.Array : Array.Empty<byte>();
-                            var numWrite = uncompressedSize == 0
-                                ? 0
-                                : LZ4Codec.Decode(blocksInfoBytes, 0, compressedBlocksInfoSize, uncompressedBytes, 0, (int)uncompressedSize);
-                            if (numWrite != uncompressedSize)
-                            {
-                                throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
-                            }
-                            blocksInfoUncompresseddStream = new MemoryStream(uncompressedBytes, 0, (int)uncompressedSize, writable: false);
-                            break;
-                        }
-                    default:
-                        {
-                            if (!IsZstdFrame(blocksInfoBytes, compressedBlocksInfoSize))
-                            {
-                                throw new IOException($"Unsupported compression type {compressionType}");
-                            }
-
-                            ValidateZstdFrameContentSize(blocksInfoBytes, compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
-                            var decodedInfo = new MemoryStream((int)Math.Min(uncompressedSize, Math.Max(compressedBlocksInfoSize * 8L, 64L * 1024)));
-                            DecompressZstdInto(blocksInfoBytes, compressedBlocksInfoSize, decodedInfo, uncompressedSize);
-                            decodedInfo.Position = 0;
-                            blocksInfoUncompresseddStream = decodedInfo;
-                            break;
-                        }
-                }
-                using (var blocksInfoReader = new EndianBinaryReader(blocksInfoUncompresseddStream))
-                {
-                    UncompressedDataHash = blocksInfoReader.ReadBytes(16);
-                    var blocksInfoCount = blocksInfoReader.ReadInt32();
-                    if (blocksInfoCount < 0 || (long)blocksInfoCount * entrySize > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
-                    {
-                        throw new InvalidDataException($"Invalid bundle blocks info count {blocksInfoCount}.");
-                    }
-                    m_BlocksInfo = new StorageBlock[blocksInfoCount];
-                    for (int i = 0; i < blocksInfoCount; i++)
-                    {
-                        m_BlocksInfo[i] = new StorageBlock
-                        {
-                            uncompressedSize = blocksInfoReader.ReadUInt32(),
-                            compressedSize = blocksInfoReader.ReadUInt32(),
-                            flags = (StorageBlockFlags)blocksInfoReader.ReadUInt16(),
-                            compressedOffset = m_Header.version == 9 ? blocksInfoReader.ReadInt64() : null
-                        };
-                    }
-
-                    var nodesCount = blocksInfoReader.ReadInt32();
-                    if (nodesCount < 0 || (long)nodesCount * 21 > blocksInfoUncompresseddStream.Length - blocksInfoUncompresseddStream.Position)
-                    {
-                        throw new InvalidDataException($"Invalid bundle directory node count {nodesCount}.");
-                    }
-                    m_DirectoryInfo = new Node[nodesCount];
-                    for (int i = 0; i < nodesCount; i++)
-                    {
-                        m_DirectoryInfo[i] = new Node
-                        {
-                            offset = blocksInfoReader.ReadInt64(),
-                            size = blocksInfoReader.ReadInt64(),
-                            flags = blocksInfoReader.ReadUInt32(),
-                            path = blocksInfoReader.ReadStringToNull(),
-                        };
-                    }
-                    if ((m_Header.version == 9 || editSizeLimit.HasValue) && blocksInfoReader.Position != blocksInfoUncompresseddStream.Length)
-                        throw new NotSupportedException("Unknown trailing UnityFS directory metadata.");
-                }
+                ValidateLz4BlockBounds(m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
+                if (compressedSize > LZ4Codec.MaximumOutputSize(uncompressedSize))
+                    throw new InvalidDataException("Compressed UnityFS blocks info exceeds the LZ4 encoded size limit.");
             }
-            finally
+            if (budgeted && tableBufferBytes > metadataBudget)
+                throw MetadataLimit($"UnityFS blocks info buffers require {tableBufferBytes} bytes, above the memory budget of {metadataBudget} bytes.");
+
+            // Reserve for the buffers and worst-case object expansion in one lease.
+            // Both entry types cost more per input byte than UTF-16 paths.
+            long entryBytes = uncompressedSize - minTableSize;
+            long maxMaterializationBytes = tableOverheadBytes + Math.Max(
+                entryBytes * blockEntryMemoryBytes / entrySize, entryBytes * nodeEntryMemoryBytes / minNodeEntrySize);
+            int pooledBufferBytes = budgeted && tableBufferBytes <= maxSharedPoolBufferBytes
+                ? (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)tableBufferBytes) : 0;
+            bool usePooledBuffer = pooledBufferBytes != 0 && pooledBufferBytes <= memoryPolicy.MaxPooledBufferBytes
+                && pooledBufferBytes + maxMaterializationBytes <= metadataBudget;
+            long reservedBufferBytes = usePooledBuffer ? pooledBufferBytes : tableBufferBytes;
+            using var metadataLease = budgeted ? memoryBudget?.Acquire(
+                Math.Min(metadataBudget, reservedBufferBytes + maxMaterializationBytes), MemoryBudgetCategory.Decompression) : null;
+            // Small tables share one pooled buffer. The lease already accounts for the full bucket.
+            using var compressedBuffer = usePooledBuffer ? PooledByteBuffer.Rent(pooledBufferBytes)
+                : budgeted ? null : RentScratchBuffer(compressedSize, MemoryBudgetCategory.ReadBufferPool);
+            var compressedBytes = compressedBuffer?.Array ?? GC.AllocateUninitializedArray<byte>(compressedSize);
+            reader.Position = blocksInfoOffset;
+            ReadExact(reader, compressedBytes, compressedSize);
+            if (blocksInfoAtEnd)
             {
-                uncompressedInfoBuffer?.Dispose();
+                reader.Position = headerEnd;
             }
+
+            using (var infoStream = DecodeBlocksInfo())
+            using (var infoReader = new EndianBinaryReader(infoStream))
+            {
+                UncompressedDataHash = infoReader.ReadBytes(16);
+                int blockCount = infoReader.ReadInt32();
+                long blocksStart = infoReader.Position;
+                long directoryStart = blocksStart + (long)blockCount * entrySize;
+                if (blockCount < 0 || blockCount > readerLimits.MaxCollectionElements || directoryStart > infoStream.Length - sizeof(int))
+                {
+                    throw new InvalidDataException($"Invalid bundle blocks info count {blockCount}.");
+                }
+
+                infoReader.Position = directoryStart;
+                int nodeCount = infoReader.ReadInt32();
+                long pathBytes = infoStream.Length - infoReader.Position - (long)minNodeEntrySize * nodeCount;
+                if (nodeCount < 0 || nodeCount > readerLimits.MaxCollectionElements || pathBytes < 0)
+                {
+                    throw new InvalidDataException($"Invalid bundle directory node count {nodeCount}.");
+                }
+
+                // Include array references, per-entry objects and the UTF-16 path strings.
+                long tableWorkingBytes = compressedBytes.LongLength
+                    + (stored || usePooledBuffer ? 0 : infoStream.Capacity) + tableOverheadBytes
+                    + (long)blockEntryMemoryBytes * blockCount + (long)nodeEntryMemoryBytes * nodeCount + 2 * pathBytes;
+                long reservedBytes = metadataLease?.ReservedBytes ?? metadataBudget;
+                if (tableWorkingBytes > reservedBytes)
+                {
+                    throw MetadataLimit($"UnityFS directory and blocks info require up to {tableWorkingBytes} bytes, above the memory budget of {reservedBytes} bytes.");
+                }
+
+                infoReader.Position = blocksStart;
+                m_BlocksInfo = new StorageBlock[blockCount];
+                for (int i = 0; i < blockCount; i++)
+                {
+                    m_BlocksInfo[i] = new StorageBlock
+                    {
+                        uncompressedSize = infoReader.ReadUInt32(),
+                        compressedSize = infoReader.ReadUInt32(),
+                        flags = (StorageBlockFlags)infoReader.ReadUInt16(),
+                        compressedOffset = m_Header.version == 9 ? infoReader.ReadInt64() : null
+                    };
+                }
+
+                infoReader.Position = directoryStart + sizeof(int);
+                m_DirectoryInfo = new Node[nodeCount];
+                for (int i = 0; i < nodeCount; i++)
+                {
+                    m_DirectoryInfo[i] = new Node
+                    {
+                        offset = infoReader.ReadInt64(),
+                        size = infoReader.ReadInt64(),
+                        flags = infoReader.ReadUInt32(),
+                        path = infoReader.ReadStringToNull(),
+                    };
+                }
+                if ((m_Header.version == 9 || editSizeLimit.HasValue) && infoReader.Position != infoStream.Length)
+                    throw new NotSupportedException("Unknown trailing UnityFS directory metadata.");
+            }
+
             if ((m_Header.flags & ArchiveFlags.BlockInfoNeedPaddingAtStart) != 0)
             {
                 reader.AlignStream(16);
@@ -1393,13 +1415,64 @@ namespace AssetStudio
                 long dataEnd = m_Header.size;
                 if (dataEnd < reader.Position || dataEnd > reader.BaseStream.Length)
                     throw new InvalidDataException("Invalid UnityFS v9 bundle size.");
-                if ((m_Header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
-                    dataEnd -= m_Header.compressedBlocksInfoSize;
+                if (blocksInfoAtEnd)
+                    dataEnd -= compressedSize;
                 long available = dataEnd - reader.Position;
                 foreach (var block in m_BlocksInfo)
                     if (block.compressedOffset < 0 || block.compressedOffset > available - block.compressedSize)
                         throw new InvalidDataException("UnityFS v9 storage block outside the bundle payload.");
             }
+
+            MemoryStream DecodeBlocksInfo()
+            {
+                if (stored)
+                    return new MemoryStream(compressedBytes, 0, compressedSize, writable: false, publiclyVisible: true);
+                if (lz4)
+                {
+                    var encoded = compressedBytes.AsSpan(0, compressedSize);
+                    if (!Lz4BlockValidator.IsValid(encoded, uncompressedSize))
+                        throw new IOException("Invalid LZ4 block sequence in UnityFS blocks info.");
+                    var decodedBytes = usePooledBuffer ? compressedBytes : GC.AllocateUninitializedArray<byte>(uncompressedSize);
+                    int decodedOffset = usePooledBuffer ? compressedSize : 0;
+                    int written = LZ4Codec.Decode(encoded, decodedBytes.AsSpan(decodedOffset, uncompressedSize));
+                    if (written != uncompressedSize)
+                        throw new IOException($"LZ4 decompression wrote {written} bytes, expected {uncompressedSize}.");
+                    return new MemoryStream(decodedBytes, decodedOffset, uncompressedSize, writable: false, publiclyVisible: true);
+                }
+
+                bool lzma = compressionType == CompressionType.Lzma;
+                if (!lzma)
+                {
+                    if (!IsZstdFrame(compressedBytes, compressedSize))
+                        throw new IOException($"Unsupported compression type {compressionType}");
+                    ValidateZstdFrameContentSize(compressedBytes, compressedSize, m_Header.uncompressedBlocksInfoSize);
+                }
+
+                var decoded = new MemoryStream((int)Math.Min(uncompressedSize, Math.Max(compressedSize * 8L, 64L * 1024)));
+                try
+                {
+                    if (lzma)
+                    {
+                        using var input = new MemoryStream(compressedBytes, 0, compressedSize, writable: false);
+                        SevenZipHelper.StreamDecompress(input, decoded, compressedSize, uncompressedSize);
+                    }
+                    else
+                    {
+                        DecompressZstdInto(compressedBytes, compressedSize, decoded, uncompressedSize);
+                    }
+                    decoded.Position = 0;
+                    return decoded;
+                }
+                catch
+                {
+                    decoded.Dispose();
+                    throw;
+                }
+            }
+
+            InvalidDataException MetadataLimit(string message) => AssetLimitViolation.Create(
+                AssetDiagnosticCode.DecompressLimitExceeded, AssetOperationStage.Decompression, message,
+                (reader as FileReader)?.FullPath, reader.BaseStream.CanSeek ? reader.Position : null);
         }
 
         private void ReadBlocks(EndianBinaryReader reader, Stream blocksStream)
@@ -1888,8 +1961,19 @@ namespace AssetStudio
             out long[] compressedOffsets,
             out long[] uncompressedOffsets,
             out long totalCompressedSize,
+            out long totalUncompressedSize)
+        {
+            return TryBuildBlockOffsets(blocksInfo, out compressedOffsets, out uncompressedOffsets,
+                out totalCompressedSize, out totalUncompressedSize, allowUncompressedBlocksOver2GiB: false);
+        }
+
+        public static bool TryBuildBlockOffsets(
+            StorageBlock[] blocksInfo,
+            out long[] compressedOffsets,
+            out long[] uncompressedOffsets,
+            out long totalCompressedSize,
             out long totalUncompressedSize,
-            bool allowUncompressedBlocksOver2GiB = false)
+            bool allowUncompressedBlocksOver2GiB)
         {
             compressedOffsets = Array.Empty<long>();
             uncompressedOffsets = Array.Empty<long>();
@@ -2662,7 +2746,6 @@ namespace AssetStudio
 
         public readonly record struct BundleSegment(int Index, long Offset, long Size);
 
-        private const int MaxBundleSegmentsPerFile = 4096;
         private const int BundleSegmentSearchWindow = 64 * 1024;
         private static readonly byte[] UnityFsSignatureBytes = "UnityFS\0"u8.ToArray();
 
@@ -2671,9 +2754,13 @@ namespace AssetStudio
         /// (BUNDLE-02). A normal bundle declares its own length in the header, so nothing is read unless bytes
         /// remain after it; only the gap right after each bundle is searched, and only bundle headers are read.
         /// </summary>
-        public static System.Collections.Generic.IReadOnlyList<BundleSegment> FindFollowingSegments(Stream source, BundleFile firstBundle)
+        public static IReadOnlyList<BundleSegment> FindFollowingSegments(Stream source, BundleFile firstBundle) =>
+            FindFollowingSegments(source, firstBundle, CancellationToken.None);
+
+        public static IReadOnlyList<BundleSegment> FindFollowingSegments(Stream source, BundleFile firstBundle, CancellationToken cancellationToken)
         {
-            var segments = new System.Collections.Generic.List<BundleSegment>();
+            var segments = new List<BundleSegment>();
+            cancellationToken.ThrowIfCancellationRequested();
             if (firstBundle.m_Header.signature != "UnityFS" || !source.CanSeek)
             {
                 return segments;
@@ -2684,22 +2771,18 @@ namespace AssetStudio
             long originalPosition = source.Position;
             try
             {
-                for (int index = 1; index <= MaxBundleSegmentsPerFile; index++)
+                while (next > 0 && next <= length - UnityFsSignatureBytes.Length)
                 {
-                    if (next <= 0 || next > length - UnityFsSignatureBytes.Length)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long searchEnd = next + Math.Min(length - next, BundleSegmentSearchWindow);
+                    long start = FindUnityFsSignature(source, next, searchEnd, cancellationToken);
+                    if (start < 0 || !TryReadUnityFsBundleSize(source, start, length, out long size))
                     {
                         break;
                     }
 
-                    long start = FindUnityFsSignature(source, next, Math.Min(length, next + BundleSegmentSearchWindow));
-                    if (start < 0
-                        || !TryReadUnityFsBundleSize(source, start, out long size)
-                        || size > length - start)
-                    {
-                        break;
-                    }
-
-                    segments.Add(new BundleSegment(index, start, size));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    segments.Add(new BundleSegment(segments.Count + 1, start, size));
                     next = start + size;
                 }
             }
@@ -2708,6 +2791,7 @@ namespace AssetStudio
                 source.Position = originalPosition;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             return segments;
         }
 
@@ -2726,75 +2810,103 @@ namespace AssetStudio
             return new FileReader($"{parent.FullPath}#bundle{segment.Index}@0x{segment.Offset:X}", view);
         }
 
-        private static long FindUnityFsSignature(Stream source, long start, long end)
+        private static long FindUnityFsSignature(Stream source, long start, long end, CancellationToken cancellationToken)
         {
-            int windowLength = (int)Math.Max(0L, end - start);
-            if (windowLength < UnityFsSignatureBytes.Length)
+            Span<byte> buffer = stackalloc byte[256];
+            source.Position = start;
+            int overlap = 0;
+            while (source.Position < end)
             {
-                return -1;
-            }
-
-            var buffer = ArrayPool<byte>.Shared.Rent(windowLength);
-            try
-            {
-                source.Position = start;
-                int read = 0;
-                while (read < windowLength)
+                cancellationToken.ThrowIfCancellationRequested();
+                int read = source.Read(buffer.Slice(overlap, (int)Math.Min(buffer.Length - overlap, end - source.Position)));
+                if (read == 0)
                 {
-                    int n = source.Read(buffer, read, windowLength - read);
-                    if (n <= 0)
-                    {
-                        break;
-                    }
-                    read += n;
+                    break;
                 }
 
-                int index = buffer.AsSpan(0, read).IndexOf(UnityFsSignatureBytes);
-                return index >= 0 ? start + index : -1;
+                int buffered = overlap + read;
+                int index = buffer[..buffered].IndexOf(UnityFsSignatureBytes);
+                if (index >= 0)
+                {
+                    return source.Position - buffered + index;
+                }
+                // Preserve bytes that may form the start of a signature across reads.
+                overlap = Math.Min(UnityFsSignatureBytes.Length - 1, buffered);
+                buffer.Slice(buffered - overlap, overlap).CopyTo(buffer);
             }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
+
+            return -1;
         }
 
-        private static bool TryReadUnityFsBundleSize(Stream source, long offset, out long size)
+        private static bool TryReadUnityFsBundleSize(Stream source, long offset, long length, out long size)
         {
             size = 0;
-            Span<byte> header = stackalloc byte[256];
-            source.Position = offset;
-            int read = source.Read(header);
-            if (read < UnityFsSignatureBytes.Length + 4)
+            Span<byte> versionBytes = stackalloc byte[sizeof(uint)];
+            source.Position = offset + UnityFsSignatureBytes.Length;
+            if (source.ReadAtLeast(versionBytes, versionBytes.Length, throwOnEndOfStream: false) != versionBytes.Length)
             {
                 return false;
             }
 
-            var span = header.Slice(0, read);
-            int pos = UnityFsSignatureBytes.Length;
-            uint version = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(span.Slice(pos, 4));
-            pos += 4;
-            if (version < 6 || version > 16)
+            uint version = BinaryPrimitives.ReadUInt32BigEndian(versionBytes);
+            // The reader diagnoses unsupported versions when the segment is opened.
+            // A newer header must not hide the supported segments that follow it.
+            if (version is < 6 or > 16 || !SkipBundleVersionString(source) || !SkipBundleVersionString(source))
             {
                 return false;
             }
 
-            for (int field = 0; field < 2; field++)
+            Span<byte> fields = stackalloc byte[sizeof(long) + 3 * sizeof(uint)];
+            if (source.ReadAtLeast(fields, fields.Length, throwOnEndOfStream: false) != fields.Length)
             {
-                int terminator = span.Slice(pos).IndexOf((byte)0);
-                if (terminator < 0)
+                return false;
+            }
+
+            size = BinaryPrimitives.ReadInt64BigEndian(fields);
+            uint compressedSize = BinaryPrimitives.ReadUInt32BigEndian(fields[8..]);
+            uint uncompressedSize = BinaryPrimitives.ReadUInt32BigEndian(fields[12..]);
+            var flags = (ArchiveFlags)BinaryPrimitives.ReadUInt32BigEndian(fields[16..]);
+            long headerEnd = source.Position - offset;
+            if (version >= 7)
+            {
+                headerEnd = (headerEnd + 15) & ~15L;
+            }
+            if (size < headerEnd || size > length - offset || compressedSize == 0 || uncompressedSize == 0
+                || compressedSize > size - headerEnd)
+            {
+                return false;
+            }
+
+            bool blocksInfoAtEnd = (flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0;
+            long dataStart = blocksInfoAtEnd ? headerEnd : headerEnd + compressedSize;
+            long dataEnd = blocksInfoAtEnd ? size - compressedSize : size;
+            if ((flags & ArchiveFlags.BlockInfoNeedPaddingAtStart) != 0)
+            {
+                dataStart = (dataStart + 15) & ~15L;
+            }
+            return dataStart <= dataEnd;
+        }
+
+        private static bool SkipBundleVersionString(Stream source)
+        {
+            Span<byte> buffer = stackalloc byte[256];
+            int remaining = 32767; // Same maximum as ReadStringToNull.
+            while (remaining > 0)
+            {
+                int read = source.Read(buffer[..Math.Min(remaining, buffer.Length)]);
+                if (read == 0)
                 {
-                    return false;
+                    break;
                 }
-                pos += terminator + 1;
+                int terminator = buffer[..read].IndexOf((byte)0);
+                if (terminator >= 0)
+                {
+                    source.Position -= read - terminator - 1;
+                    return true;
+                }
+                remaining -= read;
             }
-
-            if (pos + 8 > span.Length)
-            {
-                return false;
-            }
-
-            size = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(span.Slice(pos, 8));
-            return size > pos;
+            return false;
         }
 
         private const uint ZstdFrameMagic = 0xFD2FB528;

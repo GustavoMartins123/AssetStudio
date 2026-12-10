@@ -189,8 +189,9 @@ namespace AssetStudio
                 : ExtractStreamFiles(extractPath, bundleFile.fileList, reservedOutputPaths, requireAllEntries, cancellationToken);
 
             // Further bundles stored back to back in the same file go to the same output folder.
-            foreach (var segment in BundleFile.FindFollowingSegments(reader.BaseStream, bundleFile))
+            foreach (var segment in BundleFile.FindFollowingSegments(reader.BaseStream, bundleFile, cancellationToken))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 statusUpdate?.Invoke($"Decompressing {reader.FileName} (bundle {segment.Index + 1}) ...");
                 using var segmentReader = BundleFile.OpenSegmentReader(reader, segment);
                 if (segmentReader.FileType != FileType.BundleFile)

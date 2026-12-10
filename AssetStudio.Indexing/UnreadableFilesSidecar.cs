@@ -16,70 +16,83 @@ namespace AssetStudio.Indexing
     public static class UnreadableFilesSidecar
     {
         private static readonly JsonSerializerOptions SerializerOptions = new() { WriteIndented = false };
+        private static readonly object Sync = new();
 
         public static string GetPath(string dbPath) => dbPath + ".unreadable.json";
 
         public static IReadOnlyList<UnreadableFileRecord> Load(string dbPath)
         {
             var path = GetPath(dbPath);
-            try
+            // Windows can reject replacement while the destination has a reader open.
+            lock (Sync)
             {
-                if (!File.Exists(path))
+                try
+                {
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                    return JsonSerializer.Deserialize<List<UnreadableFileRecord>>(stream, SerializerOptions)
+                        ?? throw new JsonException("Unreadable file history must contain a JSON array.");
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                 {
                     return Array.Empty<UnreadableFileRecord>();
                 }
-
-                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                return JsonSerializer.Deserialize<List<UnreadableFileRecord>>(stream, SerializerOptions)
-                    ?? (IReadOnlyList<UnreadableFileRecord>)Array.Empty<UnreadableFileRecord>();
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
-            {
-                return Array.Empty<UnreadableFileRecord>();
             }
         }
 
         public static void Save(string dbPath, IReadOnlyList<UnreadableFileRecord> records)
         {
-            var path = GetPath(dbPath);
-            if (records == null || records.Count == 0)
+            ArgumentNullException.ThrowIfNull(records);
+            if (records.Count == 0)
             {
                 Delete(dbPath);
                 return;
             }
 
+            var path = GetPath(dbPath);
             var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             try
             {
-                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (stream)
                 {
                     JsonSerializer.Serialize(stream, records, SerializerOptions);
                 }
 
-                File.Move(tempPath, path, overwrite: true);
+                lock (Sync)
+                {
+                    File.Move(tempPath, path, overwrite: true);
+                }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            catch
             {
-                TryDelete(tempPath);
+                TryDeleteTemporaryFile(tempPath);
+                throw;
             }
         }
 
         public static void Delete(string dbPath)
         {
-            TryDelete(GetPath(dbPath));
+            lock (Sync)
+            {
+                try
+                {
+                    File.Delete(GetPath(dbPath));
+                }
+                catch (DirectoryNotFoundException)
+                {
+                }
+            }
         }
 
-        private static void TryDelete(string path)
+        private static void TryDeleteTemporaryFile(string path)
         {
             try
             {
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
-                }
+                File.Delete(path);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                // Keep the original persistence exception.
             }
         }
     }
