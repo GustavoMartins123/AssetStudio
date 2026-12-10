@@ -460,7 +460,8 @@ namespace AssetStudio.Avalonia.ViewModels
             ShowMonoBehaviourJsonCommand = new RelayCommand(() => PreviewSession.SetMonoBehaviourViewMode(jsonMode: true));
             ExpandAllMonoBehaviourCommand = new RelayCommand(() => PreviewSession.ExpandAllMonoBehaviourNodes());
             CollapseAllMonoBehaviourCommand = new RelayCommand(() => PreviewSession.CollapseAllMonoBehaviourNodes());
-            CopyMonoBehaviourJsonCommand = new AsyncRelayCommand(ExecuteCopyMonoBehaviourJsonAsync, onException: HandleCommandException);
+            CopyMonoBehaviourJsonCommand = new AsyncRelayCommand(ExecuteCopyMonoBehaviourJsonAsync,
+                () => !string.IsNullOrEmpty(PreviewSession.MonoBehaviourFullJsonText), onException: HandleCommandException);
             NavigateToPPtrCommand = new AsyncRelayCommand<AssetReferenceItem>(
                 ExecuteNavigateToPPtrAsync,
                 canExecute: item => !_disposed && item?.IsNavigable == true,
@@ -808,6 +809,9 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             switch (e.PropertyName)
             {
+                case nameof(PreviewSessionViewModel.MonoBehaviourFullJsonText):
+                    CopyMonoBehaviourJsonCommand.NotifyCanExecuteChanged();
+                    break;
                 case nameof(PreviewSessionViewModel.ActiveKind):
                     OnPropertyChanged(nameof(CanExportPreviewModel));
                     OnPropertyChanged(nameof(CanStartPreviewModelExport));
@@ -1911,9 +1915,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var json = !string.IsNullOrEmpty(PreviewSession.MonoBehaviourFullJsonText)
-                ? PreviewSession.MonoBehaviourFullJsonText
-                : PreviewSession.MonoBehaviourJsonText;
+            var json = PreviewSession.MonoBehaviourFullJsonText;
             if (!string.IsNullOrEmpty(json) && await _dialogService.CopyTextToClipboardAsync(json))
             {
                 StatusText = "Copied MonoBehaviour JSON to clipboard.";

@@ -29,7 +29,7 @@ namespace AssetStudio
                 string binFullPath = string.IsNullOrEmpty(_exportDirectory)
                     ? externalBinFileName
                     : Path.Combine(_exportDirectory, externalBinFileName);
-                File.WriteAllBytes(binFullPath, binData);
+                File.WriteAllBytes(StageOutputPath?.Invoke(binFullPath) ?? binFullPath, binData);
             }
 
             byte[] jsonBytes = BuildJsonBytes(binData.Length, externalBinFileName, indented: !_binary);

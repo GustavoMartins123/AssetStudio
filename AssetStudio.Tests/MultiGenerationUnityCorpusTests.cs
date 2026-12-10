@@ -656,7 +656,7 @@ namespace AssetStudio.Tests
                 File.ReadAllBytes(Path.Combine(temp.Path, "AudioClip", "sine_pcm.wav")));
             Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")),
                 File.ReadAllBytes(Path.Combine(temp.Path, "AudioClip", "stereo_pcm.wav")));
-            Assert.True(File.Exists(Path.Combine(temp.Path, "AudioClip", "sine_vorbis.ogg")));
+            Assert.True(File.Exists(Path.Combine(temp.Path, "AudioClip", "sine_vorbis.wav")));
             Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_rgba32.png")));
             Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_dxt1.png")));
             Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_dxt5.png")));
@@ -665,8 +665,15 @@ namespace AssetStudio.Tests
             Assert.True(File.Exists(Path.Combine(temp.Path, "Texture2D", "tex_npot.png")));
             Assert.Equal(3, Directory.GetFiles(Path.Combine(temp.Path, "Texture2DArray"), "*.png").Length);
             Assert.Equal(6, Directory.GetFiles(Path.Combine(temp.Path, "Cubemap"), "*.png").Length);
-            Assert.True(File.Exists(Path.Combine(temp.Path, "Mesh", "fixture_grid.obj")));
-            Assert.True(File.Exists(Path.Combine(temp.Path, "Mesh", "fixture_skinned.obj")));
+            var meshDirectory = Path.Combine(temp.Path, "Mesh");
+            var meshGlb = Assert.Single(Directory.GetFiles(meshDirectory, "*.glb"));
+            Assert.Equal("FixtureRoot.glb", Path.GetFileName(meshGlb));
+            Assert.True(File.Exists(meshGlb + ".meta"));
+            Assert.Empty(Directory.GetFiles(meshDirectory, "*.obj"));
+            var meshValidation = Gltf2StructuralValidator.ValidateGlbFile(meshGlb);
+            Assert.True(meshValidation.IsValid, $"{fixtureRelativePath} CLI Mesh GLB invalid: {string.Join(Environment.NewLine, meshValidation.Errors)}");
+            Assert.Equal(2, meshValidation.MeshCount);
+            Assert.Equal(1, meshValidation.SkinCount);
             Assert.Contains("Shader \"Fixture/Unlit\"", File.ReadAllText(Path.Combine(temp.Path, "Shader", "Fixture_Unlit.shader"), Encoding.UTF8), StringComparison.Ordinal);
             Assert.Contains("Material:", File.ReadAllText(Path.Combine(temp.Path, "Material", "fixture_mat.mat"), Encoding.UTF8), StringComparison.Ordinal);
             Assert.Contains("path: child", File.ReadAllText(Path.Combine(temp.Path, "AnimationClip", "fixture_move.anim"), Encoding.UTF8), StringComparison.Ordinal);
@@ -1268,21 +1275,20 @@ namespace AssetStudio.Tests
             Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")),
                 File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "stereo_pcm.wav")));
 
-            // 1b) sine_vorbis -> .ogg via AudioClipConverter, AssetExportService (PreserveEncoding), and CLI
+            // 1b) Original Vorbis encoding and the shared default WAV conversion
             var vorbisClip = audioClips["sine_vorbis"];
             Assert.Equal(AudioCompressionFormat.Vorbis, vorbisClip.m_CompressionFormat);
             var directOgg = new AudioClipConverter(vorbisClip).ConvertToOgg();
             Assert.NotNull(directOgg);
             Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(vorbisClip, vorbisClip.m_Name), preserveAudioOut, ctx, preserveAudioOptions));
             var serviceOggPath = Path.Combine(preserveAudioOut, "sine_vorbis.ogg");
-            var cliOggPath = Path.Combine(cliOut, "AudioClip", "sine_vorbis.ogg");
             Assert.True(File.Exists(serviceOggPath));
-            Assert.True(File.Exists(cliOggPath));
             var serviceOgg = File.ReadAllBytes(serviceOggPath);
-            var cliOgg = File.ReadAllBytes(cliOggPath);
             Assert.Equal(directOgg, serviceOgg);
-            Assert.Equal(directOgg, cliOgg);
             ValidateOggVorbisStream(directOgg!, expectedChannels: 1, expectedSampleRate: 44100, minGranuleSamples: 20000, fixtureRelativePath + "/sine_vorbis");
+            Assert.True(AssetExportService.ExportStandardConvertedAsset(CreateExportItem(vorbisClip, vorbisClip.m_Name), directOut, ctx, convertOptions));
+            Assert.Equal(File.ReadAllBytes(Path.Combine(directOut, "sine_vorbis.wav")),
+                File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "sine_vorbis.wav")));
 
             // 1c) sine_adpcm -> .wav via AudioClipConverter, AssetExportService (ConvertAudio=true), and CLI
             var adpcmClip = audioClips["sine_adpcm"];
@@ -2735,7 +2741,7 @@ namespace AssetStudio.Tests
                 File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "sine_pcm.wav")));
             Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/sine_stereo.wav")),
                 File.ReadAllBytes(Path.Combine(cliOut, "AudioClip", "stereo_pcm.wav")));
-            Assert.True(File.Exists(Path.Combine(cliOut, "AudioClip", "sine_vorbis.ogg")));
+            Assert.True(File.Exists(Path.Combine(cliOut, "AudioClip", "sine_vorbis.wav")));
             Assert.True(File.Exists(Path.Combine(cliOut, "AudioClip", "sine_adpcm.wav")));
             Assert.Equal(6, Directory.GetFiles(Path.Combine(cliOut, "Texture2D"), "*.png").Length);
             Assert.Equal(3, Directory.GetFiles(Path.Combine(cliOut, "Texture2DArray"), "*.png").Length);

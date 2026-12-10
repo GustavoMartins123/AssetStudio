@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -54,6 +55,123 @@ namespace AssetStudio.Modding
                 or ClassIDType.AnimatorController
                 or ClassIDType.AnimatorOverrideController
                 or ClassIDType.RuntimeAnimatorController;
+        }
+
+        public static IEnumerable<(AssetHandle Handle, int Ordinal)> EnumerateAssetHandles(
+            AssetsManager assetsManager,
+            ClassIDType? type = null,
+            long? pathId = null,
+            CancellationToken cancellationToken = default)
+        {
+            var projectIndex = assetsManager.ProjectIndex;
+            var ordinal = 0;
+            foreach (var file in OrderSerializedFiles(assetsManager.assetsFileList))
+            {
+                var origin = AssetHandleOrigin.Intern(file);
+                foreach (var info in file.m_Objects)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var index = ordinal++;
+                    if ((pathId.HasValue && info.m_PathID != pathId.Value)
+                        || (type.HasValue && ClassIDTypeHelper.FromClassId(info.classID) != type.Value))
+                    {
+                        continue;
+                    }
+
+                    var handle = projectIndex.GetHandle(new AssetHandleKey(origin.KeyOriginId, info.m_PathID));
+                    if (handle != null)
+                    {
+                        yield return (handle, index);
+                    }
+                }
+            }
+        }
+
+        public static AssetItem CreateAssetItem(AssetHandle handle, int ordinal, bool includeFullSize = false)
+        {
+            var item = new AssetItem(handle, ordinal);
+            var type = item.Type;
+            if (type is ClassIDType.Animator or ClassIDType.VideoPlayer
+                || (type == ClassIDType.MonoBehaviour && IsIndexedNameMissing(item))
+                || (includeFullSize && type is (ClassIDType.Texture2D or ClassIDType.Texture2DArray
+                    or ClassIDType.AudioClip or ClassIDType.VideoClip)))
+            {
+                var file = handle.SourceFile
+                    ?? throw new InvalidDataException($"Missing serialized file for asset {handle.UniqueID}.");
+                var asset = ReadPresentationObject(file, handle.PathID);
+                PopulateAssetPresentation(item, asset, file, readUnloadedReferences: true);
+            }
+            else if (type == ClassIDType.Shader)
+            {
+                var file = handle.SourceFile
+                    ?? throw new InvalidDataException($"Missing serialized file for asset {handle.UniqueID}.");
+                using var reader = file.reader.Clone();
+                item.Name = Shader.ReadDisplayName(new ObjectReader(reader, file, file.ObjectInfoDic[handle.PathID]));
+            }
+            else if (HasIndexedAssetName(type))
+            {
+                if (IsIndexedNameMissing(item))
+                {
+                    var file = handle.SourceFile
+                        ?? throw new InvalidDataException($"Missing serialized file for asset {handle.UniqueID}.");
+                    using var reader = file.reader.Clone();
+                    var info = file.ObjectInfoDic[handle.PathID];
+                    item.Name = AssetHandle.TryReadObjectName(new ObjectReader(reader, file, info)) ?? string.Empty;
+                }
+            }
+            else
+            {
+                item.Name = string.Empty;
+            }
+
+            ApplyDefaultAssetName(item);
+            return item;
+        }
+
+        private static IOrderedEnumerable<SerializedFile> OrderSerializedFiles(IEnumerable<SerializedFile> files) =>
+            files.OrderBy(static file => file.originalPath ?? file.fullName, StringComparer.Ordinal)
+                .ThenBy(static file => file.fullName, StringComparer.Ordinal)
+                .ThenBy(static file => file.fileName, StringComparer.Ordinal);
+
+        private static bool IsIndexedNameMissing(AssetItem item)
+        {
+            if (item.Name.Length == 0)
+            {
+                return true;
+            }
+
+            Span<char> name = stackalloc char[128];
+            return name.TryWrite(CultureInfo.InvariantCulture, $"Unnamed_{item.TypeString}_{item.PathID}", out int length)
+                && item.Name.AsSpan().SequenceEqual(name[..length]);
+        }
+
+        private static bool HasIndexedAssetName(ClassIDType type) =>
+            type is ClassIDType.GameObject or ClassIDType.MonoBehaviour or ClassIDType.MonoScript
+                or ClassIDType.AnimationClip or ClassIDType.AnimatorController or ClassIDType.AnimatorOverrideController
+                or ClassIDType.AssetBundle or ClassIDType.AudioClip or ClassIDType.Avatar or ClassIDType.Cubemap
+                or ClassIDType.Font or ClassIDType.LightProbes or ClassIDType.Material or ClassIDType.Mesh
+                or ClassIDType.MovieTexture or ClassIDType.Sprite or ClassIDType.SpriteAtlas or ClassIDType.TerrainData
+                or ClassIDType.TerrainLayer or ClassIDType.TextAsset or ClassIDType.Texture2D
+                or ClassIDType.Texture2DArray or ClassIDType.Texture3D or ClassIDType.VideoClip;
+
+        private static AssetStudio.Object ReadPresentationObject(SerializedFile file, long pathId)
+        {
+            if (file.TryGetObject(pathId, out var loaded) && loaded != null)
+            {
+                return loaded;
+            }
+
+            var info = file.ObjectInfoDic[pathId];
+            using var reader = file.reader.Clone();
+            return AssetsManager.CreateObjectFromReader(new ObjectReader(reader, file, info));
+        }
+
+        private static void ApplyDefaultAssetName(AssetItem item)
+        {
+            if (string.IsNullOrEmpty(item.Name))
+            {
+                item.Name = item.TypeString + item.UniqueID;
+            }
         }
 
         public static void BuildLazyAssetItemsBackground(
@@ -219,14 +337,13 @@ namespace AssetStudio.Modding
             bool displayAllChecked,
             Dictionary<GameObject, GameObjectNode> treeNodeDictionary,
             Dictionary<AssetStudio.Object, AssetItem> objectAssetItemDic,
-            Dictionary<string, AssetItem> pathIDAssetItemDic,
-            List<(PPtr<AssetStudio.Object>, string)> containers,
+            List<AssetContainerReference> containers,
             List<AssetItem> exportableAssets,
             List<GameObjectNode> sceneTreeNodes,
             out string? productName)
         {
             var workItems = new List<EagerAssetWorkItem>();
-            foreach (var assetsFile in assetsFileList)
+            foreach (var assetsFile in OrderSerializedFiles(assetsFileList))
             {
                 foreach (var asset in assetsFile.Objects)
                 {
@@ -246,7 +363,6 @@ namespace AssetStudio.Modding
                 var record = records[index];
                 var item = record.Item;
                 objectAssetItemDic[record.Asset] = item;
-                pathIDAssetItemDic[AssetHandle.BuildUniqueID(record.File, record.Asset.m_PathID)] = item;
 
                 if (record.GameObject != null && !treeNodeDictionary.ContainsKey(record.GameObject))
                 {
@@ -319,16 +435,29 @@ namespace AssetStudio.Modding
             var asset = workItem.Asset;
             var assetItem = new AssetItem(asset);
             assetItem.SetOrdinal(workItem.Index);
+            var exportable = PopulateAssetPresentation(assetItem, asset, workItem.File);
+            ApplyDefaultAssetName(assetItem);
+
+            var containers = asset is AssetBundle or ResourceManager ? AssetContainerProjection.CollectReferences(asset) : null;
+            return new EagerAssetRecord(
+                workItem.File,
+                asset,
+                assetItem,
+                asset as GameObject,
+                containers,
+                (asset as PlayerSettings)?.productName,
+                displayAllChecked || exportable);
+        }
+
+        private static bool PopulateAssetPresentation(
+            AssetItem assetItem, AssetStudio.Object asset, SerializedFile file, bool readUnloadedReferences = false)
+        {
             var exportable = false;
-            string? productName = null;
-            GameObject? gameObject = null;
-            List<(PPtr<AssetStudio.Object>, string)>? containers = null;
 
             switch (asset)
             {
                 case GameObject m_GameObject:
                     assetItem.Name = m_GameObject.m_Name;
-                    gameObject = m_GameObject;
                     break;
                 case Texture2D m_Texture2D:
                     if (!string.IsNullOrEmpty(m_Texture2D.m_StreamData?.path))
@@ -367,19 +496,20 @@ namespace AssetStudio.Modding
                     exportable = true;
                     break;
                 case VideoPlayer m_VideoPlayer:
-                    if (TryResolveLocalObject(workItem.File, m_VideoPlayer.m_VideoClip, out VideoClip? resolvedClip) && resolvedClip != null)
+                    var ownerName = TryResolveLocalObject(file, m_VideoPlayer.m_GameObject, out GameObject? owner, readUnloadedReferences)
+                        ? owner.m_Name
+                        : "VideoPlayer";
+                    if (TryResolveLocalObject(file, m_VideoPlayer.m_VideoClip, out VideoClip? resolvedClip, readUnloadedReferences))
                     {
                         if (!string.IsNullOrEmpty(resolvedClip.m_OriginalPath))
                         {
                             assetItem.FullSize = asset.byteSize + (long)resolvedClip.m_ExternalResources.m_Size;
                         }
-                        assetItem.Name = $"{(TryResolveLocalObject(workItem.File, m_VideoPlayer.m_GameObject, out GameObject? go) && go != null ? go.m_Name : "VideoPlayer")} (Clip: {resolvedClip.m_Name})";
+                        assetItem.Name = $"{ownerName} (Clip: {resolvedClip.m_Name})";
                     }
                     else
                     {
-                        assetItem.Name = TryResolveLocalObject(workItem.File, m_VideoPlayer.m_GameObject, out GameObject? go) && go != null
-                            ? go.m_Name
-                            : "VideoPlayer";
+                        assetItem.Name = ownerName;
                     }
                     exportable = true;
                     break;
@@ -404,53 +534,23 @@ namespace AssetStudio.Modding
                     exportable = true;
                     break;
                 case Animator m_Animator:
-                    if (TryResolveLocalObject(workItem.File, m_Animator.m_GameObject, out GameObject? animatorGameObject) && animatorGameObject != null)
+                    assetItem.Name = string.Empty;
+                    if (TryResolveLocalObject(file, m_Animator.m_GameObject, out GameObject? animatorGameObject, readUnloadedReferences))
                     {
                         assetItem.Name = animatorGameObject.m_Name;
                     }
                     exportable = true;
                     break;
                 case MonoBehaviour m_MonoBehaviour:
-                    if (m_MonoBehaviour.m_Name == ""
-                        && TryResolveLocalObject(workItem.File, m_MonoBehaviour.m_Script, out MonoScript? script)
-                        && script != null)
-                    {
-                        assetItem.Name = script.m_ClassName;
-                    }
-                    else
-                    {
-                        assetItem.Name = m_MonoBehaviour.m_Name;
-                    }
+                    assetItem.Name = m_MonoBehaviour.GetDisplayName();
                     exportable = true;
-                    break;
-                case AssetBundle m_AssetBundle:
-                    containers = CollectAssetBundleContainers(m_AssetBundle);
-                    assetItem.Name = m_AssetBundle.m_Name;
-                    break;
-                case ResourceManager m_ResourceManager:
-                    containers = CollectResourceManagerContainers(m_ResourceManager);
-                    break;
-                case PlayerSettings m_PlayerSettings:
-                    productName = m_PlayerSettings.productName;
                     break;
                 case NamedObject m_NamedObject:
                     assetItem.Name = m_NamedObject.m_Name;
                     break;
             }
 
-            if (string.IsNullOrEmpty(assetItem.Name))
-            {
-                assetItem.Name = assetItem.TypeString + assetItem.UniqueID;
-            }
-
-            return new EagerAssetRecord(
-                workItem.File,
-                asset,
-                assetItem,
-                gameObject,
-                containers,
-                productName,
-                displayAllChecked || exportable);
+            return exportable;
         }
 
         public static List<(PPtr<AssetStudio.Object>, string)> CollectAssetBundleContainers(AssetBundle assetBundle)
@@ -465,84 +565,62 @@ namespace AssetStudio.Modding
             List<(PPtr<AssetStudio.Object>, string)> containers)
         {
             ArgumentNullException.ThrowIfNull(containers);
-            if (assetBundle?.m_Container == null)
-            {
-                return;
-            }
-
-            var preloadTable = assetBundle.m_PreloadTable;
-            foreach (var m_Container in assetBundle.m_Container)
-            {
-                var assetInfo = m_Container.Value;
-                if (assetInfo == null || string.IsNullOrEmpty(m_Container.Key))
-                {
-                    continue;
-                }
-
-                var directAsset = assetInfo.asset;
-                var addedDirectAsset = false;
-
-                if (preloadTable != null && preloadTable.Length > 0)
-                {
-                    var preloadIndex = assetInfo.preloadIndex;
-                    var preloadSize = assetInfo.preloadSize;
-                    if (preloadIndex >= 0 && preloadSize > 0 && preloadIndex < preloadTable.Length)
-                    {
-                        long preloadEnd = Math.Min((long)preloadIndex + preloadSize, preloadTable.Length);
-                        for (int k = preloadIndex; k < preloadEnd; k++)
-                        {
-                            var preloadEntry = preloadTable[k];
-                            if (preloadEntry == null || preloadEntry.IsNull)
-                            {
-                                continue;
-                            }
-
-                            containers.Add((preloadEntry, m_Container.Key));
-                            if (directAsset != null
-                                && !directAsset.IsNull
-                                && preloadEntry.m_FileID == directAsset.m_FileID
-                                && preloadEntry.m_PathID == directAsset.m_PathID)
-                            {
-                                addedDirectAsset = true;
-                            }
-                        }
-                    }
-                }
-
-                if (!addedDirectAsset && directAsset != null && !directAsset.IsNull)
-                {
-                    containers.Add((directAsset, m_Container.Key));
-                }
-            }
+            AssetsManager.CollectSafeAssetBundleContainersForLazyIndex(assetBundle, containers);
         }
 
-        public static List<(PPtr<AssetStudio.Object>, string)> CollectResourceManagerContainers(ResourceManager resourceManager)
+        public static void ApplyAssetContainers(
+            IReadOnlyList<SerializedFile> files,
+            IEnumerable<AssetContainerReference> references,
+            Dictionary<AssetStudio.Object, AssetItem> items)
         {
-            var containers = new List<(PPtr<AssetStudio.Object>, string)>();
-            foreach (var container in resourceManager.m_Container)
+            var projection = new AssetContainerProjection(files);
+            var selected = new Dictionary<AssetHandleKey, AssetContainerPath>();
+            foreach (var reference in references)
             {
-                containers.Add((container.Value, container.Key));
+                if (projection.TryResolve(reference, out var key, out var container)
+                    && (!selected.TryGetValue(key, out var current) || container.IsPreferredTo(current.Priority, current.Path)))
+                {
+                    selected[key] = container;
+                }
             }
 
-            return containers;
+            var filesByOrigin = new Dictionary<int, SerializedFile>(files.Count);
+            foreach (var file in files)
+            {
+                filesByOrigin.TryAdd(AssetHandleOrigin.Intern(file).KeyOriginId, file);
+            }
+
+            foreach (var (key, container) in selected)
+            {
+                if (filesByOrigin.TryGetValue(key.SourceOriginId, out var file)
+                    && file.TryGetObject(key.PathID, out var asset)
+                    && items.TryGetValue(asset, out var item))
+                {
+                    item.Container = container.Path;
+                }
+            }
         }
 
-        public static bool TryResolveLocalObject<T>(SerializedFile file, PPtr<T> pointer, out T? result)
+        public static bool TryResolveLocalObject<T>(
+            SerializedFile file, PPtr<T>? pointer, [NotNullWhen(true)] out T? result, bool readUnloaded = false)
             where T : AssetStudio.Object
         {
             result = null;
-            if (pointer.m_FileID != 0)
+            if (pointer == null || pointer.IsNull || pointer.m_FileID != 0)
             {
                 return false;
             }
 
-            if (file.ObjectsDic.TryGetValue(pointer.m_PathID, out var obj) && obj is T typed)
+            if (file.TryGetObject(pointer.m_PathID, out var obj))
             {
-                result = typed;
-                return true;
+                result = obj as T;
+            }
+            else if (readUnloaded && file.ObjectInfoDic.ContainsKey(pointer.m_PathID))
+            {
+                result = ReadPresentationObject(file, pointer.m_PathID) as T;
             }
 
-            return false;
+            return result != null;
         }
 
         private readonly record struct EagerAssetWorkItem(SerializedFile File, AssetStudio.Object Asset, int Index);
@@ -552,7 +630,7 @@ namespace AssetStudio.Modding
             AssetStudio.Object Asset,
             AssetItem Item,
             GameObject? GameObject,
-            List<(PPtr<AssetStudio.Object>, string)>? Containers,
+            IEnumerable<AssetContainerReference>? Containers,
             string? ProductName,
             bool IncludeInExportable);
 

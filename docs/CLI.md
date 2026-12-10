@@ -45,7 +45,7 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `edit-material <input> <path-id> <new-output-directory> [--patch-json <file> \| --color \| --float \| --int \| --texture \| ...]` | Edits `Material` colors, floats, ints, texture PPtrs, shader, render queue, and keywords into a verified copy (`v0.22.0`). |
 | `edit-audio <input> <path-id> <replacement-wav-or-fsb5> <new-output-directory> [options]` | Replaces an `AudioClip` payload from WAV or FSB5 (inline or streamed `.resource`) into a verified copy (`v0.22.0`). |
 | `edit-animation <input> <path-id> <replacement-anim-yaml> <new-output-directory> [options]` | Replaces an `AnimationClip` curve set from a Unity `.anim` YAML file into a verified copy (`v0.22.0`). |
-| `edit-batch <input> <batch-spec.json> <new-output-directory> [options]` | Applies multiple asset edits across the same bundle or serialized file in a single verified repack/re-encryption pass (`v0.22.0`). |
+| `edit-batch <input> <batch-spec.json> <new-output-directory> [options]` | Applies multiple edits to a verified copy of one bundle or serialized file. A `transform` or `recttransform` operation accepts `localPosition` and `localScale` as three numbers and `localRotation` as a quaternion array in x, y, z, w order. A `gameobject` operation accepts `isActive`, `layer` and `newName`. |
 | `update-catalog <catalog> <edited-bundle> <new-output-directory>` | Updates Addressables `catalog.json` / `catalog.bin` CRC and bundle size entries for an edited bundle copy (`v0.21.1`). |
 | `mod-pack <original-root> <modified-root> <output.asmod> --id <id> --name <name> [options]` | Packages only changed/added files between original and modified folders into a non-destructive `.asmod` archive with SHA-256 hashes (`v0.22.0`). |
 | `mod-validate <package> <target-game-root> [--format text\|json]` | Checks whether a `.asmod` package matches the target game's original SHA-256 hashes before applying (`v0.22.0`). |
@@ -114,6 +114,7 @@ AssetStudio.CLI export <path> --output <dir>
     [--file <serialized file name> --path-id <id>]
     [--image-format png|webp|tga|jpeg|bmp]
     [--model-format glb|gltf|fbx]
+    [--audio-mode wav|preserve]
     [--assemblies <Managed folder>]
     [--format text|json]
     [--report <json file>]
@@ -136,37 +137,41 @@ All five hierarchy modes accept repeated `--material` and `--texture` pairs. Eac
 
 In Avalonia, select assets in the asset list and choose **Export ? Export object with options...**. Choose the primary object, mode, additional assets and serialized dependencies. **File ? Extract bundle...** extracts the entries to the chosen directory.
 
-Bulk export defaults to `Texture2D`, `Texture2DArray`, `TextAsset` and `Mesh`. Use `--type all` for every type below. Type names are case-insensitive.
+Export defaults to the types shown in the GUI's exportable asset list. Use `--type` to limit the selection or `--type all` to select every supported type. Type names are case-insensitive.
 
 Use `--filter` to match the same names, containers and serialized file names as `list`. To export one object, pass its full serialized file name and signed PathID from `list`, for example `AssetStudio.CLI export fixture --output out --file CAB-5976fa93cd5840156543c9067460ab4e --path-id -7825535138539257437`. Both selectors search all supported types unless narrowed with `--type`. An empty selection or an ambiguous file/PathID pair returns an error.
 
 | Type | Output | Notes |
 | --- | --- | --- |
-| `Texture2D` | image (`--image-format`, default `png`) | Same decoder as the GUI (including Nintendo Switch block-linear deswizzling). Raw `.tex` output is GUI only. |
+| `Texture2D` | image (`--image-format`, default `png`) and Unity `.meta` | Includes texture importer settings such as normal map detection. |
 | `Texture2DArray` | one image per slice, `<name>_slice000.png`, ... | |
-| `Cubemap` | one image per face, `<name>_face0.png`, ... | Included from `v0.21.0`. |
-| `Sprite` | image cropped from its texture or atlas | |
-| `TextAsset` | `.txt` with the original bytes | The GUI can pick other extensions from the content. |
-| `Mesh` | `.obj` | Geometry only. For rigs and materials use `Animator`. |
+| `Cubemap` | one image per face, `<name>_PositiveX.png`, ... | |
+| `Sprite` | cropped image and Unity `.meta` | Includes sprite pivot, pixels per unit and borders. |
+| `TextAsset` | original bytes with a restored extension | Uses the same extension rules as the GUI. |
+| `Mesh` | `.glb` (default), `.gltf`, `.fbx`, or `.obj` | Meshes that share a model hierarchy export together in `--model-format`, with their rig and materials. Standalone meshes export as `.obj`. |
 | `Material` | Unity `.mat` | Writes material properties and asset references. |
 | `Avatar` | Unity `.asset` | Writes avatar and skeleton data. |
 | `AnimatorController` | Unity `.controller` | Writes a controller stub with referenced clip names. |
 | `AnimatorOverrideController` | Unity `.overrideController` | Records available controller and clip names as comments. |
-| `Animator` | model (`--model-format`, default `glb`) | Skin and blend shapes included, animations not. Named after its GameObject. |
+| `Animator` | model (`--model-format`, default `glb`) and linked avatar `.asset` | The model uses the GUI's export settings for skins, blend shapes and available animation clips. |
 | `AnimationClip` | Unity `.anim` | Bone paths are resolved from the Transforms, Avatars and Meshes found in `<path>`. Point `<path>` at a folder that also holds the model. |
-| `AudioClip` | `.wav` when the clip can be decoded to PCM; otherwise the Vorbis stream as `.ogg`; otherwise the original data | The GUI can also transcode with FFmpeg. The CLI never re-encodes, so FSB5 Vorbis clips come out as `.ogg`. |
+| `AudioClip` | FSB5 decoded as `.wav` by default | `--audio-mode preserve` exports FSB5 Vorbis as `.ogg` without re-encoding and retains other FSB5 clips as `.fsb`. Other supported audio containers retain their original format. Some FSB5 codecs require FFmpeg for WAV export. |
 | `Font` | `.ttf` or `.otf` | |
 | `Shader` | `.shader` (ShaderLab text) | Named after the shader. |
-| `MonoBehaviour` | `.json` with the serialized fields; `.txt` dump as a fallback | Builds without TypeTrees need `--assemblies` pointing to the game's `Managed` folder (or IL2CPP dummy DLLs). Otherwise the asset is skipped with a message. |
+| `MonoScript` | `.txt` with the assembly, namespace and class | |
+| `MonoBehaviour` | `.json` with the serialized fields | Builds without TypeTrees need `--assemblies` pointing to the game's `Managed` folder (or IL2CPP dummy DLLs). Missing TypeTrees are reported as skipped assets. |
 | `VideoClip` | the embedded video file (`.mp4`, `.webm`, ...) | |
+| `VideoPlayer` | the referenced video file or a `.txt` file containing the configured URL | |
+| `MovieTexture` | `.ogv` | |
+| `RuntimeAnimatorController` | serialized data in `.dat` | |
 
 These exporters are the same code the GUI export uses (`AssetStudioUtility`): image decoding, sprite cropping, audio decoding, ShaderLab conversion, `.anim` writer, model converter and glTF/FBX writers.
 
 ### Output layout
 
-Files go to `<output>/<Type>/<name>.<ext>`. Names are cleaned for the file system. A second asset with the same name gets `_1`, `_2`, ... The CLI never writes outside `--output`, even when an asset name contains `..` or path separators. Assets without a name are named after their GameObject, script class or shader. They get a generic `<Type>_<PathID>` style name only when nothing else is known.
+Files go to `<output>/<Type>/<name>.<ext>`. Both the CLI and GUI append the PathID and an asset identity hash to resolve duplicate paths. The CLI replaces files at the resolved paths. Paths are validated against `--output`.
 
-`--dry-run` prints the planned paths (`[dry-run] Texture2D 123 -> ...`) and writes nothing.
+`--dry-run` prints the planned primary paths in text mode without creating asset files. The export counts each primary file once, including each image slice and its associated metadata as one output.
 
 `--report <json file>` writes a structured `ExportReport` JSON file sharing the same schema as GUI exports:
 
@@ -198,9 +203,9 @@ Files go to `<output>/<Type>/<name>.<ext>`. Names are cleaned for the file syste
 }
 ```
 
-### What the CLI does not do (GUI only)
+### Interface-specific workflows
 
-Full Unity project export, C# project export, build comparison, global search, and interactive visual/audio/3D/Live2D previews. The CLI also does not automatically load external `.assets` files or Addressables catalog dependencies that sit outside `<path>` unless passed explicitly.
+Use the GUI for full Unity scene project export, C# project export, global search and interactive previews. The CLI provides build comparison through `compare`. Opening an individual file with `list`, `inspect`, `export` or `export-object` follows its external asset and Addressables catalog dependencies. Passing a folder selects that folder's contents.
 
 ## Exit codes and stream separation
 

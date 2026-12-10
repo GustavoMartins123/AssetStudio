@@ -8,6 +8,7 @@ namespace AssetStudio
         public long m_PathID;
 
         private SerializedFile assetsFile;
+        internal SerializedFile OwnerFile => assetsFile;
         private int index = -2; //-2 - Prepare, -1 - Missing
         private int cachedAssetsFileCount = -1;
         private int cachedFileListRevision;

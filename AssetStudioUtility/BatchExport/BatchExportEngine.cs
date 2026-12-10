@@ -334,7 +334,7 @@ namespace AssetStudio.BatchExport
                 case AudioClip clip:
                     return new List<BatchExportManifestEntry>
                     {
-                        ExportAudioClip(handle, clip, sourceKey, baseName, resolver, previousByKey, dryRun, progressWriter)
+                        ExportAudioClip(handle, clip, sourceKey, baseName, resolver, previousByKey, dryRun, progressWriter, request.CancellationToken)
                     };
 
                 case Font font:
@@ -763,7 +763,8 @@ namespace AssetStudio.BatchExport
             ExportPathResolver resolver,
             Dictionary<(string, string, int?), BatchExportManifestEntry> previousByKey,
             bool dryRun,
-            TextWriter? progressWriter)
+            TextWriter? progressWriter,
+            CancellationToken cancellationToken)
         {
             byte[]? headerOrData;
             try
@@ -836,7 +837,8 @@ namespace AssetStudio.BatchExport
                 losses,
                 writeToPath: path =>
                 {
-                    var prepared = AssetExportHelper.PrepareAudioExport(clip, headerOrData, _preset.Format.AudioExportMode);
+                    var prepared = AssetExportHelper.PrepareAudioExport(clip, headerOrData, _preset.Format.AudioExportMode,
+                        cancellationToken: cancellationToken);
                     EnsureParentDirectory(path);
                     AssetExportHelper.WriteBytesExport(path, prepared.Data);
                 });
@@ -970,7 +972,7 @@ namespace AssetStudio.BatchExport
                     writeToPath: path =>
                     {
                         using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                        BatchTypeTreeJsonWriter.Write(stream, data, cancellationToken, maxExpansionBytes);
+                        TypeTreeJsonWriter.Write(stream, data, cancellationToken, maxExpansionBytes);
                     },
                     cancellationToken: cancellationToken);
             }
@@ -1547,9 +1549,7 @@ namespace AssetStudio.BatchExport
                 string? display = obj switch
                 {
                     Shader shader => AssetExportHelper.GetShaderName(shader),
-                    MonoBehaviour behaviour => behaviour.m_GameObject.TryGet(out var owner) && !string.IsNullOrEmpty(owner.m_Name)
-                        ? owner.m_Name
-                        : (behaviour.m_Script.TryGet(out var script) ? script.m_ClassName : null),
+                    MonoBehaviour behaviour => behaviour.GetDisplayName(),
                     Component component => component.m_GameObject.TryGet(out var gameObject) ? gameObject.m_Name : null,
                     _ => null
                 };

@@ -11,8 +11,7 @@ namespace AssetStudio.Avalonia
             bool displayAllChecked,
             Dictionary<GameObject, GameObjectNode> treeNodeDictionary,
             Dictionary<AssetStudio.Object, AssetItem> objectAssetItemDic,
-            Dictionary<string, AssetItem> pathIDAssetItemDic,
-            List<(PPtr<AssetStudio.Object>, string)> containers,
+            List<AssetContainerReference> containers,
             List<AssetItem> exportableAssets,
             List<GameObjectNode> sceneTreeNodes,
             out string? productName) =>
@@ -21,7 +20,6 @@ namespace AssetStudio.Avalonia
                 displayAllChecked,
                 treeNodeDictionary,
                 objectAssetItemDic,
-                pathIDAssetItemDic,
                 containers,
                 exportableAssets,
                 sceneTreeNodes,

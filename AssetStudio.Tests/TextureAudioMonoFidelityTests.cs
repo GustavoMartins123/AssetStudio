@@ -410,10 +410,10 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void AssetExportService_TryConvertAudioClipToWav_FallsBackToTranscoderForFsb5VorbisAndCleansTempFiles()
+        public void AssetExportService_TryConvertAudioClipToWav_TranscodesCompressedFsb5AndCleansTempFiles()
         {
-            var vorbisFsb = BuildSingleSampleFsb5(UnityAudioCodec.Vorbis, freqId: 8u, channels: 1, sampleCount: 128, new byte[64]);
-            var clip = CreateSyntheticAudioClip(AudioCompressionFormat.Vorbis, subsoundIndex: 0, vorbisFsb);
+            var compressedFsb = BuildSingleSampleFsb5(UnityAudioCodec.Mpeg, freqId: 8u, channels: 1, sampleCount: 128, new byte[64]);
+            var clip = CreateSyntheticAudioClip(AudioCompressionFormat.MP3, subsoundIndex: 0, compressedFsb);
             var tempDir = Path.Combine(Path.GetTempPath(), "as_f4_aud_test_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
             try
@@ -423,7 +423,7 @@ namespace AssetStudio.Tests
                 // 1) Successful transcoder returns WAV bytes and leaves no orphan temp files
                 var converted = AssetExportService.TryConvertAudioClipToWav(
                     clip,
-                    vorbisFsb,
+                    compressedFsb,
                     transcoder: (inPath, outPath, _) =>
                     {
                         Assert.True(File.Exists(inPath));
@@ -439,7 +439,7 @@ namespace AssetStudio.Tests
                 // 2) Failing transcoder returns null cleanly and leaves no orphan temp files
                 var failed = AssetExportService.TryConvertAudioClipToWav(
                     clip,
-                    vorbisFsb,
+                    compressedFsb,
                     transcoder: (_, _, _) => false,
                     tempDirectory: tempDir);
 

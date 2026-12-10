@@ -1,3 +1,4 @@
+using AssetStudio.Models;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
@@ -55,13 +56,9 @@ namespace AssetStudio.CLI
             string Container,
             string SourceFile,
             long ByteSize,
-            string UnityVersion);
-
-        private sealed record ExportPlanEntry(
-            AssetHandle Handle,
-            ClassIDType AssetType,
-            string OutputPath,
-            int? SliceIndex);
+            string UnityVersion,
+            string OriginalPath,
+            long FullSize);
 
         public static int Run(string[] args, TextWriter stdout, TextWriter stderr)
             => Run(args, stdout, stderr, CancellationToken.None);
@@ -389,6 +386,9 @@ namespace AssetStudio.CLI
             string? targetPath = null;
             ClassIDType? typeFilter = null;
             string? nameFilter = null;
+            string? fileFilter = null;
+            long? pathId = null;
+            bool displayAll = true;
             OutputFormat format = OutputFormat.Text;
 
             for (int i = 0; i < args.Length; i++)
@@ -409,6 +409,30 @@ namespace AssetStudio.CLI
                     {
                         return ExitInvalidArguments;
                     }
+                }
+                else if (arg == "--file")
+                {
+                    if (!TryReadOptionValue(args, ref i, arg, stderr, out fileFilter))
+                    {
+                        return ExitInvalidArguments;
+                    }
+                    if (string.IsNullOrWhiteSpace(fileFilter) || fileFilter.StartsWith("--", StringComparison.Ordinal))
+                    {
+                        return InvalidArg(stderr, $"Expected a value for {arg}.");
+                    }
+                }
+                else if (arg == "--path-id")
+                {
+                    if (!TryReadOptionValue(args, ref i, arg, stderr, out string? value)
+                        || !long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPathId))
+                    {
+                        return InvalidArg(stderr, "Invalid --path-id value.");
+                    }
+                    pathId = parsedPathId;
+                }
+                else if (arg == "--exportable")
+                {
+                    displayAll = false;
                 }
                 else if (string.Equals(arg, "--format", StringComparison.Ordinal))
                 {
@@ -447,35 +471,38 @@ namespace AssetStudio.CLI
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 using var assetsManager = CreateHeadlessAssetsManager(useDecompressionCache, targetPath, stderr);
-                LoadPath(assetsManager, targetPath);
-                cancellationToken.ThrowIfCancellationRequested();
+                LoadPath(assetsManager, targetPath, cancellationToken);
 
-                var rows = assetsManager.ProjectIndex.GetHandles()
-                    .Where(h => !typeFilter.HasValue || h.Type == typeFilter.Value)
-                    .Where(h => MatchesListFilter(h, nameFilter))
-                    .OrderBy(h => h.SerializedFileName, StringComparer.Ordinal)
-                    .ThenBy(h => h.PathID)
-                    .ThenBy(h => h.TypeString, StringComparer.Ordinal)
-                    .ThenBy(h => h.Name, StringComparer.Ordinal)
-                    .Select(h => new ListAssetRow(
-                        h.PathID,
-                        h.TypeString,
-                        (int)h.Type,
-                        h.Name,
-                        h.Container,
-                        h.SerializedFileName,
-                        h.ByteSize,
-                        h.UnityVersion))
+                var types = typeFilter.HasValue ? new HashSet<ClassIDType> { typeFilter.Value } : null;
+                var rows = SelectAssets(assetsManager, types, nameFilter, fileFilter, pathId, cancellationToken, displayAll, includeFullSize: true)
+                    .Select(item => new ListAssetRow(
+                        item.PathID,
+                        item.TypeString,
+                        (int)item.Type,
+                        item.Name,
+                        item.Container,
+                        item.Handle!.SerializedFileName,
+                        item.Size,
+                        item.Handle.UnityVersion,
+                        item.Handle.OriginalPath,
+                        item.FullSize))
+                    .OrderBy(row => row.SourceFile, StringComparer.Ordinal)
+                    .ThenBy(row => row.PathId)
+                    .ThenBy(row => row.Type, StringComparer.Ordinal)
+                    .ThenBy(row => row.Name, StringComparer.Ordinal)
+                    .ThenBy(row => row.OriginalPath, StringComparer.Ordinal)
                     .ToList();
 
+                cancellationToken.ThrowIfCancellationRequested();
                 switch (format)
                 {
                     case OutputFormat.Text:
                         stdout.WriteLine($"Assets: {rows.Count}");
                         foreach (var row in rows)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             string containerPart = string.IsNullOrEmpty(row.Container) ? string.Empty : $" container={row.Container}";
-                            stdout.WriteLine($"[{row.PathId}] {row.Type,-16} {row.Name} ({row.SourceFile}, {row.ByteSize} B){containerPart}");
+                            stdout.WriteLine($"[{row.PathId}] {row.Type,-16} {row.Name} ({row.SourceFile}, {row.FullSize} B){containerPart}");
                         }
                         break;
                     case OutputFormat.Json:
@@ -484,13 +511,15 @@ namespace AssetStudio.CLI
                     case OutputFormat.Jsonl:
                         foreach (var row in rows)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             stdout.WriteLine(JsonSerializer.Serialize(row, JsonCompactOptions));
                         }
                         break;
                     case OutputFormat.Csv:
-                        stdout.WriteLine("pathId,type,classId,name,container,sourceFile,byteSize,unityVersion");
+                        stdout.WriteLine("pathId,type,classId,name,container,sourceFile,byteSize,unityVersion,originalPath,fullSize");
                         foreach (var row in rows)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             stdout.WriteLine(string.Join(",",
                                 row.PathId.ToString(CultureInfo.InvariantCulture),
                                 EscapeCsv(row.Type),
@@ -499,7 +528,9 @@ namespace AssetStudio.CLI
                                 EscapeCsv(row.Container),
                                 EscapeCsv(row.SourceFile),
                                 row.ByteSize.ToString(CultureInfo.InvariantCulture),
-                                EscapeCsv(row.UnityVersion)));
+                                EscapeCsv(row.UnityVersion),
+                                EscapeCsv(row.OriginalPath),
+                                row.FullSize.ToString(CultureInfo.InvariantCulture)));
                         }
                         break;
                 }
@@ -542,6 +573,10 @@ namespace AssetStudio.CLI
                     if (!TryReadOptionValue(args, ref i, "--file", stderr, out fileFilter))
                     {
                         return ExitInvalidArguments;
+                    }
+                    if (string.IsNullOrWhiteSpace(fileFilter) || fileFilter.StartsWith("--", StringComparison.Ordinal))
+                    {
+                        return InvalidArg(stderr, "Expected a value for --file.");
                     }
                 }
                 else if (string.Equals(arg, "--format", StringComparison.Ordinal))
@@ -586,14 +621,10 @@ namespace AssetStudio.CLI
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 using var assetsManager = CreateHeadlessAssetsManager(useDecompressionCache, targetPath, stderr);
-                LoadPath(assetsManager, targetPath);
-                cancellationToken.ThrowIfCancellationRequested();
+                LoadPath(assetsManager, targetPath, cancellationToken);
 
-                var matches = assetsManager.ProjectIndex.GetHandles()
-                    .Where(h => h.PathID == pathId.Value)
-                    .Where(h => string.IsNullOrEmpty(fileFilter) || MatchesFileFilter(h, fileFilter))
-                    .OrderBy(h => h.SerializedFileName, StringComparer.Ordinal)
-                    .ThenBy(h => h.OriginalPath, StringComparer.Ordinal)
+                var matches = SelectAssets(assetsManager, null, null, fileFilter, pathId, cancellationToken, includeFullSize: true)
+                    .Take(2)
                     .ToList();
 
                 if (matches.Count == 0)
@@ -601,26 +632,34 @@ namespace AssetStudio.CLI
                     stderr.WriteLine($"Error: asset with PathID {pathId.Value} not found.");
                     return ExitRuntimeError;
                 }
+                if (matches.Count > 1)
+                {
+                    stderr.WriteLine($"Error: PathID {pathId.Value} matches multiple assets. Specify --file or narrow the input to a single source.");
+                    return ExitRuntimeError;
+                }
 
-                var handle = matches[0];
+                var item = matches[0];
+                var handle = item.Handle!;
                 if (handle.SourceFile is not { } file || !file.ObjectInfoDic.TryGetValue(handle.PathID, out var info))
                     throw new InvalidDataException($"Missing serialized metadata for PathID {handle.PathID}.");
                 string? typeTreeDump = file.DumpObject(info);
                 bool hasTypeTree = typeTreeDump != null;
 
+                cancellationToken.ThrowIfCancellationRequested();
                 if (format == OutputFormat.Json)
                 {
                     var payload = new
                     {
                         pathId = handle.PathID,
-                        name = handle.Name,
-                        type = handle.TypeString,
-                        classId = (int)handle.Type,
+                        name = item.Name,
+                        type = item.TypeString,
+                        classId = (int)item.Type,
                         sourceFile = handle.SerializedFileName,
                         originalPath = handle.OriginalPath,
-                        container = handle.Container,
+                        container = item.Container,
                         byteStart = handle.ByteStart,
                         byteSize = handle.ByteSize,
+                        fullSize = item.FullSize,
                         unityVersion = handle.UnityVersion,
                         hasTypeTree,
                         typeTreeDump
@@ -630,15 +669,19 @@ namespace AssetStudio.CLI
                 else
                 {
                     stdout.WriteLine($"PathID:       {handle.PathID}");
-                    stdout.WriteLine($"Name:         {handle.Name}");
-                    stdout.WriteLine($"Type:         {handle.TypeString} ({(int)handle.Type})");
+                    stdout.WriteLine($"Name:         {item.Name}");
+                    stdout.WriteLine($"Type:         {item.TypeString} ({(int)item.Type})");
                     stdout.WriteLine($"SourceFile:   {handle.SerializedFileName}");
                     stdout.WriteLine($"OriginalPath: {handle.OriginalPath}");
-                    if (!string.IsNullOrEmpty(handle.Container))
+                    if (!string.IsNullOrEmpty(item.Container))
                     {
-                        stdout.WriteLine($"Container:    {handle.Container}");
+                        stdout.WriteLine($"Container:    {item.Container}");
                     }
                     stdout.WriteLine($"ByteRange:    {handle.ByteStart}..{handle.ByteStart + handle.ByteSize} ({handle.ByteSize} bytes)");
+                    if (item.FullSize != handle.ByteSize)
+                    {
+                        stdout.WriteLine($"FullSize:     {item.FullSize} bytes");
+                    }
                     stdout.WriteLine($"UnityVersion: {handle.UnityVersion}");
                     stdout.WriteLine($"HasTypeTree:  {hasTypeTree}");
                     if (!string.IsNullOrEmpty(typeTreeDump))
@@ -670,9 +713,8 @@ namespace AssetStudio.CLI
             string? serializedFileName = null;
             long? pathId = null;
             var requestedTypes = new HashSet<ClassIDType>();
-            ImageFormat imageFormat = ImageFormat.Png;
+            var options = new ExportOptionsState();
             bool dryRun = false;
-            ModelExportFormat modelFormat = ModelExportFormat.Glb;
             string? assembliesDir = null;
             string? reportPath = null;
             OutputFormat outputFormat = OutputFormat.Text;
@@ -734,10 +776,11 @@ namespace AssetStudio.CLI
                 else if (string.Equals(arg, "--image-format", StringComparison.Ordinal))
                 {
                     if (!TryReadOptionValue(args, ref i, "--image-format", stderr, out string? imgVal)
-                        || !TryParseImageFormat(imgVal!, stderr, out imageFormat))
+                        || !TryParseImageFormat(imgVal!, stderr, out var imageFormat))
                     {
                         return ExitInvalidArguments;
                     }
+                    options.ConvertTextureFormat = imageFormat;
                 }
                 else if (string.Equals(arg, "--model-format", StringComparison.Ordinal))
                 {
@@ -746,9 +789,30 @@ namespace AssetStudio.CLI
                         return ExitInvalidArguments;
                     }
 
-                    if (!CliAssetExporter.TryParseModelFormat(modelVal!, out modelFormat))
+                    if (!CliAssetExporter.TryParseModelFormat(modelVal!, out var modelFormat))
                     {
                         return InvalidArg(stderr, $"Unsupported model format '{modelVal}'. Supported: glb, gltf, fbx.");
+                    }
+                    options.ModelFormat = modelFormat;
+                }
+                else if (arg == "--audio-mode")
+                {
+                    if (!TryReadOptionValue(args, ref i, arg, stderr, out string? audioMode))
+                    {
+                        return ExitInvalidArguments;
+                    }
+
+                    if (string.Equals(audioMode, "wav", StringComparison.OrdinalIgnoreCase))
+                    {
+                        options.ConvertAudio = true;
+                    }
+                    else if (string.Equals(audioMode, "preserve", StringComparison.OrdinalIgnoreCase))
+                    {
+                        options.ConvertAudio = false;
+                    }
+                    else
+                    {
+                        return InvalidArg(stderr, $"Unsupported audio mode '{audioMode}'. Supported: wav, preserve.");
                     }
                 }
                 else if (string.Equals(arg, "--assemblies", StringComparison.Ordinal))
@@ -805,14 +869,9 @@ namespace AssetStudio.CLI
                 return InvalidArg(stderr, "Use --file and --path-id together to identify an asset.");
 
             bool hasSelection = pathId.HasValue || nameFilter != null;
-            if (requestedTypes.Count == 0 && hasSelection)
-                requestedTypes.UnionWith(CliAssetExporter.AllTypes);
-            else if (requestedTypes.Count == 0)
+            if (requestedTypes.Count == 0)
             {
-                requestedTypes.Add(ClassIDType.Texture2D);
-                requestedTypes.Add(ClassIDType.Texture2DArray);
-                requestedTypes.Add(ClassIDType.TextAsset);
-                requestedTypes.Add(ClassIDType.Mesh);
+                requestedTypes.UnionWith(CliAssetExporter.AllTypes);
             }
 
             if (!Directory.Exists(targetPath) && !File.Exists(targetPath))
@@ -821,386 +880,170 @@ namespace AssetStudio.CLI
                 return ExitRuntimeError;
             }
 
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string fullOutputRoot = string.Empty;
+            bool structuredJsonStdout = outputFormat == OutputFormat.Json;
+            var diagnostics = new List<ExportDiagnostic>();
+            var missingDependencies = new HashSet<string>(StringComparer.Ordinal);
+            int exportedCount = 0;
+            int skippedCount = 0;
+            int partialCount = 0;
+            int failedCount = 0;
+            int remainingCount = 1;
+
             try
             {
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                string fullOutputRoot = Path.GetFullPath(outputDir);
-                bool structuredJsonStdout = outputFormat == OutputFormat.Json;
-
-                void WriteProgress(string line)
-                {
-                    if (!structuredJsonStdout)
-                    {
-                        stdout.WriteLine(line);
-                    }
-                }
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return FinalizeCancelledExport(
-                        sw,
-                        targetPath,
-                        fullOutputRoot,
-                        dryRun,
-                        requestedTypes,
-                        imageFormat,
-                        modelFormat,
-                        assembliesDir,
-                        reportPath,
-                        structuredJsonStdout,
-                        exportedCount: 0,
-                        skippedCount: 0,
-                        failedCount: 0,
-                        cancelledCount: 1,
-                        missingDependencies: Array.Empty<string>(),
-                        diagnostics: new List<ExportDiagnostic>(),
-                        stdout,
-                        stderr);
-                }
+                fullOutputRoot = Path.GetFullPath(outputDir);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 using var assetsManager = CreateHeadlessAssetsManager(useDecompressionCache, targetPath, stderr);
-                LoadPath(assetsManager, targetPath);
-                HashSet<Texture2D>? normalMaps = null;
+                LoadPath(assetsManager, targetPath, cancellationToken);
+                var selection = SelectAssets(assetsManager, requestedTypes, nameFilter, serializedFileName, pathId, cancellationToken,
+                    onPresentationError: (handle, error) => RecordFailure(handle, handle.Name, error, partial: false, code: "ReadAssetPresentation"));
+                var items = AssetExportService.OrderConvertedAssetsForExport(selection);
+                cancellationToken.ThrowIfCancellationRequested();
 
-                var handles = assetsManager.ProjectIndex.GetHandles()
-                    .Where(h => requestedTypes.Contains(h.Type))
-                    .Where(h => !pathId.HasValue || (h.PathID == pathId.Value
-                        && string.Equals(h.SerializedFileName, serializedFileName, StringComparison.OrdinalIgnoreCase)))
-                    .Where(h => MatchesListFilter(h, nameFilter))
-                    .OrderBy(h => h.SerializedFileName, StringComparer.Ordinal)
-                    .ThenBy(h => h.PathID)
-                    .ToList();
-
-                if (hasSelection && handles.Count == 0)
+                if (hasSelection && items.Count == 0 && failedCount == 0)
                     throw new InvalidDataException("No exportable asset matches the requested selection.");
-                if (pathId.HasValue && handles.Count > 1)
+                if (pathId.HasValue && items.Count + failedCount > 1)
                     throw new InvalidDataException($"Multiple assets match '{serializedFileName}' and PathID {pathId}. Specify the input bundle or serialized file.");
 
-                var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-                var reservedPaths = new HashSet<string>(pathComparer);
-                var diagnostics = new List<ExportDiagnostic>();
-                var missingDependencies = new HashSet<string>(StringComparer.Ordinal);
-                var extraExporter = new CliAssetExporter(
-                    assetsManager,
-                    new CliExportSettings
-                    {
-                        ImageFormat = imageFormat,
-                        ModelFormat = modelFormat,
-                        AssembliesDirectory = assembliesDir,
-                        DryRun = dryRun,
-                        SuppressStdoutProgress = structuredJsonStdout
-                    },
-                    stdout,
-                    stderr,
-                    diagnostics,
-                    missingDependencies);
-
-                int exportedCount = 0;
-                int skippedCount = 0;
-                int failedCount = 0;
-                int processedCount = 0;
-                bool wasCancelled = false;
-
-                foreach (var handle in handles)
+                remainingCount = items.Count;
+                var modelHandles = items.Where(item => ContextualModelExport.CanExport(item.Type))
+                    .Select(item => item.Handle!)
+                    .ToArray();
+                var modelHierarchy = modelHandles.Length == 0
+                    ? null
+                    : ContextualModelExport.PrepareHierarchy(assetsManager, modelHandles, cancellationToken);
+                var context = new ExportConversionContext(assetsManager)
                 {
-                    if (cancellationToken.IsCancellationRequested)
+                    CancellationToken = cancellationToken,
+                    DryRun = dryRun,
+                    OutputRoot = fullOutputRoot,
+                    OverwriteExistingFiles = true,
+                    FileExported = (item, path) =>
                     {
-                        wasCancelled = true;
-                        break;
+                        exportedCount++;
+                        if (!structuredJsonStdout)
+                        {
+                            stdout.WriteLine(dryRun
+                                ? $"[dry-run] {item.TypeString} {item.PathID} -> {path}"
+                                : $"Exported: {path}");
+                        }
                     }
+                };
+                var exporter = new CliAssetExporter(assembliesDir, stderr, diagnostics, missingDependencies);
 
-                    processedCount++;
-                    string baseName = !string.IsNullOrWhiteSpace(handle.Name)
-                        ? handle.Name
-                        : $"{handle.TypeString}_{handle.PathID.ToString(CultureInfo.InvariantCulture)}";
-
+                foreach (var item in items)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int exportedBefore = exportedCount;
+                    var handle = item.Handle!;
+                    Object? asset = null;
                     try
                     {
-                        var obj = assetsManager.ResolveHandle(handle);
-                        if (obj == null)
+                        asset = AssetExportService.ShouldSkipConvertedAsset(item) ? null : item.Asset;
+                        var exportPath = AssetExportService.GetExportDirectory(fullOutputRoot, item, options.AssetGrouping);
+                        bool converted = asset != null && (ContextualModelExport.CanExport(item.Type)
+                            ? ContextualModelExport.Export(item, exportPath, context, options, hierarchy: modelHierarchy,
+                                gltfStats: stats =>
+                                {
+                                    foreach (var diagnostic in stats.MaterialDiagnostics.Where(diagnostic => diagnostic.HasApproximations))
+                                    {
+                                        diagnostics.Add(diagnostic.ToExportDiagnostic(handle.SerializedFileName, item.PathID));
+                                    }
+                                })
+                            : AssetExportService.ExportStandardConvertedAsset(
+                                item, exportPath, context, options, exporter.GetAssemblyLoader(item, dryRun)));
+                        if (!converted)
                         {
+                            exporter.RecordSkipped(item, asset);
                             skippedCount++;
-                            diagnostics.Add(new ExportDiagnostic
-                            {
-                                Severity = ExportDiagnosticSeverity.Warning,
-                                Outcome = ExportItemOutcome.Skipped,
-                                Code = "ResolveFailed",
-                                AssetName = baseName,
-                                AssetType = handle.Type.ToString(),
-                                SourceFile = handle.SerializedFileName ?? string.Empty,
-                                PathId = handle.PathID,
-                                Message = "Asset handle could not be resolved from its serialized file."
-                            });
-                            continue;
-                        }
-
-                        baseName = GetExportBaseName(handle, obj);
-                        string typeFolder = handle.Type.ToString();
-
-                        switch (handle.Type)
-                        {
-                            case ClassIDType.Texture2D when obj is Texture2D tex2d:
-                            {
-                                string outPath = ResolveSafeOutputPath(fullOutputRoot, typeFolder, baseName, imageFormat.GetFileExtension(), reservedPaths);
-                                if (dryRun)
-                                {
-                                    WriteProgress($"[dry-run] Texture2D {handle.PathID} -> {outPath}");
-                                    exportedCount++;
-                                }
-                                else
-                                {
-                                    normalMaps ??= AssetExportHelper.BuildKnownNormalMapLookup(assetsManager.assetsFileList);
-                                    if (!AssetExportHelper.ExportTextureToFile(tex2d, outPath, imageFormat, normalMaps.Contains(tex2d)))
-                                    {
-                                        skippedCount++;
-                                        var streamPath = tex2d.m_StreamData?.path ?? string.Empty;
-                                        if (!string.IsNullOrEmpty(streamPath))
-                                        {
-                                            missingDependencies.Add(streamPath);
-                                        }
-                                        diagnostics.Add(new ExportDiagnostic
-                                        {
-                                            Severity = ExportDiagnosticSeverity.Warning,
-                                            Outcome = ExportItemOutcome.Skipped,
-                                            Code = string.IsNullOrEmpty(streamPath) ? "DecodeFailed" : "MissingStreamedResource",
-                                            AssetName = baseName,
-                                            AssetType = handle.Type.ToString(),
-                                            SourceFile = handle.SerializedFileName ?? string.Empty,
-                                            PathId = handle.PathID,
-                                            FieldOrResource = streamPath,
-                                            Message = string.IsNullOrEmpty(streamPath)
-                                                ? $"Texture2D '{baseName}' ({tex2d.m_TextureFormat}) could not be decoded."
-                                                : $"Texture2D '{baseName}' could not be decoded (streamed resource: {streamPath})."
-                                        });
-                                        break;
-                                    }
-                                    WriteProgress($"Exported: {outPath}");
-                                    exportedCount++;
-                                }
-                                break;
-                            }
-                            case ClassIDType.Cubemap when obj is Cubemap:
-                            case ClassIDType.Texture2DArray when obj is Texture2DArray:
-                            {
-                                var converter = obj is Cubemap cube ? Texture2DArrayConverter.FromCubemap(cube) : new Texture2DArrayConverter((Texture2DArray)obj);
-                                if (converter.IsTruncated || !converter.IsFormatSupported || converter.SliceCount <= 0)
-                                {
-                                    skippedCount++;
-                                    diagnostics.Add(new ExportDiagnostic
-                                    {
-                                        Severity = ExportDiagnosticSeverity.Warning, Outcome = ExportItemOutcome.Skipped,
-                                        Code = "DecodeFailed", AssetName = baseName, AssetType = handle.TypeString,
-                                        SourceFile = handle.SerializedFileName ?? string.Empty, PathId = handle.PathID,
-                                        Message = $"Cannot decode {handle.TypeString} '{baseName}' ({converter.Format})."
-                                    });
-                                    break;
-                                }
-                                string ReserveSlice(string name) => ResolveSafeOutputPath(fullOutputRoot, typeFolder, name,
-                                    imageFormat.GetFileExtension(), reservedPaths);
-                                if (dryRun)
-                                {
-                                    for (int slice = 0; slice < converter.SliceCount; slice++)
-                                    {
-                                        string path = ReserveSlice(converter.GetSliceName(baseName, slice));
-                                        WriteProgress($"[dry-run] {handle.TypeString} {handle.PathID}[{slice}] -> {path}");
-                                        exportedCount++;
-                                    }
-                                }
-                                else
-                                {
-                                    exportedCount += AssetExportHelper.ExportTextureSlices(converter, baseName, imageFormat, name =>
-                                    {
-                                        string path = ReserveSlice(name);
-                                        EnsureParentDirectory(path);
-                                        return path;
-                                    });
-                                }
-                                break;
-                            }
-                            case ClassIDType.TextAsset when obj is TextAsset textAsset:
-                            {
-                                string extension = AssetExportHelper.GetTextAssetExtension(baseName, handle.Container, () => textAsset.m_Script, restoreExtension: true);
-                                string outPath = ResolveSafeOutputPath(fullOutputRoot, typeFolder,
-                                    AssetExportHelper.GetTextAssetBaseName(baseName, extension), extension, reservedPaths);
-                                if (dryRun)
-                                {
-                                    WriteProgress($"[dry-run] TextAsset {handle.PathID} -> {outPath}");
-                                    exportedCount++;
-                                }
-                                else
-                                {
-                                    EnsureParentDirectory(outPath);
-                                    AssetExportHelper.WriteBytesExport(outPath, textAsset.m_Script);
-                                    WriteProgress($"Exported: {outPath}");
-                                    exportedCount++;
-                                }
-                                break;
-                            }
-                            case ClassIDType.Mesh when obj is Mesh mesh:
-                            {
-                                mesh.EnsureProcessed();
-                                if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
-                                {
-                                    skippedCount++;
-                                    diagnostics.Add(new ExportDiagnostic
-                                    {
-                                        Severity = ExportDiagnosticSeverity.Warning,
-                                        Outcome = ExportItemOutcome.Skipped,
-                                        Code = "EmptyGeometry",
-                                        AssetName = baseName,
-                                        AssetType = handle.Type.ToString(),
-                                        SourceFile = handle.SerializedFileName ?? string.Empty,
-                                        PathId = handle.PathID,
-                                        Message = $"Mesh '{baseName}' has no vertex data."
-                                    });
-                                    break;
-                                }
-
-                                string outPath = ResolveSafeOutputPath(fullOutputRoot, typeFolder, baseName, ".obj", reservedPaths);
-                                if (dryRun)
-                                {
-                                    WriteProgress($"[dry-run] Mesh {handle.PathID} -> {outPath}");
-                                    exportedCount++;
-                                }
-                                else
-                                {
-                                    EnsureParentDirectory(outPath);
-                                    if (AssetExportHelper.ExportMeshToObj(mesh, outPath))
-                                    {
-                                        WriteProgress($"Exported: {outPath}");
-                                        exportedCount++;
-                                    }
-                                    else
-                                    {
-                                        skippedCount++;
-                                        diagnostics.Add(new ExportDiagnostic
-                                        {
-                                            Severity = ExportDiagnosticSeverity.Warning,
-                                            Outcome = ExportItemOutcome.Skipped,
-                                            Code = "EmptyGeometry",
-                                            AssetName = baseName,
-                                            AssetType = handle.Type.ToString(),
-                                            SourceFile = handle.SerializedFileName ?? string.Empty,
-                                            PathId = handle.PathID,
-                                            Message = $"Mesh '{baseName}' produced no writable OBJ geometry."
-                                        });
-                                    }
-                                }
-                                break;
-                            }
-                            default:
-                            {
-                                int written = extraExporter.Export(handle, obj, fullOutputRoot, baseName, reservedPaths, cancellationToken);
-                                if (written > 0)
-                                {
-                                    exportedCount += written;
-                                }
-                                else
-                                {
-                                    skippedCount++;
-                                }
-                                break;
-                            }
                         }
                     }
-                    catch (OperationCanceledException)
+                    catch (Exception ex) when (asset is AudioClip && ex is (FileNotFoundException or DirectoryNotFoundException or EndOfStreamException))
                     {
-                        wasCancelled = true;
-                        break;
+                        exporter.RecordSkipped(item, asset, ex);
+                        skippedCount++;
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        failedCount++;
-                        stderr.WriteLine($"Failed: {handle.Type} {handle.PathID} ({baseName}): {ex.Message}");
-                        diagnostics.Add(new ExportDiagnostic
-                        {
-                            Severity = ExportDiagnosticSeverity.Error,
-                            Outcome = ExportItemOutcome.Failed,
-                            Code = "ExportError",
-                            AssetName = baseName,
-                            AssetType = handle.Type.ToString(),
-                            SourceFile = handle.SerializedFileName ?? string.Empty,
-                            PathId = handle.PathID,
-                            Message = ex.Message
-                        });
+                        RecordFailure(handle, item.Name, ex, exportedCount > exportedBefore);
                     }
-                }
-
-                if (wasCancelled)
-                {
-                    int remainingCount = Math.Max(1, handles.Count - processedCount);
-                    return FinalizeCancelledExport(
-                        sw,
-                        targetPath,
-                        fullOutputRoot,
-                        dryRun,
-                        requestedTypes,
-                        imageFormat,
-                        modelFormat,
-                        assembliesDir,
-                        reportPath,
-                        structuredJsonStdout,
-                        exportedCount,
-                        skippedCount,
-                        failedCount,
-                        remainingCount,
-                        missingDependencies.OrderBy(s => s, StringComparer.Ordinal).ToList(),
-                        diagnostics,
-                        stdout,
-                        stderr);
+                    finally
+                    {
+                        item.ClearAsset();
+                    }
+                    remainingCount--;
                 }
 
                 sw.Stop();
-                var outcomeStatus = ExportReport.ComputeOutcomeStatus(exportedCount, skippedCount, partialCount: 0, failedCount);
-                ExportReport? report = null;
+                var outcomeStatus = ExportReport.ComputeOutcomeStatus(exportedCount, skippedCount, partialCount, failedCount);
                 if (!string.IsNullOrWhiteSpace(reportPath) || structuredJsonStdout)
                 {
-                    report = BuildCliExportReport(
-                        outcomeStatus,
-                        sw.ElapsedMilliseconds,
-                        targetPath,
-                        fullOutputRoot,
-                        dryRun,
-                        requestedTypes,
-                        imageFormat,
-                        modelFormat,
-                        assembliesDir,
-                        exportedCount,
-                        skippedCount,
-                        failedCount,
-                        cancelledCount: 0,
-                        missingDependencies.OrderBy(s => s, StringComparer.Ordinal).ToList(),
-                        diagnostics);
-
+                    var report = BuildCliExportReport(
+                        outcomeStatus, sw.ElapsedMilliseconds, targetPath, fullOutputRoot, dryRun,
+                        requestedTypes, options, assembliesDir,
+                        exportedCount, skippedCount, partialCount, failedCount, cancelledCount: 0,
+                        missingDependencies.OrderBy(s => s, StringComparer.Ordinal).ToList(), diagnostics);
                     if (!string.IsNullOrWhiteSpace(reportPath))
                     {
                         report.WriteJson(reportPath);
                     }
+                    if (structuredJsonStdout)
+                    {
+                        stdout.WriteLine(report.ToJson());
+                    }
                 }
 
-                if (structuredJsonStdout)
+                if (!structuredJsonStdout)
                 {
-                    stdout.WriteLine(report!.ToJson());
-                }
-                else
-                {
+                    string partialSuffix = partialCount > 0 ? $", {partialCount} partial" : string.Empty;
                     string failedSuffix = failedCount > 0 ? $", {failedCount} failed" : string.Empty;
                     stdout.WriteLine(dryRun
-                        ? $"Dry-run complete: {exportedCount} planned, {skippedCount} skipped{failedSuffix}."
-                        : $"Export complete: {exportedCount} exported, {skippedCount} skipped{failedSuffix}.");
+                        ? $"Dry-run complete: {exportedCount} planned, {skippedCount} skipped{partialSuffix}{failedSuffix}."
+                        : $"Export complete: {exportedCount} exported, {skippedCount} skipped{partialSuffix}{failedSuffix}.");
                 }
 
                 return MapOutcomeToExitCode(outcomeStatus);
             }
             catch (OperationCanceledException)
             {
-                stderr.WriteLine("Export cancelled.");
-                return ExitCancelled;
+                return FinalizeCancelledExport(
+                    sw, targetPath, fullOutputRoot, dryRun, requestedTypes, options,
+                    assembliesDir, reportPath, structuredJsonStdout, exportedCount, skippedCount, partialCount,
+                    failedCount, Math.Max(1, remainingCount),
+                    missingDependencies.OrderBy(s => s, StringComparer.Ordinal).ToList(), diagnostics, stdout, stderr);
             }
             catch (Exception ex)
             {
                 stderr.WriteLine($"Error exporting '{targetPath}': {ex.Message}");
                 return ExitRuntimeError;
+            }
+
+            void RecordFailure(AssetHandle handle, string assetName, Exception error, bool partial, string code = "ExportError")
+            {
+                if (partial)
+                {
+                    partialCount++;
+                }
+                else
+                {
+                    failedCount++;
+                }
+
+                stderr.WriteLine($"Failed: {handle.TypeString} {handle.PathID} ({assetName}): {error.Message}");
+                diagnostics.Add(new ExportDiagnostic
+                {
+                    Severity = ExportDiagnosticSeverity.Error,
+                    Outcome = partial ? ExportItemOutcome.Partial : ExportItemOutcome.Failed,
+                    Code = code,
+                    AssetName = assetName,
+                    AssetType = handle.TypeString,
+                    SourceFile = handle.SerializedFileName,
+                    PathId = handle.PathID,
+                    Message = error.Message
+                });
             }
         }
 
@@ -1218,13 +1061,13 @@ namespace AssetStudio.CLI
             string fullOutputRoot,
             bool dryRun,
             HashSet<ClassIDType> requestedTypes,
-            ImageFormat imageFormat,
-            ModelExportFormat modelFormat,
+            ExportOptionsState options,
             string? assembliesDir,
             string? reportPath,
             bool structuredJsonStdout,
             int exportedCount,
             int skippedCount,
+            int partialCount,
             int failedCount,
             int cancelledCount,
             IReadOnlyList<string> missingDependencies,
@@ -1240,11 +1083,11 @@ namespace AssetStudio.CLI
                 fullOutputRoot,
                 dryRun,
                 requestedTypes,
-                imageFormat,
-                modelFormat,
+                options,
                 assembliesDir,
                 exportedCount,
                 skippedCount,
+                partialCount,
                 failedCount,
                 cancelledCount,
                 missingDependencies,
@@ -1271,11 +1114,11 @@ namespace AssetStudio.CLI
             string fullOutputRoot,
             bool dryRun,
             HashSet<ClassIDType> requestedTypes,
-            ImageFormat imageFormat,
-            ModelExportFormat modelFormat,
+            ExportOptionsState options,
             string? assembliesDir,
             int exportedCount,
             int skippedCount,
+            int partialCount,
             int failedCount,
             int cancelledCount,
             IReadOnlyList<string> missingDependencies,
@@ -1296,133 +1139,20 @@ namespace AssetStudio.CLI
                 Options = new SortedDictionary<string, string>(StringComparer.Ordinal)
                 {
                     ["types"] = string.Join(",", requestedTypes.Select(t => t.ToString()).OrderBy(s => s, StringComparer.Ordinal)),
-                    ["imageFormat"] = imageFormat.ToString().ToLowerInvariant(),
-                    ["modelFormat"] = modelFormat.ToString().ToLowerInvariant(),
+                    ["imageFormat"] = options.ConvertTextureFormat.ToString().ToLowerInvariant(),
+                    ["modelFormat"] = options.ModelFormat.ToString().ToLowerInvariant(),
+                    ["audioMode"] = options.ConvertAudio ? "wav" : "preserve",
                     ["assemblies"] = assembliesDir ?? string.Empty,
                     ["dryRun"] = dryRun.ToString(CultureInfo.InvariantCulture)
                 },
                 ExportedCount = exportedCount,
                 SkippedCount = skippedCount,
-                PartialCount = 0,
+                PartialCount = partialCount,
                 FailedCount = failedCount,
                 CancelledCount = cancelledCount,
                 MissingDependencies = missingDependencies.ToList(),
                 Diagnostics = diagnostics
             };
-        }
-
-        public static string ResolveSafeOutputPath(
-            string outputRoot,
-            string subDirectory,
-            string rawAssetName,
-            string extension,
-            ISet<string> reservedPaths)
-        {
-            if (string.IsNullOrWhiteSpace(outputRoot))
-            {
-                throw new ArgumentException("Output root must not be empty.", nameof(outputRoot));
-            }
-
-            string normalizedRoot = Path.GetFullPath(outputRoot);
-            string rootWithSep = normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
-                ? normalizedRoot
-                : normalizedRoot + Path.DirectorySeparatorChar;
-
-            string safeFolder = SanitizePathSegment(subDirectory, "Assets");
-            string safeName = SanitizeFileName(rawAssetName, "unnamed");
-            string safeExt = string.IsNullOrWhiteSpace(extension)
-                ? string.Empty
-                : (extension.StartsWith('.') ? extension : "." + extension);
-
-            string folderPath = Path.GetFullPath(Path.Combine(normalizedRoot, safeFolder));
-            EnsurePathInsideRoot(folderPath, rootWithSep);
-
-            string candidate = Path.GetFullPath(Path.Combine(folderPath, safeName + safeExt));
-            EnsurePathInsideRoot(candidate, rootWithSep);
-
-            int suffix = 1;
-            while (!reservedPaths.Add(candidate))
-            {
-                candidate = Path.GetFullPath(Path.Combine(folderPath, $"{safeName}_{suffix.ToString(CultureInfo.InvariantCulture)}{safeExt}"));
-                EnsurePathInsideRoot(candidate, rootWithSep);
-                suffix++;
-            }
-
-            return candidate;
-        }
-
-        private static void EnsurePathInsideRoot(string candidateFullPath, string rootWithSeparator)
-        {
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            if (!candidateFullPath.StartsWith(rootWithSeparator, comparison))
-            {
-                throw new InvalidOperationException($"Resolved output path escapes the configured output root: {candidateFullPath}");
-            }
-        }
-
-        private static string SanitizePathSegment(string? segment, string fallback)
-        {
-            return SanitizeFileName(segment, fallback);
-        }
-
-        private static string SanitizeFileName(string? rawName, string fallback)
-        {
-            if (string.IsNullOrWhiteSpace(rawName))
-            {
-                return fallback;
-            }
-
-            // Collapse traversal sequences and directory separators so asset names never escape outputRoot.
-            string cleaned = rawName
-                .Replace('\\', '_')
-                .Replace('/', '_')
-                .Replace(':', '_')
-                .Replace("..", "_", StringComparison.Ordinal);
-
-            var invalidChars = Path.GetInvalidFileNameChars();
-            var sb = new StringBuilder(cleaned.Length);
-            foreach (char c in cleaned)
-            {
-                if (Array.IndexOf(invalidChars, c) >= 0 || char.IsControl(c))
-                {
-                    sb.Append('_');
-                }
-                else
-                {
-                    sb.Append(c);
-                }
-            }
-
-            string result = sb.ToString().Trim().TrimEnd('.');
-            if (string.IsNullOrEmpty(result) || result == "." || result == "..")
-            {
-                return fallback;
-            }
-
-            return result;
-        }
-
-        private static string GetExportBaseName(AssetHandle handle, Object obj)
-        {
-            string? name = obj is NamedObject named && !string.IsNullOrWhiteSpace(named.m_Name)
-                ? named.m_Name
-                : handle.Name;
-
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                name = $"{handle.TypeString}_{handle.PathID.ToString(CultureInfo.InvariantCulture)}";
-            }
-
-            return name;
-        }
-
-        private static void EnsureParentDirectory(string filePath)
-        {
-            string? dir = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
         }
 
         internal static AssetsManager CreateHeadlessAssetsManager(bool useDecompressionCache, string targetPath, TextWriter stderr, bool lazyLoading = true)
@@ -1442,37 +1172,67 @@ namespace AssetStudio.CLI
             return useDecompressionCache ? CliCaching.Attach(assetsManager, targetPath, stderr) : assetsManager;
         }
 
-        private static void LoadPath(AssetsManager assetsManager, string targetPath)
+        internal static void LoadPath(AssetsManager assetsManager, string targetPath, CancellationToken cancellationToken)
         {
             if (Directory.Exists(targetPath))
             {
-                assetsManager.LoadFolder(targetPath);
+                assetsManager.LoadFolder(targetPath, cancellationToken);
             }
             else
             {
-                assetsManager.LoadFiles(targetPath);
+                assetsManager.AutoLoadCatalogDependencies = true;
+                assetsManager.AutoLoadExternalDependencies = true;
+                assetsManager.LoadFiles(
+                    new[] { targetPath }, cancellationToken, includeCatalogDependenciesWhenLazy: true);
             }
         }
 
-        private static bool MatchesListFilter(AssetHandle handle, string? filter) =>
-            string.IsNullOrEmpty(filter)
-            || handle.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
-            || handle.Container.Contains(filter, StringComparison.OrdinalIgnoreCase)
-            || handle.SerializedFileName.Contains(filter, StringComparison.OrdinalIgnoreCase);
-
-        private static bool MatchesFileFilter(AssetHandle handle, string fileFilter)
+        private static IEnumerable<AssetItem> SelectAssets(
+            AssetsManager assetsManager,
+            IReadOnlySet<ClassIDType>? types,
+            string? filter,
+            string? fileFilter,
+            long? pathId,
+            CancellationToken cancellationToken,
+            bool displayAll = true,
+            bool includeFullSize = false,
+            Action<AssetHandle, Exception>? onPresentationError = null)
         {
-            if (string.Equals(handle.SerializedFileName, fileFilter, StringComparison.OrdinalIgnoreCase))
+            var searchText = filter?.Trim();
+            var textFilter = AssetListQuery.TextFilter.Create(searchText);
+            var singleType = types?.Count == 1 ? (ClassIDType?)types.Single() : null;
+            foreach (var (handle, ordinal) in ProjectLoadingService.EnumerateAssetHandles(assetsManager, singleType, pathId, cancellationToken))
             {
-                return true;
+                if ((types != null && !types.Contains(handle.Type))
+                    || (!displayAll && !ProjectLoadingService.IsLazyExportableType(handle.Type))
+                    || (fileFilter != null && !MatchesFileFilter(handle.SerializedFileName, handle.OriginalPath, fileFilter)))
+                {
+                    continue;
+                }
+
+                AssetItem item;
+                try
+                {
+                    item = ProjectLoadingService.CreateAssetItem(handle, ordinal, includeFullSize);
+                }
+                catch (Exception ex) when (onPresentationError != null && ex is not OperationCanceledException)
+                {
+                    onPresentationError(handle, ex);
+                    continue;
+                }
+
+                if (textFilter == null || textFilter.Matches(item)
+                    || handle.SerializedFileName.Contains(searchText!, StringComparison.OrdinalIgnoreCase))
+                {
+                    yield return item;
+                }
             }
-            if (!string.IsNullOrEmpty(handle.OriginalPath)
-                && handle.OriginalPath.EndsWith(fileFilter, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-            return handle.SerializedFileName.Contains(fileFilter, StringComparison.OrdinalIgnoreCase);
         }
+
+        private static bool MatchesFileFilter(string serializedFileName, string? originalPath, string fileFilter) =>
+            string.Equals(serializedFileName, fileFilter, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(originalPath, fileFilter,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
         private static bool IsHelpToken(string arg) =>
             string.Equals(arg, "--help", StringComparison.Ordinal)
@@ -1540,29 +1300,13 @@ namespace AssetStudio.CLI
 
         private static bool TryParseExportableType(string raw, TextWriter stderr, out ClassIDType classId)
         {
-            switch (raw.ToLowerInvariant())
+            if (CliAssetExporter.TryParseType(raw, out classId))
             {
-                case "texture2d":
-                    classId = ClassIDType.Texture2D;
-                    return true;
-                case "texture2darray":
-                    classId = ClassIDType.Texture2DArray;
-                    return true;
-                case "textasset":
-                    classId = ClassIDType.TextAsset;
-                    return true;
-                case "mesh":
-                    classId = ClassIDType.Mesh;
-                    return true;
-                default:
-                    if (CliAssetExporter.TryParseType(raw, out classId))
-                    {
-                        return true;
-                    }
-
-                    stderr.WriteLine($"Error: unsupported export type '{raw}'. Supported: {CliAssetExporter.SupportedTypeList}.");
-                    return false;
+                return true;
             }
+
+            stderr.WriteLine($"Error: unsupported export type '{raw}'. Supported: {CliAssetExporter.SupportedTypeList}.");
+            return false;
         }
 
         private static bool TryParseImageFormat(string raw, TextWriter stderr, out ImageFormat format)
@@ -1625,12 +1369,12 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {ObjectExportUsage}");
             writer.WriteLine("  AssetStudio.CLI extract-bundle <input file> --output <directory>");
             writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv]");
-            writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <substring>] [--format text|json|jsonl|csv]");
-            writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name>] [--format text|json]");
-            writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--filter <substring>] [--file <serialized file name> --path-id <id>] [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--assemblies <Managed folder>] [--format text|json] [--report <json file>] [--dry-run]");
+            writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <text>] [--file <name or source path>] [--path-id <id>] [--exportable] [--format text|json|jsonl|csv]");
+            writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name or source path>] [--format text|json]");
+            writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--filter <substring>] [--file <serialized file name> --path-id <id>] [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--audio-mode wav|preserve] [--assemblies <Managed folder>] [--format text|json] [--report <json file>] [--dry-run]");
             writer.WriteLine($"  AssetStudio.CLI {CliBatchExportCommand.Usage}");
             writer.WriteLine($"      export types: {CliAssetExporter.SupportedTypeList}");
-            writer.WriteLine("      without --type: all supported types for a selection, or Texture2D, Texture2DArray, TextAsset and Mesh for bulk export");
+            writer.WriteLine("      without --type: all supported types");
             writer.WriteLine("      exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 3=partial failure, 130=cancelled");
             writer.WriteLine("  AssetStudio.CLI capture-keys <path> [--exe <game executable>] [--timeout <seconds>] [--format text|json]");
             writer.WriteLine();

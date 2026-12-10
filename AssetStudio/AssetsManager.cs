@@ -202,6 +202,7 @@ namespace AssetStudio
         internal ConcurrentDictionary<string, BinaryReader> resourceFileReaders = new ConcurrentDictionary<string, BinaryReader>(StringComparer.OrdinalIgnoreCase);
         // Tracks every registered resource BinaryReader so Clear() disposes overwritten duplicates too.
         private readonly ConcurrentBag<BinaryReader> ownedResourceReaders = new ConcurrentBag<BinaryReader>();
+        private readonly ConcurrentQueue<AssetContainerReference> pendingAssetContainers = new();
 
         private ConcurrentDictionary<string, byte> assetsFileListHash = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         private ConcurrentDictionary<string, System.Threading.ManualResetEventSlim> assetsFileLoadEvents = new ConcurrentDictionary<string, System.Threading.ManualResetEventSlim>(StringComparer.OrdinalIgnoreCase);
@@ -750,6 +751,11 @@ namespace AssetStudio
             LoadFilesAsync(files, cancellationToken).GetAwaiter().GetResult();
         }
 
+        public void LoadFiles(string?[] files, CancellationToken cancellationToken, bool includeCatalogDependenciesWhenLazy)
+        {
+            LoadFilesAsync(false, files, cancellationToken, includeCatalogDependenciesWhenLazy).GetAwaiter().GetResult();
+        }
+
         public async System.Threading.Tasks.Task LoadFilesAsync(params string?[] files)
         {
             await LoadFilesAsync(false, files, CancellationToken.None);
@@ -896,7 +902,11 @@ namespace AssetStudio
             LoadFilesAsync(true, files, CancellationToken.None).GetAwaiter().GetResult();
         }
 
-        private async System.Threading.Tasks.Task LoadFilesAsync(bool highPriority, string?[] files, CancellationToken cancellationToken = default)
+        private async System.Threading.Tasks.Task LoadFilesAsync(
+            bool highPriority,
+            string?[] files,
+            CancellationToken cancellationToken = default,
+            bool includeCatalogDependenciesWhenLazy = false)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -958,7 +968,7 @@ namespace AssetStudio
             await LoadAsync(
                 toReadFile,
                 highPriority,
-                allowAutoDependencies: AutoLoadCatalogDependencies && !LazyLoading,
+                allowAutoDependencies: AutoLoadCatalogDependencies && (!LazyLoading || includeCatalogDependenciesWhenLazy),
                 allowExternalCascadeGuard: !LazyLoading,
                 explicitInput: toReadFile.Length == 1 ? toReadFile[0] : null,
                 cancellationToken: cancellationToken,
@@ -1194,7 +1204,7 @@ namespace AssetStudio
                     return;
                 }
 
-                if (allowAutoDependencies && AutoLoadCatalogDependencies && !LazyLoading && !ShouldStopLoading)
+                if (allowAutoDependencies && AutoLoadCatalogDependencies && !ShouldStopLoading)
                 {
                     await ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, configuredThreadCount, () => Interlocked.Increment(ref completedCount));
                 }
@@ -3864,6 +3874,9 @@ namespace AssetStudio
                 inferredFileProjectRoot = null;
                 LruCache.Clear();
                 ProjectIndex.Clear();
+                while (pendingAssetContainers.TryDequeue(out _))
+                {
+                }
 
                 filesToDispose = new List<SerializedFile>(assetsFileList);
                 assetsFileList.Clear();
@@ -4212,7 +4225,7 @@ namespace AssetStudio
                 return;
             }
 
-            List<(PPtr<Object> PPtr, string Container)>? localContainers = null;
+            List<AssetContainerReference>? localContainers = null;
             AssetBundle? parsedAssetBundle = null;
             BuildSettings? parsedBuildSettings = null;
             bool hasGameObjects = false;
@@ -4260,24 +4273,13 @@ namespace AssetStudio
                         {
                             parsedAssetBundle = bundle;
                             name = bundle.m_Name;
-                            localContainers ??= new List<(PPtr<Object>, string)>();
-                            CollectSafeAssetBundleContainersForLazyIndex(bundle, localContainers);
                         }
-                        else if (obj is ResourceManager rm)
+                        else if (obj is ResourceManager)
                         {
                             name = "ResourceManager";
-                            if (rm.m_Container != null && rm.m_Container.Length > 0)
-                            {
-                                localContainers ??= new List<(PPtr<Object>, string)>(rm.m_Container.Length);
-                                foreach (var entry in rm.m_Container)
-                                {
-                                    if (entry.Value != null && !entry.Value.IsNull && !string.IsNullOrEmpty(entry.Key))
-                                    {
-                                        localContainers.Add((entry.Value, entry.Key));
-                                    }
-                                }
-                            }
                         }
+                        localContainers ??= new List<AssetContainerReference>();
+                        localContainers.AddRange(AssetContainerProjection.CollectReferences(obj));
                     }
                     catch
                     {
@@ -4305,7 +4307,7 @@ namespace AssetStudio
 
             if (localContainers != null && localContainers.Count > 0)
             {
-                ApplyLazyContainersToProjectIndex(assetsFile, fileOrigin, localContainers);
+                ApplyIndexedAssetContainers(localContainers);
             }
 
             if (onLazyIndexed != null && !ShouldStopLoading)
@@ -4371,108 +4373,32 @@ namespace AssetStudio
             AssetBundle? assetBundle,
             List<(PPtr<Object> PPtr, string Container)> containers)
         {
-            if (assetBundle?.m_Container == null)
+            foreach (var reference in AssetContainerProjection.CollectReferences(assetBundle))
             {
-                return;
-            }
-
-            var preloadTable = assetBundle.m_PreloadTable;
-            foreach (var entry in assetBundle.m_Container)
-            {
-                var assetInfo = entry.Value;
-                if (assetInfo == null || string.IsNullOrEmpty(entry.Key))
-                {
-                    continue;
-                }
-
-                var directAsset = assetInfo.asset;
-                bool addedDirectAsset = false;
-
-                if (preloadTable != null && preloadTable.Length > 0)
-                {
-                    var preloadIndex = assetInfo.preloadIndex;
-                    var preloadSize = assetInfo.preloadSize;
-                    if (preloadIndex >= 0 && preloadSize > 0 && preloadIndex < preloadTable.Length)
-                    {
-                        long preloadEnd = Math.Min((long)preloadIndex + preloadSize, preloadTable.Length);
-                        for (int k = preloadIndex; k < preloadEnd; k++)
-                        {
-                            var preloadEntry = preloadTable[k];
-                            if (preloadEntry == null || preloadEntry.IsNull)
-                            {
-                                continue;
-                            }
-
-                            containers.Add((preloadEntry, entry.Key));
-                            if (directAsset != null
-                                && !directAsset.IsNull
-                                && preloadEntry.m_FileID == directAsset.m_FileID
-                                && preloadEntry.m_PathID == directAsset.m_PathID)
-                            {
-                                addedDirectAsset = true;
-                            }
-                        }
-                    }
-                }
-
-                if (!addedDirectAsset && directAsset != null && !directAsset.IsNull)
-                {
-                    containers.Add((directAsset, entry.Key));
-                }
+                containers.Add((reference.Pointer, reference.Path));
             }
         }
 
-        private void ApplyLazyContainersToProjectIndex(
-            SerializedFile assetsFile,
-            AssetHandleOrigin fileOrigin,
-            List<(PPtr<Object> PPtr, string Container)> containers)
+        public void ApplyIndexedAssetContainers(IEnumerable<AssetContainerReference> references, CancellationToken cancellationToken = default)
         {
             var arena = ProjectIndex.Arena;
-            for (int i = 0; i < containers.Count; i++)
+            var projection = new AssetContainerProjection(arena);
+            var pending = new List<AssetContainerReference>();
+            while (pendingAssetContainers.TryDequeue(out var queued))
             {
-                var (pptr, container) = containers[i];
-                if (pptr == null || pptr.IsNull || string.IsNullOrEmpty(container))
-                {
-                    continue;
-                }
+                pending.Add(queued);
+            }
+            pending.AddRange(references);
 
-                int targetIdx = -1;
-                if (pptr.m_FileID == 0)
+            foreach (var reference in pending)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (projection.TryResolve(reference, out var key, out var container))
                 {
-                    ProjectIndex.TryGetIndex(new AssetHandleKey(fileOrigin.KeyOriginId, pptr.m_PathID), out targetIdx);
-                }
-                else
-                {
-                    if (pptr.TryGetAssetsFile(out var targetFile) && targetFile != null)
+                    if (!arena.ApplyContainer(key, container))
                     {
-                        var targetKey = AssetHandle.BuildUniqueID(targetFile, pptr.m_PathID);
-                        ProjectIndex.TryGetIndexByUniqueId(targetKey, out targetIdx);
+                        pendingAssetContainers.Enqueue(reference);
                     }
-
-                    if (targetIdx < 0
-                        && assetsFile.m_Externals != null
-                        && pptr.m_FileID > 0
-                        && pptr.m_FileID - 1 < assetsFile.m_Externals.Count)
-                    {
-                        var external = assetsFile.m_Externals[pptr.m_FileID - 1];
-                        if (external != null)
-                        {
-                            if (!string.IsNullOrEmpty(external.fileName))
-                            {
-                                arena.TryGetIndexByFileNameAndPathId(external.fileName, pptr.m_PathID, out targetIdx);
-                            }
-
-                            if (targetIdx < 0 && !string.IsNullOrEmpty(external.pathName))
-                            {
-                                arena.TryGetIndexByFileNameAndPathId(Path.GetFileName(external.pathName), pptr.m_PathID, out targetIdx);
-                            }
-                        }
-                    }
-                }
-
-                if (targetIdx >= 0)
-                {
-                    arena.ApplyContainerAndMaterialNameFallback(targetIdx, container);
                 }
             }
         }
@@ -4884,7 +4810,7 @@ namespace AssetStudio
                     : configuredReadThreads;
                 var maxDegreeOfParallelism = highPriority ? 1 : effectiveReadThreads;
                 var lazyReadGateForOperation = highPriority ? null : GetLazyReadGate(configuredReadThreads);
-                var deferredExternalContainers = new ConcurrentBag<(SerializedFile File, AssetHandleOrigin Origin, List<(PPtr<Object> PPtr, string Container)> Containers)>();
+                var deferredExternalContainers = new ConcurrentBag<List<AssetContainerReference>>();
                 using (var semaphore = new SemaphoreSlim(maxDegreeOfParallelism))
                 {
                     var tasks = unprocessedFiles.Select(async assetsFile =>
@@ -4919,7 +4845,7 @@ namespace AssetStudio
                             }
                             else
                             {
-                                List<(PPtr<Object> PPtr, string Container)>? localContainers = null;
+                                List<AssetContainerReference>? localContainers = null;
                                 var fileOrigin = AssetHandleOrigin.Intern(assetsFile);
                                 using var localReader = assetsFile.reader.Clone();
 
@@ -4959,24 +4885,13 @@ namespace AssetStudio
                                             if (obj is AssetBundle bundle)
                                             {
                                                 name = bundle.m_Name;
-                                                localContainers ??= new List<(PPtr<Object>, string)>();
-                                                CollectSafeAssetBundleContainersForLazyIndex(bundle, localContainers);
                                             }
-                                            else if (obj is ResourceManager rm)
+                                            else if (obj is ResourceManager)
                                             {
                                                 name = "ResourceManager";
-                                                if (rm.m_Container != null && rm.m_Container.Length > 0)
-                                                {
-                                                    localContainers ??= new List<(PPtr<Object>, string)>(rm.m_Container.Length);
-                                                    foreach (var entry in rm.m_Container)
-                                                    {
-                                                        if (entry.Value != null && !entry.Value.IsNull && !string.IsNullOrEmpty(entry.Key))
-                                                        {
-                                                            localContainers.Add((entry.Value, entry.Key));
-                                                        }
-                                                    }
-                                                }
                                             }
+                                            localContainers ??= new List<AssetContainerReference>();
+                                            localContainers.AddRange(AssetContainerProjection.CollectReferences(obj));
                                         }
                                         catch
                                         {
@@ -4996,14 +4911,13 @@ namespace AssetStudio
 
                                 if (!IsCanceledOrSuperseded(context) && localContainers != null && localContainers.Count > 0)
                                 {
-                                    ApplyLazyContainersToProjectIndex(assetsFile, fileOrigin, localContainers);
-                                    for (int c = 0; c < localContainers.Count; c++)
+                                    ApplyIndexedAssetContainers(
+                                        localContainers.Where(static reference => reference.Pointer.m_FileID == 0),
+                                        context.CancellationToken);
+                                    localContainers.RemoveAll(static reference => reference.Pointer.m_FileID == 0);
+                                    if (localContainers.Count > 0)
                                     {
-                                        if (localContainers[c].PPtr != null && localContainers[c].PPtr.m_FileID != 0)
-                                        {
-                                            deferredExternalContainers.Add((assetsFile, fileOrigin, localContainers));
-                                            break;
-                                        }
+                                        deferredExternalContainers.Add(localContainers);
                                     }
                                 }
                             }
@@ -5023,7 +4937,7 @@ namespace AssetStudio
 
                 while (!IsCanceledOrSuperseded(context) && deferredExternalContainers.TryTake(out var deferred))
                 {
-                    ApplyLazyContainersToProjectIndex(deferred.File, deferred.Origin, deferred.Containers);
+                    ApplyIndexedAssetContainers(deferred, context.CancellationToken);
                 }
                 return;
             }

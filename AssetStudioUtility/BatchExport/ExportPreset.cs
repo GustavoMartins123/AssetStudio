@@ -247,6 +247,7 @@ namespace AssetStudio.BatchExport
             var canonical = string.Join(
                 "|",
                 $"schema={SchemaVersion.ToString(CultureInfo.InvariantCulture)}",
+                "typeTreeJson=2",
                 $"img={fmt.ImageFormat}",
                 $"webpQ={fmt.WebpQuality.ToString(CultureInfo.InvariantCulture)}",
                 $"webpLossless={fmt.WebpLossless}",

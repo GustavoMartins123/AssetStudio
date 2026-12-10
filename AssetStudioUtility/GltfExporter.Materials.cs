@@ -975,7 +975,7 @@ namespace AssetStudio
                 string fullPath = string.IsNullOrEmpty(_exportDirectory)
                     ? fileName
                     : Path.Combine(_exportDirectory, fileName);
-                File.WriteAllBytes(fullPath, encodedBytes);
+                File.WriteAllBytes(StageOutputPath?.Invoke(fullPath) ?? fullPath, encodedBytes);
 
                 _images.Add(new GltfImage
                 {

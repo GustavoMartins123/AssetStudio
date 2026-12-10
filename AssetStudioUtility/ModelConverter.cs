@@ -3229,7 +3229,7 @@ namespace AssetStudio
             AnimationClip[]? animationClips,
             ImageFormat imageFormat,
             bool combineMeshes,
-            IReadOnlyList<float[]>? partTransforms,
+            IReadOnlyList<float[]?>? partTransforms,
             IReadOnlyList<IReadOnlyList<Material>>? partMaterials = null,
             IReadOnlyList<string>? partNames = null,
             Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null)
@@ -3257,7 +3257,7 @@ namespace AssetStudio
             Avatar? providedAvatar,
             AnimationClip[]? animationClips,
             bool combineMeshes,
-            IReadOnlyList<float[]>? partTransforms,
+            IReadOnlyList<float[]?>? partTransforms,
             IReadOnlyList<IReadOnlyList<Material>>? partMaterials,
             IReadOnlyList<string>? partNames)
         {
@@ -3478,7 +3478,7 @@ namespace AssetStudio
             CreateBonePathHash(top);
         }
 
-        private static void HydrateGameObjectComponents(GameObject go)
+        internal static void HydrateGameObjectComponents(GameObject go)
         {
             if (go?.m_Components == null)
             {
@@ -3488,26 +3488,7 @@ namespace AssetStudio
             for (int i = 0; i < go.m_Components.Length; i++)
             {
                 var compPtr = go.m_Components[i];
-                if (compPtr == null || compPtr.IsNull)
-                {
-                    continue;
-                }
-
-                Component? comp = null;
-                if (!compPtr.TryGet(out comp) && go.assetsFile?.assetsManager != null)
-                {
-                    var files = SnapshotAssetsFiles(go.assetsFile.assetsManager);
-                    for (int f = 0; f < files.Length; f++)
-                    {
-                        if (files[f].TryGetObject(compPtr.m_PathID, out var obj) && obj is Component foundComp)
-                        {
-                            comp = foundComp;
-                            break;
-                        }
-                    }
-                }
-
-                if (comp == null)
+                if (compPtr == null || compPtr.IsNull || !compPtr.TryGet(out var comp))
                 {
                     continue;
                 }

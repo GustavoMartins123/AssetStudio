@@ -81,17 +81,20 @@ namespace AssetStudio.Modding
     public sealed class AssetBatchExportOptions
     {
         public ExportOptionsState ExportOptions { get; init; } = new();
+        internal AssetsManager? AssetsManager { get; init; }
         public List<SerializedFile>? AssetsFiles { get; init; }
         public object? FilesLock { get; init; }
         public AssemblyLoader? AssemblyLoader { get; init; }
         public bool IsLazyLoading { get; init; }
         public Func<AssetItem, string?>? LazySourceKeyResolver { get; init; }
         public Action<LazyExportSourceBatch, CancellationToken>? EnsureLazyBatchLoaded { get; init; }
+        internal Action<IReadOnlyList<Material>>? PrepareExportBatch { get; init; }
         public Action<LazyExportSourceBatch, HashSet<string>?>? ReleaseLazyBatch { get; init; }
         public Func<HashSet<string>>? SnapshotInitiallyLoadedFileNames { get; init; }
         public Func<IDisposable?>? SuspendLruEviction { get; init; }
         public Func<AssetItem, string, ExportConversionContext, bool>? CustomItemExporter { get; init; }
         public Func<AssetItem, string, ExportConversionContext, bool>? ConvertAssetExporter { get; init; }
+        internal Func<AssetItem, ModelExportGroupReference?>? FindIndexedModelGroup { get; init; }
         public Func<AssetStudio.Object, string>? FormatPrefab { get; init; }
         public IExportProgressReporter? ProgressReporter { get; init; }
         public IProgress<AssetExportProgressReport>? Progress { get; init; }
@@ -290,16 +293,24 @@ namespace AssetStudio.Modding
 
     public class ExportConversionContext
     {
+        internal static StringComparer OutputPathComparer { get; } = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
         private readonly List<SerializedFile> _assetsFiles;
+        private readonly AssetsManager? _assetsManager;
         private readonly object? _filesLock;
+        private readonly Func<AssetItem, ModelExportGroupReference?>? _findIndexedModelGroup;
+        private readonly Action<IReadOnlyList<Material>>? _prepareExportBatch;
         private readonly object _cacheLock = new();
-        private readonly ConcurrentDictionary<string, byte> _reservedOutputPaths = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, int> _collisionCountersByStem = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _reservedOutputPaths = new(OutputPathComparer);
+        private readonly ConcurrentDictionary<string, int> _collisionCountersByStem = new(OutputPathComparer);
         private readonly ConcurrentDictionary<string, byte> _exportedModelGroupIds = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<(string Directory, string GroupId), byte> _claimedModelGroups = new();
+        private readonly ConcurrentDictionary<AssetItem, Lazy<ModelExportGroupReference?>> _indexedModelGroups = new();
         private Dictionary<uint, string>? _bonePathHash;
         private Dictionary<uint, string>? _morphChannelNames;
         private Dictionary<Mesh, EagerModelGroupEntry>? _eagerModelGroupsByMesh;
-        private HashSet<Texture2D>? _knownNormalMaps;
+        private HashSet<(SerializedFile File, long PathId)>? _knownNormalMaps;
 
         public ExportConversionContext(List<SerializedFile> assetsFiles, object? filesLock = null)
         {
@@ -307,7 +318,29 @@ namespace AssetStudio.Modding
             _filesLock = filesLock;
         }
 
+        public ExportConversionContext(AssetsManager assetsManager)
+            : this(assetsManager.assetsFileList, assetsManager.loadLock)
+        {
+            _assetsManager = assetsManager;
+        }
+
+        internal ExportConversionContext(AssetBatchExportOptions options, string outputRoot, CancellationToken cancellationToken)
+            : this(options.AssetsManager?.assetsFileList ?? options.AssetsFiles ?? new List<SerializedFile>(),
+                options.AssetsManager?.loadLock ?? options.FilesLock)
+        {
+            _assetsManager = options.AssetsManager;
+            _findIndexedModelGroup = options.FindIndexedModelGroup;
+            _prepareExportBatch = options.PrepareExportBatch;
+            OutputRoot = outputRoot;
+            CancellationToken = cancellationToken;
+        }
+
         public CancellationToken CancellationToken { get; init; }
+        public bool DryRun { get; init; }
+        public Action<AssetItem, string>? FileExported { get; init; }
+        internal object ModelOutputLock { get; } = new();
+        internal string? OutputRoot { get; init; }
+        internal bool OverwriteExistingFiles { get; init; }
         public int ReservedPathCount => _reservedOutputPaths.Count;
 
         public void InvalidateDynamicCaches()
@@ -318,6 +351,7 @@ namespace AssetStudio.Modding
                 _morphChannelNames = null;
                 _eagerModelGroupsByMesh = null;
                 _knownNormalMaps = null;
+                _indexedModelGroups.Clear();
             }
         }
 
@@ -334,14 +368,10 @@ namespace AssetStudio.Modding
         }
 
         public bool IsModelGroupExported(string? groupId)
-        {
-            return !string.IsNullOrWhiteSpace(groupId) && _exportedModelGroupIds.ContainsKey(groupId);
-        }
+            => !string.IsNullOrWhiteSpace(groupId) && _exportedModelGroupIds.ContainsKey(groupId);
 
         public bool TryMarkModelGroupExported(string? groupId)
-        {
-            return string.IsNullOrWhiteSpace(groupId) || _exportedModelGroupIds.TryAdd(groupId, 0);
-        }
+            => string.IsNullOrWhiteSpace(groupId) || _exportedModelGroupIds.TryAdd(groupId, 0);
 
         public void UnmarkModelGroupExported(string? groupId)
         {
@@ -349,6 +379,28 @@ namespace AssetStudio.Modding
             {
                 _exportedModelGroupIds.TryRemove(groupId, out _);
             }
+        }
+
+        internal bool TryClaimModelGroup(string directory, string groupId)
+        {
+            var normalizedDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+            if (OperatingSystem.IsWindows())
+            {
+                normalizedDirectory = normalizedDirectory.ToUpperInvariant();
+            }
+            return _claimedModelGroups.TryAdd((normalizedDirectory, groupId), 0);
+        }
+
+        internal ModelExportGroupReference? GetIndexedModelGroup(AssetItem item)
+        {
+            var findGroup = _findIndexedModelGroup;
+            if (findGroup == null)
+            {
+                return null;
+            }
+
+            return _indexedModelGroups.GetOrAdd(item, static (sourceItem, lookup) =>
+                new Lazy<ModelExportGroupReference?>(() => lookup(sourceItem)), findGroup).Value;
         }
 
         public Dictionary<uint, string> BonePathHash
@@ -362,6 +414,7 @@ namespace AssetStudio.Modding
                 }
                 lock (_cacheLock)
                 {
+                    BuildLazyAnimationMaps();
                     return _bonePathHash ??= AssetExportHelper.BuildBonePathHash(SnapshotAssetsFiles());
                 }
             }
@@ -378,9 +431,30 @@ namespace AssetStudio.Modding
                 }
                 lock (_cacheLock)
                 {
+                    BuildLazyAnimationMaps();
                     return _morphChannelNames ??= AssetExportHelper.BuildMorphChannelNames(SnapshotAssetsFiles());
                 }
             }
+        }
+
+        private void BuildLazyAnimationMaps()
+        {
+            if (_assetsManager?.LazyLoading != true || _bonePathHash != null)
+            {
+                return;
+            }
+
+            var bonePathHash = new Dictionary<uint, string>();
+            var morphChannelNames = new Dictionary<uint, string>();
+            foreach (var obj in ResolveLoadedAssets(_assetsManager,
+                static type => type is ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh))
+            {
+                AssetExportHelper.CollectBonePathHash(obj, bonePathHash);
+                AssetExportHelper.CollectMorphChannelNames(obj, morphChannelNames);
+            }
+
+            _bonePathHash = bonePathHash;
+            _morphChannelNames = morphChannelNames;
         }
 
         public Dictionary<Mesh, EagerModelGroupEntry> EagerModelGroupsByMesh
@@ -411,11 +485,59 @@ namespace AssetStudio.Modding
             {
                 lock (_cacheLock)
                 {
-                    cached = _knownNormalMaps ??= AssetExportService.BuildKnownNormalMapLookup(SnapshotAssetsFiles());
+                    cached = _knownNormalMaps;
+                    if (cached == null)
+                    {
+                        var textures = _assetsManager?.LazyLoading == true
+                            ? BuildLazyNormalMapLookup(_assetsManager)
+                            : AssetExportService.BuildKnownNormalMapLookup(SnapshotAssetsFiles());
+                        cached = _knownNormalMaps = textures.Select(texture => (texture.assetsFile, texture.m_PathID)).ToHashSet();
+                    }
                 }
             }
 
-            return cached.Contains(texture);
+            return cached.Contains((texture.assetsFile, texture.m_PathID));
+        }
+
+        private HashSet<Texture2D> BuildLazyNormalMapLookup(AssetsManager manager)
+        {
+            var materials = ResolveLoadedAssets(manager, static type => type == ClassIDType.Material)
+                .OfType<Material>()
+                .Distinct()
+                .ToList();
+            _prepareExportBatch?.Invoke(materials);
+            return AssetExportHelper.BuildKnownNormalMapLookupForMaterials(materials);
+        }
+
+        private IEnumerable<AssetStudio.Object> ResolveLoadedAssets(AssetsManager manager, Func<ClassIDType, bool> include)
+        {
+            // A persisted index also contains detached handles. Resolve the metadata for sources resident in this batch.
+            foreach (var file in SnapshotAssetsFiles().OrderBy(file => file.originalPath ?? file.fullName, StringComparer.Ordinal)
+                .ThenBy(file => file.fullName, StringComparer.Ordinal).ThenBy(file => file.fileName, StringComparer.Ordinal))
+            {
+                var origin = AssetHandleOrigin.Intern(file);
+                foreach (var info in file.m_Objects)
+                {
+                    CancellationToken.ThrowIfCancellationRequested();
+                    if (!include(ClassIDTypeHelper.FromClassId(info.classID)))
+                    {
+                        continue;
+                    }
+
+                    var handle = manager.ProjectIndex.GetHandle(new AssetHandleKey(origin.KeyOriginId, info.m_PathID));
+                    if (handle != null)
+                    {
+                        if (handle.SourceFile?.reader == null)
+                        {
+                            handle.SourceFile = file;
+                        }
+                        if (manager.ResolveHandle(handle) is { } asset)
+                        {
+                            yield return asset;
+                        }
+                    }
+                }
+            }
         }
 
         public bool TryGetAssetFilePath(
@@ -425,15 +547,21 @@ namespace AssetStudio.Modding
             AssetItem asset,
             out string filePath)
         {
+            CancellationToken.ThrowIfCancellationRequested();
             fileName = AssetExportService.FixFileName(fileName);
-            filePath = Path.Combine(directory, fileName + extension);
-            var normalizedPath = Path.GetFullPath(filePath);
-            if (_reservedOutputPaths.TryAdd(normalizedPath, 0))
+            var fullDirectory = Path.GetFullPath(directory);
+            var root = OutputRoot ?? fullDirectory;
+            filePath = Resolve(fileName);
+            if (_reservedOutputPaths.TryAdd(filePath, 0))
             {
-                return !File.Exists(filePath);
+                return OverwriteExistingFiles || !File.Exists(filePath);
             }
 
             var uniqueId = asset.Handle?.UniqueID;
+            if (string.IsNullOrWhiteSpace(uniqueId) && asset.SourceFile != null)
+            {
+                uniqueId = AssetHandle.BuildUniqueID(asset.SourceFile, asset.PathID);
+            }
             if (string.IsNullOrWhiteSpace(uniqueId))
             {
                 uniqueId = asset.UniqueID;
@@ -447,16 +575,10 @@ namespace AssetStudio.Modding
                 .Substring(0, 8)
                 .ToLowerInvariant();
             var suffix = $"_{asset.PathID.ToString(CultureInfo.InvariantCulture)}_{hash}";
-            var maxBaseLength = Math.Max(1, 120 - suffix.Length);
-            var truncatedBase = fileName.Length > maxBaseLength
-                ? fileName.Substring(0, maxBaseLength)
-                : fileName;
-
-            var fullDirectory = Path.GetFullPath(directory);
-            filePath = Path.Combine(fullDirectory, truncatedBase + suffix + extension);
+            filePath = ResolveWithSuffix(suffix);
             if (_reservedOutputPaths.TryAdd(filePath, 0))
             {
-                return !File.Exists(filePath);
+                return OverwriteExistingFiles || !File.Exists(filePath);
             }
 
             var stemKey = Path.Combine(fullDirectory, fileName + suffix + extension);
@@ -464,17 +586,40 @@ namespace AssetStudio.Modding
             {
                 var collisionIndex = _collisionCountersByStem.AddOrUpdate(stemKey, 1, static (_, prev) => prev + 1);
                 var indexSuffix = $"{suffix}_{collisionIndex.ToString(CultureInfo.InvariantCulture)}";
-                var indexedMaxBase = Math.Max(1, 120 - indexSuffix.Length);
-                var indexedBase = fileName.Length > indexedMaxBase
-                    ? fileName.Substring(0, indexedMaxBase)
-                    : fileName;
-                var candidatePath = Path.Combine(fullDirectory, indexedBase + indexSuffix + extension);
-                if (_reservedOutputPaths.TryAdd(candidatePath, 0) && !File.Exists(candidatePath))
+                filePath = ResolveWithSuffix(indexSuffix);
+                if (_reservedOutputPaths.TryAdd(filePath, 0))
                 {
-                    filePath = candidatePath;
-                    return true;
+                    return OverwriteExistingFiles || !File.Exists(filePath);
                 }
             }
+
+            string ResolveWithSuffix(string collisionSuffix)
+            {
+                var baseLength = Math.Min(fileName.Length, Math.Max(1, 120 - collisionSuffix.Length));
+                return Resolve(fileName[..baseLength] + collisionSuffix);
+            }
+
+            string Resolve(string stem)
+            {
+                var relativePath = Path.GetRelativePath(root, Path.Combine(fullDirectory, stem + extension));
+                var path = SafePathValidator.ResolveSafeOutputPath(root, relativePath);
+                SafePathValidator.ValidateWritableOutputFilePath(path);
+                return path;
+            }
+        }
+
+        internal void EnsureExportDirectory(string directory)
+        {
+            if (DryRun)
+            {
+                return;
+            }
+
+            if (OutputRoot != null)
+            {
+                SafePathValidator.ValidateTargetWithinRoot(OutputRoot, directory, allowEqualToRoot: true);
+            }
+            Directory.CreateDirectory(directory);
         }
     }
 
@@ -535,7 +680,111 @@ namespace AssetStudio.Modding
 
             return assets
                 .OrderBy(x => x.Type == ClassIDType.Texture2D ? 0 : x.Type == ClassIDType.Material ? 1 : 2)
+                .ThenBy(GetAssetSourcePath, StringComparer.Ordinal)
+                .ThenBy(x => x.SourceFile?.fileName ?? x.Handle?.SerializedFileName, StringComparer.Ordinal)
+                .ThenBy(x => x.PathID)
                 .ToList();
+        }
+
+        private static IEnumerable<IEnumerable<AssetItem>> GroupConvertedAssetsForParallelExport(
+            IReadOnlyList<AssetItem> assets,
+            string outputDirectory,
+            AssetGroupOption grouping,
+            ExportConversionContext context,
+            bool useEagerModelGroups)
+        {
+            var directories = assets.GroupBy(asset => Path.GetFullPath(GetExportDirectory(outputDirectory, asset, grouping)),
+                ExportConversionContext.OutputPathComparer);
+            foreach (var directory in directories)
+            {
+                var items = directory.ToArray();
+                if (items.Length == 1)
+                {
+                    yield return items;
+                    continue;
+                }
+
+                bool restoresTextExtensions = items.Any(asset => asset.Type == ClassIDType.TextAsset);
+                var groupParents = Enumerable.Range(0, items.Length).ToArray();
+                var names = new Dictionary<string, int>(ExportConversionContext.OutputPathComparer);
+                var groupIds = new Dictionary<string, int>(StringComparer.Ordinal);
+                for (int i = 0; i < items.Length; i++)
+                {
+                    context.CancellationToken.ThrowIfCancellationRequested();
+                    var item = items[i];
+                    if (!ContextualModelExport.CanExport(item.Type))
+                    {
+                        AddName(item.Name, i);
+                        continue;
+                    }
+
+                    var indexedGroup = context.GetIndexedModelGroup(item);
+
+                    var name = GetExportFileName(item);
+                    if (item.Type == ClassIDType.Avatar)
+                    {
+                        AddName(name, i);
+                    }
+                    if (item.Type == ClassIDType.Animator && item.Asset is Animator animator
+                        && animator.m_Avatar != null && animator.m_Avatar.TryGet(out var linkedAvatar))
+                    {
+                        AddName(linkedAvatar.m_Name, i);
+                    }
+
+                    if (indexedGroup != null)
+                    {
+                        Link(groupIds, indexedGroup.Id, i);
+                        AddName(string.IsNullOrWhiteSpace(indexedGroup.Name) ? name : indexedGroup.Name, i);
+                    }
+                    else if (useEagerModelGroups && item.Type == ClassIDType.Mesh && item.Asset is Mesh mesh
+                        && context.EagerModelGroupsByMesh.TryGetValue(mesh, out var eagerGroup))
+                    {
+                        AddName(eagerGroup.GroupName, i);
+                    }
+                    else
+                    {
+                        AddName(name, i);
+                    }
+                }
+
+                foreach (var group in items.Select((item, i) => (Item: item, Index: FindGroup(i)))
+                    .GroupBy(pair => pair.Index, pair => pair.Item))
+                {
+                    yield return group;
+                }
+
+                void AddName(string rawName, int index)
+                {
+                    string name = FixFileName(rawName);
+                    int extensionStart = name.IndexOf('.', 1);
+                    string outputStem = restoresTextExtensions && extensionStart > 0
+                        ? FixFileName(name[..extensionStart])
+                        : name;
+                    Link(names, $"{items[index].TypeString}\0{outputStem}", index);
+                }
+
+                void Link(Dictionary<string, int> owners, string key, int index)
+                {
+                    if (owners.TryGetValue(key, out int owner))
+                    {
+                        groupParents[FindGroup(index)] = FindGroup(owner);
+                    }
+                    else
+                    {
+                        owners.Add(key, index);
+                    }
+                }
+
+                int FindGroup(int index)
+                {
+                    while (groupParents[index] != index)
+                    {
+                        groupParents[index] = groupParents[groupParents[index]];
+                        index = groupParents[index];
+                    }
+                    return index;
+                }
+            }
         }
 
         public static List<AssetItem> FilterAndOrderAssetsForExport(IReadOnlyList<AssetItem> items, ExportMode mode)
@@ -922,7 +1171,7 @@ namespace AssetStudio.Modding
             if (item.Type == ClassIDType.Shader && item.Asset is Shader shader)
                 return AssetExportHelper.GetShaderName(shader);
             var fbxContainer = GetFbxContainerPath(item.Container);
-            if (fbxContainer != null && item.Asset is Mesh or Animator)
+            if (fbxContainer != null && item.Type is ClassIDType.Mesh or ClassIDType.Animator)
             {
                 var name = Path.GetFileNameWithoutExtension(fbxContainer);
                 if (!string.IsNullOrEmpty(name))
@@ -1399,12 +1648,7 @@ namespace AssetStudio.Modding
                 options.CurrentExportWriteIntervalMs,
                 options.UiProgressIntervalMs);
 
-            var conversionContext = new ExportConversionContext(
-                options.AssetsFiles ?? new List<SerializedFile>(),
-                options.FilesLock)
-            {
-                CancellationToken = cancellationToken
-            };
+            var conversionContext = new ExportConversionContext(options, savePath, cancellationToken);
 
             List<LazyExportSourceBatch> batches;
             HashSet<string>? initiallyLoadedFileNames = null;
@@ -1413,7 +1657,7 @@ namespace AssetStudio.Modding
                 initiallyLoadedFileNames = options.SnapshotInitiallyLoadedFileNames?.Invoke();
                 var resolver = options.LazySourceKeyResolver ?? GetAssetSourcePath;
                 batches = BuildLazyExportBatches(
-                    toExport,
+                    mode == ExportMode.Convert ? toExport.OrderBy(resolver, StringComparer.Ordinal).ToArray() : toExport,
                     resolver,
                     options.MaxSourceFilesPerBatch,
                     options.MaxAssetBytesPerBatch);
@@ -1445,6 +1689,15 @@ namespace AssetStudio.Modding
                         conversionContext.InvalidateDynamicCaches();
                     }
 
+                    if (mode == ExportMode.Convert)
+                    {
+                        options.PrepareExportBatch?.Invoke(batch.Items
+                            .Select(item => item.Asset)
+                            .OfType<Material>()
+                            .Distinct()
+                            .ToArray());
+                    }
+
                     options.OnBatchLoaded?.Invoke(batch, batchIndex);
 
                     using var lruSuspension = options.IsLazyLoading
@@ -1466,14 +1719,14 @@ namespace AssetStudio.Modding
                             CancellationToken = cancellationToken
                         };
 
-                        Parallel.ForEach(phaseItems, parallelOptions, asset =>
+                        void ExportItem(AssetItem asset)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                             bool forceFlushCurrent = false;
                             try
                             {
                                 var exportPath = GetExportDirectory(savePath, asset, options.ExportOptions.AssetGrouping);
-                                Directory.CreateDirectory(exportPath);
+                                conversionContext.EnsureExportDirectory(exportPath);
                                 var fileName = FixFileName(asset.Name);
                                 bool itemExported = false;
 
@@ -1575,7 +1828,25 @@ namespace AssetStudio.Modding
                                     PathId: asset.PathID,
                                     SourcePath: GetAssetSourcePath(asset)));
                             }
-                        });
+                        }
+
+                        if (mode == ExportMode.Convert && options.CustomItemExporter == null)
+                        {
+                            var ordered = OrderConvertedAssetsForExport(phaseItems);
+                            Parallel.ForEach(GroupConvertedAssetsForParallelExport(
+                                    ordered, savePath, options.ExportOptions.AssetGrouping, conversionContext, useEagerModelGroups: !options.IsLazyLoading),
+                                parallelOptions, group =>
+                                {
+                                    foreach (var asset in group)
+                                    {
+                                        ExportItem(asset);
+                                    }
+                                });
+                        }
+                        else
+                        {
+                            Parallel.ForEach(phaseItems, parallelOptions, ExportItem);
+                        }
                     }
 
                     if (options.IsLazyLoading && batches.Count > 1)
@@ -1633,62 +1904,98 @@ namespace AssetStudio.Modding
                 return false;
             }
 
-            Directory.CreateDirectory(exportPath);
+            var cancellationToken = conversionContext.CancellationToken;
+            cancellationToken.ThrowIfCancellationRequested();
+            conversionContext.EnsureExportDirectory(exportPath);
             var fileName = FixFileName(GetExportFileName(item));
+
+            bool ExportFile(string name, string extension, Func<string, bool> write, Action<string>? writeMetadata = null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!conversionContext.TryGetAssetFilePath(exportPath, name, extension, item, out var path)
+                    || (!conversionContext.DryRun && !write(path)))
+                {
+                    return false;
+                }
+
+                conversionContext.FileExported?.Invoke(item, path);
+                if (!conversionContext.DryRun)
+                {
+                    writeMetadata?.Invoke(path);
+                }
+                return true;
+            }
+
+            bool ExportBytes(string name, string extension, byte[] bytes) => ExportFile(name, extension, path =>
+            {
+                WriteBytesExport(path, bytes);
+                return true;
+            });
+
+            bool ExportText(string name, string extension, Func<string> getText) => ExportFile(name, extension, path =>
+            {
+                WriteTextExport(path, getText());
+                return true;
+            });
+
+            bool ExportVideo(VideoClip clip)
+            {
+                if (clip.m_ExternalResources.m_Size <= 0)
+                {
+                    return false;
+                }
+
+                var extension = SanitizeExtension(Path.GetExtension(clip.m_OriginalPath), ".mp4");
+                return ExportFile(fileName, extension, path =>
+                {
+                    try
+                    {
+                        clip.m_VideoData.WriteData(path);
+                        return true;
+                    }
+                    catch
+                    {
+                        TryDeletePartialExport(path);
+                        throw;
+                    }
+                });
+            }
 
             switch (assetObj)
             {
                 case AnimatorController m_AnimatorController:
-                    return conversionContext.TryGetAssetFilePath(exportPath, fileName, ".controller", item, out var controllerFullPath)
-                        && AssetExportHelper.ExportAnimatorController(m_AnimatorController, controllerFullPath);
+                    return ExportFile(fileName, ".controller", path => AssetExportHelper.ExportAnimatorController(m_AnimatorController, path));
 
                 case AnimatorOverrideController m_AnimatorOverrideController:
-                    return conversionContext.TryGetAssetFilePath(exportPath, fileName, ".overrideController", item, out var overrideFullPath)
-                        && AssetExportHelper.ExportAnimatorOverrideController(m_AnimatorOverrideController, overrideFullPath);
+                    return ExportFile(fileName, ".overrideController", path => AssetExportHelper.ExportAnimatorOverrideController(m_AnimatorOverrideController, path));
 
                 case AnimationClip m_AnimationClip:
                 {
                     var clipExportName = string.IsNullOrEmpty(m_AnimationClip.m_Name) ? fileName : m_AnimationClip.m_Name;
-                    return conversionContext.TryGetAssetFilePath(exportPath, clipExportName, ".anim", item, out var clipFullPath)
-                        && AssetExportHelper.ExportAnimationClipToFile(
-                            m_AnimationClip,
-                            clipFullPath,
-                            conversionContext.BonePathHash,
-                            conversionContext.MorphChannelNames);
+                    return ExportFile(clipExportName, ".anim", path => AssetExportHelper.ExportAnimationClipToFile(
+                        m_AnimationClip, path, conversionContext.BonePathHash, conversionContext.MorphChannelNames));
                 }
 
-                case Mesh m_Mesh:
-                {
-                    m_Mesh.EnsureProcessed();
-                    if (m_Mesh.m_VertexCount <= 0 || m_Mesh.m_Vertices == null || m_Mesh.m_Vertices.Length == 0)
-                    {
-                        Logger.Info($"Skipping empty 0-vertex mesh '{m_Mesh.m_Name}' (PathID: {m_Mesh.m_PathID}).");
-                        return false;
-                    }
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".obj", item, out var objPath))
-                    {
-                        return false;
-                    }
-                    return ExportMeshToObj(m_Mesh, objPath);
-                }
+                case Mesh:
+                case Animator:
+                case Avatar:
+                    return ContextualModelExport.Export(
+                        item, exportPath, conversionContext, exportOptions, findIndexedGroup: conversionContext.GetIndexedModelGroup);
 
                 case Texture2D m_Texture2D:
                 {
-                    bool isKnownNormalMap = conversionContext.IsKnownNormalMap(m_Texture2D);
-                    if (!exportOptions.ConvertTexture)
+                    bool isKnownNormalMap = !conversionContext.DryRun && conversionContext.IsKnownNormalMap(m_Texture2D);
+                    var extension = exportOptions.ConvertTexture ? exportOptions.ConvertTextureFormat.GetFileExtension() : ".tex";
+                    return ExportFile(fileName, extension, path =>
                     {
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".tex", item, out var rawPath)) return false;
-                        WriteBytesExport(rawPath, m_Texture2D.image_data.GetData());
-                        AssetExportHelper.WriteTextureMetaIfMissing(rawPath, m_Texture2D, isKnownNormalMap);
-                        return true;
-                    }
-
-                    var extension = exportOptions.ConvertTextureFormat.GetFileExtension();
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, extension, item, out var filePath)) return false;
-                    if (!AssetExportHelper.ExportTextureToFile(m_Texture2D, filePath, exportOptions.ConvertTextureFormat,
-                            isKnownNormalMap, exportOptions.WebpQuality, exportOptions.WebpLossless)) return false;
-                    AssetExportHelper.WriteTextureMetaIfMissing(filePath, m_Texture2D, isKnownNormalMap);
-                    return true;
+                        if (!exportOptions.ConvertTexture)
+                        {
+                            WriteBytesExport(path, m_Texture2D.image_data.GetData());
+                            return true;
+                        }
+                        return AssetExportHelper.ExportTextureToFile(m_Texture2D, path, exportOptions.ConvertTextureFormat,
+                            isKnownNormalMap, exportOptions.WebpQuality, exportOptions.WebpLossless);
+                    }, path => AssetExportHelper.WriteTextureMetaIfMissing(path, m_Texture2D, isKnownNormalMap));
                 }
 
                 case Cubemap:
@@ -1697,147 +2004,132 @@ namespace AssetStudio.Modding
                     var array = assetObj as Texture2DArray;
                     if (!exportOptions.ConvertTexture)
                     {
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".tex", item, out var path)) return false;
-                        var resource = array != null ? array.image_data : ((Cubemap)assetObj).Image.image_data;
-                        WriteBytesExport(path, resource.GetData());
-                        return true;
+                        return ExportFile(fileName, ".tex", path =>
+                        {
+                            var resource = array != null ? array.image_data : ((Cubemap)assetObj).Image.image_data;
+                            WriteBytesExport(path, resource.GetData());
+                            return true;
+                        });
                     }
                     var converter = array != null ? new Texture2DArrayConverter(array) : Texture2DArrayConverter.FromCubemap((Cubemap)assetObj);
+                    if (converter.IsTruncated || !converter.IsFormatSupported || converter.SliceCount <= 0)
+                    {
+                        return false;
+                    }
+
                     var format = exportOptions.ConvertTextureFormat;
+                    var fileExported = conversionContext.FileExported;
                     return AssetExportHelper.ExportTextureSlices(converter, fileName, format,
                         name => conversionContext.TryGetAssetFilePath(exportPath, name, format.GetFileExtension(), item, out var path) ? path : null,
-                        exportOptions.WebpQuality, exportOptions.WebpLossless) > 0;
+                        exportOptions.WebpQuality, exportOptions.WebpLossless, conversionContext.DryRun,
+                        fileExported != null ? path => fileExported(item, path) : null, cancellationToken) > 0;
                 }
 
                 case AudioClip m_AudioClip:
                 {
-                    var m_AudioData = m_AudioClip.m_AudioData.GetData();
-                    if (m_AudioData == null || m_AudioData.Length == 0) return false;
-                    var audio = AssetExportHelper.PrepareAudioExport(m_AudioClip, m_AudioData,
-                        exportOptions.ConvertAudio ? Fsb5ExportMode.Wav : Fsb5ExportMode.PreserveEncoding,
-                        (clip, data) => TryConvertAudioClipToWav(clip, data));
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, audio.Extension, item, out var filePath)) return false;
-                    WriteBytesExport(filePath, audio.Data);
-                    return true;
+                    var mode = exportOptions.ConvertAudio ? Fsb5ExportMode.Wav : Fsb5ExportMode.PreserveEncoding;
+                    var resource = m_AudioClip.m_AudioData;
+                    if (conversionContext.DryRun)
+                    {
+                        var header = new byte[checked((int)Math.Min(28, resource.Size))];
+                        if (header.Length == 0) return false;
+                        resource.ReadSegment(0, header, 0, header.Length);
+                        return ExportBytes(fileName, AssetExportHelper.GetAudioExportExtension(m_AudioClip, header, mode), header);
+                    }
+
+                    var data = resource.GetData();
+                    if (data == null || data.Length == 0) return false;
+                    var audio = AssetExportHelper.PrepareAudioExport(m_AudioClip, data, mode,
+                        cancellationToken: conversionContext.CancellationToken);
+                    return ExportBytes(fileName, audio.Extension, audio.Data);
                 }
 
                 case Material m_Material:
                 {
                     var matExportName = string.IsNullOrEmpty(m_Material.m_Name) ? item.Name : m_Material.m_Name;
-                    return conversionContext.TryGetAssetFilePath(exportPath, matExportName, ".mat", item, out var matFullPath)
-                        && AssetExportHelper.ExportMaterialToFile(m_Material, item.Name, exportPath, matFullPath, exportOptions.ConvertTextureFormat);
+                    return ExportFile(matExportName, ".mat", path =>
+                        AssetExportHelper.ExportMaterialToFile(m_Material, item.Name, exportPath, path, exportOptions.ConvertTextureFormat));
                 }
 
                 case TextAsset m_TextAsset:
                 {
                     var extension = GetTextAssetExtension(item, exportOptions);
                     var exportBaseName = AssetExportHelper.GetTextAssetBaseName(fileName, extension);
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, exportBaseName, extension, item, out var filePath)) return false;
-                    WriteBytesExport(filePath, m_TextAsset.m_Script);
-                    return true;
+                    return ExportBytes(exportBaseName, extension, m_TextAsset.m_Script);
                 }
 
                 case MonoScript m_MonoScript:
-                {
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".txt", item, out var filePath)) return false;
-                    var sb = new StringBuilder();
-                    sb.AppendLine($"Assembly: {m_MonoScript.m_AssemblyName}");
-                    sb.AppendLine($"Namespace: {m_MonoScript.m_Namespace}");
-                    sb.AppendLine($"Class: {m_MonoScript.m_ClassName}");
-                    WriteTextExport(filePath, sb.ToString());
-                    return true;
-                }
+                    return ExportText(fileName, ".txt", () =>
+                    {
+                        var sb = new StringBuilder();
+                        sb.AppendLine($"Assembly: {m_MonoScript.m_AssemblyName}");
+                        sb.AppendLine($"Namespace: {m_MonoScript.m_Namespace}");
+                        sb.AppendLine($"Class: {m_MonoScript.m_ClassName}");
+                        return sb.ToString();
+                    });
 
                 case Shader m_Shader:
-                {
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".shader", item, out var filePath)) return false;
-                    AssetExportHelper.ExportShaderToFile(m_Shader, filePath);
-                    return true;
-                }
+                    return ExportFile(fileName, ".shader", path =>
+                    {
+                        AssetExportHelper.ExportShaderToFile(m_Shader, path);
+                        return true;
+                    });
 
                 case Font m_Font:
                 {
                     if (m_Font.m_FontData == null || m_Font.m_FontData.Length == 0) return false;
                     var ext = AssetExportHelper.GetFontExtension(m_Font);
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ext, item, out var filePath)) return false;
-                    WriteBytesExport(filePath, m_Font.m_FontData);
-                    return true;
+                    return ExportBytes(fileName, ext, m_Font.m_FontData);
                 }
 
                 case Sprite m_Sprite:
                 {
-                    using var image = m_Sprite.GetImage();
-                    if (image == null) return false;
+                    using var image = conversionContext.DryRun ? null : m_Sprite.GetImage();
+                    if (!conversionContext.DryRun && image == null) return false;
                     var format = exportOptions.ConvertTextureFormat;
                     var extension = "." + format.ToString().ToLowerInvariant();
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, extension, item, out var filePath)) return false;
-                    try
+                    return ExportFile(fileName, extension, path =>
                     {
-                        using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                        image.WriteToStream(file, format, exportOptions.WebpQuality, exportOptions.WebpLossless);
-                    }
-                    catch
-                    {
-                        TryDeletePartialExport(filePath);
-                        throw;
-                    }
-                    WriteSpriteMetaIfMissing(filePath, m_Sprite);
-                    return true;
+                        try
+                        {
+                            using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                            image!.WriteToStream(file, format, exportOptions.WebpQuality, exportOptions.WebpLossless);
+                        }
+                        catch
+                        {
+                            TryDeletePartialExport(path);
+                            throw;
+                        }
+                        return true;
+                    }, path => WriteSpriteMetaIfMissing(path, m_Sprite));
                 }
 
                 case VideoClip m_VideoClip:
-                {
-                    if (m_VideoClip.m_ExternalResources.m_Size <= 0) return false;
-                    var extension = SanitizeExtension(Path.GetExtension(m_VideoClip.m_OriginalPath), ".mp4");
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, extension, item, out var filePath)) return false;
-                    try
-                    {
-                        m_VideoClip.m_VideoData.WriteData(filePath);
-                    }
-                    catch
-                    {
-                        TryDeletePartialExport(filePath);
-                        throw;
-                    }
-                    return true;
-                }
+                    return ExportVideo(m_VideoClip);
 
                 case VideoPlayer m_VideoPlayer:
                 {
                     if (m_VideoPlayer.m_VideoClip.TryGet(out var resolvedClip) && resolvedClip != null)
                     {
-                        if (resolvedClip.m_ExternalResources.m_Size <= 0) return false;
-                        var extension = SanitizeExtension(Path.GetExtension(resolvedClip.m_OriginalPath), ".mp4");
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, extension, item, out var filePath)) return false;
-                        try
-                        {
-                            resolvedClip.m_VideoData.WriteData(filePath);
-                        }
-                        catch
-                        {
-                            TryDeletePartialExport(filePath);
-                            throw;
-                        }
-                        return true;
+                        return ExportVideo(resolvedClip);
                     }
-                    else if (m_VideoPlayer.m_Source == 1 && !string.IsNullOrEmpty(m_VideoPlayer.m_Url))
+                    if (m_VideoPlayer.m_Source == 1 && !string.IsNullOrEmpty(m_VideoPlayer.m_Url))
                     {
-                        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName + "_url", ".txt", item, out var filePath)) return false;
-                        WriteTextExport(filePath, m_VideoPlayer.m_Url);
-                        return true;
+                        return ExportText(fileName + "_url", ".txt", () => m_VideoPlayer.m_Url);
                     }
                     return false;
                 }
 
                 case MovieTexture m_MovieTexture:
-                {
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".ogv", item, out var filePath)) return false;
-                    WriteBytesExport(filePath, m_MovieTexture.m_MovieData);
-                    return true;
-                }
+                    return ExportBytes(fileName, ".ogv", m_MovieTexture.m_MovieData);
 
                 case MonoBehaviour m_MonoBehaviour:
                 {
+                    if (conversionContext.DryRun)
+                    {
+                        return ExportFile(fileName, ".json", static _ => true);
+                    }
+
                     var tree = m_MonoBehaviour.serializedType?.m_Type;
                     if (tree == null && assemblyLoader is { Loaded: true })
                     {
@@ -1847,31 +2139,25 @@ namespace AssetStudio.Modding
                         }
                     }
 
-                    conversionContext.CancellationToken.ThrowIfCancellationRequested();
+                    cancellationToken.ThrowIfCancellationRequested();
                     var fields = m_MonoBehaviour.ToType(tree);
-                    if (fields == null || !conversionContext.TryGetAssetFilePath(exportPath, fileName, ".json", item, out var filePath))
-                        return false;
-
-                    var policy = m_MonoBehaviour.assetsFile.assetsManager?.MemoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
-                    TypeTreeJsonWriter.WriteFile(filePath, fields, conversionContext.CancellationToken,
-                        policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
-                    return true;
+                    return fields != null && ExportFile(fileName, ".json", path =>
+                    {
+                        var policy = m_MonoBehaviour.assetsFile.assetsManager?.MemoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
+                        TypeTreeJsonWriter.WriteFile(path, fields, cancellationToken, policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
+                        return true;
+                    });
                 }
 
                 case AssetStudio.Object obj when obj.type == ClassIDType.PrefabInstance:
-                {
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName + "_prefab_report", ".txt", item, out var filePath)) return false;
-                    var report = formatPrefab != null ? formatPrefab(obj) : (obj.Dump() ?? string.Empty);
-                    WriteTextExport(filePath, report);
-                    return true;
-                }
+                    return ExportText(fileName + "_prefab_report", ".txt", () => formatPrefab != null ? formatPrefab(obj) : (obj.Dump() ?? string.Empty));
 
                 default:
-                {
-                    if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".dat", item, out var filePath)) return false;
-                    WriteRawAssetData(assetObj, filePath);
-                    return true;
-                }
+                    return ExportFile(fileName, ".dat", path =>
+                    {
+                        WriteRawAssetData(assetObj, path);
+                        return true;
+                    });
             }
         }
 
@@ -1903,10 +2189,15 @@ namespace AssetStudio.Modding
             string exportFile,
             ExportOptionsState exportOptions,
             ConcurrentDictionary<string, byte>? reservedPaths = null,
-            List<string>? exportedFilePaths = null)
+            List<string>? exportedFilePaths = null,
+            Action<GltfExportStatistics>? gltfStats = null,
+            bool dryRun = false,
+            Func<ModelExportFormat, string?, string>? modelGuid = null,
+            Func<string, string>? stageOutputPath = null)
         {
             var format = ResolveModelExportFormat(exportFile, exportOptions);
             var ext = ModelExporter.GetModelFileExtension(format);
+            var sourceAvatar = (convert as ModelConverter)?.SourceAvatar;
 
             if (exportOptions.ExportAnimations && exportOptions.ExportAnimationsSplit && convert.AnimationList?.Count > 0)
             {
@@ -1918,31 +2209,16 @@ namespace AssetStudio.Modding
                 {
                     AnimationList = new List<ImportedKeyframedAnimation>()
                 };
-                try
+                WriteModel(exportFile, mainConvert, animations: false);
+                if (!dryRun && exportOptions.ExportUnityMeta)
                 {
-                    ModelExporter.ExportModel(exportFile, mainConvert,
-                        format,
-                        exportOptions.ExportSkins,
-                        false,
-                        exportOptions.ExportBlendShape,
-                        exportOptions.CastToBone,
-                        (float)exportOptions.BoneSize,
-                        (float)exportOptions.ScaleFactor,
-                        exportOptions.FbxVersion,
-                        exportOptions.FbxFormat == 1,
-                        exportOptions.CombineMeshes);
-                    exportedFilePaths?.Add(exportFile);
-                }
-                catch
-                {
-                    TryDeletePartialExport(exportFile);
-                    throw;
+                    AssetExportHelper.WriteModelMetaIfMissing(exportFile, obj: null, imported: mainConvert,
+                        avatar: sourceAvatar, guid: modelGuid?.Invoke(format, null), stageOutputPath: stageOutputPath);
                 }
 
-                var sourceAvatar = (convert as ModelConverter)?.SourceAvatar;
-                if (exportOptions.ExportUnityMeta)
+                if (dryRun || stageOutputPath != null)
                 {
-                    AssetExportHelper.WriteModelMetaIfMissing(exportFile, obj: null, imported: mainConvert, avatar: sourceAvatar);
+                    reservedPaths ??= new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
                 }
 
                 foreach (var anim in effectiveConvert.AnimationList)
@@ -1957,67 +2233,66 @@ namespace AssetStudio.Modding
                     {
                         AnimationList = new List<ImportedKeyframedAnimation> { anim }
                     };
-                    try
+                    WriteModel(animFile, animConvert, animations: true);
+
+                    if (!dryRun && exportOptions.ExportUnityMeta)
                     {
-                        ModelExporter.ExportModel(animFile, animConvert,
-                            format,
-                            exportOptions.ExportSkins,
-                            true,
-                            exportOptions.ExportBlendShape,
-                            exportOptions.CastToBone,
-                            (float)exportOptions.BoneSize,
-                            (float)exportOptions.ScaleFactor,
-                            exportOptions.FbxVersion,
-                            exportOptions.FbxFormat == 1,
-                            exportOptions.CombineMeshes);
-                        exportedFilePaths?.Add(animFile);
-                    }
-                    catch
-                    {
-                        TryDeletePartialExport(animFile);
-                        throw;
+                        AssetExportHelper.WriteAnimationMetaIfMissing(animFile, obj: null, imported: animConvert,
+                            avatar: sourceAvatar, guid: modelGuid?.Invoke(format, anim.Name), stageOutputPath: stageOutputPath);
                     }
 
-                    if (exportOptions.ExportUnityMeta)
-                    {
-                        AssetExportHelper.WriteAnimationMetaIfMissing(animFile, obj: null, imported: animConvert, avatar: sourceAvatar);
-                    }
-
-                    if (exportOptions.ExportUnityAnimClips)
+                    if (!dryRun && exportOptions.ExportUnityAnimClips)
                     {
                         var animClipPath = Path.Combine(
                             Path.GetDirectoryName(exportFile)!,
                             $"{Path.GetFileNameWithoutExtension(exportFile)}_{FixFileName(anim.Name)}.anim");
-                        AssetExportHelper.ExportUnityAnimationClip(anim, animClipPath, effectiveConvert.RootFrame?.Name);
+                        AssetExportHelper.ExportUnityAnimationClip(anim, stageOutputPath?.Invoke(animClipPath) ?? animClipPath,
+                            effectiveConvert.RootFrame?.Name);
                     }
                 }
             }
             else
             {
+                WriteModel(exportFile, convert, exportOptions.ExportAnimations);
+                if (!dryRun && exportOptions.ExportUnityMeta)
+                {
+                    AssetExportHelper.WriteModelMetaIfMissing(exportFile, obj: null, imported: convert,
+                        avatar: sourceAvatar, guid: modelGuid?.Invoke(format, null), stageOutputPath: stageOutputPath);
+                }
+            }
+
+            void WriteModel(string path, IImported model, bool animations)
+            {
+                if (dryRun)
+                {
+                    exportedFilePaths?.Add(path);
+                    return;
+                }
+
                 try
                 {
-                    ModelExporter.ExportModel(exportFile, convert,
+                    ModelExporter.ExportModel(path, model,
                         format,
                         exportOptions.ExportSkins,
-                        exportOptions.ExportAnimations,
+                        animations,
                         exportOptions.ExportBlendShape,
                         exportOptions.CastToBone,
                         (float)exportOptions.BoneSize,
                         (float)exportOptions.ScaleFactor,
                         exportOptions.FbxVersion,
                         exportOptions.FbxFormat == 1,
-                        exportOptions.CombineMeshes);
-                    exportedFilePaths?.Add(exportFile);
+                        exportOptions.CombineMeshes,
+                        gltfStats,
+                        stageOutputPath);
+                    exportedFilePaths?.Add(path);
                 }
                 catch
                 {
-                    TryDeletePartialExport(exportFile);
+                    if (stageOutputPath == null)
+                    {
+                        TryDeletePartialExport(path);
+                    }
                     throw;
-                }
-
-                if (exportOptions.ExportUnityMeta)
-                {
-                    AssetExportHelper.WriteModelMetaIfMissing(exportFile, obj: null, imported: convert, avatar: (convert as ModelConverter)?.SourceAvatar);
                 }
             }
         }
@@ -2154,71 +2429,19 @@ namespace AssetStudio.Modding
             string? tempDirectory = null)
         {
             var data = audioData ?? audioClip.m_AudioData.GetData();
-            if (data == null || data.Length == 0)
+            if (data == null || !AudioExportTranscoding.IsFsb5Header(data))
+                return null;
+
+            try
+            {
+                return AssetExportHelper.PrepareAudioExport(audioClip, data, Fsb5ExportMode.Wav,
+                    (clip, bytes) => AudioExportTranscoding.ConvertCompressedClip(clip, bytes, CancellationToken.None,
+                        transcoder, tempDirectory)).Data;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException or UnauthorizedAccessException)
             {
                 return null;
             }
-
-            var converter = new AudioClipConverter(audioClip);
-            if (converter.IsSupport)
-            {
-                var directWav = UnityAudioDecoder.ConvertToWav(data, audioClip.m_SubsoundIndex);
-                if (directWav != null && directWav.Length > 0)
-                {
-                    return directWav;
-                }
-            }
-
-            if (AudioExportTranscoding.IsFsb5Header(data))
-            {
-                // Try direct managed FSB5 decode even if metadata compression enum differed
-                var fsbWav = UnityAudioDecoder.ConvertToWav(data, audioClip.m_SubsoundIndex);
-                if (fsbWav != null && fsbWav.Length > 0)
-                {
-                    return fsbWav;
-                }
-
-                // Reconstruct FSB5 Vorbis -> standard Ogg Vorbis (.ogg) before handing to FFmpeg
-                var fsbOgg = UnityAudioDecoder.ConvertToOgg(data, audioClip.m_SubsoundIndex);
-                var transcodeInputData = (fsbOgg != null && fsbOgg.Length > 0) ? fsbOgg : data;
-                var transcodeInputExtension = (fsbOgg != null && fsbOgg.Length > 0) ? ".ogg" : ".fsb";
-
-                // Fallback to FFmpegAudioTranscoder for compressed FSB5 payloads (e.g. reconstructed Ogg Vorbis / MPEG / Opus)
-                var workDir = string.IsNullOrEmpty(tempDirectory) ? Path.GetTempPath() : tempDirectory;
-                var inputPath = MediaTempFiles.CreateUniquePath(workDir, "assetstudio_export_audio_in_", transcodeInputExtension);
-                var outputPath = MediaTempFiles.CreateUniquePath(workDir, "assetstudio_export_audio_out_", ".wav");
-                try
-                {
-                    File.WriteAllBytes(inputPath, transcodeInputData);
-                    var effectiveTranscoder = transcoder ?? AudioExportTranscoding.DefaultTranscoder;
-                    bool succeeded = effectiveTranscoder != null
-                        && effectiveTranscoder(inputPath, outputPath, CancellationToken.None);
-
-                    if (succeeded && File.Exists(outputPath))
-                    {
-                        var transcoded = File.ReadAllBytes(outputPath);
-                        if (transcoded.Length > 44
-                            && transcoded[0] == (byte)'R'
-                            && transcoded[1] == (byte)'I'
-                            && transcoded[2] == (byte)'F'
-                            && transcoded[3] == (byte)'F')
-                        {
-                            return transcoded;
-                        }
-                    }
-                }
-                catch
-                {
-                    // FFmpeg native libraries may be unavailable in headless environments; fall back to raw FSB5.
-                }
-                finally
-                {
-                    MediaTempFiles.TryDeleteNow(inputPath);
-                    MediaTempFiles.TryDeleteNow(outputPath);
-                }
-            }
-
-            return null;
         }
 
         public static void WriteSpriteMetaIfMissing(string spritePath, Sprite? sprite)
@@ -2229,6 +2452,7 @@ namespace AssetStudio.Modding
                 return;
             }
 
+            SafePathValidator.ValidateWritableOutputFilePath(metaPath);
             File.WriteAllText(metaPath, BuildSpriteMeta(AssetExportHelper.GenerateStableGuid(sprite), sprite), Encoding.UTF8);
         }
 
@@ -2350,79 +2574,83 @@ TextureImporter:
 
             foreach (var kvp in ownerByMesh)
             {
-                var mesh = kvp.Key;
-                var ownerRenderer = kvp.Value.OwnerRenderer;
-                var ownerGo = kvp.Value.OwnerGo;
-
-                GameObject? animatorRoot = null;
-                GameObject? multiRendererRoot = null;
-                Avatar? avatar = null;
-                var current = ownerGo;
                 visited.Clear();
-
-                while (current != null && visited.Add(current))
-                {
-                    if (current.m_Animator != null)
-                    {
-                        animatorRoot = current;
-                        if (current.m_Animator.m_Avatar != null)
-                        {
-                            current.m_Animator.m_Avatar.TryGet(out avatar);
-                        }
-                        break;
-                    }
-
-                    if (multiRendererRoot == null && CountRenderersInSubtree(current, maxCount: 2) >= 2)
-                    {
-                        multiRendererRoot = current;
-                    }
-
-                    var parentTransform = current.m_Transform?.m_Father != null && current.m_Transform.m_Father.TryGet(out var father)
-                        ? father
-                        : null;
-                    if (parentTransform == null || parentTransform.m_GameObject == null || !parentTransform.m_GameObject.TryGet(out var parentGo))
-                    {
-                        break;
-                    }
-                    current = parentGo;
-                }
-
-                var rootGameObject = animatorRoot ?? multiRendererRoot ?? ownerGo;
-                var groupName = !string.IsNullOrWhiteSpace(rootGameObject.m_Name)
-                    ? rootGameObject.m_Name
-                    : (mesh.m_Name ?? "Model");
-
-                if (!subtreeCacheByRoot.TryGetValue(rootGameObject, out var subtree))
-                {
-                    var collectedMeshes = new List<Mesh>();
-                    var collectedRenderers = new List<Renderer>();
-                    CollectSubtreeMeshesAndRenderers(rootGameObject, collectedMeshes, collectedRenderers);
-                    subtree = (collectedMeshes, collectedRenderers);
-                    subtreeCacheByRoot[rootGameObject] = subtree;
-                }
-
-                List<Mesh> groupMeshes = subtree.Meshes;
-                List<Renderer> groupRenderers = subtree.Renderers;
-                if (groupMeshes.Count == 0 && ownerRenderer != null)
-                {
-                    groupMeshes = new List<Mesh>(1) { mesh };
-                    groupRenderers = new List<Renderer>(1) { ownerRenderer };
-                }
-
-                if (groupMeshes.Count > 0)
-                {
-                    result[mesh] = new EagerModelGroupEntry
-                    {
-                        GroupName = groupName,
-                        RootGameObject = rootGameObject,
-                        Meshes = groupMeshes,
-                        Renderers = groupRenderers,
-                        Avatar = avatar
-                    };
-                }
+                var root = FindHierarchyModelRoot(kvp.Key, kvp.Value.OwnerGo, visited);
+                result[kvp.Key] = BuildHierarchyModelGroup(kvp.Key, kvp.Value.OwnerRenderer, root, subtreeCacheByRoot);
             }
 
             return result;
+        }
+
+        internal static (GameObject GameObject, Avatar? Avatar, string Name) FindHierarchyModelRoot(
+            Mesh mesh,
+            GameObject owner,
+            HashSet<GameObject> visited,
+            Action<GameObject>? hydrateComponents = null)
+        {
+            GameObject? animatorRoot = null;
+            GameObject? multiRendererRoot = null;
+            Avatar? avatar = null;
+            var current = owner;
+
+            while (visited.Add(current))
+            {
+                hydrateComponents?.Invoke(current);
+                if (current.m_Animator != null)
+                {
+                    animatorRoot = current;
+                    current.m_Animator.m_Avatar?.TryGet(out avatar);
+                    break;
+                }
+
+                if (multiRendererRoot == null && CountRenderersInSubtree(current, maxCount: 2, hydrateComponents) >= 2)
+                {
+                    multiRendererRoot = current;
+                }
+
+                if (current.m_Transform?.m_Father == null
+                    || !current.m_Transform.m_Father.TryGet(out var father)
+                    || father.m_GameObject == null
+                    || !father.m_GameObject.TryGet(out var parent))
+                {
+                    break;
+                }
+                current = parent;
+            }
+
+            var root = animatorRoot ?? multiRendererRoot ?? owner;
+            var name = !string.IsNullOrWhiteSpace(root.m_Name) ? root.m_Name : mesh.m_Name ?? "Model";
+            return (root, avatar, name);
+        }
+
+        internal static EagerModelGroupEntry BuildHierarchyModelGroup(
+            Mesh mesh,
+            Renderer ownerRenderer,
+            (GameObject GameObject, Avatar? Avatar, string Name) hierarchy,
+            Dictionary<GameObject, (List<Mesh> Meshes, List<Renderer> Renderers)>? subtreeCache = null,
+            Action<GameObject>? hydrateComponents = null)
+        {
+            var root = hierarchy.GameObject;
+            if (subtreeCache == null || !subtreeCache.TryGetValue(root, out var subtree))
+            {
+                subtree = (new List<Mesh>(), new List<Renderer>());
+                CollectSubtreeMeshesAndRenderers(root, subtree.Meshes, subtree.Renderers, hydrateComponents);
+                if (subtreeCache != null)
+                {
+                    subtreeCache[root] = subtree;
+                }
+            }
+
+            // A renderer can own mesh data directly without a Transform hierarchy.
+            var hasHierarchy = root.m_Transform != null;
+            return new EagerModelGroupEntry
+            {
+                GroupName = hierarchy.Name,
+                RootGameObject = root,
+                Meshes = hasHierarchy ? subtree.Meshes : new List<Mesh> { mesh },
+                Renderers = hasHierarchy ? subtree.Renderers : new List<Renderer> { ownerRenderer },
+                Avatar = hierarchy.Avatar
+            };
         }
 
         public static int ExtractFolder(
@@ -2628,7 +2856,7 @@ TextureImporter:
             }
         }
 
-        private static int CountRenderersInSubtree(GameObject root, int maxCount)
+        private static int CountRenderersInSubtree(GameObject root, int maxCount, Action<GameObject>? hydrateComponents)
         {
             int count = 0;
             var visited = new HashSet<Transform>();
@@ -2648,6 +2876,7 @@ TextureImporter:
                 if (tr == null || !visited.Add(tr)) continue;
                 if (tr.m_GameObject != null && tr.m_GameObject.TryGet(out var go) && go != null)
                 {
+                    hydrateComponents?.Invoke(go);
                     if (go.m_SkinnedMeshRenderer != null || (go.m_MeshRenderer != null && go.m_MeshFilter != null))
                     {
                         count++;
@@ -2669,7 +2898,8 @@ TextureImporter:
             return count;
         }
 
-        internal static void CollectSubtreeMeshesAndRenderers(GameObject root, List<Mesh> meshes, List<Renderer> renderers)
+        internal static void CollectSubtreeMeshesAndRenderers(
+            GameObject root, List<Mesh> meshes, List<Renderer> renderers, Action<GameObject>? hydrateComponents = null)
         {
             var visited = new HashSet<Transform>();
             var stack = new Stack<Transform>();
@@ -2684,6 +2914,7 @@ TextureImporter:
                 if (tr == null || !visited.Add(tr)) continue;
                 if (tr.m_GameObject != null && tr.m_GameObject.TryGet(out var go) && go != null)
                 {
+                    hydrateComponents?.Invoke(go);
                     if (go.m_SkinnedMeshRenderer != null
                         && go.m_SkinnedMeshRenderer.m_Mesh != null
                         && go.m_SkinnedMeshRenderer.m_Mesh.TryGet(out var smrMesh)

@@ -6,7 +6,7 @@ using System.Threading.Tasks;
 
 namespace AssetStudio.Modding;
 
-/// <summary>Unique temp-file naming and leak-free background deletion with retry (players may still hold handles).</summary>
+/// <summary>Temporary media files used by exporters and playback.</summary>
 public static class MediaTempFiles
 {
     public static string CreateUniquePath(string directory, string prefix, string extension)

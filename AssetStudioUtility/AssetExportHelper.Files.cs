@@ -2,7 +2,9 @@ using System;
 using System.Globalization;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio
 {
@@ -113,7 +115,7 @@ namespace AssetStudio
         public static string GetFontExtension(Font font) =>
             font.m_FontData.AsSpan().StartsWith("OTTO"u8) ? ".otf" : ".ttf";
 
-        public static string GetShaderName(Shader shader) => shader.m_ParsedForm?.m_Name ?? shader.m_Name;
+        public static string GetShaderName(Shader shader) => shader.DisplayName;
 
         public static string GetAudioExportExtension(AudioClip clip, byte[] header, Fsb5ExportMode mode)
         {
@@ -135,8 +137,9 @@ namespace AssetStudio
         }
 
         public static (string Extension, byte[] Data) PrepareAudioExport(AudioClip clip, byte[] data, Fsb5ExportMode mode,
-            Func<AudioClip, byte[], byte[]?>? transcodeCompressedToWav = null)
+            Func<AudioClip, byte[], byte[]?>? transcodeCompressedToWav = null, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string extension = GetAudioExportExtension(clip, data, mode);
             if (!data.AsSpan().StartsWith("FSB5"u8) || extension == ".fsb")
                 return (extension, data);
@@ -147,6 +150,7 @@ namespace AssetStudio
                 ".ogg" => UnityAudioDecoder.ConvertToOgg(data, clip.m_SubsoundIndex),
                 ".wav" when IsManagedAudioCodec(codec) => UnityAudioDecoder.ConvertToWav(data, clip.m_SubsoundIndex),
                 ".wav" when transcodeCompressedToWav != null => transcodeCompressedToWav(clip, data),
+                ".wav" => Modding.AudioExportTranscoding.ConvertCompressedClip(clip, data, cancellationToken),
                 _ => throw new NotSupportedException($"No {extension} converter is available for FSB5 codec {codec}.")
             };
             return converted is { Length: > 0 } ? (extension, converted) :
@@ -453,33 +457,30 @@ namespace AssetStudio
 
         public static HashSet<Texture2D> BuildKnownNormalMapLookup(IReadOnlyList<SerializedFile> filesSnapshot)
         {
+            return BuildKnownNormalMapLookupForMaterials(
+                filesSnapshot?.SelectMany(file => file.SnapshotObjects()).OfType<Material>() ?? Enumerable.Empty<Material>());
+        }
+
+        internal static HashSet<Texture2D> BuildKnownNormalMapLookupForMaterials(IEnumerable<Material> materials)
+        {
             var result = new HashSet<Texture2D>(ReferenceEqualityComparer.Instance);
-            if (filesSnapshot == null || filesSnapshot.Count == 0)
+            foreach (var material in materials)
             {
-                return result;
-            }
-
-            for (int f = 0; f < filesSnapshot.Count; f++)
-            {
-                var objects = filesSnapshot[f].SnapshotObjects();
-                for (int i = 0; i < objects.Length; i++)
+                if (material.m_SavedProperties?.m_TexEnvs is not { } textures)
                 {
-                    if (objects[i] is not Material mat || mat.m_SavedProperties?.m_TexEnvs == null)
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
-                    foreach (var kv in mat.m_SavedProperties.m_TexEnvs)
+                foreach (var entry in textures)
+                {
+                    if (entry.Key != null
+                        && (entry.Key.Contains("Bump", StringComparison.OrdinalIgnoreCase)
+                            || entry.Key.Contains("Normal", StringComparison.OrdinalIgnoreCase))
+                        && entry.Value?.m_Texture != null
+                        && entry.Value.m_Texture.TryGet<Texture2D>(out var texture)
+                        && texture != null)
                     {
-                        if (kv.Key != null
-                            && (kv.Key.Contains("Bump", StringComparison.OrdinalIgnoreCase)
-                                || kv.Key.Contains("Normal", StringComparison.OrdinalIgnoreCase))
-                            && kv.Value?.m_Texture != null
-                            && kv.Value.m_Texture.TryGet<Texture2D>(out var tex)
-                            && tex != null)
-                        {
-                            result.Add(tex);
-                        }
+                        result.Add(texture);
                     }
                 }
             }
@@ -528,26 +529,32 @@ namespace AssetStudio
         }
 
         public static int ExportTextureSlices(Texture2DArrayConverter converter, string name, ImageFormat format,
-            Func<string, string?> reservePath, int webpQuality = 90, bool webpLossless = false)
+            Func<string, string?> reservePath, int webpQuality = 90, bool webpLossless = false,
+            bool dryRun = false, Action<string>? fileExported = null, CancellationToken cancellationToken = default)
         {
             int exported = 0;
             for (int slice = 0; slice < converter.SliceCount; slice++)
             {
-                using var image = converter.ConvertSliceToImage(slice, flip: true);
-                if (image == null) throw new InvalidDataException($"Could not decode '{name}' slice {slice}.");
+                cancellationToken.ThrowIfCancellationRequested();
+                using var image = dryRun ? null : converter.ConvertSliceToImage(slice, flip: true);
+                if (!dryRun && image == null) throw new InvalidDataException($"Could not decode '{name}' slice {slice}.");
                 string? path = reservePath(converter.GetSliceName(name, slice));
                 if (path == null) continue;
-                SafePathValidator.ValidateWritableOutputFilePath(path);
-                try
+                if (!dryRun)
                 {
-                    using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-                    image.WriteToStream(file, format, webpQuality, webpLossless);
+                    SafePathValidator.ValidateWritableOutputFilePath(path);
+                    try
+                    {
+                        using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                        image!.WriteToStream(file, format, webpQuality, webpLossless);
+                    }
+                    catch
+                    {
+                        TryDeletePartialExport(path);
+                        throw;
+                    }
                 }
-                catch
-                {
-                    TryDeletePartialExport(path);
-                    throw;
-                }
+                fileExported?.Invoke(path);
                 exported++;
             }
             return exported;

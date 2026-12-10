@@ -89,6 +89,7 @@ namespace AssetStudio
 
         public bool ExportVertexColors { get; set; }
         public GltfExportStatistics LastExportStats { get; private set; } = new GltfExportStatistics();
+        internal Func<string, string>? StageOutputPath { get; init; }
 
         private readonly BufferBuilder _buffer = new BufferBuilder();
         private readonly List<GltfNode> _nodes = new List<GltfNode>();
@@ -240,14 +241,15 @@ namespace AssetStudio
                 ExportCameras(imported.CameraList);
                 ExportLights(imported.LightList);
 
-                WriteOutput(exportPath);
+                var outputPath = StageOutputPath?.Invoke(exportPath) ?? exportPath;
+                WriteOutput(outputPath);
 
                 long outputBytes = 0;
                 try
                 {
-                    if (File.Exists(exportPath))
+                    if (File.Exists(outputPath))
                     {
-                        outputBytes = new FileInfo(exportPath).Length;
+                        outputBytes = new FileInfo(outputPath).Length;
                     }
                 }
                 catch

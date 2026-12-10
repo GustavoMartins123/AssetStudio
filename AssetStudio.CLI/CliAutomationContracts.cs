@@ -387,7 +387,8 @@ namespace AssetStudio.CLI
             [NotNullWhen(true)] out CliLoadedInputBatch? batch,
             out CliExitCode failureExitCode,
             out List<CliManifestInputFile> failedManifestInputs,
-            out List<CliDiagnosticEntry> failedDiagnostics)
+            out List<CliDiagnosticEntry> failedDiagnostics,
+            bool followFileDependencies = false)
         {
             batch = null;
             failureExitCode = CliExitCode.Success;
@@ -461,7 +462,14 @@ namespace AssetStudio.CLI
                         try
                         {
                             assetsManager.ReportInputFailures = true;
-                            assetsManager.LoadFiles(new string?[] { fullInput }, cancellationToken);
+                            if (followFileDependencies)
+                            {
+                                CliRunner.LoadPath(assetsManager, fullInput, cancellationToken);
+                            }
+                            else
+                            {
+                                assetsManager.LoadFiles(new string?[] { fullInput }, cancellationToken);
+                            }
 
                             bool loadedAnything = assetsManager.assetsFileList.Count > beforeFilesCount;
                             var newErrorDiags = CollectNewErrorDiagnostics(assetsManager, beforeDiagCount);
@@ -475,6 +483,30 @@ namespace AssetStudio.CLI
                                 throw new InvalidDataException($"No readable Unity serialized assets were found in '{rawInput}'.");
                             }
 
+                            var dependencies = new List<CliManifestInputFile>();
+                            if (followFileDependencies)
+                            {
+                                var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                                var inputDirectory = Path.GetDirectoryName(fullInput)!;
+                                var dependencyPaths = assetsManager.assetsFileList.Select(file => file.originalPath)
+                                    .Where(path => !comparer.Equals(path, fullInput) && File.Exists(path))
+                                    .Distinct(comparer)
+                                    .OrderBy(path => path, comparer);
+                                foreach (var dependencyPath in dependencyPaths)
+                                {
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    dependencies.Add(new CliManifestInputFile
+                                    {
+                                        InputArgument = dependencyPath,
+                                        RelativePath = Path.GetRelativePath(inputDirectory, dependencyPath).Replace('\\', '/'),
+                                        SizeBytes = new FileInfo(dependencyPath).Length,
+                                        Sha256 = CliWritePolicy.ComputeFileSha256(dependencyPath, cancellationToken),
+                                        Exists = true,
+                                        Status = "Loaded"
+                                    });
+                                }
+                            }
+
                             succeededCount++;
                             failedManifestInputs.Add(new CliManifestInputFile
                             {
@@ -485,6 +517,7 @@ namespace AssetStudio.CLI
                                 Exists = true,
                                 Status = "Loaded"
                             });
+                            failedManifestInputs.AddRange(dependencies);
                         }
                         catch (OperationCanceledException)
                         {

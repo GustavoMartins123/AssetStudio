@@ -332,8 +332,40 @@ internal static class CliBatchEditing
                     items.Add(new ParsedBatchItem(ParseAnimationOperation(opEl, baseDir, entry, pathId, index), assetName, null));
                     break;
 
+                case "transform":
+                case "recttransform":
+                    var transform = new TransformEditSpec
+                    {
+                        LocalPosition = ReadTransformVector("localPosition"),
+                        LocalScale = ReadTransformVector("localScale"),
+                        LocalRotation = TryGetPropertyIgnoreCase(opEl, "localRotation", out var rotation)
+                            ? ReadRotation(rotation, index) : null
+                    };
+                    items.Add(new ParsedBatchItem(new BatchTransformEdit(entry, pathId, transform), assetName, null));
+                    break;
+
+                case "gameobject":
+                    var gameObject = new GameObjectEditSpec
+                    {
+                        IsActive = TryGetPropertyIgnoreCase(opEl, "isActive", out var active) ? active.GetBoolean() : null,
+                        Layer = TryGetPropertyIgnoreCase(opEl, "layer", out var layer) ? layer.GetInt32() : null,
+                        Name = TryGetPropertyIgnoreCase(opEl, "newName", out var newName)
+                            ? newName.GetString() ?? throw new InvalidDataException($"'newName' at index {index} must be a string.")
+                            : null
+                    };
+                    items.Add(new ParsedBatchItem(new BatchGameObjectEdit(entry, pathId, gameObject), assetName, null));
+                    break;
+
                 default:
                     throw new InvalidDataException($"Unsupported batch operation type '{opType}' at index {index}.");
+            }
+
+            Vector3? ReadTransformVector(string name)
+            {
+                if (!TryGetPropertyIgnoreCase(opEl, name, out var vector))
+                    return null;
+                RequireComponents(vector, name, 3, index);
+                return new Vector3(vector[0].GetSingle(), vector[1].GetSingle(), vector[2].GetSingle());
             }
 
             index++;
@@ -794,6 +826,18 @@ internal static class CliBatchEditing
         }
 
         throw new InvalidDataException($"Material operation at index {opIndex} has invalid color value for '{propName}'.");
+    }
+
+    private static Quaternion ReadRotation(JsonElement rotation, int index)
+    {
+        RequireComponents(rotation, "localRotation", 4, index);
+        return new Quaternion(rotation[0].GetSingle(), rotation[1].GetSingle(), rotation[2].GetSingle(), rotation[3].GetSingle());
+    }
+
+    private static void RequireComponents(JsonElement value, string name, int count, int index)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != count)
+            throw new InvalidDataException($"'{name}' at index {index} must be an array of {count} numbers.");
     }
 
     private static Vector2 ReadJsonVec2(JsonElement el)

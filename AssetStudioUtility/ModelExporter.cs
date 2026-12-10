@@ -23,7 +23,7 @@ namespace AssetStudio
 
         public static void ExportFbx(string path, IImported imported,
             bool skins, bool animation, bool blendShape, bool castToBone, float boneSize, float scaleFactor, int versionIndex, bool isAscii,
-            bool combineMeshes = false, bool writeExportReport = true)
+            bool combineMeshes = false, bool writeExportReport = true, Func<string, string>? stageOutputPath = null)
         {
             var exportSource = imported;
             if (combineMeshes && imported != null && imported.MeshList != null && imported.MeshList.Count > 1)
@@ -31,8 +31,13 @@ namespace AssetStudio
                 exportSource = ModelConverter.CreateCombinedView(imported);
             }
 
-            var exporter = new FbxSharpieExporter(path, scaleFactor, versionIndex, isAscii, false,
-                skins, animation, blendShape, castToBone, boneSize, exportMeshes: true, writeExportReport: writeExportReport);
+            var exporter = new FbxSharpieExporter(path, scaleFactor, versionIndex, isAscii, is60Fps: false,
+                skins, animation, blendShape, castToBone, boneSize, exportMeshes: true, writeExportReport: writeExportReport,
+                axisMetadata: null, deterministicTimestamps: stageOutputPath != null || !isAscii,
+                useRelativeTexturePaths: stageOutputPath != null)
+            {
+                StageOutputPath = stageOutputPath
+            };
             exporter.Export(exportSource!, path);
         }
 
@@ -45,7 +50,7 @@ namespace AssetStudio
 
         public static GltfExportStatistics ExportGltfWithStats(string path, IImported imported,
             bool binary = true, bool skins = true, bool animation = true, bool blendShape = true, float scaleFactor = 1f,
-            bool combineMeshes = false, bool enableInstancing = true)
+            bool combineMeshes = false, bool enableInstancing = true, Func<string, string>? stageOutputPath = null)
         {
             if (imported == null)
             {
@@ -58,7 +63,10 @@ namespace AssetStudio
                 exportSource = ModelConverter.CreateCombinedView(imported) ?? imported;
             }
 
-            var exporter = new GltfExporter(binary, scaleFactor, skins, animation, blendShape, enableInstancing: enableInstancing);
+            var exporter = new GltfExporter(binary, scaleFactor, skins, animation, blendShape, enableInstancing: enableInstancing)
+            {
+                StageOutputPath = stageOutputPath
+            };
             exporter.Export(exportSource, path);
             return exporter.LastExportStats;
         }
@@ -66,18 +74,19 @@ namespace AssetStudio
         public static void ExportModel(string path, IImported imported,
             ModelExportFormat format,
             bool skins, bool animation, bool blendShape, bool castToBone, float boneSize, float scaleFactor, int versionIndex, bool isAscii,
-            bool combineMeshes = false)
+            bool combineMeshes = false, Action<GltfExportStatistics>? gltfStats = null, Func<string, string>? stageOutputPath = null)
         {
             switch (format)
             {
                 case ModelExportFormat.Glb:
-                    ExportGltf(path, imported, binary: true, skins, animation, blendShape, scaleFactor, combineMeshes);
-                    break;
                 case ModelExportFormat.Gltf:
-                    ExportGltf(path, imported, binary: false, skins, animation, blendShape, scaleFactor, combineMeshes);
+                    var stats = ExportGltfWithStats(path, imported, binary: format == ModelExportFormat.Glb,
+                        skins, animation, blendShape, scaleFactor, combineMeshes, stageOutputPath: stageOutputPath);
+                    gltfStats?.Invoke(stats);
                     break;
                 default:
-                    ExportFbx(path, imported, skins, animation, blendShape, castToBone, boneSize, scaleFactor, versionIndex, isAscii, combineMeshes);
+                    ExportFbx(path, imported, skins, animation, blendShape, castToBone, boneSize, scaleFactor,
+                        versionIndex, isAscii, combineMeshes, stageOutputPath: stageOutputPath);
                     break;
             }
         }

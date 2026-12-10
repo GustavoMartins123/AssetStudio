@@ -365,12 +365,12 @@ public partial class MainWindow
         var batchOptions = new AssetBatchExportOptions
         {
             ExportOptions = exportOptions,
-            AssetsFiles = assetsManager.assetsFileList,
-            FilesLock = assetsManager.loadLock,
+            AssetsManager = assetsManager,
             AssemblyLoader = assemblyLoader,
             IsLazyLoading = assetsManager.LazyLoading,
             LazySourceKeyResolver = ResolveLazyExportSourceKey,
             EnsureLazyBatchLoaded = EnsureLazyBatchLoadedForExport,
+            PrepareExportBatch = materials => EnsureMaterialTexturesLoadedForExport(materials.Cast<Material?>().ToList()),
             ReleaseLazyBatch = ReleaseLazyExportBatch,
             SnapshotInitiallyLoadedFileNames = () =>
             {
@@ -384,6 +384,7 @@ public partial class MainWindow
             },
             SuspendLruEviction = () => assetsManager.LruCache.SuspendEviction(),
             ConvertAssetExporter = ExportConvertFile,
+            FindIndexedModelGroup = FindIndexedModelGroupForExport,
             FormatPrefab = FormatPrefab,
             ProgressReporter = ExportState,
             UiProgressCallback = uiProgressCallback,
@@ -1693,174 +1694,40 @@ public partial class MainWindow
 
     private bool ExportConvertFile(AssetItem item, string exportPath, AssetStudio.Modding.ExportConversionContext conversionContext)
     {
-        if (ShouldSkipConvertedAsset(item))
+        if (ContextualModelExport.CanExport(item.Type))
         {
-            return false;
+            return ContextualModelExport.Export(
+                item, exportPath, conversionContext, exportOptions,
+                useLoadedHierarchy: !assetsManager.LazyLoading,
+                findIndexedGroup: conversionContext.GetIndexedModelGroup,
+                textureResolver: ResolveTextureForModelConverter);
         }
 
-        var assetObj = item.Asset;
-        if (assetObj == null)
-        {
-            return false;
-        }
-
-        using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
-        Directory.CreateDirectory(exportPath);
-        var fileName = FixFileName(AssetExportService.GetExportFileName(item));
-
-        var modelExt = AssetExportService.GetModelFileExtension(exportOptions);
-        switch (assetObj)
-        {
-            case Animator m_Animator:
-            {
-                bool exported = false;
-                if (TryFindModelGroupForAnimator(m_Animator, out var animatorGroup, out var animatorGroupMeshes)
-                    && animatorGroup != null
-                    && animatorGroupMeshes.Count > 0)
-                {
-                    var groupFileName = FixFileName(!string.IsNullOrWhiteSpace(animatorGroup.GroupName) ? animatorGroup.GroupName : fileName);
-                    if (conversionContext.TryMarkModelGroupExported(animatorGroup.GroupId)
-                        && conversionContext.TryGetAssetFilePath(exportPath, groupFileName, modelExt, item, out var groupFbxPath)
-                        && ExportModelGroupFbx(animatorGroup, animatorGroupMeshes, groupFbxPath))
-                    {
-                        exported = true;
-                    }
-                }
-
-                if (!exported)
-                {
-                    var convert = new ModelConverter(m_Animator, exportOptions.ConvertTextureFormat);
-                    if (convert.MeshList.Count > 0
-                        && conversionContext.TryGetAssetFilePath(exportPath, fileName, modelExt, item, out var exportFullPath))
-                    {
-                        ExportFbx(convert, exportFullPath);
-                        exported = true;
-                    }
-                }
-
-                if (m_Animator.m_Avatar.TryGet(out var avatar))
-                {
-                    var avatarFileName = FixFileName(avatar.m_Name);
-                    if (conversionContext.TryGetAssetFilePath(exportPath, avatarFileName, ".asset", item, out var avatarFullPath)
-                        && AssetExportHelper.ExportAvatar(avatar, avatarFullPath))
-                    {
-                        exported = true;
-                    }
-                }
-                return exported;
-            }
-            case Avatar m_Avatar:
-            {
-                bool exported = conversionContext.TryGetAssetFilePath(exportPath, fileName, ".asset", item, out var avatarFullPath)
-                    && AssetExportHelper.ExportAvatar(m_Avatar, avatarFullPath);
-
-                if (TryFindModelGroupForAvatar(m_Avatar, out var avatarGroup, out var avatarGroupMeshes)
-                    && avatarGroup != null
-                    && avatarGroupMeshes.Count > 0)
-                {
-                    var groupFileName = FixFileName(!string.IsNullOrWhiteSpace(avatarGroup.GroupName) ? avatarGroup.GroupName : fileName);
-                    if (conversionContext.TryMarkModelGroupExported(avatarGroup.GroupId)
-                        && conversionContext.TryGetAssetFilePath(exportPath, groupFileName, modelExt, item, out var groupFbxPath)
-                        && ExportModelGroupFbx(avatarGroup, avatarGroupMeshes, groupFbxPath))
-                    {
-                        exported = true;
-                    }
-                }
-                return exported;
-            }
-            case Mesh m_Mesh:
-            {
-                return ExportMesh(item, m_Mesh, exportPath, fileName, conversionContext);
-            }
-            default:
-            {
-                return AssetExportService.ExportStandardConvertedAsset(
-                    item,
-                    exportPath,
-                    conversionContext,
-                    exportOptions,
-                    assemblyLoader,
-                    FormatPrefab);
-            }
-        }
+        return AssetExportService.ExportStandardConvertedAsset(
+            item, exportPath, conversionContext, exportOptions, assemblyLoader, FormatPrefab);
     }
 
     internal static bool ShouldSkipConvertedAsset(AssetItem item)
         => AssetExportService.ShouldSkipConvertedAsset(item);
 
-    private bool ExportMesh(
-        AssetItem item,
-        Mesh mesh,
-        string exportPath,
-        string fileName,
-        AssetStudio.Modding.ExportConversionContext conversionContext)
+    private ModelExportGroupReference? FindIndexedModelGroupForExport(AssetItem item)
     {
-        mesh.EnsureProcessed();
-        if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
+        ModelGroupInfo? group = null;
+        List<ModelGroupMeshInfo>? parts = null;
+        string assetId = item.Handle?.UniqueID ?? GetPreviewObjectKey(item.Asset);
+        var found = item.Type switch
         {
-            Logger.Info($"Skipping empty 0-vertex mesh '{mesh.m_Name}' (PathID: {mesh.m_PathID}).");
-            return false;
-        }
-
-        if (TryExportMeshModelGroupFbx(item, mesh, exportPath, fileName, conversionContext, out var alreadyExportedGroup))
-        {
-            return true;
-        }
-        if (alreadyExportedGroup)
-        {
-            return false;
-        }
-
-        if (item.TreeNode?.GameObject != null)
-        {
-            var animator = FindAnimatorForModelExport(item);
-            var convert = animator != null
-                ? new ModelConverter(animator, exportOptions.ConvertTextureFormat, textureResolver: ResolveTextureForModelConverter)
-                : new ModelConverter(item.TreeNode.GameObject, exportOptions.ConvertTextureFormat, textureResolver: ResolveTextureForModelConverter);
-            var modelExt = AssetExportService.GetModelFileExtension(exportOptions);
-            if (convert.MeshList.Count > 0
-                && conversionContext.TryGetAssetFilePath(exportPath, fileName, modelExt, item, out var fbxPath))
-            {
-                ExportFbx(convert, fbxPath);
-                return true;
-            }
-        }
-
-        if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, ".obj", item, out var objPath)) return false;
-        return AssetExportService.ExportMeshToObj(mesh, objPath);
+            ClassIDType.Mesh => TryFindModelGroupForMesh(assetId, out group, out parts),
+            ClassIDType.Animator when item.Asset is Animator animator => TryFindModelGroupForAnimator(animator, out group, out parts),
+            ClassIDType.Avatar => TryFindModelGroupForAvatar(assetId, out group, out parts),
+            _ => false
+        };
+        return found && group != null && parts is { Count: > 0 }
+            ? new ModelExportGroupReference(group.GroupId, group.GroupName, () => ResolveModelGroupForExport(group, parts))
+            : null;
     }
 
-    private Animator? FindAnimatorForModelExport(AssetItem item)
-    {
-        for (var node = item.TreeNode; node != null; node = node.Parent)
-        {
-            if (node.GameObject?.m_Animator != null)
-            {
-                return node.GameObject.m_Animator;
-            }
-        }
-
-        return item.TreeNode != null ? FindAnimatorInSceneNode(item.TreeNode) : null;
-    }
-
-    private static Animator? FindAnimatorInSceneNode(GameObjectNode node)
-    {
-        if (node.GameObject?.m_Animator != null)
-        {
-            return node.GameObject.m_Animator;
-        }
-
-        foreach (var child in node.Children)
-        {
-            var animator = FindAnimatorInSceneNode(child);
-            if (animator != null)
-            {
-                return animator;
-            }
-        }
-
-        return null;
-    }
+    private static Animator? FindAnimatorForModelExport(AssetItem item) => ContextualModelExport.FindAnimator(item);
 
     internal async Task ExportPreviewModelCommandHandlerAsync()
     {
@@ -3598,6 +3465,25 @@ public partial class MainWindow
         }
 
         using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+        var resolved = ResolveModelGroupForExport(group, groupMeshes);
+        if (resolved.Meshes.Count == 0 && resolved.Root == null)
+        {
+            return false;
+        }
+
+        var convert = ContextualModelExport.CreateGroupModel(resolved, Path.GetFileNameWithoutExtension(exportFile),
+            exportOptions, animationClips, ResolveTextureForModelConverter);
+        if (convert.MeshList.Count == 0)
+        {
+            return false;
+        }
+
+        ExportFbx(convert, exportFile);
+        return true;
+    }
+
+    private ModelExportGroup ResolveModelGroupForExport(ModelGroupInfo group, IReadOnlyList<ModelGroupMeshInfo> groupMeshes)
+    {
         var visitedMaterials = new HashSet<Material>();
         var visitedTextures = new HashSet<string>(StringComparer.Ordinal);
 
@@ -3668,38 +3554,11 @@ public partial class MainWindow
             partNames.Add(!string.IsNullOrWhiteSpace(part.GameObjectName) ? part.GameObjectName : mesh.m_Name ?? $"Part_{i}");
         }
 
-        if (resolvedMeshes.Count == 0 && rootGameObject == null)
-        {
-            return false;
-        }
-
         var groupName = !string.IsNullOrWhiteSpace(group.GroupName)
             ? group.GroupName
-            : !string.IsNullOrWhiteSpace(group.RootGameObjectName)
-                ? group.RootGameObjectName
-                : Path.GetFileNameWithoutExtension(exportFile);
-
-        var convert = ModelConverter.CreateFromModelGroup(
-            groupName,
-            rootGameObject,
-            resolvedMeshes,
-            resolvedRenderers,
-            avatar,
-            animationClips,
-            exportOptions.ConvertTextureFormat,
-            combineMeshes: false,
-            partTransforms: partTransforms!,
-            partMaterials: partMaterials,
-            partNames: partNames,
-            textureResolver: ResolveTextureForModelConverter);
-
-        if (convert.MeshList.Count == 0)
-        {
-            return false;
-        }
-
-        ExportFbx(convert, exportFile);
-        return true;
+            : group.RootGameObjectName;
+        return new ModelExportGroup(groupName, rootGameObject, resolvedMeshes, resolvedRenderers,
+            avatar, partTransforms, partMaterials, partNames);
     }
 
     internal bool ExportModelGroupFbx(
@@ -3727,18 +3586,9 @@ public partial class MainWindow
             }
         }
 
-        var convert = ModelConverter.CreateFromModelGroup(
-            groupName,
-            rootGameObject,
-            meshes ?? Array.Empty<Mesh>(),
-            renderers,
-            avatar,
-            animationClips,
-            exportOptions.ConvertTextureFormat,
-            combineMeshes: false,
-            partTransforms: partTransforms!,
-            partMaterials: partMaterials,
-            partNames: partNames);
+        var group = new ModelExportGroup(groupName, rootGameObject, meshes ?? Array.Empty<Mesh>(),
+            renderers, avatar, partTransforms, partMaterials, partNames);
+        var convert = ContextualModelExport.CreateGroupModel(group, fileName: null, exportOptions, animationClips);
 
         if (convert.MeshList.Count == 0)
         {
@@ -3749,68 +3599,13 @@ public partial class MainWindow
         return true;
     }
 
-    private bool TryExportMeshModelGroupFbx(
-        AssetItem item,
-        Mesh mesh,
-        string exportPath,
-        string fileName,
-        AssetStudio.Modding.ExportConversionContext conversionContext,
-        out bool alreadyExportedGroup)
-    {
-        alreadyExportedGroup = false;
+    private bool TryFindModelGroupForMesh(Mesh mesh, out ModelGroupInfo? group, out List<ModelGroupMeshInfo> groupMeshes) =>
+        TryFindModelGroupForMesh(GetPreviewObjectKey(mesh), out group, out groupMeshes);
 
-        if (TryFindModelGroupForMesh(mesh, out var group, out var groupMeshes)
-            && group != null
-            && groupMeshes.Count > 0)
-        {
-            if (!conversionContext.TryMarkModelGroupExported(group.GroupId))
-            {
-                alreadyExportedGroup = true;
-                return false;
-            }
-
-            var modelExt = AssetExportService.GetModelFileExtension(exportOptions);
-            var groupFileName = FixFileName(!string.IsNullOrWhiteSpace(group.GroupName) ? group.GroupName : fileName);
-            if (conversionContext.TryGetAssetFilePath(exportPath, groupFileName, modelExt, item, out var fbxPath)
-                && ExportModelGroupFbx(group, groupMeshes, fbxPath))
-            {
-                return true;
-            }
-
-            conversionContext.UnmarkModelGroupExported(group.GroupId);
-        }
-
-        if (!assetsManager.LazyLoading
-            && TryBuildEagerModelGroupForMesh(mesh, conversionContext, out var eagerName, out var eagerRoot, out var eagerMeshes, out var eagerRenderers, out var eagerAvatar))
-        {
-            var eagerGroupKey = eagerRoot != null
-                ? $"eager:{GetPreviewObjectKey(eagerRoot)}"
-                : null;
-            if (!string.IsNullOrEmpty(eagerGroupKey) && !conversionContext.TryMarkModelGroupExported(eagerGroupKey))
-            {
-                alreadyExportedGroup = true;
-                return false;
-            }
-
-            var modelExt = AssetExportService.GetModelFileExtension(exportOptions);
-            var groupFileName = FixFileName(!string.IsNullOrWhiteSpace(eagerName) ? eagerName : fileName);
-            if (conversionContext.TryGetAssetFilePath(exportPath, groupFileName, modelExt, item, out var fbxPath)
-                && ExportModelGroupFbx(eagerName, eagerRoot, eagerMeshes, eagerRenderers, eagerAvatar, null, fbxPath))
-            {
-                return true;
-            }
-
-            conversionContext.UnmarkModelGroupExported(eagerGroupKey);
-        }
-
-        return false;
-    }
-
-    private bool TryFindModelGroupForMesh(Mesh mesh, out ModelGroupInfo? group, out List<ModelGroupMeshInfo> groupMeshes)
+    private bool TryFindModelGroupForMesh(string meshId, out ModelGroupInfo? group, out List<ModelGroupMeshInfo> groupMeshes)
     {
         group = null;
         groupMeshes = new List<ModelGroupMeshInfo>();
-        var meshId = GetPreviewObjectKey(mesh);
         if (string.IsNullOrWhiteSpace(meshId))
         {
             return false;
@@ -3859,11 +3654,13 @@ public partial class MainWindow
         return true;
     }
 
-    private bool TryFindModelGroupForAvatar(Avatar avatar, out ModelGroupInfo? group, out List<ModelGroupMeshInfo> groupMeshes)
+    private bool TryFindModelGroupForAvatar(Avatar avatar, out ModelGroupInfo? group, out List<ModelGroupMeshInfo> groupMeshes) =>
+        TryFindModelGroupForAvatar(GetPreviewObjectKey(avatar), out group, out groupMeshes);
+
+    private bool TryFindModelGroupForAvatar(string avatarId, out ModelGroupInfo? group, out List<ModelGroupMeshInfo> groupMeshes)
     {
         group = null;
         groupMeshes = new List<ModelGroupMeshInfo>();
-        var avatarId = GetPreviewObjectKey(avatar);
         if (string.IsNullOrWhiteSpace(avatarId))
         {
             return false;
@@ -4054,47 +3851,19 @@ public partial class MainWindow
         out List<Renderer> renderers,
         out Avatar? avatar)
     {
-        return TryBuildEagerModelGroupForMesh(
-            mesh,
-            conversionContext: null,
-            out groupName,
-            out rootGameObject,
-            out meshes,
-            out renderers,
-            out avatar);
-    }
-
-    private bool TryBuildEagerModelGroupForMesh(
-        Mesh mesh,
-        AssetStudio.Modding.ExportConversionContext? conversionContext,
-        out string groupName,
-        out GameObject? rootGameObject,
-        out List<Mesh> meshes,
-        out List<Renderer> renderers,
-        out Avatar? avatar)
-    {
         groupName = mesh.m_Name ?? "Model";
         rootGameObject = null;
         meshes = new List<Mesh>();
         renderers = new List<Renderer>();
         avatar = null;
 
-        Dictionary<Mesh, EagerModelGroupEntry> lookup;
-        if (conversionContext != null)
+        List<SerializedFile> filesSnapshot;
+        lock (assetsManager.loadLock)
         {
-            lookup = conversionContext.EagerModelGroupsByMesh;
-        }
-        else
-        {
-            List<SerializedFile> filesSnapshot;
-            lock (assetsManager.loadLock)
-            {
-                filesSnapshot = assetsManager.assetsFileList.ToList();
-            }
-            lookup = BuildEagerModelGroupLookup(filesSnapshot);
+            filesSnapshot = assetsManager.assetsFileList.ToList();
         }
 
-        if (!lookup.TryGetValue(mesh, out var entry) || entry.Meshes.Count == 0)
+        if (!BuildEagerModelGroupLookup(filesSnapshot).TryGetValue(mesh, out var entry) || entry.Meshes.Count == 0)
         {
             return false;
         }

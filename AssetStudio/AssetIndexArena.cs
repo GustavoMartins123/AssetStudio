@@ -73,6 +73,7 @@ namespace AssetStudio
         private int[] _nameIds;
         private int[] _containerDirIds;
         private int[] _containerLeafIds;
+        private byte[] _containerPriorities;
         private int _count;
         private int _generation;
 
@@ -116,6 +117,7 @@ namespace AssetStudio
             _nameIds = new int[cap];
             _containerDirIds = new int[cap];
             _containerLeafIds = new int[cap];
+            _containerPriorities = new byte[cap];
 
             _origins = new List<SourceOriginRecord>(32) { SourceOriginRecord.Empty };
             _keyOriginIdByPrefix = new Dictionary<string, int>(32, StringComparer.Ordinal);
@@ -757,6 +759,7 @@ namespace AssetStudio
                 bytes += (long)_nameIds.Length * sizeof(int);
                 bytes += (long)_containerDirIds.Length * sizeof(int);
                 bytes += (long)_containerLeafIds.Length * sizeof(int);
+                bytes += _containerPriorities.Length;
 
                 bytes += _stringPool.EstimateMemoryBytes();
                 bytes += (long)_indexByKey.Count * 24;
@@ -796,6 +799,7 @@ namespace AssetStudio
                 SplitAndInternContainerUnlocked((value ?? string.Empty).AsSpan(), out int dirId, out int leafId);
                 _containerDirIds[index] = dirId;
                 _containerLeafIds[index] = leafId;
+                _containerPriorities[index] = 0;
             }
         }
 
@@ -1072,37 +1076,47 @@ namespace AssetStudio
             }
         }
 
-        internal void ApplyContainerAndMaterialNameFallback(int index, string? container)
+        internal bool ApplyContainer(AssetHandleKey key, AssetContainerPath container)
         {
-            if (string.IsNullOrEmpty(container))
-            {
-                return;
-            }
-
             lock (_syncRoot)
             {
-                if ((uint)index >= (uint)_count)
+                if (!_indexByKey.TryGetValue(key, out var index))
                 {
-                    return;
+                    return false;
                 }
 
-                SplitAndInternContainerUnlocked(container.AsSpan(), out int dirId, out int leafId);
+                var priority = _containerPriorities[index];
+                if (!container.IsPreferredTo(priority, priority == container.Priority
+                    ? _stringPool.GetConcatenatedString(_containerDirIds[index], _containerLeafIds[index])
+                    : null))
+                {
+                    return true;
+                }
+
+                SplitAndInternContainerUnlocked(container.Path.AsSpan(), out int dirId, out int leafId);
                 _containerDirIds[index] = dirId;
                 _containerLeafIds[index] = leafId;
+                _containerPriorities[index] = container.Priority;
+                return true;
+            }
+        }
 
-                if ((ClassIDType)_classIds[index] == ClassIDType.Material)
+        internal AssetContainerOrigin[] GetContainerOrigins(string serializedFileName)
+        {
+            lock (_syncRoot)
+            {
+                if (!_originIdsByFileName.TryGetValue(serializedFileName, out var ids))
                 {
-                    string currentName = _stringPool.GetString(_nameIds[index]);
-                    if (string.IsNullOrEmpty(currentName)
-                        || currentName.StartsWith("Unnamed_Material_", StringComparison.Ordinal))
-                    {
-                        ReadOnlySpan<char> matName = System.IO.Path.GetFileNameWithoutExtension(container.AsSpan());
-                        if (!matName.IsEmpty)
-                        {
-                            _nameIds[index] = _stringPool.GetOrAdd(matName);
-                        }
-                    }
+                    return Array.Empty<AssetContainerOrigin>();
                 }
+
+                var result = new AssetContainerOrigin[ids.Count];
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    var origin = _origins[ids[i]];
+                    result[i] = new AssetContainerOrigin(origin.KeyOriginId, origin.OriginalPath);
+                }
+                return result;
             }
         }
 
@@ -1467,6 +1481,7 @@ namespace AssetStudio
             _nameIds[index] = nameId;
             _containerDirIds[index] = dirId;
             _containerLeafIds[index] = leafId;
+            _containerPriorities[index] = 0;
 
             if (!string.IsNullOrEmpty(customUniqueId))
             {
@@ -1690,6 +1705,7 @@ namespace AssetStudio
             Array.Resize(ref _nameIds, newCap);
             Array.Resize(ref _containerDirIds, newCap);
             Array.Resize(ref _containerLeafIds, newCap);
+            Array.Resize(ref _containerPriorities, newCap);
         }
 
         private void EnqueuePendingUnlocked(int index)

@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using AssetStudio.Analysis;
+using AssetStudio.Models;
 
 namespace AssetStudio.CLI
 {
@@ -278,7 +279,8 @@ namespace AssetStudio.CLI
                     out var batch,
                     out var loadExit,
                     out var failedInputs,
-                    out var failedDiagnostics))
+                    out var failedDiagnostics,
+                    followFileDependencies: inputs.Count == 1))
                 {
                     sw.Stop();
                     WriteFailureManifest(manifestPath, "deps", startedUtc, sw.ElapsedMilliseconds, loadExit, optionsMap, failedInputs, failedDiagnostics, stderr);
@@ -361,6 +363,9 @@ namespace AssetStudio.CLI
                     var referencePaths = targetKey.HasValue
                         ? CollectReferencePaths(graph, targetKey.Value, toKey, transitiveDeps, transitiveConsumers, includeHeuristics)
                         : Array.Empty<DependencyReferencePath>();
+                    var assetReferences = targetNode != null
+                        ? BuildTargetReferences(batch.AssetsManager, graph, targetNode, cancellationToken)
+                        : AssetReferencesSnapshot.Empty;
 
                     var allNodes = (!targetKey.HasValue && mode == DepsMode.Full)
                         ? graph.Nodes.OrderBy(static n => n.Key).ToList()
@@ -390,6 +395,7 @@ namespace AssetStudio.CLI
                             summaryObj,
                             graph,
                             targetNode,
+                            assetReferences,
                             directDeps,
                             transitiveDeps,
                             directConsumers,
@@ -408,6 +414,7 @@ namespace AssetStudio.CLI
                             includeHeuristics,
                             summaryObj,
                             targetNode,
+                            assetReferences,
                             directDeps,
                             transitiveDeps,
                             directConsumers,
@@ -428,6 +435,7 @@ namespace AssetStudio.CLI
                             brokenEdgeCount,
                             heuristicEdgeCount,
                             targetNode,
+                            assetReferences,
                             directDeps,
                             transitiveDeps,
                             directConsumers,
@@ -1845,6 +1853,41 @@ namespace AssetStudio.CLI
             return result;
         }
 
+        private static AssetReferencesSnapshot BuildTargetReferences(
+            AssetsManager assetsManager,
+            AssetDependencyGraph graph,
+            AssetGraphNode target,
+            CancellationToken cancellationToken)
+        {
+            var files = assetsManager.assetsFileList;
+            var matchingFiles = files.Where(file => new ScopedAssetKey(graph.GetFileScopeKey(file), target.Key.PathId) == target.Key)
+                .Take(2)
+                .ToArray();
+            if (matchingFiles.Length != 1)
+            {
+                throw new InvalidDataException($"Cannot resolve a single serialized file for '{target.Key.FormattedKey}'.");
+            }
+
+            var sourceFile = matchingFiles[0];
+            sourceFile.TryGetObject(target.Key.PathId, out var resolvedObject);
+            var selectedItem = new AssetItem(new AssetHandle
+            {
+                PathID = target.Key.PathId,
+                Type = target.Type,
+                Name = target.Name,
+                Container = target.ContainerPath,
+                SourceFile = sourceFile,
+                SerializedFileName = sourceFile.fileName,
+                UniqueID = AssetHandle.BuildUniqueID(sourceFile, target.Key.PathId)
+            });
+            var query = new AssetReferencesQueryContext
+            {
+                LoadedFiles = files,
+                ProjectIndex = assetsManager.ProjectIndex
+            };
+            return AssetReferencesService.BuildReferences(selectedItem, resolvedObject, query, cancellationToken);
+        }
+
         private static string RenderDepsJson(
             string statusLabel,
             DepsMode mode,
@@ -1852,6 +1895,7 @@ namespace AssetStudio.CLI
             object summaryObj,
             AssetDependencyGraph graph,
             AssetGraphNode? targetNode,
+            AssetReferencesSnapshot assetReferences,
             IReadOnlyList<AssetDependencyEdge> directDeps,
             IReadOnlyList<AssetGraphNode> transitiveDeps,
             IReadOnlyList<AssetDependencyEdge> directConsumers,
@@ -1876,6 +1920,8 @@ namespace AssetStudio.CLI
                     includeHeuristics,
                     summary = summaryObj,
                     target = targetNode,
+                    references = assetReferences.References,
+                    referencedBy = assetReferences.ReferencedBy,
                     directDependencies = directDeps,
                     transitiveDependencies = transitiveDeps,
                     directConsumers,
@@ -1965,6 +2011,7 @@ namespace AssetStudio.CLI
             bool includeHeuristics,
             object summaryObj,
             AssetGraphNode? targetNode,
+            AssetReferencesSnapshot assetReferences,
             IReadOnlyList<AssetDependencyEdge> directDeps,
             IReadOnlyList<AssetGraphNode> transitiveDeps,
             IReadOnlyList<AssetDependencyEdge> directConsumers,
@@ -1995,6 +2042,10 @@ namespace AssetStudio.CLI
             if (targetNode != null)
             {
                 WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "target", data = targetNode });
+                foreach (var reference in assetReferences.References)
+                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "reference", data = reference });
+                foreach (var reference in assetReferences.ReferencedBy)
+                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "referencedBy", data = reference });
                 foreach (var edge in directDeps)
                     WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "directDependency", data = edge });
                 foreach (var node in transitiveDeps)
@@ -2049,6 +2100,7 @@ namespace AssetStudio.CLI
             int brokenEdgeCount,
             int heuristicEdgeCount,
             AssetGraphNode? targetNode,
+            AssetReferencesSnapshot assetReferences,
             IReadOnlyList<AssetDependencyEdge> directDeps,
             IReadOnlyList<AssetGraphNode> transitiveDeps,
             IReadOnlyList<AssetDependencyEdge> directConsumers,
@@ -2071,6 +2123,8 @@ namespace AssetStudio.CLI
             if (targetNode != null)
             {
                 sb.AppendLine($"  Target: {targetNode.Key.FormattedKey} ({targetNode.Type}) '{targetNode.Name}'");
+                sb.AppendLine($"  References:              {assetReferences.References.Count}");
+                sb.AppendLine($"  Referenced by:           {assetReferences.ReferencedBy.Count}");
                 sb.AppendLine($"  Direct dependencies:     {directDeps.Count}");
                 sb.AppendLine($"  Transitive dependencies: {transitiveDeps.Count}");
                 sb.AppendLine($"  Direct consumers:        {directConsumers.Count}");
@@ -2526,7 +2580,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("Options:");
             writer.WriteLine("  --input, -i <path>            Input file or directory (repeatable)");
             writer.WriteLine("  --mode <mode>                 full | orphans | shared | broken | groupings (default: full)");
-            writer.WriteLine("  --target <FileScopeKey#PathId> Query direct/transitive deps, consumers, and reference paths");
+            writer.WriteLine("  --target <FileScopeKey#PathId> Query asset references, dependency edges, consumers, and reference paths");
             writer.WriteLine("  --to <FileScopeKey#PathId>    Explain reference paths from --target to --to");
             writer.WriteLine("  --grouping <kinds>            Grouping filter for --mode groupings (hierarchy|material|skeleton|scene|prefab|container|all)");
             writer.WriteLine("  --min-consumers <n>           Minimum consumer count for --mode shared (default: 2)");

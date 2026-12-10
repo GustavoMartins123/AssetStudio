@@ -1136,11 +1136,24 @@ namespace AssetStudio
         public Hash128? m_AssetGUID;
         public long m_AssetLocalIdentifierInFile;
 
-        public Shader(ObjectReader reader) : base(reader)
+        public string DisplayName => m_ParsedForm?.m_Name ?? m_Name;
+
+        public static string ReadDisplayName(ObjectReader reader) => new Shader(reader, readPrograms: false).DisplayName;
+
+        public Shader(ObjectReader reader) : this(reader, readPrograms: true)
+        {
+        }
+
+        private Shader(ObjectReader reader, bool readPrograms) : base(reader)
         {
             if (version[0] == 5 && version[1] >= 5 || version[0] > 5) //5.5 and up
             {
                 m_ParsedForm = new SerializedShader(reader);
+                if (!readPrograms)
+                {
+                    return;
+                }
+
                 platforms = reader.ReadUInt32Array().Select(x => (ShaderCompilerPlatform)x).ToArray();
                 if (version[0] > 2019 || (version[0] == 2019 && version[1] >= 3)) //2019.3 and up
                 {
@@ -1199,7 +1212,7 @@ namespace AssetStudio
                     }
                 }
             }
-            else
+            else if (readPrograms)
             {
                 m_Script = reader.ReadUInt8Array();
                 reader.AlignStream();

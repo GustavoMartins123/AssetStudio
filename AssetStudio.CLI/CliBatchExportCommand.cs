@@ -498,14 +498,7 @@ namespace AssetStudio.CLI
                     stderr,
                     lazyLoading: !needDeps);
 
-                if (Directory.Exists(targetPath))
-                {
-                    assetsManager.LoadFolder(targetPath);
-                }
-                else
-                {
-                    assetsManager.LoadFiles(targetPath);
-                }
+                CliRunner.LoadPath(assetsManager, targetPath, cancellationToken);
 
                 cancellationToken.ThrowIfCancellationRequested();
 

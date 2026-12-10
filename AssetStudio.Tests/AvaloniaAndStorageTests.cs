@@ -619,11 +619,9 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void MainWindow_CollectSafeAssetBundleContainers_GuardsMalformedPreloadRangesWithoutThrowing()
+        public void AssetContainerProjection_GuardsMalformedPreloadRangesWithoutThrowing()
         {
-            var results = new List<(PPtr<Object>, string)>();
-            MainWindow.CollectSafeAssetBundleContainers(null, results);
-            Assert.Empty(results);
+            Assert.Empty(AssetContainerProjection.CollectReferences(null));
 
             var p0 = CreateSyntheticPPtr(10);
             var p1 = CreateSyntheticPPtr(20);
@@ -644,15 +642,15 @@ namespace AssetStudio.Tests
                 new KeyValuePair<string, AssetInfo>("null_info", null!)
             };
 
-            MainWindow.CollectSafeAssetBundleContainers(bundle, results);
+            var results = AssetContainerProjection.CollectReferences(bundle).ToList();
 
             // valid_range -> [0, 1]; clamped_end -> [2]; int_overflow_size -> [1, 2]
             Assert.Equal(5, results.Count);
-            Assert.Equal((10L, "valid_range"), (results[0].Item1.m_PathID, results[0].Item2));
-            Assert.Equal((20L, "valid_range"), (results[1].Item1.m_PathID, results[1].Item2));
-            Assert.Equal((30L, "clamped_end"), (results[2].Item1.m_PathID, results[2].Item2));
-            Assert.Equal((20L, "int_overflow_size"), (results[3].Item1.m_PathID, results[3].Item2));
-            Assert.Equal((30L, "int_overflow_size"), (results[4].Item1.m_PathID, results[4].Item2));
+            Assert.Equal((10L, "valid_range"), (results[0].Pointer.m_PathID, results[0].Path));
+            Assert.Equal((20L, "valid_range"), (results[1].Pointer.m_PathID, results[1].Path));
+            Assert.Equal((30L, "clamped_end"), (results[2].Pointer.m_PathID, results[2].Path));
+            Assert.Equal((20L, "int_overflow_size"), (results[3].Pointer.m_PathID, results[3].Path));
+            Assert.Equal((30L, "int_overflow_size"), (results[4].Pointer.m_PathID, results[4].Path));
         }
 
         [Fact]
@@ -865,7 +863,6 @@ namespace AssetStudio.Tests
             var info = (AssetInfo)RuntimeHelpers.GetUninitializedObject(typeof(AssetInfo));
             info.preloadIndex = preloadIndex;
             info.preloadSize = preloadSize;
-            info.asset = CreateSyntheticPPtr(999);
             return info;
         }
 

@@ -11,6 +11,8 @@ namespace AssetStudio
 {
     public class FbxSharpieExporter
     {
+        internal Func<string, string>? StageOutputPath { get; init; }
+
         private FbxDocument _document;
         private FbxNode _objects;
         private FbxNode _connections;
@@ -197,7 +199,8 @@ namespace AssetStudio
                 BuildTakes();
                 if (_writeExportReport)
                     WriteExportReport(exportPath, convert);
-                if (_isAscii) FbxIO.WriteAscii(_document, exportPath); else AutodeskBinaryWriter.Write(_document, exportPath);
+                var outputPath = StageOutputPath?.Invoke(exportPath) ?? exportPath;
+                if (_isAscii) FbxIO.WriteAscii(_document, outputPath); else AutodeskBinaryWriter.Write(_document, outputPath);
             }
             finally
             {
@@ -1336,7 +1339,7 @@ namespace AssetStudio
             if (texture.Data != null)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(fileName) ?? ".");
-                File.WriteAllBytes(fileName, texture.Data);
+                File.WriteAllBytes(StageOutputPath?.Invoke(fileName) ?? fileName, texture.Data);
             }
 
             var texNode = N("Texture");
@@ -2502,7 +2505,7 @@ namespace AssetStudio
                 return;
 
             var reportPath = Path.Combine(_exportDirectory, Path.GetFileNameWithoutExtension(exportPath) + ".fbx-export-report.txt");
-            using (var writer = new StreamWriter(reportPath, false, Encoding.UTF8))
+            using (var writer = new StreamWriter(StageOutputPath?.Invoke(reportPath) ?? reportPath, false, Encoding.UTF8))
             {
                 writer.WriteLine("AssetStudio FBX export report");
                 writer.WriteLine($"Created at: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");

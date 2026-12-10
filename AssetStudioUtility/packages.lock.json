@@ -2,11 +2,26 @@
   "version": 2,
   "dependencies": {
     "net10.0": {
+      "FFmpegVideoPlayer.Core": {
+        "type": "Direct",
+        "requested": "[2.7.0, )",
+        "resolved": "2.7.0",
+        "contentHash": "O8nbky4TlGs7kcsLBlhEEceEA7/KMmWEytQ2QE+VCtBKz20x9gWAskW4NSX5eKJbYVYhc7adoqZJVuaLV4eKPg==",
+        "dependencies": {
+          "FFmpeg.AutoGen": "8.0.0"
+        }
+      },
       "Mono.Cecil": {
         "type": "Direct",
         "requested": "[0.11.3, )",
         "resolved": "0.11.3",
         "contentHash": "DNYE+io5XfEE8+E+5padThTPHJARJHbz1mhbhMPNrrWGKVKKqj/KEeLvbawAmbIcT73NuxLV7itHZaYCZcVWGg=="
+      },
+      "Newtonsoft.Json": {
+        "type": "Direct",
+        "requested": "[13.0.3, )",
+        "resolved": "13.0.3",
+        "contentHash": "HrC5BXdl00IP9zeV+0Z848QWPAoCr9P3bDEZguI+gkLcBKAOxix/tLEAAHC+UvDNPv4a2d18lOReHMOagPa+zQ=="
       },
       "SkiaSharp": {
         "type": "Direct",
@@ -29,6 +44,11 @@
         "requested": "[1.0.99, )",
         "resolved": "1.0.99",
         "contentHash": "Z+ttnt/FdfWfJ2S/C9Uot+v3GbT2Mjs4HiTDfRGJfzC+4cgXcCWpKVFmz2BIhVFJMkfMDbQ50R3osDwNCMR3zw=="
+      },
+      "FFmpeg.AutoGen": {
+        "type": "Transitive",
+        "resolved": "8.0.0",
+        "contentHash": "GgMk5O74HAyPkAb+EC1QbxF32OISwjQE8u252SjHUAd9b5m6nRNrkQ/T8pMMccsRHIDdToDQc4Xp6pWgf/PE/A=="
       },
       "SkiaSharp.NativeAssets.macOS": {
         "type": "Transitive",
@@ -64,6 +84,15 @@
       }
     },
     "net10.0/linux-x64": {
+      "FFmpegVideoPlayer.Core": {
+        "type": "Direct",
+        "requested": "[2.7.0, )",
+        "resolved": "2.7.0",
+        "contentHash": "O8nbky4TlGs7kcsLBlhEEceEA7/KMmWEytQ2QE+VCtBKz20x9gWAskW4NSX5eKJbYVYhc7adoqZJVuaLV4eKPg==",
+        "dependencies": {
+          "FFmpeg.AutoGen": "8.0.0"
+        }
+      },
       "SkiaSharp.NativeAssets.Linux": {
         "type": "Direct",
         "requested": "[3.119.4-preview.1.1, )",
@@ -82,6 +111,15 @@
       }
     },
     "net10.0/win-x64": {
+      "FFmpegVideoPlayer.Core": {
+        "type": "Direct",
+        "requested": "[2.7.0, )",
+        "resolved": "2.7.0",
+        "contentHash": "O8nbky4TlGs7kcsLBlhEEceEA7/KMmWEytQ2QE+VCtBKz20x9gWAskW4NSX5eKJbYVYhc7adoqZJVuaLV4eKPg==",
+        "dependencies": {
+          "FFmpeg.AutoGen": "8.0.0"
+        }
+      },
       "SkiaSharp.NativeAssets.Linux": {
         "type": "Direct",
         "requested": "[3.119.4-preview.1.1, )",
@@ -100,6 +138,15 @@
       }
     },
     "net10.0/win-x86": {
+      "FFmpegVideoPlayer.Core": {
+        "type": "Direct",
+        "requested": "[2.7.0, )",
+        "resolved": "2.7.0",
+        "contentHash": "O8nbky4TlGs7kcsLBlhEEceEA7/KMmWEytQ2QE+VCtBKz20x9gWAskW4NSX5eKJbYVYhc7adoqZJVuaLV4eKPg==",
+        "dependencies": {
+          "FFmpeg.AutoGen": "8.0.0"
+        }
+      },
       "SkiaSharp.NativeAssets.Linux": {
         "type": "Direct",
         "requested": "[3.119.4-preview.1.1, )",

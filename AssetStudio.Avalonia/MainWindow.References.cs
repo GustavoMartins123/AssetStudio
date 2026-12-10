@@ -244,20 +244,14 @@ public partial class MainWindow
 
     private async Task<AssetItem?> LocateAssetItemInAssetListAsync(AssetReferenceItem target)
     {
+        if (string.IsNullOrWhiteSpace(target.AssetUniqueId))
+        {
+            return null;
+        }
+
         if (_isArenaAssetListMode)
         {
-            int arenaIndex = -1;
-            if (!string.IsNullOrWhiteSpace(target.AssetUniqueId))
-            {
-                assetsManager.ProjectIndex.TryGetIndexByUniqueId(target.AssetUniqueId, out arenaIndex);
-            }
-
-            if (arenaIndex < 0 && target.PathId != 0)
-            {
-                arenaIndex = FindArenaIndexByPathIdAndType(target.PathId, target.AssetType, target.SerializedFileName);
-            }
-
-            if (arenaIndex < 0)
+            if (!assetsManager.ProjectIndex.TryGetIndexByUniqueId(target.AssetUniqueId, out var arenaIndex))
             {
                 return null;
             }
@@ -323,71 +317,26 @@ public partial class MainWindow
         await FilterAssetListAsync(CancellationToken.None);
     }
 
-    private int FindArenaIndexByPathIdAndType(long pathId, ClassIDType assetType, string serializedFileName)
-    {
-        var arena = assetsManager.ProjectIndex.Arena;
-        var count = arena.Count;
-        var fallback = -1;
-        for (var i = 0; i < count; i++)
-        {
-            if (arena.GetPathId(i) != pathId)
-            {
-                continue;
-            }
-
-            if (assetType != ClassIDType.UnknownType && arena.GetType(i) != assetType)
-            {
-                continue;
-            }
-
-            if (!string.IsNullOrWhiteSpace(serializedFileName)
-                && string.Equals(arena.GetSerializedFileName(i), serializedFileName, StringComparison.OrdinalIgnoreCase))
-            {
-                return i;
-            }
-
-            if (fallback < 0)
-            {
-                fallback = i;
-            }
-        }
-
-        return fallback;
-    }
-
     private static AssetItem? FindMatchingAssetItem(IReadOnlyList<AssetItem> items, AssetReferenceItem target)
     {
-        AssetItem? fallbackByPathId = null;
         for (var i = 0; i < items.Count; i++)
         {
             var item = items[i];
-            if (item == null)
+            if (item == null || item.PathID != target.PathId)
             {
                 continue;
             }
 
-            var uid = item.Handle != null ? item.Handle.UniqueID : item.UniqueID;
-            if (!string.IsNullOrWhiteSpace(target.AssetUniqueId)
-                && string.Equals(uid, target.AssetUniqueId, StringComparison.Ordinal))
+            var uid = item.Handle?.UniqueID
+                ?? (item.SourceFile != null
+                    ? AssetHandle.BuildUniqueID(item.SourceFile, item.PathID)
+                    : item.UniqueID);
+            if (string.Equals(uid, target.AssetUniqueId, StringComparison.Ordinal))
             {
                 return item;
             }
-
-            if (target.PathId != 0 && item.PathID == target.PathId)
-            {
-                if (target.AssetType == ClassIDType.UnknownType || item.Type == target.AssetType)
-                {
-                    if (!string.IsNullOrWhiteSpace(target.SerializedFileName)
-                        && string.Equals(item.SourceFile?.fileName, target.SerializedFileName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return item;
-                    }
-
-                    fallbackByPathId ??= item;
-                }
-            }
         }
 
-        return fallbackByPathId;
+        return null;
     }
 }

@@ -105,24 +105,25 @@ public sealed class TypeTreeZeroByteCollectionTests
         AssertSkipPreservesFollowingField(tree, reader, index: 1, start: 0, followingStart: 4);
     }
 
-    [Fact]
-    public void EmptyStructMap_JsonExportsEveryKeyValuePairAndFollowingField()
+    [Theory]
+    [InlineData(LegacyLimit)]
+    [InlineData(CompactCount)]
+    public void EmptyStructMap_JsonExportsEveryKeyValuePairAndFollowingField(int count)
     {
         const int budget = 128 * 1024;
-        using var reader = CreateReader(CountAndFollowingField(CompactCount));
+        using var reader = CreateReader(CountAndFollowingField(count));
         var data = TypeTreeHelper.ReadType(BuildEmptyStructMap(), reader);
-        Assert.IsType<TypeTreeZeroByteCollection>(data["m_Items"]);
 
         using var text = new StringWriter();
         TypeTreeJsonWriter.Write(text, data, maxExpansionBytes: budget);
         using var json = JsonDocument.Parse(text.ToString());
-        AssertEmptyMapJson(json.RootElement);
+        AssertEmptyMapJson(json.RootElement, count);
 
         using var stream = new MemoryStream();
-        BatchTypeTreeJsonWriter.Write(stream, data, CancellationToken.None, budget);
+        TypeTreeJsonWriter.Write(stream, data, CancellationToken.None, budget);
         stream.Position = 0;
         using var batchJson = JsonDocument.Parse(stream);
-        AssertEmptyMapJson(batchJson.RootElement);
+        AssertEmptyMapJson(batchJson.RootElement, count);
     }
 
     [Fact]
@@ -275,10 +276,10 @@ public sealed class TypeTreeZeroByteCollectionTests
         ],
     };
 
-    private static void AssertEmptyMapJson(JsonElement root)
+    private static void AssertEmptyMapJson(JsonElement root, int count)
     {
         var items = root.GetProperty("m_Items");
-        Assert.Equal(CompactCount, items.GetArrayLength());
+        Assert.Equal(count, items.GetArrayLength());
         Assert.All(items.EnumerateArray(), pair =>
         {
             Assert.Equal(2, pair.GetPropertyCount());

@@ -9,7 +9,7 @@ namespace AssetStudio.CLI;
 
 public static partial class CliRunner
 {
-    private const string ObjectExportUsage = "export-object <input> <mipmaps|exr|tiff|atlas|raw|dump|scene-glb|merge-glb|split-glb|prefab|unitypackage> --file <serialized file> --path-id <id> --output <directory> [--assemblies <Managed folder>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>]";
+    private const string ObjectExportUsage = "export-object <input> <mipmaps|exr|tiff|atlas|raw|dump|scene-glb|merge-glb|split-glb|prefab|unitypackage> --file <name or source path> --path-id <id> --output <directory> [--assemblies <Managed folder>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>]";
 
     private static int RunObjectExport(string[] args, TextWriter stdout, TextWriter stderr, bool useCache, CancellationToken token)
     {
@@ -60,12 +60,12 @@ public static partial class CliRunner
         {
             using var manager = CreateHeadlessAssetsManager(useCache, args[0], stderr);
             manager.AutoLoadExternalDependencies = mode != "raw";
-            LoadPath(manager, args[0]);
+            LoadPath(manager, args[0], token);
 
             SerializedFile FindFile(string name, long? pathId = null)
             {
                 var matches = manager.assetsFileList.Where(f =>
-                    string.Equals(f.fileName, name, StringComparison.OrdinalIgnoreCase)
+                    MatchesFileFilter(f.fileName, f.originalPath, name)
                     && (!pathId.HasValue || f.ObjectInfoDic.ContainsKey(pathId.Value))).Take(2).ToArray();
                 if (matches.Length != 1)
                 {

@@ -7,7 +7,7 @@ using System.Linq;
 using System.Threading;
 using AssetStudio;
 
-namespace AssetStudio.Avalonia.Services
+namespace AssetStudio.Modding
 {
 
     public sealed class AssetReferencesSnapshot
@@ -51,7 +51,6 @@ namespace AssetStudio.Avalonia.Services
             var targetUniqueId = ResolveTargetUniqueId(selectedItem, resolvedObject);
             var targetPathId = resolvedObject?.m_PathID ?? selectedItem?.PathID ?? 0L;
             var targetFile = resolvedObject?.assetsFile ?? selectedItem?.SourceFile;
-            var targetFileName = targetFile?.fileName ?? selectedItem?.Handle?.SerializedFileName ?? string.Empty;
             var targetName = !string.IsNullOrWhiteSpace(selectedItem?.Name)
                 ? selectedItem!.Name
                 : GetObjectDisplayName(resolvedObject);
@@ -99,7 +98,6 @@ namespace AssetStudio.Avalonia.Services
                     loadedFiles,
                     targetUniqueId,
                     targetFile,
-                    targetFileName,
                     targetPathId,
                     resolvedObject,
                     context?.ProjectIndex,
@@ -412,7 +410,6 @@ namespace AssetStudio.Avalonia.Services
             IReadOnlyList<SerializedFile> loadedFiles,
             string targetUniqueId,
             SerializedFile? targetFile,
-            string targetFileName,
             long targetPathId,
             AssetStudio.Object? targetObj,
             ProjectIndex? projectIndex,
@@ -434,11 +431,7 @@ namespace AssetStudio.Avalonia.Services
                     continue;
                 }
 
-                AssetStudio.Object[] objectsSnapshot;
-                lock (file)
-                {
-                    objectsSnapshot = file.Objects.ToArray();
-                }
+                var objectsSnapshot = file.SnapshotObjects();
 
                 for (var i = 0; i < objectsSnapshot.Length; i++)
                 {
@@ -463,7 +456,13 @@ namespace AssetStudio.Avalonia.Services
 
                     bool MatchesPPtr<T>(PPtr<T>? pptr) where T : AssetStudio.Object
                     {
-                        return PPtrMatchesTarget(pptr, candidate.assetsFile, targetFile, targetFileName, targetPathId, targetUniqueId);
+                        return pptr != null
+                            && !pptr.IsNull
+                            && pptr.m_PathID == targetPathId
+                            && pptr.TryGetAssetsFile(out var referencedFile)
+                            && (targetFile != null
+                                ? ReferenceEquals(referencedFile, targetFile)
+                                : string.Equals(AssetHandle.BuildUniqueID(referencedFile, targetPathId), targetUniqueId, StringComparison.Ordinal));
                     }
 
                     void AddUsedBy(AssetStudio.Object source, string relation)
@@ -850,19 +849,15 @@ namespace AssetStudio.Avalonia.Services
                     {
                         var file = loadedFiles[f];
                         if (file == null) continue;
-                        AssetStudio.Object[] objs;
-                        lock (file)
-                        {
-                            objs = file.Objects.ToArray();
-                        }
+                        var objs = file.SnapshotObjects();
 
                         for (var i = 0; i < objs.Length; i++)
                         {
                             if (objs[i] is Animator anim
                                 && anim.m_Controller != null
                                 && !anim.m_Controller.IsNull
-                                && TryResolvePPtrKey(anim.assetsFile, anim.m_Controller.m_FileID, anim.m_Controller.m_PathID, out var ctrlId)
-                                && referencingControllerIds.Contains(ctrlId))
+                                && anim.m_Controller.TryGetAssetsFile(out var controllerFile)
+                                && referencingControllerIds.Contains(AssetHandle.BuildUniqueID(controllerFile, anim.m_Controller.m_PathID)))
                             {
                                 if (anim.m_Avatar != null && !anim.m_Avatar.IsNull)
                                 {
@@ -1019,90 +1014,6 @@ namespace AssetStudio.Avalonia.Services
             return true;
         }
 
-        private static bool PPtrMatchesTarget<T>(
-            PPtr<T>? pptr,
-            SerializedFile? ownerFile,
-            SerializedFile? targetFile,
-            string targetFileName,
-            long targetPathId,
-            string targetUniqueId) where T : AssetStudio.Object
-        {
-            if (pptr == null || pptr.IsNull || pptr.m_PathID != targetPathId)
-            {
-                return false;
-            }
-
-            if (ownerFile == null)
-            {
-                return targetFile == null;
-            }
-
-            if (pptr.m_FileID == 0)
-            {
-                if (targetFile != null)
-                {
-                    return ReferenceEquals(ownerFile, targetFile)
-                        || string.Equals(ownerFile.fileName, targetFile.fileName, StringComparison.OrdinalIgnoreCase);
-                }
-
-                return !string.IsNullOrWhiteSpace(targetFileName)
-                    && string.Equals(ownerFile.fileName, targetFileName, StringComparison.OrdinalIgnoreCase);
-            }
-
-            if (pptr.m_FileID > 0 && ownerFile.m_Externals != null && pptr.m_FileID - 1 < ownerFile.m_Externals.Count)
-            {
-                var ext = ownerFile.m_Externals[pptr.m_FileID - 1];
-                var extFileName = NormalizeExternalFileName(ext?.fileName, ext?.pathName);
-                if (!string.IsNullOrWhiteSpace(extFileName) && !string.IsNullOrWhiteSpace(targetFileName))
-                {
-                    return string.Equals(extFileName, targetFileName, StringComparison.OrdinalIgnoreCase);
-                }
-            }
-
-            if (TryResolvePPtrKey(ownerFile, pptr.m_FileID, pptr.m_PathID, out var resolvedKey))
-            {
-                return string.Equals(resolvedKey, targetUniqueId, StringComparison.Ordinal);
-            }
-
-            return false;
-        }
-
-        private static bool TryResolvePPtrKey(SerializedFile? ownerFile, int fileId, long pathId, out string uniqueId)
-        {
-            uniqueId = string.Empty;
-            if (ownerFile == null || pathId == 0)
-            {
-                return false;
-            }
-
-            if (fileId == 0)
-            {
-                uniqueId = AssetHandle.BuildUniqueID(ownerFile, pathId);
-                return true;
-            }
-
-            if (fileId > 0 && ownerFile.m_Externals != null && fileId - 1 < ownerFile.m_Externals.Count)
-            {
-                var ext = ownerFile.m_Externals[fileId - 1];
-                if (ownerFile.assetsManager != null
-                    && ownerFile.assetsManager.TryFindSerializedFile(ext?.fileName, ext?.pathName, out var extFile)
-                    && extFile != null)
-                {
-                    uniqueId = AssetHandle.BuildUniqueID(extFile, pathId);
-                    return true;
-                }
-
-                var extName = NormalizeExternalFileName(ext?.fileName, ext?.pathName);
-                if (!string.IsNullOrWhiteSpace(extName))
-                {
-                    uniqueId = $"{extName}#{pathId.ToString(CultureInfo.InvariantCulture)}";
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
         private static AssetReferenceItem? BuildReferenceItemFromPPtr(
             SerializedFile? sourceFile,
             int fileId,
@@ -1117,52 +1028,28 @@ namespace AssetStudio.Avalonia.Services
                 return null;
             }
 
-            // 1) Try already-loaded object in memory (NEVER materialize from disk during reference listing).
-            AssetStudio.Object? loadedObj = null;
+            SerializedFile? targetFile = null;
             string serializedFileName = string.Empty;
-            string uniqueId = string.Empty;
-
             if (sourceFile != null)
             {
-                if (fileId == 0)
+                var pointer = new PPtr<AssetStudio.Object>(fileId, pathId, sourceFile);
+                if (pointer.TryGetAssetsFile(out targetFile))
                 {
-                    serializedFileName = sourceFile.fileName ?? string.Empty;
-                    uniqueId = AssetHandle.BuildUniqueID(sourceFile, pathId);
-                    sourceFile.TryGetObject(pathId, out loadedObj);
+                    serializedFileName = targetFile.fileName;
+                    if (targetFile.TryGetObject(pathId, out var loadedObj) && loadedObj != null)
+                    {
+                        return BuildReferenceItemFromObject(loadedObj, relation, direction);
+                    }
                 }
                 else if (fileId > 0 && sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count)
                 {
                     var ext = sourceFile.m_Externals[fileId - 1];
                     serializedFileName = NormalizeExternalFileName(ext?.fileName, ext?.pathName);
-                    if (sourceFile.assetsManager != null
-                        && sourceFile.assetsManager.TryFindSerializedFile(ext?.fileName, ext?.pathName, out var extFile)
-                        && extFile != null)
-                    {
-                        serializedFileName = extFile.fileName ?? serializedFileName;
-                        uniqueId = AssetHandle.BuildUniqueID(extFile, pathId);
-                        extFile.TryGetObject(pathId, out loadedObj);
-                    }
-                    else if (!string.IsNullOrWhiteSpace(serializedFileName))
-                    {
-                        uniqueId = $"{serializedFileName}#{pathId.ToString(CultureInfo.InvariantCulture)}";
-                    }
                 }
             }
 
-            if (loadedObj != null)
-            {
-                return BuildReferenceItemFromObject(loadedObj, relation, direction);
-            }
-
-            // 2) Try ProjectIndex handle lookup (O(1) in-memory lookup, zero disk I/O).
-            AssetHandle? handle = !string.IsNullOrWhiteSpace(uniqueId)
-                ? projectIndex?.GetHandle(uniqueId)
-                : null;
-            if (handle == null && projectIndex != null && !string.IsNullOrWhiteSpace(serializedFileName))
-            {
-                handle = projectIndex.GetHandlesForFile(serializedFileName)
-                    .FirstOrDefault(h => h.PathID == pathId);
-            }
+            string uniqueId = targetFile != null ? AssetHandle.BuildUniqueID(targetFile, pathId) : string.Empty;
+            var handle = projectIndex?.GetHandle(uniqueId);
             if (handle != null)
             {
                 return new AssetReferenceItem
@@ -1178,9 +1065,8 @@ namespace AssetStudio.Avalonia.Services
                 };
             }
 
-            // 3) Fallback metadata from ObjectInfo in sourceFile if local.
             var resolvedType = fallbackType;
-            if (fileId == 0 && sourceFile != null && sourceFile.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
+            if (targetFile != null && targetFile.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
             {
                 resolvedType = (ClassIDType)objInfo.classID;
             }
@@ -1297,7 +1183,7 @@ namespace AssetStudio.Avalonia.Services
 
             // Group identical targets so e.g. a Material using a Texture in both _MainTex and _EmissionMap
             // appears once with merged relation "_MainTex, _EmissionMap".
-            var mergedByKey = new Dictionary<string, (AssetReferenceItem Best, List<string> Relations)>(StringComparer.OrdinalIgnoreCase);
+            var mergedByKey = new Dictionary<string, (AssetReferenceItem Best, List<string> Relations)>(StringComparer.Ordinal);
 
             foreach (var item in items)
             {
@@ -1314,7 +1200,7 @@ namespace AssetStudio.Avalonia.Services
 
                 var key = !string.IsNullOrWhiteSpace(item.AssetUniqueId)
                     ? item.AssetUniqueId
-                    : $"{(int)item.AssetType}:{item.PathId.ToString(CultureInfo.InvariantCulture)}";
+                    : $"{item.SerializedFileName}#{item.PathId.ToString(CultureInfo.InvariantCulture)}";
 
                 if (!mergedByKey.TryGetValue(key, out var entry))
                 {

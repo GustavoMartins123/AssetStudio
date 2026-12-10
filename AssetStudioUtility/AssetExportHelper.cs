@@ -418,6 +418,7 @@ namespace AssetStudio
                 return;
             }
 
+            SafePathValidator.ValidateWritableOutputFilePath(metaPath);
             File.WriteAllText(metaPath, BuildTextureMeta(GenerateStableGuid(obj), obj, isNormalMap), Encoding.UTF8);
         }
 
@@ -2205,15 +2206,16 @@ TextureImporter:
             WriteModelMetaIfMissing(modelFbxPath, obj, imported: null, avatar: obj as Avatar);
         }
 
-        public static void WriteModelMetaIfMissing(string modelFbxPath, Object? obj, IImported? imported, Avatar? avatar = null)
+        public static void WriteModelMetaIfMissing(string modelFbxPath, Object? obj, IImported? imported, Avatar? avatar = null,
+            string? guid = null, Func<string, string>? stageOutputPath = null)
         {
             var metaPath = modelFbxPath + ".meta";
             if (File.Exists(metaPath)) return;
-            var guid = GenerateStableGuid(obj);
+            guid ??= GenerateStableGuid(obj);
             var resolvedAvatar = avatar ?? obj as Avatar ?? (imported as ModelConverter)?.SourceAvatar;
             int animType = DetermineModelAnimationType(imported, resolvedAvatar, isAnimationClipFbx: false);
             var metaContent = BuildModelMeta(guid, animType, importAnimation: imported?.AnimationList?.Count > 0, isAnimationClipFbx: false, resolvedAvatar);
-            File.WriteAllText(metaPath, metaContent, Encoding.UTF8);
+            File.WriteAllText(stageOutputPath?.Invoke(metaPath) ?? metaPath, metaContent, Encoding.UTF8);
         }
 
         public static void WriteAnimationMetaIfMissing(string animFbxPath, Object? obj = null)
@@ -2221,15 +2223,16 @@ TextureImporter:
             WriteAnimationMetaIfMissing(animFbxPath, obj, imported: null, avatar: obj as Avatar);
         }
 
-        public static void WriteAnimationMetaIfMissing(string animFbxPath, Object? obj, IImported? imported, Avatar? avatar = null)
+        public static void WriteAnimationMetaIfMissing(string animFbxPath, Object? obj, IImported? imported, Avatar? avatar = null,
+            string? guid = null, Func<string, string>? stageOutputPath = null)
         {
             var metaPath = animFbxPath + ".meta";
             if (File.Exists(metaPath)) return;
-            var guid = GenerateStableGuid(obj);
+            guid ??= GenerateStableGuid(obj);
             var resolvedAvatar = avatar ?? obj as Avatar ?? (imported as ModelConverter)?.SourceAvatar;
             int animType = DetermineModelAnimationType(imported, resolvedAvatar, isAnimationClipFbx: true);
             var metaContent = BuildModelMeta(guid, animType, importAnimation: true, isAnimationClipFbx: true, resolvedAvatar);
-            File.WriteAllText(metaPath, metaContent, Encoding.UTF8);
+            File.WriteAllText(stageOutputPath?.Invoke(metaPath) ?? metaPath, metaContent, Encoding.UTF8);
         }
 
         public static bool IsHumanoidAvatar(Avatar? avatar)

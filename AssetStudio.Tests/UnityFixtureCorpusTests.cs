@@ -101,6 +101,7 @@ namespace AssetStudio.Tests
             {
                 var context = new ExportConversionContext(manager.assetsFileList);
                 var options = new ExportOptionsState();
+                var exportedMeshes = 0;
                 foreach (var item in items.Where(i => i.Type is ClassIDType.Shader or ClassIDType.AnimationClip or
                              ClassIDType.Mesh or ClassIDType.TextAsset or ClassIDType.AudioClip or ClassIDType.Font or ClassIDType.Texture2D or ClassIDType.Texture2DArray or ClassIDType.Cubemap))
                 {
@@ -117,8 +118,14 @@ namespace AssetStudio.Tests
                         Assert.False(AssetExportService.ExportStandardConvertedAsset(item, output.FullName, context, options));
                         continue;
                     }
-                    // The CLI exports Vorbis as Ogg. Compare with the corresponding UI option.
-                    options.ConvertAudio = item.Asset is not AudioClip { m_CompressionFormat: AudioCompressionFormat.Vorbis };
+                    if (item.Type == ClassIDType.Mesh)
+                    {
+                        if (AssetExportService.ExportStandardConvertedAsset(item, output.FullName, context, options))
+                        {
+                            exportedMeshes++;
+                        }
+                        continue;
+                    }
                     Assert.True(AssetExportService.ExportStandardConvertedAsset(item, output.FullName, context, options), item.Name);
                 }
                 if (OperatingSystem.IsWindows())
@@ -132,10 +139,12 @@ namespace AssetStudio.Tests
                         Assert.DoesNotContain("disassembly not supported", assembly);
                     }
                 }
-                Assert.Equal(2, output.GetFiles("*.obj").Length);
+                Assert.Equal(1, exportedMeshes);
+                Assert.Equal("FixtureRoot.glb", Assert.Single(output.GetFiles("*.glb")).Name);
+                Assert.Equal("FixtureRoot.glb.meta", Assert.Single(output.GetFiles("*.glb.meta")).Name);
+                Assert.Empty(output.GetFiles("*.obj"));
                 Assert.Equal(15, output.GetFiles("*.png").Length);
-                Assert.Equal(3, output.GetFiles("*.wav").Length);
-                Assert.Single(output.GetFiles("*.ogg"));
+                Assert.Equal(4, output.GetFiles("*.wav").Length);
                 var anim = File.ReadAllText(Assert.Single(output.GetFiles("*.anim")).FullName);
                 Assert.Contains("m_SampleRate: 60", anim);
                 Assert.Contains("m_StopTime: 1", anim);
@@ -153,7 +162,7 @@ namespace AssetStudio.Tests
                     "--output", cliOutput, "--no-local-profiles", "--no-decompression-cache", "--format", "json"],
                     TextWriter.Null, errors);
                 Assert.True(exit == 0, errors.ToString());
-                foreach (var extension in new[] { "*.obj", "*.shader", "*.anim", "*.png", "*.txt", "*.bytes", "*.ttf", "*.wav", "*.ogg" })
+                foreach (var extension in new[] { "*.glb", "*.glb.meta", "*.shader", "*.anim", "*.png", "*.txt", "*.bytes", "*.ttf", "*.wav", "*.ogg" })
                 {
                     static string Hash(FileInfo file) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file.FullName)));
                     Assert.Equal(output.GetFiles(extension).Select(Hash).Order(),

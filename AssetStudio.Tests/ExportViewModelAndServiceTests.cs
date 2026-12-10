@@ -280,6 +280,100 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void AssetExportService_LazyIndexResolvesTextureAndAnimationMetadataAfterReattachingSource()
+        {
+            var fixture = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");
+            using var manager = new AssetsManager { LazyLoading = true };
+            manager.LoadFiles(fixture);
+            var originalFile = Assert.Single(manager.assetsFileList);
+            manager.ClearLoadedFilesKeepIndex();
+            Assert.Empty(manager.assetsFileList);
+            Assert.Null(Assert.Single(manager.ProjectIndex.GetHandles(),
+                handle => handle.Type == ClassIDType.Material && handle.Name == "fixture_mat").SourceFile);
+
+            manager.LoadFiles(fixture);
+            var source = Assert.Single(manager.assetsFileList);
+            Assert.NotSame(originalFile, source);
+            var textureHandle = Assert.Single(manager.ProjectIndex.GetHandles(),
+                handle => handle.Type == ClassIDType.Texture2D && handle.Name == "tex_rgba32");
+            var materialHandle = Assert.Single(manager.ProjectIndex.GetHandles(),
+                handle => handle.Type == ClassIDType.Material && handle.Name == "fixture_mat");
+            var texture = Assert.IsType<Texture2D>(manager.ResolveHandle(textureHandle));
+            var material = Assert.IsType<Material>(manager.ResolveHandle(materialHandle));
+            material.m_SavedProperties.m_TexEnvs =
+                [new("_BumpMap", new UnityTexEnv(new PPtr<Texture>(0, texture.m_PathID, source), new Vector2(1, 1), Vector2.Zero))];
+            textureHandle.RealObject = null;
+            source.RemoveObject(texture);
+            materialHandle.SourceFile = null;
+            materialHandle.RealObject = null;
+
+            var context = new ExportConversionContext(new AssetBatchExportOptions { AssetsManager = manager }, ".", CancellationToken.None);
+            var reloadedTexture = Assert.IsType<Texture2D>(manager.ResolveHandle(textureHandle));
+            Assert.NotSame(texture, reloadedTexture);
+            Assert.True(context.IsKnownNormalMap(reloadedTexture));
+            Assert.Same(source, materialHandle.SourceFile);
+            Assert.Contains("child", context.BonePathHash.Values);
+        }
+
+        [Fact]
+        public void AssetExportService_IndexedModelsWithTheSameNameRunInPathIdOrder()
+        {
+            var output = CreateTempDirectory("service_indexed_model_names");
+            var independentEntered = new ManualResetEventSlim();
+            try
+            {
+                var selection = new[]
+                {
+                    new AssetItem(CreateUninitializedObject<Mesh>(ClassIDType.Mesh, 2)) { Name = "MeshB", UniqueID = "B" },
+                    new AssetItem(CreateUninitializedObject<Mesh>(ClassIDType.Mesh, 1)) { Name = "MeshA", UniqueID = "A" },
+                    new AssetItem(CreateUninitializedObject<Mesh>(ClassIDType.Mesh, 3)) { Name = "MeshC", UniqueID = "C" }
+                };
+                int resolutions = 0;
+                var summary = new AssetExportService().ExportAssetsBatch(selection, ExportMode.Convert, output,
+                    new AssetBatchExportOptions
+                    {
+                        MaxDegreeOfParallelism = 4,
+                        FindIndexedModelGroup = item =>
+                        {
+                            Interlocked.Increment(ref resolutions);
+                            return new ModelExportGroupReference(item.UniqueID, item.PathID <= 2 ? "Rig" : "Independent",
+                                () => throw new InvalidOperationException("Scheduling must only read group identity and name."));
+                        },
+                        ConvertAssetExporter = (item, folder, context) =>
+                        {
+                            var group = context.GetIndexedModelGroup(item)!;
+                            if (item.PathID == 1)
+                            {
+                                Assert.True(independentEntered.Wait(TimeSpan.FromSeconds(5)),
+                                    "An unrelated model should convert while the first homonym is in progress.");
+                            }
+                            if (item.PathID == 3)
+                            {
+                                independentEntered.Set();
+                            }
+
+                            Assert.True(context.TryGetAssetFilePath(folder, group.Name!, ".glb", item, out string path));
+                            File.WriteAllText(path, item.UniqueID);
+                            return true;
+                        }
+                    });
+
+                Assert.Empty(summary.Errors);
+                Assert.Equal(3, summary.Exported);
+                Assert.Equal(3, resolutions);
+                string modelDirectory = Path.Combine(output, "Mesh");
+                Assert.Equal("A", File.ReadAllText(Path.Combine(modelDirectory, "Rig.glb")));
+                Assert.Equal("B", File.ReadAllText(Assert.Single(Directory.GetFiles(modelDirectory, "Rig_2_*.glb"))));
+                Assert.Equal("C", File.ReadAllText(Path.Combine(modelDirectory, "Independent.glb")));
+            }
+            finally
+            {
+                independentEntered.Dispose();
+                TryDeleteDirectory(output);
+            }
+        }
+
+        [Fact]
         public void AssetExportService_ParallelBatchExport_WithSyntheticAssets_ExportsConvertsSkipsAndUpdatesViewModelAndProgress()
         {
             var tempRoot = CreateTempDirectory("service_parallel_convert");

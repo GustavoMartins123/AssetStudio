@@ -5,7 +5,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 
-namespace AssetStudio.Modding;
+namespace AssetStudio;
 
 internal static class TypeTreeJsonWriter
 {
@@ -37,6 +37,12 @@ internal static class TypeTreeJsonWriter
         };
         serializer.Serialize(writer, data);
         cancellationToken.ThrowIfCancellationRequested();
+    }
+
+    public static void Write(Stream stream, object data, CancellationToken cancellationToken, long maxExpansionBytes)
+    {
+        using var output = new StreamWriter(stream, Utf8NoBom, leaveOpen: true);
+        Write(output, data, cancellationToken, maxExpansionBytes);
     }
 
     public static void WriteFile(

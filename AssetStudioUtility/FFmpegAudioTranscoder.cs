@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-namespace AssetStudio.Avalonia;
+namespace AssetStudio;
 
 internal sealed class AudioTranscodeResult
 {
@@ -26,7 +26,8 @@ internal static unsafe class FFmpegAudioTranscoder
     public static AudioTranscodeResult TryTranscodeToPcmWav(
         string inputPath,
         string outputPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int audioStreamIndex = 0)
     {
         AVFormatContext* formatContext = null;
         AVCodecContext* codecContext = null;
@@ -53,13 +54,13 @@ internal static unsafe class FFmpegAudioTranscoder
                 return Fail($"avformat_find_stream_info failed: {GetErrorMessage(streamInfoResult)}");
             }
 
-            var audioStreamIndex = FindAudioStream(formatContext);
-            if (audioStreamIndex < 0)
+            var streamIndex = FindAudioStream(formatContext, audioStreamIndex);
+            if (streamIndex < 0)
             {
-                return Fail("No audio stream found.");
+                return Fail($"Audio stream {audioStreamIndex} was not found.");
             }
 
-            var audioStream = formatContext->streams[audioStreamIndex];
+            var audioStream = formatContext->streams[streamIndex];
             var codecParameters = audioStream->codecpar;
             var codec = ffmpeg.avcodec_find_decoder(codecParameters->codec_id);
             if (codec == null)
@@ -122,7 +123,7 @@ internal static unsafe class FFmpegAudioTranscoder
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    if (packet->stream_index != audioStreamIndex)
+                    if (packet->stream_index != streamIndex)
                     {
                         continue;
                     }
@@ -231,11 +232,11 @@ internal static unsafe class FFmpegAudioTranscoder
         }
     }
 
-    private static int FindAudioStream(AVFormatContext* formatContext)
+    private static int FindAudioStream(AVFormatContext* formatContext, int ordinal)
     {
         for (var i = 0; i < formatContext->nb_streams; i++)
         {
-            if (formatContext->streams[i]->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO)
+            if (formatContext->streams[i]->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO && ordinal-- == 0)
             {
                 return i;
             }

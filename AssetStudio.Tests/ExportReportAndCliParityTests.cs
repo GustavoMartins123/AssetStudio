@@ -113,11 +113,26 @@ namespace AssetStudio.Tests
                 // Verify duplicate disambiguation and strict output confinement
                 var textDir = Path.Combine(outDir, "TextAsset");
                 Assert.Equal("first", File.ReadAllText(Path.Combine(textDir, "duplicate.txt")));
-                Assert.Equal("second", File.ReadAllText(Path.Combine(textDir, "duplicate_1.txt")));
+                string duplicate = Assert.Single(Directory.GetFiles(textDir, "duplicate_11_*.txt"));
+                Assert.Equal("second", File.ReadAllText(duplicate));
                 var allExported = Directory.GetFiles(outDir, "*", SearchOption.AllDirectories);
                 Assert.Equal(3, allExported.Length);
                 var outPrefix = Path.GetFullPath(outDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 Assert.All(allExported, p => Assert.StartsWith(outPrefix, Path.GetFullPath(p), StringComparison.OrdinalIgnoreCase));
+
+                using var manager = new AssetsManager();
+                manager.LoadFiles(input);
+                var items = manager.assetsFileList.SelectMany(file => file.Objects).OfType<TextAsset>()
+                    .Reverse().Select(asset => new AssetItem(asset) { Name = asset.m_Name }).ToArray();
+                string guiOutputDir = Path.Combine(tempRoot, "gui");
+                var summary = new AssetExportService().ExportAssetsBatch(items, ExportMode.Convert, guiOutputDir,
+                    new AssetBatchExportOptions { AssetsFiles = manager.assetsFileList, MaxDegreeOfParallelism = 2 });
+                Assert.Equal(3, summary.Exported);
+                foreach (string cliPath in allExported)
+                {
+                    string guiPath = Path.Combine(guiOutputDir, Path.GetRelativePath(outDir, cliPath));
+                    Assert.Equal(File.ReadAllText(cliPath), File.ReadAllText(guiPath));
+                }
 
                 // Verify structured ExportReport JSON
                 Assert.True(File.Exists(reportPath));

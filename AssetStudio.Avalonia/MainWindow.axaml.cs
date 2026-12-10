@@ -578,9 +578,7 @@ public partial class MainWindow : Window
 
     private async Task CopyMonoBehaviourJsonCommandHandlerAsync()
     {
-        var json = !string.IsNullOrEmpty(PreviewSession.MonoBehaviourFullJsonText)
-            ? PreviewSession.MonoBehaviourFullJsonText
-            : PreviewSession.MonoBehaviourJsonText;
+        var json = PreviewSession.MonoBehaviourFullJsonText;
         if (string.IsNullOrEmpty(json))
         {
             return;
@@ -1893,50 +1891,22 @@ public partial class MainWindow : Window
             var lazyResult = await Task.Run(() =>
             {
                 PublishStructureStage(1, "Collecting containers and arena indices");
-                var localContainers = new List<(PPtr<Object>, string)>();
+                var localContainers = new List<AssetContainerReference>();
                 foreach (var assetsFile in filesListSnapshot)
                 {
                     YieldBackgroundWorkForUserInteraction();
 
-                    foreach (var asset in assetsFile.Objects)
+                    foreach (var asset in assetsFile.SnapshotObjects())
                     {
-                        if (asset is AssetBundle m_AssetBundle)
+                        if (asset is AssetBundle or ResourceManager)
                         {
-                            CollectSafeAssetBundleContainers(m_AssetBundle, localContainers);
-                        }
-                        else if (asset is ResourceManager m_ResourceManager)
-                        {
-                            foreach (var m_Container in m_ResourceManager.m_Container)
-                            {
-                                localContainers.Add((m_Container.Value, m_Container.Key));
-                            }
+                            localContainers.AddRange(AssetContainerProjection.CollectReferences(asset));
                         }
                     }
                 }
 
                 PublishStructureStage(2, "Linking container paths");
-                var projectIndex = assetsManager.ProjectIndex;
-                var arena = projectIndex.Arena;
-                foreach ((var pptr, var container) in localContainers)
-                {
-                    if (pptr.TryGetAssetsFile(out var targetFile))
-                    {
-                        var targetKey = AssetHandle.BuildUniqueID(targetFile, pptr.m_PathID);
-                        if (projectIndex.TryGetIndexByUniqueId(targetKey, out var targetIdx))
-                        {
-                            var handle = arena.MaterializeHandle(targetIdx);
-                            handle.Container = container;
-                            if (handle.Type == ClassIDType.Material && string.IsNullOrEmpty(handle.Name))
-                            {
-                                var name = Path.GetFileNameWithoutExtension(container);
-                                if (!string.IsNullOrEmpty(name))
-                                {
-                                    handle.Name = name;
-                                }
-                            }
-                        }
-                    }
-                }
+                assetsManager.ApplyIndexedAssetContainers(localContainers);
                 localContainers.Clear();
 
                 PublishStructureStage(3, "Indexing arena records");
@@ -2078,8 +2048,7 @@ public partial class MainWindow : Window
             
             var localTreeNodeDictionary = new Dictionary<GameObject, GameObjectNode>();
             var localObjectAssetItemDic = new Dictionary<Object, AssetItem>();
-            var localPathIDAssetItemDic = new Dictionary<string, AssetItem>();
-            var localContainers = new List<(PPtr<Object>, string)>();
+            var localContainers = new List<AssetContainerReference>();
             var localNewExportableAssets = new List<AssetItem>();
 
             BuildEagerAssetItemsBackground(
@@ -2087,7 +2056,6 @@ public partial class MainWindow : Window
                 displayAllChecked,
                 localTreeNodeDictionary,
                 localObjectAssetItemDic,
-                localPathIDAssetItemDic,
                 localContainers,
                 localExportableAssets,
                 localSceneTreeNodes,
@@ -2096,34 +2064,7 @@ public partial class MainWindow : Window
             PublishStructureStage(2, "Linking asset items");
             LinkAssetItemsToSceneNodesBackground(filesListSnapshot, localTreeNodeDictionary, localObjectAssetItemDic);
 
-            foreach ((var pptr, var container) in localContainers)
-            {
-                if (pptr.TryGetAssetsFile(out var targetFile))
-                {
-                    var targetKey = AssetHandle.BuildUniqueID(targetFile, pptr.m_PathID);
-                    if (localPathIDAssetItemDic.TryGetValue(targetKey, out var item))
-                    {
-                        item.Container = container;
-                        if (item.Handle != null)
-                        {
-                            item.Handle.Container = container;
-                        }
-
-                        if (item.Type == ClassIDType.Material && string.IsNullOrEmpty(item.Name))
-                        {
-                            var name = Path.GetFileNameWithoutExtension(container);
-                            if (!string.IsNullOrEmpty(name))
-                            {
-                                item.Name = name;
-                                if (item.Handle != null)
-                                {
-                                    item.Handle.Name = name;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            ProjectLoadingService.ApplyAssetContainers(filesListSnapshot, localContainers, localObjectAssetItemDic);
 
             LinkFbxSubAssetsToSceneNodesBackground(localExportableAssets, localSceneTreeNodes);
             localContainers.Clear();
@@ -2350,40 +2291,6 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             Logger.Warning($"Failed to update project metadata: {ex.Message}");
-        }
-    }
-
-    internal static void CollectSafeAssetBundleContainers(
-        AssetBundle? assetBundle,
-        List<(PPtr<Object>, string)> containers)
-    {
-        ArgumentNullException.ThrowIfNull(containers);
-        if (assetBundle?.m_Container == null || assetBundle.m_PreloadTable == null)
-        {
-            return;
-        }
-
-        var preloadTable = assetBundle.m_PreloadTable;
-        foreach (var m_Container in assetBundle.m_Container)
-        {
-            var assetInfo = m_Container.Value;
-            if (assetInfo == null)
-            {
-                continue;
-            }
-
-            var preloadIndex = assetInfo.preloadIndex;
-            var preloadSize = assetInfo.preloadSize;
-            if (preloadIndex < 0 || preloadSize <= 0 || preloadIndex >= preloadTable.Length)
-            {
-                continue;
-            }
-
-            long preloadEnd = Math.Min((long)preloadIndex + preloadSize, preloadTable.Length);
-            for (int k = preloadIndex; k < preloadEnd; k++)
-            {
-                containers.Add((preloadTable[k], m_Container.Key));
-            }
         }
     }
 

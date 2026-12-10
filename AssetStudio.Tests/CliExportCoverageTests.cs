@@ -46,6 +46,7 @@ namespace AssetStudio.Tests
         [InlineData("avatar")]
         [InlineData("animatorcontroller")]
         [InlineData("animatoroverridecontroller")]
+        [InlineData("monoscript")]
         public void Export_AdditionalTypes_AreAcceptedCaseInsensitively(string type)
         {
             using var temp = new TempDir();
@@ -74,8 +75,12 @@ namespace AssetStudio.Tests
 
             Assert.Equal(CliRunner.ExitSuccess, exit);
             Assert.Contains("--model-format glb|gltf|fbx", stdout, StringComparison.Ordinal);
+            Assert.Contains("--audio-mode wav|preserve", stdout, StringComparison.Ordinal);
             Assert.Contains("--assemblies <Managed folder>", stdout, StringComparison.Ordinal);
-            Assert.Contains("Material, Avatar, AnimatorController, AnimatorOverrideController, all", stdout, StringComparison.Ordinal);
+            foreach (string type in new[] { "Material", "Avatar", "AnimatorController", "AnimatorOverrideController", "MonoScript" })
+            {
+                Assert.Contains(type, stdout, StringComparison.Ordinal);
+            }
             Assert.Contains("--file <serialized file name> --path-id <id>", stdout, StringComparison.Ordinal);
         }
 
@@ -150,20 +155,25 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void Export_RealUnity6000_5Bundle_AllTypes_MatchTheSourceFiles()
+        public void Export_RealUnity6000_5Bundle_DefaultTypes_MatchTheSourceFiles()
         {
             var bundle = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");
             var truth = Path.GetDirectoryName(UnityFixtureCorpus.File("6000.5/fixture/Truth/notes.txt"))!;
 
             using var temp = new TempDir();
-            var (exit, stdout, stderr) = Run("export", bundle, "--output", temp.Path, "--type", "all");
+            var (exit, stdout, stderr) = Run("export", bundle, "--output", temp.Path);
 
             Assert.True(exit == CliRunner.ExitSuccess, stderr);
             Assert.DoesNotContain("failed", stdout, StringComparison.Ordinal);
             Assert.Equal(File.ReadAllBytes(Path.Combine(truth, "sine_mono.wav")), File.ReadAllBytes(Path.Combine(temp.Path, "AudioClip", "sine_pcm.wav")));
             Assert.Equal(File.ReadAllBytes(Path.Combine(truth, "sine_stereo.wav")), File.ReadAllBytes(Path.Combine(temp.Path, "AudioClip", "stereo_pcm.wav")));
             Assert.Equal(File.ReadAllBytes(Path.Combine(truth, "notes.txt")), File.ReadAllBytes(Path.Combine(temp.Path, "TextAsset", "notes.txt")));
-            Assert.True(File.Exists(Path.Combine(temp.Path, "AudioClip", "sine_vorbis.ogg")));
+            var vorbisWav = File.ReadAllBytes(Path.Combine(temp.Path, "AudioClip", "sine_vorbis.wav"));
+            Assert.Equal("RIFF"u8.ToArray(), vorbisWav.Take(4).ToArray());
+            Assert.Equal("WAVE"u8.ToArray(), vorbisWav.Skip(8).Take(4).ToArray());
+            Assert.Contains("TextureImporter:", File.ReadAllText(Path.Combine(temp.Path, "Texture2D", "tex_rgba32.png.meta")), StringComparison.Ordinal);
+            Assert.Contains("Class: FixtureBehaviour", File.ReadAllText(Path.Combine(temp.Path, "MonoScript", "FixtureBehaviour.txt")), StringComparison.Ordinal);
+            Assert.Contains("\"intValue\": 42", File.ReadAllText(Path.Combine(temp.Path, "MonoBehaviour", "FixtureBehaviour.json")), StringComparison.Ordinal);
             Assert.True(new FileInfo(Path.Combine(temp.Path, "Font", "fixture_font.ttf")).Length > 0);
             Assert.True(File.Exists(Path.Combine(temp.Path, "Shader", "Fixture_Unlit.shader")));
             Assert.Contains("Material:", File.ReadAllText(Path.Combine(temp.Path, "Material", "fixture_mat.mat")), StringComparison.Ordinal);
@@ -175,6 +185,40 @@ namespace AssetStudio.Tests
             Assert.Contains("\"child\"", fixtureGlbJson, StringComparison.Ordinal);
             Assert.Contains("path: child", File.ReadAllText(Path.Combine(temp.Path, "AnimationClip", "fixture_move.anim")), StringComparison.Ordinal);
             Assert.Contains("\"title\": \"fixture data\"", File.ReadAllText(Path.Combine(temp.Path, "MonoBehaviour", "fixture_data.json")), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void Export_PreserveAudio_PlansAndWritesTheVorbisStream()
+        {
+            var bundle = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");
+            using var temp = new TempDir();
+            string output = Path.Combine(temp.Path, "export");
+            string[] args = ["export", bundle, "--output", output, "--type", "AudioClip", "--filter", "sine_vorbis", "--audio-mode", "preserve"];
+
+            var planned = Run([.. args, "--dry-run"]);
+            Assert.True(planned.Exit == CliRunner.ExitSuccess, planned.Stderr);
+            Assert.Contains("sine_vorbis.ogg", planned.Stdout, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(output));
+
+            var exported = Run(args);
+            Assert.True(exported.Exit == CliRunner.ExitSuccess, exported.Stderr);
+            string path = Assert.Single(Directory.GetFiles(output, "*", SearchOption.AllDirectories));
+            Assert.EndsWith("sine_vorbis.ogg", path, StringComparison.Ordinal);
+            Assert.Equal("OggS"u8.ToArray(), File.ReadAllBytes(path).Take(4).ToArray());
+        }
+
+        [Fact]
+        public void Export_Sprite_IncludesImporterMetadataAndCountsOneImage()
+        {
+            var bundle = UnityFixtureCorpus.File("6000.5/StandaloneWindows64/sprites");
+            using var temp = new TempDir();
+            var result = Run("export", bundle, "--output", temp.Path, "--type", "Sprite", "--filter", "bar_l");
+
+            Assert.True(result.Exit == CliRunner.ExitSuccess, result.Stderr);
+            Assert.Contains("Export complete: 1 exported, 0 skipped.", result.Stdout, StringComparison.Ordinal);
+            string path = Path.Combine(temp.Path, "Sprite", "bar_l.png");
+            Assert.True(File.Exists(path));
+            Assert.Contains("spritePixelsToUnits:", File.ReadAllText(path + ".meta"), StringComparison.Ordinal);
         }
 
         [Fact]
