@@ -3,7 +3,9 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using Mat4 = System.Numerics.Matrix4x4;
 using Quat = System.Numerics.Quaternion;
+using Vec2 = System.Numerics.Vector2;
 using Vec3 = System.Numerics.Vector3;
 
 namespace AssetStudio.Avalonia.Services.Pipelines;
@@ -71,6 +73,19 @@ internal readonly record struct EvaluatedHdrpColorAdjustments(
     float HueShift,
     float Saturation);
 
+internal readonly record struct EvaluatedHdrpShadowSettings(
+    bool InterCascadeBorders,
+    float MaxShadowDistance,
+    float DirectionalTransmissionMultiplier,
+    int CascadeShadowSplitCount,
+    float CascadeShadowSplit0,
+    float CascadeShadowSplit1,
+    float CascadeShadowSplit2,
+    float CascadeShadowBorder0,
+    float CascadeShadowBorder1,
+    float CascadeShadowBorder2,
+    float CascadeShadowBorder3);
+
 internal readonly record struct EvaluatedHdrpVolumeState(
     Scene3DHdrpSkyType SkyType,
     Scene3DHdrpSkyAmbientMode SkyAmbientMode,
@@ -80,7 +95,8 @@ internal readonly record struct EvaluatedHdrpVolumeState(
     EvaluatedHdrpIndirectLighting IndirectLighting,
     EvaluatedHdrpExposure Exposure,
     Scene3DHdrpTonemappingMode TonemappingMode,
-    EvaluatedHdrpColorAdjustments ColorAdjustments)
+    EvaluatedHdrpColorAdjustments ColorAdjustments,
+    EvaluatedHdrpShadowSettings Shadows)
 {
     public EvaluatedHdrpSkyBase ActiveSky => SkyType switch
     {
@@ -453,6 +469,147 @@ internal static class HdrpVolumeSettings
         return SelectBestReflectionProbes(probes, positionUnity, slot, lightLayerMask) > 0;
     }
 
+    internal static void ComputeDecalProjectorTransform(
+        Vec3 worldPosLH,
+        Quat worldRotLH,
+        Vec3 lossyScaleLH,
+        int scaleMode,
+        Vec3 size,
+        Vec3 offset,
+        out Mat4 decalToWorldLH,
+        out Quat resolvedRotationLH,
+        out Vec3 worldBoundsMinLH,
+        out Vec3 worldBoundsMaxLH,
+        out Vec3 boundingCenterLH,
+        out float boundingRadius)
+    {
+        var safePos = SanitizeVec3(worldPosLH, Vec3.Zero);
+        var safeRot = worldRotLH.LengthSquared() > 1e-8f ? Quat.Normalize(worldRotLH) : Quat.Identity;
+        var scale = scaleMode == 1 ? SanitizeVec3(lossyScaleLH, Vec3.One) : Vec3.One;
+        var safeSize = SanitizeVec3(size, Vec3.One);
+        var safeOffset = SanitizeVec3(offset, Vec3.Zero);
+
+        var rotAdj = Quat.CreateFromAxisAngle(Vec3.UnitX, scale.Z >= 0f ? -MathF.PI * 0.5f : MathF.PI * 0.5f);
+        resolvedRotationLH = Quat.Normalize(safeRot * rotAdj);
+
+        var os = scale;
+        if (os.Z < 0f)
+        {
+            os.Y = -os.Y;
+            os.Z = -os.Z;
+        }
+        var resolvedOffset = new Vec3(safeOffset.X * os.X, -safeOffset.Z * os.Z, safeOffset.Y * os.Y);
+
+        var ss = scale;
+        if (ss.Z < 0f)
+        {
+            ss.Y = -ss.Y;
+        }
+        if (((ss.Z < 0f) ^ (ss.Y < 0f)) != (ss.X < 0f))
+        {
+            ss.Z = -ss.Z;
+        }
+        var resolvedSize = new Vec3(safeSize.X * ss.X, safeSize.Z * ss.Z, safeSize.Y * ss.Y);
+
+        decalToWorldLH =
+            Mat4.CreateScale(resolvedSize)
+            * Mat4.CreateTranslation(resolvedOffset)
+            * Mat4.CreateFromQuaternion(resolvedRotationLH)
+            * Mat4.CreateTranslation(safePos);
+
+        var pMinCorner = Vec3.Transform(new Vec3(-0.5f, -0.5f, -0.5f), decalToWorldLH);
+        var pMaxCorner = Vec3.Transform(new Vec3(0.5f, 0.5f, 0.5f), decalToWorldLH);
+        boundingCenterLH = 0.5f * (pMinCorner + pMaxCorner);
+        boundingRadius = 0.5f * Vec3.Distance(pMaxCorner, pMinCorner);
+
+        var halfExtents = new Vec3(
+            0.5f * (MathF.Abs(decalToWorldLH.M11) + MathF.Abs(decalToWorldLH.M21) + MathF.Abs(decalToWorldLH.M31)),
+            0.5f * (MathF.Abs(decalToWorldLH.M12) + MathF.Abs(decalToWorldLH.M22) + MathF.Abs(decalToWorldLH.M32)),
+            0.5f * (MathF.Abs(decalToWorldLH.M13) + MathF.Abs(decalToWorldLH.M23) + MathF.Abs(decalToWorldLH.M33)));
+        worldBoundsMinLH = boundingCenterLH - halfExtents;
+        worldBoundsMaxLH = boundingCenterLH + halfExtents;
+    }
+
+    internal static bool ComputeDecalProjectorDrawParams(
+        in Scene3DHdrpDecalProjectorInfo projector,
+        Vec3 eyeUnity,
+        float globalDrawDistance,
+        float materialDecalBlend,
+        out Mat4 normalToWorld,
+        out float effectiveFade)
+    {
+        const float AngleFadeScaleFactor = 2f / 9f; // 0.22222222f
+
+        normalToWorld = default;
+        effectiveFade = 0f;
+        if (projector is null)
+        {
+            return false;
+        }
+
+        float drawDist = float.IsFinite(projector.DrawDistance) ? MathF.Max(0f, projector.DrawDistance) : 0f;
+        float globalDist = float.IsFinite(globalDrawDistance) && globalDrawDistance > 0f ? globalDrawDistance : 1000f;
+        float radius = float.IsFinite(projector.BoundingRadius) ? MathF.Max(0f, projector.BoundingRadius) : 0f;
+        float maxDist = MathF.Min(drawDist, globalDist) + radius;
+
+        float dist = Vec3.Distance(eyeUnity, projector.BoundingCenterLH);
+        if (!float.IsFinite(dist) || dist >= maxDist)
+        {
+            return false;
+        }
+
+        float fadeScale = float.IsFinite(projector.FadeScale) ? Math.Clamp(projector.FadeScale, 0f, 1f) : 0.9f;
+        float denom = maxDist * (1f - fadeScale);
+        float fadeDist = fadeScale >= 1f || denom <= 1e-6f
+            ? 1f
+            : Math.Clamp((maxDist - dist) / denom, 0f, 1f);
+
+        float projectorFade = float.IsFinite(projector.FadeFactor) ? Math.Clamp(projector.FadeFactor, 0f, 1f) : 1f;
+        float matBlend = float.IsFinite(materialDecalBlend) ? Math.Clamp(materialDecalBlend, 0f, 1f) : 1f;
+        effectiveFade = fadeDist * projectorFade * matBlend;
+        if (!float.IsFinite(effectiveFade) || effectiveFade <= 0f)
+        {
+            effectiveFade = 0f;
+            return false;
+        }
+
+        float startDeg = float.IsFinite(projector.StartAngleFade) ? Math.Clamp(projector.StartAngleFade, 0f, 180f) : 180f;
+        float endDeg = float.IsFinite(projector.EndAngleFade) ? Math.Clamp(projector.EndAngleFade, 0f, 180f) : 180f;
+        float angleFadeX = 0f;
+        float angleFadeY = 0f;
+        if (startDeg < 180f)
+        {
+            float s = startDeg / 180f;
+            float e = endDeg / 180f;
+            float range = MathF.Max(0.0001f, e - s);
+            angleFadeX = AngleFadeScaleFactor / range;
+            angleFadeY = (e - 0.5f) / range;
+        }
+
+        var q = projector.ResolvedRotationLH;
+        var rot = Mat4.CreateFromQuaternion(q.LengthSquared() > 1e-8f ? Quat.Normalize(q) : Quat.Identity);
+        var uvScale = new Vec2(
+            float.IsFinite(projector.UVScale.X) ? projector.UVScale.X : 1f,
+            float.IsFinite(projector.UVScale.Y) ? projector.UVScale.Y : 1f);
+        var uvBias = new Vec2(
+            float.IsFinite(projector.UVBias.X) ? projector.UVBias.X : 0f,
+            float.IsFinite(projector.UVBias.Y) ? projector.UVBias.Y : 0f);
+
+        // HDRP packs _NormalToWorld with Y/Z swapped:
+        // Row1 = (boxX, uvScale.x), Row2 = (boxZ, uvScale.y), Row3 = (boxY, uvBias.x), Row4 = (fade, angleFade.x, angleFade.y, uvBias.y).
+        normalToWorld = new Mat4(
+            rot.M11, rot.M12, rot.M13, uvScale.X,
+            rot.M31, rot.M32, rot.M33, uvScale.Y,
+            rot.M21, rot.M22, rot.M23, uvBias.X,
+            effectiveFade, angleFadeX, angleFadeY, uvBias.Y);
+        return true;
+    }
+
+    private static Vec3 SanitizeVec3(Vec3 value, Vec3 fallback) => new(
+        float.IsFinite(value.X) ? value.X : fallback.X,
+        float.IsFinite(value.Y) ? value.Y : fallback.Y,
+        float.IsFinite(value.Z) ? value.Z : fallback.Z);
+
     private static bool IsHigherPriorityProbe(in HdrpWeightedReflectionProbe a, in HdrpWeightedReflectionProbe b)
     {
         if (a.Probe.Importance != b.Probe.Importance)
@@ -594,6 +751,25 @@ internal static class HdrpVolumeSettings
             LerpOptional(ref acc.HueShift, colorAdj.HueShift, w);
             LerpOptional(ref acc.Saturation, colorAdj.Saturation, w);
         }
+
+        if (volume.ShadowSettings is { } sh)
+        {
+            if (sh.InterCascadeBorders.HasValue) acc.ShadowInterCascadeBorders = sh.InterCascadeBorders.Value;
+            LerpOptional(ref acc.ShadowMaxDistance, sh.MaxShadowDistance, w);
+            LerpOptional(ref acc.ShadowDirectionalTransmissionMultiplier, sh.DirectionalTransmissionMultiplier, w);
+            if (sh.CascadeShadowSplitCount.HasValue)
+            {
+                int targetCount = Math.Clamp(sh.CascadeShadowSplitCount.Value, 1, 4);
+                acc.ShadowCascadeSplitCount = Math.Clamp((int)MathF.Round(float.Lerp(acc.ShadowCascadeSplitCount, targetCount, w)), 1, 4);
+            }
+            LerpOptional(ref acc.ShadowCascadeSplit0, sh.CascadeShadowSplit0, w);
+            LerpOptional(ref acc.ShadowCascadeSplit1, sh.CascadeShadowSplit1, w);
+            LerpOptional(ref acc.ShadowCascadeSplit2, sh.CascadeShadowSplit2, w);
+            LerpOptional(ref acc.ShadowCascadeBorder0, sh.CascadeShadowBorder0, w);
+            LerpOptional(ref acc.ShadowCascadeBorder1, sh.CascadeShadowBorder1, w);
+            LerpOptional(ref acc.ShadowCascadeBorder2, sh.CascadeShadowBorder2, w);
+            LerpOptional(ref acc.ShadowCascadeBorder3, sh.CascadeShadowBorder3, w);
+        }
     }
 
     private static void ApplySkyBase(in Scene3DHdrpSkyBaseOverride ov, float w, ref SkyBaseAccumulator target)
@@ -703,6 +879,18 @@ internal static class HdrpVolumeSettings
         public float HueShift;
         public float Saturation;
 
+        public bool ShadowInterCascadeBorders;
+        public float ShadowMaxDistance;
+        public float ShadowDirectionalTransmissionMultiplier;
+        public int ShadowCascadeSplitCount;
+        public float ShadowCascadeSplit0;
+        public float ShadowCascadeSplit1;
+        public float ShadowCascadeSplit2;
+        public float ShadowCascadeBorder0;
+        public float ShadowCascadeBorder1;
+        public float ShadowCascadeBorder2;
+        public float ShadowCascadeBorder3;
+
         public static VolumeAccumulator CreateDefaults() => new()
         {
             SkyType = Scene3DHdrpSkyType.None,
@@ -753,7 +941,19 @@ internal static class HdrpVolumeSettings
             Contrast = 0f,
             ColorFilter = Vec3.One,
             HueShift = 0f,
-            Saturation = 0f
+            Saturation = 0f,
+
+            ShadowInterCascadeBorders = true,
+            ShadowMaxDistance = 500f,
+            ShadowDirectionalTransmissionMultiplier = 1f,
+            ShadowCascadeSplitCount = 4,
+            ShadowCascadeSplit0 = 0.05f,
+            ShadowCascadeSplit1 = 0.15f,
+            ShadowCascadeSplit2 = 0.3f,
+            ShadowCascadeBorder0 = 0.2f,
+            ShadowCascadeBorder1 = 0.2f,
+            ShadowCascadeBorder2 = 0.2f,
+            ShadowCascadeBorder3 = 0.2f
         };
 
         public readonly EvaluatedHdrpVolumeState Build(float lensAttenuation)
@@ -820,7 +1020,19 @@ internal static class HdrpVolumeSettings
                     Contrast,
                     ColorFilter,
                     HueShift,
-                    Saturation));
+                    Saturation),
+                new EvaluatedHdrpShadowSettings(
+                    ShadowInterCascadeBorders,
+                    MathF.Max(0f, ShadowMaxDistance),
+                    Math.Clamp(ShadowDirectionalTransmissionMultiplier, 0f, 1f),
+                    Math.Clamp(ShadowCascadeSplitCount, 1, 4),
+                    Math.Clamp(ShadowCascadeSplit0, 0f, 1f),
+                    Math.Clamp(ShadowCascadeSplit1, 0f, 1f),
+                    Math.Clamp(ShadowCascadeSplit2, 0f, 1f),
+                    Math.Clamp(ShadowCascadeBorder0, 0f, 1f),
+                    Math.Clamp(ShadowCascadeBorder1, 0f, 1f),
+                    Math.Clamp(ShadowCascadeBorder2, 0f, 1f),
+                    Math.Clamp(ShadowCascadeBorder3, 0f, 1f)));
         }
     }
 }

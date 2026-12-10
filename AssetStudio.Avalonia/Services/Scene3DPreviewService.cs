@@ -1366,7 +1366,8 @@ public static class Scene3DSceneBuilder
         Func<string, string?>? resolveDiskPath = null,
         TypeTreeStore? projectTypeTrees = null,
         CancellationToken cancellationToken = default,
-        List<Scene3DReflectionProbeInfo>? reflectionProbes = null)
+        List<Scene3DReflectionProbeInfo>? reflectionProbes = null,
+        Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null)
     {
         environment = null;
         lightmaps = new List<Scene3DLightmapEntry>();
@@ -1411,8 +1412,9 @@ public static class Scene3DSceneBuilder
         }
 
         var cameraData = SceneCameraReader.Read(sceneFiles, resolveDiskPath, projectTypeTrees, sceneLights, cancellationToken,
-            reflectionProbes, resolveRef);
+            reflectionProbes, resolveRef, resolveMaterialMeta);
         if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
+            && cameraData.HdrpDecalProjectors is not { Length: > 0 }
             && cameraData.ShaderError == null && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
         {
             return;
@@ -1459,6 +1461,7 @@ public static class Scene3DSceneBuilder
             ShaderVectors = cameraData.ShaderVectors,
             HdrpSettings = cameraData.HdrpSettings,
             HdrpVolumes = cameraData.HdrpVolumes,
+            HdrpDecalProjectors = cameraData.HdrpDecalProjectors ?? Array.Empty<Scene3DHdrpDecalProjectorInfo>(),
             HeightFog = cameraData.HeightFog,
             HasRenderSettings = rs != null,
             SkyboxMaterial = rs != null ? ResolveOptional(rs.assetsFile, rs.m_SkyboxMaterial) : Scene3DAssetRef.Empty,

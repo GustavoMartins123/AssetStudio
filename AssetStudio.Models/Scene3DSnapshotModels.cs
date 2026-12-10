@@ -195,8 +195,41 @@ public sealed record Scene3DCameraVolumeStack(bool HdrGrading, Scene3DCameraGrad
     }
 }
 
-public readonly record struct Scene3DHdrpFrameSettings(bool LightLayers, bool Decals, int DecalBufferCount,
-    bool DecalSurfaceGradient = false, bool HighPrecisionDecalNormal = false);
+public readonly record struct Scene3DHdrpFrameSettings(
+    bool LightLayers,
+    bool Decals,
+    int DecalBufferCount,
+    bool DecalSurfaceGradient = false,
+    bool HighPrecisionDecalNormal = false,
+    bool DecalLayers = false,
+    float DecalDrawDistance = 1000f,
+    int DirectionalShadowResolution0 = 256,
+    int DirectionalShadowResolution1 = 512,
+    int DirectionalShadowResolution2 = 1024,
+    int DirectionalShadowResolution3 = 2048,
+    int PunctualShadowResolution0 = 256,
+    int PunctualShadowResolution1 = 512,
+    int PunctualShadowResolution2 = 1024,
+    int PunctualShadowResolution3 = 2048)
+{
+    public int ResolveDirectionalShadowResolution(int level) => level switch
+    {
+        0 => DirectionalShadowResolution0 > 0 ? DirectionalShadowResolution0 : 256,
+        1 => DirectionalShadowResolution1 > 0 ? DirectionalShadowResolution1 : 512,
+        2 => DirectionalShadowResolution2 > 0 ? DirectionalShadowResolution2 : 1024,
+        3 => DirectionalShadowResolution3 > 0 ? DirectionalShadowResolution3 : 2048,
+        _ => DirectionalShadowResolution2 > 0 ? DirectionalShadowResolution2 : 1024
+    };
+
+    public int ResolvePunctualShadowResolution(int level) => level switch
+    {
+        0 => PunctualShadowResolution0 > 0 ? PunctualShadowResolution0 : 256,
+        1 => PunctualShadowResolution1 > 0 ? PunctualShadowResolution1 : 512,
+        2 => PunctualShadowResolution2 > 0 ? PunctualShadowResolution2 : 1024,
+        3 => PunctualShadowResolution3 > 0 ? PunctualShadowResolution3 : 2048,
+        _ => PunctualShadowResolution1 > 0 ? PunctualShadowResolution1 : 512
+    };
+}
 
 public enum Scene3DHdrpSkyType
 {
@@ -393,6 +426,33 @@ public sealed record Scene3DHdrpColorAdjustmentsOverride(
         || Saturation.HasValue;
 }
 
+public sealed record Scene3DHdrpShadowSettingsOverride(
+    bool? InterCascadeBorders = null,
+    float? MaxShadowDistance = null,
+    float? DirectionalTransmissionMultiplier = null,
+    int? CascadeShadowSplitCount = null,
+    float? CascadeShadowSplit0 = null,
+    float? CascadeShadowSplit1 = null,
+    float? CascadeShadowSplit2 = null,
+    float? CascadeShadowBorder0 = null,
+    float? CascadeShadowBorder1 = null,
+    float? CascadeShadowBorder2 = null,
+    float? CascadeShadowBorder3 = null)
+{
+    public bool HasAnyOverride =>
+        InterCascadeBorders.HasValue
+        || MaxShadowDistance.HasValue
+        || DirectionalTransmissionMultiplier.HasValue
+        || CascadeShadowSplitCount.HasValue
+        || CascadeShadowSplit0.HasValue
+        || CascadeShadowSplit1.HasValue
+        || CascadeShadowSplit2.HasValue
+        || CascadeShadowBorder0.HasValue
+        || CascadeShadowBorder1.HasValue
+        || CascadeShadowBorder2.HasValue
+        || CascadeShadowBorder3.HasValue;
+}
+
 public sealed record Scene3DHdrpVolume(
     bool IsGlobal,
     float Priority,
@@ -407,7 +467,8 @@ public sealed record Scene3DHdrpVolume(
     Scene3DHdrpIndirectLightingOverride? IndirectLighting = null,
     Scene3DHdrpExposureOverride? Exposure = null,
     Scene3DHdrpTonemappingOverride? Tonemapping = null,
-    Scene3DHdrpColorAdjustmentsOverride? ColorAdjustments = null)
+    Scene3DHdrpColorAdjustmentsOverride? ColorAdjustments = null,
+    Scene3DHdrpShadowSettingsOverride? ShadowSettings = null)
 {
     public bool HasAnyOverride =>
         VisualEnvironment is { HasAnyOverride: true }
@@ -417,7 +478,8 @@ public sealed record Scene3DHdrpVolume(
         || IndirectLighting is { HasAnyOverride: true }
         || Exposure is { HasAnyOverride: true }
         || Tonemapping is { HasAnyOverride: true }
-        || ColorAdjustments is { HasAnyOverride: true };
+        || ColorAdjustments is { HasAnyOverride: true }
+        || ShadowSettings is { HasAnyOverride: true };
 }
 
 public sealed record Scene3DHdrpVolumeStack(
@@ -426,8 +488,53 @@ public sealed record Scene3DHdrpVolumeStack(
     int LensAttenuationMode = 0,
     uint DefaultVolumeLayerMask = 1u);
 
-public readonly record struct Scene3DHdrpLight(float Radius, float FadeDistance, bool ApplyRangeAttenuation,
-    bool AffectDiffuse, bool AffectSpecular, int SpotShape);
+public readonly record struct Scene3DHdrpLight(
+    float Radius,
+    float FadeDistance,
+    bool ApplyRangeAttenuation,
+    bool AffectDiffuse,
+    bool AffectSpecular,
+    int SpotShape,
+    bool CastsShadows = false,
+    float ShadowDimmer = 1f,
+    System.Numerics.Vector3 ShadowTintLinear = default,
+    bool PenumbraTint = false,
+    float NormalBias = 0.75f,
+    float SlopeBias = 0.5f,
+    float ShadowNearPlane = 0.1f,
+    float ShadowFadeDistance = 10000f,
+    int ShadowResolution = 512,
+    int ShadowMaskChannel = -1,
+    bool UseCustomSpotShadowCone = false,
+    float CustomSpotShadowCone = 30f);
+
+public sealed record Scene3DHdrpDecalProjectorInfo(
+    string Name,
+    long GameObjectPathId,
+    int Layer,
+    string MaterialName,
+    string MaterialSourceFileName,
+    string? MaterialOriginalPath,
+    long MaterialPathId,
+    Matrix4x4 DecalToWorldLH,
+    System.Numerics.Quaternion ResolvedRotationLH,
+    System.Numerics.Vector3 WorldBoundsMinLH,
+    System.Numerics.Vector3 WorldBoundsMaxLH,
+    System.Numerics.Vector3 BoundingCenterLH,
+    float BoundingRadius,
+    float DrawDistance,
+    float FadeScale,
+    float StartAngleFade,
+    float EndAngleFade,
+    System.Numerics.Vector2 UVScale,
+    System.Numerics.Vector2 UVBias,
+    float FadeFactor,
+    uint DecalLayerMask,
+    bool AffectsTransparency,
+    int ScaleMode,
+    System.Numerics.Vector3 Size,
+    System.Numerics.Vector3 Offset,
+    string SourceFileName = "");
 
 public sealed record Scene3DHeightFogVolume(Scene3DVolumeCollider Collider, float FadeDistance,
     IReadOnlyDictionary<string, System.Numerics.Vector4> Values);
@@ -466,6 +573,7 @@ public sealed class Scene3DEnvironmentInfo
     public IReadOnlyDictionary<string, System.Numerics.Vector4> ShaderVectors { get; init; } = new Dictionary<string, System.Numerics.Vector4>();
     public Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
     public Scene3DHdrpVolumeStack? HdrpVolumes { get; init; }
+    public IReadOnlyList<Scene3DHdrpDecalProjectorInfo> HdrpDecalProjectors { get; init; } = Array.Empty<Scene3DHdrpDecalProjectorInfo>();
     public Scene3DHeightFog? HeightFog { get; init; }
 
     public int[] SelectGroups(NumericsVector3? cameraPositionUnity) =>

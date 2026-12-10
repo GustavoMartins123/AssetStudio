@@ -383,6 +383,663 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
     }
 
     // -------------------------------------------------------------------------
+    // 1b. HDRP Real-Time Shadows (Directional CSM + Punctual Spot/Point Atlas) & DecalProjector
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void HdrpShadows_DirectionalCsm_CastsShadowsWithTintAndDimmerOnDeferredAndForwardOnly()
+    {
+        if (!IsD3D11Available())
+        {
+            return;
+        }
+
+        const int size = 128;
+        var shadowVolume = new Scene3DHdrpVolume(
+            IsGlobal: true,
+            Priority: 1f,
+            Weight: 1f,
+            BlendDistance: 0f,
+            Layer: 0,
+            ShadowSettings: new Scene3DHdrpShadowSettingsOverride(
+                InterCascadeBorders: true,
+                MaxShadowDistance: 40f,
+                CascadeShadowSplitCount: 2,
+                CascadeShadowSplit0: 0.35f,
+                CascadeShadowBorder0: 0.1f,
+                CascadeShadowBorder1: 0.1f));
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: false, Decals: false, DecalBufferCount: 0),
+            HdrpVolumes = new Scene3DHdrpVolumeStack(null, [shadowVolume])
+        };
+        var prepareOptions = Scene3DShaderPrepareOptions.ForEnvironment(null, env);
+
+        var vs = HdrpDxbc.BuildWorldTransformVsStage();
+        var scPass = new SyntheticPassDef("ShadowCaster", "ShadowCaster",
+            [([], vs)],
+            [([], new ShaderPreviewStage(HdrpDxbc.BuildDepthOnlyPs(), [], []))])
+        {
+            State = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true, ZClip = false }
+        };
+
+        var gbufferPass = new SyntheticPassDef("GBuffer", "GBuffer",
+            [([], vs)],
+            [([], new ShaderPreviewStage(HdrpDxbc.BuildConstantGBufferPs(new NumericsVector4(0.95f, 0.95f, 0.95f, 1f)), [], []))])
+        {
+            State = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true }
+        };
+        var deferredMat = ShaderPreviewService.PrepareFromReader(
+            new SyntheticShaderPreviewReader("Synthetic/HdrpDeferredShadowReceiver",
+                [new ShaderPreviewSubShader(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "HDRenderPipeline" }, "", [gbufferPass, scPass])]),
+            sceneOptions: prepareOptions);
+        Assert.NotNull(deferredMat.ShadowCasterDraw);
+
+        var fwdShadowPass = new SyntheticPassDef("ForwardOnly", "ForwardOnly",
+            [([], vs)],
+            [([], BuildSyntheticForwardDirectionalShadowPsStage())])
+        {
+            State = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true }
+        };
+        var forwardMat = ShaderPreviewService.PrepareFromReader(
+            new SyntheticShaderPreviewReader("Synthetic/HdrpForwardShadowReceiver",
+                [new ShaderPreviewSubShader(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "HDRenderPipeline" }, "", [fwdShadowPass, scPass])]),
+            sceneOptions: prepareOptions);
+        Assert.NotNull(forwardMat.ShadowCasterDraw);
+
+        using var countingDevice = new CountingPreviewDevice(new D3D11PreviewDevice());
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(countingDevice);
+        renderer.AddMaterial(1, deferredMat);
+        renderer.AddMaterial(2, forwardMat);
+        AddUnitQuadMesh(renderer, meshKey: 1);
+
+        // Camera at (0, 0, +6) looking along -Z toward origin.
+        var camera = new FreeFlyCameraState
+        {
+            Position = new NumericsVector3(0f, 0f, 6f),
+            PitchRadians = 0f,
+            YawRadians = MathF.PI,
+            NearPlane = 0.2f,
+            FarPlane = 60f
+        };
+        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            camera.ComputeViewMatrix(),
+            camera.ComputeProjectionMatrix(1f),
+            camera.Position);
+
+        // Sun shines along -Z onto the z=0 receiver quads; blue shadow tint proves tint + dimmer work on both deferred and forward.
+        var sun = new Scene3DLightInfo(
+            "Sun",
+            LightType.Directional,
+            new NumericsVector3(0f, 0f, -1f),
+            NumericsVector3.One,
+            Intensity: 3.5f,
+            Range: 0f,
+            IsEnabled: true,
+            ShadowType: 1)
+        {
+            Hdrp = new Scene3DHdrpLight(
+                Radius: 0f,
+                FadeDistance: 1000f,
+                ApplyRangeAttenuation: false,
+                AffectDiffuse: true,
+                AffectSpecular: true,
+                SpotShape: 0,
+                CastsShadows: true,
+                ShadowDimmer: 0.9f,
+                ShadowTintLinear: new NumericsVector3(0.05f, 0.15f, 0.85f),
+                PenumbraTint: false,
+                NormalBias: 0.4f,
+                SlopeBias: 0.5f,
+                ShadowNearPlane: 0.1f,
+                ShadowFadeDistance: 10000f,
+                ShadowResolution: 512)
+        };
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, camera.Position);
+
+        // Left half: Deferred GBuffer receiver; Right half: ForwardOnly receiver.
+        // Two ShadowsOnly casters at z=+2.0 cast crisp shadows onto the upper-center of each receiver without covering the camera view.
+        Scene3DShaderDraw[] draws =
+        [
+            new(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(1.8f, 2.2f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.8f, 0f, 0f), ViewDepth: 6f, CastShadows: 0),
+            new(1, MaterialKey: 2, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(1.8f, 2.2f, 1f) * NumericsMatrix4x4.CreateTranslation( 1.8f, 0f, 0f), ViewDepth: 6f, CastShadows: 0),
+            new(2, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.6f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.4f, 0.6f, 2.0f), ViewDepth: 4f, CastShadows: Renderer.ShadowCastingModeShadowsOnly),
+            new(3, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.6f, 0.6f, 1f) * NumericsMatrix4x4.CreateTranslation( 1.4f, 0.6f, 2.0f), ViewDepth: 4f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
+        ];
+
+        countingDevice.ResetCounts();
+        var withShadows = renderer.Render(draws, view, projection, eye, size, size, 0f,
+            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false },
+            lighting, camera.NearPlane, camera.FarPlane);
+        int shadowPassDepthDraws = countingDevice.DepthOnlyDrawCount;
+
+        countingDevice.ResetCounts();
+        var withoutShadows = renderer.Render(draws, view, projection, eye, size, size, 0f,
+            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false },
+            lighting, camera.NearPlane, camera.FarPlane);
+        int disabledDepthDraws = countingDevice.DepthOnlyDrawCount;
+
+        Assert.True(shadowPassDepthDraws > 0, "Expected HDRP directional CSM shadow pass to execute depth draws.");
+        Assert.Equal(0, disabledDepthDraws);
+
+        var (defShadX, defShadY) = ProjectWorldToPixel(new NumericsVector3(-1.4f, 0.6f, 0f), view, projection, size, size);
+        var (defLitX, defLitY) = ProjectWorldToPixel(new NumericsVector3(-1.4f, -1.0f, 0f), view, projection, size, size);
+        var (fwdShadX, fwdShadY) = ProjectWorldToPixel(new NumericsVector3(1.4f, 0.6f, 0f), view, projection, size, size);
+        var (fwdLitX, fwdLitY) = ProjectWorldToPixel(new NumericsVector3(1.4f, -1.0f, 0f), view, projection, size, size);
+
+        var defShad = ReadPixel(withShadows.RgbaPixels, size, defShadX, defShadY);
+        var defLit = ReadPixel(withShadows.RgbaPixels, size, defLitX, defLitY);
+        var defOff = ReadPixel(withoutShadows.RgbaPixels, size, defShadX, defShadY);
+
+        var fwdShad = ReadPixel(withShadows.RgbaPixels, size, fwdShadX, fwdShadY);
+        var fwdLit = ReadPixel(withShadows.RgbaPixels, size, fwdLitX, fwdLitY);
+        var fwdOff = ReadPixel(withoutShadows.RgbaPixels, size, fwdShadX, fwdShadY);
+
+        _output.WriteLine($"HDRP Dir CSM: defShad={defShad} defLit={defLit} defOff={defOff}; fwdShad={fwdShad} fwdLit={fwdLit} fwdOff={fwdOff}");
+
+        Assert.True(defLit.R > defShad.R + 60, $"Deferred shadowed pixel should be darkened vs lit: shad={defShad}, lit={defLit}");
+        Assert.True(defShad.B > defShad.R + 40, $"Deferred shadowed pixel should reflect blue ShadowTintLinear: {defShad}");
+        Assert.True(defOff.R > defShad.R + 60, $"Disabling shadows should restore full deferred radiance: off={defOff}, shad={defShad}");
+
+        Assert.True(fwdLit.R > fwdShad.R + 60, $"ForwardOnly shadowed pixel should be darkened vs lit: shad={fwdShad}, lit={fwdLit}");
+        Assert.True(fwdShad.B > fwdShad.R + 40, $"ForwardOnly shadowed pixel should reflect blue ShadowTintLinear: {fwdShad}");
+        Assert.True(fwdOff.R > fwdShad.R + 60, $"Disabling shadows should restore full ForwardOnly radiance: off={fwdOff}, shad={fwdShad}");
+    }
+
+    [Fact]
+    public void HdrpShadows_PunctualSpotAndPoint_CastShadowsViaPunctualShadowAtlas()
+    {
+        if (!IsD3D11Available())
+        {
+            return;
+        }
+
+        const int size = 128;
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(LightLayers: false, Decals: false, DecalBufferCount: 0)
+        };
+        var prepareOptions = Scene3DShaderPrepareOptions.ForEnvironment(null, env);
+
+        var vs = HdrpDxbc.BuildWorldTransformVsStage();
+        var scPass = new SyntheticPassDef("ShadowCaster", "ShadowCaster",
+            [([], vs)],
+            [([], new ShaderPreviewStage(HdrpDxbc.BuildDepthOnlyPs(), [], []))])
+        {
+            State = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true, ZClip = false }
+        };
+        var gbufferPass = new SyntheticPassDef("GBuffer", "GBuffer",
+            [([], vs)],
+            [([], new ShaderPreviewStage(HdrpDxbc.BuildConstantGBufferPs(new NumericsVector4(0.95f, 0.95f, 0.95f, 1f)), [], []))])
+        {
+            State = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true }
+        };
+        var deferredMat = ShaderPreviewService.PrepareFromReader(
+            new SyntheticShaderPreviewReader("Synthetic/HdrpPunctualShadowReceiver",
+                [new ShaderPreviewSubShader(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "HDRenderPipeline" }, "", [gbufferPass, scPass])]),
+            sceneOptions: prepareOptions);
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMaterial(1, deferredMat);
+        AddUnitQuadMesh(renderer, meshKey: 1);
+
+        var camera = new FreeFlyCameraState
+        {
+            Position = new NumericsVector3(0f, 0f, 5.5f),
+            PitchRadians = 0f,
+            YawRadians = MathF.PI,
+            NearPlane = 0.2f,
+            FarPlane = 60f
+        };
+        var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            camera.ComputeViewMatrix(),
+            camera.ComputeProjectionMatrix(1f),
+            camera.Position);
+
+        Scene3DShaderDraw[] draws =
+        [
+            new(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(3.5f, 3.5f, 1f), ViewDepth: 5.5f, CastShadows: 0),
+            new(1, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(0.45f, 0.45f, 1f) * NumericsMatrix4x4.CreateTranslation(0f, 0f, 1.8f), ViewDepth: 3.7f, CastShadows: Renderer.ShadowCastingModeShadowsOnly)
+        ];
+
+        // Part A: Spot Light shadow via _ShadowmapAtlas (1 tile)
+        var spotLight = new Scene3DLightInfo(
+            "SpotCaster",
+            LightType.Spot,
+            DirectionOrPositionRH: new NumericsVector3(0f, 0f, 3.8f),
+            ColorRgb: NumericsVector3.One,
+            Intensity: 45f,
+            Range: 20f,
+            IsEnabled: true,
+            DirectionRH: new NumericsVector3(0f, 0f, -1f),
+            SpotAngle: 95f,
+            InnerSpotAngle: 70f,
+            ShadowType: 1)
+        {
+            Hdrp = new Scene3DHdrpLight(
+                Radius: 0f,
+                FadeDistance: 100f,
+                ApplyRangeAttenuation: true,
+                AffectDiffuse: true,
+                AffectSpecular: true,
+                SpotShape: 0,
+                CastsShadows: true,
+                ShadowDimmer: 1f,
+                NormalBias: 0.4f,
+                SlopeBias: 0.5f,
+                ShadowNearPlane: 0.1f,
+                ShadowFadeDistance: 100f,
+                ShadowResolution: 512)
+        };
+        var spotLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            Scene3DSceneBuilder.FinalizeSceneLights([spotLight], env), true, env, camera.Position);
+
+        var spotOn = renderer.Render(draws, view, projection, eye, size, size, 0f,
+            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false },
+            spotLighting, camera.NearPlane, camera.FarPlane);
+        var spotOff = renderer.Render(draws, view, projection, eye, size, size, 0f,
+            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false },
+            spotLighting, camera.NearPlane, camera.FarPlane);
+
+        var (centerX, centerY) = ProjectWorldToPixel(new NumericsVector3(0f, 0f, 0f), view, projection, size, size);
+        var (sideX, sideY) = ProjectWorldToPixel(new NumericsVector3(1.4f, 0f, 0f), view, projection, size, size);
+        var spotShad = ReadPixel(spotOn.RgbaPixels, size, centerX, centerY);
+        var spotLit = ReadPixel(spotOn.RgbaPixels, size, sideX, sideY);
+        var spotUnshad = ReadPixel(spotOff.RgbaPixels, size, centerX, centerY);
+        _output.WriteLine($"HDRP Spot Shadow: shad={spotShad} lit={spotLit} off={spotUnshad}");
+
+        Assert.True(spotLit.R > spotShad.R + 60, $"Spot light shadow center must be darkened vs lit side: shad={spotShad}, lit={spotLit}");
+        Assert.True(spotUnshad.R > spotShad.R + 60, $"Disabling shadows must restore spot light center brightness: off={spotUnshad}, shad={spotShad}");
+
+        // Part B: Point Light 6-face cubemap shadow via _ShadowmapAtlas (6 contiguous tiles)
+        var pointLight = new Scene3DLightInfo(
+            "PointCaster",
+            LightType.Point,
+            DirectionOrPositionRH: new NumericsVector3(0f, 0f, 3.2f),
+            ColorRgb: NumericsVector3.One,
+            Intensity: 40f,
+            Range: 20f,
+            IsEnabled: true,
+            ShadowType: 1)
+        {
+            Hdrp = new Scene3DHdrpLight(
+                Radius: 0f,
+                FadeDistance: 100f,
+                ApplyRangeAttenuation: true,
+                AffectDiffuse: true,
+                AffectSpecular: true,
+                SpotShape: 0,
+                CastsShadows: true,
+                ShadowDimmer: 1f,
+                NormalBias: 0.4f,
+                SlopeBias: 0.5f,
+                ShadowNearPlane: 0.1f,
+                ShadowFadeDistance: 100f,
+                ShadowResolution: 512)
+        };
+        var pointLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
+            Scene3DSceneBuilder.FinalizeSceneLights([pointLight], env), true, env, camera.Position);
+
+        var pointOn = renderer.Render(draws, view, projection, eye, size, size, 0f,
+            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = true, EnableSkybox = false },
+            pointLighting, camera.NearPlane, camera.FarPlane);
+        var pointOff = renderer.Render(draws, view, projection, eye, size, size, 0f,
+            CancellationToken.None, Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false },
+            pointLighting, camera.NearPlane, camera.FarPlane);
+
+        var pointShad = ReadPixel(pointOn.RgbaPixels, size, centerX, centerY);
+        var pointLit = ReadPixel(pointOn.RgbaPixels, size, sideX, sideY);
+        var pointUnshad = ReadPixel(pointOff.RgbaPixels, size, centerX, centerY);
+        _output.WriteLine($"HDRP Point Shadow: shad={pointShad} lit={pointLit} off={pointUnshad}");
+
+        Assert.True(pointLit.R > pointShad.R + 60, $"Point light cubemap shadow center must be darkened vs lit side: shad={pointShad}, lit={pointLit}");
+        Assert.True(pointUnshad.R > pointShad.R + 60, $"Disabling shadows must restore point light center brightness: off={pointUnshad}, shad={pointShad}");
+    }
+
+    [Fact]
+    public void HdrpDecalProjector_DBufferPrepassLayerMaskInsideBoxDrawDistanceAndForwardEmissive()
+    {
+        if (!IsD3D11Available())
+        {
+            return;
+        }
+
+        const int size = 128;
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = PlayerRenderPipelineSettings.HighDefinition,
+            HdrpSettings = new Scene3DHdrpFrameSettings(
+                LightLayers: false,
+                Decals: true,
+                DecalBufferCount: 4,
+                DecalLayers: true,
+                DecalDrawDistance: 100f)
+        };
+        var prepareOptions = Scene3DShaderPrepareOptions.ForEnvironment(null, env);
+
+        // Deferred GBuffer receiver with WRITE_DECAL_BUFFER DepthOnly pass writing (unity_RenderingLayer >> 8) & 0xFF into _DecalPrepassTexture.
+        var receiverScene = PrepareHdrpDecalProjectorReceiver(
+            new NumericsVector4(0.10f, 0.85f, 0.15f, 1f),
+            prepareOptions);
+        Assert.NotNull(receiverScene.HdrpDecalBufferDepthDraw);
+
+        // DecalProjector without emissive + DecalProjector with DecalProjectorForwardEmissive.
+        var projectorScene = PrepareSyntheticHdrpDecalProjector(includeEmissive: false, prepareOptions);
+        var emissiveProjectorScene = PrepareSyntheticHdrpDecalProjector(includeEmissive: true, prepareOptions);
+        Assert.NotNull(emissiveProjectorScene.HdrpDecalEmissiveDraw);
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        renderer.AddMaterial(1, receiverScene);
+        renderer.AddMaterial(10, projectorScene);
+        renderer.AddMaterial(11, emissiveProjectorScene);
+        AddUnitQuadMesh(renderer, meshKey: 1);
+
+        var sun = new Scene3DLightInfo("Sun", LightType.Directional, new NumericsVector3(0f, 0f, -1f), NumericsVector3.One, 3.0f, 0f, true);
+        var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
+
+        // Left wall: decal layer 0x1 (bits 8..15 = 0x01 -> RenderingLayerMask 0x0101).
+        // Right wall: decal layer 0x2 (bits 8..15 = 0x02 -> RenderingLayerMask 0x0201).
+        Scene3DShaderDraw[] wallDraws =
+        [
+            new(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(1.8f, 2.2f, 1f) * NumericsMatrix4x4.CreateTranslation(-1.8f, 0f, 0f), ViewDepth: 5f, RenderingLayerMask: 0x0101u),
+            new(1, MaterialKey: 1, MeshKey: 1, WorldUnity: NumericsMatrix4x4.CreateScale(1.8f, 2.2f, 1f) * NumericsMatrix4x4.CreateTranslation( 1.8f, 0f, 0f), ViewDepth: 5f, RenderingLayerMask: 0x0201u)
+        ];
+
+        // Build DecalProjector centered at (0, 0, 0) rotated 180 deg around Y so local +Z points along -Z into the z=0 walls,
+        // spanning X in [-2.5, +2.5], Y in [-1.0, +1.0], Z in [-2.5, +2.5] (deep enough so camera at z=+1.5 is strictly INSIDE the box!).
+        static Scene3DHdrpDecalProjectorInfo MakeProjector(float drawDistance, uint decalLayerMask)
+        {
+            var worldRot = NumericsQuaternion.CreateFromAxisAngle(NumericsVector3.UnitY, MathF.PI);
+            HdrpVolumeSettings.ComputeDecalProjectorTransform(
+                worldPosLH: NumericsVector3.Zero,
+                worldRotLH: worldRot,
+                lossyScaleLH: NumericsVector3.One,
+                scaleMode: 0,
+                size: new NumericsVector3(5.0f, 2.0f, 5.0f),
+                offset: NumericsVector3.Zero,
+                out var decalToWorld,
+                out var resolvedRot,
+                out var boundsMin,
+                out var boundsMax,
+                out var center,
+                out float radius);
+            return new Scene3DHdrpDecalProjectorInfo(
+                Name: "SyntheticDecal",
+                GameObjectPathId: 42,
+                Layer: 0,
+                MaterialName: "SyntheticDecalMat",
+                MaterialSourceFileName: "synthetic",
+                MaterialOriginalPath: null,
+                MaterialPathId: 100,
+                DecalToWorldLH: decalToWorld,
+                ResolvedRotationLH: resolvedRot,
+                WorldBoundsMinLH: boundsMin,
+                WorldBoundsMaxLH: boundsMax,
+                BoundingCenterLH: center,
+                BoundingRadius: radius,
+                DrawDistance: drawDistance,
+                FadeScale: 0.9f,
+                StartAngleFade: 180f,
+                EndAngleFade: 180f,
+                UVScale: new System.Numerics.Vector2(1f, 1f),
+                UVBias: System.Numerics.Vector2.Zero,
+                FadeFactor: 1f,
+                DecalLayerMask: decalLayerMask,
+                AffectsTransparency: false,
+                ScaleMode: 0,
+                Size: new NumericsVector3(5.0f, 2.0f, 5.0f),
+                Offset: NumericsVector3.Zero);
+        }
+
+        // 1. Outside camera (z = +5.0): decal layer 0x1 hits Left wall (turns red), masked off Right wall (stays green)!
+        var outsideCam = new FreeFlyCameraState { Position = new NumericsVector3(0f, 0f, 5f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.2f, FarPlane = 50f };
+        var (outView, outProj, outEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(outsideCam.ComputeViewMatrix(), outsideCam.ComputeProjectionMatrix(1f), outsideCam.Position);
+        var outLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, outsideCam.Position);
+
+        renderer.SetHdrpDecalProjectors([new Scene3DHdrpDecalProjectorDraw(10, MakeProjector(drawDistance: 50f, decalLayerMask: 0x1u))]);
+        var outsideFrame = renderer.Render(wallDraws, outView, outProj, outEye, size, size, 0f, CancellationToken.None, renderOptions, outLighting, outsideCam.NearPlane, outsideCam.FarPlane);
+
+        var (leftX, leftY) = ProjectWorldToPixel(new NumericsVector3(-1.2f, 0f, 0f), outView, outProj, size, size);
+        var (rightX, rightY) = ProjectWorldToPixel(new NumericsVector3(1.2f, 0f, 0f), outView, outProj, size, size);
+        var leftOutPx = ReadPixel(outsideFrame.RgbaPixels, size, leftX, leftY);
+        var rightOutPx = ReadPixel(outsideFrame.RgbaPixels, size, rightX, rightY);
+        _output.WriteLine($"HDRP DecalProjector outside: left(layer1)={leftOutPx}, right(layer2)={rightOutPx}");
+
+        Assert.True(leftOutPx.R > 90 && leftOutPx.R > leftOutPx.G + 40, $"Expected red DecalProjector on matching decal layer 0x1, got {leftOutPx}.");
+        Assert.True(rightOutPx.G > 90 && rightOutPx.G > rightOutPx.R + 40, $"Expected green surface on non-matching decal layer 0x2, got {rightOutPx}.");
+
+        // 2. Camera INSIDE decal box (z = +1.8, strictly inside [-2.5, +2.5]^3!): backface ZTest=Greater->Less must still project cleanly!
+        var insideCam = new FreeFlyCameraState { Position = new NumericsVector3(0f, 0f, 1.8f), PitchRadians = 0f, YawRadians = MathF.PI, NearPlane = 0.1f, FarPlane = 50f };
+        var (inView, inProj, inEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(insideCam.ComputeViewMatrix(), insideCam.ComputeProjectionMatrix(1f), insideCam.Position);
+        var inLighting = Scene3DSceneBuilder.ComputeEffectiveLighting(Scene3DSceneBuilder.FinalizeSceneLights([sun], env), true, env, insideCam.Position);
+
+        var insideFrame = renderer.Render(wallDraws, inView, inProj, inEye, size, size, 0f, CancellationToken.None, renderOptions, inLighting, insideCam.NearPlane, insideCam.FarPlane);
+        var (inLeftX, inLeftY) = ProjectWorldToPixel(new NumericsVector3(-0.6f, 0f, 0f), inView, inProj, size, size);
+        var leftInPx = ReadPixel(insideFrame.RgbaPixels, size, inLeftX, inLeftY);
+        _output.WriteLine($"HDRP DecalProjector inside box: left={leftInPx}");
+        Assert.True(leftInPx.R > 90 && leftInPx.R > leftInPx.G + 40, $"Expected red DecalProjector when camera is INSIDE decal box, got {leftInPx}.");
+
+        // 3. DrawDistance cull: distance = 5.0m, radius ~ 3.67m -> DrawDistance = 0.5m gives maxDist ~ 4.17m < 5.0m -> culled!
+        renderer.SetHdrpDecalProjectors([new Scene3DHdrpDecalProjectorDraw(10, MakeProjector(drawDistance: 0.5f, decalLayerMask: 0x1u))]);
+        var culledFrame = renderer.Render(wallDraws, outView, outProj, outEye, size, size, 0f, CancellationToken.None, renderOptions, outLighting, outsideCam.NearPlane, outsideCam.FarPlane);
+        var leftCulledPx = ReadPixel(culledFrame.RgbaPixels, size, leftX, leftY);
+        _output.WriteLine($"HDRP DecalProjector culled by DrawDistance: left={leftCulledPx}");
+        Assert.True(leftCulledPx.G > 90 && leftCulledPx.G > leftCulledPx.R + 40, $"Expected culled projector to leave surface green, got {leftCulledPx}.");
+
+        // 4. DecalProjectorForwardEmissive: additive cyan HDR emissive added after deferred lighting!
+        renderer.SetHdrpDecalProjectors([new Scene3DHdrpDecalProjectorDraw(11, MakeProjector(drawDistance: 50f, decalLayerMask: 0x1u))]);
+        var emissiveFrame = renderer.Render(wallDraws, outView, outProj, outEye, size, size, 0f, CancellationToken.None, renderOptions, outLighting, outsideCam.NearPlane, outsideCam.FarPlane);
+        var leftEmissivePx = ReadPixel(emissiveFrame.RgbaPixels, size, leftX, leftY);
+        _output.WriteLine($"HDRP DecalProjectorForwardEmissive: left={leftEmissivePx}");
+        Assert.True(leftEmissivePx.B > leftOutPx.B + 80, $"Expected additive cyan emissive decal to boost blue channel: base={leftOutPx}, emissive={leftEmissivePx}.");
+    }
+
+    private static ShaderPreviewStage BuildSyntheticForwardDirectionalShadowPsStage()
+    {
+        // Compiled SM 5.0 PS reading _DirectionalLightDatas (t0, 236B), _HDDirectionalShadowData (t1, 96B),
+        // _HDShadowDatas (t2, 208B), _ShadowmapCascadeAtlas (t3) + comparison sampler (s0), and
+        // _InvViewProjMatrix/_ScreenSize/_CascadeShadowAtlasSize/_CascadeShadowCount/_DirectionalShadowIndex (cb0).
+        byte[] bytecode = Convert.FromBase64String(
+            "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");
+        return new ShaderPreviewStage(
+            bytecode,
+            [
+                new ShaderPreviewBuffer("ShaderVariablesGlobal", Slot: 0, Size: 112,
+                [
+                    new("_InvViewProjMatrix", 0, 4, 4, true, 1, 0),
+                    new("_ScreenSize", 0, 1, 4, false, 1, 64),
+                    new(HdrpRenderPipelineProvider.CascadeShadowAtlasSizeUniform, 0, 1, 4, false, 1, 80),
+                    new(HdrpRenderPipelineProvider.CascadeShadowCountUniform, 5, 1, 1, false, 1, 96),
+                    new(HdrpRenderPipelineProvider.DirectionalShadowIndexUniform, 1, 1, 1, false, 1, 100)
+                ])
+            ],
+            [
+                new ShaderPreviewTextureBinding("_ShadowmapCascadeAtlas", Slot: 3, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2D)
+            ])
+        {
+            InlineSamplers = [new ShaderPreviewSamplerBinding(Slot: 0, Filter: 1, Wrap: 1) { CompareMode = 1 }],
+            StructuredBuffers =
+            [
+                new ShaderPreviewStructuredBufferBinding("_DirectionalLightDatas", Slot: 0),
+                new ShaderPreviewStructuredBufferBinding("_HDDirectionalShadowData", Slot: 1),
+                new ShaderPreviewStructuredBufferBinding("_HDShadowDatas", Slot: 2)
+            ]
+        };
+    }
+
+    private static ShaderPreviewScene PrepareHdrpDecalProjectorReceiver(
+        NumericsVector4 baseColor,
+        Scene3DShaderPrepareOptions? prepareOptions)
+    {
+        var vs = HdrpDxbc.BuildWorldTransformVsStage();
+        var gbufferStage = HdrpDxbc.BuildHdrpDecalAwareGBufferPsStage(sampleFourthTarget: true);
+        var gbufferPass = new SyntheticPassDef("GBuffer", "GBuffer",
+            [([], vs)],
+            [(["DECALS_4RT"], gbufferStage)])
+        {
+            State = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true }
+        };
+
+        byte[] wdbPs = Convert.FromBase64String(
+            "RFhCQ3lJ7p+QoQd7FgVCQeebE+oBAAAAgAEAAAMAAAAsAAAAYAAAAJQAAABJU0dOLAAAAAEAAAAIAAAAIAAAAAAAAAABAAAAAwAAAAAAAAAPAAAAU1ZfUG9zaXRpb24AT1NHTiwAAAABAAAACAAAACAAAAAAAAAAAAAAAAMAAAAAAAAADwAAAFNWX1RhcmdldACrq1NIRVjkAAAAUAAAADkAAABqCAABWQAABEaOIAAAAAAAAQAAAFkAAARGjiAAAQAAAAEAAABlAAAD8iAQAAAAAABoAAACAQAAAIoAAAoSABAAAAAAAAFAAAAIAAAAAUAAAAgAAAAKgCAAAQAAAAAAAABWAAAFEgAQAAAAAAAKABAAAAAAADgAAAcSABAAAAAAAAoAEAAAAAAAAUAAAIGAgDs3AAAKQiAQAAAAAAAKgCAAAAAAAAAAAAAKABAAAAAAAAFAAAAAAIA/NgAACLIgEAAAAAAAAkAAAAAAAD8AAAA/AAAAAAAAAAA+AAAB");
+        var wdbStage = new ShaderPreviewStage(
+            wdbPs,
+            [
+                new ShaderPreviewBuffer("ShaderVariablesGlobal", Slot: 0, Size: 16,
+                [
+                    new(HdrpRenderPipelineProvider.EnableDecalLayersUniform, 5, 1, 1, false, 1, 0)
+                ]),
+                new ShaderPreviewBuffer("UnityPerDraw", Slot: 1, Size: 16,
+                [
+                    new("unity_RenderingLayer", 0, 1, 4, false, 1, 0)
+                ])
+            ],
+            []);
+        var depthPass = new SyntheticPassDef("DepthOnly", "DepthOnly",
+            [([], vs)],
+            [
+                ([], new ShaderPreviewStage(HdrpDxbc.BuildDepthOnlyPs(), [], [])),
+                (["WRITE_DECAL_BUFFER"], wdbStage)
+            ])
+        {
+            State = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.LEqual, ZWrite = true, ColorMask = 15 }
+        };
+
+        var sub = new ShaderPreviewSubShader(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "HDRenderPipeline" },
+            "",
+            [gbufferPass, depthPass]);
+        var reader = new SyntheticShaderPreviewReader("Synthetic/HdrpDecalProjectorReceiver", [sub]);
+        var material = (Material)RuntimeHelpers.GetUninitializedObject(typeof(Material));
+        material.m_Name = "SyntheticDecalReceiverMat";
+        material.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Colors = [new("_BaseColor", new Color(baseColor.X, baseColor.Y, baseColor.Z, baseColor.W))]
+        };
+        return ShaderPreviewService.PrepareFromReader(reader, material: material, sceneOptions: prepareOptions);
+    }
+
+    private static ShaderPreviewScene PrepareSyntheticHdrpDecalProjector(
+        bool includeEmissive,
+        Scene3DShaderPrepareOptions? prepareOptions)
+    {
+        var vs = HdrpDxbc.BuildWorldTransformVsStage();
+        byte[] projPs = Convert.FromBase64String(
+            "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");
+        var projPsStage = new ShaderPreviewStage(
+            projPs,
+            [
+                new ShaderPreviewBuffer("ShaderVariablesGlobal", Slot: 0, Size: 112,
+                [
+                    new("_InvViewProjMatrix", 0, 4, 4, true, 1, 0),
+                    new("_WorldSpaceCameraPos_Internal", 0, 1, 4, false, 1, 64),
+                    new("_ScreenSize", 0, 1, 4, false, 1, 80),
+                    new(HdrpRenderPipelineProvider.EnableDecalLayersUniform, 5, 1, 1, false, 1, 96)
+                ]),
+                new ShaderPreviewBuffer("UnityPerDraw", Slot: 1, Size: 64,
+                [
+                    new("unity_WorldToObject", 0, 4, 4, true, 1, 0)
+                ]),
+                new ShaderPreviewBuffer("Decal", Slot: 2, Size: 80,
+                [
+                    new(HdrpRenderPipelineProvider.NormalToWorldUniform, 0, 4, 4, true, 1, 0),
+                    new(HdrpRenderPipelineProvider.DecalLayerMaskFromDecalUniform, 5, 1, 1, false, 1, 64)
+                ])
+            ],
+            [
+                new ShaderPreviewTextureBinding("_CameraDepthTexture", Slot: 0, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2DArray),
+                new ShaderPreviewTextureBinding(HdrpRenderPipelineProvider.DecalPrepassTextureName, Slot: 1, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2DArray)
+            ]);
+
+        PreviewRenderTargetBlendDesc[] blends4 =
+        [
+            new(true, ShaderPreviewBlend.SrcAlpha, ShaderPreviewBlend.OneMinusSrcAlpha, ShaderPreviewBlend.Zero, ShaderPreviewBlend.OneMinusSrcAlpha, ShaderPreviewBlendOp.Add, ShaderPreviewBlendOp.Add, 15),
+            new(true, ShaderPreviewBlend.SrcAlpha, ShaderPreviewBlend.OneMinusSrcAlpha, ShaderPreviewBlend.Zero, ShaderPreviewBlend.OneMinusSrcAlpha, ShaderPreviewBlendOp.Add, ShaderPreviewBlendOp.Add, 15),
+            new(true, ShaderPreviewBlend.SrcAlpha, ShaderPreviewBlend.OneMinusSrcAlpha, ShaderPreviewBlend.Zero, ShaderPreviewBlend.OneMinusSrcAlpha, ShaderPreviewBlendOp.Add, ShaderPreviewBlendOp.Add, 15),
+            new(true, ShaderPreviewBlend.Zero, ShaderPreviewBlend.OneMinusSrcColor, ShaderPreviewBlend.Zero, ShaderPreviewBlend.OneMinusSrcColor, ShaderPreviewBlendOp.Add, ShaderPreviewBlendOp.Add, 3)
+        ];
+        var projPass = new SyntheticPassDef("DBufferProjector", "DBufferProjector",
+            [([], vs)],
+            [(["DECALS_4RT"], projPsStage)])
+        {
+            State = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Front,
+                ZTest = ShaderPreviewDepth.Greater,
+                ZWrite = false,
+                ZClip = true,
+                Blend = true,
+                ColorTargetBlends = blends4
+            }
+        };
+
+        var passes = new List<ShaderPreviewPassDefinition> { projPass };
+        if (includeEmissive)
+        {
+            byte[] emissivePs = Convert.FromBase64String(
+                "RFhCQ7AsGMXTAY8TOuc9N4E5XZsBAAAApAQAAAMAAAAsAAAAYAAAAJQAAABJU0dOLAAAAAEAAAAIAAAAIAAAAAAAAAABAAAAAwAAAAAAAAAPAwAAU1ZfUG9zaXRpb24AT1NHTiwAAAABAAAACAAAACAAAAAAAAAAAAAAAAMAAAAAAAAADwAAAFNWX1RhcmdldACrq1NIRVgIBAAAUAAAAAIBAABqCAABWQAABEaOIAAAAAAABgAAAFkAAARGjiAAAQAAAAQAAABZAAAERo4gAAIAAAAEAAAAWEAABABwEAAAAAAAVVUAAGQgAAQyEBAAAAAAAAEAAABlAAAD8iAQAAAAAABoAAACAgAAABsAAAUyABAAAAAAAEYQEAAAAAAANgAACMIAEAAAAAAAAkAAAAAAAAAAAAAAAAAAAAAAAAAtAACJAgIAgENVFQASABAAAAAAAEYOEAAAAAAARn4QAAAAAAAdAAAHIgAQAAAAAAABQAAAAAAAAAoAEAAAAAAADQAEAxoAEAAAAAAAOAAACGIAEAAAAAAABhEQAAAAAACmiyAAAAAAAAUAAAAyAAAPYgAQAAAAAABWBhAAAAAAAAJAAAAAAAAAAAAAQAAAAMAAAAAAAkAAAAAAAAAAAIC/AACAPwAAAAA4AAAI8gAQAAEAAACmChAAAAAAAEaOIAAAAAAAAQAAADIAAAryABAAAQAAAEaOIAAAAAAAAAAAAFYFEAAAAAAARg4QAAEAAAAyAAAK8gAQAAAAAABGjiAAAAAAAAIAAAAGABAAAAAAAEYOEAABAAAAAAAACPIAEAAAAAAARg4QAAAAAABGjiAAAAAAAAMAAAAOAAAHcgAQAAAAAABGAhAAAAAAAPYPEAAAAAAAAAAACHIAEAAAAAAARgIQAAAAAABGgiAAAAAAAAQAAAA4AAAIcgAQAAEAAABWBRAAAAAAAEaCIAABAAAAAQAAADIAAAqyABAAAAAAAEaIIAABAAAAAAAAAAYAEAAAAAAARggQAAEAAAAyAAAKcgAQAAAAAABGgiAAAQAAAAIAAACmChAAAAAAAEYDEAAAAAAAAAAACHIAEAAAAAAARgIQAAAAAABGgiAAAQAAAAMAAAAyAAAPcgAQAAAAAABGAhAAAAAAAAJAAAAAAIA/AACAvwAAgD8AAAAAAkAAAAAAAD8AAAA/AAAAPwAAAAAdAAAKcgAQAAEAAAACQAAAAAAAAAAAAAAAAAAAAAAAAEYCEAAAAAAAPAAAB4IAEAAAAAAAGgAQAAEAAAAKABAAAQAAADwAAAeCABAAAAAAACoAEAABAAAAOgAQAAAAAAAdAAAKcgAQAAAAAABGAhAAAAAAAAJAAAAAAIA/AACAPwAAgD8AAAAAPAAABxIAEAAAAAAAGgAQAAAAAAAKABAAAAAAADwAAAcSABAAAAAAACoAEAAAAAAACgAQAAAAAAA8AAAHEgAQAAAAAAAKABAAAAAAADoAEAAAAAAADQAEAwoAEAAAAAAANiAABoIgEAAAAAAACoAgAAIAAAADAAAANgAACHIgEAAAAAAAAkAAAM3MTD2amVk/MzNzPwAAAAA+AAAB");
+            var emissiveStage = new ShaderPreviewStage(
+                emissivePs,
+                [
+                    new ShaderPreviewBuffer("ShaderVariablesGlobal", Slot: 0, Size: 96,
+                    [
+                        new("_InvViewProjMatrix", 0, 4, 4, true, 1, 0),
+                        new("_WorldSpaceCameraPos_Internal", 0, 1, 4, false, 1, 64),
+                        new("_ScreenSize", 0, 1, 4, false, 1, 80)
+                    ]),
+                    new ShaderPreviewBuffer("UnityPerDraw", Slot: 1, Size: 64,
+                    [
+                        new("unity_WorldToObject", 0, 4, 4, true, 1, 0)
+                    ]),
+                    new ShaderPreviewBuffer("Decal", Slot: 2, Size: 64,
+                    [
+                        new(HdrpRenderPipelineProvider.NormalToWorldUniform, 0, 4, 4, true, 1, 0)
+                    ])
+                ],
+                [
+                    new ShaderPreviewTextureBinding("_CameraDepthTexture", Slot: 0, SamplerSlot: -1, ShaderPreviewTextureDimension.Texture2DArray)
+                ]);
+            passes.Add(new SyntheticPassDef("DecalProjectorForwardEmissive", "DecalProjectorForwardEmissive",
+                [([], vs)],
+                [([], emissiveStage)])
+            {
+                State = new ShaderPreviewState
+                {
+                    Cull = ShaderPreviewCull.Front,
+                    ZTest = ShaderPreviewDepth.Greater,
+                    ZWrite = false,
+                    ZClip = true,
+                    Blend = true,
+                    Source = ShaderPreviewBlend.SrcAlpha,
+                    Destination = ShaderPreviewBlend.One,
+                    Operation = ShaderPreviewBlendOp.Add,
+                    ColorMask = 15
+                }
+            });
+        }
+
+        var sub = new ShaderPreviewSubShader(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["RenderPipeline"] = "HDRenderPipeline" },
+            "",
+            passes);
+        var reader = new SyntheticShaderPreviewReader("Synthetic/HdrpDecalProjectorLive", [sub]);
+        Material? mat = null;
+        if (includeEmissive)
+        {
+            mat = (Material)RuntimeHelpers.GetUninitializedObject(typeof(Material));
+            mat.m_Name = "SyntheticEmissiveDecal";
+            mat.m_SavedProperties = new UnityPropertySheet
+            {
+                m_Floats = [new("_AffectEmission", 1f)]
+            };
+        }
+        return ShaderPreviewService.PrepareHdrpDecalProjectorFromReader(reader, material: mat, sceneOptions: prepareOptions);
+    }
+
+    // -------------------------------------------------------------------------
     // 2. AtmosphericHeightFog Global + Local HeightFogOverride Volume Blending & Camera-Relative Placement
     // -------------------------------------------------------------------------
 
@@ -2257,7 +2914,7 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
         Assert.False(MainWindow.ShouldSkipHeightFogItem(hdrpEnv, normalItem, enableFog: false, out var nonFog));
         Assert.Null(nonFog);
 
-        Assert.False(MainWindow.AreShadowsSupportedForEnvironment(hdrpEnv));
+        Assert.True(MainWindow.AreShadowsSupportedForEnvironment(hdrpEnv));
         Assert.True(MainWindow.AreShadowsSupportedForEnvironment(urpEnv));
         Assert.True(MainWindow.AreShadowsSupportedForEnvironment(null));
 
@@ -2270,8 +2927,8 @@ public sealed class HdrpSceneFeaturesTests(ITestOutputHelper output)
             skyboxEnabled: true,
             realReadyUniqueMaterialCount: 5,
             unavailableMaterialCount: 0);
-        Assert.DoesNotContain("Shadows", hdrpStatus);
-        Assert.Equal("10 real shaders (5 mats)", hdrpStatus);
+        Assert.Contains("Shadows", hdrpStatus);
+        Assert.Equal("10 real shaders (5 mats) · Shadows", hdrpStatus);
     }
 
     private static Shader BuildSyntheticSerializedShader(

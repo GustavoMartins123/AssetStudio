@@ -121,7 +121,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 27;
+        internal const int Scene3DLayoutCacheFormatVersion = 28;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -675,6 +675,8 @@ namespace AssetStudio.Indexing
             var shaderNames = new List<string>();
             var assetOrigins = snapshot.Items.Select(item => item.MaterialAssetId)
                 .Concat(snapshot.UniqueMeshes.Select(mesh => mesh.MeshOriginalPath ?? string.Empty))
+                .Concat(snapshot.Environment?.HdrpDecalProjectors?.Select(decal => decal.MaterialOriginalPath ?? string.Empty)
+                    ?? Array.Empty<string>())
                 .Distinct(StringComparer.Ordinal).ToArray();
             var originIndices = assetOrigins.Select((value, index) => (value, index))
                 .ToDictionary(pair => pair.value, pair => pair.index, StringComparer.Ordinal);
@@ -749,6 +751,16 @@ namespace AssetStudio.Indexing
                             if (preHdrpVolumes.Volumes[v].HdriSky?.Cubemap is { } volCube)
                                 InternFileName(volCube.SourceFileName);
                         }
+                    }
+                }
+                if (preEnv.HdrpDecalProjectors is { Count: > 0 } preDecals)
+                {
+                    for (int d = 0; d < preDecals.Count; d++)
+                    {
+                        var decal = preDecals[d];
+                        InternFileName(decal.SourceFileName);
+                        InternFileName(decal.MaterialSourceFileName);
+                        InternMaterialName(decal.MaterialName);
                     }
                 }
                 InternFileName(preEnv.SunLight.SourceFileName);
@@ -993,6 +1005,18 @@ namespace AssetStudio.Indexing
                         bw.Write(hdLight.AffectDiffuse);
                         bw.Write(hdLight.AffectSpecular);
                         bw.Write(hdLight.SpotShape);
+                        bw.Write(hdLight.CastsShadows);
+                        bw.Write(hdLight.ShadowDimmer);
+                        WriteVec3(bw, hdLight.ShadowTintLinear);
+                        bw.Write(hdLight.PenumbraTint);
+                        bw.Write(hdLight.NormalBias);
+                        bw.Write(hdLight.SlopeBias);
+                        bw.Write(hdLight.ShadowNearPlane);
+                        bw.Write(hdLight.ShadowFadeDistance);
+                        bw.Write(hdLight.ShadowResolution);
+                        bw.Write(hdLight.ShadowMaskChannel);
+                        bw.Write(hdLight.UseCustomSpotShadowCone);
+                        bw.Write(hdLight.CustomSpotShadowCone);
                     }
                 }
 
@@ -1016,11 +1040,22 @@ namespace AssetStudio.Indexing
                         bw.Write((byte)hdrp.DecalBufferCount);
                         bw.Write(hdrp.DecalSurfaceGradient);
                         bw.Write(hdrp.HighPrecisionDecalNormal);
+                        bw.Write(hdrp.DecalLayers);
+                        bw.Write(hdrp.DecalDrawDistance);
+                        bw.Write(hdrp.DirectionalShadowResolution0);
+                        bw.Write(hdrp.DirectionalShadowResolution1);
+                        bw.Write(hdrp.DirectionalShadowResolution2);
+                        bw.Write(hdrp.DirectionalShadowResolution3);
+                        bw.Write(hdrp.PunctualShadowResolution0);
+                        bw.Write(hdrp.PunctualShadowResolution1);
+                        bw.Write(hdrp.PunctualShadowResolution2);
+                        bw.Write(hdrp.PunctualShadowResolution3);
                     }
                     WriteCameras(bw, env.Cameras);
                     WriteGroupSelectors(bw, env.GroupSelectors);
                     WriteCameraVolumes(bw, env.CameraVolumes);
                     WriteHdrpVolumes(bw, env.HdrpVolumes, InternFileName);
+                    WriteHdrpDecalProjectors(bw, env.HdrpDecalProjectors, InternFileName, InternMaterialName, originIndices);
                     WriteShaderVectors(bw, env.ShaderVectors);
                     bw.Write(env.HeightFog != null);
                     if (env.HeightFog is { } fog)
@@ -1461,7 +1496,25 @@ namespace AssetStudio.Indexing
                         MixedLightingMode: mixedLightingMode,
                         OcclusionMaskChannel: occlusionMaskChannel,
                         IsBaked: isBaked) { Groups = ReadGroups(br), Hdrp = br.ReadBoolean() ?
-                            new(br.ReadSingle(), br.ReadSingle(), br.ReadBoolean(), br.ReadBoolean(), br.ReadBoolean(), br.ReadInt32()) : null });
+                            new Scene3DHdrpLight(
+                                Radius: br.ReadSingle(),
+                                FadeDistance: br.ReadSingle(),
+                                ApplyRangeAttenuation: br.ReadBoolean(),
+                                AffectDiffuse: br.ReadBoolean(),
+                                AffectSpecular: br.ReadBoolean(),
+                                SpotShape: br.ReadInt32(),
+                                CastsShadows: br.ReadBoolean(),
+                                ShadowDimmer: br.ReadSingle(),
+                                ShadowTintLinear: ReadVec3(br),
+                                PenumbraTint: br.ReadBoolean(),
+                                NormalBias: br.ReadSingle(),
+                                SlopeBias: br.ReadSingle(),
+                                ShadowNearPlane: br.ReadSingle(),
+                                ShadowFadeDistance: br.ReadSingle(),
+                                ShadowResolution: br.ReadInt32(),
+                                ShadowMaskChannel: br.ReadInt32(),
+                                UseCustomSpotShadowCone: br.ReadBoolean(),
+                                CustomSpotShadowCone: br.ReadSingle()) : null });
                 }
             }
 
@@ -1473,13 +1526,29 @@ namespace AssetStudio.Indexing
                 string activePipeline = br.ReadString();
                 string defaultRenderer = br.ReadString();
                 Scene3DHdrpFrameSettings? hdrp = br.ReadBoolean()
-                    ? new(br.ReadBoolean(), br.ReadBoolean(), br.ReadByte(), br.ReadBoolean(), br.ReadBoolean()) : null;
+                    ? new Scene3DHdrpFrameSettings(
+                        LightLayers: br.ReadBoolean(),
+                        Decals: br.ReadBoolean(),
+                        DecalBufferCount: br.ReadByte(),
+                        DecalSurfaceGradient: br.ReadBoolean(),
+                        HighPrecisionDecalNormal: br.ReadBoolean(),
+                        DecalLayers: br.ReadBoolean(),
+                        DecalDrawDistance: br.ReadSingle(),
+                        DirectionalShadowResolution0: br.ReadInt32(),
+                        DirectionalShadowResolution1: br.ReadInt32(),
+                        DirectionalShadowResolution2: br.ReadInt32(),
+                        DirectionalShadowResolution3: br.ReadInt32(),
+                        PunctualShadowResolution0: br.ReadInt32(),
+                        PunctualShadowResolution1: br.ReadInt32(),
+                        PunctualShadowResolution2: br.ReadInt32(),
+                        PunctualShadowResolution3: br.ReadInt32()) : null;
                 if (hdrp is { DecalBufferCount: not (0 or 3 or 4) } or { Decals: true, DecalBufferCount: 0 })
                     throw new InvalidDataException("Invalid HDRP decal buffer layout.");
                 var cameras = ReadCameras(br);
                 var groupSelectors = ReadGroupSelectors(br);
                 var cameraVolumes = ReadCameraVolumes(br);
                 var hdrpVolumes = ReadHdrpVolumes(br, fileNames);
+                var hdrpDecalProjectors = ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins);
                 var shaderVectors = ReadShaderVectors(br);
                 Scene3DHeightFog? fog = null;
                 if (br.ReadBoolean())
@@ -1534,6 +1603,7 @@ namespace AssetStudio.Indexing
                     DefaultRenderer = defaultRenderer,
                     HdrpSettings = hdrp,
                     HdrpVolumes = hdrpVolumes,
+                    HdrpDecalProjectors = hdrpDecalProjectors,
                     HeightFog = fog,
                     Cameras = cameras,
                     GroupSelectors = groupSelectors,
@@ -2065,7 +2135,7 @@ namespace AssetStudio.Indexing
                     WriteCollider(bw, volume.Colliders[i]);
             }
 
-            byte flags = 0;
+            ushort flags = 0;
             if (volume.VisualEnvironment != null) flags |= 1 << 0;
             if (volume.HdriSky != null) flags |= 1 << 1;
             if (volume.PhysicallyBasedSky != null) flags |= 1 << 2;
@@ -2074,6 +2144,7 @@ namespace AssetStudio.Indexing
             if (volume.Exposure != null) flags |= 1 << 5;
             if (volume.Tonemapping != null) flags |= 1 << 6;
             if (volume.ColorAdjustments != null) flags |= 1 << 7;
+            if (volume.ShadowSettings != null) flags |= 1 << 8;
             bw.Write(flags);
 
             if (volume.VisualEnvironment is { } ve)
@@ -2142,6 +2213,20 @@ namespace AssetStudio.Indexing
                 WriteNullableFloat(bw, ca.HueShift);
                 WriteNullableFloat(bw, ca.Saturation);
             }
+            if (volume.ShadowSettings is { } sh)
+            {
+                WriteNullableBool(bw, sh.InterCascadeBorders);
+                WriteNullableFloat(bw, sh.MaxShadowDistance);
+                WriteNullableFloat(bw, sh.DirectionalTransmissionMultiplier);
+                WriteNullableInt(bw, sh.CascadeShadowSplitCount);
+                WriteNullableFloat(bw, sh.CascadeShadowSplit0);
+                WriteNullableFloat(bw, sh.CascadeShadowSplit1);
+                WriteNullableFloat(bw, sh.CascadeShadowSplit2);
+                WriteNullableFloat(bw, sh.CascadeShadowBorder0);
+                WriteNullableFloat(bw, sh.CascadeShadowBorder1);
+                WriteNullableFloat(bw, sh.CascadeShadowBorder2);
+                WriteNullableFloat(bw, sh.CascadeShadowBorder3);
+            }
         }
 
         private static Scene3DHdrpVolume ReadHdrpVolume(BinaryReader br, string[] fileNames)
@@ -2160,7 +2245,7 @@ namespace AssetStudio.Indexing
             for (int i = 0; i < colliderCount; i++)
                 colliders![i] = ReadCollider(br);
 
-            byte flags = br.ReadByte();
+            ushort flags = br.ReadUInt16();
             Scene3DHdrpVisualEnvironmentOverride? ve = null;
             Scene3DHdrpHdriSkyOverride? hdri = null;
             Scene3DHdrpPhysicallyBasedSkyOverride? pbs = null;
@@ -2169,6 +2254,7 @@ namespace AssetStudio.Indexing
             Scene3DHdrpExposureOverride? exp = null;
             Scene3DHdrpTonemappingOverride? tm = null;
             Scene3DHdrpColorAdjustmentsOverride? ca = null;
+            Scene3DHdrpShadowSettingsOverride? sh = null;
 
             if ((flags & (1 << 0)) != 0)
             {
@@ -2245,8 +2331,150 @@ namespace AssetStudio.Indexing
                     ReadNullableFloat(br),
                     ReadNullableFloat(br));
             }
+            if ((flags & (1 << 8)) != 0)
+            {
+                sh = new Scene3DHdrpShadowSettingsOverride(
+                    ReadNullableBool(br),
+                    ReadNullableFloat(br),
+                    ReadNullableFloat(br),
+                    ReadNullableInt(br),
+                    ReadNullableFloat(br),
+                    ReadNullableFloat(br),
+                    ReadNullableFloat(br),
+                    ReadNullableFloat(br),
+                    ReadNullableFloat(br),
+                    ReadNullableFloat(br),
+                    ReadNullableFloat(br));
+            }
 
-            return new Scene3DHdrpVolume(isGlobal, priority, weight, blendDistance, layer, colliders, ve, hdri, pbs, grad, ind, exp, tm, ca);
+            return new Scene3DHdrpVolume(isGlobal, priority, weight, blendDistance, layer, colliders, ve, hdri, pbs, grad, ind, exp, tm, ca, sh);
+        }
+
+        private static void WriteHdrpDecalProjectors(
+            BinaryWriter bw,
+            IReadOnlyList<Scene3DHdrpDecalProjectorInfo>? projectors,
+            Func<string?, short> internFileName,
+            Func<string?, short> internMaterialName,
+            Dictionary<string, int> originIndices)
+        {
+            int count = projectors?.Count ?? 0;
+            bw.Write(count);
+            if (count == 0 || projectors == null) return;
+
+            for (int i = 0; i < count; i++)
+            {
+                var p = projectors[i];
+                bw.Write(p.Name ?? string.Empty);
+                bw.Write(p.GameObjectPathId);
+                bw.Write((byte)Math.Clamp(p.Layer, 0, 31));
+                bw.Write(internFileName(p.SourceFileName));
+                bw.Write(internMaterialName(p.MaterialName));
+                bw.Write(internFileName(p.MaterialSourceFileName));
+                bw.Write(originIndices[p.MaterialOriginalPath ?? string.Empty]);
+                bw.Write(p.MaterialPathId);
+                WriteMat4(bw, p.DecalToWorldLH);
+                var q = p.ResolvedRotationLH;
+                WriteVec4(bw, new System.Numerics.Vector4(q.X, q.Y, q.Z, q.W));
+                WriteVec3(bw, p.WorldBoundsMinLH);
+                WriteVec3(bw, p.WorldBoundsMaxLH);
+                WriteVec3(bw, p.BoundingCenterLH);
+                bw.Write(p.BoundingRadius);
+                bw.Write(p.DrawDistance);
+                bw.Write(p.FadeScale);
+                bw.Write(p.StartAngleFade);
+                bw.Write(p.EndAngleFade);
+                bw.Write(p.UVScale.X);
+                bw.Write(p.UVScale.Y);
+                bw.Write(p.UVBias.X);
+                bw.Write(p.UVBias.Y);
+                bw.Write(p.FadeFactor);
+                bw.Write(p.DecalLayerMask);
+                bw.Write(p.AffectsTransparency);
+                bw.Write(p.ScaleMode);
+                WriteVec3(bw, p.Size);
+                WriteVec3(bw, p.Offset);
+            }
+        }
+
+        private static Scene3DHdrpDecalProjectorInfo[] ReadHdrpDecalProjectors(
+            BinaryReader br,
+            string[] fileNames,
+            string[] materialNames,
+            string[] assetOrigins)
+        {
+            int count = br.ReadInt32();
+            if (count == 0) return Array.Empty<Scene3DHdrpDecalProjectorInfo>();
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 100)
+                throw new InvalidDataException("Invalid HDRP decal projector count.");
+
+            var result = new Scene3DHdrpDecalProjectorInfo[count];
+            for (int i = 0; i < count; i++)
+            {
+                string name = br.ReadString();
+                long goPathId = br.ReadInt64();
+                int layer = br.ReadByte();
+                if ((uint)layer >= 32u)
+                    throw new InvalidDataException("Invalid HDRP decal projector layer.");
+                short sfIdx = br.ReadInt16();
+                short matNameIdx = br.ReadInt16();
+                short matSfIdx = br.ReadInt16();
+                int originIdx = br.ReadInt32();
+                if ((uint)originIdx >= (uint)assetOrigins.Length)
+                    throw new InvalidDataException("Invalid HDRP decal projector material origin index.");
+                long matPathId = br.ReadInt64();
+                var decalToWorld = ReadMat4(br);
+                var qv = ReadVec4(br);
+                var boundsMin = ReadVec3(br);
+                var boundsMax = ReadVec3(br);
+                var center = ReadVec3(br);
+                float radius = br.ReadSingle();
+                float drawDistance = br.ReadSingle();
+                float fadeScale = br.ReadSingle();
+                float startAngleFade = br.ReadSingle();
+                float endAngleFade = br.ReadSingle();
+                var uvScale = new System.Numerics.Vector2(br.ReadSingle(), br.ReadSingle());
+                var uvBias = new System.Numerics.Vector2(br.ReadSingle(), br.ReadSingle());
+                float fadeFactor = br.ReadSingle();
+                uint decalLayerMask = br.ReadUInt32();
+                bool affectsTransparency = br.ReadBoolean();
+                int scaleMode = br.ReadInt32();
+                var size = ReadVec3(br);
+                var offset = ReadVec3(br);
+
+                string sourceFile = (sfIdx >= 0 && sfIdx < fileNames.Length) ? fileNames[sfIdx] : string.Empty;
+                string matName = (matNameIdx >= 0 && matNameIdx < materialNames.Length) ? materialNames[matNameIdx] : string.Empty;
+                string matSourceFile = (matSfIdx >= 0 && matSfIdx < fileNames.Length) ? fileNames[matSfIdx] : string.Empty;
+                string? matOriginalPath = assetOrigins[originIdx].Length == 0 ? null : assetOrigins[originIdx];
+
+                result[i] = new Scene3DHdrpDecalProjectorInfo(
+                    Name: name,
+                    GameObjectPathId: goPathId,
+                    Layer: layer,
+                    MaterialName: matName,
+                    MaterialSourceFileName: matSourceFile,
+                    MaterialOriginalPath: matOriginalPath,
+                    MaterialPathId: matPathId,
+                    DecalToWorldLH: decalToWorld,
+                    ResolvedRotationLH: new System.Numerics.Quaternion(qv.X, qv.Y, qv.Z, qv.W),
+                    WorldBoundsMinLH: boundsMin,
+                    WorldBoundsMaxLH: boundsMax,
+                    BoundingCenterLH: center,
+                    BoundingRadius: radius,
+                    DrawDistance: drawDistance,
+                    FadeScale: fadeScale,
+                    StartAngleFade: startAngleFade,
+                    EndAngleFade: endAngleFade,
+                    UVScale: uvScale,
+                    UVBias: uvBias,
+                    FadeFactor: fadeFactor,
+                    DecalLayerMask: decalLayerMask,
+                    AffectsTransparency: affectsTransparency,
+                    ScaleMode: scaleMode,
+                    Size: size,
+                    Offset: offset,
+                    SourceFileName: sourceFile);
+            }
+            return result;
         }
 
         private static void WriteHdrpSkyBase(BinaryWriter bw, in Scene3DHdrpSkyBaseOverride sky)
@@ -2266,6 +2494,22 @@ namespace AssetStudio.Indexing
             Multiplier: ReadNullableFloat(br),
             UpperHemisphereLuxValue: ReadNullableFloat(br),
             DesiredLuxValue: ReadNullableFloat(br));
+
+        private static void WriteNullableBool(BinaryWriter bw, bool? value)
+        {
+            bw.Write(value.HasValue);
+            if (value is { } v) bw.Write(v);
+        }
+
+        private static bool? ReadNullableBool(BinaryReader br) => br.ReadBoolean() ? br.ReadBoolean() : null;
+
+        private static void WriteNullableInt(BinaryWriter bw, int? value)
+        {
+            bw.Write(value.HasValue);
+            if (value is { } v) bw.Write(v);
+        }
+
+        private static int? ReadNullableInt(BinaryReader br) => br.ReadBoolean() ? br.ReadInt32() : null;
 
         private static void WriteNullableByte(BinaryWriter bw, byte? value)
         {

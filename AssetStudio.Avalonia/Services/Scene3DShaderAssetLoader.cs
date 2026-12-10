@@ -407,6 +407,116 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     }
 
     /// <summary>
+    /// On-demand HDRP <c>DecalProjector</c> material preparation (<c>DBufferProjector</c> + optional
+    /// <c>DecalProjectorForwardEmissive</c>), supporting Material Variant chains and cross-bundle textures.
+    /// </summary>
+    public ShaderPreviewScene? TryPrepareHdrpDecalProjectorMaterial(
+        Scene3DEnvironmentInfo environment,
+        Scene3DHdrpDecalProjectorInfo projector,
+        CancellationToken cancellationToken,
+        ShaderPreviewSceneCache? cache = null)
+    {
+        ArgumentNullException.ThrowIfNull(environment);
+        ArgumentNullException.ThrowIfNull(projector);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (_disposed || projector.MaterialPathId == 0)
+        {
+            return null;
+        }
+
+        string rawFileName = string.IsNullOrEmpty(projector.MaterialSourceFileName)
+            ? projector.SourceFileName
+            : projector.MaterialSourceFileName;
+        var materialRef = new Scene3DAssetRef(rawFileName, projector.MaterialPathId);
+        if (!materialRef.IsValid)
+        {
+            return null;
+        }
+
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, environment);
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        _evictionLock.EnterReadLock();
+        try
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            string effectiveFileName = rawFileName;
+            string? indexedOriginalPath = projector.MaterialOriginalPath;
+            if (TryGetAssetSource(materialRef, ClassIDType.Material, out var resolvedFile, out var resolvedPath))
+            {
+                effectiveFileName = resolvedFile;
+                indexedOriginalPath ??= resolvedPath;
+            }
+            if (string.IsNullOrWhiteSpace(effectiveFileName))
+            {
+                return null;
+            }
+
+            var mainMaterial = TryGetObjectReadOnly<Material>(
+                _mainAssetsManager, effectiveFileName, projector.MaterialPathId, ClassIDType.Material, indexedOriginalPath);
+            if (mainMaterial != null
+                && (mainMaterial.m_Parent == null || mainMaterial.m_Parent.IsNull)
+                && mainMaterial.m_Shader != null
+                && !mainMaterial.m_Shader.IsNull
+                && mainMaterial.assetsFile != null
+                && TryResolveShaderInMainReadOnly(mainMaterial, out var mainShader)
+                && mainShader != null
+                && AreAllExternalAssetsResolvableInMain(_mainAssetsManager, mainMaterial, mainShader))
+            {
+                return PrepareHdrpDecalProjectorCore(
+                    mainShader,
+                    mainMaterial,
+                    loadExternalSources: static (_, _) => { },
+                    resolveAsset: ResolveHandleReadOnlyFromMain,
+                    effectiveCache,
+                    cancellationToken,
+                    options);
+            }
+
+            var ephemeralMaterial = TryLoadObjectEphemerally<Material>(
+                effectiveFileName,
+                projector.MaterialPathId,
+                ClassIDType.Material,
+                cancellationToken,
+                preferredDiskPath: indexedOriginalPath);
+            if (ephemeralMaterial != null)
+            {
+                return PrepareHdrpDecalProjectorInEphemeralManager(ephemeralMaterial, effectiveCache, cancellationToken, options);
+            }
+
+            if (mainMaterial != null && TryResolveShaderInMainReadOnly(mainMaterial, out var fallbackShader) && fallbackShader != null)
+            {
+                return PrepareHdrpDecalProjectorCore(
+                    fallbackShader,
+                    mainMaterial,
+                    loadExternalSources: static (_, _) => { },
+                    resolveAsset: ResolveHandleReadOnlyFromMain,
+                    effectiveCache,
+                    cancellationToken,
+                    options);
+            }
+
+            LogWarningOnce(
+                $"{effectiveFileName}#{projector.MaterialPathId}",
+                "decal-projector-unavailable",
+                $"Real shader view: could not load HDRP DecalProjector material '{projector.MaterialName}' (#{projector.MaterialPathId}) from '{effectiveFileName}'.");
+            return null;
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && Volatile.Read(ref _openBundleCount) > _maxOpenBundles)
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
+        }
+    }
+
+    /// <summary>
     /// On-demand texture loader supporting BOTH <see cref="Texture2D"/> (lightmaps, directionality, shadowmasks)
     /// and <see cref="Cubemap"/> (reflection probes, custom/generated skybox reflections) via <see cref="ClassIDType.UnknownType"/>.
     /// </summary>
@@ -1242,6 +1352,90 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 BuildMaterialWarningKey(material),
                 "skybox-unsupported",
                 $"Real shader view: skybox material '{material.m_Name}' could not be prepared: {ex.Message}");
+            return null;
+        }
+    }
+
+    private ShaderPreviewScene? PrepareHdrpDecalProjectorInEphemeralManager(
+        Material material,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (material.assetsFile == null)
+        {
+            return null;
+        }
+
+        SerializedFile shaderOwnerFile = material.assetsFile;
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners = null;
+        if (material.m_Parent != null && !material.m_Parent.IsNull)
+        {
+            MergeMaterialVariantInheritanceEphemeral(material, ref shaderOwnerFile, out texEnvOwners, cancellationToken);
+        }
+
+        if (material.m_Shader == null || material.m_Shader.IsNull)
+        {
+            return null;
+        }
+
+        var shader = ResolvePPtrEphemerally<Shader>(
+            shaderOwnerFile,
+            material.m_Shader,
+            ClassIDType.Shader,
+            cacheInFile: true,
+            cancellationToken);
+        if (shader == null)
+        {
+            return null;
+        }
+
+        PreloadReferencedExternalsInEphemeral(material, shader, texEnvOwners, cancellationToken);
+        material.m_Shader.ResetCache();
+
+        return PrepareHdrpDecalProjectorCore(
+            shader,
+            material,
+            loadExternalSources: static (_, _) => { },
+            resolveAsset: ResolveHandleEphemerally,
+            cache,
+            cancellationToken,
+            options);
+    }
+
+    private ShaderPreviewScene? PrepareHdrpDecalProjectorCore(
+        Shader shader,
+        Material material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!ShaderPreviewService.UsesShaderPreview(shader.version))
+        {
+            return null;
+        }
+
+        try
+        {
+            return ShaderPreviewService.PrepareHdrpDecalProjectorForScene3D(
+                shader,
+                material,
+                loadExternalSources,
+                resolveAsset,
+                cancellationToken,
+                cache: cache,
+                sceneOptions: options);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            LogWarningOnce(
+                BuildMaterialWarningKey(material),
+                "decal-projector-unsupported",
+                $"Real shader view: HDRP DecalProjector material '{material.m_Name}' could not be prepared: {ex.Message}");
             return null;
         }
     }

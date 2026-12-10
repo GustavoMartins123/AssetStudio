@@ -15,11 +15,43 @@ struct SceneLight
     float4 colorLayers;
     float4 forwardAngleScale;
     float4 attenuation; // angle offset, range window bias, squared radius, lobe flags
+    float4 shadowTintDimmer; // linear shadow tint rgb, shadow dimmer
+    float4 shadowMeta; // shadow index (asfloat), light type (asfloat: 1=Point, 2=Spot), penumbra tint, unused
+};
+struct HDDirectionalShadowData
+{
+    float4 sphereCascades[4];
+    float3 cascadeDirection;
+    float cascadeCount;
+    float4 cascadeBorders;
+};
+struct HDShadowData
+{
+    float3 rotRow0;
+    float3 rotRow1;
+    float3 rotRow2;
+    float3 pos;
+    float4 proj;
+    float2 atlasOffset;
+    float worldTexelSize;
+    float normalBias;
+    float4 zBufferParam;
+    float2 shadowMapSize;
+    float4 filterParams0;
+    float2 filterParams1;
+    float3 cacheTranslationDelta;
+    float isInCachedAtlas;
+    float4x4 shadowToWorld;
 };
 StructuredBuffer<SceneLight> _Lights : register(t6);
 StructuredBuffer<uint> _LightTileMasks : register(t7);
 TextureCube<float4> _EnvironmentCube : register(t8);
+Texture2D<float> _ShadowmapCascadeAtlas : register(t9);
+Texture2D<float> _ShadowmapAtlas : register(t10);
+StructuredBuffer<HDDirectionalShadowData> _HDDirectionalShadowData : register(t11);
+StructuredBuffer<HDShadowData> _HDShadowDatas : register(t12);
 SamplerState _EnvironmentSampler : register(s0);
+SamplerComparisonState _ShadowComparisonSampler : register(s1);
 #elif defined(LIGHT_LAYERS)
 Texture2D<float4> _LightLayersTexture : register(t4);
 #endif
@@ -40,6 +72,10 @@ cbuffer DeferredLighting : register(b0)
     float _SpecularIblIntensity;
     float _SpecularIblMaxMip;
     uint _ReflectionLightingLayers;
+    float4 _CascadeShadowAtlasSize;
+    float4 _ShadowAtlasSize;
+    float4 _DirectionalShadowTintDimmer; // rgb = linear shadow tint, a = shadow dimmer
+    float4 _DirectionalShadowParams; // x = asfloat(dirShadowIndex), y = asfloat(cascadeCount), z = penumbraTint, w = 0
 #elif defined(LIGHT_LAYERS)
     uint _DirectionalLightLayerMask;
 #endif
@@ -82,6 +118,125 @@ float3 DirectLighting(float3 N, float3 V, float3 L, float3 diffuse, float3 f0, f
     return nl * (((lobes & 1) ? diffuse * disney : 0) + ((lobes & 2) ? distribution * visibility * fresnel : 0));
 }
 
+#ifdef SCENE_LIGHTING
+float3 ApplyHdrpShadowTint(float rawShadow, float dimmer, float3 tint, float penumbraTint)
+{
+    float s = lerp(1.0, rawShadow, dimmer);
+    float3 lin = lerp(tint, 1.0, s);
+    float3 pen = s * tint + (s * s * s) * (1.0 - tint);
+    return lerp(lin, pen, penumbraTint);
+}
+
+float SampleShadowPcf9(Texture2D<float> atlas, float2 uv, float depth, float2 tileMin, float2 tileMax, float2 invAtlasSize)
+{
+    float2 uvMin = tileMin + 0.5 * invAtlasSize;
+    float2 uvMax = tileMax - 0.5 * invAtlasSize;
+    float sum = 0.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2(-1.0, -1.0) * invAtlasSize, uvMin, uvMax), depth) * 1.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2( 0.0, -1.0) * invAtlasSize, uvMin, uvMax), depth) * 2.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2( 1.0, -1.0) * invAtlasSize, uvMin, uvMax), depth) * 1.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2(-1.0,  0.0) * invAtlasSize, uvMin, uvMax), depth) * 2.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv,                                       uvMin, uvMax), depth) * 4.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2( 1.0,  0.0) * invAtlasSize, uvMin, uvMax), depth) * 2.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2(-1.0,  1.0) * invAtlasSize, uvMin, uvMax), depth) * 1.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2( 0.0,  1.0) * invAtlasSize, uvMin, uvMax), depth) * 2.0;
+    sum += atlas.SampleCmpLevelZero(_ShadowComparisonSampler, clamp(uv + float2( 1.0,  1.0) * invAtlasSize, uvMin, uvMax), depth) * 1.0;
+    return sum * (1.0 / 16.0);
+}
+
+float EvalCascadeShadow(int shadowIndex, float3 positionRWS, float3 N)
+{
+    HDShadowData sd = _HDShadowDatas[shadowIndex];
+    float3 biasedPos = positionRWS + N * (sd.normalBias * sd.worldTexelSize);
+    float3 vp = float3(
+        dot(sd.rotRow0, biasedPos),
+        dot(sd.rotRow1, biasedPos),
+        dot(sd.rotRow2, biasedPos)) + sd.pos;
+    float2 ndcXY = vp.xy * sd.proj.xy;
+    float depth = vp.z * sd.proj.z + sd.proj.w + 0.000015;
+    if (depth <= 0.0 || depth >= 1.0 || abs(ndcXY.x) > 1.0 || abs(ndcXY.y) > 1.0)
+        return 1.0;
+    float2 tileScale = sd.shadowMapSize * _CascadeShadowAtlasSize.zw;
+    float2 uv = (ndcXY * 0.5 + 0.5) * tileScale + sd.atlasOffset;
+    return SampleShadowPcf9(_ShadowmapCascadeAtlas, uv, depth, sd.atlasOffset, sd.atlasOffset + tileScale, _CascadeShadowAtlasSize.zw);
+}
+
+float EvalDirectionalShadow(int dirShadowIndex, uint cascadeCount, float3 positionRWS, float3 N)
+{
+    HDDirectionalShadowData dirData = _HDDirectionalShadowData[0];
+    uint count = min(cascadeCount, 4u);
+    int selected = -1;
+    float ratioSq = 0.0;
+    [unroll] for (uint c = 0u; c < 4u; c++)
+    {
+        if (c < count && selected < 0)
+        {
+            float4 sphere = dirData.sphereCascades[c];
+            float3 delta = positionRWS - sphere.xyz;
+            float distSq = dot(delta, delta);
+            if (distSq <= sphere.w && sphere.w > 1e-6)
+            {
+                selected = (int)c;
+                ratioSq = distSq / sphere.w;
+            }
+        }
+    }
+    if (selected < 0) return 1.0;
+
+    float shadow = EvalCascadeShadow(dirShadowIndex + selected, positionRWS, N);
+    float border = dirData.cascadeBorders[selected];
+    if (border > 1e-4)
+    {
+        float t = saturate((ratioSq - (1.0 - border)) / border);
+        if (t > 0.0)
+        {
+            float nextShadow = ((uint)(selected + 1) < count)
+                ? EvalCascadeShadow(dirShadowIndex + selected + 1, positionRWS, N)
+                : 1.0;
+            shadow = lerp(shadow, nextShadow, t);
+        }
+    }
+    return shadow;
+}
+
+uint CubeMapFaceID(float3 dir)
+{
+    float3 a = abs(dir);
+    if (a.x >= a.y && a.x >= a.z) return dir.x >= 0.0 ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return dir.y >= 0.0 ? 2u : 3u;
+    return dir.z >= 0.0 ? 4u : 5u;
+}
+
+float EvalPunctualShadow(int shadowIndex, uint lightType, float3 positionRWS, float3 N)
+{
+    int idx = shadowIndex;
+    if (lightType == 1u)
+    {
+        float3 lightPosRWS = _HDShadowDatas[shadowIndex].pos;
+        idx = shadowIndex + (int)CubeMapFaceID(positionRWS - lightPosRWS);
+    }
+    HDShadowData sd = _HDShadowDatas[idx];
+    float3 toPos = positionRWS - sd.pos;
+    float dist = length(toPos);
+    float3 biasedPos = positionRWS + N * (sd.normalBias * sd.worldTexelSize * dist);
+    float3 rel = biasedPos - sd.pos;
+    float3 vp = float3(
+        dot(sd.rotRow0, rel),
+        dot(sd.rotRow1, rel),
+        dot(sd.rotRow2, rel));
+    float negZ = -vp.z;
+    if (negZ <= 1e-5) return 1.0;
+    float invNegZ = 1.0 / negZ;
+    float2 ndcXY = vp.xy * sd.proj.xy * invNegZ;
+    float depth = (vp.z * sd.proj.z + sd.proj.w) * invNegZ + 0.000015;
+    if (depth <= 0.0 || depth >= 1.0 || abs(ndcXY.x) > 1.0 || abs(ndcXY.y) > 1.0)
+        return 1.0;
+    float2 tileScale = sd.shadowMapSize * _ShadowAtlasSize.zw;
+    float2 uv = (ndcXY * 0.5 + 0.5) * tileScale + sd.atlasOffset;
+    return SampleShadowPcf9(_ShadowmapAtlas, uv, depth, sd.atlasOffset, sd.atlasOffset + tileScale, _ShadowAtlasSize.zw);
+}
+#endif
+
 float4 main(float4 screen : SV_Position) : SV_Target
 {
     int3 pixel = int3(screen.xy, 0);
@@ -112,7 +267,23 @@ float4 main(float4 screen : SV_Position) : SV_Target
     float3 f0 = specular.rgb * (specular.rgb * (specular.rgb * 0.305306011 + 0.682171111) + 0.012522878);
     float3 direct = 0.0;
     if ((layers & sunLayers) && any(_LightColor0.rgb))
-        direct += _LightColor0.rgb * DirectLighting(N, V, _WorldSpaceLightPos0.xyz, diffuse, f0, normalRoughness.a, sunLobes);
+    {
+        float3 sunLit = DirectLighting(N, V, _WorldSpaceLightPos0.xyz, diffuse, f0, normalRoughness.a, sunLobes);
+        if (any(sunLit))
+        {
+            float3 sunShadow = 1.0;
+#ifdef SCENE_LIGHTING
+            int dirShadowIdx = asint(_DirectionalShadowParams.x);
+            uint cascadeCount = asuint(_DirectionalShadowParams.y);
+            if (dirShadowIdx >= 0 && cascadeCount > 0u && _DirectionalShadowTintDimmer.a > 0.0)
+            {
+                float rawShadow = EvalDirectionalShadow(dirShadowIdx, cascadeCount, positionRWS, N);
+                sunShadow = ApplyHdrpShadowTint(rawShadow, _DirectionalShadowTintDimmer.a, _DirectionalShadowTintDimmer.rgb, _DirectionalShadowParams.z);
+            }
+#endif
+            direct += _LightColor0.rgb * sunShadow * sunLit;
+        }
+    }
 #ifdef SCENE_LIGHTING
     const uint tileSize = 16;
     uint2 grid = ((uint2)_ScreenSize.xy + tileSize - 1) / tileSize;
@@ -143,7 +314,18 @@ float4 main(float4 screen : SV_Position) : SV_Target
                 float a = min(invFalloff, 100.0) * window * angle;
                 attenuation = a * a;
             }
-            direct += light.colorLayers.rgb * attenuation * DirectLighting(N, V, L, diffuse, f0, normalRoughness.a, asuint(light.attenuation.w));
+            float3 lit = DirectLighting(N, V, L, diffuse, f0, normalRoughness.a, asuint(light.attenuation.w));
+            if (any(lit))
+            {
+                float3 punctualShadow = 1.0;
+                int shadowIndex = asint(light.shadowMeta.x);
+                if (shadowIndex >= 0 && light.shadowTintDimmer.a > 0.0 && light.positionRange.w >= 0.0)
+                {
+                    float rawShadow = EvalPunctualShadow(shadowIndex, asuint(light.shadowMeta.y), positionRWS, N);
+                    punctualShadow = ApplyHdrpShadowTint(rawShadow, light.shadowTintDimmer.a, light.shadowTintDimmer.rgb, light.shadowMeta.z);
+                }
+                direct += light.colorLayers.rgb * attenuation * punctualShadow * lit;
+            }
         }
     }
     float3 specularIbl = 0.0;

@@ -9,7 +9,9 @@ using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
 using Xunit;
+using Mat4 = System.Numerics.Matrix4x4;
 using Quat = System.Numerics.Quaternion;
+using Vec2 = System.Numerics.Vector2;
 using Vec3 = System.Numerics.Vector3;
 using Vec4 = System.Numerics.Vector4;
 
@@ -40,6 +42,358 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(Vec3.One, state.ColorAdjustments.ColorFilter);
         Assert.Equal(0f, state.ColorAdjustments.HueShift);
         Assert.Equal(0f, state.ColorAdjustments.Saturation);
+        Assert.True(state.Shadows.InterCascadeBorders);
+        Assert.Equal(500f, state.Shadows.MaxShadowDistance);
+        Assert.Equal(1f, state.Shadows.DirectionalTransmissionMultiplier);
+        Assert.Equal(4, state.Shadows.CascadeShadowSplitCount);
+        Assert.Equal(0.05f, state.Shadows.CascadeShadowSplit0, precision: 5);
+        Assert.Equal(0.15f, state.Shadows.CascadeShadowSplit1, precision: 5);
+        Assert.Equal(0.3f, state.Shadows.CascadeShadowSplit2, precision: 5);
+        Assert.Equal(0.2f, state.Shadows.CascadeShadowBorder0, precision: 5);
+        Assert.Equal(0.2f, state.Shadows.CascadeShadowBorder1, precision: 5);
+        Assert.Equal(0.2f, state.Shadows.CascadeShadowBorder2, precision: 5);
+        Assert.Equal(0.2f, state.Shadows.CascadeShadowBorder3, precision: 5);
+    }
+
+    [Fact]
+    public void Evaluate_ShadowSettings_AppliesDefaultProfileAndBlendsLocalVolumeOverrides()
+    {
+        var defaultProfile = new Scene3DHdrpVolume(
+            IsGlobal: true, Priority: float.NegativeInfinity, Weight: 1f, BlendDistance: 0f, Layer: 0,
+            ShadowSettings: new Scene3DHdrpShadowSettingsOverride(
+                InterCascadeBorders: true,
+                MaxShadowDistance: 35f,
+                CascadeShadowSplitCount: 2,
+                CascadeShadowBorder0: 0.05f,
+                CascadeShadowBorder1: 0.1f));
+
+        // Without scene volumes, DefaultProfile overrides C# defaults while preserving non-overridden splits
+        var defaultOnly = HdrpVolumeSettings.Evaluate(new Scene3DHdrpVolumeStack(defaultProfile, []), Vec3.Zero);
+        Assert.Equal(35f, defaultOnly.Shadows.MaxShadowDistance, precision: 5);
+        Assert.Equal(2, defaultOnly.Shadows.CascadeShadowSplitCount);
+        Assert.Equal(0.05f, defaultOnly.Shadows.CascadeShadowSplit0, precision: 5);
+        Assert.Equal(0.15f, defaultOnly.Shadows.CascadeShadowSplit1, precision: 5);
+        Assert.Equal(0.3f, defaultOnly.Shadows.CascadeShadowSplit2, precision: 5);
+        Assert.Equal(0.05f, defaultOnly.Shadows.CascadeShadowBorder0, precision: 5);
+        Assert.Equal(0.1f, defaultOnly.Shadows.CascadeShadowBorder1, precision: 5);
+        Assert.Equal(0.2f, defaultOnly.Shadows.CascadeShadowBorder2, precision: 5);
+
+        // Local volume overrides DefaultProfile inside its BoxCollider and blends across BlendDistance
+        var localCollider = new Scene3DVolumeCollider(
+            Center: new Vec3(20f, 0f, 0f),
+            Rotation: Quat.Identity,
+            Extents: new Vec3(2f, 2f, 2f),
+            Radius: 0f);
+        var localVol = new Scene3DHdrpVolume(
+            IsGlobal: false, Priority: 10f, Weight: 1f, BlendDistance: 4f, Layer: 0,
+            Colliders: [localCollider],
+            ShadowSettings: new Scene3DHdrpShadowSettingsOverride(
+                InterCascadeBorders: false,
+                MaxShadowDistance: 100f,
+                DirectionalTransmissionMultiplier: 0.5f,
+                CascadeShadowSplitCount: 4,
+                CascadeShadowSplit0: 0.125f,
+                CascadeShadowSplit1: 0.375f,
+                CascadeShadowSplit2: 0.8f,
+                CascadeShadowBorder0: 0.125f,
+                CascadeShadowBorder1: 0.55f,
+                CascadeShadowBorder2: 1f,
+                CascadeShadowBorder3: 1f));
+
+        var stack = new Scene3DHdrpVolumeStack(defaultProfile, [localVol]);
+
+        // Outside local blend range (x=0, dist to box face x=18 is 18 > 4) -> DefaultProfile applies
+        var outside = HdrpVolumeSettings.Evaluate(stack, Vec3.Zero, volumeLayerMask: 1u);
+        Assert.Equal(35f, outside.Shadows.MaxShadowDistance, precision: 4);
+        Assert.Equal(2, outside.Shadows.CascadeShadowSplitCount);
+        Assert.True(outside.Shadows.InterCascadeBorders);
+
+        // Halfway in blend range (x=16, dist=2, blend=4 -> w=0.5)
+        var half = HdrpVolumeSettings.Evaluate(stack, new Vec3(16f, 0f, 0f), volumeLayerMask: 1u);
+        Assert.Equal(67.5f, half.Shadows.MaxShadowDistance, precision: 4);
+        Assert.Equal(3, half.Shadows.CascadeShadowSplitCount);
+        Assert.Equal(0.75f, half.Shadows.DirectionalTransmissionMultiplier, precision: 4);
+
+        // Inside local volume (x=20 -> w=1)
+        var inside = HdrpVolumeSettings.Evaluate(stack, new Vec3(20f, 0f, 0f), volumeLayerMask: 1u);
+        Assert.False(inside.Shadows.InterCascadeBorders);
+        Assert.Equal(100f, inside.Shadows.MaxShadowDistance, precision: 4);
+        Assert.Equal(4, inside.Shadows.CascadeShadowSplitCount);
+        Assert.Equal(0.125f, inside.Shadows.CascadeShadowSplit0, precision: 5);
+        Assert.Equal(0.375f, inside.Shadows.CascadeShadowSplit1, precision: 5);
+        Assert.Equal(0.8f, inside.Shadows.CascadeShadowSplit2, precision: 5);
+        Assert.Equal(1f, inside.Shadows.CascadeShadowBorder3, precision: 5);
+    }
+
+    [Fact]
+    public void ComputeDecalProjectorTransform_HandlesScaleModeNegativeScaleAndNonZeroOffset()
+    {
+        // 1. ScaleInvariant ignores hierarchy lossyScale, projects along +Z (box -Y), and applies pivot offset
+        HdrpVolumeSettings.ComputeDecalProjectorTransform(
+            worldPosLH: new Vec3(10f, 20f, 30f),
+            worldRotLH: Quat.Identity,
+            lossyScaleLH: new Vec3(5f, 6f, 7f),
+            scaleMode: 0,
+            size: new Vec3(2f, 4f, 6f), // W=2 (X), H=4 (Y), Depth=6 (Z)
+            offset: new Vec3(1f, 2f, 3f),
+            out var d2wInv,
+            out var rotInv,
+            out var minInv,
+            out var maxInv,
+            out var centerInv,
+            out float radiusInv);
+
+        Assert.True(d2wInv.GetDeterminant() > 0f);
+        AssertVec3Equal(new Vec3(11f, 22f, 33f), centerInv);
+        Assert.Equal(0.5f * MathF.Sqrt(2f * 2f + 4f * 4f + 6f * 6f), radiusInv, precision: 4);
+        AssertVec3Equal(new Vec3(10f, 20f, 30f), minInv);
+        AssertVec3Equal(new Vec3(12f, 24f, 36f), maxInv);
+        // Box +Y is opposite projection (+Z), so box +Y points along -Z
+        var rotMatInv = Mat4.CreateFromQuaternion(rotInv);
+        AssertVec3Equal(new Vec3(1f, 0f, 0f), new Vec3(rotMatInv.M11, rotMatInv.M12, rotMatInv.M13));
+        AssertVec3Equal(new Vec3(0f, 0f, -1f), new Vec3(rotMatInv.M21, rotMatInv.M22, rotMatInv.M23));
+        AssertVec3Equal(new Vec3(0f, 1f, 0f), new Vec3(rotMatInv.M31, rotMatInv.M32, rotMatInv.M33));
+
+        // 2. InheritFromHierarchy scales size & offset by lossyScale
+        HdrpVolumeSettings.ComputeDecalProjectorTransform(
+            worldPosLH: Vec3.Zero,
+            worldRotLH: Quat.Identity,
+            lossyScaleLH: new Vec3(2f, 3f, 4f),
+            scaleMode: 1,
+            size: new Vec3(1f, 1f, 1f),
+            offset: new Vec3(1f, 2f, 3f),
+            out var d2wInherit,
+            out _,
+            out _,
+            out _,
+            out var centerInherit,
+            out float radiusInherit);
+
+        Assert.True(d2wInherit.GetDeterminant() > 0f);
+        AssertVec3Equal(new Vec3(2f, 6f, 12f), centerInherit);
+        Assert.Equal(0.5f * MathF.Sqrt(4f + 9f + 16f), radiusInherit, precision: 4);
+
+        // 3. InheritFromHierarchy with negative Z scale flips rotAdj (+PI/2), preserves offset sign and positive determinant
+        HdrpVolumeSettings.ComputeDecalProjectorTransform(
+            worldPosLH: Vec3.Zero,
+            worldRotLH: Quat.Identity,
+            lossyScaleLH: new Vec3(1f, 1f, -1f),
+            scaleMode: 1,
+            size: new Vec3(2f, 4f, 6f),
+            offset: new Vec3(1f, 2f, 3f),
+            out var d2wNegZ,
+            out var rotNegZ,
+            out _,
+            out _,
+            out var centerNegZ,
+            out _);
+
+        Assert.True(d2wNegZ.GetDeterminant() > 0f);
+        AssertVec3Equal(new Vec3(1f, 2f, -3f), centerNegZ);
+        var rotMatNegZ = Mat4.CreateFromQuaternion(rotNegZ);
+        AssertVec3Equal(new Vec3(0f, 0f, 1f), new Vec3(rotMatNegZ.M21, rotMatNegZ.M22, rotMatNegZ.M23));
+
+        // 4. InheritFromHierarchy with negative X scale preserves positive determinant (so backface culling works)
+        HdrpVolumeSettings.ComputeDecalProjectorTransform(
+            worldPosLH: Vec3.Zero,
+            worldRotLH: Quat.CreateFromAxisAngle(Vec3.UnitY, MathF.PI * 0.25f),
+            lossyScaleLH: new Vec3(-2f, 1f, 1f),
+            scaleMode: 1,
+            size: new Vec3(2f, 2f, 2f),
+            offset: Vec3.Zero,
+            out var d2wNegX,
+            out _,
+            out var minRot,
+            out var maxRot,
+            out _,
+            out _);
+
+        Assert.True(d2wNegX.GetDeterminant() > 0f);
+        // Tight AABB must enclose all 8 corners of [-0.5, 0.5]^3
+        for (int cx = -1; cx <= 1; cx += 2)
+        for (int cy = -1; cy <= 1; cy += 2)
+        for (int cz = -1; cz <= 1; cz += 2)
+        {
+            var corner = Vec3.Transform(new Vec3(0.5f * cx, 0.5f * cy, 0.5f * cz), d2wNegX);
+            Assert.True(corner.X >= minRot.X - 1e-4f && corner.X <= maxRot.X + 1e-4f);
+            Assert.True(corner.Y >= minRot.Y - 1e-4f && corner.Y <= maxRot.Y + 1e-4f);
+            Assert.True(corner.Z >= minRot.Z - 1e-4f && corner.Z <= maxRot.Z + 1e-4f);
+        }
+    }
+
+    [Fact]
+    public void ComputeDecalProjectorDrawParams_PacksSwappedNormalToWorldAngleFadeAndDistanceCull()
+    {
+        HdrpVolumeSettings.ComputeDecalProjectorTransform(
+            worldPosLH: new Vec3(0f, 0f, 10f),
+            worldRotLH: Quat.Identity,
+            lossyScaleLH: Vec3.One,
+            scaleMode: 0,
+            size: new Vec3(2f, 2f, 2f),
+            offset: Vec3.Zero,
+            out var decalToWorld,
+            out var resolvedRot,
+            out var boundsMin,
+            out var boundsMax,
+            out var center,
+            out float radius);
+
+        var projector = new Scene3DHdrpDecalProjectorInfo(
+            Name: "TestDecal",
+            GameObjectPathId: 100L,
+            Layer: 0,
+            MaterialName: "DecalMat",
+            MaterialSourceFileName: "CAB-mat",
+            MaterialOriginalPath: null,
+            MaterialPathId: 200L,
+            DecalToWorldLH: decalToWorld,
+            ResolvedRotationLH: resolvedRot,
+            WorldBoundsMinLH: boundsMin,
+            WorldBoundsMaxLH: boundsMax,
+            BoundingCenterLH: center,
+            BoundingRadius: radius,
+            DrawDistance: 50f,
+            FadeScale: 0.5f,
+            StartAngleFade: 18f,
+            EndAngleFade: 108f,
+            UVScale: new Vec2(2f, 3f),
+            UVBias: new Vec2(0.25f, 0.75f),
+            FadeFactor: 0.8f,
+            DecalLayerMask: 0x5u,
+            AffectsTransparency: false,
+            ScaleMode: 0,
+            Size: new Vec3(2f, 2f, 2f),
+            Offset: Vec3.Zero);
+
+        // Inside close range -> fadeDist = 1, combined fade = 0.8 * 0.5 = 0.4
+        Assert.True(HdrpVolumeSettings.ComputeDecalProjectorDrawParams(
+            in projector,
+            eyeUnity: new Vec3(0f, 0f, 10f),
+            globalDrawDistance: 1000f,
+            materialDecalBlend: 0.5f,
+            out var normalToWorld,
+            out float effectiveFade));
+
+        Assert.Equal(0.4f, effectiveFade, precision: 5);
+        // Verify Y/Z row swap in _NormalToWorld:
+        // Row1 = (boxX, uvScale.X) = (1, 0, 0, 2)
+        // Row2 = (boxZ, uvScale.Y) = (0, 1, 0, 3)
+        // Row3 = (boxY, uvBias.X)  = (0, 0, -1, 0.25)
+        // Row4 = (fade, angleFadeX, angleFadeY, uvBias.Y)
+        Assert.Equal(1f, normalToWorld.M11, precision: 5);
+        Assert.Equal(0f, normalToWorld.M12, precision: 5);
+        Assert.Equal(0f, normalToWorld.M13, precision: 5);
+        Assert.Equal(2f, normalToWorld.M14, precision: 5);
+
+        Assert.Equal(0f, normalToWorld.M21, precision: 5);
+        Assert.Equal(1f, normalToWorld.M22, precision: 5);
+        Assert.Equal(0f, normalToWorld.M23, precision: 5);
+        Assert.Equal(3f, normalToWorld.M24, precision: 5);
+
+        Assert.Equal(0f, normalToWorld.M31, precision: 5);
+        Assert.Equal(0f, normalToWorld.M32, precision: 5);
+        Assert.Equal(-1f, normalToWorld.M33, precision: 5);
+        Assert.Equal(0.25f, normalToWorld.M34, precision: 5);
+
+        // s = 18/180 = 0.1, e = 108/180 = 0.6, r = 0.5 -> angleFadeX = (2/9)/0.5 = 4/9, angleFadeY = (0.6 - 0.5)/0.5 = 0.2
+        Assert.Equal(0.4f, normalToWorld.M41, precision: 5);
+        Assert.Equal(4f / 9f, normalToWorld.M42, precision: 5);
+        Assert.Equal(0.2f, normalToWorld.M43, precision: 5);
+        Assert.Equal(0.75f, normalToWorld.M44, precision: 5);
+
+        // Angle fade disabled when StartAngleFade == 180 -> angleFade = (0, 0)
+        var noAngleFade = projector with { StartAngleFade = 180f, EndAngleFade = 180f };
+        Assert.True(HdrpVolumeSettings.ComputeDecalProjectorDrawParams(
+            in noAngleFade, new Vec3(0f, 0f, 10f), 1000f, 1f, out var ntwNoAngle, out _));
+        Assert.Equal(0f, ntwNoAngle.M42);
+        Assert.Equal(0f, ntwNoAngle.M43);
+
+        // Distance fade halfway through fade region: maxDist = 50 + radius; fade region = [0.5 * maxDist, maxDist]
+        float maxDist = 50f + radius;
+        float threeQuarterDist = 0.75f * maxDist;
+        Assert.True(HdrpVolumeSettings.ComputeDecalProjectorDrawParams(
+            in projector, new Vec3(0f, 0f, 10f + threeQuarterDist), 1000f, 1f, out _, out float faded));
+        Assert.Equal(0.5f * 0.8f, faded, precision: 4);
+
+        // Distance cull when dist >= min(DrawDistance, globalDrawDistance) + radius
+        Assert.False(HdrpVolumeSettings.ComputeDecalProjectorDrawParams(
+            in projector, new Vec3(0f, 0f, 10f + maxDist), 1000f, 1f, out _, out _));
+
+        // Global draw distance cap culls closer than projector DrawDistance
+        Assert.False(HdrpVolumeSettings.ComputeDecalProjectorDrawParams(
+            in projector, new Vec3(0f, 0f, 10f + 20f + radius), globalDrawDistance: 20f, 1f, out _, out _));
+
+        // Zero material blend culls immediately
+        Assert.False(HdrpVolumeSettings.ComputeDecalProjectorDrawParams(
+            in projector, new Vec3(0f, 0f, 10f), 1000f, materialDecalBlend: 0f, out _, out _));
+    }
+
+    [Fact]
+    public void ReadHdrpLight_ParsesShadowFieldsResolvesTiersAndConvertsTintToLinear()
+    {
+        var frame = new Scene3DHdrpFrameSettings(
+            LightLayers: true, Decals: true, DecalBufferCount: 4, DecalLayers: true, DecalDrawDistance: 1000f,
+            DirectionalShadowResolution0: 256, DirectionalShadowResolution1: 512, DirectionalShadowResolution2: 1024, DirectionalShadowResolution3: 2048,
+            PunctualShadowResolution0: 128, PunctualShadowResolution1: 256, PunctualShadowResolution2: 512, PunctualShadowResolution3: 1024);
+
+        var dirBase = new Scene3DLightInfo(
+            "Sun", LightType.Directional, new Vec3(0f, -1f, 0f), Vec3.One, 1.5f, 10f, true,
+            ShadowType: 1, RenderingLayerMask: 0xA5u, OcclusionMaskChannel: 0);
+        var dirFields = new System.Collections.Hashtable
+        {
+            ["m_LinkShadowLayers"] = true,
+            ["m_LightlayersMask"] = 1,
+            ["m_InnerSpotPercent"] = 0f,
+            ["m_LightDimmer"] = 1.8f,
+            ["m_ShapeRadius"] = 0.025f,
+            ["m_FadeDistance"] = 10000f,
+            ["m_ApplyRangeAttenuation"] = true,
+            ["m_AffectDiffuse"] = true,
+            ["m_AffectSpecular"] = true,
+            ["m_SpotLightShape"] = 0,
+            ["m_ShadowDimmer"] = 0.95f,
+            ["m_ShadowTint"] = new System.Collections.Hashtable { ["r"] = 0.5f, ["g"] = 0.04045f, ["b"] = 0f, ["a"] = 1f },
+            ["m_PenumbraTint"] = true,
+            ["m_NormalBias"] = 0.75f,
+            ["m_SlopeBias"] = 0.5f,
+            ["m_ShadowNearPlane"] = 0.1f,
+            ["m_ShadowFadeDistance"] = 100f,
+            ["m_ShadowResolution"] = new System.Collections.Hashtable { ["m_UseOverride"] = false, ["m_Override"] = 512, ["m_Level"] = 2 },
+            ["m_UseCustomSpotLightShadowCone"] = false,
+            ["m_CustomSpotLightShadowCone"] = 30f
+        };
+
+        var dirLight = SceneCameraReader.ReadHdrpLight(dirBase, dirFields, frame);
+        Assert.NotNull(dirLight.Hdrp);
+        var hd = dirLight.Hdrp!.Value;
+        Assert.True(hd.CastsShadows);
+        Assert.Equal(0.95f, hd.ShadowDimmer, precision: 5);
+        Assert.Equal(MathF.Pow((0.5f + 0.055f) / 1.055f, 2.4f), hd.ShadowTintLinear.X, precision: 5);
+        Assert.Equal(0.04045f / 12.92f, hd.ShadowTintLinear.Y, precision: 5);
+        Assert.Equal(0f, hd.ShadowTintLinear.Z);
+        Assert.True(hd.PenumbraTint);
+        Assert.Equal(0.75f, hd.NormalBias);
+        Assert.Equal(0.5f, hd.SlopeBias);
+        Assert.Equal(0.1f, hd.ShadowNearPlane);
+        Assert.Equal(100f, hd.ShadowFadeDistance);
+        Assert.Equal(1024, hd.ShadowResolution);
+        Assert.Equal(0, hd.ShadowMaskChannel);
+
+        // Spot light with explicit resolution override and custom shadow cone
+        var spotBase = new Scene3DLightInfo("Spot", LightType.Spot, Vec3.Zero, Vec3.One, 100f, 20f, true, ShadowType: 1, OcclusionMaskChannel: -1);
+        dirFields["m_ShadowResolution"] = new System.Collections.Hashtable { ["m_UseOverride"] = true, ["m_Override"] = 768, ["m_Level"] = 0 };
+        dirFields["m_UseCustomSpotLightShadowCone"] = true;
+        dirFields["m_CustomSpotLightShadowCone"] = 65f;
+        var spotLight = SceneCameraReader.ReadHdrpLight(spotBase, dirFields, frame);
+        Assert.Equal(768, spotLight.Hdrp!.Value.ShadowResolution);
+        Assert.True(spotLight.Hdrp.Value.UseCustomSpotShadowCone);
+        Assert.Equal(65f, spotLight.Hdrp.Value.CustomSpotShadowCone);
+        Assert.Equal(-1, spotLight.Hdrp.Value.ShadowMaskChannel);
+
+        // Shadow dimmer 0 disables CastsShadows even when Light.m_Shadows.m_Type == 1
+        dirFields["m_ShadowDimmer"] = 0f;
+        var noShadow = SceneCameraReader.ReadHdrpLight(spotBase, dirFields, frame);
+        Assert.False(noShadow.Hdrp!.Value.CastsShadows);
     }
 
     [Fact]
@@ -283,11 +637,11 @@ public sealed class HdrpVolumeSettingsTests
     }
 
     [Fact]
-    public void SqliteScene3DLayoutCacheV27_RoundTripsHdrpVolumesCamerasAndProbeFields()
+    public void SqliteScene3DLayoutCacheV28_RoundTripsHdrpShadowsDecalsVolumesCamerasAndProbes()
     {
-        Assert.Equal(27, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(28, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
-        // Ensure zero AssetStudio.Object retention across all new HDRP model types
+        // Ensure zero AssetStudio.Object retention across all HDRP model types
         foreach (var modelType in new[]
         {
             typeof(Scene3DHdrpCameraData),
@@ -300,8 +654,12 @@ public sealed class HdrpVolumeSettingsTests
             typeof(Scene3DHdrpExposureOverride),
             typeof(Scene3DHdrpTonemappingOverride),
             typeof(Scene3DHdrpColorAdjustmentsOverride),
+            typeof(Scene3DHdrpShadowSettingsOverride),
             typeof(Scene3DHdrpVolume),
-            typeof(Scene3DHdrpVolumeStack)
+            typeof(Scene3DHdrpVolumeStack),
+            typeof(Scene3DHdrpLight),
+            typeof(Scene3DHdrpFrameSettings),
+            typeof(Scene3DHdrpDecalProjectorInfo)
         })
         {
             var members = modelType.GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -312,7 +670,10 @@ public sealed class HdrpVolumeSettingsTests
 
         var defaultProfile = new Scene3DHdrpVolume(
             IsGlobal: true, Priority: float.NegativeInfinity, Weight: 1f, BlendDistance: 0f, Layer: 0,
-            Tonemapping: new Scene3DHdrpTonemappingOverride(Scene3DHdrpTonemappingMode.Aces));
+            Tonemapping: new Scene3DHdrpTonemappingOverride(Scene3DHdrpTonemappingMode.Aces),
+            ShadowSettings: new Scene3DHdrpShadowSettingsOverride(
+                InterCascadeBorders: true, MaxShadowDistance: 35f, CascadeShadowSplitCount: 2,
+                CascadeShadowBorder0: 0.05f, CascadeShadowBorder1: 0.1f));
 
         var localCollider = new Scene3DVolumeCollider(new Vec3(1f, 2f, 3f), Quat.Identity, new Vec3(4f, 5f, 6f), 0f);
         var fullVolume = new Scene3DHdrpVolume(
@@ -340,7 +701,19 @@ public sealed class HdrpVolumeSettingsTests
             IndirectLighting: new Scene3DHdrpIndirectLightingOverride(3f, 173u, 2.5f, 255u, 1.2f),
             Exposure: new Scene3DHdrpExposureOverride(Scene3DHdrpExposureMode.AutomaticHistogram, 14.5f, -0.2f, -2.2f, -1.0f),
             Tonemapping: new Scene3DHdrpTonemappingOverride(Scene3DHdrpTonemappingMode.Neutral),
-            ColorAdjustments: new Scene3DHdrpColorAdjustmentsOverride(0.1f, 5f, new Vec3(0.95f, 0.98f, 1f), -4f, 8f));
+            ColorAdjustments: new Scene3DHdrpColorAdjustmentsOverride(0.1f, 5f, new Vec3(0.95f, 0.98f, 1f), -4f, 8f),
+            ShadowSettings: new Scene3DHdrpShadowSettingsOverride(
+                InterCascadeBorders: false,
+                MaxShadowDistance: 80f,
+                DirectionalTransmissionMultiplier: 0.9f,
+                CascadeShadowSplitCount: 3,
+                CascadeShadowSplit0: 0.125f,
+                CascadeShadowSplit1: 0.375f,
+                CascadeShadowSplit2: 0.8f,
+                CascadeShadowBorder0: 0.125f,
+                CascadeShadowBorder1: 0.55f,
+                CascadeShadowBorder2: 1f,
+                CascadeShadowBorder3: 1f));
 
         var hdCam = new Scene3DCameraInfo(
             new Scene3DAssetRef("CAB-scene", 7L, "CAB-scene#7"), "MainCamera",
@@ -371,15 +744,72 @@ public sealed class HdrpVolumeSettingsTests
             GameObjectPathId = 12345L
         };
 
+        var hdLight = new Scene3DLightInfo(
+            "Sun", LightType.Directional, new Vec3(0f, -1f, 0f), Vec3.One, 2.7f, 10f, true,
+            ShadowType: 1, OcclusionMaskChannel: 0)
+        {
+            Hdrp = new Scene3DHdrpLight(
+                Radius: 0.025f, FadeDistance: 10000f, ApplyRangeAttenuation: true,
+                AffectDiffuse: true, AffectSpecular: true, SpotShape: 0,
+                CastsShadows: true, ShadowDimmer: 0.95f, ShadowTintLinear: new Vec3(0.05f, 0.1f, 0.2f),
+                PenumbraTint: true, NormalBias: 0.75f, SlopeBias: 0.5f, ShadowNearPlane: 0.1f,
+                ShadowFadeDistance: 100f, ShadowResolution: 1024, ShadowMaskChannel: 0,
+                UseCustomSpotShadowCone: true, CustomSpotShadowCone: 72f)
+        };
+
+        HdrpVolumeSettings.ComputeDecalProjectorTransform(
+            new Vec3(4f, 5f, 6f), Quat.CreateFromAxisAngle(Vec3.UnitY, 0.3f), Vec3.One, 0,
+            new Vec3(3f, 2f, 1f), new Vec3(0f, 0f, 0.5f),
+            out var decalD2w, out var decalRot, out var decalMin, out var decalMax, out var decalCenter, out float decalRadius);
+
+        var decalProjector = new Scene3DHdrpDecalProjectorInfo(
+            Name: "WallStain",
+            GameObjectPathId: 9001L,
+            Layer: 3,
+            MaterialName: "M_Decal_Stain",
+            MaterialSourceFileName: "CAB-decalmat",
+            MaterialOriginalPath: "bundles/decal.bundle",
+            MaterialPathId: 4444L,
+            DecalToWorldLH: decalD2w,
+            ResolvedRotationLH: decalRot,
+            WorldBoundsMinLH: decalMin,
+            WorldBoundsMaxLH: decalMax,
+            BoundingCenterLH: decalCenter,
+            BoundingRadius: decalRadius,
+            DrawDistance: 120f,
+            FadeScale: 0.85f,
+            StartAngleFade: 10f,
+            EndAngleFade: 95f,
+            UVScale: new Vec2(1.5f, 2f),
+            UVBias: new Vec2(0.1f, 0.2f),
+            FadeFactor: 0.75f,
+            DecalLayerMask: 0x4u,
+            AffectsTransparency: true,
+            ScaleMode: 1,
+            Size: new Vec3(3f, 2f, 1f),
+            Offset: new Vec3(0f, 0f, 0.5f),
+            SourceFileName: "CAB-scene");
+
+        var expectedSettings = new Scene3DHdrpFrameSettings(
+            LightLayers: true, Decals: true, DecalBufferCount: 4,
+            DecalSurfaceGradient: false, HighPrecisionDecalNormal: false,
+            DecalLayers: true, DecalDrawDistance: 750f,
+            DirectionalShadowResolution0: 256, DirectionalShadowResolution1: 512,
+            DirectionalShadowResolution2: 1024, DirectionalShadowResolution3: 2048,
+            PunctualShadowResolution0: 128, PunctualShadowResolution1: 256,
+            PunctualShadowResolution2: 512, PunctualShadowResolution3: 1024);
+
         var snapshot = new Scene3DPreviewSnapshot
         {
             SceneTitle = "HdrpRoundtrip",
+            SceneLights = [hdLight],
             Environment = new Scene3DEnvironmentInfo
             {
                 ActiveRenderPipeline = "HDRP",
-                HdrpSettings = new Scene3DHdrpFrameSettings(true, true, 4),
+                HdrpSettings = expectedSettings,
                 Cameras = [hdCam],
-                HdrpVolumes = new Scene3DHdrpVolumeStack(defaultProfile, [fullVolume], LensAttenuationMode: 1, DefaultVolumeLayerMask: 0x11u)
+                HdrpVolumes = new Scene3DHdrpVolumeStack(defaultProfile, [fullVolume], LensAttenuationMode: 1, DefaultVolumeLayerMask: 0x11u),
+                HdrpDecalProjectors = [decalProjector]
             },
             ReflectionProbes = [hdProbe]
         };
@@ -393,11 +823,13 @@ public sealed class HdrpVolumeSettingsTests
         Assert.NotNull(env);
         Assert.False(env!.UsesUniversalPipeline);
         Assert.Null(env.CameraVolumes);
+        Assert.Equal(expectedSettings, env.HdrpSettings);
         Assert.NotNull(env.HdrpVolumes);
         Assert.Equal(1, env.HdrpVolumes!.LensAttenuationMode);
         Assert.Equal(0x11u, env.HdrpVolumes.DefaultVolumeLayerMask);
         Assert.NotNull(env.HdrpVolumes.DefaultProfile);
         Assert.Equal(Scene3DHdrpTonemappingMode.Aces, env.HdrpVolumes.DefaultProfile!.Tonemapping!.Mode);
+        Assert.Equal(defaultProfile.ShadowSettings, env.HdrpVolumes.DefaultProfile.ShadowSettings);
 
         var vol = Assert.Single(env.HdrpVolumes.Volumes);
         Assert.False(vol.IsGlobal);
@@ -414,6 +846,13 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(fullVolume.Exposure, vol.Exposure);
         Assert.Equal(fullVolume.Tonemapping, vol.Tonemapping);
         Assert.Equal(fullVolume.ColorAdjustments, vol.ColorAdjustments);
+        Assert.Equal(fullVolume.ShadowSettings, vol.ShadowSettings);
+
+        var rehydratedLight = Assert.Single(rehydrated.SceneLights);
+        Assert.Equal(hdLight.Hdrp, rehydratedLight.Hdrp);
+
+        var rehydratedDecal = Assert.Single(env.HdrpDecalProjectors);
+        Assert.Equal(decalProjector, rehydratedDecal);
 
         var cam = Assert.Single(env.Cameras);
         Assert.Equal(hdCam.Hdrp, cam.Hdrp);
@@ -449,6 +888,8 @@ public sealed class HdrpVolumeSettingsTests
         AddMonoScript(file, 19, "Tonemapping", "UnityEngine.Rendering.HighDefinition");
         AddMonoScript(file, 20, "IndirectLightingController", "UnityEngine.Rendering.HighDefinition");
         AddMonoScript(file, 21, "ColorAdjustments", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 22, "HDShadowSettings", "UnityEngine.Rendering.HighDefinition");
+        AddMonoScript(file, 23, "DecalProjector", "UnityEngine.Rendering.HighDefinition");
 
         // Build binary backing stream for all stripped MonoBehaviours & settings
         using var backing = new MemoryStream();
@@ -485,27 +926,58 @@ public sealed class HdrpVolumeSettingsTests
             w.Write(new byte[11 * 4]); // water..litShaderMode
             WriteEmptyScalableSetting(w); // planar
             WriteEmptyScalableSetting(w); // cube
-            WriteAlignedBool(w, false); // supportDecals = false
+            WriteAlignedBool(w, true); // supportDecals
+            WriteAlignedBool(w, true); // supportDecalLayers
+            WriteAlignedBool(w, false); // supportSurfaceGradient
+            WriteAlignedBool(w, false); // decalNormalBufferHP
+            w.Write(new byte[13 * 4]); // through supportedRayTracingMode
+            w.Write(new byte[26 * 4]); // GlobalLightLoopSettings
+            w.Write(new byte[13 * 4]); // shadow requests, quality and atlas settings
+            WriteIntScalableSetting(w, 256, 512, 1024, 2048); // directional shadow resolutions
+            WriteIntScalableSetting(w, 128, 256, 512, 1024);  // punctual shadow resolutions
+            WriteEmptyScalableSetting(w); // area shadow resolutions
+            w.Write(new byte[6 * 4]); // shadow limits
+            w.Write(750); // decalSettings.drawDistance
+            w.Write(2048); // decalSettings.atlasWidth
+            w.Write(2048); // decalSettings.atlasHeight
+            WriteAlignedBool(w, true); // decalSettings.perChannelMask -> DECALS_4RT
         });
 
         // HDRenderPipelineGlobalSettings #101 (hash 4AA3BCED95EE2A788E37E2BCD7D188F9) -> default profile #200
         AddMonoBehaviour(file, bw, 101, 0, 1, 11, "HDRPGlobalSettings", "4AA3BCED95EE2A788E37E2BCD7D188F9", w =>
         {
             WritePPtr(w, 0, 200); // m_DefaultVolumeProfile
-            w.Write(1UL << 30);   // camera FrameSettings.bitDatas.data1 (LightLayerBit)
+            w.Write((1UL << 30) | (1UL << 12)); // camera FrameSettings.bitDatas.data1 (LightLayers | Decals)
+            w.Write(1UL << (96 - 64));          // camera FrameSettings.bitDatas.data2 (DecalLayers bit 96)
         });
 
-        // Default VolumeProfile #200 containing an INACTIVE Tonemapping (#201, active=0 -> must be skipped!)
+        // Default VolumeProfile #200 containing an INACTIVE Tonemapping (#201) + ACTIVE HDShadowSettings (#202)
         AddMonoBehaviour(file, bw, 200, 0, 1, 13, "DefaultProfile", "415316B9BBC4E339C901A46503E2790B", w =>
         {
-            w.Write(1);
+            w.Write(2);
             WritePPtr(w, 0, 201);
+            WritePPtr(w, 0, 202);
         });
         AddMonoBehaviour(file, bw, 201, 0, 1, 19, "DefaultTonemap", "576439E4EC96257377C83E3FB18A7D38", w =>
         {
             WriteAlignedBool(w, false); // active = 0 -> skipped!
             WriteAlignedBool(w, true);
             w.Write((int)Scene3DHdrpTonemappingMode.Aces);
+        });
+        AddMonoBehaviour(file, bw, 202, 0, 1, 22, "DefaultShadows", "A5B008DCF3E82B568C0B84066AEF8FC9", w =>
+        {
+            WriteAlignedBool(w, true);  // active
+            WriteAlignedBool(w, true);  // interCascadeBorders
+            WriteFloatParam(w, true, 35f);   // maxShadowDistance
+            WriteFloatParam(w, false, 1f);   // directionalTransmissionMultiplier
+            WriteIntParam(w, true, 2);       // cascadeShadowSplitCount
+            WriteFloatParam(w, false, 0.05f);
+            WriteFloatParam(w, false, 0.15f);
+            WriteFloatParam(w, false, 0.3f);
+            WriteFloatParam(w, true, 0.05f);
+            WriteFloatParam(w, true, 0.1f);
+            WriteFloatParam(w, false, 0f);
+            WriteFloatParam(w, false, 0f);
         });
 
         // Scene Global Volume GO #300 + Transform #301 + Volume #302 -> Profile #310
@@ -541,16 +1013,17 @@ public sealed class HdrpVolumeSettingsTests
             w.Write((int)Scene3DHdrpTonemappingMode.Aces);
         });
 
-        // Active Profile #310 with VisualEnvironment (#311), HDRISky (#312), Exposure (#313), Tonemapping (#314), Indirect (#315), ColorAdj (#316)
+        // Active Profile #310 with VisualEnvironment (#311), HDRISky (#312), Exposure (#313), Tonemapping (#314), Indirect (#315), ColorAdj (#316), HDShadowSettings (#317)
         AddMonoBehaviour(file, bw, 310, 0, 1, 13, "SceneProfile", "415316B9BBC4E339C901A46503E2790B", w =>
         {
-            w.Write(6);
+            w.Write(7);
             WritePPtr(w, 0, 311);
             WritePPtr(w, 0, 312);
             WritePPtr(w, 0, 313);
             WritePPtr(w, 0, 314);
             WritePPtr(w, 0, 315);
             WritePPtr(w, 0, 316);
+            WritePPtr(w, 0, 317);
         });
         AddMonoBehaviour(file, bw, 311, 0, 1, 16, "VisualEnvironment", "5C17C888EBEA145BA89EB39B3D43B5DB", w =>
         {
@@ -608,6 +1081,69 @@ public sealed class HdrpVolumeSettingsTests
             WriteFloatParam(w, false, 0f);
             WriteFloatParam(w, true, 8f);
         });
+        AddMonoBehaviour(file, bw, 317, 0, 1, 22, "SceneShadows", "A5B008DCF3E82B568C0B84066AEF8FC9", w =>
+        {
+            WriteAlignedBool(w, true); // active
+            WriteAlignedBool(w, true); // interCascadeBorders
+            WriteFloatParam(w, true, 80f); // maxShadowDistance
+            WriteFloatParam(w, true, 1f);
+            WriteIntParam(w, true, 3); // cascadeShadowSplitCount
+            WriteFloatParam(w, true, 0.125f);
+            WriteFloatParam(w, true, 0.375f);
+            WriteFloatParam(w, true, 0.8f);
+            WriteFloatParam(w, true, 0.125f);
+            WriteFloatParam(w, true, 0.55f);
+            WriteFloatParam(w, true, 1f);
+            WriteFloatParam(w, true, 1f);
+        });
+
+        // Active DecalProjector GO #500 + Transform #501 + DecalProjector #502 (88B stripped binary layout)
+        AddGameObjectAndTransform(file, 500, 501, "DecalActive", isActive: true, layer: 2, components: [501, 502]);
+        AddMonoBehaviour(file, bw, 502, 500, 1, 23, "", "F54EDFE04581A382A1C52F26B9FB69E1", w =>
+        {
+            WritePPtr(w, 0, 999); // m_Material
+            w.Write(150f);        // m_DrawDistance
+            w.Write(0.9f);        // m_FadeScale
+            w.Write(15f);         // m_StartAngleFade
+            w.Write(95f);         // m_EndAngleFade
+            w.Write(2f); w.Write(3f);     // m_UVScale
+            w.Write(0.1f); w.Write(0.2f); // m_UVBias
+            WriteAlignedBool(w, false);   // m_AffectsTransparency
+            w.Write(0x4);         // m_DecalLayerMask
+            w.Write(0);           // m_ScaleMode (ScaleInvariant)
+            w.Write(0f); w.Write(0f); w.Write(0.5f); // m_Offset
+            w.Write(4f); w.Write(2f); w.Write(1f);   // m_Size
+            w.Write(0.75f);       // m_FadeFactor
+            w.Write(2);           // m_Version
+        });
+
+        // Null-material DecalProjector #512 (must be skipped!)
+        AddGameObjectAndTransform(file, 510, 511, "DecalNullMat", isActive: true, layer: 0, components: [511, 512]);
+        AddMonoBehaviour(file, bw, 512, 510, 1, 23, "", "F54EDFE04581A382A1C52F26B9FB69E1", w =>
+        {
+            WritePPtr(w, 0, 0);   // null material
+            w.Write(100f); w.Write(0.9f); w.Write(180f); w.Write(180f);
+            w.Write(1f); w.Write(1f); w.Write(0f); w.Write(0f);
+            WriteAlignedBool(w, false);
+            w.Write(1); w.Write(0);
+            w.Write(0f); w.Write(0f); w.Write(0f);
+            w.Write(1f); w.Write(1f); w.Write(1f);
+            w.Write(1f); w.Write(2);
+        });
+
+        // Inactive DecalProjector #522 (must be skipped!)
+        AddGameObjectAndTransform(file, 520, 521, "DecalInactive", isActive: false, layer: 0, components: [521, 522]);
+        AddMonoBehaviour(file, bw, 522, 520, 1, 23, "", "F54EDFE04581A382A1C52F26B9FB69E1", w =>
+        {
+            WritePPtr(w, 0, 999);
+            w.Write(100f); w.Write(0.9f); w.Write(180f); w.Write(180f);
+            w.Write(1f); w.Write(1f); w.Write(0f); w.Write(0f);
+            WriteAlignedBool(w, false);
+            w.Write(1); w.Write(0);
+            w.Write(0f); w.Write(0f); w.Write(0f);
+            w.Write(1f); w.Write(1f); w.Write(1f);
+            w.Write(1f); w.Write(2);
+        });
 
         // Probe GO #400 + Transform #401 + HDAdditionalReflectionData #402 (stripped binary layout)
         AddGameObjectAndTransform(file, 400, 401, "BakedHdrpProbe", isActive: true, layer: 0, components: [401, 402]);
@@ -656,8 +1192,20 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Null(data.ShaderError);
         Assert.Equal(PlayerRenderPipelineSettings.HighDefinition, data.ActiveRenderPipeline);
         Assert.Null(data.Volumes);
+        Assert.NotNull(data.HdrpSettings);
+        Assert.True(data.HdrpSettings!.Value.Decals);
+        Assert.True(data.HdrpSettings.Value.DecalLayers);
+        Assert.Equal(4, data.HdrpSettings.Value.DecalBufferCount);
+        Assert.Equal(750f, data.HdrpSettings.Value.DecalDrawDistance);
+        Assert.Equal(1024, data.HdrpSettings.Value.ResolveDirectionalShadowResolution(2));
+        Assert.Equal(256, data.HdrpSettings.Value.ResolvePunctualShadowResolution(1));
+
         Assert.NotNull(data.HdrpVolumes);
-        Assert.Null(data.HdrpVolumes!.DefaultProfile); // active=0 component was skipped!
+        Assert.NotNull(data.HdrpVolumes!.DefaultProfile);
+        Assert.Null(data.HdrpVolumes.DefaultProfile!.Tonemapping); // active=0 component was skipped!
+        Assert.NotNull(data.HdrpVolumes.DefaultProfile.ShadowSettings);
+        Assert.Equal(35f, data.HdrpVolumes.DefaultProfile.ShadowSettings!.MaxShadowDistance);
+        Assert.Equal(2, data.HdrpVolumes.DefaultProfile.ShadowSettings.CascadeShadowSplitCount);
 
         var evaluated = HdrpVolumeSettings.Evaluate(data.HdrpVolumes, Vec3.Zero);
         Assert.Equal(Scene3DHdrpSkyType.Hdri, evaluated.SkyType);
@@ -673,6 +1221,32 @@ public sealed class HdrpVolumeSettingsTests
         Assert.Equal(5f, evaluated.ColorAdjustments.Contrast, precision: 4);
         Assert.Equal(8f, evaluated.ColorAdjustments.Saturation, precision: 4);
         Assert.Equal(new Vec3(1f, 0.9f, 0.8f), evaluated.ColorAdjustments.ColorFilter);
+        Assert.Equal(80f, evaluated.Shadows.MaxShadowDistance, precision: 4);
+        Assert.Equal(3, evaluated.Shadows.CascadeShadowSplitCount);
+        Assert.Equal(0.125f, evaluated.Shadows.CascadeShadowSplit0, precision: 5);
+        Assert.Equal(0.375f, evaluated.Shadows.CascadeShadowSplit1, precision: 5);
+        Assert.Equal(0.8f, evaluated.Shadows.CascadeShadowSplit2, precision: 5);
+        Assert.Equal(0.55f, evaluated.Shadows.CascadeShadowBorder1, precision: 5);
+
+        Assert.NotNull(data.HdrpDecalProjectors);
+        var decal = Assert.Single(data.HdrpDecalProjectors!);
+        Assert.Equal("DecalActive", decal.Name);
+        Assert.Equal(500L, decal.GameObjectPathId);
+        Assert.Equal(2, decal.Layer);
+        Assert.Equal(999L, decal.MaterialPathId);
+        Assert.Equal(150f, decal.DrawDistance);
+        Assert.Equal(0.9f, decal.FadeScale);
+        Assert.Equal(15f, decal.StartAngleFade);
+        Assert.Equal(95f, decal.EndAngleFade);
+        Assert.Equal(new Vec2(2f, 3f), decal.UVScale);
+        Assert.Equal(new Vec2(0.1f, 0.2f), decal.UVBias);
+        Assert.Equal(0.75f, decal.FadeFactor);
+        Assert.Equal(0x4u, decal.DecalLayerMask);
+        Assert.False(decal.AffectsTransparency);
+        Assert.Equal(0, decal.ScaleMode);
+        Assert.Equal(new Vec3(4f, 2f, 1f), decal.Size);
+        Assert.Equal(new Vec3(0f, 0f, 0.5f), decal.Offset);
+        AssertVec3Equal(new Vec3(0f, 0f, 0.5f), decal.BoundingCenterLH);
 
         var probe = Assert.Single(probes);
         Assert.True(probe.IsHdrpProbe);
@@ -843,10 +1417,27 @@ public sealed class HdrpVolumeSettingsTests
         bw.Write(0); // schema id string length
     }
 
+    private static void WriteIntScalableSetting(BinaryWriter bw, params int[] values)
+    {
+        bw.Write(values.Length);
+        for (int i = 0; i < values.Length; i++)
+            bw.Write(values[i]);
+        bw.Write(0); // schema id string length
+    }
+
     private static void Align4(BinaryWriter bw)
     {
         long mod = bw.BaseStream.Position % 4;
         if (mod != 0)
             for (long i = 0; i < 4 - mod; i++) bw.Write((byte)0);
+    }
+
+    private static void AssertVec3Equal(Vec3 expected, Vec3 actual, float tolerance = 1e-5f)
+    {
+        Assert.True(
+            MathF.Abs(expected.X - actual.X) <= tolerance
+            && MathF.Abs(expected.Y - actual.Y) <= tolerance
+            && MathF.Abs(expected.Z - actual.Z) <= tolerance,
+            $"Expected {expected}, got {actual} (tol={tolerance}).");
     }
 }

@@ -268,7 +268,9 @@ namespace AssetStudio
             var keywords = stageKeywords.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             return new LegacyShaderPreviewPass(Name, pass.Name, pass.LightMode, keywords,
                 SerializedShaderPreviewState.ReadPassState(definition.Source.m_State, values,
-                    pass.LightMode == "DBufferMesh" ? (keywords.Contains("DECALS_4RT") ? 4 : 3) : 1),
+                    pass.LightMode.Equals("DBufferMesh", StringComparison.OrdinalIgnoreCase)
+                    || pass.LightMode.Equals("DBufferProjector", StringComparison.OrdinalIgnoreCase)
+                        ? (keywords.Contains("DECALS_4RT") ? 4 : 3) : 1),
                 vertexStage ?? ReadStage(vertex, definition.Names), ReadStage(pixel, definition.Names))
             {
                 Geometry = geometry == null ? null : ReadStage(geometry, definition.Names),

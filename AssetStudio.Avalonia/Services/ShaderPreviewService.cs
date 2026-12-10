@@ -143,6 +143,8 @@ internal sealed record ShaderPreviewScene(
     internal IReadOnlyDictionary<string, ShaderPreviewStructuredBufferData>? StructuredBuffers { get; init; }
     internal bool LinearColorSpace { get; init; }
     internal ShaderPreviewDraw? HdrpDepthDraw { get; init; }
+    internal ShaderPreviewDraw? HdrpDecalBufferDepthDraw { get; init; }
+    internal ShaderPreviewDraw? HdrpDecalEmissiveDraw { get; init; }
     internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
 }
@@ -236,6 +238,31 @@ internal static partial class ShaderPreviewService
             fallbackPipelineHint: fallbackPipelineHint);
     }
 
+    internal static ShaderPreviewScene PrepareHdrpDecalProjectorFromReader(ShaderPreviewReader reader,
+        Material? material = null,
+        IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null,
+        CancellationToken cancellationToken = default,
+        bool sceneCameraTextures = true,
+        ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        return PrepareCore(shader: null, reader, material,
+            static (_, _) => { },
+            static _ => null,
+            cancellationToken,
+            lights,
+            pipelineRegistry ?? RenderPipelineRegistry.Default,
+            sceneCameraTextures,
+            cache ?? ShaderPreviewSceneCache.Shared,
+            sceneOptions,
+            forceLinearSkybox: false,
+            isPassCompatible: isPassCompatible,
+            hdrpDecalProjector: true);
+    }
+
     internal static ShaderPreviewScene PrepareSkyboxFromReader(ShaderPreviewReader reader,
         Material? material = null,
         IReadOnlyList<ShaderPreviewLight>? lights = null,
@@ -309,6 +336,27 @@ internal static partial class ShaderPreviewService
             isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass);
     }
 
+    internal static ShaderPreviewScene PrepareHdrpDecalProjectorForScene3D(Shader shader, Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null, ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+    {
+        ArgumentNullException.ThrowIfNull(shader);
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateMaterialShaderReference(shader, material);
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        var effectiveOptions = (sceneOptions ?? Scene3DShaderPrepareOptions.Default) with { ScenePipeline = RenderPipelineKind.Hdrp };
+        return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache,
+            effectiveOptions, forceLinearSkybox: false,
+            isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass,
+            hdrpDecalProjector: true);
+    }
+
     /// <summary>
     /// Prepares a Unity skybox shader (<c>Skybox/Procedural</c>, <c>Skybox/Cubemap</c>, <c>Skybox/6 Sided</c>,
     /// <c>Skybox/Panoramic</c>, or custom skybox shader) for linear HDR rendering in Scene 3D,
@@ -354,7 +402,8 @@ internal static partial class ShaderPreviewService
         RenderPipelineRegistry? pipelineRegistry, bool sceneCameraTextures, ShaderPreviewSceneCache cache,
         Scene3DShaderPrepareOptions? sceneOptions, bool forceLinearSkybox,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null,
-        RenderPipelineKind? fallbackPipelineHint = null)
+        RenderPipelineKind? fallbackPipelineHint = null,
+        bool hdrpDecalProjector = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         bool unity2019_3 = shader?.version is [2019, 3, ..];
@@ -428,7 +477,7 @@ internal static partial class ShaderPreviewService
             && !uiElements
                 ? fallbackPipelineHint
                 : null;
-        if (sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp)
+        if (hdrpDecalProjector || sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp)
         {
             pipelineProvider = HdrpRenderPipelineProvider.Instance;
             subShader = HdrpRenderPipelineProvider.Instance.SelectSceneSubShader(reader)
@@ -558,7 +607,10 @@ internal static partial class ShaderPreviewService
         var allPassDefinitions = passes.Select(item => item.Pass).ToArray();
         int renderQueue = ResolveRenderQueue(material, subShader);
         var hdrpColorPass = pipelineProvider.Kind == RenderPipelineKind.Hdrp
-            ? HdrpRenderPipelineProvider.SelectColorPass(reader.Name, allPassDefinitions, values, renderQueue, sceneOptions?.HdrpSettings) : null;
+            ? (hdrpDecalProjector
+                ? HdrpRenderPipelineProvider.SelectDecalProjectorPass(reader.Name, allPassDefinitions, sceneOptions?.HdrpSettings)
+                : HdrpRenderPipelineProvider.SelectColorPass(reader.Name, allPassDefinitions, values, renderQueue, sceneOptions?.HdrpSettings))
+            : null;
         bool rendering2D = sceneOptions is { UseUniversalPipeline: true, Use2DRenderer: true }
             && geometry != ShaderPreviewGeometry.Skybox;
         var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(allPassDefinitions
@@ -651,8 +703,11 @@ internal static partial class ShaderPreviewService
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
                 var pass = hdrpColorPass != null
-                    ? WithReaderLock(owner, () => HdrpRenderPipelineProvider.PreparePass(
-                        owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions, renderQueue))
+                    ? WithReaderLock(owner, () => hdrpDecalProjector
+                        ? HdrpRenderPipelineProvider.PrepareDecalProjectorPass(
+                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings)
+                        : HdrpRenderPipelineProvider.PreparePass(
+                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions, renderQueue))
                     : PrepareColorPassWithFallback(
                         owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
                         forceLinearSkybox ? null : sceneOptions,
@@ -1010,7 +1065,23 @@ internal static partial class ShaderPreviewService
         ShaderPreviewDraw? shadowCasterDraw = null;
         ShaderPreviewDraw? forwardAddDraw = null;
         ShaderPreviewDraw? hdrpDepthDraw = null;
-        if (sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp && hdrpColorPass is { LightMode: not "DBufferMesh" } && renderQueue <= 2500)
+        ShaderPreviewDraw? hdrpDecalBufferDepthDraw = null;
+        ShaderPreviewDraw? hdrpDecalEmissiveDraw = null;
+        if (hdrpDecalProjector && values.TryGetValue("_AffectEmission", out var affectEmission) && affectEmission.X != 0f)
+        {
+            var emissiveDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+                IsMode(p.Pass, "DecalProjectorForwardEmissive") &&
+                !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
+            if (emissiveDef.Pass != null)
+            {
+                var emissivePass = WithReaderLock(emissiveDef.Reader, () => HdrpRenderPipelineProvider.PrepareDecalProjectorEmissivePass(
+                    emissiveDef.Reader, emissiveDef.Sub, emissiveDef.Pass, enabled, values, effectivePassPredicate, sceneOptions?.HdrpSettings));
+                hdrpDecalEmissiveDraw = new(emissivePass, lights[0]);
+                PrepareInputs(hdrpDecalEmissiveDraw, output: null);
+            }
+        }
+        if (!hdrpDecalProjector && sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp
+            && hdrpColorPass is { LightMode: not ("DBufferMesh" or "DBufferProjector") } && renderQueue <= 2500)
         {
             var color = preparedDraws[0].Pass;
             bool needsDepth = color.State.ZTest == ShaderPreviewDepth.Equal;
@@ -1029,6 +1100,32 @@ internal static partial class ShaderPreviewService
                         depth.Reader, depth.Sub, depth.Pass, enabled, values, effectivePassPredicate, sceneOptions.HdrpSettings, sceneOptions, renderQueue));
                     hdrpDepthDraw = new(pass, lights[0]);
                     PrepareInputs(hdrpDepthDraw, output: null);
+
+                    if (sceneOptions.HdrpSettings is { Decals: true })
+                    {
+                        if (pass.Keywords.Contains("WRITE_DECAL_BUFFER"))
+                        {
+                            hdrpDecalBufferDepthDraw = hdrpDepthDraw;
+                        }
+                        else
+                        {
+                            var decalDepthPass = WithReaderLock(depth.Reader, () => HdrpRenderPipelineProvider.TryPrepareDecalBufferDepthPass(
+                                depth.Reader, depth.Sub, depth.Pass, enabled, values, effectivePassPredicate, sceneOptions.HdrpSettings, sceneOptions, renderQueue));
+                            if (decalDepthPass != null)
+                            {
+                                var candidateDecalDepth = new ShaderPreviewDraw(decalDepthPass, lights[0]);
+                                try
+                                {
+                                    PrepareInputs(candidateDecalDepth, output: null);
+                                    hdrpDecalBufferDepthDraw = candidateDecalDepth;
+                                }
+                                catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+                                {
+                                    hdrpDecalBufferDepthDraw = null;
+                                }
+                            }
+                        }
+                    }
                 }
                 else if (needsDepth)
                 {
@@ -1041,12 +1138,16 @@ internal static partial class ShaderPreviewService
                         !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
             }
         }
-        if (sceneOptions != null && !forceLinearSkybox
+        if (!hdrpDecalProjector && sceneOptions != null && !forceLinearSkybox
             && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles)
         {
-            if (pipelineProvider.Kind != RenderPipelineKind.Hdrp && !IsShaderPassDisabled(material, "ShadowCaster"))
+            if (!IsShaderPassDisabled(material, "ShadowCaster"))
             {
-                shadowCasterDraw = TryPrepareShadowCasterDraw(passes, pipelineProvider, enabled, values, lights[0], effectivePassPredicate, cancellationToken);
+                shadowCasterDraw = pipelineProvider.Kind == RenderPipelineKind.Hdrp
+                    ? (hdrpColorPass is { LightMode: "DBufferMesh" or "DBufferProjector" }
+                        ? null
+                        : TryPrepareHdrpShadowCasterDraw(passes, material, enabled, values, lights[0], effectivePassPredicate, cancellationToken))
+                    : TryPrepareShadowCasterDraw(passes, pipelineProvider, enabled, values, lights[0], effectivePassPredicate, cancellationToken);
             }
             if (isBuiltInPipeline && sceneOptions.EnableAdditionalLights && !IsShaderPassDisabled(material, "ForwardAdd"))
             {
@@ -1057,7 +1158,8 @@ internal static partial class ShaderPreviewService
         bool animated = ImageEffectPreview.HasAnimatedInput(imageEffect) || imageEffect is ImageEffectPass.SunShafts or ImageEffectPass.Noise
                 or ImageEffectPass.SkinDeformation or ImageEffectPass.PostProcessingGrain ||
             MotionPreview.UsesHistory(imageEffect) ||
-            geometry == ShaderPreviewGeometry.Particles || HasAnimatedOperations(operations);
+            geometry == ShaderPreviewGeometry.Particles || HasAnimatedOperations(operations) ||
+            (hdrpDecalEmissiveDraw != null && HasAnimatedOperations([hdrpDecalEmissiveDraw]));
 
         if (shadowCasterDraw != null)
         {
@@ -1097,6 +1199,8 @@ internal static partial class ShaderPreviewService
             StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
             LinearColorSpace = linearColorSpace,
             HdrpDepthDraw = hdrpDepthDraw,
+            HdrpDecalBufferDepthDraw = hdrpDecalBufferDepthDraw,
+            HdrpDecalEmissiveDraw = hdrpDecalEmissiveDraw,
             ShadowCasterDraw = shadowCasterDraw,
             ForwardAddDraw = forwardAddDraw
         };
@@ -1641,6 +1745,48 @@ internal static partial class ShaderPreviewService
         3 => "FOG_EXP2",
         _ => null
     };
+
+    private static ShaderPreviewDraw? TryPrepareHdrpShadowCasterDraw(
+        (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)[] passes,
+        Material? material,
+        IReadOnlySet<string> baseEnabledKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        ShaderPreviewLight mainLight,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
+        CancellationToken cancellationToken)
+    {
+        var predicate = isPassCompatible ?? IsSceneCompatiblePass;
+        for (int i = 0; i < passes.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (owner, ownerSub, definition) = passes[i];
+            if (definition.Type != PassType.Normal
+                || !definition.HasDirect3D11
+                || !IsMode(definition, "ShadowCaster")
+                || IsShaderPassDisabled(material, definition.Name)
+                || IsShaderPassDisabled(material, definition.LightMode))
+            {
+                continue;
+            }
+
+            try
+            {
+                var pass = WithReaderLock(owner, () => HdrpRenderPipelineProvider.PrepareShadowCasterPass(
+                    owner, ownerSub, definition, baseEnabledKeywords, values, predicate));
+                if (!predicate(pass))
+                {
+                    continue;
+                }
+                return new ShaderPreviewDraw(pass, mainLight);
+            }
+            catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+            {
+                // Missing or stripped HDRP ShadowCaster variants skip shadow casting cleanly.
+            }
+        }
+
+        return null;
+    }
 
     private static ShaderPreviewDraw? TryPrepareShadowCasterDraw(
         (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass)[] passes,
@@ -3442,7 +3588,8 @@ internal static partial class ShaderPreviewService
     }
 
     private static bool IsRenderingLayerMaskParameter(string name) =>
-        name is "_MainLightLayerMask" or "_AdditionalLightsLayerMasks" or "unity_RenderingLayer";
+        name is "_MainLightLayerMask" or "_AdditionalLightsLayerMasks" or "unity_RenderingLayer"
+            or HdrpRenderPipelineProvider.DecalLayerMaskFromDecalUniform;
 
     internal static bool HasAnimatedOperations(IReadOnlyList<ShaderPreviewOperation> operations)
     {

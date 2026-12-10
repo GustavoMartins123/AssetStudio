@@ -7,10 +7,17 @@ using System.Linq;
 using AssetStudio.Avalonia.Services.Pipelines;
 using Matrix = System.Numerics.Matrix4x4;
 using Quat = System.Numerics.Quaternion;
+using Vec2 = System.Numerics.Vector2;
 using Vec3 = System.Numerics.Vector3;
 using Vec4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
+
+internal readonly record struct ResolvedHdrpMaterialMetadata(
+    string Name,
+    string SourceFileName,
+    string? OriginalPath,
+    long PathId);
 
 internal sealed partial class SceneCameraReader
 {
@@ -29,6 +36,25 @@ internal sealed partial class SceneCameraReader
     private const string ExposureHash = "0363343DDEBC3A5B7B76284D9E6A39EA";
     private const string TonemappingHash = "576439E4EC96257377C83E3FB18A7D38";
     private const string ColorAdjustmentsHash = "84331C03802A1740266F8FFF107F8429";
+    private const string ShadowSettingsHash = "A5B008DCF3E82B568C0B84066AEF8FC9";
+    private const string DecalProjectorHash = "F54EDFE04581A382A1C52F26B9FB69E1";
+
+    private readonly Dictionary<Transform, Quat> worldRotations = new();
+
+    private readonly record struct ParsedDecalProjectorData(
+        PPtr<Material> Material,
+        float DrawDistance,
+        float FadeScale,
+        float StartAngleFade,
+        float EndAngleFade,
+        Vec2 UVScale,
+        Vec2 UVBias,
+        bool AffectsTransparency,
+        uint DecalLayerMask,
+        int ScaleMode,
+        Vec3 Offset,
+        Vec3 Size,
+        float FadeFactor);
 
     private readonly record struct ParsedHdrpReflectionData(
         int Type,
@@ -93,8 +119,14 @@ internal sealed partial class SceneCameraReader
         var fogComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
         var volumeComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
         var reflectionComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
+        var decalProjectorComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
         for (int i = 0; i < lights.Count; i++)
-            if (lights[i].IsRealtimeContributor) lightIndices[(lights[i].SourceFileName, lights[i].LightPathId)] = i;
+        {
+            if (lights[i].IsRealtimeContributor)
+            {
+                lightIndices[(Scene3DSceneBuilder.NormalizeSceneFileName(lights[i].SourceFileName), lights[i].LightPathId)] = i;
+            }
+        }
         foreach (var file in files)
         {
             var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
@@ -109,9 +141,10 @@ internal sealed partial class SceneCameraReader
                     if (!component.m_GameObject.IsNull)
                     {
                         var owner = Resolve(file, component.m_GameObject);
+                        string normalizedOwnerFile = Scene3DSceneBuilder.NormalizeSceneFileName(owner.assetsFile.fileName);
                         foreach (var ptr in owner.m_Components)
-                            if (ptr.m_FileID == 0 && lightIndices.TryGetValue((owner.assetsFile.fileName, ptr.m_PathID), out int index))
-                                lights[index] = ReadHdrpLight(lights[index], Fields(component, componentScript));
+                            if (ptr.m_FileID == 0 && lightIndices.TryGetValue((normalizedOwnerFile, ptr.m_PathID), out int index))
+                                lights[index] = ReadHdrpLight(lights[index], Fields(component, componentScript), frame);
                     }
                     continue;
                 }
@@ -129,6 +162,13 @@ internal sealed partial class SceneCameraReader
                         reflectionComponents.Add((component, componentScript));
                     continue;
                 }
+                if (componentScript is { m_Namespace: HdrpNamespace, m_ClassName: "DecalProjector" })
+                {
+                    component ??= ObjectAt<MonoBehaviour>(file, info.m_PathID);
+                    if (component.m_Enabled != 0 && !component.m_GameObject.IsNull && IsActive(Resolve(file, component.m_GameObject)))
+                        decalProjectorComponents.Add((component, componentScript));
+                    continue;
+                }
                 if (componentScript is not { m_Namespace: "AtmosphericHeightFog", m_ClassName: "HeightFogGlobal" or "HeightFogOverride" }) continue;
                 component ??= ObjectAt<MonoBehaviour>(file, info.m_PathID);
                 if (component.m_Enabled == 0 || component.m_GameObject.IsNull || !IsActive(Resolve(file, component.m_GameObject))) continue;
@@ -144,6 +184,10 @@ internal sealed partial class SceneCameraReader
             ApplyHdrpReflectionProbes(reflectionProbes, reflectionComponents);
         }
 
+        var decalProjectors = decalProjectorComponents.Count > 0
+            ? ReadHdrpDecalProjectors(decalProjectorComponents)
+            : Array.Empty<Scene3DHdrpDecalProjectorInfo>();
+
         Scene3DHeightFog? fog = null;
         try { fog = ReadHeightFog(fogComponents, vectors); }
         catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
@@ -151,7 +195,7 @@ internal sealed partial class SceneCameraReader
             Logger.Warning($"Atmospheric height fog could not be prepared: {ex.Message}");
         }
         return new(cameras, null, [], vectors, ActiveRenderPipeline: PlayerRenderPipelineSettings.HighDefinition,
-            HdrpSettings: frame, HeightFog: fog, HdrpVolumes: hdrpVolumes);
+            HdrpSettings: frame, HeightFog: fog, HdrpVolumes: hdrpVolumes, HdrpDecalProjectors: decalProjectors);
     }
 
     private Scene3DHdrpVolumeStack ReadHdrpVolumeStack(
@@ -349,6 +393,7 @@ internal sealed partial class SceneCameraReader
         Scene3DHdrpExposureOverride? exposure = null;
         Scene3DHdrpTonemappingOverride? tonemapping = null;
         Scene3DHdrpColorAdjustmentsOverride? colorAdj = null;
+        Scene3DHdrpShadowSettingsOverride? shadowSettings = null;
 
         foreach (var ptr in componentPtrs)
         {
@@ -384,6 +429,9 @@ internal sealed partial class SceneCameraReader
                 case "ColorAdjustments":
                     if (ReadColorAdjustments(comp, compScript) is { } ca) colorAdj = ca;
                     break;
+                case "HDShadowSettings":
+                    if (ReadShadowSettings(comp, compScript) is { } sh) shadowSettings = sh;
+                    break;
             }
         }
 
@@ -401,7 +449,8 @@ internal sealed partial class SceneCameraReader
             indirect,
             exposure,
             tonemapping,
-            colorAdj);
+            colorAdj,
+            shadowSettings);
         return result.HasAnyOverride ? result : null;
     }
 
@@ -661,6 +710,346 @@ internal sealed partial class SceneCameraReader
             var ov = new Scene3DHdrpColorAdjustmentsOverride(postExp, contrast, filter, hue, sat);
             return ov.HasAnyOverride ? ov : null;
         });
+    }
+
+    private Scene3DHdrpShadowSettingsOverride? ReadShadowSettings(MonoBehaviour comp, MonoScript script)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return null;
+            bool? interBorders = fields.Contains("interCascadeBorders") ? Flag(fields, "interCascadeBorders") : null;
+            float? maxDist = ReadOptionalFloatOverride(fields, "maxShadowDistance");
+            float? transMul = ReadOptionalFloatOverride(fields, "directionalTransmissionMultiplier");
+            int? splitCount = ReadOptionalIntOverride(fields, "cascadeShadowSplitCount");
+            float? split0 = ReadOptionalFloatOverride(fields, "cascadeShadowSplit0");
+            float? split1 = ReadOptionalFloatOverride(fields, "cascadeShadowSplit1");
+            float? split2 = ReadOptionalFloatOverride(fields, "cascadeShadowSplit2");
+            float? border0 = ReadOptionalFloatOverride(fields, "cascadeShadowBorder0");
+            float? border1 = ReadOptionalFloatOverride(fields, "cascadeShadowBorder1");
+            float? border2 = ReadOptionalFloatOverride(fields, "cascadeShadowBorder2");
+            float? border3 = ReadOptionalFloatOverride(fields, "cascadeShadowBorder3");
+            if (!maxDist.HasValue && !transMul.HasValue && !splitCount.HasValue
+                && !split0.HasValue && !split1.HasValue && !split2.HasValue
+                && !border0.HasValue && !border1.HasValue && !border2.HasValue && !border3.HasValue)
+            {
+                return null;
+            }
+
+            return new Scene3DHdrpShadowSettingsOverride(
+                interBorders,
+                maxDist,
+                transMul,
+                splitCount,
+                split0,
+                split1,
+                split2,
+                border0,
+                border1,
+                border2,
+                border3);
+        }
+
+        if (!HasLayout(comp, ShadowSettingsHash)) return null;
+        return ReadBinaryBody(comp, static (reader, end) =>
+        {
+            RequireBytes(reader, end, 88);
+            if (!ReadAlignedBool(reader, end)) return null;
+            bool interBorders = ReadAlignedBool(reader, end);
+            float? maxDist = ReadBinaryFloatParam(reader, end);
+            float? transMul = ReadBinaryFloatParam(reader, end);
+            int? splitCount = ReadBinaryIntParam(reader, end);
+            float? split0 = ReadBinaryFloatParam(reader, end);
+            float? split1 = ReadBinaryFloatParam(reader, end);
+            float? split2 = ReadBinaryFloatParam(reader, end);
+            float? border0 = ReadBinaryFloatParam(reader, end);
+            float? border1 = ReadBinaryFloatParam(reader, end);
+            float? border2 = ReadBinaryFloatParam(reader, end);
+            float? border3 = ReadBinaryFloatParam(reader, end);
+            if (!maxDist.HasValue && !transMul.HasValue && !splitCount.HasValue
+                && !split0.HasValue && !split1.HasValue && !split2.HasValue
+                && !border0.HasValue && !border1.HasValue && !border2.HasValue && !border3.HasValue)
+            {
+                return null;
+            }
+
+            return new Scene3DHdrpShadowSettingsOverride(
+                interBorders,
+                maxDist,
+                transMul,
+                splitCount,
+                split0,
+                split1,
+                split2,
+                border0,
+                border1,
+                border2,
+                border3);
+        });
+    }
+
+    private Scene3DHdrpDecalProjectorInfo[] ReadHdrpDecalProjectors(
+        List<(MonoBehaviour Component, MonoScript Script)> decalComponents)
+    {
+        var result = new List<Scene3DHdrpDecalProjectorInfo>(decalComponents.Count);
+        foreach (var (component, script) in decalComponents)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var file = component.assetsFile;
+                if (!TryReadDecalProjectorData(component, script, out var data))
+                    continue;
+                if (data.Material.IsNull)
+                    continue;
+
+                var matMeta = ResolveMaterialMetadata(file, data.Material);
+                if (string.IsNullOrWhiteSpace(matMeta.SourceFileName) && matMeta.PathId == 0)
+                    continue;
+
+                var owner = Resolve(file, component.m_GameObject);
+                var transform = TransformOf(owner);
+                var world = World(transform);
+                var wPos = world.Translation;
+                var wRot = WorldRotation(transform);
+                var rMat = Matrix.CreateFromQuaternion(wRot);
+                var lossyScale = new Vec3(
+                    Vec3.Dot(new Vec3(world.M11, world.M12, world.M13), new Vec3(rMat.M11, rMat.M12, rMat.M13)),
+                    Vec3.Dot(new Vec3(world.M21, world.M22, world.M23), new Vec3(rMat.M21, rMat.M22, rMat.M23)),
+                    Vec3.Dot(new Vec3(world.M31, world.M32, world.M33), new Vec3(rMat.M31, rMat.M32, rMat.M33)));
+
+                HdrpVolumeSettings.ComputeDecalProjectorTransform(
+                    wPos,
+                    wRot,
+                    lossyScale,
+                    data.ScaleMode,
+                    data.Size,
+                    data.Offset,
+                    out var decalToWorldLH,
+                    out var resolvedRotLH,
+                    out var boundsMinLH,
+                    out var boundsMaxLH,
+                    out var boundingCenterLH,
+                    out float boundingRadius);
+
+                float drawDistance = float.IsFinite(data.DrawDistance) ? MathF.Max(0f, data.DrawDistance) : 1000f;
+                float fadeScale = float.IsFinite(data.FadeScale) ? Math.Clamp(data.FadeScale, 0f, 1f) : 0.9f;
+                float startAngleFade = float.IsFinite(data.StartAngleFade) ? Math.Clamp(data.StartAngleFade, 0f, 180f) : 180f;
+                float endAngleFade = float.IsFinite(data.EndAngleFade) ? Math.Clamp(data.EndAngleFade, 0f, 180f) : 180f;
+                float fadeFactor = float.IsFinite(data.FadeFactor) ? Math.Clamp(data.FadeFactor, 0f, 1f) : 1f;
+                var uvScale = new Vec2(
+                    float.IsFinite(data.UVScale.X) ? data.UVScale.X : 1f,
+                    float.IsFinite(data.UVScale.Y) ? data.UVScale.Y : 1f);
+                var uvBias = new Vec2(
+                    float.IsFinite(data.UVBias.X) ? data.UVBias.X : 0f,
+                    float.IsFinite(data.UVBias.Y) ? data.UVBias.Y : 0f);
+                string ownerName = !string.IsNullOrWhiteSpace(owner.m_Name) ? owner.m_Name : "Decal Projector";
+                string normalizedSourceFile = Scene3DSceneBuilder.NormalizeSceneFileName(file.fileName);
+
+                result.Add(new Scene3DHdrpDecalProjectorInfo(
+                    Name: ownerName,
+                    GameObjectPathId: owner.m_PathID,
+                    Layer: Math.Clamp(owner.m_Layer, 0, 31),
+                    MaterialName: matMeta.Name,
+                    MaterialSourceFileName: matMeta.SourceFileName,
+                    MaterialOriginalPath: matMeta.OriginalPath,
+                    MaterialPathId: matMeta.PathId,
+                    DecalToWorldLH: decalToWorldLH,
+                    ResolvedRotationLH: resolvedRotLH,
+                    WorldBoundsMinLH: boundsMinLH,
+                    WorldBoundsMaxLH: boundsMaxLH,
+                    BoundingCenterLH: boundingCenterLH,
+                    BoundingRadius: boundingRadius,
+                    DrawDistance: drawDistance,
+                    FadeScale: fadeScale,
+                    StartAngleFade: startAngleFade,
+                    EndAngleFade: endAngleFade,
+                    UVScale: uvScale,
+                    UVBias: uvBias,
+                    FadeFactor: fadeFactor,
+                    DecalLayerMask: data.DecalLayerMask,
+                    AffectsTransparency: data.AffectsTransparency,
+                    ScaleMode: data.ScaleMode,
+                    Size: data.Size,
+                    Offset: data.Offset,
+                    SourceFileName: normalizedSourceFile));
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+            {
+                Logger.Warning($"HDRP DecalProjector '{component.assetsFile.fileName}#{component.m_PathID}' could not be read: {ex.Message}");
+            }
+        }
+
+        return result.Count > 0 ? result.ToArray() : Array.Empty<Scene3DHdrpDecalProjectorInfo>();
+    }
+
+    private bool TryReadDecalProjectorData(MonoBehaviour component, MonoScript script, out ParsedDecalProjectorData parsed)
+    {
+        parsed = default;
+        if (TryReadFields(component, script, out var fields) && fields != null)
+        {
+            var matPtr = fields.Contains("m_Material")
+                ? Pointer<Material>(fields["m_Material"], component.assetsFile)
+                : new PPtr<Material>(0, 0, component.assetsFile);
+            uint decalLayerMask = fields.Contains("m_DecalLayerMask")
+                ? fields["m_DecalLayerMask"] switch
+                {
+                    int signed => unchecked((uint)signed),
+                    uint unsigned => unsigned,
+                    _ => 1u
+                }
+                : 1u;
+            int scaleMode = fields.Contains("m_ScaleMode") && fields["m_ScaleMode"] is int sm ? sm : 0;
+            parsed = new ParsedDecalProjectorData(
+                Material: matPtr,
+                DrawDistance: ReadOptionalFloat(fields, "m_DrawDistance", 1000f),
+                FadeScale: ReadOptionalFloat(fields, "m_FadeScale", 0.9f),
+                StartAngleFade: ReadOptionalFloat(fields, "m_StartAngleFade", 180f),
+                EndAngleFade: ReadOptionalFloat(fields, "m_EndAngleFade", 180f),
+                UVScale: ReadVec2(fields, "m_UVScale", Vec2.One),
+                UVBias: ReadVec2(fields, "m_UVBias", Vec2.Zero),
+                AffectsTransparency: ReadOptionalFlag(fields, "m_AffectsTransparency", false),
+                DecalLayerMask: decalLayerMask,
+                ScaleMode: scaleMode,
+                Offset: ReadVec3(fields, "m_Offset", Vec3.Zero),
+                Size: ReadVec3(fields, "m_Size", Vec3.One),
+                FadeFactor: ReadOptionalFloat(fields, "m_FadeFactor", 1f));
+            return true;
+        }
+
+        if (!HasLayout(component, DecalProjectorHash))
+            return false;
+
+        parsed = ReadBinaryBody(component, static (reader, end) =>
+        {
+            RequireBytes(reader, end, 88);
+            var matPtr = new PPtr<Material>(reader);
+            float drawDistance = reader.ReadSingle();
+            float fadeScale = reader.ReadSingle();
+            float startAngleFade = reader.ReadSingle();
+            float endAngleFade = reader.ReadSingle();
+            var uvScale = new Vec2(reader.ReadSingle(), reader.ReadSingle());
+            var uvBias = new Vec2(reader.ReadSingle(), reader.ReadSingle());
+            bool affectsTransparency = ReadAlignedBool(reader, end);
+            uint decalLayerMask = unchecked((uint)reader.ReadInt32());
+            int scaleMode = reader.ReadInt32();
+            var offset = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            var size = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            float fadeFactor = reader.ReadSingle();
+            _ = reader.ReadInt32(); // m_Version
+            return new ParsedDecalProjectorData(
+                matPtr,
+                drawDistance,
+                fadeScale,
+                startAngleFade,
+                endAngleFade,
+                uvScale,
+                uvBias,
+                affectsTransparency,
+                decalLayerMask,
+                scaleMode,
+                offset,
+                size,
+                fadeFactor);
+        });
+        return true;
+    }
+
+    private ResolvedHdrpMaterialMetadata ResolveMaterialMetadata(SerializedFile ownerFile, PPtr<Material> ptr)
+    {
+        if (ptr.IsNull)
+            return default;
+
+        if (resolveMaterialMeta != null)
+        {
+            var meta = resolveMaterialMeta(ownerFile, ptr.m_FileID, ptr.m_PathID);
+            if (!string.IsNullOrWhiteSpace(meta.SourceFileName) || meta.PathId != 0)
+            {
+                string resolvedName = meta.Name;
+                if (string.IsNullOrWhiteSpace(resolvedName) && ptr.TryGet(out var loaded) && !string.IsNullOrWhiteSpace(loaded?.m_Name))
+                    resolvedName = loaded.m_Name;
+                string? resolvedPath = !string.IsNullOrWhiteSpace(meta.OriginalPath)
+                    ? meta.OriginalPath
+                    : (!string.IsNullOrWhiteSpace(meta.SourceFileName) ? resolveDiskPath?.Invoke(meta.SourceFileName) : null);
+                return new ResolvedHdrpMaterialMetadata(resolvedName, meta.SourceFileName, resolvedPath, meta.PathId);
+            }
+        }
+
+        var assetRef = resolveAssetRef?.Invoke(ownerFile, ptr.m_FileID, ptr.m_PathID)
+            ?? Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(ownerFile, ptr.m_FileID, ptr.m_PathID);
+        string sourceFile = assetRef.SourceFileName;
+        long pathId = assetRef.IsValid ? assetRef.PathId : ptr.m_PathID;
+        string name = string.Empty;
+        string? originalPath = null;
+
+        if (ptr.m_FileID == 0)
+        {
+            originalPath = ownerFile.GetStandaloneSiblingPath(ownerFile.fileName)
+                ?? (!string.IsNullOrWhiteSpace(ownerFile.originalPath) ? ownerFile.originalPath : null);
+        }
+        else if (ptr.m_FileID > 0 && ownerFile.m_Externals != null && ptr.m_FileID - 1 < ownerFile.m_Externals.Count)
+        {
+            var ext = ownerFile.m_Externals[ptr.m_FileID - 1];
+            if (ext != null)
+                originalPath = ownerFile.GetStandaloneExternalPath(ext);
+        }
+
+        if (ownerFile.assetsManager != null
+            && !string.IsNullOrWhiteSpace(sourceFile)
+            && ownerFile.assetsManager.TryFindIndexedAssetByFileNameAndPathId(sourceFile, pathId, out int arenaIndex, out _, out _, out var origin))
+        {
+            if (!string.IsNullOrWhiteSpace(origin.SerializedFileName))
+                sourceFile = origin.SerializedFileName;
+            if (!string.IsNullOrWhiteSpace(origin.OriginalPath))
+                originalPath = origin.OriginalPath;
+            string indexedName = ownerFile.assetsManager.ProjectIndex?.Arena?.GetName(arenaIndex) ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(indexedName))
+                name = indexedName.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(originalPath) && !string.IsNullOrWhiteSpace(sourceFile))
+            originalPath = resolveDiskPath?.Invoke(sourceFile);
+
+        if (string.IsNullOrWhiteSpace(name) && ptr.TryGet(out var loadedMat) && !string.IsNullOrWhiteSpace(loadedMat?.m_Name))
+            name = loadedMat.m_Name;
+
+        return new ResolvedHdrpMaterialMetadata(name, sourceFile, originalPath, pathId);
+    }
+
+    private Quat WorldRotation(Transform transform)
+    {
+        if (worldRotations.TryGetValue(transform, out var cached))
+            return cached;
+
+        var chain = new List<Transform>(8);
+        var seen = new HashSet<(SerializedFile, long)>();
+        var current = transform;
+        Quat baseRot = Quat.Identity;
+        while (true)
+        {
+            if (worldRotations.TryGetValue(current, out var parentCached))
+            {
+                baseRot = parentCached;
+                break;
+            }
+            if (!seen.Add((current.assetsFile, current.m_PathID)))
+                throw Missing(transform, "acyclic transform hierarchy");
+            chain.Add(current);
+            if (current.m_Father.IsNull)
+                break;
+            current = Resolve(current.assetsFile, current.m_Father);
+        }
+
+        var rot = baseRot;
+        for (int i = chain.Count - 1; i >= 0; i--)
+        {
+            var node = chain[i];
+            var q = node.m_LocalRotation;
+            var localQ = new Quat(q.X, q.Y, q.Z, q.W);
+            if (localQ.LengthSquared() < 1e-8f) localQ = Quat.Identity;
+            rot = Quat.Normalize(Quat.Concatenate(localQ, rot));
+            worldRotations[node] = rot;
+        }
+        return rot;
     }
 
     private (IDictionary? Fields, Scene3DHdrpCameraData? CameraData) ReadHdrpCameraData(GameObject camera, Transform transform)
@@ -1040,6 +1429,62 @@ internal sealed partial class SceneCameraReader
         return param["m_Value"] is float value && float.IsFinite(value) ? value : null;
     }
 
+    private static int? ReadOptionalIntOverride(IDictionary fields, string name)
+    {
+        if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
+            return null;
+        return param["m_Value"] is int value ? value : null;
+    }
+
+    private static float ReadOptionalFloat(IDictionary fields, string name, float fallback)
+    {
+        if (!fields.Contains(name)) return fallback;
+        return fields[name] switch
+        {
+            float f when float.IsFinite(f) => f,
+            int i => i,
+            _ => fallback
+        };
+    }
+
+    private static bool ReadOptionalFlag(IDictionary fields, string name, bool fallback)
+    {
+        if (!fields.Contains(name)) return fallback;
+        return fields[name] switch
+        {
+            bool flag => flag,
+            byte b when b <= 1 => b != 0,
+            _ => fallback
+        };
+    }
+
+    private static Vec2 ReadVec2(IDictionary fields, string name, Vec2 fallback)
+    {
+        if (!fields.Contains(name) || fields[name] is not IDictionary v)
+            return fallback;
+        float x = v["x"] is float fx && float.IsFinite(fx) ? fx : fallback.X;
+        float y = v["y"] is float fy && float.IsFinite(fy) ? fy : fallback.Y;
+        return new Vec2(x, y);
+    }
+
+    private static Vec3 ReadColorRgbSrgbToLinear(IDictionary fields, string name, Vec3 fallback)
+    {
+        if (!fields.Contains(name) || fields[name] is not IDictionary color)
+            return fallback;
+        float r = color["r"] is float fr && float.IsFinite(fr) ? SrgbToLinearChannel(fr) : fallback.X;
+        float g = color["g"] is float fg && float.IsFinite(fg) ? SrgbToLinearChannel(fg) : fallback.Y;
+        float b = color["b"] is float fb && float.IsFinite(fb) ? SrgbToLinearChannel(fb) : fallback.Z;
+        return new Vec3(r, g, b);
+    }
+
+    private static float SrgbToLinearChannel(float srgb)
+    {
+        if (!float.IsFinite(srgb) || srgb <= 0f) return 0f;
+        return srgb <= 0.04045f
+            ? srgb / 12.92f
+            : MathF.Pow((srgb + 0.055f) / 1.055f, 2.4f);
+    }
+
     private static uint? ReadOptionalUIntFromIntOverride(IDictionary fields, string name)
     {
         if (!fields.Contains(name) || fields[name] is not IDictionary param || !Flag(param, "m_OverrideState"))
@@ -1114,6 +1559,14 @@ internal sealed partial class SceneCameraReader
         bool ov = ReadAlignedBool(reader, end);
         float val = reader.ReadSingle();
         return ov && float.IsFinite(val) ? val : null;
+    }
+
+    private static int? ReadBinaryIntParam(ObjectReader reader, long end)
+    {
+        RequireBytes(reader, end, 8);
+        bool ov = ReadAlignedBool(reader, end);
+        int val = reader.ReadInt32();
+        return ov ? val : null;
     }
 
     private static uint? ReadBinaryUIntFromIntParam(ObjectReader reader, long end)
@@ -1201,18 +1654,63 @@ internal sealed partial class SceneCameraReader
         return global! with { Volumes = volumes.ToArray() };
     }
 
-    private static Scene3DLightInfo ReadHdrpLight(Scene3DLightInfo light, IDictionary fields)
+    internal static Scene3DLightInfo ReadHdrpLight(Scene3DLightInfo light, IDictionary fields, Scene3DHdrpFrameSettings frame = default)
     {
         uint layers = Flag(fields, "m_LinkShadowLayers") ? light.RenderingLayerMask :
             fields["m_LightlayersMask"] is int mask ? (uint)mask : throw new InvalidDataException("Invalid HDRP light layer mask.");
+        float lightDimmer = EffectPreviewAssets.Float(fields, "m_LightDimmer");
+        float shadowDimmer = MathF.Max(0f, ReadOptionalFloat(fields, "m_ShadowDimmer", 1f));
+        var shadowTintLinear = ReadColorRgbSrgbToLinear(fields, "m_ShadowTint", Vec3.Zero);
+        bool penumbraTint = ReadOptionalFlag(fields, "m_PenumbraTint", false);
+        float normalBias = MathF.Max(0f, ReadOptionalFloat(fields, "m_NormalBias", 0.75f));
+        float slopeBias = MathF.Max(0f, ReadOptionalFloat(fields, "m_SlopeBias", 0.5f));
+        float shadowNearPlane = MathF.Max(0.01f, ReadOptionalFloat(fields, "m_ShadowNearPlane", 0.1f));
+        float shadowFadeDistance = MathF.Max(0f, ReadOptionalFloat(fields, "m_ShadowFadeDistance", 10000f));
+        int shadowResolution = ReadHdrpShadowResolution(fields, light.Kind, frame);
+        bool useCustomSpotShadowCone = ReadOptionalFlag(fields, "m_UseCustomSpotLightShadowCone", false);
+        float customSpotShadowCone = Math.Clamp(ReadOptionalFloat(fields, "m_CustomSpotLightShadowCone", 30f), 1f, 179f);
+        bool castsShadows = light.ShadowType != 0 && shadowDimmer > 0f;
+
         return light with
         {
             RenderingLayerMask = layers & 255,
             InnerSpotAngle = light.SpotAngle * EffectPreviewAssets.Float(fields, "m_InnerSpotPercent") * 0.01f,
-            Intensity = light.Intensity * EffectPreviewAssets.Float(fields, "m_LightDimmer"),
-            Hdrp = new(EffectPreviewAssets.Float(fields, "m_ShapeRadius"), EffectPreviewAssets.Float(fields, "m_FadeDistance"),
-                Flag(fields, "m_ApplyRangeAttenuation"), Flag(fields, "m_AffectDiffuse"), Flag(fields, "m_AffectSpecular"),
-                fields["m_SpotLightShape"] is int shape ? shape : throw new InvalidDataException("Invalid HDRP spot shape."))
+            Intensity = light.Intensity * lightDimmer,
+            Hdrp = new(
+                Radius: EffectPreviewAssets.Float(fields, "m_ShapeRadius"),
+                FadeDistance: EffectPreviewAssets.Float(fields, "m_FadeDistance"),
+                ApplyRangeAttenuation: Flag(fields, "m_ApplyRangeAttenuation"),
+                AffectDiffuse: Flag(fields, "m_AffectDiffuse"),
+                AffectSpecular: Flag(fields, "m_AffectSpecular"),
+                SpotShape: fields["m_SpotLightShape"] is int shape ? shape : throw new InvalidDataException("Invalid HDRP spot shape."),
+                CastsShadows: castsShadows,
+                ShadowDimmer: shadowDimmer,
+                ShadowTintLinear: shadowTintLinear,
+                PenumbraTint: penumbraTint,
+                NormalBias: normalBias,
+                SlopeBias: slopeBias,
+                ShadowNearPlane: shadowNearPlane,
+                ShadowFadeDistance: shadowFadeDistance,
+                ShadowResolution: shadowResolution,
+                ShadowMaskChannel: light.OcclusionMaskChannel,
+                UseCustomSpotShadowCone: useCustomSpotShadowCone,
+                CustomSpotShadowCone: customSpotShadowCone)
         };
+    }
+
+    private static int ReadHdrpShadowResolution(IDictionary fields, LightType kind, Scene3DHdrpFrameSettings frame)
+    {
+        int defaultRes = kind == LightType.Directional
+            ? frame.ResolveDirectionalShadowResolution(2)
+            : frame.ResolvePunctualShadowResolution(1);
+        if (!fields.Contains("m_ShadowResolution") || fields["m_ShadowResolution"] is not IDictionary res)
+            return defaultRes;
+        bool useOverride = res.Contains("m_UseOverride") && Flag(res, "m_UseOverride");
+        if (useOverride)
+            return res.Contains("m_Override") && res["m_Override"] is int ov && ov > 0 ? ov : defaultRes;
+        int level = res.Contains("m_Level") && res["m_Level"] is int lv ? lv : (kind == LightType.Directional ? 2 : 1);
+        return kind == LightType.Directional
+            ? frame.ResolveDirectionalShadowResolution(level)
+            : frame.ResolvePunctualShadowResolution(level);
     }
 }

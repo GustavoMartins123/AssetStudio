@@ -15,11 +15,13 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCameraVolumeStack? Volumes,
     Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors, string? ShaderError = null,
     string DefaultRenderer = "", string? ActiveRenderPipeline = null, Scene3DHdrpFrameSettings? HdrpSettings = null,
-    Scene3DHeightFog? HeightFog = null, Scene3DHdrpVolumeStack? HdrpVolumes = null);
+    Scene3DHeightFog? HeightFog = null, Scene3DHdrpVolumeStack? HdrpVolumes = null,
+    Scene3DHdrpDecalProjectorInfo[]? HdrpDecalProjectors = null);
 
 /// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
 internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token,
-    Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null) : IDisposable
+    Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null,
+    Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null) : IDisposable
 {
     private const string Universal = "UnityEngine.Rendering.Universal";
     private const string Rendering = "UnityEngine.Rendering";
@@ -41,14 +43,15 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         IEnumerable<SerializedFile?> sceneFiles, Func<string, string?>? resolveDiskPath,
         TypeTreeStore? projectTypeTrees, List<Scene3DLightInfo> sceneLights, CancellationToken token,
         List<Scene3DReflectionProbeInfo>? reflectionProbes = null,
-        Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null)
+        Func<SerializedFile?, int, long, Scene3DAssetRef>? resolveAssetRef = null,
+        Func<SerializedFile?, int, long, ResolvedHdrpMaterialMetadata>? resolveMaterialMeta = null)
     {
         var files = sceneFiles.OfType<SerializedFile>().Distinct()
             .Where(f => f.m_Types?.Any(t => (ClassIDType)t.classID is ClassIDType.GameObject or ClassIDType.RenderSettings) == true).ToArray();
         if (files.Length == 0)
             return new([], null, [], []);
         var schemas = projectTypeTrees ?? files[0].assetsManager.TypeTreeStore;
-        using var reader = new SceneCameraReader(resolveDiskPath, schemas, token, resolveAssetRef);
+        using var reader = new SceneCameraReader(resolveDiskPath, schemas, token, resolveAssetRef, resolveMaterialMeta);
         var sources = reader.ReadCameras(files);
         var cameras = sources.Select(s => s.Info).ToArray();
         try

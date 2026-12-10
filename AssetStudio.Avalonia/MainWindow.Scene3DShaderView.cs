@@ -2080,6 +2080,84 @@ public partial class MainWindow
                     }
                 }
 
+                // 5. HDRP DecalProjector Materials & Descriptors
+                if (env?.HdrpDecalProjectors is { Count: > 0 } decalProjectors)
+                {
+                    var uniqueMaterials = new Dictionary<(string File, long PathId), Scene3DHdrpDecalProjectorInfo>();
+                    for (int i = 0; i < decalProjectors.Count; i++)
+                    {
+                        var proj = decalProjectors[i];
+                        if (proj == null || proj.MaterialPathId == 0)
+                        {
+                            continue;
+                        }
+                        string matFile = string.IsNullOrEmpty(proj.MaterialSourceFileName)
+                            ? proj.SourceFileName
+                            : proj.MaterialSourceFileName;
+                        var matId = (matFile.ToLowerInvariant(), proj.MaterialPathId);
+                        uniqueMaterials.TryAdd(matId, proj);
+                    }
+
+                    var uploadedMatKeys = new Dictionary<(string File, long PathId), int>(uniqueMaterials.Count);
+                    foreach (var (matId, sampleProj) in uniqueMaterials)
+                    {
+                        prepToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            var decalScene = session.TryPrepareHdrpDecalProjectorMaterial(env, sampleProj, prepToken, cache);
+                            if (decalScene == null || !D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out _))
+                            {
+                                continue;
+                            }
+
+                            int matKey = Interlocked.Increment(ref _scene3DShaderNextMaterialKey);
+                            await worker.EnqueueUploadAsync(r => r.AddMaterial(matKey, decalScene), prepToken).ConfigureAwait(false);
+                            uploadedMatKeys[matId] = matKey;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                        {
+                            fatalError = ex.Message;
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            LogScene3DShaderWarningOnce($"env:decal:{matId.File}:{matId.PathId}", ex.Message,
+                                $"HDRP DecalProjector material '{sampleProj.MaterialName}' skipped: {ex.Message}");
+                        }
+                    }
+
+                    if (uploadedMatKeys.Count > 0)
+                    {
+                        var projectorDraws = new List<Scene3DHdrpDecalProjectorDraw>(decalProjectors.Count);
+                        for (int i = 0; i < decalProjectors.Count; i++)
+                        {
+                            var proj = decalProjectors[i];
+                            if (proj == null || proj.MaterialPathId == 0)
+                            {
+                                continue;
+                            }
+                            string matFile = string.IsNullOrEmpty(proj.MaterialSourceFileName)
+                                ? proj.SourceFileName
+                                : proj.MaterialSourceFileName;
+                            var matId = (matFile.ToLowerInvariant(), proj.MaterialPathId);
+                            if (uploadedMatKeys.TryGetValue(matId, out int matKey))
+                            {
+                                projectorDraws.Add(new Scene3DHdrpDecalProjectorDraw(matKey, proj));
+                            }
+                        }
+
+                        if (projectorDraws.Count > 0)
+                        {
+                            await worker.EnqueueUploadAsync(r => r.SetHdrpDecalProjectors(projectorDraws), prepToken).ConfigureAwait(false);
+                            anyEnvUploaded = true;
+                        }
+                    }
+                }
+
                 session.TrimToCapacity();
             }
             catch (OperationCanceledException)
@@ -4641,8 +4719,7 @@ public partial class MainWindow
         return flipped;
     }
 
-    internal static bool AreShadowsSupportedForEnvironment(Scene3DEnvironmentInfo? environment) =>
-        environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition;
+    internal static bool AreShadowsSupportedForEnvironment(Scene3DEnvironmentInfo? environment) => true;
 
     internal static bool ShouldSkipHeightFogItem(
         Scene3DEnvironmentInfo? environment,

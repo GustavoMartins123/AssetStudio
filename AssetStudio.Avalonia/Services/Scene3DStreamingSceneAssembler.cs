@@ -229,6 +229,71 @@ public static class Scene3DStreamingSceneAssembler
             return new Scene3DAssetRef(effectiveFileName, key.PathId, uniqueId);
         }
 
+        ResolvedHdrpMaterialMetadata ResolveSceneMaterialMeta(SerializedFile? ownerSf, int fileId, long pathId)
+        {
+            if (ownerSf == null || pathId == 0)
+            {
+                return default;
+            }
+
+            var key = ResolvePPtrRef(ownerSf, fileId, pathId, mainAssetsManager, ClassIDType.Material);
+            if (!key.IsValid)
+            {
+                var fallbackRef = Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(ownerSf, fileId, pathId);
+                string? fallbackPath = !string.IsNullOrWhiteSpace(fallbackRef.SourceFileName)
+                    ? resolveDiskPathByFileName(fallbackRef.SourceFileName)
+                    : null;
+                return new ResolvedHdrpMaterialMetadata(string.Empty, fallbackRef.SourceFileName, fallbackPath, fallbackRef.PathId);
+            }
+
+            var normalizedFileName = AssetIndexArena.NormalizeSerializedFileName(key.FileName);
+            var effectiveFileName = !string.IsNullOrWhiteSpace(normalizedFileName) ? normalizedFileName : key.FileName;
+            string materialName = string.Empty;
+            string? originalPath = key.OriginalPath;
+
+            if (originalPath != null)
+            {
+                string id = AssetHandle.BuildUniqueID(effectiveFileName, originalPath, key.PathId);
+                if (mainAssetsManager.ProjectIndex?.GetHandle(id) is { Type: ClassIDType.Material } handle
+                    && !string.IsNullOrWhiteSpace(handle.Name))
+                {
+                    materialName = handle.Name.Trim();
+                }
+            }
+            else if (mainAssetsManager.TryFindIndexedAssetByFileNameAndPathId(
+                effectiveFileName,
+                key.PathId,
+                out int arenaIndex,
+                out var indexedType,
+                out _,
+                out var indexedOrigin))
+            {
+                if (!string.IsNullOrWhiteSpace(indexedOrigin.SerializedFileName))
+                {
+                    effectiveFileName = indexedOrigin.SerializedFileName;
+                }
+                if (!string.IsNullOrWhiteSpace(indexedOrigin.OriginalPath))
+                {
+                    originalPath = indexedOrigin.OriginalPath;
+                }
+                if (indexedType is ClassIDType.Material or ClassIDType.UnknownType)
+                {
+                    string indexedName = mainAssetsManager.ProjectIndex?.Arena?.GetName(arenaIndex) ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(indexedName))
+                    {
+                        materialName = indexedName.Trim();
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(originalPath) && !string.IsNullOrWhiteSpace(effectiveFileName))
+            {
+                originalPath = resolveDiskPathByFileName(effectiveFileName);
+            }
+
+            return new ResolvedHdrpMaterialMetadata(materialName, effectiveFileName, originalPath, key.PathId);
+        }
+
         // =====================================================================
         // PASS 1: Scene Graph Only (1 scene file, serializedFilesOnly: true -> ZERO .resS read!)
         // =====================================================================
@@ -271,7 +336,8 @@ public static class Scene3DStreamingSceneAssembler
                 resolveDiskPathByFileName,
                 mainAssetsManager.TypeTreeStore,
                 cancellationToken,
-                collectedProbes);
+                collectedProbes,
+                ResolveSceneMaterialMeta);
         }
         else if (descriptor != null)
         {
@@ -354,7 +420,8 @@ public static class Scene3DStreamingSceneAssembler
                 resolveDiskPathByFileName,
                 mainAssetsManager.TypeTreeStore,
                 cancellationToken,
-                collectedProbes);
+                collectedProbes,
+                ResolveSceneMaterialMeta);
             // sceneScope.Dispose() runs right here — freeing all 36,850+ Unity GameObjects, Transforms & Lights BEFORE Pass 2!
         }
 
